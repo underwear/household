@@ -203,7 +203,7 @@ houses:
   expect(readFileSync(join(backup.dir!, "household.yaml"), "utf8")).toBe(old);
   const records = new SqliteStore(paths.database);
   try {
-    expect((await migrateHousehold({ config, records })).map(step => step.id)).toEqual([4, 5, 6, 7, 8]); // the secrets, the resource budgets, sideworkers' default size, the inboxes switch, then the templates' install hosts
+    expect((await migrateHousehold({ config, records })).map(step => step.id)).toEqual([4, 5, 6, 7, 8, 9]); // the secrets, the resource budgets, sideworkers' default size, the inboxes switch, the templates' install hosts, then Google's storage
     const saved = readFileSync(paths.configFile, "utf8");
     expect(saved).not.toMatch(/^secrets:/m);
     expect(saved).toContain("# Owner configuration");
@@ -303,5 +303,22 @@ test("migration 8: the browser, media and dev templates, as they came, say where
   expect(after[1]!.installHosts).toBeUndefined(); // the owner's own script: theirs to say
   expect(after[2]!.installHosts).toEqual(["mirror.example.com"]); // already says
   expect(after[3]!.installHosts).toBeUndefined(); // access: its network lists its mirror already
+  migration.change(parseDocument("houses:\n  work:\n    network: { allow: [] }\n")); // nothing to rewrite: harmless
+});
+
+test("migration 9: a browser capability with migration 8's install hosts gets Google's storage; one the owner changed stays", async () => {
+  const { parseDocument } = await import("yaml");
+  const { CAPABILITY_TEMPLATES, LEGACY_BROWSER_INSTALL_HOSTS } = await import("../../src/builtin-capabilities");
+  const migration = CONFIG_MIGRATIONS.find((each) => each.id === 9)!;
+  const browser = CAPABILITY_TEMPLATES.find((each) => each.name === "browser")!;
+  const doc = parseDocument("houses:\n  work:\n    capabilities: []\n  home:\n    capabilities: []\n");
+  (doc.getIn(["houses", "work", "capabilities"]) as import("yaml").YAMLSeq).items.push(doc.createNode({ name: "browser", install: browser.install, installHosts: LEGACY_BROWSER_INSTALL_HOSTS }));
+  const home = doc.getIn(["houses", "home", "capabilities"]) as import("yaml").YAMLSeq;
+  home.items.push(doc.createNode({ name: "browser", install: browser.install, installHosts: [...LEGACY_BROWSER_INSTALL_HOSTS, "mirror.example.com"] }));
+  migration.change(doc);
+  const js = doc.toJS() as { houses: Record<string, { capabilities: { installHosts: string[] }[] }> };
+  expect(js.houses.work!.capabilities[0]!.installHosts).toContain("storage.googleapis.com");
+  expect(js.houses.work!.capabilities[0]!.installHosts).toEqual(expect.arrayContaining(LEGACY_BROWSER_INSTALL_HOSTS));
+  expect(js.houses.home!.capabilities[0]!.installHosts).not.toContain("storage.googleapis.com"); // the owner's list
   migration.change(parseDocument("houses:\n  work:\n    network: { allow: [] }\n")); // nothing to rewrite: harmless
 });

@@ -13,8 +13,14 @@ const NODE = "apt-get update -qq\napt-get install -y -qq curl ca-certificates\nc
  */
 const APT: AllowEntry[] = [{ host: "deb.debian.org", port: 80 }, { host: "deb.debian.org", port: 443 }, { host: "download.docker.com", port: 443 }];
 const NODE_HOSTS: AllowEntry[] = [...APT, { host: "deb.nodesource.com", port: 443 }];
-/** npm's registry, and the CDNs Playwright downloads its browsers from (newest first). */
-const PLAYWRIGHT_HOSTS: AllowEntry[] = [{ host: "registry.npmjs.org", port: 443 }, { host: "cdn.playwright.dev", port: 443 }, { host: "playwright.download.prss.microsoft.com", port: 443 }, { host: "playwright.azureedge.net", port: 443 }];
+/**
+ * npm's registry, and where Playwright downloads its browsers from (newest first): its CDN redirects Chrome for
+ * Testing builds to Google's storage, its own builds to Microsoft's.
+ */
+const PLAYWRIGHT_HOSTS: AllowEntry[] = [{ host: "registry.npmjs.org", port: 443 }, { host: "cdn.playwright.dev", port: 443 }, { host: "storage.googleapis.com", port: 443 }, { host: "playwright.download.prss.microsoft.com", port: 443 }, { host: "playwright.azureedge.net", port: 443 }];
+
+/** The browser template's install hosts as config migration 8 wrote them, before Google's storage: migration 9 adds it. */
+export const LEGACY_BROWSER_INSTALL_HOSTS = ["deb.debian.org:80", "deb.debian.org", "download.docker.com", "deb.nodesource.com", "registry.npmjs.org", "cdn.playwright.dev", "playwright.download.prss.microsoft.com", "playwright.azureedge.net"];
 
 /** What the browser and dev templates installed before Node came from NodeSource: rewritten by config migration 3. */
 export const LEGACY_NODE_INSTALLS: Record<string, string> = {

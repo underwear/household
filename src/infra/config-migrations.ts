@@ -1,5 +1,5 @@
 import { isMap, isScalar, isSeq, visit, type Document, type YAMLMap } from "yaml";
-import { CAPABILITY_TEMPLATES, GENERAL_SCOUT, LEGACY_NODE_INSTALLS } from "../builtin-capabilities";
+import { CAPABILITY_TEMPLATES, GENERAL_SCOUT, LEGACY_BROWSER_INSTALL_HOSTS, LEGACY_NODE_INSTALLS } from "../builtin-capabilities";
 import { HouseholdError } from "../core/errors";
 import { DEFAULT_WORKSPACE_RESOURCES, workspaceBudget } from "../core/resources";
 import { formatAllowEntry } from "../core/network-policy";
@@ -28,6 +28,7 @@ export const CONFIG_MIGRATIONS: readonly ConfigMigration[] = [
   { id: 6, store: "config", name: "sideworkers' default VM size is dropped: bots size each one", change: (doc) => { for (const house of houseNames(doc)) doc.deleteIn(["houses", house, "sideworkerLimits"]); } },
   { id: 7, store: "config", name: "inboxes become a workspace feature, on where a workspace has inboxes", change: migrateInboxesFeature },
   { id: 8, store: "config", name: "the browser, media and dev capabilities say where their install scripts download from", change: migrateInstallHosts },
+  { id: 9, store: "config", name: "the browser capability downloads Chromium from Google's storage too", change: migrateBrowserStorage },
 ];
 
 /** The houses the config names. */
@@ -185,6 +186,25 @@ export function migrateInstallHosts(doc: Document): void {
       if (!isMap(item) || item.has("installHosts")) continue;
       const template = CAPABILITY_TEMPLATES.find(each => each.name === item.get("name") && each.network.any);
       if (template?.installHosts?.length && item.get("install") === template.install) item.set("installHosts", doc.createNode(template.installHosts.map(formatAllowEntry)));
+    }
+  }
+}
+
+/**
+ * Playwright's CDN sends Chrome for Testing downloads on to Google's storage, which migration 8's hosts left out, so a
+ * scout limited to its own hosts could not install the browser. A browser capability as it came, with those hosts as
+ * migration 8 wrote them, gets the new list; one the owner changed stays as it is.
+ */
+export function migrateBrowserStorage(doc: Document): void {
+  const template = CAPABILITY_TEMPLATES.find(each => each.name === "browser")!;
+  for (const house of houseNames(doc)) {
+    const capabilities = doc.getIn(["houses", house, "capabilities"]);
+    if (!isSeq(capabilities)) continue;
+    for (const item of capabilities.items) {
+      if (!isMap(item) || item.get("name") !== "browser" || item.get("install") !== template.install) continue;
+      const hosts = item.get("installHosts");
+      const listed = isSeq(hosts) ? hosts.items.map(entry => String(isScalar(entry) ? entry.value : entry)) : undefined;
+      if (JSON.stringify(listed) === JSON.stringify(LEGACY_BROWSER_INSTALL_HOSTS)) item.set("installHosts", doc.createNode(template.installHosts!.map(formatAllowEntry)));
     }
   }
 }
