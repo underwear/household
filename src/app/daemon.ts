@@ -688,6 +688,13 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   config.resourceAllocations = house => [...sideworkers.allocations(house), ...scouts.allocations(house), ...pets.resourceAllocations(house)];
   /** `loaded`: the config at the start. Resolves to the channels that could not open, one line each. */
+  /** What inboxes queued for a bot that has left them, or that are paused or gone, is not to come any more. */
+  const withdrawInboxEvents = (houses: Household["houses"]) => {
+    for (const house of houses) for (const pet of house.pets) {
+      const withdrawn = delivery.withdraw(house.name, pet.name, (message) => message.origin === "inbox" && !inboxStillFor(house, pet.name, message.ref));
+      if (withdrawn) events.info(`bot ${house.name}/${pet.name}: ${withdrawn} queued inbox event(s) withdrawn: no longer for it`);
+    }
+  };
   const reload = (loaded?: Household) =>
     enqueue(async () => {
       const configured = loaded ?? (await config.load());
@@ -708,6 +715,10 @@ export async function startDaemon(deps: DaemonDeps) {
       const { houses } = household;
       const wanted = placePets(agents, household); // before any docker work: an unknown agent or key changes nothing
       assertOwners(houses); // nor an owner id typed wrong
+      // Inboxes first: an inbox left, paused or removed checks and queues nothing more while the rest of the reload
+      // (VMs, channels) takes its time, and what it queued for a bot is withdrawn now (and once more at the end).
+      houseInboxes.setHouses(houses);
+      withdrawInboxEvents(houses);
       for (const pet of wanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
       // A pet gone from the config keeps no grant: the network applied next has none of its.
       networkRequests.setPets(wanted);
@@ -748,11 +759,7 @@ export async function startDaemon(deps: DaemonDeps) {
         if (!delivery.isSuspended(pet.house, pet.pet) || ready.some((start) => start.house === pet.house && start.pet === pet.pet && start.ready)) delivery.resume(pet.house, pet.pet);
       }
       houseInboxes.setHouses(houses);
-      // What inboxes queued for a bot that has left them, or that are paused or gone, is not to come any more.
-      for (const house of houses) for (const pet of house.pets) {
-        const withdrawn = delivery.withdraw(house.name, pet.name, (message) => message.origin === "inbox" && !inboxStillFor(house, pet.name, message.ref));
-        if (withdrawn) events.info(`bot ${house.name}/${pet.name}: ${withdrawn} queued inbox event(s) withdrawn: no longer for it`);
-      }
+      withdrawInboxEvents(houses);
       return warnings;
     });
   /** A reload asked for (CLI, web UI): one that fails is logged. */

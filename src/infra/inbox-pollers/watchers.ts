@@ -57,6 +57,9 @@ export async function pollHealth(source: Source<"health">, cursor: string | unde
 const list = (value: unknown): any[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const textOf = (value: any): string => typeof value === "string" || typeof value === "number" ? String(value) : value && typeof value === "object" ? Object.entries(value).filter(([k]) => !k.startsWith("@_")).map(([, v]) => list(v).map(textOf).join(" ")).join(" ") : "";
 const plain = (value: any) => textOf(value).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+/** A feed cursor's version: 2 marks every entry of the feed seen on its first check. */
+const CURSOR_VERSION = 2;
+
 export async function pollFeed(source: Source<"rss">, cursor: string | undefined, initial: Initial, signal: AbortSignal): Promise<PollResult> {
   const response = await fetch(source.url, { headers: source.headers, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]) });
   if (!response.ok) { await response.body?.cancel(); throw new InboxPollError(`Source returned HTTP ${response.status}`); }
@@ -67,8 +70,12 @@ export async function pollFeed(source: Source<"rss">, cursor: string | undefined
   if (!atom && !parsed.rss?.channel && !parsed.RDF) throw new InboxPollError("Expected an RSS or Atom feed");
   const entries = list(atom ? parsed.feed.entry : parsed.rss?.channel?.item ?? parsed.RDF?.item);
   if (entries.length > 5000) throw new InboxPollError("Feed exceeds 5,000 entries");
-  const previous = cursor ? JSON.parse(cursor) as { seen: string[] } : { seen: [] };
+  const previous = cursor ? JSON.parse(cursor) as { v?: number; seen: string[] } : { seen: [] };
   const seen = new Set(previous.seen);
+  // A cursor of an earlier Household (no `v`) may hold a feed's archive unseen, which it brought 50 a check: it is
+  // taken as a first check again, quietly (`new`): the archive is marked seen and nothing more of it comes.
+  const baseline = !cursor || previous.v !== CURSOR_VERSION;
+  const ids: string[] = [];
   // Entries not seen yet, in feed order, with when they were published (NaN when the feed does not say).
   const fresh: { item: InboxItem; at: number; order: number }[] = [];
   for (const [order, entry] of entries.entries()) {
@@ -78,6 +85,7 @@ export async function pollFeed(source: Source<"rss">, cursor: string | undefined
     let url: string | undefined;
     try { const u = new URL(rawLink, source.url); if (rawLink && ["http:", "https:"].includes(u.protocol) && !u.username && !u.password) { u.hash = ""; if (u.href.length <= 2048) url = u.href; } } catch {}
     const id = digest(textOf(entry.id ?? entry.guid) || url || [title, body, textOf(entry.published ?? entry.pubDate)]);
+    ids.push(id);
     if (seen.has(id)) continue;
     const at = Date.parse(textOf(entry.published ?? entry.pubDate ?? entry.updated));
     fresh.push({ order, at, item: { id, title, text: body, metadata: { feedUrl: source.url, entryId: textOf(entry.id ?? entry.guid).slice(0,512), author: plain(entry.author ?? entry.creator).slice(0,500), categories: list(entry.category).slice(0,20).map(c => (typeof c === "object" && c ? c["@_term"] ?? plain(c) : plain(c)).slice(0,100)), format: atom ? "atom" : "rss" }, ...(url ? { url } : {}), ...(Number.isFinite(at) ? { occurredAt: new Date(at).toISOString() } : {}) } });
@@ -88,13 +96,21 @@ export async function pollFeed(source: Source<"rss">, cursor: string | undefined
   const newestFirst = (a: typeof fresh[number], b: typeof fresh[number]) => (Number.isFinite(b.at) ? b.at : -Infinity) - (Number.isFinite(a.at) ? a.at : -Infinity) || a.order - b.order;
   const oldestFirst = (a: typeof fresh[number], b: typeof fresh[number]) => newestFirst(b, a);
   let taken: typeof fresh;
-  if (!cursor) {
+  // Nothing of a long feed recognised: its ids change on every fetch (or it was replaced whole). Taken as a first
+  // check, quietly, rather than streamed 50 a check for good.
+  const unrecognised = !baseline && entries.length > 50 && fresh.length === entries.length;
+  if (baseline || unrecognised) {
     for (const entry of fresh) seen.add(entry.item.id);
-    taken = initial === "new" ? [] : [...fresh].sort(newestFirst).slice(0, 50).sort(oldestFirst);
+    taken = !cursor && initial === "latest" ? [...fresh].sort(newestFirst).slice(0, 50).sort(oldestFirst) : [];
   } else {
     taken = [...fresh].sort(oldestFirst).slice(0, 50);
     for (const entry of taken) seen.add(entry.item.id);
   }
   const items = taken.map(entry => entry.item);
-  return { items, cursor: JSON.stringify({ seen: [...seen].slice(-5000) }) };
+  // Kept: every id still in the feed (at most 5,000), then as many of the ones gone from it as fit. Dropping the
+  // oldest ones first would forget what a sliding feed still shows and bring it again.
+  const inFeed = new Set(ids);
+  const kept = [...seen].filter(id => inFeed.has(id));
+  const gone = [...seen].filter(id => !inFeed.has(id)).slice(-Math.max(0, 5000 - kept.length));
+  return { items, cursor: JSON.stringify({ v: CURSOR_VERSION, seen: [...gone, ...kept] }) };
 }

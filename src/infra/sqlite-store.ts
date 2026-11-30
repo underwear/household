@@ -213,7 +213,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, ChatRecords, Ch
 
   rejectedAfter(house: string, pet: string, after: number): number[] {
     return this.db
-      .query<{ id: number }, [string, string, number]>("SELECT id FROM messages WHERE house = ? AND pet = ? AND status = 'rejected' AND id > ? ORDER BY id")
+      .query<{ id: number }, [string, string, number]>("SELECT id FROM messages WHERE house = ? AND pet = ? AND status = 'rejected' AND origin != 'inbox' AND id > ? ORDER BY id")
       .all(house, pet, after)
       .map(({ id }) => id);
   }

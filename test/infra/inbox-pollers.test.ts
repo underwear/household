@@ -165,3 +165,34 @@ test("silent mode requires subscribers and watch configuration is bounded", () =
   expect(houseInboxSchema.safeParse({...base, delivery: "silent", pets: ["alice"]}).success).toBe(true);
   for (const pointers of [["price"], ["/bad~2escape"], ["/x", "/x"]]) expect(houseInboxSchema.safeParse({...base, source: {...base.source, pointers}}).success).toBe(false);
 });
+
+test("a feed's archive never pours in: an earlier cursor, ids that change on every fetch, or a feed past the memory of what was seen", async () => {
+  const items = (from: number, count: number, prefix = "e") => Array.from({ length: count }, (_, i) => `<item><guid>${prefix}${from + i}</guid><title>T${from + i}</title></item>`).join("");
+  let xml = `<rss version="2.0"><channel><title>Feed</title>${items(0, 300)}</channel></rss>`;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(xml) });
+  const source = { kind: "rss" as const, url: `http://127.0.0.1:${server.port}/feed`, headers: {} };
+  const poll = (cursor?: string, initial: "new" | "latest" = "new") => pollInbox(source, cursor, initial, new AbortController().signal);
+  try {
+    // A cursor an earlier Household wrote (no version): taken as a first check again, quietly.
+    const legacy = await poll(JSON.stringify({ seen: [] }), "latest");
+    expect(legacy.items).toHaveLength(0);
+    expect((await poll(legacy.cursor)).items).toHaveLength(0);
+    // Every id new on every fetch: nothing recognised of a long feed is not 300 new entries, 50 a check.
+    xml = `<rss version="2.0"><channel><title>Feed</title>${items(0, 300, "regenerated-")}</channel></rss>`;
+    const regenerated = await poll(legacy.cursor);
+    expect(regenerated.items).toHaveLength(0);
+    expect((await poll(regenerated.cursor)).items).toHaveLength(0);
+    // A sliding feed of 3,000: 3,000 new entries over time, 50 at a check, and never one of the old ones again.
+    xml = `<rss version="2.0"><channel><title>Feed</title>${items(0, 3000)}</channel></rss>`;
+    let cursor = (await poll()).cursor;
+    const delivered: string[] = [];
+    for (let round = 1; round <= 60; round++) {
+      xml = `<rss version="2.0"><channel><title>Feed</title>${Array.from({ length: round * 50 }, (_, i) => `<item><guid>n${i}</guid><title>N${i}</title></item>`).join("")}${items(0, Math.max(0, 3000 - round * 50))}</channel></rss>`;
+      const result = await poll(cursor);
+      delivered.push(...result.items.map(item => item.title));
+      cursor = result.cursor;
+    }
+    expect(delivered.filter(title => title.startsWith("T"))).toEqual([]);
+    expect(delivered).toHaveLength(3000);
+  } finally { server.stop(true); }
+});

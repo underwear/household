@@ -28,4 +28,6 @@ test("an inbox's queued event is still for a bot only while the inbox runs with 
   expect(inboxStillFor(house({}, { inboxes: false }), "zd", ref)).toBe(false); // the feature off
   expect(inboxStillFor(house({ pets: [] }), "zd", "something-else")).toBe(true); // not an inbox's to judge
   expect(inboxStillFor(house({ pets: [] }), "zd", undefined)).toBe(true);
+  expect(inboxStillFor(house({ pets: [] }), "zd", "house-inbox:cve:poller-status:1f2e:failed:zd")).toBe(false); // a poller's own notice
+  expect(inboxStillFor(house(), "zd", "house-inbox:cve:poller-status:1f2e:failed:zd")).toBe(true);
 });

@@ -119,8 +119,9 @@ export const inboxHistoryQuery = z.strictObject({
  * or removed is not to come; a message of another shape is not an inbox's to judge.
  */
 export function inboxStillFor(house: Pick<House, "inboxes" | "features">, pet: string, ref: string | undefined): boolean {
+  // `<event>` may hold colons itself (a poller's own notices: `poller-status:<id>:failed`).
   const parts = ref?.split(":");
-  if (!parts || parts.length !== 4 || parts[0] !== "house-inbox" || parts[3] !== pet) return true;
+  if (!parts || parts.length < 4 || parts[0] !== "house-inbox" || parts.at(-1) !== pet) return true;
   const inbox = (house.inboxes ?? []).find(each => each.name === parts[1]);
   return houseFeatures(house).inboxes && !!inbox?.enabled && inbox.pets.includes(pet) && !inbox.quiet?.includes(pet);
 }

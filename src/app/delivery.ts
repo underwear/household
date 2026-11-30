@@ -248,6 +248,8 @@ export class Delivery {
     if (!box) return 0;
     const taken = box.inbox.withdraw(match);
     for (const message of taken) this.mark(message, "rejected");
+    // What waited behind them may go now.
+    if (taken.length) void this.flush(house, pet);
     return taken.length;
   }
 
