@@ -240,6 +240,18 @@ export class Delivery {
   }
 
   /**
+   * Messages still waiting for the pet that are no longer for it (an inbox it left, paused or removed): taken out of
+   * its queue and kept as `rejected`, never given to it. Those handed out already stay as they are. How many.
+   */
+  withdraw(house: string, pet: string, match: (message: Message) => boolean): number {
+    const box = this.boxes.get(key(house, pet));
+    if (!box) return 0;
+    const taken = box.inbox.withdraw(match);
+    for (const message of taken) this.mark(message, "rejected");
+    return taken.length;
+  }
+
+  /**
    * A message the security system refused: kept as `rejected`, never given to the pet. It ends the pet's batch
    * (whatever its place): what waits goes now, joined by nothing after it. False for a repeat (a channel replaying), which is dropped.
    */

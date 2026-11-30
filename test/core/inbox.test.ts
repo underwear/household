@@ -184,3 +184,19 @@ test("polled events wait until idle and do not interrupt the current task", () =
   inbox.observe({ kind: "turn-finished", text: "done" });
   expect(inbox.next(10).messages).toHaveLength(1);
 });
+
+test("withdraw takes the messages it picks out of the queue, never one handed out, and keeps the batch boundaries", () => {
+  const inbox = new PetInbox();
+  const event = (id: number, ref: string): Message => ({ id, text: `event ${id}`, status: "received", origin: "inbox", ref: ref as Message["ref"] });
+  inbox.push(message(1, "first"));
+  inbox.push(event(2, "house-inbox:cve:a:zd"));
+  inbox.push(event(3, "house-inbox:cve:b:zd"));
+  inbox.close(); // a boundary after 3
+  inbox.push(message(4, "after"));
+  inbox.delivered(1); // message 1 is handed out
+  expect(inbox.withdraw(m => m.origin === "inbox").map(m => m.id)).toEqual([2, 3]);
+  expect(inbox.size).toBe(1);
+  expect(inbox.next(10).messages.map(m => m.id)).toEqual([4]);
+  expect(inbox.withdraw(() => true).map(m => m.id)).toEqual([4]);
+  expect(inbox.size).toBe(0);
+});

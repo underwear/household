@@ -1985,3 +1985,19 @@ test("failed startup keeps follow-ups durable; restored startup task stays first
     expect(third.sent[1]!.text).toContain("kept follow-up");
   } finally { third.delivery.stop(); store.close(); }
 });
+
+test("withdraw takes inbox events still queued out of the pet's queue, kept as rejected; what was handed out stays", async () => {
+  const { delivery, sent, store } = setup();
+  await delivery.suspend("work", "sibling");
+  for (const [text, ref] of [["owner's", "m1"], ["cve 1", "house-inbox:cve:a:sibling"], ["cve 2", "house-inbox:cve:b:sibling"]] as const)
+    delivery.send("work", "sibling", { text, origin: ref.startsWith("house-inbox") ? "inbox" : "cli", ref: ref as MessageRef });
+  expect(delivery.withdraw("work", "sibling", (message) => message.origin === "inbox")).toBe(2);
+  expect(delivery.withdraw("work", "nobody", () => true)).toBe(0);
+  expect(store.byRef("work", "house-inbox:cve:a:sibling" as MessageRef)?.status).toBe("rejected");
+  delivery.resume("work", "sibling");
+  await waitFor(() => sent.length === 1);
+  await Bun.sleep(20);
+  expect(sent.map((one) => one.text).join("\n")).toContain("owner's");
+  expect(sent.map((one) => one.text).join("\n")).not.toContain("cve");
+  delivery.stop();
+});

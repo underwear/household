@@ -207,6 +207,14 @@ test("real Web API client talks HTTP, token checks sanitize errors, rate limits 
   } finally { server.stop(true); }
 });
 
+test("an inbox's event in Slack: its inbox on top, its title linked, its text quoted and cut to length", async () => {
+  const s = setup();
+  await s.channel.inboxPost!(inbox, { inbox: "cve.now <feed>", title: "CVE | 1", text: "Line one\n<!here> two", url: "https://cve.now/x?a=1&b=2" });
+  expect(s.calls.at(-1)?.params.text).toBe("📥 *cve.now &lt;feed&gt;*\n*<https://cve.now/x?a=1&amp;b=2|CVE ¦ 1>*\n> Line one\n> &lt;!here&gt; two");
+  await s.channel.inboxPost!(inbox, { inbox: "feed", title: "Odd link", text: "", url: "https://example.com/a|b" });
+  expect(s.calls.at(-1)?.params.text).toBe("📥 *feed*\n*Odd link*");
+});
+
 test("Household HTML retains emphasis, quotes, code and safe links in Slack", async () => {
   const { slackHtml } = await import("../../src/channel-adapters/slack/html");
   expect(slackHtml('<b>Launch scout</b>\n\nTask:\n<blockquote>First line\n&lt;!here&gt; &amp; &#128062;</blockquote>\n\nKey: <code>API_KEY</code>\n<i>Optional</i> <s>old</s>')).toBe('*Launch scout*\n\nTask:\n> First line\n> &lt;!here&gt; &amp; 🐾\n\nKey: `API_KEY`\n_Optional_ ~old~');

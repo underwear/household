@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { House } from "./household";
+import { houseFeatures } from "./house-features";
 
 /** Poller credentials belong to the host config, never to a pet's environment. */
 const endpoint = z.string().trim().max(2048).refine(value => {
@@ -111,3 +112,15 @@ export const inboxHistoryQuery = z.strictObject({
   limit: z.number().int().min(1).max(50).default(10),
   query: z.string().trim().min(1).max(200).optional(),
 }).refine(v => !v.since || !v.until || Date.parse(v.since) < Date.parse(v.until), "since must be before until");
+
+/**
+ * Whether a message an inbox queued for `pet` (its ref `house-inbox:<inbox>:<event>:<pet>`) is still for it: the
+ * workspace has inboxes on, and the inbox is there, running, with the pet subscribed and not quiet. One it left, paused
+ * or removed is not to come; a message of another shape is not an inbox's to judge.
+ */
+export function inboxStillFor(house: Pick<House, "inboxes" | "features">, pet: string, ref: string | undefined): boolean {
+  const parts = ref?.split(":");
+  if (!parts || parts.length !== 4 || parts[0] !== "house-inbox" || parts[3] !== pet) return true;
+  const inbox = (house.inboxes ?? []).find(each => each.name === parts[1]);
+  return houseFeatures(house).inboxes && !!inbox?.enabled && inbox.pets.includes(pet) && !inbox.quiet?.includes(pet);
+}

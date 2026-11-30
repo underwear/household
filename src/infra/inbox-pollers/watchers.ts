@@ -69,8 +69,9 @@ export async function pollFeed(source: Source<"rss">, cursor: string | undefined
   if (entries.length > 5000) throw new InboxPollError("Feed exceeds 5,000 entries");
   const previous = cursor ? JSON.parse(cursor) as { seen: string[] } : { seen: [] };
   const seen = new Set(previous.seen);
-  const items: InboxItem[] = [];
-  for (const entry of entries) {
+  // Entries not seen yet, in feed order, with when they were published (NaN when the feed does not say).
+  const fresh: { item: InboxItem; at: number; order: number }[] = [];
+  for (const [order, entry] of entries.entries()) {
     const title = plain(entry.title).slice(0, 300) || "Feed entry";
     const body = plain(entry.summary ?? entry.description ?? entry.encoded ?? entry.content).slice(0, 16000);
     const rawLink = atom ? list(entry.link).find(l => !l["@_rel"] || l["@_rel"] === "alternate")?.["@_href"] : textOf(entry.link);
@@ -78,12 +79,22 @@ export async function pollFeed(source: Source<"rss">, cursor: string | undefined
     try { const u = new URL(rawLink, source.url); if (rawLink && ["http:", "https:"].includes(u.protocol) && !u.username && !u.password) { u.hash = ""; if (u.href.length <= 2048) url = u.href; } } catch {}
     const id = digest(textOf(entry.id ?? entry.guid) || url || [title, body, textOf(entry.published ?? entry.pubDate)]);
     if (seen.has(id)) continue;
-    if (cursor || initial === "latest") {
-      if (items.length === 50) continue; // Leave overflow unseen for subsequent polls.
-      const date = Date.parse(textOf(entry.published ?? entry.pubDate ?? entry.updated));
-      items.push({ id, title, text: body, metadata: { feedUrl: source.url, entryId: textOf(entry.id ?? entry.guid).slice(0,512), author: plain(entry.author ?? entry.creator).slice(0,500), categories: list(entry.category).slice(0,20).map(c => (typeof c === "object" && c ? c["@_term"] ?? plain(c) : plain(c)).slice(0,100)), format: atom ? "atom" : "rss" }, ...(url ? { url } : {}), ...(Number.isFinite(date) ? { occurredAt: new Date(date).toISOString() } : {}) });
-    }
-    seen.add(id);
+    const at = Date.parse(textOf(entry.published ?? entry.pubDate ?? entry.updated));
+    fresh.push({ order, at, item: { id, title, text: body, metadata: { feedUrl: source.url, entryId: textOf(entry.id ?? entry.guid).slice(0,512), author: plain(entry.author ?? entry.creator).slice(0,500), categories: list(entry.category).slice(0,20).map(c => (typeof c === "object" && c ? c["@_term"] ?? plain(c) : plain(c)).slice(0,100)), format: atom ? "atom" : "rss" }, ...(url ? { url } : {}), ...(Number.isFinite(at) ? { occurredAt: new Date(at).toISOString() } : {}) } });
   }
+  // The first check takes the feed as it is: everything in it is seen from now on, and only its newest entries come
+  // (`latest`: up to 50) or none (`new`). After that, entries new since the last check come oldest first, at most 50
+  // a check; the rest stay unseen for the next one, so a burst arrives whole and in order.
+  const newestFirst = (a: typeof fresh[number], b: typeof fresh[number]) => (Number.isFinite(b.at) ? b.at : -Infinity) - (Number.isFinite(a.at) ? a.at : -Infinity) || a.order - b.order;
+  const oldestFirst = (a: typeof fresh[number], b: typeof fresh[number]) => newestFirst(b, a);
+  let taken: typeof fresh;
+  if (!cursor) {
+    for (const entry of fresh) seen.add(entry.item.id);
+    taken = initial === "new" ? [] : [...fresh].sort(newestFirst).slice(0, 50).sort(oldestFirst);
+  } else {
+    taken = [...fresh].sort(oldestFirst).slice(0, 50);
+    for (const entry of taken) seen.add(entry.item.id);
+  }
+  const items = taken.map(entry => entry.item);
   return { items, cursor: JSON.stringify({ seen: [...seen].slice(-5000) }) };
 }

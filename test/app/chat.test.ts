@@ -1968,6 +1968,20 @@ test("inbox events post once in their explicit channel and give each pet untrust
   await chat.stop();
 });
 
+test("an inbox event posts as its channel shows such (inboxPost), with its inbox, title, text and address; once", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work([DM])]);
+  const posts: unknown[] = [];
+  Object.assign(opened[0]!, { inboxPost: async (_place: Place, post: unknown) => { posts.push(post); return ["post-inbox"]; } });
+  const inbox = { name: "cve", title: "cve.now feed", enabled: true, initial: "latest" as const, delivery: "announce" as const, intervalSeconds: 300, channel: DM.chat, pets: [], quiet: [], source: { kind: "rss" as const, url: "https://cve.now/feed", headers: {} } };
+  const item = { id: "e1", title: "CVE-2026-1", text: "A kernel flaw", url: "https://cve.now/CVE-2026-1" };
+  await chat.postInbox("work", inbox, item);
+  await chat.postInbox("work", inbox, item);
+  expect(posts).toEqual([{ inbox: "cve.now feed", title: "CVE-2026-1", text: "A kernel flaw", url: "https://cve.now/CVE-2026-1" }]);
+  expect(opened[0]!.calls.some(call => call.includes("CVE-2026-1"))).toBe(false); // no Household notice instead
+  await chat.stop();
+});
+
 test("silent inbox records and queues events without a House channel notice", async () => {
   const { chat, calls, opened, headers, records } = setup();
   await chat.setHouses([work([DM])]);

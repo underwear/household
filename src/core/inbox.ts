@@ -120,6 +120,20 @@ export class PetInbox {
     for (const { id } of this.waiting.splice(0, count)) { this.closed.delete(id); this.catchup.delete(id); }
   }
 
+  /** Takes the waiting messages `match` picks out of the queue (never one handed out already): they are not to come. */
+  withdraw(match: (message: Message) => boolean): Message[] {
+    const taken: Message[] = [];
+    for (let i = this.waiting.length - 1; i >= 0; i--) {
+      if (!match(this.waiting[i]!)) continue;
+      const [message] = this.waiting.splice(i, 1);
+      // A boundary after it stays a boundary after the one before it.
+      if (this.closed.delete(message!.id) && i > 0) this.closed.add(this.waiting[i - 1]!.id);
+      this.catchup.delete(message!.id);
+      taken.unshift(message!);
+    }
+    return taken;
+  }
+
   /** Changes the text of a message still waiting; false when it is not waiting (any more). */
   replace(id: number, text: string): boolean {
     const message = this.waiting.find((waiting) => waiting.id === id);

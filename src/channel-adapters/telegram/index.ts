@@ -2,7 +2,7 @@ import { widgetTools } from "./widgets";
 import { randomUUID } from "node:crypto";
 import { topicPlaceKey } from "../../core/channels";
 import type { Attachment, OutgoingAttachment } from "../../core/attachment";
-import { DownloadRefused, RateLimited, StatusGone, type Channel, type Choices, type LinkButton, type InboundMessage, type MessageRef, type Place, type PostRef, type SenderRef, type StatusView } from "../../core/channel";
+import { DownloadRefused, inboxPostText, RateLimited, StatusGone, type Channel, type InboxPost, type Choices, type LinkButton, type InboundMessage, type MessageRef, type Place, type PostRef, type SenderRef, type StatusView } from "../../core/channel";
 import { TelegramError } from "./bot-api";
 import { pause, type BotChat, type TelegramBot } from "./bot";
 import { isTelegramId } from "./kind";
@@ -326,6 +326,15 @@ export class TelegramChannel implements Channel, BotChat {
       ...NO_PREVIEW,
     });
     return [postRef(this.prefix, sent.message_id)];
+  }
+
+  /** 📥 its inbox, its title (a link to it), its text in a quotation that folds when long; no link preview. */
+  inboxPost(place: Place, post: InboxPost): Promise<PostRef[]> {
+    const escape = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const title = post.url ? `<a href="${escape(post.url)}">${escape(post.title)}</a>` : escape(post.title);
+    const text = inboxPostText(post.text);
+    const pieces = splitFormatted(telegramHtml(`📥 <b>${escape(post.inbox)}</b>\n<b>${title}</b>${text ? `\n<blockquote expandable>${escape(text)}</blockquote>` : ""}`), MAX_TEXT);
+    return this.send(place, pieces.map(piece => piece.text), { pieceEntities: pieces.map(piece => piece.entities), quiet: true });
   }
 
   notice(place: Place, text: string, choices?: Choices, format: "plain" | "html" = "plain"): Promise<PostRef[]> {

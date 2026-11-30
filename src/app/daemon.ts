@@ -33,6 +33,7 @@ import { scoutsBlock, scoutInstallHosts, scoutNetwork } from "../core/scouts";
 import { scoutRoutes } from "./scout-routes";
 import { scoutSubjects } from "./agents";
 import { houseFeatures } from "../core/house-features";
+import { inboxStillFor } from "../core/house-inboxes";
 import { writeFile } from "node:fs/promises";
 import { Previews, previewTools } from "./previews";
 import { PreviewGateway } from "../infra/preview-gateway";
@@ -747,6 +748,11 @@ export async function startDaemon(deps: DaemonDeps) {
         if (!delivery.isSuspended(pet.house, pet.pet) || ready.some((start) => start.house === pet.house && start.pet === pet.pet && start.ready)) delivery.resume(pet.house, pet.pet);
       }
       houseInboxes.setHouses(houses);
+      // What inboxes queued for a bot that has left them, or that are paused or gone, is not to come any more.
+      for (const house of houses) for (const pet of house.pets) {
+        const withdrawn = delivery.withdraw(house.name, pet.name, (message) => message.origin === "inbox" && !inboxStillFor(house, pet.name, message.ref));
+        if (withdrawn) events.info(`bot ${house.name}/${pet.name}: ${withdrawn} queued inbox event(s) withdrawn: no longer for it`);
+      }
       return warnings;
     });
   /** A reload asked for (CLI, web UI): one that fails is logged. */

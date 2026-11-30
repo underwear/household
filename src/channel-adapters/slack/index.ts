@@ -1,6 +1,6 @@
 import { slackHtml } from "./html";
 import type { Attachment, OutgoingAttachment } from "../../core/attachment";
-import { DownloadRefused, RateLimited, type Channel, type Choices, type InboundMessage, type LinkButton, type MessageRef, type Place, type PostRef, type SenderRef, type StatusView } from "../../core/channel";
+import { DownloadRefused, inboxPostText, RateLimited, type Channel, type InboxPost, type Choices, type InboundMessage, type LinkButton, type MessageRef, type Place, type PostRef, type SenderRef, type StatusView } from "../../core/channel";
 import { SlackBot, type SlackState } from "./bot";
 import { SlackError, statusCall } from "./api";
 import { isSlackChat, isSlackOwner } from "./kind";
@@ -141,6 +141,12 @@ export class SlackChannel implements Channel {
   }
   async notice(place: Place, text: string, choices?: Choices, format?: "plain" | "html"): Promise<PostRef[]> {
     return this.send(place, `🏠 *Household*\n${slackCommands(format === "html" ? slackHtml(text) : escapeSlack(text))}`, choices, true);
+  }
+  /** 📥 its inbox, its title (a link to it), its text quoted. */
+  async inboxPost(place: Place, post: InboxPost): Promise<PostRef[]> {
+    const title = post.url && !/[<>|\s]/.test(post.url) ? `<${post.url.replace(/&/g, "&amp;")}|${escapeSlack(post.title).replace(/\|/g, "¦")}>` : escapeSlack(post.title);
+    const text = inboxPostText(post.text);
+    return this.send(place, `📥 *${escapeSlack(post.inbox)}*\n*${title}*${text ? `\n${escapeSlack(text).split("\n").map(line => `> ${line}`).join("\n")}` : ""}`, undefined, true);
   }
   async quote(place: Place, heading: string, body: string): Promise<PostRef[]> {
     return this.send(place, `🏠 *Household* · ${escapeSlack(heading)}\n${escapeSlack(body).split("\n").map(line => `> ${line}`).join("\n")}`, undefined, true);

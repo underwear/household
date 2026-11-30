@@ -1424,6 +1424,26 @@ test("a group without topics: one conversation, no topic operations, no rich rep
   expect(api.calls.every(call => call.params.message_thread_id === undefined)).toBe(true);
 });
 
+test("an inbox's event: its inbox on top, its title linked, its text in a folding quotation cut to length, no preview", async () => {
+  const { api, open } = setup();
+  const channel = open();
+  await channel.inboxPost(inbox, { inbox: "cve.now <feed>", title: "CVE-2026-1 & co", text: "A flaw in the kernel.", url: "https://cve.now/CVE-2026-1?a=1&b=2" });
+  const sent = api.sent("sendMessage").at(-1)!;
+  expect(sent.text).toBe("📥 cve.now <feed>\nCVE-2026-1 & co\nA flaw in the kernel.");
+  expect(sent.entities).toEqual(expect.arrayContaining([
+    { type: "bold", offset: 3, length: "cve.now <feed>".length },
+    expect.objectContaining({ type: "text_link", url: "https://cve.now/CVE-2026-1?a=1&b=2" }),
+    { type: "expandable_blockquote", offset: sent.text.indexOf("A flaw"), length: "A flaw in the kernel.".length },
+  ]));
+  expect(sent.link_preview_options).toEqual({ is_disabled: true });
+  await channel.inboxPost(inbox, { inbox: "feed", title: "Long", text: "x".repeat(5000) });
+  const long = api.sent("sendMessage").at(-1)!;
+  expect(long.text.endsWith("x…")).toBe(true);
+  expect(long.text.length).toBeLessThan(1300);
+  await channel.inboxPost(inbox, { inbox: "feed", title: "Bare", text: "" });
+  expect(api.sent("sendMessage").at(-1)!.text).toBe("📥 feed\nBare");
+});
+
 test("private widgets send state, update only mapped widgets, and route clicks after restart", async () => {
   const { api, open, listen, received, bot } = setup();
   const channel = open();

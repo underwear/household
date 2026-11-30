@@ -25,7 +25,7 @@ Each bot in the inbox's channel is **Receives** or **Silent**, and the inbox can
 
 With posting on, everyone in the channel sees each event, guests included: keep it off for mail and anything private.
 
-On its first check an inbox skips what is already there, unless you ask for up to 50 existing events.
+On its first check an inbox skips what is already there, unless you ask for the newest 50; the rest of the archive never comes. After that each check brings what is new, at most 50 at a time, oldest first. A bot taken off an inbox, or an inbox paused or removed, gets nothing more of it, not even what was already waiting for it; an inbox with no bots still posts in its channel until you pause it.
 
 ## Sources
 

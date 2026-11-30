@@ -166,6 +166,11 @@ export interface Channel {
   /** A heading followed by a native quotation; channels without it use ordinary text. */
   quote?(place: Place, heading: string, body: string): Promise<PostRef[]>;
   /**
+   * An event an inbox brought (a feed entry, a mail, an alert): its inbox named on top, its title (linked when it has
+   * an address), its text quoted. Channels without it post it as a Household notice.
+   */
+  inboxPost?(place: Place, post: InboxPost): Promise<PostRef[]>;
+  /**
    * A notice from Household itself as a reply to a person's message, where that message was written (Telegram: its
    * thread, General or any other topic), for a message that is no place's.
    */
@@ -232,3 +237,17 @@ export interface Channel {
    */
   removePlace?(place: Place): Promise<boolean>;
 }
+
+/** An inbox's event as a channel shows it (`Channel.inboxPost`): from outside, so its text is quoted, never Household's words. */
+export interface InboxPost {
+  /** The inbox's title, as its owner named it. */
+  inbox: string;
+  title: string;
+  text: string;
+  /** An http(s) address of the event, when it has one. */
+  url?: string;
+}
+
+/** How much of an event's text a channel shows: enough to judge it; the bots get all of it. */
+export const INBOX_POST_TEXT_MAX = 1200;
+export const inboxPostText = (text: string) => text.length > INBOX_POST_TEXT_MAX ? `${text.slice(0, INBOX_POST_TEXT_MAX).trimEnd()}…` : text;

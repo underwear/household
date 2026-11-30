@@ -321,7 +321,10 @@ export class Chat {
 
 ${item.text}${item.url ? "\n\n" + item.url : ""}`;
     const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    const refs = inbox.delivery === "silent" ? [] : await spot.channel.notice(place, `<b>${escape(inbox.title)} · ${escape(item.title)}</b>
+    // From outside: its inbox on top and its text quoted, as a channel shows such (`inboxPost`); else Household's notice.
+    const refs = inbox.delivery === "silent" ? [] : spot.channel.inboxPost
+      ? await spot.channel.inboxPost(place, { inbox: inbox.title, title: item.title, text: item.text, ...(item.url ? { url: item.url } : {}) })
+      : await spot.channel.notice(place, `<b>${escape(inbox.title)} · ${escape(item.title)}</b>
 
 ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "html");
     this.records.remember(house, { refs: [...refs, ref], place: place.id, pet: inbox.pets[0] ?? "", journals: [...inbox.pets], sender: { kind: "household" }, text, excerpt: headAndTail(text), relayed: true });

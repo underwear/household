@@ -129,7 +129,7 @@ test("health checks debounce failure, emit recovery once, and distinguish parent
   } finally { server.stop(true); }
 });
 
-test("RSS/Atom baseline consumes the whole feed; imports drain batches; namespaces, CDATA and links work", async () => {
+test("RSS/Atom baseline consumes the whole feed; latest brings its newest 50 once; a burst arrives whole, oldest first; namespaces, CDATA and links work", async () => {
   let xml = '<rss version="2.0"><channel><title>Feed</title>' + Array.from({length: 120}, (_,i) => `<item><guid>${i}</guid><title>Entry ${i}</title><description><![CDATA[<b>Hello</b> world]]></description><link>/item/${i}</link></item>`).join("") + '</channel></rss>';
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(xml) });
   const source = { kind: "rss" as const, url: `http://127.0.0.1:${server.port}/feed`, headers: {} };
@@ -137,10 +137,18 @@ test("RSS/Atom baseline consumes the whole feed; imports drain batches; namespac
   try {
     const baseline = await poll(); expect(baseline.items).toHaveLength(0);
     expect((await poll(baseline.cursor)).items).toHaveLength(0);
-    const a = await poll(undefined, "latest"), b = await poll(a.cursor), c = await poll(b.cursor);
-    expect([a.items.length, b.items.length, c.items.length]).toEqual([50,50,20]);
-    expect(a.items[0]!.text).toBe("Hello world");
-    expect(a.items[0]!.url).toBe(`http://127.0.0.1:${server.port}/item/0`);
+    // "Deliver what is there now (up to 50)": the newest 50 (first in the feed when it gives no dates), oldest first,
+    // and nothing more of what was there.
+    const a = await poll(undefined, "latest"), b = await poll(a.cursor);
+    expect([a.items.length, b.items.length]).toEqual([50, 0]);
+    expect(a.items.map(item => item.title)).toEqual(Array.from({ length: 50 }, (_, i) => `Entry ${49 - i}`));
+    expect(a.items.at(-1)!.text).toBe("Hello world");
+    expect(a.items.at(-1)!.url).toBe(`http://127.0.0.1:${server.port}/item/0`);
+    // 120 entries new since the last check: all of them, 50 a check, oldest first.
+    xml = xml.replace("<title>Feed</title>", "<title>Feed</title>" + Array.from({length: 120}, (_,i) => `<item><guid>n${i}</guid><title>New ${i}</title><pubDate>${new Date(Date.UTC(2026, 10, 30, 12, 0, 120 - i)).toUTCString()}</pubDate></item>`).join(""));
+    const n1 = await poll(b.cursor), n2 = await poll(n1.cursor), c = await poll(n2.cursor);
+    expect([n1.items.length, n2.items.length, c.items.length]).toEqual([50, 50, 20]);
+    expect([n1.items[0]!.title, n2.items[0]!.title, c.items.at(-1)!.title]).toEqual(["New 119", "New 69", "New 0"]);
     xml = '<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"><atom:title>Atom</atom:title><atom:entry><atom:id>new</atom:id><atom:title>A &amp; B</atom:title><atom:summary>Summary</atom:summary><atom:link rel="self" href="/api"/><atom:link rel="alternate" href="/article"/><atom:updated>2026-11-09T12:00:00Z</atom:updated></atom:entry></atom:feed>';
     const atom = await poll(c.cursor);
     expect(atom.items[0]!.title).toBe("A & B"); expect(atom.items[0]!.url).toEndWith("/article");
