@@ -716,8 +716,12 @@ export async function startDaemon(deps: DaemonDeps) {
       const wanted = placePets(agents, household); // before any docker work: an unknown agent or key changes nothing
       assertOwners(houses); // nor an owner id typed wrong
       // Inboxes first: an inbox left, paused or removed checks and queues nothing more while the rest of the reload
-      // (VMs, channels) takes its time, and what it queued for a bot is withdrawn now (and once more at the end).
-      houseInboxes.setHouses(houses);
+      // (VMs, channels) takes its time, and what it queued for a bot is withdrawn now (and once more at the end). Only
+      // inboxes already running in the same channel: a new one waits for its channel and bots, at the end.
+      houseInboxes.setHouses(houses.map((house) => {
+        const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
+        return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
+      }));
       withdrawInboxEvents(houses);
       for (const pet of wanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
       // A pet gone from the config keeps no grant: the network applied next has none of its.

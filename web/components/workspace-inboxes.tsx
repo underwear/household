@@ -314,7 +314,7 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
       const warning = await written(api.subscribeInbox(house.name, inbox.name, pet.name, { subscribed, quiet }));
       // The last bot off an inbox that posts in its channel: the posts go on, which unsubscribing does not say by itself.
       const stillPosts = !subscribed && inbox.enabled && inbox.delivery !== "silent" && inbox.pets.every(name => name === pet.name);
-      const done = !subscribed ? `${pet.title} unsubscribed from ${inbox.title}${stillPosts ? ". It still posts every event in its channel: pause it under Inboxes to stop that" : ""}` : quiet ? `${inbox.title} is silent for ${pet.title}` : `${pet.title} gets ${inbox.title}`;
+      const done = !subscribed ? `${pet.title} unsubscribed from ${inbox.title}${stillPosts ? ". It still posts every event in its channel: pause it to stop that" : ""}` : quiet ? `${inbox.title} is silent for ${pet.title}` : `${pet.title} gets ${inbox.title}`;
       notify(warning ?? done, warning !== undefined);
     } catch (e) {
       notify((e as Error).message, true);

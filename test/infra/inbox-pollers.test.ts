@@ -196,3 +196,29 @@ test("a feed's archive never pours in: an earlier cursor, ids that change on eve
     expect(delivered).toHaveLength(3000);
   } finally { server.stop(true); }
 });
+
+test("a healthy inbox loses nothing on upgrade; a feed turned over whole brings what is newer; the cursor stays bounded", async () => {
+  const dated = (from: number, count: number, minute: number) => Array.from({ length: count }, (_, i) => `<item><guid>d${from + i}</guid><title>D${from + i}</title><pubDate>${new Date(Date.UTC(2026, 10, 30, 0, minute + count - i)).toUTCString()}</pubDate></item>`).join("");
+  let xml = `<rss version="2.0"><channel><title>Feed</title>${dated(0, 100, 0)}</channel></rss>`;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(xml) });
+  const source = { kind: "rss" as const, url: `http://127.0.0.1:${server.port}/feed`, headers: {} };
+  const poll = (cursor?: string, initial: "new" | "latest" = "new") => pollInbox(source, cursor, initial, new AbortController().signal);
+  try {
+    // An earlier cursor with no backlog: its few new entries come as on any check.
+    const old = await poll();
+    const legacy = JSON.stringify({ seen: (JSON.parse(old.cursor!) as { seen: string[] }).seen.slice(3) });
+    expect((await poll(legacy)).items.map(item => item.title)).toEqual(["D2", "D1", "D0"]);
+    // The whole window replaced by 100 newer entries between two checks: the newest 50 of them, oldest first.
+    xml = `<rss version="2.0"><channel><title>Feed</title>${dated(1000, 100, 500)}</channel></rss>`;
+    const turned = await poll(old.cursor);
+    expect(turned.items).toHaveLength(50);
+    expect([turned.items[0]!.title, turned.items.at(-1)!.title]).toEqual(["D1049", "D1000"]);
+    expect((await poll(turned.cursor)).items).toHaveLength(0);
+    // A feed of exactly 5,000: what the cursor remembers stays at 5,000 however many leave it.
+    const many = (from: number) => `<rss version="2.0"><channel><title>Feed</title>${Array.from({ length: 5000 }, (_, i) => `<item><guid>m${from + i}</guid><title>M</title></item>`).join("")}</channel></rss>`;
+    xml = many(0);
+    let cursor = (await poll()).cursor;
+    for (const from of [10, 20]) { xml = many(from); cursor = (await poll(cursor)).cursor; }
+    expect((JSON.parse(cursor!) as { seen: string[] }).seen.length).toBeLessThanOrEqual(5000);
+  } finally { server.stop(true); }
+});
