@@ -323,6 +323,19 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
       setBusy(undefined);
     }
   };
+  // Pausing is here too: an inbox flooding a bot is stopped where it is seen; editing and removing stay on its page.
+  const pause = async (inbox: WorkspaceInbox) => {
+    setBusy(inbox.name);
+    try {
+      const warning = await written(api.updateInbox(house.name, { ...inbox, enabled: !inbox.enabled }));
+      notify(warning ?? `${inbox.title} ${inbox.enabled ? "paused: nothing is checked or delivered until it is resumed" : "resumed"}`, warning !== undefined);
+    } catch (e) {
+      notify((e as Error).message, true);
+    } finally {
+      await refresh().catch(() => {});
+      setBusy(undefined);
+    }
+  };
   const inboxesPage = (
     <Link href={workspacePath(house.name, "inboxes")} className="text-link">
       Inboxes
@@ -364,7 +377,7 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
               );
             else if (last) note = "The only subscriber of a bots-only inbox.";
             return (
-              <ListRow key={inbox.name} actions={<SubscriberSwitches name={pet.title} subscribed={subscribed} quiet={inbox.quiet.includes(pet.name)} disabled={busy !== undefined || (!placed && !subscribed)} onChange={(on, quiet) => (on || !last ? void set(inbox, on, quiet) : notify("Switch the inbox to post in its channel, or subscribe another bot first.", true))} />}>
+              <ListRow key={inbox.name} actions={<><button type="button" className="text-btn plain" disabled={busy !== undefined} onClick={() => void pause(inbox)}>{inbox.enabled ? "Pause" : "Resume"}</button><SubscriberSwitches name={pet.title} subscribed={subscribed} quiet={inbox.quiet.includes(pet.name)} disabled={busy !== undefined || (!placed && !subscribed)} onChange={(on, quiet) => (on || !last ? void set(inbox, on, quiet) : notify("Switch the inbox to post in its channel, or subscribe another bot first.", true))} /></>}>
                 <Cell>
                   <SourceMark kind={inbox.source.kind} />
                   <span className="cell-lines">
@@ -376,6 +389,7 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
                       {sourceOf(inbox.source.kind).label} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
                     </span>
                     {note && <span className="hint">{note}</span>}
+                    <Link href={workspacePath(house.name, "inboxes")} className="text-link hint">Edit or remove</Link>
                   </span>
                 </Cell>
               </ListRow>

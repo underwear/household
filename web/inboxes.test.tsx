@@ -43,6 +43,9 @@ test("a bot's Inboxes tab: a Receives and a Silent switch per inbox; a channel i
   expect(sibling.match(/role="switch" aria-checked="true"/g)).toHaveLength(2); // receives Work mail, silently
   expect(sibling).toContain("The only subscriber of a bots-only inbox.");
   expect(sibling).toContain("bots only, replies in DM");
+  // The inbox itself is paused from here too; editing and removing are a link away, on its page.
+  expect(sibling).toContain(">Pause</button>");
+  expect(sibling).toContain('href="/workspaces/work/inboxes" class="text-link hint">Edit or remove</a>');
   const chair = html("chair");
   expect(chair).toContain("Not in Slack");
   expect(chair).not.toContain('aria-checked="true"');
