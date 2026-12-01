@@ -94,7 +94,7 @@ export async function pollFeed(source: Source<"rss">, cursor: string | undefined
     const at = Date.parse(textOf(entry.published ?? entry.pubDate ?? entry.updated));
     if (Number.isFinite(at)) newest = Math.max(newest, at);
     if (seen.has(id)) continue;
-    fresh.push({ order, at, item: { id, title, text: body, metadata: { feedUrl: source.url, entryId: textOf(entry.id ?? entry.guid).slice(0,512), author: plain(entry.author ?? entry.creator).slice(0,500), categories: list(entry.category).slice(0,20).map(c => (typeof c === "object" && c ? c["@_term"] ?? plain(c) : plain(c)).slice(0,100)), format: atom ? "atom" : "rss" }, ...(url ? { url } : {}), ...(Number.isFinite(at) ? { occurredAt: new Date(at).toISOString() } : {}) } });
+    fresh.push({ order, at, item: { id, title, text: body, metadata: { feedUrl: inboxLink(source) ?? "", entryId: textOf(entry.id ?? entry.guid).slice(0,512), author: plain(entry.author ?? entry.creator).slice(0,500), categories: list(entry.category).slice(0,20).map(c => (typeof c === "object" && c ? c["@_term"] ?? plain(c) : plain(c)).slice(0,100)), format: atom ? "atom" : "rss" }, ...(url ? { url } : {}), ...(Number.isFinite(at) ? { occurredAt: new Date(at).toISOString() } : {}) } });
   }
   // The first check takes the feed as it is: everything in it is seen from now on, and only its newest entries come
   // (`latest`: up to 50) or none (`new`). After that, entries new since the last check come oldest first, at most 50

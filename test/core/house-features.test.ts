@@ -36,10 +36,18 @@ test("what an inbox watches, safe to show: host and path, a mailbox's user at it
   const { inboxTarget, inboxLink, defaultInboxTitle } = await import("../../src/core/house-inboxes");
   expect(inboxTarget({ kind: "health", url: "https://user:pw@api.example.com/health?token=t#f" })).toBe("api.example.com/health");
   expect(inboxTarget({ kind: "rss", url: "https://cve.now/" })).toBe("cve.now");
-  expect(inboxTarget({ kind: "imap", host: "imap.example.com", username: "me@example.com" })).toBe("me@example.com@imap.example.com");
+  expect(inboxTarget({ kind: "imap", host: "imap.example.com", username: "me@example.com" })).toBe("me@example.com on imap.example.com");
   expect(inboxTarget({ kind: "telegram-bot", token: "123456:AAHsecret" })).toBe("bot 123456");
   expect(inboxTarget({ kind: "rss", url: "not a url" })).toBeUndefined();
   expect(inboxLink({ url: "https://user:pw@api.example.com/health?token=t#f" })).toBe("https://api.example.com/health");
-  expect(defaultInboxTitle("Health check", { kind: "health", url: "https://api.example.com/health" })).toBe("Health check · api.example.com");
+  expect(defaultInboxTitle("Health check", { kind: "health", url: "https://api.example.com/health" })).toBe("Health check · api.example.com/health");
+  expect(defaultInboxTitle("Health check", { kind: "health", url: `https://api.example.com/${"a/".repeat(60)}` })).toBe("Health check · api.example.com");
+  // A token in the path is masked everywhere it is shown, and the link goes to the site only.
+  for (const url of ["https://api.telegram.org/bot123456:AAHsecretsecret/getUpdates", "https://discord.com/api/webhooks/123/AbCdEfGhIjKlMnOpQrStUvWxYz012345", "https://hc-ping.com/0b3f2c7e-1a2b-4c3d-9e8f-0123456789ab"]) {
+    expect(inboxTarget({ kind: "health", url })).toContain("…");
+    expect(`${inboxTarget({ kind: "health", url })} ${inboxLink({ url })} ${defaultInboxTitle("Health check", { kind: "health", url })}`).not.toMatch(/AAHsecret|AbCdEfGh|0b3f2c7e/);
+    expect(inboxLink({ url })).toBe(`${new URL(url).origin}/`);
+  }
+  expect(inboxTarget({ kind: "health", url: "https://status.example.com/api/v1/health" })).toBe("status.example.com/api/v1/health");
   expect(defaultInboxTitle("Health check", { kind: "health", url: "" })).toBe("Health check");
 });

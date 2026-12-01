@@ -127,36 +127,53 @@ export function inboxStillFor(house: Pick<House, "inboxes" | "features">, pet: s
 }
 
 /**
- * What an inbox watches, safe to show anywhere (a list, a channel post, a bot's event): a URL's host and path, never
- * its query, fragment or credentials (a token often rides there); a mailbox's user at its host; a Telegram bot by its
- * id (the part of its token before the colon). Undefined when the source says nothing usable.
+ * A path segment that may be a secret rather than a name: a Telegram bot token (`bot123:AAH…`), a UUID, or a long
+ * token-like run (webhook and push tokens, ping ids). Shown as `…`.
+ */
+const secretSegment = (segment: string) => {
+  const text = (() => { try { return decodeURIComponent(segment); } catch { return segment; } })();
+  return text.includes(":") || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text) || /[A-Za-z0-9_-]{20,}/.test(text);
+};
+
+/** A URL's host and path with secret-looking segments masked, and whether any was. */
+function safePath(text: string): { url: URL; path: string; masked: boolean } | undefined {
+  try {
+    const url = new URL(text);
+    let masked = false;
+    const path = url.pathname === "/" ? "" : url.pathname.split("/").map(segment => segment && secretSegment(segment) ? (masked = true, "…") : segment).join("/");
+    return { url, path, masked };
+  } catch { return undefined; }
+}
+
+/**
+ * What an inbox watches, safe to show anywhere (a list, a channel post, a bot's event): a URL's host and path, with
+ * any segment that looks like a token masked, never its query, fragment or credentials; a mailbox's user on its host;
+ * a Telegram bot by its id (the part of its token before the colon). Undefined when the source says nothing usable.
  */
 export function inboxTarget(source: { kind: string; url?: string; host?: string; username?: string; token?: string }): string | undefined {
   if (source.url) {
-    try {
-      const url = new URL(source.url);
-      const path = url.pathname === "/" ? "" : url.pathname;
-      return `${url.host}${path}`.slice(0, 200);
-    } catch { return undefined; }
+    const safe = safePath(source.url);
+    return safe ? `${safe.url.host}${safe.path}`.slice(0, 200) : undefined;
   }
-  if (source.host) return `${source.username ? `${source.username}@` : ""}${source.host}`.slice(0, 200);
+  if (source.host) return `${source.username ? `${source.username} on ` : ""}${source.host}`.slice(0, 200);
   if (source.token) return `bot ${source.token.split(":")[0]}`;
   return undefined;
 }
 
-/** An inbox's address to link, safe to show: its URL without query, fragment or credentials. */
+/**
+ * An inbox's address to link, safe to show: its URL without query, fragment or credentials; when a path segment looked
+ * like a token, its site only.
+ */
 export function inboxLink(source: { url?: string }): string | undefined {
-  if (!source.url) return undefined;
-  try {
-    const url = new URL(source.url);
-    url.search = ""; url.hash = ""; url.username = ""; url.password = "";
-    return url.href;
-  } catch { return undefined; }
+  const safe = source.url ? safePath(source.url) : undefined;
+  if (!safe) return undefined;
+  return safe.masked ? `${safe.url.origin}/` : `${safe.url.origin}${safe.url.pathname}`;
 }
 
-/** An inbox's name when its owner gives none: its kind, then what it watches (`Health check · api.example.com`). */
+/** An inbox's name when its owner gives none: its kind, then what it watches (`Health check · api.example.com/ready`). */
 export function defaultInboxTitle(label: string, source: Parameters<typeof inboxTarget>[0]): string {
   const target = inboxTarget(source);
-  const host = target?.split("/")[0];
-  return host ? `${label} · ${host}`.slice(0, 100) : label;
+  if (!target) return label;
+  const named = `${label} · ${target}`;
+  return named.length <= 100 ? named : `${label} · ${target.split("/")[0]}`.slice(0, 100);
 }

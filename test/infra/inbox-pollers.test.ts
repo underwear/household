@@ -227,3 +227,18 @@ test("a healthy inbox loses nothing on upgrade; a feed turned over whole brings 
     expect((JSON.parse(cursor!) as { seen: string[] }).seen.length).toBeLessThanOrEqual(5000);
   } finally { server.stop(true); }
 });
+
+test("a token in a watched URL's path never reaches an event: not its title, link or facts", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ ok: true, result: [] }) });
+  const url = `http://127.0.0.1:${server.port}/bot123456:AAHsecretsecretsecret/getUpdates?offset=1`;
+  try {
+    const watch = await pollInbox({ kind: "json-watch" as const, url, headers: {}, pointers: [] }, undefined, "latest", new AbortController().signal);
+    const health = await pollInbox({ kind: "health" as const, url, headers: {}, failures: 1, timeoutMs: 1000, expectedStatus: 500 }, undefined, "new", new AbortController().signal);
+    for (const item of [...watch.items, ...health.items]) {
+      expect(JSON.stringify(item)).not.toContain("AAHsecret");
+      expect(item.title).toContain(`127.0.0.1:${server.port}/…/getUpdates`);
+      expect(item.url).toBe(`http://127.0.0.1:${server.port}/`);
+    }
+    expect(watch.items.length + health.items.length).toBe(2);
+  } finally { server.stop(true); }
+});
