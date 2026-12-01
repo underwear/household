@@ -111,19 +111,24 @@ test("JSON watcher compares canonical fields, missing vs null, recurrence and pe
 test("health checks debounce failure, emit recovery once, and distinguish parent cancellation", async () => {
   let status = 200;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ignored", {status}) });
-  const source = {kind: "health" as const, url: `http://127.0.0.1:${server.port}`, headers: {}, failures: 2, timeoutMs: 1000, expectedStatus: 200};
+  const source = {kind: "health" as const, url: `http://127.0.0.1:${server.port}/health?token=secret#x`, headers: {}, failures: 2, timeoutMs: 1000, expectedStatus: 200};
+  const where = `127.0.0.1:${server.port}/health`;
   const poll = (cursor?: string) => pollInbox(source, cursor, "new", new AbortController().signal);
   try {
     let result = await poll(); expect(result.items).toHaveLength(0);
     status = 503;
     result = await poll(result.cursor); expect(result.items).toHaveLength(0);
-    result = await poll(result.cursor); expect(result.items[0]!.title).toBe("Endpoint is down");
+    result = await poll(result.cursor); expect(result.items[0]!.title).toBe(`${where} is down`);
+    // Which endpoint, for the bot and the channel: its host and path, never its query (a token may ride there).
+    expect(result.items[0]!.url).toBe(`http://${where}`);
+    expect(result.items[0]!.metadata).toMatchObject({ endpoint: where, state: "down" });
+    expect(JSON.stringify(result.items[0])).not.toContain("secret");
     result = await poll(result.cursor); expect(result.items).toHaveLength(0);
     status = 200;
-    result = await poll(result.cursor); expect(result.items[0]!.title).toBe("Endpoint recovered");
+    result = await poll(result.cursor); expect(result.items[0]!.title).toBe(`${where} recovered`);
     result = await poll(result.cursor); expect(result.items).toHaveLength(0);
     status = 503; source.failures = 1;
-    result = await poll(); expect(result.items[0]!.title).toBe("Endpoint is down"); expect(result.baselineHandled).toBe(true);
+    result = await poll(); expect(result.items[0]!.title).toBe(`${where} is down`); expect(result.baselineHandled).toBe(true);
     const controller = new AbortController(); controller.abort();
     await expect(pollInbox(source, result.cursor, "new", controller.signal)).rejects.toThrow("cancelled");
   } finally { server.stop(true); }

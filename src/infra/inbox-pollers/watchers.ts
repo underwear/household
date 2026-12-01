@@ -1,5 +1,5 @@
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import { InboxPollError, type InboxItem, type PollResult, type PollSource } from "../../core/house-inboxes";
+import { inboxLink, inboxTarget, InboxPollError, type InboxItem, type PollResult, type PollSource } from "../../core/house-inboxes";
 import { canonical, digest, jsonGet, readText } from "./common";
 
 type Source<K extends PollSource["kind"]> = Extract<PollSource, { kind: K }>;
@@ -26,7 +26,9 @@ export async function pollJsonWatch(source: Source<"json-watch">, cursor: string
   const next = JSON.stringify({ hashes, generation });
   if (!old && initial === "new") return { items: [], cursor: next };
   const text = source.pointers.length ? changed.map(v => `${v.path || "/ (root)"}: ${v.present ? canonical(v.value) : "[missing]"}`).join("\n") : canonical(body);
-  return { cursor: next, items: [{ id: digest([hashes, generation]), title: old ? "JSON changed" : "Current JSON snapshot", metadata: { mode: source.pointers.length ? "fields" : "whole", changedPaths: changed.map(v => v.path), generation }, text: text.length > 16000 ? text.slice(0, 15960) + "\n[Preview truncated]" : text }] };
+  // What it watches, in its title, address and facts: a bot told "JSON changed" alone cannot tell which.
+  const where = inboxTarget(source), link = inboxLink(source);
+  return { cursor: next, items: [{ id: digest([hashes, generation]), title: `${old ? "JSON changed" : "Current JSON snapshot"}${where ? ` · ${where}` : ""}`.slice(0, 300), ...(link ? { url: link } : {}), metadata: { mode: source.pointers.length ? "fields" : "whole", changedPaths: changed.map(v => v.path), generation, ...(where ? { endpoint: where } : {}) }, text: text.length > 16000 ? text.slice(0, 15960) + "\n[Preview truncated]" : text }] };
 }
 
 export async function pollHealth(source: Source<"health">, cursor: string | undefined, initial: Initial, signal: AbortSignal): Promise<PollResult> {
@@ -47,9 +49,12 @@ export async function pollHealth(source: Source<"health">, cursor: string | unde
   const changed = state !== (old?.state ?? "up");
   const emit = changed || (!old && initial === "latest" && healthy);
   const generation = (old?.generation ?? 0) + (emit ? 1 : 0);
+  // Which endpoint, in its title, address and facts: two health checks must not read alike to a bot or a person.
+  const where = inboxTarget(source) ?? "Endpoint", link = inboxLink(source);
   return { baselineHandled: true, cursor: JSON.stringify({ state, failures, generation }), items: emit ? [{
-    id: digest([state, generation]), title: state === "down" ? "Endpoint is down" : old?.state === "down" ? "Endpoint recovered" : "Endpoint is healthy",
-    metadata: { state, httpStatus, expectedStatus: source.expectedStatus, latencyMs: Date.now() - start, timeoutMs: source.timeoutMs, consecutiveFailures: failures, reason: httpStatus === null ? "network_or_timeout" : healthy ? "expected_status" : "unexpected_status" },
+    id: digest([state, generation]), title: `${where} ${state === "down" ? "is down" : old?.state === "down" ? "recovered" : "is healthy"}`.slice(0, 300),
+    ...(link ? { url: link } : {}),
+    metadata: { endpoint: where, state, httpStatus, expectedStatus: source.expectedStatus, latencyMs: Date.now() - start, timeoutMs: source.timeoutMs, consecutiveFailures: failures, reason: httpStatus === null ? "network_or_timeout" : healthy ? "expected_status" : "unexpected_status" },
     text: `${detail}\n${state === "down" ? `${failures} consecutive failed checks.` : "Health check passed."}`,
   }] : [] };
 }

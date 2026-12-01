@@ -125,3 +125,38 @@ export function inboxStillFor(house: Pick<House, "inboxes" | "features">, pet: s
   const inbox = (house.inboxes ?? []).find(each => each.name === parts[1]);
   return houseFeatures(house).inboxes && !!inbox?.enabled && inbox.pets.includes(pet) && !inbox.quiet?.includes(pet);
 }
+
+/**
+ * What an inbox watches, safe to show anywhere (a list, a channel post, a bot's event): a URL's host and path, never
+ * its query, fragment or credentials (a token often rides there); a mailbox's user at its host; a Telegram bot by its
+ * id (the part of its token before the colon). Undefined when the source says nothing usable.
+ */
+export function inboxTarget(source: { kind: string; url?: string; host?: string; username?: string; token?: string }): string | undefined {
+  if (source.url) {
+    try {
+      const url = new URL(source.url);
+      const path = url.pathname === "/" ? "" : url.pathname;
+      return `${url.host}${path}`.slice(0, 200);
+    } catch { return undefined; }
+  }
+  if (source.host) return `${source.username ? `${source.username}@` : ""}${source.host}`.slice(0, 200);
+  if (source.token) return `bot ${source.token.split(":")[0]}`;
+  return undefined;
+}
+
+/** An inbox's address to link, safe to show: its URL without query, fragment or credentials. */
+export function inboxLink(source: { url?: string }): string | undefined {
+  if (!source.url) return undefined;
+  try {
+    const url = new URL(source.url);
+    url.search = ""; url.hash = ""; url.username = ""; url.password = "";
+    return url.href;
+  } catch { return undefined; }
+}
+
+/** An inbox's name when its owner gives none: its kind, then what it watches (`Health check · api.example.com`). */
+export function defaultInboxTitle(label: string, source: Parameters<typeof inboxTarget>[0]): string {
+  const target = inboxTarget(source);
+  const host = target?.split("/")[0];
+  return host ? `${label} · ${host}`.slice(0, 100) : label;
+}

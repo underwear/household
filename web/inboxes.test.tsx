@@ -35,7 +35,7 @@ test("an inbox's interval and state in words", () => {
 test("a bot's Inboxes tab: a Receives and a Silent switch per inbox; a channel it is not in says how to join", () => {
   const items = [
     view({ name: "mail", title: "Work mail", pets: ["sibling"], quiet: ["sibling"], delivery: "silent" }),
-    view({ name: "health", title: "Prod health", channel: "2", source: { kind: "health", url: "https://example.com/healthz" } }),
+    view({ name: "health", title: "Prod health", channel: "2", source: { kind: "health", url: "https://example.com/healthz?token=secret" } }),
   ];
   const notify = () => {};
   const html = (name: "sibling" | "chair") => renderToStaticMarkup(<BotInboxes house={WORKSPACE} pet={WORKSPACE.pets.find((p) => p.name === name)!} inboxes={{ items, error: "", now: 0, refresh: async () => {} }} notify={notify} />);
@@ -46,6 +46,10 @@ test("a bot's Inboxes tab: a Receives and a Silent switch per inbox; a channel i
   // The inbox itself is paused from here too; editing and removing are a link away, on its page.
   expect(sibling).toContain(">Pause</button>");
   expect(sibling).toContain('href="/workspaces/work/inboxes" class="text-link hint">Edit or remove</a>');
+  // What each watches is in its line: two health checks never read alike; a token in its query is never shown.
+  expect(sibling).toContain('<span class="mono">example.com/healthz</span>');
+  expect(sibling).toContain('<span class="mono">example.com/feed</span>');
+  expect(sibling).not.toContain("secret");
   const chair = html("chair");
   expect(chair).toContain("Not in Slack");
   expect(chair).not.toContain('aria-checked="true"');

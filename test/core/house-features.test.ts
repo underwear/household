@@ -31,3 +31,15 @@ test("an inbox's queued event is still for a bot only while the inbox runs with 
   expect(inboxStillFor(house({ pets: [] }), "zd", "house-inbox:cve:poller-status:1f2e:failed:zd")).toBe(false); // a poller's own notice
   expect(inboxStillFor(house(), "zd", "house-inbox:cve:poller-status:1f2e:failed:zd")).toBe(true);
 });
+
+test("what an inbox watches, safe to show: host and path, a mailbox's user at its host, a bot by its id; never a query or credentials", async () => {
+  const { inboxTarget, inboxLink, defaultInboxTitle } = await import("../../src/core/house-inboxes");
+  expect(inboxTarget({ kind: "health", url: "https://user:pw@api.example.com/health?token=t#f" })).toBe("api.example.com/health");
+  expect(inboxTarget({ kind: "rss", url: "https://cve.now/" })).toBe("cve.now");
+  expect(inboxTarget({ kind: "imap", host: "imap.example.com", username: "me@example.com" })).toBe("me@example.com@imap.example.com");
+  expect(inboxTarget({ kind: "telegram-bot", token: "123456:AAHsecret" })).toBe("bot 123456");
+  expect(inboxTarget({ kind: "rss", url: "not a url" })).toBeUndefined();
+  expect(inboxLink({ url: "https://user:pw@api.example.com/health?token=t#f" })).toBe("https://api.example.com/health");
+  expect(defaultInboxTitle("Health check", { kind: "health", url: "https://api.example.com/health" })).toBe("Health check · api.example.com");
+  expect(defaultInboxTitle("Health check", { kind: "health", url: "" })).toBe("Health check");
+});

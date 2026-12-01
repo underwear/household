@@ -8,6 +8,7 @@ import { Link } from "./link";
 import { relative } from "./bot-crons";
 import { written } from "./section";
 import { workspacePath, botPath } from "../router";
+import { defaultInboxTitle, inboxTarget } from "../../src/core/house-inboxes";
 
 type Kind = WorkspaceInbox["source"]["kind"];
 
@@ -199,7 +200,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                   <span className="cell-lines">
                     <span className="strong ellipsis">{inbox.title}</span>
                     <span className="faint">
-                      {sourceOf(inbox.source.kind).label} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
+                      {sourceOf(inbox.source.kind).label}{inboxTarget(inbox.source) ? <> · <span className="mono">{inboxTarget(inbox.source)}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
                     </span>
                     <span className="channel-company">
                       {inbox.pets.length === 0 ? (
@@ -386,7 +387,7 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
                       <span className={`dot ${state.tone}`} title={state.label} />
                     </span>
                     <span className="faint">
-                      {sourceOf(inbox.source.kind).label} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
+                      {sourceOf(inbox.source.kind).label}{inboxTarget(inbox.source) ? <> · <span className="mono">{inboxTarget(inbox.source)}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
                     </span>
                     {note && <span className="hint">{note}</span>}
                     <Link href={workspacePath(house.name, "inboxes")} className="text-link hint">Edit or remove</Link>
@@ -446,7 +447,13 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
   const defaultPort = kind === "imap" ? (security === "starttls" ? 143 : 993) : (security === "starttls" ? 110 : 995);
   const mailTls = { security, ...(tlsCertificate.trim() ? { tlsCertificate: tlsCertificate.trim() } : {}) };
   const requestHeaders = () => Object.fromEntries(headers.filter(([key]) => key.trim()).map(([key, value]) => [key.trim(), value]));
-  const fields = (): WorkspaceInbox => ({
+  // Named after what it watches when the owner gives no name: two health checks must not read alike.
+  const fields = (): WorkspaceInbox => {
+    const value = draft();
+    const named = title.trim() || defaultInboxTitle(sourceOf(kind).label, value.source);
+    return { ...value, title: named, name: inbox?.name ?? (named.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 35).replace(/^[^a-z]+/, "") || "inbox") + "-" + suffix };
+  };
+  const draft = (): WorkspaceInbox => ({
     name: inbox?.name ?? (title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 35).replace(/^[^a-z]+/, "") || "inbox") + "-" + suffix,
     title: title.trim() || sourceOf(kind).label,
     enabled: inbox?.enabled ?? true,
@@ -477,7 +484,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
     <Dialog
       onClose={onClose}
       spec={{
-        title: inbox ? `Edit “${inbox.title}”` : "Add inbox",
+        title: inbox ? `Edit “${inbox.title}”${inboxTarget(inbox.source) ? ` · ${inboxTarget(inbox.source)}` : ""}` : "Add inbox",
         wide: true,
         step: `inbox-${step}`,
         confirmLabel: step === 0 ? "Next" : step === 1 ? "Test and continue" : inbox ? "Save" : "Add inbox",
@@ -629,7 +636,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
                   </p>
                 )}
                 <FormGrid>
-                  <TextField label="Name" value={title} onChange={setTitle} placeholder={sourceOf(kind).label} />
+                  <TextField label="Name" value={title} onChange={setTitle} placeholder={defaultInboxTitle(sourceOf(kind).label, draft().source)} />
                   <SelectField
                     label="Check"
                     value={frequency}
