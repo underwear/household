@@ -6,7 +6,7 @@ import { ChoiceList, FormGroup, SwitchList, TextField } from "./fields";
 
 export const whatsappAccessWords = (c: Pick<WhatsAppConnectionView, "writePolicy">) => connectorAccessWords(c.writePolicy);
 /** «Connected», «Connecting…»: how the linked device is doing right now. */
-export const whatsappLinkWords = (c: WhatsAppConnectionView) => c.needsReconnect ? "Pair again" : c.link === "online" ? "Connected" : `${c.link === "connecting" ? "Connecting…" : "Offline, retrying"}${c.lastClose ? ` (${c.lastClose})` : ""}`;
+export const whatsappLinkWords = (c: WhatsAppConnectionView) => c.needsReconnect ? "Pair again" : c.link === "online" ? "Connected" : `${c.link === "connecting" ? "Connecting…" : "Offline, retrying"}${c.lastClose ? ` — ${c.lastClose}` : ""}`;
 export function useWhatsAppConnections(house: string) {
   const [view, setView] = useState<WhatsAppConnectorsView>();
   const [error, setError] = useState("");

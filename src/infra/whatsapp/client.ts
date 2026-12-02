@@ -151,11 +151,6 @@ const contact = (c: { id: string; lid?: string; phoneNumber?: string; name?: str
 };
 
 /**
- * Baileys, as one linked device: the keys and what it sees go to the store; it reconnects on its own (backing off)
- * until WhatsApp logs the device out or `end` is called. It never marks the account online, so the phone keeps
- * its notifications.
- */
-/**
  * The WhatsApp Web version a socket presents. The one Baileys ships with ages: WhatsApp then refuses it (405
  * "Connection Failure"), before any QR, and a linked device stays offline. The current one is asked of WhatsApp
  * (`fetchLatestWaWebVersion`), kept for six hours and asked again after a refusal; Baileys' own when it cannot be.
@@ -182,7 +177,8 @@ export function closeReason(code: number | undefined, message?: string): string 
     401: "WhatsApp logged this device out",
     403: "WhatsApp forbade this connection",
     408: "the connection timed out",
-    428: "WhatsApp closed the connection",
+    411: "this account has no multi-device",
+    428: "the connection closed",
     440: "another session took over this linked device",
     500: "WhatsApp reported a bad session",
     503: "WhatsApp is unavailable",
@@ -191,6 +187,11 @@ export function closeReason(code: number | undefined, message?: string): string 
   return `${code ? `${named[code] ?? "closed"} (${code})` : "closed"}${message && !named[code ?? 0] ? `: ${message}` : ""}`;
 }
 
+/**
+ * Baileys, as one linked device: the keys and what it sees go to the store; it reconnects on its own (backing off)
+ * until WhatsApp logs the device out or `end` is called. It never marks the account online, so the phone keeps
+ * its notifications.
+ */
 export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, events, log }) => {
   const { state, saveCreds } = authState(store, auth);
   const logger = silent(log);
@@ -345,7 +346,7 @@ export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, 
         // Only WhatsApp saying so ends the device; everything else (a conflict, a stream error) keeps the keys and retries.
         if (code === DisconnectReason.loggedOut) { ended = true; events.status("offline"); events.loggedOut(); return; }
         if (code === DisconnectReason.connectionReplaced) log?.("whatsapp: a restored backup or another Household may still run this linked device");
-        events.status("offline", closeReason(code, (update.lastDisconnect?.error as Error | undefined)?.message));
+        events.status("offline", code === DisconnectReason.restartRequired ? undefined : closeReason(code, (update.lastDisconnect?.error as Error | undefined)?.message));
         // A pairing code binds the socket it was asked on: once that closes, the next one has to register afresh.
         if (codeAsked && !opened && code !== DisconnectReason.restartRequired) {
           codeAsked = false;
