@@ -37,8 +37,17 @@ Without an active request the owner can still use `/secret <name> <value> <domai
 Never ask your owner to paste a token as a normal message, and never put a real value in a tool argument.
 
 When approved, use the supplied `household-secret-<name>` directly in the approved header (default: Authorization). It works
-immediately without a VM restart; the environment variable is populated at the next VM start. Until then you may export the supplied placeholder under the requested env name in your shell. Secrets are
-shared by the workspace, including sideworkers. Network access is separate: request `network_request` if needed.
+immediately: the proxy fills it in from the moment it is saved. Household never restarts you for a secret, and you
+do not need a restart either:
+
+- Your environment variable (`$ATLAS_GITHUB_TOKEN` above) is empty in your current session. It is set when your VM
+  next starts for its own reasons (a planned restart, another change); do not ask for a restart to get it.
+- Until then, write the placeholder literally, or set the variable in the same command that uses it:
+  `ATLAS_GITHUB_TOKEN=household-secret-github-atlas-read gh issue list`. A shell variable you export in one tool call
+  may be gone in the next, so set it where it is used, or in a script that sets it itself.
+- The placeholder is not a secret (the real value never enters your VM): writing it in a script or note is fine.
+
+Secrets are shared by the workspace, including sideworkers. Network access is separate: request `network_request` if needed.
 For a custom header, pass `header`, for example `"header":"x-api-key"`; send the placeholder in that header.
 
 ## Change or delete one

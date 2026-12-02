@@ -334,7 +334,7 @@ export class SecretRequests {
       pending.value = "";
       await this.options.save(house, name, value, hosts, env, header);
       await notice(`✅ Secret ${name} saved for ${hosts.join(", ")}.`);
-      if (pet) this.notify(house, pet, `Secret ${name} is available. Use ${secretPlaceholder(name)} in the ${header} header. Domains: ${hosts.join(", ")}. Network access is separate: if a host is blocked, request network_request. No VM restart is needed; ${env} will contain that placeholder on the next VM start. You may export ${env}=${secretPlaceholder(name)} in your current shell now.`);
+      if (pet) this.notify(house, pet, `Secret ${name} is available. Use ${secretPlaceholder(name)} in the ${header} header. Domains: ${hosts.join(", ")}. Network access is separate: if a host is blocked, request network_request. It works now; Household does not restart you for it. $${env} is empty in this session and is set when your VM next starts for its own reasons: until then write the placeholder literally, or set it in the command that uses it (${env}=${secretPlaceholder(name)} <command>).`);
       this.options.log(`secret saved: ${house}${pet ? `/${pet}` : ""} ${name} hosts=${hosts.join(",")}`);
     } catch {
       await notice("Could not confirm secret activation. Check the admin secrets page before retrying.").catch(() => {});

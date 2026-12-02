@@ -21,7 +21,7 @@ export const petVolume = (house: string, pet: string) => `${petContainer(house, 
 export const petDockerDisk = (house: string, pet: string) => `${petContainer(house, pet)}.docker`;
 export const agentImage = (agent: AgentAdapter) => `household-agent-${agent.name}`;
 
-const LABEL = { owner: "household.owner", house: "household.house", pet: "household.pet", identity: "household.identity", launch: "household.launch", volumes: "household.volumes" };
+const LABEL = { owner: "household.owner", house: "household.house", pet: "household.pet", identity: "household.identity", launch: "household.launch", env: "household.env", volumes: "household.volumes" };
 /** Labels Household's own throwaway VMs (`runUtility`), by instance: never `LABEL.owner`, whose strays reconcile removes. */
 const UTILITY_LABEL = "household.utility";
 /** Runtime states of a pet that lives: a paused one (an export reading its home) is not recreated. */
@@ -33,19 +33,23 @@ const ALIVE = new Set(["running", "paused"]);
  *   rules open. Fixed when the VM is created, so a change is a new VM (`recreate`). Its home and its
  *   Docker disk (images, containers, named volumes) carry over; its root filesystem (packages installed outside
  *   home) does not. A stopped or exited VM of an enabled pet is replaced the same way: the pet is meant to run.
- * - Launch configuration: its environment (Household's instructions, model, reasoning effort, mode, the placeholders
- *   of its key and secrets, its gateway token). The same VM restarts with the new one (`relaunch`).
+ * - Launch configuration: its environment (Household's instructions, model, reasoning effort, mode, the placeholder
+ *   of its key, its gateway token). The same VM restarts with the new one (`relaunch`). Its secrets' variables are
+ *   not part of it: a secret works the moment it is saved (the gateway fills its placeholder in, and the bot is told
+ *   it), so a new or changed one restarts nothing; its variable comes with the VM's next start (`env`).
  * - Resources (CPUs, memory) are staged on the same VM for its next boot, saved environment scripts for its next
  *   start: neither restarts it.
  * Otherwise a live VM is kept as it is (`adopt`), a stopped or exited one started (`start`), a missing one created.
  */
 export type PetChange = "create" | "recreate" | "relaunch" | "start" | "adopt";
 
-export function petChange(current: ContainerInfo | undefined, wanted: { identity: string; launch: string }): PetChange {
+export function petChange(current: ContainerInfo | undefined, wanted: { identity: string; launch: string; env?: string }): PetChange {
   if (!current) return "create";
   const alive = ALIVE.has(current.state);
   if (current.labels[LABEL.identity] !== wanted.identity) return "recreate";
-  if (current.labels[LABEL.launch] !== wanted.launch) return "relaunch";
+  // A VM an earlier Household launched has its whole environment's hash as its launch label: unchanged, it is kept.
+  const launched = current.labels[LABEL.launch];
+  if (launched !== wanted.launch && !(current.labels[LABEL.env] === undefined && launched === wanted.env)) return "relaunch";
   return alive ? "adopt" : "start";
 }
 
@@ -53,7 +57,10 @@ export function petChange(current: ContainerInfo | undefined, wanted: { identity
 interface PetVm {
   spec: ContainerSpec;
   identity: string;
+  /** Its environment but its secrets' variables: a change restarts it. */
   launch: string;
+  /** Its whole environment: given to it whenever it starts anyway. */
+  env: string;
 }
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
@@ -242,6 +249,8 @@ export class PetPlane {
         }
         await this.progress.run("updating launch configuration", () => this.applyLaunch(name, current!, vm), placed);
       }
+      // A stopped VM starts with its whole environment: a secret's variable waiting since it was saved comes now.
+      if (change === "start") await this.progress.run("updating launch configuration", () => this.applyLaunch(name, current!, vm), placed);
       await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
       if (change === "adopt") continue;
       if (!this.runtime.startContainer) throw new Error("runtime does not support starting a bot VM");
@@ -260,9 +269,9 @@ export class PetPlane {
 
   /** Gives a stopped VM its new launch configuration, if it changed; it applies when the VM starts. */
   private async applyLaunch(name: string, current: ContainerInfo, vm: PetVm): Promise<void> {
-    if (current.labels[LABEL.launch] === vm.launch) return;
+    if (current.labels[LABEL.launch] === vm.launch && current.labels[LABEL.env] === vm.env) return;
     if (!this.runtime.configureLaunch) throw new Error("runtime does not support changing a bot VM's launch configuration");
-    await this.runtime.configureLaunch(name, { env: vm.spec.env ?? {}, labels: { [LABEL.launch]: vm.launch } });
+    await this.runtime.configureLaunch(name, { env: vm.spec.env ?? {}, labels: { [LABEL.launch]: vm.launch, [LABEL.env]: vm.env } });
   }
 
   /** Restarts the same owned VM, on its current launch configuration; never creates/removes it or discards its disks. */
@@ -502,16 +511,19 @@ export class PetPlane {
     // Its volumes as configured, not as mounted now: a folder that goes missing or comes back recreates no VM.
     const configured = { mounts: mounts.filter(mount => !mount.target.startsWith(`${VOLUMES_ROOT}/`)), volumes: placed.volumes ?? [] };
     const identity = hash({ image: image.ref, imageId: image.id, labels, ...(placed.volumes?.length ? configured : { mounts }), gateway: { host, proxyPort, relayPort } });
-    const launch = hash(env);
+    // Its secrets' variables apart: a new or changed one waits for the VM's next start (see `petChange`).
+    const secretVariables = new Set(secrets.map(({ env: variable }) => variable));
+    const launch = hash(Object.fromEntries(Object.entries(env).filter(([variable]) => !secretVariables.has(variable))));
+    const whole = hash(env);
     const { cpus, memoryMiB } = petResources(placed);
     const spec: ContainerSpec = {
-      name, image: image.ref, env, labels: { ...labels, [LABEL.identity]: identity, [LABEL.launch]: launch, ...(mountedVolumes(mounts) ? { [LABEL.volumes]: mountedVolumes(mounts) } : {}) }, mounts,
+      name, image: image.ref, env, labels: { ...labels, [LABEL.identity]: identity, [LABEL.launch]: launch, [LABEL.env]: whole, ...(mountedVolumes(mounts) ? { [LABEL.volumes]: mountedVolumes(mounts) } : {}) }, mounts,
       cpus, limits: { ...PET_LIMITS, memory: `${memoryMiB}M` },
       ...(placed.environment?.onStart === undefined ? {} : { environmentOnStart: placed.environment.onStart }),
       ...(placed.scout?.setup !== undefined ? { environmentSetup: placed.scout.setup } : placed.environment?.setup === undefined ? {} : { environmentSetup: placed.environment.setup }),
       ...(placed.scout?.setupNetwork?.length ? { afterSetup: () => this.scoutSetupDone?.(house, pet) ?? Promise.resolve() } : {}),
     };
-    return { spec, identity, launch };
+    return { spec, identity, launch, env: whole };
   }
 
   /**

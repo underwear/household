@@ -93,7 +93,7 @@ test("missing pets are started: own image, labels, limits, home volume, CA, prox
     },
     labels: {
       "household.owner": "me", "household.house": "work", "household.pet": "sibling",
-      "household.identity": expect.stringMatching(/^[0-9a-f]{16}$/), "household.launch": expect.stringMatching(/^[0-9a-f]{16}$/),
+      "household.identity": expect.stringMatching(/^[0-9a-f]{16}$/), "household.launch": expect.stringMatching(/^[0-9a-f]{16}$/), "household.env": expect.stringMatching(/^[0-9a-f]{16}$/),
     },
     mounts: [
       { type: "volume", source: "household.work.sibling.home", target: "/home/fake" },
@@ -178,6 +178,45 @@ test("a changed launch configuration restarts the same VM with it: model, mode, 
   expect(runtime.calls).toEqual(["launch household.work.chair", "start household.work.chair"]);
   expect(stopped).toEqual([]);
   expect(runtime.calls.some((call) => call.startsWith("rm") || call.startsWith("run"))).toBe(false);
+});
+
+test("a secret's variable restarts nothing: it works at once through the gateway and comes with the VM's next start", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile(pets);
+  const chair = runtime.containers.get("household.work.chair")!;
+  const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
+  const withSecret = { ...pets[1]!, secrets: [secret] } as PlacedPet;
+  // Saved while the bot runs: no stop, no start, no relaunch notice; its variable waits.
+  const why: string[] = [];
+  plane.onRelaunch((_, pet) => why.push(pet));
+  runtime.calls = [];
+  expect((await plane.reconcile([pets[0]!, withSecret])).started).toEqual([]);
+  expect(runtime.calls.filter((call) => /^(stop|start|launch|run|rm) /.test(call))).toEqual([]);
+  expect(why).toEqual([]);
+  expect(chair.env!.MAPS_KEY).toBeUndefined();
+  // A change that does restart it (its model) brings the variable along.
+  runtime.calls = [];
+  await plane.reconcile([pets[0]!, { ...withSecret, model: "big" }]);
+  expect(chair.env).toMatchObject({ MAPS_KEY: "household-secret-maps", MODEL: "big" });
+  // Another secret, then the VM stops for its own reasons: it starts with the variable, never relaunched for it.
+  const other = { ...secret, name: "weather", env: "WEATHER_KEY", placeholder: "household-secret-weather" };
+  await plane.reconcile([pets[0]!, { ...withSecret, model: "big", secrets: [secret, other] }]);
+  expect(chair.env!.WEATHER_KEY).toBeUndefined();
+  chair.state = "stopped";
+  runtime.calls = [];
+  await plane.reconcile([pets[0]!, { ...withSecret, model: "big", secrets: [secret, other] }]);
+  expect(runtime.calls).toEqual(["launch household.work.chair", "start household.work.chair"]);
+  expect(chair.env).toMatchObject({ WEATHER_KEY: "household-secret-weather" });
+  expect(why).toEqual(["chair"]); // only the model change said so
+});
+
+test("a VM an earlier Household launched, whole environment in its launch label, is kept as long as nothing changed", () => {
+  const vm = (labels: Record<string, string>) => ({ name: "vm", state: "running", labels: { "household.identity": "i", ...labels } });
+  const wanted = { identity: "i", launch: "without-secrets", env: "whole" };
+  expect(petChange(vm({ "household.launch": "whole" }), wanted)).toBe("adopt"); // before the env label: its launch was the whole env
+  expect(petChange(vm({ "household.launch": "older" }), wanted)).toBe("relaunch");
+  expect(petChange(vm({ "household.launch": "without-secrets", "household.env": "older-whole" }), wanted)).toBe("adopt"); // a secret changed only
+  expect(petChange(vm({ "household.launch": "whole", "household.env": "whole" }), wanted)).toBe("relaunch");
 });
 
 test("what a change does: identity before launch configuration, a stopped VM never replaced", () => {
