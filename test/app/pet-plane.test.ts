@@ -228,6 +228,25 @@ test("a VM an earlier Household launched gets this one's labels while it runs, s
   expect(runtime.calls.filter((call) => /^(stop|start|launch) /.test(call))).toEqual([]);
 });
 
+test("a secret saved before the upgrade, its VM not restarted since: relabelled as it runs, it gets the variable at its next start", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile(pets);
+  const chair = runtime.containers.get("household.work.chair")!;
+  // An earlier Household launched it with no secret; one was saved since, the VM not restarted.
+  chair.labels["household.launch"] = chair.labels["household.env"]!;
+  delete chair.labels["household.env"];
+  const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
+  const withSecret = { ...pets[1]!, secrets: [secret] } as PlacedPet;
+  runtime.calls = [];
+  await plane.reconcile([pets[0]!, withSecret]);
+  expect(runtime.calls.filter((call) => /^(stop|start|launch) /.test(call))).toEqual([]); // kept running
+  chair.state = "stopped";
+  runtime.calls = [];
+  await plane.reconcile([pets[0]!, withSecret]);
+  expect(runtime.calls).toContain("launch household.work.chair");
+  expect(chair.env!.MAPS_KEY).toBe("household-secret-maps");
+});
+
 test("a VM whose agent exited, with a secret's variable waiting, is stopped, given it and started: the reload goes on", async () => {
   const { runtime, plane } = setup();
   await plane.reconcile(pets);

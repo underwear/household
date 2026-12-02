@@ -256,9 +256,10 @@ export class PetPlane {
         await this.progress.run("updating launch configuration", () => this.applyLaunch(name, current!, vm), placed);
       }
       // A VM an earlier Household launched, kept as it is: its labels as this one writes them, so a secret saved later
-      // does not read as a change of its launch.
+      // does not read as a change of its launch. Its env label is the environment it really runs with (its old launch
+      // label hashed all of it): a secret saved before the upgrade still comes with its next start.
       if (change === "adopt" && current!.labels[LABEL.env] === undefined && this.runtime.label)
-        await this.progress.run("labelling VM", () => this.runtime.label!(name, { [LABEL.launch]: vm.launch, [LABEL.env]: vm.env }), placed);
+        await this.progress.run("labelling VM", () => this.runtime.label!(name, { [LABEL.launch]: vm.launch, [LABEL.env]: current!.labels[LABEL.launch]! }), placed);
       await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
       if (change === "adopt") continue;
       if (!this.runtime.startContainer) throw new Error("runtime does not support starting a bot VM");
