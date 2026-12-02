@@ -362,6 +362,12 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     await this.checked(args);
   }
 
+  async label(name: string, labels: Record<string, string>): Promise<void> {
+    const args = ["modify", name];
+    for (const [key, value] of Object.entries(labels)) args.push("--label", `${key}=${value}`);
+    await this.checked(args);
+  }
+
   async configureResources(name: string, resources: import("../core/resources").PetResources): Promise<void> {
     const item = this.json(await this.checked(["inspect", name, "--format", "json"]));
     const current = item.config?.resources;

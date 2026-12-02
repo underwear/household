@@ -8,8 +8,8 @@ interface FakeContainer {
   env?: Record<string, string>;
 }
 
-/** A paused VM counts as running, as the runtimes report it. */
-const live = (state: string | undefined) => state === "running" || state === "paused";
+/** A paused VM counts as running, as the runtimes report it; so does an exited one (its VM runs, its agent ended). */
+const live = (state: string | undefined) => state === "running" || state === "paused" || state === "exited";
 
 /** An in-memory VM runtime with named volumes. */
 export class FakeRuntime implements ContainerRuntime {
@@ -57,6 +57,11 @@ export class FakeRuntime implements ContainerRuntime {
   }
 
   /** Like the real one, refuses a VM that runs: its environment would not change before a restart. */
+  async label(name: string, labels: Record<string, string>): Promise<void> {
+    this.calls.push(`label ${name}`);
+    Object.assign(this.containers.get(name)!.labels, labels);
+  }
+
   async configureLaunch(name: string, { env, labels }: { env: Record<string, string>; labels: Record<string, string> }): Promise<void> {
     this.calls.push(`launch ${name}`);
     const container = this.containers.get(name)!;

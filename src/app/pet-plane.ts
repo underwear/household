@@ -249,8 +249,16 @@ export class PetPlane {
         }
         await this.progress.run("updating launch configuration", () => this.applyLaunch(name, current!, vm), placed);
       }
-      // A stopped VM starts with its whole environment: a secret's variable waiting since it was saved comes now.
-      if (change === "start") await this.progress.run("updating launch configuration", () => this.applyLaunch(name, current!, vm), placed);
+      // A VM that starts anyway starts with its whole environment: a secret's variable waiting since it was saved comes
+      // now. One whose agent has exited still runs: it is stopped first, as a launch configuration changes only then.
+      if (change === "start" && (current!.labels[LABEL.launch] !== vm.launch || current!.labels[LABEL.env] !== vm.env)) {
+        if (current!.state !== "stopped") await this.progress.run("stopping VM", () => this.stop(name), placed);
+        await this.progress.run("updating launch configuration", () => this.applyLaunch(name, current!, vm), placed);
+      }
+      // A VM an earlier Household launched, kept as it is: its labels as this one writes them, so a secret saved later
+      // does not read as a change of its launch.
+      if (change === "adopt" && current!.labels[LABEL.env] === undefined && this.runtime.label)
+        await this.progress.run("labelling VM", () => this.runtime.label!(name, { [LABEL.launch]: vm.launch, [LABEL.env]: vm.env }), placed);
       await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
       if (change === "adopt") continue;
       if (!this.runtime.startContainer) throw new Error("runtime does not support starting a bot VM");

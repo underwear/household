@@ -210,6 +210,39 @@ test("a secret's variable restarts nothing: it works at once through the gateway
   expect(why).toEqual(["chair"]); // only the model change said so
 });
 
+test("a VM an earlier Household launched gets this one's labels while it runs, so a secret saved later restarts it no more", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile(pets);
+  const chair = runtime.containers.get("household.work.chair")!;
+  // As an earlier Household left it: its launch label the hash of its whole environment, no env label.
+  chair.labels["household.launch"] = chair.labels["household.env"]!;
+  delete chair.labels["household.env"];
+  runtime.calls = [];
+  await plane.reconcile(pets);
+  expect(runtime.calls.filter((call) => /^(stop|start|launch) /.test(call))).toEqual([]);
+  expect(runtime.calls).toContain("label household.work.chair");
+  expect(chair.labels["household.env"]).toBeDefined();
+  const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
+  runtime.calls = [];
+  expect((await plane.reconcile([pets[0]!, { ...pets[1]!, secrets: [secret] } as PlacedPet])).started).toEqual([]);
+  expect(runtime.calls.filter((call) => /^(stop|start|launch) /.test(call))).toEqual([]);
+});
+
+test("a VM whose agent exited, with a secret's variable waiting, is stopped, given it and started: the reload goes on", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile(pets);
+  const chair = runtime.containers.get("household.work.chair")!;
+  const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
+  const withSecret = { ...pets[1]!, secrets: [secret] } as PlacedPet;
+  await plane.reconcile([pets[0]!, withSecret]);
+  chair.state = "exited";
+  runtime.calls = [];
+  const { started } = await plane.reconcile([pets[0]!, withSecret]);
+  expect(started.map((pet) => pet.pet)).toEqual(["chair"]);
+  expect(runtime.calls.filter((call) => /^(stop|start|launch) /.test(call))).toEqual(["stop household.work.chair", "launch household.work.chair", "start household.work.chair"]);
+  expect(chair.env!.MAPS_KEY).toBe("household-secret-maps");
+});
+
 test("a VM an earlier Household launched, whole environment in its launch label, is kept as long as nothing changed", () => {
   const vm = (labels: Record<string, string>) => ({ name: "vm", state: "running", labels: { "household.identity": "i", ...labels } });
   const wanted = { identity: "i", launch: "without-secrets", env: "whole" };

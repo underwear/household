@@ -95,6 +95,8 @@ export type PetRuntime = Pick<ContainerRuntime,
    * a running VM keeps its environment until it is restarted.
    */
   configureLaunch?(name: string, launch: { env: Record<string, string>; labels: Record<string, string> }): Promise<void>;
+  /** Sets labels on a VM, running or not, changing nothing else. */
+  label?(name: string, labels: Record<string, string>): Promise<void>;
   /** Removes a named disk no VM mounts any more; no-op when there is none. */
   removeDisk?(name: string): Promise<void>;
   /** Detach a native resume pointer in a persistent home, only while its VM is stopped. */
