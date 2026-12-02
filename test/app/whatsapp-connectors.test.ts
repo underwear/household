@@ -4,7 +4,7 @@ import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval, type 
 import { WhatsAppConnectors } from "../../src/app/whatsapp-connectors";
 import { whatsappConnectorTools } from "../../src/app/whatsapp-connector-tools";
 import { whatsappConnectorRoutes } from "../../src/app/whatsapp-connector-routes";
-import { convert, mediaSource, type WhatsAppClient, type WhatsAppClientOptions } from "../../src/infra/whatsapp/client";
+import { closeReason, convert, forgetWaWebVersion, mediaSource, waWebVersion, type WhatsAppClient, type WhatsAppClientOptions } from "../../src/infra/whatsapp/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
 
@@ -47,6 +47,41 @@ function setup(approval?: ConnectorWriteApproval) {
   };
   return { store, service, writes, clients, saved, house, connect };
 }
+
+test("the WhatsApp Web version is WhatsApp's current one: kept six hours, asked again after a refusal, Baileys' own when it cannot be asked", async () => {
+  forgetWaWebVersion();
+  let calls = 0, answer: () => Promise<{ version: [number, number, number]; isLatest?: boolean }> = async () => ({ version: [2, 3000, 1], isLatest: true });
+  const fetch = () => { calls++; return answer(); };
+  expect(await waWebVersion(fetch, 0)).toEqual([2, 3000, 1]);
+  expect(await waWebVersion(fetch, 60 * 60_000)).toEqual([2, 3000, 1]);
+  expect(calls).toBe(1); // kept
+  answer = async () => ({ version: [2, 3000, 2], isLatest: true });
+  expect(await waWebVersion(fetch, 2 * 60 * 60_000, true)).toEqual([2, 3000, 2]); // asked again after a 405
+  answer = async () => { throw new Error("offline"); };
+  expect(await waWebVersion(fetch, 7 * 60 * 60_000)).toEqual([2, 3000, 2]); // the last known one
+  answer = async () => ({ version: [2, 2, 2], isLatest: false });
+  expect(await waWebVersion(fetch, 14 * 60 * 60_000)).toEqual([2, 3000, 2]); // not the current one: kept the last known
+  forgetWaWebVersion();
+  answer = async () => { throw new Error("offline"); };
+  expect(await waWebVersion(fetch, 0)).toBeUndefined(); // Baileys' own, then
+  expect(closeReason(405)).toBe("WhatsApp refused this client version (405)");
+  expect(closeReason(499, "boom")).toBe("closed (499): boom");
+  expect(closeReason(undefined)).toBe("closed");
+});
+
+test("why a connection last closed shows while it is not online, in the pairing and in the list", async () => {
+  const s = setup();
+  const p = s.service.begin("home", { pets: ["alice"] }, "session");
+  s.clients[0]!.options.events.status("offline", "WhatsApp refused this client version (405)");
+  expect(await s.service.poll("home", p.id, "session")).toMatchObject({ status: "pending", lastClose: "WhatsApp refused this client version (405)" });
+  s.clients[0]!.options.events.qr("2@payload");
+  expect(await s.service.poll("home", p.id, "session")).not.toHaveProperty("lastClose"); // a QR: nothing to explain
+  const { id, client } = await s.connect();
+  client.options.events.status("offline", "the connection timed out (408)");
+  expect(s.service.list("home").connections.find(c => c.id === id)).toMatchObject({ link: "offline", lastClose: "the connection timed out (408)" });
+  client.options.events.status("online");
+  expect(s.service.list("home").connections.find(c => c.id === id)).not.toHaveProperty("lastClose");
+});
 
 test("pairing shows a QR as an image, then becomes a connection that keeps its client", async () => {
   const s = setup();

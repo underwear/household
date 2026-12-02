@@ -6,7 +6,7 @@ import { ChoiceList, FormGroup, SwitchList, TextField } from "./fields";
 
 export const whatsappAccessWords = (c: Pick<WhatsAppConnectionView, "writePolicy">) => connectorAccessWords(c.writePolicy);
 /** «Connected», «Connecting…»: how the linked device is doing right now. */
-export const whatsappLinkWords = (c: WhatsAppConnectionView) => c.needsReconnect ? "Pair again" : c.link === "online" ? "Connected" : c.link === "connecting" ? "Connecting…" : "Offline, retrying";
+export const whatsappLinkWords = (c: WhatsAppConnectionView) => c.needsReconnect ? "Pair again" : c.link === "online" ? "Connected" : `${c.link === "connecting" ? "Connecting…" : "Offline, retrying"}${c.lastClose ? ` (${c.lastClose})` : ""}`;
 export function useWhatsAppConnections(house: string) {
   const [view, setView] = useState<WhatsAppConnectorsView>();
   const [error, setError] = useState("");
@@ -108,7 +108,7 @@ export function WhatsAppSetup({ house, existing, options, onClose, saved, back }
       </> : pending?.qr ? <>
         <p className="dialog-text">On the phone: WhatsApp → Settings → Linked devices → Link a device, and scan this code. It renews itself; keep this dialog open.</p>
         <img className="whatsapp-qr" src={pending.qr} alt="WhatsApp pairing QR code" width={264} height={264} />
-      </> : !error && <p className="hint" role="status">Connecting to WhatsApp…</p>}
+      </> : !error && <p className="hint" role="status">Connecting to WhatsApp…{pending?.lastClose ? ` Last attempt: ${pending.lastClose}; retrying.` : ""}</p>}
       {error ? <p className="error" role="alert">{error}</p>
         : pending && (pending.qr || pending.code) && <p className="hint" role="status">Waiting for the phone… Expires at {new Date(pending.expiresAt).toLocaleTimeString()}.</p>}
       {state?.status === "connected" && <p className="hint" role="status">Connected. Loading recent chats…</p>}

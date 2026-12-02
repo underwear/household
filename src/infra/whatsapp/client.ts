@@ -1,5 +1,5 @@
 import makeWASocket, {
-  Browsers, BufferJSON, DisconnectReason, downloadContentFromMessage, getContentType, initAuthCreds, isJidGroup, isLidUser, isPnUser,
+  Browsers, BufferJSON, DisconnectReason, downloadContentFromMessage, fetchLatestWaWebVersion, getContentType, initAuthCreds, isJidGroup, isLidUser, isPnUser,
   jidNormalizedUser, makeCacheableSignalKeyStore, normalizeMessageContent, proto, toNumber,
   type AuthenticationCreds, type AuthenticationState, type SignalDataTypeMap, type WAMessage, type WASocket,
 } from "baileys";
@@ -13,7 +13,8 @@ export type WhatsAppStatus = "connecting" | "online" | "offline";
 export interface WhatsAppClientEvents {
   qr(qr: string): void;
   open(me: WhatsAppIdentity): void;
-  status(status: WhatsAppStatus): void;
+  /** `reason`: why it went offline (`closeReason`), when it did. */
+  status(status: WhatsAppStatus, reason?: string): void;
   /** WhatsApp ended this linked device (unlinked on the phone): its keys are dead. */
   loggedOut(): void;
   /** The pairing code asked for is void (the socket closed before the phone used it): ask again on the next QR. */
@@ -154,17 +155,53 @@ const contact = (c: { id: string; lid?: string; phoneNumber?: string; name?: str
  * until WhatsApp logs the device out or `end` is called. It never marks the account online, so the phone keeps
  * its notifications.
  */
+/**
+ * The WhatsApp Web version a socket presents. The one Baileys ships with ages: WhatsApp then refuses it (405
+ * "Connection Failure"), before any QR, and a linked device stays offline. The current one is asked of WhatsApp
+ * (`fetchLatestWaWebVersion`), kept for six hours and asked again after a refusal; Baileys' own when it cannot be.
+ */
+type WaVersion = [number, number, number];
+let knownVersion: { version: WaVersion; at: number } | undefined;
+const VERSION_TTL_MS = 6 * 60 * 60_000;
+export async function waWebVersion(fetchLatest: () => Promise<{ version: WaVersion; isLatest?: boolean }> = () => fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) }), now = Date.now(), fresh = false): Promise<WaVersion | undefined> {
+  if (!fresh && knownVersion && now - knownVersion.at < VERSION_TTL_MS) return knownVersion.version;
+  try {
+    const { version, isLatest } = await fetchLatest();
+    if (isLatest === false || !Array.isArray(version) || version.length !== 3 || !version.every(Number.isSafeInteger)) return knownVersion?.version;
+    knownVersion = { version, at: now };
+    return version;
+  } catch { return knownVersion?.version; }
+}
+/** Forgets the version kept (tests). */
+export const forgetWaWebVersion = () => { knownVersion = undefined; };
+
+/** Why a socket closed, in words for the log and the admin: the status code WhatsApp gave, named. */
+export function closeReason(code: number | undefined, message?: string): string {
+  const named: Record<number, string> = {
+    405: "WhatsApp refused this client version",
+    401: "WhatsApp logged this device out",
+    403: "WhatsApp forbade this connection",
+    408: "the connection timed out",
+    428: "WhatsApp closed the connection",
+    440: "another session took over this linked device",
+    500: "WhatsApp reported a bad session",
+    503: "WhatsApp is unavailable",
+    515: "a restart is required",
+  };
+  return `${code ? `${named[code] ?? "closed"} (${code})` : "closed"}${message && !named[code ?? 0] ? `: ${message}` : ""}`;
+}
+
 export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, events, log }) => {
   const { state, saveCreds } = authState(store, auth);
   const logger = silent(log);
-  let sock: WASocket, ended = false, failures = 0, timer: ReturnType<typeof setTimeout> | undefined, codeAsked = false, opened = false;
+  let sock: WASocket | undefined, ended = false, failures = 0, timer: ReturnType<typeof setTimeout> | undefined, codeAsked = false, opened = false;
   /** LIDs already folded into their numbers in the store. */
   const folded = new Map<string, string>();
   /** A LID's number, if WhatsApp mapped it; what was kept under the LID moves to the number once. */
   const number = async (jid: string | undefined) => {
     if (!jid || !isLidUser(jid)) return jid;
     if (folded.has(jid)) return folded.get(jid)!;
-    const found = await sock.signalRepository.lidMapping.getPNForLID(jid).catch(() => null);
+    const found = sock ? await sock.signalRepository.lidMapping.getPNForLID(jid).catch(() => null) : null;
     if (!found) return jid;
     const pnJid = jidNormalizedUser(found);
     folded.set(jid, pnJid);
@@ -210,7 +247,7 @@ export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, 
     } catch (error) {
       const status = (error as any)?.status ?? (error as any)?.output?.statusCode;
       if (reuploaded || ![404, 410].includes(status)) throw error;
-      const fresh = await sock.updateMediaMessage(message);
+      const fresh = await ready().updateMediaMessage(message);
       return download(JSON.stringify(fresh, BufferJSON.replacer), true);
     }
   };
@@ -251,10 +288,15 @@ export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, 
       store.upsertChat(connection(), jid, { ...(c.name ? { name: c.name } : {}), ...(last ? { last } : {}) });
     }
   });
-  const connect = () => {
+  let refreshVersion = false;
+  const connect = async () => {
     if (ended) return;
     events.status("connecting");
+    const version = await waWebVersion(undefined, Date.now(), refreshVersion);
+    refreshVersion = false;
+    if (ended) return;
     sock = makeWASocket({
+      ...(version ? { version } : {}),
       // Desktop + full history advertises WEB/DARWIN, which WhatsApp closes with 428 before issuing a QR.
       // Chrome advertises WEB_BROWSER and keeps full-history sync without the rejected desktop identity.
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) }, logger, browser: Browsers.macOS("Chrome"),
@@ -296,10 +338,14 @@ export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, 
       }
       if (update.connection === "close") {
         const code = (update.lastDisconnect?.error as any)?.output?.statusCode;
+        // Every close is said once, with why (WhatsApp's code, named), not only one kind of it.
+        if (code !== DisconnectReason.restartRequired) log?.(`whatsapp: connection ${closeReason(code, (update.lastDisconnect?.error as Error | undefined)?.message)}; ${code === DisconnectReason.loggedOut ? "the device must be paired again" : "retrying"}`);
+        // A refused version: the next attempt asks WhatsApp for the current one.
+        if (code === 405) refreshVersion = true;
         // Only WhatsApp saying so ends the device; everything else (a conflict, a stream error) keeps the keys and retries.
         if (code === DisconnectReason.loggedOut) { ended = true; events.status("offline"); events.loggedOut(); return; }
-        if (code === DisconnectReason.connectionReplaced) log?.("whatsapp: another session took over this linked device (a restored backup still running?); retrying later");
-        events.status("offline");
+        if (code === DisconnectReason.connectionReplaced) log?.("whatsapp: a restored backup or another Household may still run this linked device");
+        events.status("offline", closeReason(code, (update.lastDisconnect?.error as Error | undefined)?.message));
         // A pairing code binds the socket it was asked on: once that closes, the next one has to register afresh.
         if (codeAsked && !opened && code !== DisconnectReason.restartRequired) {
           codeAsked = false;
@@ -308,12 +354,16 @@ export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, 
         }
         // A new pairing asks for one restart; anything else backs off up to five minutes.
         const delay = code === DisconnectReason.restartRequired ? 0 : code === DisconnectReason.connectionReplaced ? 300_000 : Math.min(300_000, 2_000 * 2 ** Math.min(failures++, 8));
-        timer = setTimeout(connect, delay);
+        timer = setTimeout(() => void connect(), delay);
       }
     });
   };
-  connect();
-  const ready = () => { if (ended) throw new Error("This WhatsApp connection is closed"); return sock; };
+  void connect();
+  const ready = (): WASocket => {
+    if (ended) throw new Error("This WhatsApp connection is closed");
+    if (!sock) throw new Error("WhatsApp is still connecting; try again in a moment");
+    return sock;
+  };
   const quotedMessage = (q: WhatsAppMessageRef): WAMessage => ({ key: { remoteJid: q.chat, id: q.id, fromMe: q.fromMe, ...(q.sender && isJidGroup(q.chat) ? { participant: q.sender } : {}) }, message: { conversation: q.text ?? "" } });
   const sent = (m: WAMessage | undefined) => { if (!m?.key.id) throw new Error("WhatsApp did not confirm the message"); void save([m]); return { id: m.key.id }; };
   return {
@@ -332,7 +382,7 @@ export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, 
       return found?.exists ? jidNormalizedUser(found.jid) : undefined;
     },
     download: async raw => { ready(); return download(raw); },
-    logout: async () => { const s = sock; ended = true; clearTimeout(timer); await s.logout().catch(() => {}); s.end(undefined); },
+    logout: async () => { const s = sock; ended = true; clearTimeout(timer); await s?.logout().catch(() => {}); s?.end(undefined); },
     end: () => { ended = true; clearTimeout(timer); sock?.end(undefined); },
   };
 };

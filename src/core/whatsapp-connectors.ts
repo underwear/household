@@ -25,12 +25,14 @@ export interface WhatsAppConnectionView {
   /** WhatsApp unlinked this device: pair again. */
   needsReconnect: boolean;
   link: WhatsAppLink;
+  /** Why its last connection closed, while it is not online ("WhatsApp refused this client version (405)"). */
+  lastClose?: string;
   chats: number;
   messages: number;
 }
 export interface WhatsAppConnectorsView { connections: WhatsAppConnectionView[] }
 export interface WhatsAppPairingView { id: string; expiresAt: string }
 export type WhatsAppPollView =
-  | { status: "pending"; qr?: string; code?: string; expiresAt: string }
+  | { status: "pending"; qr?: string; code?: string; expiresAt: string; /** Why its last attempt closed, before any QR. */ lastClose?: string }
   | { status: "connected"; connection: string }
   | { status: "failed"; error: string };

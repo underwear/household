@@ -28,7 +28,7 @@ interface Connection {
   writePolicy: ConnectorWritePolicy; pets: string[]; connectedAt: string; needsReconnect: boolean;
 }
 /** A linked device, running: a live connection's, or one being paired. */
-interface Link { auth: string; connection: string; client: WhatsAppClient; status: WhatsAppLink }
+interface Link { auth: string; connection: string; client: WhatsAppClient; status: WhatsAppLink; /** Why it last closed. */ lastClose?: string }
 interface Pairing {
   house: string; binding: string; name?: string; pets: string[]; writePolicy: ConnectorWritePolicy;
   /** The connection paired again, if any. */
@@ -57,7 +57,7 @@ export class WhatsAppConnectors {
     return {
       id: c.id, name: c.name ?? c.account ?? `+${c.phone}`, phone: `+${c.phone}`, ...(c.account ? { account: c.account } : {}),
       writePolicy: c.writePolicy, pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect,
-      link: c.needsReconnect ? "offline" : link?.status ?? "offline", ...this.data.counts(c.id),
+      link: c.needsReconnect ? "offline" : link?.status ?? "offline", ...(link?.status !== "online" && link?.lastClose ? { lastClose: link.lastClose } : {}), ...this.data.counts(c.id),
     };
   }
   private house(name: string) { const h = this.houses.find(h => h.name === name); if (!h) throw new HouseholdError("Workspace not found"); return h; }
@@ -100,7 +100,7 @@ export class WhatsAppConnectors {
     return {
       qr: () => { if (this.links.get(link.connection) === link) this.loggedOut(link.connection, link); },
       open: (me: WhatsAppIdentity) => this.update(link.connection, item => { if (item.auth === link.auth && me.name) item.account = me.name; }),
-      status: (status: WhatsAppLink) => { link.status = status; },
+      status: (status: WhatsAppLink, reason?: string) => { link.status = status; if (reason) link.lastClose = reason; else if (status === "online") delete link.lastClose; },
       loggedOut: () => this.loggedOut(link.connection, link),
     };
   }
@@ -158,7 +158,7 @@ export class WhatsAppConnectors {
           }
         },
         open: me => { if (p.connected) live.open(me); else if (this.pairings.get(id) === p) this.paired(id, p, me); },
-        status: status => { link.status = status; },
+        status: (status, reason) => { link.status = status; if (reason) link.lastClose = reason; else if (status === "online") delete link.lastClose; },
         loggedOut: () => { if (p.connected) live.loggedOut(); else if (this.pairings.get(id) === p) { p.error = "WhatsApp refused this pairing. Start again."; link.client.end(); } },
         codeExpired: () => { if (!p.connected) { p.codeAsked = false; delete p.code; } },
       },
@@ -208,7 +208,7 @@ export class WhatsAppConnectors {
     if (p.connected) return { status: "connected", connection: p.connected };
     if (p.error) { const error = p.error; this.drop(id); return { status: "failed", error }; }
     const qr = p.qr && !p.code ? await QRCode.toDataURL(p.qr, { margin: 1, width: 264, errorCorrectionLevel: "L" }) : undefined;
-    return { status: "pending", expiresAt: new Date(p.expires).toISOString(), ...(qr ? { qr } : {}), ...(p.code ? { code: p.code } : {}) };
+    return { status: "pending", expiresAt: new Date(p.expires).toISOString(), ...(qr ? { qr } : {}), ...(p.code ? { code: p.code } : {}), ...(!qr && !p.code && p.link.lastClose ? { lastClose: p.link.lastClose } : {}) };
   }
   cancel(house: string, id: string, binding: string) { const p = this.pairing(house, id, binding); if (!p.connected) this.drop(id); }
   /** An unfinished pairing ends: its device, keys and what it saw go. */
