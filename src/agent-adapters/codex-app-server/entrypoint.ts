@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { codexPermissions } from "./modes";
+import { codexPermissions, codexSandboxArgs } from "./modes";
 
 type Packet = { id?: string | number; method?: string; params?: any; result?: any; error?: { code: number; message: string } };
 type BridgeOptions = { command?: string[]; socket?: string; home?: string; env?: Record<string, string | undefined>; post?: (packet: Packet, signal?: AbortSignal) => Promise<any> };
@@ -58,6 +58,7 @@ export async function runBridge(options: BridgeOptions = {}) {
   };
   const args = ["app-server", "--stdio", "-c", `forced_login_method="${apiKey ? "api" : "chatgpt"}"`, "-c", 'model_provider="openai"', "-c", `model=${JSON.stringify(model)}`,
     "-c", `approval_policy=${JSON.stringify(permissions.approvalPolicy)}`, "-c", `sandbox_mode=${JSON.stringify(permissions.sandbox)}`, "-c", `approvals_reviewer=${JSON.stringify(permissions.approvalsReviewer)}`,
+    ...codexSandboxArgs(permissions.sandbox, home),
     ...(reasoningEffort === undefined ? [] : ["-c", `model_reasoning_effort=${JSON.stringify(reasoningEffort)}`]),
     "-c", "features.guardian_approval=true",
     "-c", 'cli_auth_credentials_store="ephemeral"', "-c", "check_for_update_on_startup=false", "-c", "features.default_mode_request_user_input=true",

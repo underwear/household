@@ -38,7 +38,7 @@ test("workers preserve parent launch settings, share channels without changing d
   expect(worker).toMatchObject({ parent: "parent", cwd: task.cwd, cpus: 3, memoryMiB: 2048 });
   expect(f.sent).toEqual([{ house: "home", pet: "sw-review", text: task.task }, UP("sw-review")]);
   const expanded = f.workers.expanded(f.config);
-  expect(expanded.houses[0]!.pets[2]).toMatchObject({ name: "sw-review", model: "gpt-6.1-terra", mode: "auto", agent: "codex-app-server", sideworker: { parent: "parent", cwd: task.cwd } });
+  expect(expanded.houses[0]!.pets[2]).toMatchObject({ name: "sw-review", model: "gpt-6.1-terra", mode: "bypassPermissions", agent: "codex-app-server", sideworker: { parent: "parent", cwd: task.cwd } });
   expect(expanded.houses[0]!.channels[0]).toMatchObject({ pets: ["parent", "sw-review"], default: "parent" });
   expect(f.config.houses[0]!.pets).toHaveLength(2);
   expect(new Sideworkers(f.deps).list("home")).toEqual([{ ...worker, starting: undefined }]); // up: no longer starting

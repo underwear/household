@@ -29,10 +29,10 @@ test("API keys use an API-only placeholder and Terra is the economical default",
 });
 
 test("native permission modes keep approval policy, sandbox and reviewer independent; manual remains an alias", () => {
-  expect(CODEX_MODES.options.map(option => option.id)).toEqual(["auto", "autoReview", "readOnly", "bypassPermissions"]);
-  expect(CODEX_MODES.default).toBe("auto");
-  expect(CODEX_MODES.aliases).toEqual({ manual: "auto" });
-  expect(codexPermissions("auto")).toEqual({ approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "user" });
+  expect(CODEX_MODES.options.map(option => option.id)).toEqual(["bypassPermissions", "autoReview", "readOnly"]);
+  expect(CODEX_MODES.default).toBe("bypassPermissions");
+  expect(CODEX_MODES.aliases).toEqual({ auto: "bypassPermissions", manual: "bypassPermissions" });
+  expect(codexPermissions("auto")).toEqual(codexPermissions("bypassPermissions"));
   expect(codexPermissions("manual")).toEqual(codexPermissions("auto"));
   expect(codexPermissions("autoReview")).toEqual({ approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "auto_review" });
   expect(codexPermissions("readOnly")).toEqual({ approvalPolicy: "on-request", sandbox: "read-only", approvalsReviewer: "user" });
@@ -40,8 +40,9 @@ test("native permission modes keep approval policy, sandbox and reviewer indepen
   expect(() => codexPermissions("unknown")).toThrow("Unsupported Codex permission mode");
   const agents = new Map([[codexAppServer.name, codexAppServer]]);
   const keys = [{ name: "openai", provider: "openai" as const, value: "sk-household-test-key" }];
-  expect(agentOf(agents, { name: "probe", agent: codexAppServer.name, key: "openai", mode: "manual" }, keys)).toMatchObject({ mode: "auto" });
-  expect(agentOf(agents, { name: "probe", agent: codexAppServer.name, key: "openai" }, keys)).toMatchObject({ mode: "auto" });
+  expect(agentOf(agents, { name: "probe", agent: codexAppServer.name, key: "openai", mode: "manual" }, keys)).toMatchObject({ mode: "bypassPermissions" });
+  expect(agentOf(agents, { name: "probe", agent: codexAppServer.name, key: "openai", mode: "auto" }, keys)).toMatchObject({ mode: "bypassPermissions" });
+  expect(agentOf(agents, { name: "probe", agent: codexAppServer.name, key: "openai" }, keys)).toMatchObject({ mode: "bypassPermissions" });
 });
 
 test("automatic reviews correlate exact native target item and never produce standalone chat notices or copy private inputs", () => {
@@ -248,6 +249,8 @@ if(p.method==='turn/start'){out({method:'turn/started',params:{threadId:'thread1
     expect(observed.args).toContain(`approvals_reviewer=${JSON.stringify(expected.approvalsReviewer)}`);
     expect(observed.args).toContain(`sandbox_mode=${JSON.stringify(expected.sandbox)}`);
     expect(observed.args).toContain(`approval_policy=${JSON.stringify(expected.approvalPolicy)}`);
+    const sandboxArgs = ["sandbox_workspace_write.network_access=true", `sandbox_workspace_write.writable_roots=${JSON.stringify([`${home}/.household`])}`];
+    for (const arg of sandboxArgs) expect(observed.args.includes(arg)).toBe(expected.sandbox === "workspace-write");
     if (mode === "autoReview") {
       await fetch("http://local/send", { unix: bridge.socket, method: "POST", body: JSON.stringify({ text: "Test review" }) });
       for (let i = 0; i < 100 && !posted.some(p => p.method === "item/autoApprovalReview/completed"); i++) await Bun.sleep(5);
