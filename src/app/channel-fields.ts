@@ -1,3 +1,4 @@
+import { httpTokenCheck } from "../channel-adapters/http";
 import { slackTokenCheck, slackAppTokenCheck } from "../channel-adapters/slack";
 import { telegramBotToken } from "../channel-adapters/telegram";
 import type { ChannelConfig, ChannelKinds, FieldCheck } from "../core/channels";
@@ -15,7 +16,7 @@ export type ChannelChecks = ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>
  */
 export function channelChecks(telegramApi?: string): ChannelChecks {
   const botToken = telegramBotToken(telegramApi);
-  return new Map([["telegram-dm", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-private", new Map([["token", botToken]])], ["telegram-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-plain-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["slack-private", new Map([["token", slackTokenCheck()], ["appToken", slackAppTokenCheck]])]]);
+  return new Map([["telegram-dm", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-private", new Map([["token", botToken]])], ["telegram-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-plain-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["slack-private", new Map([["token", slackTokenCheck()], ["appToken", slackAppTokenCheck]])], ["http-endpoint", new Map([["token", httpTokenCheck]])]]);
 }
 
 const fieldOf = (channel: ChannelConfig, key: string) => (channel as unknown as Record<string, unknown>)[key];

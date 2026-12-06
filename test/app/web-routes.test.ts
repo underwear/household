@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { channelChecks } from "../../src/app/channel-fields";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
+import { http, httpEndpoint } from "../../src/channel-adapters/http";
 import { slack, slackPrivate } from "../../src/channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../../src/channel-adapters/telegram";
 import { WebAuth } from "../../src/app/web-auth";
@@ -232,8 +233,8 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     state: "running",
     // Its permission modes as claude calls them, bypass by default.
     agents: expect.arrayContaining([{ name: "claude-code-tmux", terminal: true, dynamicModels: false, modelOptions: expect.any(Array), models: ["opus", "sonnet", "haiku", "fable"], defaultModel: "opus", modes: [{ id: "auto", label: "Auto" }, { id: "manual", label: "Manual" }, { id: "acceptEdits", label: "Accept edits" }, { id: "plan", label: "Plan" }, { id: "bypassPermissions", label: "Bypass permissions" }, { id: "dontAsk", label: "Don't ask" }], defaultMode: "bypassPermissions", settings: [expect.objectContaining({ key: "claudeAiConnectors", checkbox: true, petOnly: true, defaultLabel: "disabled" }), { key: "subagentModel", label: "Subagent model", description: expect.any(String), options: [{ id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" }], defaultLabel: "the bot's own model" }], providers: ["anthropic"] }]),
-    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate], // the kinds, with their own fields, as their adapters describe them
-    platforms: [telegram, slack].map(({ valid: _valid, ...spec }) => spec), // its check stays on the server
+    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint], // the kinds, with their own fields, as their adapters describe them
+    platforms: [telegram, slack, http].map(({ valid: _valid, ...spec }) => spec), // its check stays on the server
     providers: ["anthropic", "openai"],
     noteMax: 200,
     host: HOST, // the most one pet may be given
@@ -241,7 +242,7 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
   expect(telegramPrivate).toMatchObject({ platform: "telegram", audience: "private", chat: { key: "chat" }, fields: [{ key: "token", mono: true, wide: true }] });
   const work: HouseView = {
     name: "work",
-    features: { preview: false, sideworkers: true, scouts: false, inboxes: false },
+    features: { preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false },
     preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" },
     resources: expect.any(Object),
     sideworkerProfiles: [],
@@ -270,7 +271,7 @@ test("create a house, add and remove hosts, delete it: in household.yaml with it
   await signIn();
   const created = await call("POST", "/api/houses", { name: "lab" });
   expect(created.status).toBe(201);
-  expect(await created.json()).toEqual({ house: { name: "lab", features: { preview: false, sideworkers: true, scouts: false, inboxes: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, resources: expect.any(Object), sideworkerProfiles: [], allow: [], owners: [], channels: [], pets: [] } } satisfies WriteView);
+  expect(await created.json()).toEqual({ house: { name: "lab", features: { preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, resources: expect.any(Object), sideworkerProfiles: [], allow: [], owners: [], channels: [], pets: [] } } satisfies WriteView);
   expect(applied).toEqual(["reload"]);
 
   const added = await call("POST", "/api/houses/work/allow", { host: "db.internal:5432" });
@@ -332,7 +333,7 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: " " }, 400, "is not a person's id"],
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "@oleg" }, 400, "'@oleg' is not a Telegram user id (A number; @userinfobot tells yours.)"], // the platform's check
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "9007199254740992" }, 400, "is not a Telegram user id"], // past 2^53 - 1
-    ["POST", "/api/houses/work/owners", { platform: "Telegram", id: "1" }, 400, "unknown platform 'Telegram' (known: telegram, slack)"],
+    ["POST", "/api/houses/work/owners", { platform: "Telegram", id: "1" }, 400, "unknown platform 'Telegram' (known: telegram, slack, http)"],
     ["POST", "/api/houses/work/owners", { id: "7" }, 400, "platform"],
     ["POST", "/api/houses/work/pets", { name: "Chair" }, 400, "invalid bot name 'Chair'"],
     ["POST", "/api/houses/work/pets", { name: "sibling" }, 400, "bot 'sibling' already exists"],
@@ -1274,4 +1275,28 @@ test("a write answers once its reload is done, or after a short wait that it is 
   expect(answer.status).toBe(201);
   expect(await answer.json()).toMatchObject({ applying: true, house: { name: "slow" } });
   release();
+});
+
+test("an HTTP endpoint is added only with its beta on; its caller becomes an owner; its token is never sent back, and an edit without one keeps it", async () => {
+  const { call, signIn, store } = setup();
+  await signIn();
+  const TOKEN_VALUE = "endpoint-token-0123456789";
+  const fields = { kind: "http-endpoint", chat: "homepod", name: "HomePod", token: TOKEN_VALUE, port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: ["sibling"] };
+  const off = await call("POST", "/api/houses/work/channels", fields);
+  expect(off.status).toBe(400);
+  expect(((await off.json()) as { error: string }).error).toContain("HTTP channels are off");
+  expect((await call("PUT", "/api/houses/work/features", { features: { httpChannels: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
+  expect(((await (await call("POST", "/api/houses/work/channels", { ...fields, token: "short" })).json()) as { error: string }).error).toContain("16 or more");
+  const added = await call("POST", "/api/houses/work/channels", fields);
+  expect(added.status).toBe(201);
+  const text = JSON.stringify(await added.json());
+  expect(text).not.toContain(TOKEN_VALUE);
+  const work = (await store.load()).houses[0]!;
+  expect(work.people.owners).toContainEqual({ platform: "http", id: "homepod" });
+  expect(work.channels.at(-1)).toMatchObject({ kind: "http-endpoint", chat: "homepod", token: TOKEN_VALUE, port: 8790, waitSeconds: 20, replyText: "Got it." });
+  const view = ((await (await call("GET", "/api/houses/work")).json()) as HouseView).channels.find((channel) => channel.kind === "http-endpoint")!;
+  expect(view).toMatchObject({ platform: "http", fields: { token: "", port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, shown: { token: "token set" } });
+  expect((await call("PATCH", "/api/houses/work/channels/homepod", { token: "", replyText: "On it.", waitSeconds: "0" })).status).toBe(200);
+  expect((await store.load()).houses[0]!.channels.at(-1)).toMatchObject({ token: TOKEN_VALUE, replyText: "On it.", waitSeconds: 0 });
+  expect(((await (await call("PATCH", "/api/houses/work/channels/homepod", { waitSeconds: "121" })).json()) as { error: string }).error).toContain("waiting is 0 to 120");
 });

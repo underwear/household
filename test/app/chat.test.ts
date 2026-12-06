@@ -2082,3 +2082,53 @@ test("secret update and deletion cards accept only the owner and apply once", as
     await service.stop();
   }
 });
+
+test("a one-way channel gets the pet's words of a turn it started; its cards, questions and notices go where the owner can answer, and it never becomes the pet's last place", async () => {
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const ASKED = petPlaceKey("sibling", channelKey(HTTP));
+  const { chat, byKey, calls } = setup();
+  await chat.setHouses([work([HTTP, DM])]); // the endpoint first: still never where cards go
+  const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
+  const dm = byKey.get(`work/${KEY}`)!;
+  endpoint.oneWay = true;
+  await chat.notice("work", "sibling", "Hello");
+  expect(dm.calls).toEqual(["notice 🤖 Sibling: Hello"]);
+  await endpoint.say(text("lights on", { place: ASKED }));
+  const asked = message({ ref: ref("lights on"), text: "lights on" }, ASKED);
+  chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [asked] });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t1", messages: [asked] });
+  await chat.reply("work", "sibling", "On it.");
+  expect(endpoint.calls).toEqual(["seen lights on", "post 🤖 Sibling: On it."]);
+  // A helper spawned now is placed where the owner can talk with it, never in the endpoint.
+  expect(chat.spawnPlace("work", "sibling")).toMatchObject({ channel: KEY, origin: SIBLING });
+  expect(() => chat.spawnPlace("work", "sibling", "pet:sibling@c1")).toThrow("one-way channel"); // the endpoint, named
+  const answer = chat.ask("work", "sibling", color);
+  await waitFor(() => dm.calls.some((call) => call.includes("Sibling asks")));
+  await chat.notice("work", "sibling", "Something to know");
+  expect(dm.calls.at(-1)).toBe("notice 🤖 Sibling: Something to know");
+  // Words through the endpoint are a message, never the answer to the question waiting.
+  await endpoint.say(text("Red", { place: ASKED }));
+  expect(calls.at(-1)).toContain("Red");
+  const card = `post-${dm.calls.findIndex((call) => call.includes("Sibling asks")) + 1}`;
+  await dm.press(card, 1, "Green", { place: SIBLING });
+  expect(await answer).toEqual({ kind: "answers", answers: [{ chosen: ["Green"] }] });
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "t1" });
+  // After the turn, Household's notices still go where the pet was last written to in a channel that can answer.
+  await endpoint.say(text("later", { place: ASKED }));
+  chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [message({ ref: ref("later"), text: "later" }, ASKED)] });
+  await chat.notice("work", "sibling", "Done for today");
+  expect(dm.calls.at(-1)).toBe("notice 🤖 Sibling: Done for today");
+  expect(endpoint.calls).toEqual(["seen lights on", "post 🤖 Sibling: On it.", "seen later"]);
+  await chat.stop();
+});
+
+test("a bot whose only channel is one-way has no chat for a secret prompt: it fails visibly", async () => {
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const { chat, byKey } = setup();
+  await chat.setHouses([work([HTTP])]);
+  const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
+  endpoint.oneWay = true;
+  await expect(chat.secretNotice("work", "sibling", "Send /secret …")).rejects.toThrow("No chat is available for secret entry");
+  expect(endpoint.calls).toEqual([]);
+  await chat.stop();
+});

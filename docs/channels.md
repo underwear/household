@@ -21,6 +21,7 @@ You are its **owner**: setup adds your messenger id, and bots take orders and ap
 | **Telegram private chat, plain** | a share of one conversation | a single bot |
 | **Telegram group, plain** | a seat in the group's conversation | bots among people: a family or team chat |
 | **Slack DM** | the default in Messages, others in threads | you live in Slack |
+| **HTTP endpoint** (beta) | requests to answer, one bot only | a voice shortcut or a script |
 
 Several bots share one channel. Talk to one in its topic or thread, by name (`Chef, plan dinner`), or by replying to it; the **default** bot gets the rest. **Stop** on a bot's message, or `/stop`, stops it. [Sideworkers](../sideworkers/) and [scouts](../scouts/) report in their bot's channel, each in a topic or thread of its own.
 
@@ -46,6 +47,21 @@ Bots see only your DM with the app, not your Slack channels, and the app's token
 Then add the channel as **Slack Bot DM**. To revoke, remove the channel and delete the app.
 
 </details>
+
+## HTTP endpoint (beta)
+
+Some callers cannot hold a chat: a Siri shortcut on a HomePod, a home automation, a script. An HTTP endpoint lets them send a bot text and get its words back, to show or read aloud. It is a beta: turn on **HTTP channels** in the workspace's features first.
+
+An endpoint answers for one bot, at a path and port you choose. The bot sees the channel's name with every request, so name it after what calls it, and tell the bot what that is. A request carries the endpoint's token in a header; one without it is refused before the bot hears of it.
+
+How long a request waits is up to you:
+
+- **0 seconds**: the request gets your reply text at once, and the bot works on the message in the background. What it says then reaches nobody, and it is told so.
+- **Up to 120 seconds**: the request waits for the bot to finish its turn and gets everything it said, or what it has said so far when time runs out, or your reply text when that is nothing.
+
+One request waits at a time; another meanwhile gets the reply text at once, and its message still reaches the bot. Nothing can be pressed over HTTP, so the bot's questions and approval cards go to your messenger, where you last wrote to the bot.
+
+⚠️ Whoever holds the token speaks to the bot as you: the endpoint's caller is an owner (remove that owner, and requests reach the bot as a guest's). Keep the endpoint on this computer or your home network; to reach it from outside, put HTTPS in front of it at your router. An address that keeps sending a wrong token is shut out for a while.
 
 ## Going further
 

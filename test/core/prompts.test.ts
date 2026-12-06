@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { systemPrompt, type PromptRole } from "../../src/core/prompts";
 import { SCOUT_TOOLS } from "../../src/app/scouts";
 
-const all = { scouts: true, preview: true, sideworkers: true, inboxes: true };
-const none = { scouts: false, preview: false, sideworkers: false, inboxes: false };
+const all = { scouts: true, preview: true, sideworkers: true, inboxes: true, httpChannels: false };
+const none = { scouts: false, preview: false, sideworkers: false, inboxes: false, httpChannels: false };
 const pet: PromptRole = { kind: "pet" };
 const worker: PromptRole = { kind: "sideworker", name: "sibling-w1", parent: "sibling", house: "work", cwd: "/home/agent/work/app", branch: "w1" };
 const scout: PromptRole = { kind: "scout", name: "prod-ops", parent: "sibling", house: "work", instructions: "Read first, change nothing.\n" };

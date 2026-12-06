@@ -145,6 +145,8 @@ export interface DaemonDeps {
   lifecycleClock?: Clock;
   /** How a domain a pet asks for is resolved before its owner is asked; tests stub it. */
   networkResolve?: Resolve;
+  /** Filled with the ports the daemon listens on (its web UI, its agent API), so no HTTP endpoint takes one. */
+  reservedPorts?: Set<number>;
 }
 
 /** The agent API's port when the config's `daemon.agentPort` is not set. */
@@ -876,6 +878,7 @@ export async function startDaemon(deps: DaemonDeps) {
       webOff = taken ? `port ${port} is taken: set daemon.webPort in the config, then restart` : (error as Error).message;
       return events.error(`web UI off: ${webOff}`);
     }
+    deps.reservedPorts?.add(web.port);
     events.info(`web UI on http://127.0.0.1:${web.port}: sign in with \`house dashboard\``);
   }
 
@@ -918,12 +921,14 @@ export async function startDaemon(deps: DaemonDeps) {
     const initial = await enqueue(async () => {
       const loaded = await config.load();
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
+      deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
       agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && !p.scout && !p.sideworker))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&!p.scout&&!p.sideworker))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&!p.scout&&!p.sideworker))), ...previewTools(previews), { ...secretRequestTool(secretRequests), available: c => !scouts.isScout(c) }, { ...volumeRequestTool(volumeRequests), available: c => !scouts.isScout(c) && !sideworkers.worker(c.house, c.pet) }, ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesDirectory(paths)), chat, events, (house,pet)=>{
         // A scout's home is in its run's storage, not among the pets' homes.
         const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
         return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
       })], caller => !!sideworkers.worker(caller.house, caller.pet) || scouts.isScout(caller), {allow:(c,name)=>!scouts.isScout(c)||SCOUT_TOOLS.includes(name),redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)}) });
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
+      deps.reservedPorts?.add(agentApi.port);
       try {
         monitoring = new Monitoring(new MetricsStore(join(paths.stateDir, "metrics.db")), () => pets.monitoringStates(placed),
           (house, pet, command) => pets.exec(house, pet)(command));
@@ -1068,6 +1073,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const store = new SqliteStore(paths.database);
   const history = new HistoryRunner(paths.database, HISTORY_LIMITS.timeoutMs);
   const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API; // a fake Bot API, for the e2e run
+  const reservedPorts = new Set<number>();
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
   const onSignal = (name: string) => {
@@ -1096,11 +1102,12 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       whatsapp: store.whatsapp,
       records: store,
       history,
-      openChannels: openChannels({ state: store, events, telegramApi }),
+      openChannels: openChannels({ state: store, events, telegramApi, reservedPorts: () => reservedPorts }),
       channelChecks: channelChecks(telegramApi),
       telegramApi,
       sessions: store,
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
+      reservedPorts,
     });
   } catch (error) {
     history.stop();

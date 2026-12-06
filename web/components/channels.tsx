@@ -1,5 +1,6 @@
 import { SlackSetup, slackUrl } from "./slack-setup";
-import { useState } from "react";
+import { Fragment, useState } from "react";
+import { houseFeatures } from "../../src/core/house-features";
 import { api, type ChannelFields, type ChannelKindView, type ChannelView, type WorkspaceView, type PlatformView } from "../api";
 import { Dialog } from "./dialog";
 import { CheckList, ChoiceList, SelectField, Switch, TextField } from "./fields";
@@ -34,8 +35,8 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
       danger: true,
       onConfirm: () => save(api.removeChannel(house.name, channel.chat), `Channel ${channel.name} removed`),
     });
-  // Owners on the platforms some kind of channel is on.
-  const used = platforms.filter((platform) => kinds.some((kind) => kind.platform === platform.platform));
+  // Owners on the platforms some kind of channel offered is on, or some owner already is.
+  const used = platforms.filter((platform) => offeredKinds(house, kinds).some((kind) => kind.platform === platform.platform) || house.owners.some((owner) => owner.platform === platform.platform));
   return (
     <Page
       title="Channels"
@@ -55,7 +56,9 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
                   <span className="strong ellipsis">{channelLabel(channel)}</span>
                   <span className="id ellipsis">
                     {/* A field that says what it is (a token: its bot) shows that, not the value. */}
-                    {[...Object.entries(channel.fields).map(([key, value]) => (key in channel.shown ? (channel.shown[key] ?? "") : value)).filter(Boolean), ...(channel.kind === "slack-private" ? [] : [`chat ${channel.chat}`]), ...(channel.forwardGeneral ? ["General → default bot"] : [])].join(" · ")}
+                    {channel.kind === "http-endpoint"
+                      ? endpointSummary(channel)
+                      : [...Object.entries(channel.fields).map(([key, value]) => (key in channel.shown ? (channel.shown[key] ?? "") : value)).filter(Boolean), ...(channel.kind === "slack-private" ? [] : [`chat ${channel.chat}`]), ...(channel.forwardGeneral ? ["General → default bot"] : [])].join(" · ")}
                     {/* A Slack DM's id says nothing to a person: a way to it instead. */}
                     {channel.kind === "slack-private" && (
                       <>
@@ -111,6 +114,30 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
   );
 }
 
+/** The kinds a new channel may be: an HTTP endpoint only while its beta is on in the workspace. */
+const offeredKinds = (house: WorkspaceView, kinds: ChannelKindView[]) => kinds.filter((kind) => kind.kind !== "http-endpoint" || houseFeatures(house).httpChannels);
+
+/** Kinds in beta: tagged so where they are chosen and set up. */
+const BETA = new Set(["telegram-private", "http-endpoint"]);
+const betaTag = <span className="tag busy">Beta</span>;
+
+/** An HTTP endpoint at a glance: where requests go, the header they carry the token in, and how long it waits. */
+function endpointSummary(channel: ChannelView): string {
+  const { bindAddress, port, authHeader, waitSeconds } = channel.fields;
+  const host = bindAddress?.includes(":") ? `[${bindAddress}]` : bindAddress;
+  const waits = waitSeconds === "0" ? "answers at once" : `waits ${waitSeconds} s`;
+  return [`POST http://${host}:${port}/${channel.chat}`, authHeader, channel.shown.token ?? "", waits].filter(Boolean).join(" · ");
+}
+
+/** A token for an endpoint: 32 random characters, safe in a header. */
+function newToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+/** What a kind's form starts with: its fields' defaults. */
+const initialFields = (spec: ChannelKindView | undefined) => Object.fromEntries((spec?.fields ?? []).flatMap((field) => (field.initial === undefined ? [] : [[field.key, field.initial]])));
+
 interface ChannelDialogProps {
   house: WorkspaceView;
   kinds: ChannelKindView[];
@@ -136,7 +163,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
   /** The kind chosen at the first step; undefined: at the first step. */
   const [kind, setKind] = useState(channel?.kind ?? chosenKind);
   const [choice, setChoice] = useState(channel?.kind ?? chosenKind ?? kinds[0]?.kind ?? "");
-  const [own, setOwn] = useState<Record<string, string>>(channel?.fields ?? {});
+  const [own, setOwn] = useState<Record<string, string>>(channel?.fields ?? initialFields(kinds.find((each) => each.kind === chosenKind)));
   const [chat, setChat] = useState(channel?.chat ?? "");
   /** The kind the fields were typed for: going back and on to the same kind keeps them. */
   const [typedFor, setTypedFor] = useState(channel?.kind ?? chosenKind);
@@ -160,7 +187,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
           confirmLabel: "Next",
           onConfirm: async () => {
             if (choice !== typedFor) {
-              setOwn({});
+              setOwn(initialFields(kinds.find((each) => each.kind === choice)));
               setChat("");
               setTypedFor(choice);
             }
@@ -172,7 +199,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
               label="Kind"
               value={choice}
               onChange={setChoice}
-              options={kinds.map((each) => ({ value: each.kind, label: each.kind === "telegram-private" ? <span className="cluster gap-2">{each.label}<span className="tag busy">Beta</span></span> : each.label, description: each.description, icon: <PlatformIcon platforms={platforms} platform={each.platform} small /> }))}
+              options={offeredKinds(house, kinds).map((each) => ({ value: each.kind, label: BETA.has(each.kind) ? <span className="cluster gap-2">{each.label}{betaTag}</span> : each.label, description: each.description, icon: <PlatformIcon platforms={platforms} platform={each.platform} small /> }))}
             />
           ),
         }}
@@ -205,20 +232,29 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
             {!house.owners.some((owner) => owner.platform === spec.platform) && (
               <p className="hint">You can add an owner later under Owners. Until then, everyone on this platform is a guest.</p>
             )}
-            {spec.kind === "telegram-private" && <p className="hint"><span className="tag busy">Beta</span>{" "}Threaded Mode is in beta. Topic behavior may vary between Telegram clients.</p>}
+            {spec.kind === "telegram-private" && <p className="hint">{betaTag}{" "}Threaded Mode is in beta. Topic behavior may vary between Telegram clients.</p>}
+            {spec.kind === "http-endpoint" && <p className="hint">{betaTag}{" "}Whoever holds the token speaks to the bot as you. Keep the endpoint on your network, or behind HTTPS at your router.</p>}
             {spec.fields
               .filter((field) => field.wide)
               .map((field) => (
-                <TextField
-                  key={field.key}
-                  label={field.label}
-                  hint={field.hint}
-                  help={field.help}
-                  mono={field.mono}
-                  placeholder={field.placeholder}
-                  value={own[field.key] ?? ""}
-                  onChange={(value) => setOwn({ ...own, [field.key]: value })}
-                />
+                <Fragment key={field.key}>
+                  <TextField
+                    label={field.label}
+                    hint={channel && field.secret ? "Leave empty to keep the current one." : field.hint}
+                    help={field.help}
+                    mono={field.mono}
+                    placeholder={channel && field.secret ? channel.shown[field.key] ?? field.placeholder : field.placeholder}
+                    value={own[field.key] ?? ""}
+                    onChange={(value) => setOwn({ ...own, [field.key]: value })}
+                  />
+                  {spec.kind === "http-endpoint" && field.key === "token" && (
+                    <div>
+                      <button type="button" className="btn small" onClick={() => setOwn({ ...own, token: newToken() })}>
+                        Generate token
+                      </button>
+                    </div>
+                  )}
+                </Fragment>
               ))}
             {(() => {
               const chatField = <TextField label={spec.chat.label} hint={spec.chat.hint} help={spec.chat.help} mono={spec.chat.mono} placeholder={spec.chat.placeholder} readOnly={channel !== undefined} value={chat} onChange={setChat} />;
@@ -243,7 +279,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                 </FormGrid>
               );
             })()}
-            <TextField label="Name" value={name} onChange={setName} placeholder={spec.label} />
+            <TextField label="Name" value={name} onChange={setName} placeholder={spec.label} hint={spec.kind === "http-endpoint" ? "The bot sees it with every request: say what calls it (HomePod, a script)." : undefined} />
             <CheckList
               label="Bots"
               options={house.pets.filter(pet => !pet.sideworker).map((pet) => ({

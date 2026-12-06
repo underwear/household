@@ -203,8 +203,9 @@ export class Chat {
 
   /** Secret prompts must fail visibly when there is no channel, never silently become a log line. */
   async secretNotice(house: string, pet: string, text: string): Promise<void> {
-    const { spot, problem } = this.currentTarget(house, pet);
-    if (problem || !spot?.channel) throw new HouseholdError("No chat is available for secret entry");
+    const { spot, problem } = this.interactiveTarget(house, pet);
+    // A one-way channel (the bot has no other) shows it to nobody unless a request happens to wait: no chat either.
+    if (problem || !spot?.channel || spot.channel.oneWay) throw new HouseholdError("No chat is available for secret entry");
     const refs = await spot.channel.notice(spot.place, text, undefined, "html");
     this.posted(house, pet, spot.place, refs, { kind: "household" }, text);
   }
@@ -293,6 +294,16 @@ export class Chat {
     catch (error) { return { problem: (error as Error).message }; }
   }
 
+  /**
+   * Where Household's cards and notices for the pet go: where its words go now, unless that is a one-way channel (an
+   * HTTP endpoint answers its request, and nothing can be pressed or answered there later); then where it was last
+   * written to in a channel that can (a one-way channel never becomes that place).
+   */
+  private interactiveTarget(house: string, pet: string): Target {
+    const target = this.currentTarget(house, pet);
+    return target.spot?.channel?.oneWay ? this.channels.target(house, pet) : target;
+  }
+
   private destination(house: string, pet: string, channel?: string, place?: string): Target {
     if (channel !== undefined && place !== undefined) throw new HouseholdError("Pass place or legacy channel, not both");
     if (place !== undefined) return { spot: this.channels.chosenPlace(house, pet, place) };
@@ -374,8 +385,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   }
 
   spawnPlace(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string } {
-    const target = this.destination(house, pet, undefined, place);
+    // A helper's place is where it talks with the owner later: never a one-way channel (a request's answer), so one
+    // spawned in a turn an HTTP request started goes where the pet's cards go.
+    const asked = this.destination(house, pet, undefined, place);
+    const target = place === undefined && asked.spot?.channel?.oneWay ? this.channels.target(house, pet) : asked;
     if (!target.spot?.channel) throw new HouseholdError(target.problem ?? "The requested place is not open");
+    if (target.spot.channel.oneWay) throw new HouseholdError("Helpers cannot be placed in a one-way channel (an HTTP endpoint); pick a place in another channel");
     if (target.spot.place.kind === "topic") throw new HouseholdError("Helpers cannot use default bot topics; select your own bot place");
     const own = this.channels.spotsOf(house, pet).spots.find(spot => spot.key === target.spot!.key);
     if (parsePlaceKey(target.spot.place.id)?.pet && own?.place.id !== target.spot.place.id) throw new HouseholdError("Spawn in your own place or the inbox, not another helper’s temporary place");
@@ -385,12 +400,14 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   targetChannel(house: string, pet: string): string | undefined { return this.currentTarget(house, pet).spot?.key; }
 
   ownerCard<S>(house: string, pet: string, card: OwnerCard<S>, signal: AbortSignal, channelKey?: string, origin?: string): Promise<S | undefined> {
-    const spot = origin ? this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: origin, kind: "pet-thread", title: pet }).id) : channelKey === undefined ? this.currentTarget(house, pet).spot : this.channels.spotsOf(house, pet).spots.find(spot => spot.key === channelKey);
+    const spot = origin ? this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: origin, kind: "pet-thread", title: pet }).id) : channelKey === undefined ? this.interactiveTarget(house, pet).spot : this.channels.spotsOf(house, pet).spots.find(spot => spot.key === channelKey);
     if (signal.aborted || !this.channels.spotsOf(house, pet).found || !spot?.channel) return Promise.resolve(undefined);
     return this.ownerCardAt(house, pet, spot, card, signal);
   }
 
-  private ownerCardAt<S>(house: string, pet: string, spot: Spot, card: OwnerCard<S>, signal: AbortSignal): Promise<S | undefined> {
+  private ownerCardAt<S>(house: string, pet: string, at: Spot, card: OwnerCard<S>, signal: AbortSignal): Promise<S | undefined> {
+    // Nothing is pressed in a one-way channel: the card goes where the pet's owner can answer it.
+    const spot = at.channel?.oneWay ? this.interactiveTarget(house, pet).spot ?? at : at;
     if (signal.aborted || !spot.channel) return Promise.resolve(undefined);
     const channel = spot.channel;
     const first = card.view(card.start);
@@ -614,7 +631,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   async ask(house: string, pet: string, dialog: DialogQuestion, signal?: AbortSignal): Promise<DialogAnswer | undefined> {
     const { found } = this.channels.spotsOf(house, pet);
     const name = `${house}/${pet}`;
-    const target = this.currentTarget(house, pet);
+    const target = this.interactiveTarget(house, pet);
     if (found && target.problem) {
       this.events.error(`bot ${name}: a dialog was refused: ${target.problem}`);
       return { kind: "refused", message: `Household could not put this to your human: ${target.problem}. Ask with the reply tool instead, naming one of your channels.` };
@@ -670,7 +687,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const results = await Promise.allSettled([from, to].map(async pet => {
       const target = pet === parent && helper?.originPlace
         ? { spot: this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: helper.originPlace, kind: "pet-thread", title: pet }).id) }
-        : this.currentTarget(house, pet);
+        : this.interactiveTarget(house, pet);
       if (target.problem) throw new Error(target.problem);
       const spot = target.spot;
       if (!spot?.channel) return;
@@ -689,7 +706,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   }
 
   notice(house: string, pet: string, text: string): Promise<void> {
-    return this.noticeTo(house, pet, this.currentTarget(house, pet), text);
+    return this.noticeTo(house, pet, this.interactiveTarget(house, pet), text);
   }
 
   /**
@@ -697,7 +714,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * rewritten in place later. None while the pet has no chat place (yet). Never throws.
    */
   async liveNotice(house: string, pet: string, text: string): Promise<LiveNotice | undefined> {
-    const { spot } = this.currentTarget(house, pet);
+    const { spot } = this.interactiveTarget(house, pet);
     if (!spot?.channel) return undefined;
     try {
       const refs = await spot.channel.notice(spot.place, text, undefined, "html");
@@ -763,7 +780,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * posted. Never throws.
    */
   async announce(house: string, pet: string, text: string, linkTo?: string, origin?: string): Promise<PostedNotice | undefined> {
-    const spot = origin ? this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: origin, kind: "pet-thread", title: pet }).id) : this.currentTarget(house, pet).spot;
+    const spot = origin ? this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: origin, kind: "pet-thread", title: pet }).id) : this.interactiveTarget(house, pet).spot;
     if (!spot?.channel) return undefined;
     try {
       const refs = await spot.channel.notice(spot.place, text, undefined, "html");
@@ -861,8 +878,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if (!at) continue;
       // A group's line that is nobody's in particular gets no mark: the bot may well say nothing to it.
       if (ref !== undefined && at.channel && !unaddressed(message)) this.seen(house, at.channel, ref);
-      // Written in a channel's inbox, it was delivered in the pet's own place of that channel.
-      last = this.channels.spotOfMessage(house, pet, place!).spot ?? last;
+      // Written in a channel's inbox, it was delivered in the pet's own place of that channel. A one-way channel
+      // (an HTTP request) is answered where it came, never where the pet's cards and notices go next.
+      const spot = this.channels.spotOfMessage(house, pet, place!).spot;
+      if (!spot?.channel?.oneWay) last = spot ?? last;
     }
     if (last) this.channels.rememberLast(house, pet, last);
     void this.passedOn(house, pet, fromChat);
@@ -1054,7 +1073,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     }
     const { ref, edits, relayed, text, attachments } = message;
     // While a dialog of the pet waits, what its owner writes in the pet's place is the answer (a guest's is a message; files are never one).
-    if ((thread === pet || pet.chatPlace === place.id || this.currentTarget(house, pet.name).spot?.place.id === place.id || !thread && channel.inInbox?.(petPlace(pet, petPlaceKey(pet.name, key)))) && !message.interaction && trust === "owner" && edits === undefined && !relayed && !attachments && (await this.dialogs.text(`${house}/${pet.name}`, text))) {
+    if ((thread === pet || pet.chatPlace === place.id || this.currentTarget(house, pet.name).spot?.place.id === place.id || !thread && channel.inInbox?.(petPlace(pet, petPlaceKey(pet.name, key)))) && !message.interaction && !channel.oneWay && trust === "owner" && edits === undefined && !relayed && !attachments && (await this.dialogs.text(`${house}/${pet.name}`, text))) {
       return this.seen(house, channel, ref);
     }
     const event: HeaderEvent = message.interaction && quoted
@@ -1298,7 +1317,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const posted = new Map<PostRef, Channel>();
     const board: Board = {
       post: async (text, choices, onPress) => {
-        const { spot, problem } = this.currentTarget(house, pet);
+        const { spot, problem } = this.interactiveTarget(house, pet);
         if (!spot?.channel) throw new HouseholdError(problem ?? `workspace ${house} has no chat any more`);
         const live = this.live.turnOf(house, pet);
         const refs = await spot.channel.notice(spot.place, text, choices);

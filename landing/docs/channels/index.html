@@ -194,6 +194,7 @@
 <tr><td><strong>Telegram private chat, plain</strong></td><td>a share of one conversation</td><td>a single bot</td></tr>
 <tr><td><strong>Telegram group, plain</strong></td><td>a seat in the group’s conversation</td><td>bots among people: a family or team chat</td></tr>
 <tr><td><strong>Slack DM</strong></td><td>the default in Messages, others in threads</td><td>you live in Slack</td></tr>
+<tr><td><strong>HTTP endpoint</strong> (beta)</td><td>requests to answer, one bot only</td><td>a voice shortcut or a script</td></tr>
 </tbody>
 </table>
 <p>Several bots share one channel. Talk to one in its topic or thread, by name (<code>Chef, plan dinner</code>), or by replying to it; the <strong>default</strong> bot gets the rest. <strong>Stop</strong> on a bot's message, or <code>/stop</code>, stops it. <a href="../sideworkers/">Sideworkers</a> and <a href="../scouts/">scouts</a> report in their bot's channel, each in a topic or thread of its own.</p>
@@ -212,6 +213,16 @@
 </ol>
 <p>Then add the channel as <strong>Slack Bot DM</strong>. To revoke, remove the channel and delete the app.</p>
 </details>
+<h2 id="http-endpoint-beta">HTTP endpoint (beta)</h2>
+<p>Some callers cannot hold a chat: a Siri shortcut on a HomePod, a home automation, a script. An HTTP endpoint lets them send a bot text and get its words back, to show or read aloud. It is a beta: turn on <strong>HTTP channels</strong> in the workspace's features first.</p>
+<p>An endpoint answers for one bot, at a path and port you choose. The bot sees the channel's name with every request, so name it after what calls it, and tell the bot what that is. A request carries the endpoint's token in a header; one without it is refused before the bot hears of it.</p>
+<p>How long a request waits is up to you:</p>
+<ul>
+<li><strong>0 seconds</strong>: the request gets your reply text at once, and the bot works on the message in the background. What it says then reaches nobody, and it is told so.</li>
+<li><strong>Up to 120 seconds</strong>: the request waits for the bot to finish its turn and gets everything it said, or what it has said so far when time runs out, or your reply text when that is nothing.</li>
+</ul>
+<p>One request waits at a time; another meanwhile gets the reply text at once, and its message still reaches the bot. Nothing can be pressed over HTTP, so the bot's questions and approval cards go to your messenger, where you last wrote to the bot.</p>
+<p><svg class="warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Warning" role="img"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg> Whoever holds the token speaks to the bot as you: the endpoint's caller is an owner (remove that owner, and requests reach the bot as a guest's). Keep the endpoint on this computer or your home network; to reach it from outside, put HTTPS in front of it at your router. An address that keeps sending a wrong token is shut out for a while.</p>
 <h2 id="going-further">Going further</h2>
 <h3 id="one-bot-in-several-channels">One bot in several channels</h3>
 <p>Add a channel and switch your bot on in it, and the same bot answers there too: in Telegram on your phone and in Slack at work, or in your private chat and a family group. It is still one bot, with one memory and one conversation, wherever you write to it. Add your id in each new messenger as an owner, so the bot knows it is you.</p>
@@ -225,7 +236,7 @@
 <p><svg class="warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Warning" role="img"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg> Being an admin of a Telegram group does not make someone an owner, and until a messenger has an owner, everyone there is a guest. <strong>Forward General</strong> (off by default) sends messages in a Telegram group's General to the default bot, so anyone in the group can reach it as a guest.</p>
 </article>
 
-    <nav class="toc" aria-label="On this page"><h3>On this page</h3><ul><li><a href="#first-check-what-is-already-there">First, check what is already there</a></li><li><a href="#your-channel">Your channel</a></li><li><a href="#telegram">Telegram</a></li><li><a href="#slack">Slack</a></li><li><a href="#going-further">Going further</a></li></ul></nav>
+    <nav class="toc" aria-label="On this page"><h3>On this page</h3><ul><li><a href="#first-check-what-is-already-there">First, check what is already there</a></li><li><a href="#your-channel">Your channel</a></li><li><a href="#telegram">Telegram</a></li><li><a href="#slack">Slack</a></li><li><a href="#http-endpoint-beta">HTTP endpoint (beta)</a></li><li><a href="#going-further">Going further</a></li></ul></nav>
   </div>
   <script>
     // highlight the section being read in "On this page": the last heading above the top fifth of the screen

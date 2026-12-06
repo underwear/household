@@ -448,6 +448,7 @@ async function main(argv: string[]): Promise<void> {
     const household = await config.load();
     if (!findHouse(household, args[1]!)) throw new HouseholdError(`unknown workspace '${args[1]}'`); // before Telegram is asked
     // The web's checks: the token's shape, then Telegram (the bot, Threaded Mode), one bot per house by its id.
+    if (kind === "http-endpoint") throw new HouseholdError("An HTTP endpoint (beta) is added in the admin: Channels → Add channel.");
     if (kind === "slack-private" && !values["app-token"]) throw new HouseholdError("Slack requires --app-token (xapp-…). You can also configure it through Channels in the admin.");
     const given = { token: values.token ?? (await readStdin()), ...(kind === "slack-private" ? { appToken: values["app-token"]! } : {}) };
     const { own, also } = await checkFields(knownChannelKinds(), channelChecks(process.env.HOUSEHOLD_TELEGRAM_API), kind, given, { household, house: args[1]! });

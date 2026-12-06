@@ -3,9 +3,10 @@ import { petTitle } from "./household";
 
 /**
  * The chats a house is in. Ordinary Telegram DMs and groups without topics share one conversation; threaded DMs and
- * forum groups give pets dedicated topics. Unaddressed messages there go to the default pet.
+ * forum groups give pets dedicated topics. Unaddressed messages there go to the default pet. An HTTP endpoint is no
+ * chat: a request in, its answer out, for one bot (beta).
  */
-export const CHANNEL_KINDS = ["telegram-private", "telegram-dm", "telegram-group", "telegram-plain-group", "slack-private"] as const;
+export const CHANNEL_KINDS = ["telegram-private", "telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "http-endpoint"] as const;
 export type ChannelKind = (typeof CHANNEL_KINDS)[number];
 
 /**
@@ -13,7 +14,7 @@ export type ChannelKind = (typeof CHANNEL_KINDS)[number];
  * channel of the platform, whatever its kind). A fixed set: a new one (WhatsApp) is one more name here and its
  * adapter's `PlatformSpec`.
  */
-export const PLATFORMS = ["telegram", "slack"] as const;
+export const PLATFORMS = ["telegram", "slack", "http"] as const;
 export type Platform = (typeof PLATFORMS)[number];
 
 /** Steps that tell where a field's value comes from; a step's https:// address is a link. */
@@ -34,6 +35,10 @@ export interface ChannelKindField {
   mono?: boolean;
   /** Long (a bot token): on a row of its own in a form. */
   wide?: true;
+  /** What a new channel's form starts with (a default the owner may keep). */
+  initial?: string;
+  /** Never sent back to the browser: a form shows it empty, and an edit that leaves it empty keeps the one there. */
+  secret?: true;
 }
 
 /**
@@ -137,6 +142,12 @@ export interface ChannelConfig {
    * bot's own place and goes to that bot (or to the bot it addresses). Only kinds with `forwardsGeneral`.
    */
   forwardGeneral?: boolean;
+  /** An HTTP endpoint's own: where it listens, the header its token comes in, what it answers when no bot does, and how long it waits for one. */
+  port?: number;
+  bindAddress?: string;
+  authHeader?: string;
+  replyText?: string;
+  waitSeconds?: number;
 }
 
 /** The channel's name: the config's, or its kind's label. Shown to pets in the header, and in the UI. */
@@ -218,7 +229,7 @@ export function channelProblems(house: House): string[] {
     if (seen.has(key)) problems.push(`${at}: the same chat as an earlier channel (${channel.kind}, chat ${channel.chat})`);
     seen.add(key);
     // One Telegram chat, one mode: a DM threaded or plain, a group with topics or without.
-    if (channel.kind !== "slack-private") {
+    if (channel.kind.startsWith("telegram-")) {
       const address = `${channel.token.split(":")[0]}/${channel.chat}`;
       const previous = telegramChats.get(address);
       if (previous && previous !== channel.kind) problems.push(`${at}: this Telegram chat already uses ${previous}; choose one mode for it`);
@@ -230,7 +241,9 @@ export function channelProblems(house: House): string[] {
       if (listed.has(name)) problems.push(`${at}.pets: '${name}' is listed twice`);
       listed.add(name);
     }
-    if (channel.default === undefined && channel.pets.length > 1) problems.push(`${at}: default is required when a channel has two bots or more (one of ${channel.pets.join(", ")})`);
+    // A request has one answer: the bot it goes to.
+    if (channel.kind === "http-endpoint" && channel.pets.length > 1) problems.push(`${at}: an HTTP endpoint answers for one bot (it has ${channel.pets.join(", ")})`);
+    else if (channel.default === undefined && channel.pets.length > 1) problems.push(`${at}: default is required when a channel has two bots or more (one of ${channel.pets.join(", ")})`);
     if (channel.default !== undefined && !channel.pets.includes(channel.default)) problems.push(`${at}.default: '${channel.default}' is not one of the channel's bots`);
     const owner = new Map<string, string>();
     for (const pet of house.pets.filter(({ name }) => listed.has(name))) {

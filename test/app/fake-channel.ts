@@ -9,6 +9,8 @@ const shown = (choices?: Choices) => (choices ? ` ${choices.map((row) => `{${row
  */
 export class FakeChannel implements Channel {
   readonly inbox = "General";
+  /** Set: it only answers what it is asked (an HTTP endpoint), as `Channel.oneWay`. */
+  oneWay?: true;
   calls: string[] = [];
   stopped = false;
   /** When set, posts and notices fail with it. */

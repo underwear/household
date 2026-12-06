@@ -652,3 +652,29 @@ test("tabs that scroll sideways move only as far as shows the current one whole"
   expect(sidewaysOffset(strip, { left: -40, right: 40 })).toBe(-40); // past the left edge
   expect(sidewaysOffset(strip, { left: 250, right: 650 })).toBe(250); // wider than the strip: its start shows
 });
+
+test("an HTTP endpoint (beta): offered only with its beta on; its form starts from the kind's defaults with a token to generate; its row says where requests go, never the token", async () => {
+  const { http, httpEndpoint } = await import("../src/channel-adapters/http");
+  const endpointKinds = [telegramPrivate, httpEndpoint];
+  const withHttp = [...platforms, { platform: http.platform, label: http.label, icon: http.icon, ownerId: http.ownerId }];
+  const off = renderToStaticMarkup(<ChannelDialog house={work} kinds={endpointKinds} onClose={() => {}} save={async () => {}} />);
+  expect(off).not.toContain("http-endpoint");
+  const on = { ...work, features: { scouts: false, preview: false, sideworkers: true, inboxes: false, httpChannels: true } };
+  const offered = renderToStaticMarkup(<ChannelDialog house={on} kinds={endpointKinds} onClose={() => {}} save={async () => {}} />);
+  expect(offered).toMatch(/value="http-endpoint"/);
+  expect(offered).toContain('HTTP endpoint<span class="tag busy">Beta</span>');
+  const fresh = renderToStaticMarkup(<ChannelDialog house={on} kinds={endpointKinds} kind="http-endpoint" onClose={() => {}} save={async () => {}} />);
+  expect(fresh).toContain("Generate token");
+  expect(fresh).toMatch(/>Listen on<\/label><input[^>]*value="127\.0\.0\.1"/);
+  expect(fresh).toMatch(/>Header<\/label><input[^>]*value="Authorization"/);
+  expect(fresh).toMatch(/>Wait for the bot, seconds<\/label><input[^>]*value="20"/);
+  expect(fresh).toContain("Whoever holds the token speaks to the bot as you");
+  const channel = { kind: "http-endpoint", platform: "http", label: "HTTP endpoint", name: "HomePod", ownName: "HomePod", note: null, fields: { token: "", port: "8790", bindAddress: "192.168.1.20", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, shown: { token: "token set" }, chat: "homepod", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null };
+  const page = renderToStaticMarkup(<ChannelsPage house={{ ...on, channels: [channel], owners: [{ platform: "http", id: "homepod", note: null, problem: null }] }} ask={() => {}} save={async () => {}} kinds={endpointKinds} platforms={withHttp} />);
+  expect(page).toContain("POST http://192.168.1.20:8790/homepod · Authorization · token set · waits 20 s");
+  expect(page).not.toContain("chat homepod");
+  expect(page).toContain('<span class="strong ellipsis">HTTP</span><span class="id ellipsis">homepod</span>'); // its caller, an owner
+  const editing = renderToStaticMarkup(<ChannelDialog house={on} kinds={endpointKinds} channel={channel} onClose={() => {}} save={async () => {}} />);
+  expect(editing).toContain("Leave empty to keep the current one.");
+  expect(editing).toMatch(/>Path<\/label><input[^>]*readOnly=""[^>]*value="homepod"/);
+});

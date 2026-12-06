@@ -294,7 +294,8 @@ export class ChatChannels {
     const { spots } = this.spotsOf(house, pet);
     const last = this.records.get(lastPlaceKey(house, pet));
     if (last === undefined) {
-      const first = spots.find((spot) => spot.channel) ?? spots[0];
+      // A one-way channel (an HTTP endpoint) only answers its requests: one that can hold a conversation first.
+      const first = spots.find((spot) => spot.channel && !spot.channel.oneWay) ?? spots.find((spot) => spot.channel) ?? spots[0];
       return first ? { spot: first } : {};
     }
     const at = parsePlaceKey(last);

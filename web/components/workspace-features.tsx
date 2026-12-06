@@ -13,6 +13,7 @@ const FEATURES: { value: keyof WorkspaceFeatures; label: string; description: st
   { value: "scouts", label: "Scouts", description: "Bots can call specialists with their own access. You review everything that passes between them.", page: "scouts", pageLabel: "Scout settings" },
   { value: "inboxes", label: "Inboxes", description: "Household watches mail, feeds, alerts and other sources, and brings new events to the bots you subscribe. Off stops checking; settings and undelivered events wait.", page: "inboxes", pageLabel: "Inboxes" },
   { value: "preview", label: "HTTP previews", description: "A bot can show you a web app from its VM by a link, for 15 minutes, once you approve it. Off closes open links.", page: "previews", pageLabel: "Preview settings" },
+  { value: "httpChannels", label: "HTTP channels (beta)", description: "A channel can be an HTTP endpoint: a voice shortcut or a script sends text with a token, and gets the bot's answer back. Off closes the endpoints; their settings stay.", page: "channels", pageLabel: "Channels" },
 ];
 
 type Notify = (text: string, warning?: boolean) => void;

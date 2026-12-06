@@ -203,6 +203,12 @@ export interface Channel {
   typing?(place: Place, signal: AbortSignal): Promise<void>;
   /** This platform cannot delete user messages; managed secrets may stay in the chat, never in a pet. */
   readonly retainsIncomingSecrets?: true;
+  /**
+   * The channel only answers what it is asked (an HTTP request): nothing can be pressed or answered in it later, so
+   * Household's cards and notices go to where the pet was last written to in a channel that can, and it never
+   * becomes that place itself.
+   */
+  readonly oneWay?: true;
   /** Remove a sensitive incoming message before it enters Household history. */
   removeMessage?(ref: MessageRef): Promise<void>;
   /** The person's message `ref` reached its pet. */

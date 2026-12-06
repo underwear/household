@@ -1,7 +1,10 @@
+import { HttpChannel, HttpListener } from "../channel-adapters/http";
 import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken } from "../channel-adapters/slack";
 import { isBotToken, TelegramBot, TelegramChannel } from "../channel-adapters/telegram";
 import type { Channel } from "../core/channel";
-import { channelKey, channelName, defaultPet, petPlaceKey } from "../core/channels";
+import { channelKey, channelName, defaultPet, petPlaceKey, type ChannelConfig } from "../core/channels";
+import { houseFeatures } from "../core/house-features";
+import type { House } from "../core/household";
 import type { EventLog } from "../infra/event-log";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { OpenChannels, Opened } from "./chat";
@@ -12,7 +15,14 @@ export interface ChannelDeps {
   events: EventLog;
   /** Bot API base URL; the real one when absent. */
   telegramApi?: string;
+  /** The daemon's own listening ports (its web UI, its agent API): an HTTP endpoint never takes one. */
+  reservedPorts?: () => Iterable<number>;
 }
+
+/** Where an HTTP endpoint listens, as its server is known: one per address and port. */
+const listenerKey = (config: ChannelConfig) => `${config.bindAddress ?? "127.0.0.1"}|${config.port}`;
+/** An HTTP endpoint the house may open: the beta is on there, and the port is not the daemon's own. */
+const httpAllowed = (house: House, config: ChannelConfig, reserved: Set<number>) => houseFeatures(house).httpChannels && !reserved.has(config.port ?? 0);
 
 /**
  * Opens the channels the houses' configs list, by house and channel key, on every reload: a channel whose
@@ -22,15 +32,18 @@ export interface ChannelDeps {
  * any of them is open. A bot serves one house: one that holds it keeps it; one nobody holds goes to the first house
  * in the config that names it, whatever its token. One token per bot: another token of a bot (a rotation half
  * done) is refused, so a bot is never polled twice. Bot tokens stay in the daemon: never the gateway's or a pet's.
- * A new kind of channel is one more branch.
+ * HTTP endpoints (beta, a house's `httpChannels`) share one server per address and port, bound here so a port in
+ * use refuses the channel; one that is no longer wanted closes first, so an endpoint moving to another address on
+ * the same port gets it. A new kind of channel is one more branch.
  */
-export function openChannels({ state, events, telegramApi }: ChannelDeps): OpenChannels {
+export function openChannels({ state, events, telegramApi, reservedPorts }: ChannelDeps): OpenChannels {
   /** The last call's channels by `house/key`, with the token they run on; bots by token; bot id → its house. */
   let channels = new Map<string, { token: string; channel: Channel }>();
   let bots = new Map<string, TelegramBot>();
   let held = new Map<string, string>();
   let slackBots = new Map<string, SlackBot>();
   const slackIdentities = new Map<string, SlackBot>();
+  let listeners = new Map<string, HttpListener>();
   /** Problems already logged, by `house/key`: a reload logs only what is new. */
   let logged = new Map<string, string>();
   return (houses) => {
@@ -39,10 +52,16 @@ export function openChannels({ state, events, telegramApi }: ChannelDeps): OpenC
     const nextSlackBots = new Map<string, SlackBot>();
     const slackHeld = new Map<string, string>();
     const slackApps = new Map<string, string>();
-    // What is not a bot token (a key pasted by mistake, …) is never sent to Telegram.
+    const reserved = new Set(reservedPorts?.() ?? []);
+    const nextListeners = new Map<string, HttpListener>();
+    /** The paths taken on each listener by this call's endpoints: `listener key/path`. */
+    const routes = new Set<string>();
+    // What is not a bot token (a key pasted by mistake, an endpoint's token, …) is never sent to Telegram.
     const wanted = houses.flatMap((house) =>
-      house.channels.map((config) => ({ house, config, token: isBotToken(config.token) ? config.token : undefined })),
+      house.channels.map((config) => ({ house, config, token: config.kind !== "http-endpoint" && isBotToken(config.token) ? config.token : undefined })),
     );
+    const listening = new Set(wanted.filter(({ house, config }) => config.kind === "http-endpoint" && httpAllowed(house, config, reserved)).map(({ config }) => listenerKey(config)));
+    for (const [at, listener] of listeners) if (!listening.has(at)) listener.close();
     // A bot's house: the one holding it, while it still names it; else the first that does.
     const idOf = (token: string) => token.split(":")[0]!;
     for (const { house, token } of wanted) {
@@ -102,6 +121,33 @@ export function openChannels({ state, events, telegramApi }: ChannelDeps): OpenC
           results.set(key, { channel });
           break;
         }
+        case "http-endpoint": {
+          const port = config.port ?? 0;
+          const bind = config.bindAddress ?? "127.0.0.1";
+          if (!houseFeatures(house).httpChannels) { refuse("HTTP channels are off: turn on the beta under Features"); continue; }
+          if (reserved.has(port)) { refuse(`port ${port} is Household's own (its web UI or agent API): choose another`); continue; }
+          const at = listenerKey(config);
+          if (routes.has(`${at}/${config.chat}`)) { refuse(`another endpoint already answers at /${config.chat} on port ${port}`); continue; }
+          let listener = nextListeners.get(at) ?? listeners.get(at);
+          if (!listener || listener.closed) {
+            try { listener = new HttpListener(bind, port, events); }
+            catch (error) { refuse(`it cannot listen on ${bind} port ${port} (${(error as Error).message})`); continue; }
+          }
+          nextListeners.set(at, listener);
+          routes.add(`${at}/${config.chat}`);
+          // Its path, address, header and token are what it is; what it answers changes in place.
+          const connection = JSON.stringify([at, config.chat, config.authHeader, config.token]);
+          const before = channels.get(name);
+          const options = { replyText: config.replyText ?? "", waitSeconds: config.waitSeconds ?? 0 };
+          const channel = before?.token === connection && before.channel instanceof HttpChannel && before.channel.listener === listener ? before.channel
+            : new HttpChannel(listener, { slug: config.chat, authHeader: config.authHeader ?? "Authorization", token: config.token, ...options, log: events });
+          channel.configure(options);
+          const main = defaultPet(config);
+          channel.setMainPlace(main ? petPlaceKey(main, key) : undefined);
+          nextChannels.set(name, { token: connection, channel });
+          results.set(key, { channel });
+          break;
+        }
         case "telegram-dm":
         case "telegram-group":
         case "telegram-plain-group":
@@ -141,6 +187,7 @@ export function openChannels({ state, events, telegramApi }: ChannelDeps): OpenC
     }
     for (const house of houses) if (!opened.has(house.name)) opened.set(house.name, new Map());
     slackBots = nextSlackBots;
+    listeners = nextListeners;
     [channels, bots, held, logged] = [nextChannels, nextBots, nextHeld, nextLogged];
     return opened;
   };

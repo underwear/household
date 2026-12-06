@@ -227,7 +227,7 @@ test("owners by platform: `owners: {telegram: [ids]}`; the old shapes say what t
   const replacement = "owners are listed by platform now; write:\n  owners:\n    telegram:\n      - 100200300\n      - 42";
   await expect(owners("\n        - 100200300\n        - telegram: 42\n")).rejects.toThrow(replacement); // a bare id (before platforms), or a pair (7040098)
   await expect(owners("\n        - 12345678901234567890\n")).rejects.toThrow('- "<the id, quoted>"'); // never a rounded number
-  await expect(owners(" {Telegram: [1]}\n")).rejects.toThrow("unknown platform 'Telegram' (known: telegram, slack)");
+  await expect(owners(" {Telegram: [1]}\n")).rejects.toThrow("unknown platform 'Telegram' (known: telegram, slack, http)");
   await expect(owners(" {telegram: [12345678901234567890]}\n")).rejects.toThrow("too large for a YAML number: quote it");
   expect(await owners(' {telegram: ["12345678901234567890"]}\n')).toEqual([{ platform: "telegram", id: "12345678901234567890" }]); // quoted: kept (the app's check refuses it)
   await expect(owners(" {telegram: ['']}\n")).rejects.toThrow("an owner id is a number or a string");
@@ -275,7 +275,7 @@ test("owners are added to and removed from their platform's list, the ids read a
   expect(await text()).toContain('- "777" # quoted\n          - 100200300');
   await config.removeOwner("work", "telegram", " 777 ");
   expect((await config.load()).houses[0]!.people.owners).toEqual([{ platform: "telegram", id: "100200300" }]);
-  await expect(config.addOwner("work", "whatsapp", "1")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, slack)");
+  await expect(config.addOwner("work", "whatsapp", "1")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, slack, http)");
 });
 
 test("an edit that would break the config is refused and not written", async () => {
@@ -642,7 +642,7 @@ test("house features default previews off and persist owner-controlled preview s
   const { houseFeatures } = await import("../../src/core/house-features");
   const { config, text } = store();
   await config.createHouse("work");
-  expect(houseFeatures((await config.load()).houses[0]!)).toEqual({ preview: false, sideworkers: true, scouts: false, inboxes: false });
+  expect(houseFeatures((await config.load()).houses[0]!)).toEqual({ preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false });
   await config.setHouseFeatures("work", { features: { preview: true, sideworkers: false }, preview: { bindAddress: "0.0.0.0", publicHost: "preview.example.com" } });
   expect((await config.load()).houses[0]).toMatchObject({ features: { preview: true, sideworkers: false }, preview: { bindAddress: "0.0.0.0", publicHost: "preview.example.com" } });
   const before = await text();

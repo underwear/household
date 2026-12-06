@@ -211,7 +211,26 @@ const slackPrivate = telegramPrivate.extend({
   chat: z.string().regex(/^T[A-Z0-9]+:D[A-Z0-9]+$/, "Slack private address must be T…:D… (workspace:DM)"),
   appToken: credential("a Socket Mode app token"),
 });
-const kinds = z.discriminatedUnion("kind", [telegramThreaded, telegramDm, telegramGroup, telegramPlainGroup, slackPrivate]);
+// A whole number a form gives as text (all of a channel's own fields are strings there), or YAML's number.
+const wholeNumber = (what: string, min: number, max: number) => z.union([z.number(), z.string().trim().regex(/^\d+$/, `${what} is a whole number`).transform(Number)])
+  .pipe(z.number().int(`${what} is a whole number`).min(min, `${what} is ${min} to ${max}`).max(max, `${what} is ${min} to ${max}`));
+// An HTTP endpoint (beta): its chat is the path it answers at, so it starts with a letter (a number would be kept as
+// YAML's, and read back as another chat). Its token is the only thing between the network and the bot: long enough.
+const httpEndpoint = z.strictObject({
+  kind: z.literal("http-endpoint"),
+  name: z.string().trim().min(1).max(64).optional(),
+  note,
+  token: credential("an endpoint token").pipe(z.string().min(16, "an endpoint token has at least 16 characters")),
+  chat: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/, "an endpoint's path is lowercase letters, digits and -, starting with a letter (40 at most)"),
+  pets: list(petName),
+  default: petName.optional(),
+  port: wholeNumber("a port", 1, 65535),
+  bindAddress: z.union([z.ipv4(), z.ipv6()], { error: "Use an IPv4 or IPv6 listening address" }).default("127.0.0.1"),
+  authHeader: z.string().trim().regex(/^[A-Za-z0-9-]{1,64}$/, "a header name: letters, digits and -").default("Authorization"),
+  replyText: z.string().trim().min(1, "the reply text is empty").max(1000),
+  waitSeconds: wholeNumber("waiting", 0, 120).default(20),
+});
+const kinds = z.discriminatedUnion("kind", [telegramThreaded, telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, httpEndpoint]);
 const channel = kinds;
 
 const houseNames = z.array(name).min(1).optional();

@@ -6,7 +6,7 @@ import { Dialogs } from "../../src/app/dialogs";
 import type { SenderRef } from "../../src/core/channel";
 import { channelKey, petPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { petPlace, type House, type Pet } from "../../src/core/household";
-import type { MessageDraft } from "../../src/core/message";
+import type { Message, MessageDraft } from "../../src/core/message";
 import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeTelegram } from "../fake-telegram";
@@ -440,4 +440,70 @@ test("ordinary DM Stop buttons and /stop target the default, including replies t
   await waitFor(() => interrupted.length === 3);
   expect(interrupted).toEqual(["sibling", "chair", "sibling"]);
   expect(drafts).toHaveLength(1);
+});
+
+/** A port nothing listens on now (the system's pick, given back). */
+function freePort(): number {
+  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = probe.port!;
+  probe.stop(true);
+  return port;
+}
+
+const ENDPOINT_TOKEN = "endpoint-token-0123456789";
+const endpoint = (port: number, fields: Partial<ChannelConfig> = {}): ChannelConfig => ({ kind: "http-endpoint", name: "HomePod", token: ENDPOINT_TOKEN, chat: "homepod", pets: ["sibling"], port, bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: 5, ...fields });
+const endpointHouse = (channels: ChannelConfig[], name = "work", httpChannels = true): House => ({ name, features: { httpChannels }, network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }], people: { owners: [{ platform: "http", id: "homepod" }] }, channels });
+
+test("an HTTP endpoint: a request is its owner's message to the bot, under the channel's name, and the bot's turn is the answer; cards go elsewhere", async () => {
+  const records = new SqliteStore(":memory:"); stops.push(() => records.close());
+  const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
+  const drafts: MessageDraft[] = [];
+  const delivery = { send: (_h: string, _p: string, draft: MessageDraft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; }, answered: () => {}, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
+  const chat = new Chat(delivery, openChannels({ state: records, events }), events, new Dialogs(events), records);
+  stops.push(() => chat.stop());
+  const port = freePort();
+  await chat.setHouses([endpointHouse([endpoint(port)])]);
+  const answer = fetch(`http://127.0.0.1:${port}/homepod`, { method: "POST", headers: { authorization: `Bearer ${ENDPOINT_TOKEN}` }, body: "turn on the lights" });
+  await waitFor(() => drafts.length === 1);
+  expect(drafts[0]).toMatchObject({ text: "turn on the lights", origin: "chat", place: "pet:sibling@http-endpoint:homepod", header: { from: { trust: "owner" }, channel: { kind: "http-endpoint", name: "HomePod", audience: "private" } } });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t1", messages: [{ ...drafts[0]!, id: 1, status: "delivered" }] as Message[] });
+  await chat.reply("work", "sibling", "The lights are on.");
+  // Nothing to press here: the question is not put through the endpoint (the bot has no other channel, so it stays with the agent).
+  expect(await chat.ask("work", "sibling", { kind: "questions", questions: [{ text: "Which room?", options: [{ label: "Kitchen" }], multiSelect: false }] })).toBeUndefined();
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "t1" });
+  expect(await (await answer).text()).toBe("The lights are on.");
+  // The owner taken off the list, the caller is a guest.
+  await chat.setHouses([{ ...endpointHouse([endpoint(port, { waitSeconds: 0 })]), people: { owners: [] } }]);
+  expect(await (await fetch(`http://127.0.0.1:${port}/homepod`, { method: "POST", headers: { authorization: `Bearer ${ENDPOINT_TOKEN}` }, body: "hi" })).text()).toBe("Got it.");
+  await waitFor(() => drafts.length === 2);
+  expect(drafts[1]!.header?.from.trust).toBe("guest");
+});
+
+test("HTTP endpoints open only with the beta on, never on Household's ports or a port in use, one per path; a reload keeps or replaces them as their settings say", async () => {
+  const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
+  const reserved = new Set<number>();
+  const open = openChannels({ state: new SqliteStore(":memory:"), events, reservedPorts: () => reserved });
+  stops.push(() => open([]));
+  const port = freePort();
+  const key = "http-endpoint:homepod";
+  expect(open([endpointHouse([endpoint(port)], "work", false)]).get("work")!.get(key)).toEqual({ problem: "HTTP channels are off: turn on the beta under Features" });
+  reserved.add(port);
+  expect(open([endpointHouse([endpoint(port)])]).get("work")!.get(key)!.problem).toContain(`port ${port} is Household's own`);
+  reserved.clear();
+  const busy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  stops.push(() => busy.stop(true));
+  expect(open([endpointHouse([endpoint(busy.port!)])]).get("work")!.get(key)!.problem).toContain(`it cannot listen on 127.0.0.1 port ${busy.port}`);
+  // Two houses on one port: by path; the same path twice is refused.
+  const both = open([endpointHouse([endpoint(port)]), endpointHouse([endpoint(port, { token: "kitchen-token-0123456789", chat: "kitchen" })], "home"), endpointHouse([endpoint(port, { token: "third-token-0123456789" })], "lab")]);
+  const first = both.get("work")!.get(key)!.channel!;
+  expect(both.get("home")!.get("http-endpoint:kitchen")!.channel).toBeDefined();
+  expect(both.get("lab")!.get(key)).toEqual({ problem: `another endpoint already answers at /homepod on port ${port}` });
+  // What it answers changes in place; another token is another endpoint.
+  expect(open([endpointHouse([endpoint(port, { replyText: "On it." })])]).get("work")!.get(key)!.channel).toBe(first);
+  const rotated = open([endpointHouse([endpoint(port, { token: "rotated-token-0123456789" })])]).get("work")!.get(key)!.channel!;
+  expect(rotated).not.toBe(first);
+  // An endpoint no house wants closes its port.
+  await fetch(`http://127.0.0.1:${port}/homepod`, { method: "POST", body: "x" });
+  open([endpointHouse([])]);
+  await expect(fetch(`http://127.0.0.1:${port}/homepod`, { method: "POST", body: "x" })).rejects.toThrow();
 });

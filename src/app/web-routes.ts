@@ -276,7 +276,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           name: channelName(deps.channelKinds, channel),
           ownName: channel.name ?? null,
           note: channel.note ?? null,
-          fields: Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key }) => [key, String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
+          // A secret field (an endpoint's token) never goes back: what it is shows in `shown`.
+          fields: Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
           shown: fieldsShown(deps.checks, channel),
           chat: channel.chat,
           pets: channel.pets.filter(name => !house.pets.find(pet => pet.name === name)?.sideworker),
@@ -762,12 +763,17 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       generalForwarding(deps.channelKinds, kind, forwardGeneral);
       ownFields(kind, own, { chat });
       const household = await config.load();
-      if (!findHouse(household, name!)) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
+      const house = findHouse(household, name!);
+      if (!house) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
+      const endpoint = kind === "http-endpoint";
+      if (endpoint && !houseFeatures(house).httpChannels) throw new HouseholdError("HTTP channels are off in this workspace: turn on the beta under Settings → Features.");
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name! });
       const destination = slackMember === undefined ? undefined : await resolveSlackDm(kept.token!, slackMember);
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
-      const after = await config.addChannel(name!, channel, also, destination ? { platform: "slack", id: destination.owner } : undefined);
+      // An endpoint's caller is its owner: whoever holds its token (removing that owner makes the caller a guest).
+      const owner = destination ? { platform: "slack", id: destination.owner } : endpoint ? { platform: "http", id: chat.trim() } : undefined;
+      const after = await config.addChannel(name!, channel, also, owner);
       if (kept.token) deps.onboarding?.release(kept.token); // a setup's wait on this bot would take the daemon's updates
       return written(after, name!, `is in a ${kind} chat`, 201);
     }],
@@ -778,6 +784,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!house) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
       const known = house.channels.find((channel) => channel.chat === chat!.trim());
       if (!known) throw new NotFoundError(`workspace '${name}' has no channel of chat '${chat}'`);
+      // A secret field left empty (the form never had it) stays as it is.
+      for (const field of deps.channelKinds.get(known.kind)?.fields ?? []) if (field.secret && !own[field.key]?.trim()) delete own[field.key];
       ownFields(known.kind, own);
       generalForwarding(deps.channelKinds, known.kind, forwardGeneral);
       // A new token of its bot goes to the house's other channels on that bot too (`also`): one token per bot.
