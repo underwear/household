@@ -54,6 +54,10 @@ test("secrets live inside a house; values and headers change in place", async ()
   await expect(config.updateSecret("mars", "github", { note: "unknown" })).rejects.toThrow("unknown workspace 'mars'");
   await config.removeSecret("work", "github");
   expect((await config.load()).houses[0]!.secrets ?? []).toEqual([]);
+  // A whole header value (Basic credentials, `Token token=…`) holds a space; its ends are trimmed, control characters refused.
+  await config.addSecret("work", "jira", { value: " Basic dXNlcjp0b2tlbg== ", hosts: ["a.com"], env: "JIRA" });
+  expect((await config.load()).houses[0]!.secrets![0]!.value).toBe("Basic dXNlcjp0b2tlbg==");
+  await expect(config.addSecret("work", "tabbed", { value: "a\tb", hosts: ["a.com"], env: "TABBED" })).rejects.toThrow("a secret's value is printable ASCII");
 });
 
 test("a key for some houses only: their pets may run on it, another house's pet is refused", async () => {

@@ -182,6 +182,8 @@ const telegramChat = z.unknown().transform((value, ctx): string => {
 export const CREDENTIAL_MAX = 4096;
 // A token or key as the config holds it: printable ASCII, no spaces (it goes into a URL or a header as it is).
 const credential = (what: string) => z.string().trim().min(1, `${what} is empty`).max(CREDENTIAL_MAX, `${what} is longer than ${CREDENTIAL_MAX} characters`).regex(/^[\x21-\x7e]+$/, `${what} is printable ASCII without spaces`);
+// An owner's secret goes only into a header, where it may hold spaces (`Basic …`, `Token token=…`), never at its ends.
+const secretValue = z.string().trim().min(1, "a secret's value is empty").max(CREDENTIAL_MAX, `a secret's value is longer than ${CREDENTIAL_MAX} characters`).regex(/^[\x20-\x7e]+$/, "a secret's value is printable ASCII");
 
 const telegramPrivate = z.strictObject({
   kind: z.literal("telegram-private"),
@@ -242,7 +244,7 @@ const secretHostEntry = z.string().transform((text, ctx) => {
   return z.NEVER;
 });
 const secret = z.strictObject({
-  value: credential("a secret's value"),
+  value: secretValue,
   hosts: z.array(secretHostEntry).min(1, "a secret needs at least one host"),
   header: z.string().trim().toLowerCase().regex(/^[a-z0-9-]{1,64}$/, "a header name: letters, digits and -").optional(),
   env: z.string().superRefine((text, ctx) => { const problem = envProblem(text); if (problem) ctx.addIssue({ code: "custom", message: problem }); }),
