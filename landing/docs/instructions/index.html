@@ -186,7 +186,7 @@
 </ul>
 <p>Usually you just say it: &quot;add to your instructions…&quot;, &quot;make this a skill&quot;, &quot;remember that…&quot;. Review or edit the result on the bot's page and under <strong>Workspace → Shared Skills</strong>. Keep passwords out of all three: they are plain text. Give the bot a <a href="../network/">secret</a> instead.</p>
 <h3 id="instructions">Instructions</h3>
-<p>One Markdown document per bot, read at the start of every session. Each harness reads it under its own name (<code>CLAUDE.md</code>, <code>AGENTS.md</code>), so it survives a harness switch. A change applies from the next session; a project's own instruction file applies too while the bot works there.</p>
+<p>One Markdown document per bot, read at the start of every session. Each harness reads it under its own name (<code>CLAUDE.md</code>, <code>AGENTS.md</code>) in the bot's working folder, so it survives a harness switch, and <a href="../sideworkers/">sideworkers</a>, which start outside that folder, don't take it on. A change applies from the next session; a project's own instruction file applies too while the bot works there.</p>
 <h3 id="skills">Skills</h3>
 <p>A skill is a folder with a <code>SKILL.md</code> (a name, a line on when to use it, the instructions) and any files it needs. The bot opens one only when a task fits that line, so make it specific: &quot;Review a diff for bugs before merging&quot;, not &quot;Code review&quot;. A bot has its own skills, the workspace's shared ones, and read-only built-in <code>household-…</code> skills that teach it how to work in Household. <a href="../scouts/">Scouts</a> don't get the bot's own.</p>
 <h3 id="memory">Memory</h3>

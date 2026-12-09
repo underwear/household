@@ -18,8 +18,9 @@ async function control(exec: Exec, action: string, body?: unknown): Promise<Reco
 export const codexAppServer: AgentAdapter = {
   name: "codex-app-server",
   imageContext: import.meta.dir,
-  instructionsFile: ".codex/AGENTS.md",
-  instructionOverrides: [".codex/AGENTS.override.md"],
+  workspaceInstructionsFile: "AGENTS.md",
+  instructionOverrides: ["AGENTS.override.md"],
+  formerInstructionsFiles: [".codex/AGENTS.md"],
   skillsDirectory: ".agents/skills",
   workspaceSkillsDirectory: ".agents/skills",
   home: "/home/agent",

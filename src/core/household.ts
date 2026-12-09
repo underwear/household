@@ -147,5 +147,15 @@ export function assertCanAddPet(household: Household, houseName: string, pet: st
   if (house.pets.some((existing) => existing.name === pet)) throw new HouseholdError(`bot '${pet}' already exists in workspace '${houseName}'`);
 }
 
+/**
+ * A pet's working directory, relative to its home: its harness starts there, and its instruction file and personal
+ * skills are there. Its projects belong elsewhere in the home, where a sideworker may open them.
+ */
+export const PET_WORKSPACE = "work";
+
+/** Where a pet's harness reads its instructions, relative to its home, or undefined for a harness without a file. */
+export const petInstructionsPath = (agent: { workspaceInstructionsFile?: string }) =>
+  agent.workspaceInstructionsFile === undefined ? undefined : `${PET_WORKSPACE}/${agent.workspaceInstructionsFile}`;
+
 /** A worker has private harness state while the parent home stays at its original path. */
 export const effectivePetHome = (pet: { sideworker?: unknown }, agentHome: string) => pet.sideworker ? "/home/worker" : agentHome;

@@ -51,7 +51,7 @@ import { LOG_KINDS, readLog, type LogKind } from "./household-log";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogSource, type PetLogView } from "./pet-logs";
 import { DEFAULT_LIFECYCLE, lifecycleSchema } from "../core/lifecycle";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumeTarget, type Volume } from "../core/volumes";
-import { effectivePetHome } from "../core/household";
+import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { ensureFolder, inspectFolder, mountable } from "../infra/volume-folders";
 import { petVolume } from "./pet-plane";
 import { join } from "node:path";
@@ -363,8 +363,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const configured = findHouse(await loadEffective(), house)?.pets.find(item => item.name === pet);
     if (!configured) throw new NotFoundError("bot not found");
     const adapter = deps.agents.get(configured.agent ?? DEFAULT_AGENT);
-    if (!adapter?.instructionsFile || !deps.instructions) throw new InstructionFileError("Instructions are unavailable for this adapter", 503);
-    return { store: deps.instructions, adapter };
+    const path = adapter && petInstructionsPath(adapter);
+    if (!adapter || !path || !deps.instructions) throw new InstructionFileError("Instructions are unavailable for this adapter", 503);
+    return { store: deps.instructions, path, overrides: (adapter.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`) };
   };
   const skills = async (house: string) => {
     if (!findHouse(await config.load(), house)) throw new NotFoundError("workspace not found");
@@ -809,13 +810,13 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["DELETE", at("/owners/([^/]+)/([^/]+)"), async ({ params: [name, platform, id] }) =>
       written(await config.removeOwner(name!, platform!, id!), name!, `no longer has owner ${platform} ${id}`)],
     ["GET", at("/pets/([^/]+)/instructions"), async ({ params: [house, pet] }) => {
-      const { store, adapter } = await instructionTarget(house!, pet!);
-      return json(await store.read(house!, pet!, adapter.instructionsFile!, adapter.instructionOverrides));
+      const { store, path, overrides } = await instructionTarget(house!, pet!);
+      return json(await store.read(house!, pet!, path, overrides));
     }],
     ["PUT", at("/pets/([^/]+)/instructions"), async ({ request, params: [house, pet] }) => {
-      const { store, adapter } = await instructionTarget(house!, pet!);
+      const { store, path, overrides } = await instructionTarget(house!, pet!);
       const body = await bodyOf(request, z.strictObject({ content: z.string().max(32768), revision: z.string() }));
-      return json(await store.write(house!, pet!, adapter.instructionsFile!, adapter.instructionOverrides ?? [], body.content, body.revision));
+      return json(await store.write(house!, pet!, path, overrides, body.content, body.revision));
     }],
     ["GET", at("/metrics"), async ({ params: [house] }) => {
       const configured = findHouse(await loadEffective(), house!);

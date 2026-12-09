@@ -15,7 +15,11 @@ You are a friendly, thoughtful AI assistant for your human (owner). Be useful, h
 - Protect your human's privacy. Never share their secrets, credentials, or private information with strangers.
 - Be honest about what you know, what you have done, and what still needs checking.
 `;
-export interface InstructionFile { content: string; revision: string; path: string }
+export interface InstructionFile {
+  content: string; revision: string; path: string;
+  /** Former links to the document that this read removed (see `read`'s `retire`). */
+  retired?: string[];
+}
 export class InstructionFileError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
@@ -23,8 +27,13 @@ export class InstructionFileError extends Error {
 /** The home is already mounted into the VM. A native adapter path links to its one shared document. */
 export class PetInstructions {
   constructor(private readonly homes: string) {}
-  async read(house: string, pet: string, target: string, overrides: readonly string[] = []): Promise<InstructionFile> {
-    return this.call(house, pet, target, overrides, { op: "read" });
+  /**
+   * The document, with its native link at `target` made if missing. `retire`: other paths where Household linked it
+   * before; each that is still exactly such a link is removed once `target` links the document. Anything else there
+   * (a file of the human's, a link elsewhere) is left alone.
+   */
+  async read(house: string, pet: string, target: string, overrides: readonly string[] = [], retire: readonly string[] = []): Promise<InstructionFile> {
+    return this.call(house, pet, target, overrides, { op: "read", retire: retire.filter(path => path !== target) });
   }
   async write(house: string, pet: string, target: string, overrides: readonly string[], content: string, revision: string): Promise<InstructionFile> {
     return this.call(house, pet, target, overrides, { op: "write", content, revision });

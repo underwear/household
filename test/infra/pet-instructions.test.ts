@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PetInstructions, DEFAULT_AGENT_INSTRUCTIONS } from "../../src/infra/pet-instructions";
 import { tempDir } from "../helpers";
@@ -40,4 +40,31 @@ test("guest symlinks and native overrides cannot redirect or hide the edited doc
   const native = join(root,"household.work.override.home/.codex"); mkdirSync(native,{recursive:true});
   writeFileSync(join(native,"AGENTS.override.md"),"override");
   await expect(store.read("work","override",".codex/AGENTS.md",[".codex/AGENTS.override.md"])).rejects.toThrow("override");
+});
+
+test("a move retires only Household's own former links, once the new one is in place", async () => {
+  const root = tempDir(), store = new PetInstructions(root), home = join(root, "household.work.pet.home");
+  const first = await store.read("work", "pet", ".claude/CLAUDE.md");
+  await store.write("work", "pet", first.path, [], "# Mine\n", first.revision);
+  mkdirSync(join(home, ".codex")); symlinkSync("../somewhere/else.md", join(home, ".codex/AGENTS.md"));
+  const moved = await store.read("work", "pet", "work/CLAUDE.md", [], [".claude/CLAUDE.md", ".codex/AGENTS.md", "work/AGENTS.md", ".gone/AGENTS.md", "work/CLAUDE.md"]);
+  expect(moved).toMatchObject({ path: "work/CLAUDE.md", content: "# Mine\n", retired: [".claude/CLAUDE.md"] });
+  expect(readlinkSync(join(home, "work/CLAUDE.md"))).toBe("../.household/AGENTS.md");
+  expect(existsSync(join(home, ".claude/CLAUDE.md"))).toBe(false);
+  expect(readlinkSync(join(home, ".codex/AGENTS.md"))).toBe("../somewhere/else.md"); // not Household's link: left
+  expect(existsSync(join(home, ".gone"))).toBe(false); // a former folder is never made
+  const outside = tempDir(); symlinkSync(outside, join(home, ".linked"));
+  symlinkSync("../.household/AGENTS.md", join(outside, "AGENTS.md"));
+  expect((await store.read("work", "pet", "work/CLAUDE.md", [], [".linked/AGENTS.md"])).retired).toEqual([]); // never through a link
+  expect(lstatSync(join(outside, "AGENTS.md")).isSymbolicLink()).toBe(true);
+  expect((await store.read("work", "pet", "work/CLAUDE.md", [], [".claude/CLAUDE.md"])).retired).toEqual([]);
+});
+
+test("a move that fails retires nothing: the bot keeps the link it has", async () => {
+  const root = tempDir(), store = new PetInstructions(root), home = join(root, "household.work.pet.home");
+  await store.read("work", "pet", ".claude/CLAUDE.md");
+  mkdirSync(join(home, "work")); writeFileSync(join(home, "work/CLAUDE.md"), "a project file of the human's");
+  await expect(store.read("work", "pet", "work/CLAUDE.md", [], [".claude/CLAUDE.md"])).rejects.toThrow("differ");
+  expect(lstatSync(join(home, ".claude/CLAUDE.md")).isSymbolicLink()).toBe(true);
+  expect(readFileSync(join(home, "work/CLAUDE.md"), "utf8")).toBe("a project file of the human's");
 });

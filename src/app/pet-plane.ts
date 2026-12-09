@@ -1,5 +1,5 @@
 import { AGENT_TOOL_ENV } from "../core/install-env";
-import { effectivePetHome } from "../core/household";
+import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { petResources, type ResourceAllocation } from "../core/resources";
 import type { EnvironmentPhase } from "../core/environment";
 import type { PetInstructions } from "../infra/pet-instructions";
@@ -141,6 +141,9 @@ export class PetPlane {
 
   /** Label selecting the pets of this Household instance. */
   private readonly mine: string;
+
+  /** A pet's instruction link moved (`prepareInstructions`): it is told, once, as the move happens. */
+  instructionsMoved?: (house: string, pet: string, path: string, retired: readonly string[]) => void;
 
   /** A scout's install scripts have run: what was open for them closes before its agent starts (the daemon's). */
   scoutSetupDone?: (house: string, pet: string) => Promise<void>;
@@ -325,11 +328,23 @@ export class PetPlane {
     await this.runtime.startContainer(name);
   }
 
-  /** Existing native files may need manual migration; that must never block VM lifecycle. */
+  /**
+   * Links the pet's instructions where its harness reads them, and retires the links other harnesses (after a switch)
+   * and earlier Household versions read: two links to one document must not load it twice, and a user-level one
+   * would reach its sideworkers. Existing native files may need manual migration; that must never block VM lifecycle.
+   */
   private async prepareInstructions(placed: PlacedPet): Promise<void> {
-    if (placed.scout || placed.sideworker || !this.instructions || !placed.agent.instructionsFile) return;
-    try { await this.instructions.read(placed.house, placed.pet, placed.agent.instructionsFile, placed.agent.instructionOverrides); }
-    catch (error) { console.warn(`bot ${placed.house}/${placed.pet}: instructions unavailable: ${(error as Error).message}`); }
+    const target = petInstructionsPath(placed.agent);
+    if (placed.scout || placed.sideworker || !this.instructions || !target) return;
+    const overrides = (placed.agent.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`);
+    const others = [...knownAgents().values()].flatMap(agent => [...(agent.formerInstructionsFiles ?? []), petInstructionsPath(agent)].filter(path => path !== undefined));
+    try {
+      const { retired = [] } = await this.instructions.read(placed.house, placed.pet, target, overrides, [...new Set(others)]);
+      if (retired.length) {
+        console.log(`bot ${placed.house}/${placed.pet}: instructions now linked at ~/${target}; retired ${retired.map(path => `~/${path}`).join(", ")}`);
+        this.instructionsMoved?.(placed.house, placed.pet, target, retired);
+      }
+    } catch (error) { console.warn(`bot ${placed.house}/${placed.pet}: instructions unavailable: ${(error as Error).message}`); }
   }
 
   /** Waits for each pet to get ready, up to the timeout. */

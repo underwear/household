@@ -22,7 +22,9 @@ Do the work yourself when it is a few steps. Each worker reserves CPU/RAM from a
 ## Start
 
 1. `sideworker_profiles` lists the profiles your human allowed. Omit `profile` to run on your own settings.
-2. `sideworker_spawn({cwd, task, cpus, memoryMiB, name?, profile?, worktree?})`. `cwd` is a directory in your home.
+2. `sideworker_spawn({cwd, task, cpus, memoryMiB, name?, profile?, worktree?})`. `cwd` is a directory in your home,
+   outside your working directory `~/work`: your own instructions and skills are there, and a worker started inside
+   it would take them on. Keep projects elsewhere, such as `~/projects/<name>`.
    - In a git repository the worker gets **its own worktree** by default: `<repo>/.worktrees/<name>` on branch
      `sideworker/<name>` from your HEAD. Your uncommitted changes are not in it: commit what it needs first.
    - `worktree: false` shares your live directory. Then you both edit the same files: agree who touches what.
@@ -35,16 +37,17 @@ Do the work yourself when it is a few steps. Each worker reserves CPU/RAM from a
 
 ## A worker in another project
 
-A worker starts in its `cwd`, and its harness reads the project instructions found there: Claude Code reads
-`CLAUDE.md`, Codex reads `AGENTS.md`. So a worker started in a project's folder takes on that project's mindset: its
-conventions, commands, architecture and rules, without your own conversation and habits in the way. You read those
-files only when you go looking; it starts from them.
+A worker starts in its `cwd`, and its harness reads the project instructions found there (`AGENTS.md`, or the
+file its harness names, such as `CLAUDE.md`). So a worker started in a project's folder takes on that project's
+mindset: its conventions, commands, architecture and rules, without your own conversation and habits in the way. You
+read those files only when you go looking; it starts from them. Your own instructions stay with you: they are in
+`~/work`, where no worker starts.
 
-- Point `cwd` at the project's root (or the folder whose instructions apply), not at your home.
-- Pick the profile whose harness reads the file the project has: `AGENTS.md` only suits Codex, `CLAUDE.md` only
-  suits Claude Code.
-- In a worktree the worker sees only committed files: an untracked or changed `CLAUDE.md` / `AGENTS.md` is not in
-  it. Commit it first or pass `worktree: false`.
+- Point `cwd` at the project's root (or the folder whose instructions apply), not at your home or `~/work`.
+- Check that the harness of the profile you pick reads the file the project has; when in doubt, name the file in
+  `task` and ask the worker to read it first.
+- In a worktree the worker sees only committed files: an untracked or changed instruction file is not in it. Commit
+  it first or pass `worktree: false`.
 - Brief it as that project's developer: what to change and why, in the project's terms. Leave its rules to the
   project's file instead of repeating or overriding them in `task`.
 

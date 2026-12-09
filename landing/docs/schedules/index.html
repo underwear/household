@@ -195,6 +195,7 @@
 <h2 id="good-to-know">Good to know</h2>
 <ul>
 <li><strong>One time zone</strong> for the whole Household, under <strong>Household → Settings → Time zone</strong>. Bots get it with every message, so &quot;tomorrow at 9&quot; means 9:00 there.</li>
+<li><strong>Short instructions.</strong> A task's name is at most 100 characters and its instructions at most 4000, without Household's tags. Keep long material (lists, drafts, data) in a file or a memory note and name it in the instructions. A task saved before this limit still runs, its instructions cut at 4000; to change its time, shorten them too.</li>
 <li><strong>Missed runs happen once, late.</strong> If Household was down at the time, the task runs once when it is back.</li>
 <li><strong>Failed runs are not retried.</strong> A repeating task waits for its next time.</li>
 <li><strong>Lost completion signals do not block the inbox forever.</strong> After a minute without agent events, Household checks whether the agent is idle. If it is, an unfinished run is marked failed with an accounting error and queued work continues. The task may already have run; it is not replayed.</li>

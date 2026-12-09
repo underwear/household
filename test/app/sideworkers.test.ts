@@ -601,3 +601,14 @@ test("failed startup reports retained messages and never releases delivery", asy
     expect(f.sent).toEqual([{ house: "home", pet: "parent", text: expect.stringContaining("4 queued message(s) remain undelivered and are kept for the next spawn with the same name") }]);
   } finally { f.store.close(); }
 });
+
+test("a worker never starts in its parent's working directory, where the parent's instructions and skills are", async () => {
+  const links: Record<string, string> = { "/home/agent/projects/linked": "/home/agent/work/app" };
+  const f = fixture({ resolveDirectory: async (_h, _p, cwd) => links[cwd] ?? cwd });
+  for (const cwd of ["/home/agent/work", "/home/agent/work/app", "/home/agent/projects/linked"]) {
+    await expect(f.workers.spawn(parent, { ...task, cwd })).rejects.toThrow("inside your working directory /home/agent/work");
+  }
+  expect(f.workers.list("home")).toEqual([]);
+  expect(await spawned(f, parent, { ...task, cwd: "/home/agent/workshop" })).toMatchObject({ cwd: "/home/agent/workshop" });
+  f.store.close();
+});

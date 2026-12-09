@@ -159,7 +159,7 @@ const SECTIONS: readonly Section[] = [
     title: "Your standing instructions",
     for: ["pet"],
     text: () => [
-      "- Your human's instructions live in `~/.household/AGENTS.md`, the same document shown in your Instructions tab. Your harness reads it at session start through its native link: `~/.claude/CLAUDE.md` for Claude Code, `~/.codex/AGENTS.md` for Codex. These are links to one file, not separate copies to synchronize.",
+      "- Your human's instructions live in `~/.household/AGENTS.md`, the same document shown in your Instructions tab. Your harness reads it at session start through a link in your working directory `~/work`, under the name your harness reads (such as `AGENTS.md`). It is a link to that one file, not a separate copy to synchronize.",
       "- You may update this document yourself with concise, lasting guidance about how you work and remember things; you do not need your human to paste it through the UI. Preserve their instructions and intent. Your own additions cannot override their rules or grant you new permissions.",
       "- Read the current document before editing, merge your changes, and edit `~/.household/AGENTS.md` directly so the native links stay intact. Your edits are visible when your human reloads Instructions; the harness loads them in its next session. If a native path is missing, links elsewhere or is masked by an override, report the conflict rather than replacing existing files.",
       "- Keep your general working guidance here by default, rather than creating another personal AGENTS.md or CLAUDE.md in your working directory. Separate files are appropriate for genuinely project-specific instructions or another explicit scope your human wants. Facts and decisions belong in Household memory; task progress and handoffs need not become standing instructions.",
@@ -190,7 +190,7 @@ const SECTIONS: readonly Section[] = [
     title: "Sideworkers",
     for: ["pet"],
     feature: "sideworkers",
-    text: () => "- To delegate work to another bot in its own VM, with your access, see skill household-sideworkers. Close the ones you no longer need.",
+    text: () => "- To delegate work to another bot in its own VM, with your access, see skill household-sideworkers. Close the ones you no longer need.\n- A sideworker starts in any directory of your home except `~/work`, which holds your own instructions and skills. Keep projects you hand to sideworkers elsewhere, such as `~/projects/<name>`.",
   },
   {
     title: "HTTP previews",
@@ -307,6 +307,18 @@ function included(section: Section, context: PromptContext): boolean {
   if (!section.for.includes(kind)) return false;
   if (section.feature && !(ROLE_FEATURES[kind].includes(section.feature) && context.features[section.feature])) return false;
   return section.when?.(context) ?? true;
+}
+
+/**
+ * What a pet hears, once, when Household moves the link its harness reads its instructions through (`path`, relative
+ * to its home) away from `retired`: after the update that moved them into `~/work`, or a harness switch.
+ */
+export function instructionsMovedNotice(path: string, retired: readonly string[]): string {
+  return [
+    `Household: your instructions are now linked at ~/${path} instead of ${retired.map(each => `~/${each}`).join(" and ")}. The document itself is unchanged: edit ~/.household/AGENTS.md as before, and fix any note of yours that names the old link.`,
+    "Your instructions sit in your working directory ~/work so that they no longer reach your sideworkers, and a sideworker no longer starts inside ~/work. If you hand sideworkers a project that is inside ~/work, it has to move elsewhere in your home, such as ~/projects/<name>, along with the paths your memory, skills, scheduled tasks and scripts name for it: tell your human what would move and change before you move it.",
+    "~/work stays your working directory. This is a notice, not a task.",
+  ].join(" ");
 }
 
 /** The system prompt of one agent: its sections in order, each under its heading. */

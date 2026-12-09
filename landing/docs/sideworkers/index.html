@@ -198,6 +198,7 @@
 <h2 id="good-to-know">Good to know</h2>
 <ul>
 <li>A worker has its bot's home, memory, shared folders, and the workspace's hosts and secrets. It cannot start sideworkers, call <a href="../scouts/">scouts</a> or have scheduled tasks: those stay with the bot that answers to you.</li>
+<li>It does not get its bot's instructions. Those live in the bot's working folder <code>~/work</code>, and a worker never starts there: keep projects you hand to workers elsewhere in the bot's home, such as <code>~/projects</code>.</li>
 <li>Each worker holds its full VM size from the workspace's <a href="../resources/">resources</a> until closed.</li>
 <li>When a worker shares the bot's live folder, never let both bind-mount one directory into containers: two databases on one data directory corrupt it.</li>
 <li><code>house export</code> refuses to run while a sideworker is open. See <a href="../backup/">Back up and move</a>.</li>

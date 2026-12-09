@@ -840,7 +840,7 @@ test("instruction API uses the configured adapter and detects conflicting saves"
   expect((await call("GET", path)).status).toBe(401);
   await signIn();
   const initial = await (await call("GET",path)).json();
-  expect(initial.path).toBe(".claude/CLAUDE.md");
+  expect(initial.path).toBe("work/CLAUDE.md");
   const response = await call("PUT",path,{content:"# My pet",revision:initial.revision});
   expect(response.status).toBe(200);
   expect((await response.json()).content).toBe("# My pet");

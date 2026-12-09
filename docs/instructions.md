@@ -15,7 +15,7 @@ Usually you just say it: "add to your instructions…", "make this a skill", "re
 
 ### Instructions
 
-One Markdown document per bot, read at the start of every session. Each harness reads it under its own name (`CLAUDE.md`, `AGENTS.md`), so it survives a harness switch. A change applies from the next session; a project's own instruction file applies too while the bot works there.
+One Markdown document per bot, read at the start of every session. Each harness reads it under its own name (`CLAUDE.md`, `AGENTS.md`) in the bot's working folder, so it survives a harness switch, and [sideworkers](../sideworkers/), which start outside that folder, don't take it on. A change applies from the next session; a project's own instruction file applies too while the bot works there.
 
 ### Skills
 

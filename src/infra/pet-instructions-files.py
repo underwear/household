@@ -55,6 +55,37 @@ def write(fd, name, data):
 
 def revision(data): return hashlib.sha256(data).hexdigest()
 
+def retire(root, paths):
+    """Removes former links to the document; only exactly such a link, never a file or a link elsewhere."""
+    retired = []
+    for path in paths:
+        # Best effort: a former folder gone, made a link (O_NOFOLLOW) or otherwise unusable keeps what it holds.
+        try: fd, leaf = parent_existing(root, path)
+        except OSError: continue
+        try:
+            try: info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError: continue
+            target = posixpath.relpath('.household/AGENTS.md', posixpath.dirname(path) or '.')
+            if stat.S_ISLNK(info.st_mode) and os.readlink(leaf, dir_fd=fd) == target:
+                try: os.unlink(leaf, dir_fd=fd)
+                except OSError: continue
+                retired.append(path)
+        finally: os.close(fd)
+    return retired
+
+def parent_existing(root, path):
+    """Like `parent`, without making the folders: a former link's folder that is gone has nothing to retire."""
+    parts = path.split('/')
+    if len(parts) > 8 or any(not p or p in ('.', '..') or '\\' in p for p in parts): raise ValueError('Invalid instruction path')
+    fd = os.dup(root)
+    try:
+        for p in parts[:-1]:
+            child = os.open(p, DIR, dir_fd=fd)
+            os.close(fd); fd = child
+        return fd, parts[-1]
+    except:
+        os.close(fd); raise
+
 def run(q):
     root = directory(q['home'])
     canonical, name = parent(root, '.household/AGENTS.md')
@@ -92,7 +123,7 @@ def run(q):
                 data = q['content'].encode('utf-8')
                 if len(data) > LIMIT or b'\0' in data: raise ValueError('Use UTF-8 text up to 32 KiB')
                 write(canonical, name, data)
-            return dict(content=data.decode('utf-8'), revision=revision(data), path=q['target'])
+            return dict(content=data.decode('utf-8'), revision=revision(data), path=q['target'], retired=retire(root, q.get('retire', [])))
         finally: os.close(native)
     finally: os.close(lock); os.close(canonical); os.close(root)
 

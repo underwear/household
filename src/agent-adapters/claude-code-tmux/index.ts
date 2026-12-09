@@ -316,7 +316,9 @@ export function modeMismatch(screen: string, mode: string | undefined): string |
 export const claudeCodeTmux: AgentAdapter = {
   name: "claude-code-tmux",
   imageContext: import.meta.dir,
-  instructionsFile: ".claude/CLAUDE.md",
+  // CLAUDE.md, not AGENTS.md: the pinned release is not known to read AGENTS.md on its own.
+  workspaceInstructionsFile: "CLAUDE.md",
+  formerInstructionsFiles: [".claude/CLAUDE.md"],
   skillsDirectory: ".claude/skills",
   workspaceSkillsDirectory: ".claude/skills",
   home: HOME,

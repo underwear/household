@@ -26,6 +26,7 @@ Say you ask your bot: "The site's tests fail since the framework upgrade. Get a 
 ## Good to know
 
 - A worker has its bot's home, memory, shared folders, and the workspace's hosts and secrets. It cannot start sideworkers, call [scouts](../scouts/) or have scheduled tasks: those stay with the bot that answers to you.
+- It does not get its bot's instructions. Those live in the bot's working folder `~/work`, and a worker never starts there: keep projects you hand to workers elsewhere in the bot's home, such as `~/projects`.
 - Each worker holds its full VM size from the workspace's [resources](../resources/) until closed.
 - When a worker shares the bot's live folder, never let both bind-mount one directory into containers: two databases on one data directory corrupt it.
 - `house export` refuses to run while a sideworker is open. See [Back up and move](../backup/).

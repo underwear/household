@@ -80,10 +80,17 @@ export interface AgentAdapter {
   readonly skillsDirectory?: string;
   /** Skill discovery path relative to the harness working directory, edited in the pet Skills tab. */
   readonly workspaceSkillsDirectory?: string;
-  /** Native user-scope instructions, relative to the mounted home. */
-  readonly instructionsFile?: string;
-  /** Native files that would hide the main instruction document. */
+  /**
+   * The project instruction file the harness reads in its working directory (`~/work`), such as `AGENTS.md`.
+   * Household links it there to the pet's one document. Project-level, not user-level: a sideworker shares its
+   * parent's home at the same path, and a harness that looks for instructions in the folders above its own would
+   * find user-level ones (`~/.<harness>/…`) above every project in that home. Nothing a sideworker opens is in `~/work`.
+   */
+  readonly workspaceInstructionsFile?: string;
+  /** Files in the working directory that would hide that one, relative to it. */
   readonly instructionOverrides?: readonly string[];
+  /** Where earlier Household versions linked the document, relative to the home: links that are retired now. */
+  readonly formerInstructionsFiles?: readonly string[];
   /** Agent-specific environment: CA trust, Household's URLs and instructions, the model (the key's placeholder is `useKey`'s). */
   env(context: PetContext): Record<string, string>;
   /** Picker seeds (also the strict allowed ids when acceptsModel is absent), and the default model. */

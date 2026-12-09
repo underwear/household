@@ -6,6 +6,8 @@ import type { AgentAdapter } from "../../src/core/agent";
 import type { PlacedPet } from "../../src/app/agents";
 import { PetPlane, petChange } from "../../src/app/pet-plane";
 import { FakeRuntime } from "./fake-runtime";
+import { existsSync, readlinkSync } from "node:fs";
+import { join } from "node:path";
 
 const agent: AgentAdapter = {
   name: "fake-agent",
@@ -677,7 +679,7 @@ test("instruction migration errors never prevent adopting or disabling a pet", a
   let attempts = 0;
   instructions.read = async () => { attempts++; throw new Error("native instructions need migration"); };
   const next = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
-  const configured = pets.map(p => ({...p, agent:{...p.agent,instructionsFile:".test/AGENTS.md"}}));
+  const configured = pets.map(p => ({...p, agent:{...p.agent,workspaceInstructionsFile:"AGENTS.md"}}));
   runtime.calls = [];
   expect((await next.reconcile(configured)).started).toEqual([]);
   expect(attempts).toBe(2);
@@ -828,4 +830,21 @@ test("native additional directories name only configured guest shares; absent sh
   expect(contexts[0]!.additionalDirectories).toEqual(["/volumes/server", "/volumes/missing"]);
   expect(runtime.specs[0]!.mounts).toContainEqual({ type: "bind", source: folder, target: "/volumes/server", readOnly: true });
   expect(JSON.stringify(contexts[0]!.additionalDirectories)).not.toContain(folder);
+});
+
+test("a pet's instruction link moves into its working directory once, and the pet is told then", async () => {
+  const { runtime } = setup();
+  const homes = tempDir(), home = join(homes, "household.work.sibling.home");
+  const instructions = new PetInstructions(homes);
+  await instructions.read("work", "sibling", ".claude/CLAUDE.md"); // as an earlier Household linked it
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
+  const moved: unknown[][] = [];
+  plane.instructionsMoved = (...args) => { moved.push(args); };
+  const configured = [{ ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" } }];
+  await plane.reconcile(configured);
+  expect(moved).toEqual([["work", "sibling", "work/CLAUDE.md", [".claude/CLAUDE.md"]]]);
+  expect(readlinkSync(join(home, "work/CLAUDE.md"))).toBe("../.household/AGENTS.md");
+  expect(existsSync(join(home, ".claude/CLAUDE.md"))).toBe(false);
+  await plane.reconcile(configured);
+  expect(moved).toHaveLength(1);
 });

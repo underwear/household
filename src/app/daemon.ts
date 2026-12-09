@@ -68,6 +68,7 @@ import type { Clock } from "../core/clock";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
 import { petDisplay, type House, type Household } from "../core/household";
+import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
@@ -543,6 +544,11 @@ export async function startDaemon(deps: DaemonDeps) {
   // runs inside the reload that starts its VM, after it applied the network: the policy as applied, minus those hosts.
   // Applied in full, keys prepared afresh: credentials kept from that apply hold tokens minutes old by now, and writing
   // them again would put back one a refresher has replaced meanwhile.
+  // Once, as Household moves a pet's instruction link (an update, a harness switch): its session started from the
+  // old one, and its notes may still name it.
+  pets.instructionsMoved = (house, pet, path, retired) => {
+    delivery.send(house, pet, { origin: "internal", text: instructionsMovedNotice(path, retired) });
+  };
   pets.scoutSetupDone = async (house, pet) => {
     if (!scoutSetup.delete(`${house}/${pet}`) || !appliedHousehold) return;
     await applyNetwork(appliedHousehold, placed);
