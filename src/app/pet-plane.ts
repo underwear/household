@@ -225,7 +225,7 @@ export class PetPlane {
         if (current) await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
         continue; // Retain the VM and disks; do not build or start disabled pets.
       }
-      await this.progress.run("preparing instructions", () => this.prepareInstructions(placed), placed);
+      const moved = await this.progress.run("preparing instructions", () => this.prepareInstructions(placed), placed);
       const vm = await this.progress.run("preparing image and mounts", () => this.vm(placed), placed);
       this.runtime.configureEnvironmentSetup?.(name, placed.scout?.setup ?? placed.environment?.setup, placed.environment?.onStart);
       // A VM that is not running gets its folders as they can be mounted now: a stored mount of a folder gone since (an
@@ -242,6 +242,7 @@ export class PetPlane {
         await this.progress.run("removing old VM", () => this.runtime.removeContainer(name), placed);
         if (current && current.state !== "stopped") await this.progress.run("sending stopped notice", () => onStopped({ house: placed.house, pet: placed.pet }), placed);
         await this.progress.run("starting VM and agent", () => this.runtime.runContainer(vm.spec), placed);
+        moved?.();
         started.push(placed);
         continue;
       }
@@ -264,9 +265,10 @@ export class PetPlane {
       if (change === "adopt" && current!.labels[LABEL.env] === undefined && this.runtime.label)
         await this.progress.run("labelling VM", () => this.runtime.label!(name, { [LABEL.launch]: vm.launch, [LABEL.env]: current!.labels[LABEL.launch]! }), placed);
       await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
-      if (change === "adopt") continue;
+      if (change === "adopt") { moved?.(); continue; }
       if (!this.runtime.startContainer) throw new Error("runtime does not support starting a bot VM");
       await this.progress.run("starting VM and agent", () => this.runtime.startContainer!(name), placed);
+      moved?.();
       started.push(placed);
     }
     return { started, removed };
@@ -306,7 +308,7 @@ export class PetPlane {
     if (current.state === "paused") throw new Error("bot VM is paused; finish its backup before restarting");
     if (!this.runtime.stopContainer || !this.runtime.startContainer) throw new Error("runtime does not support VM restart");
     if (placed.agent.sessionFile && !this.runtime.resetSession) throw new Error("runtime cannot reset this harness’s session");
-    await this.prepareInstructions(placed);
+    const moved = await this.prepareInstructions(placed);
     const vm = await this.vm(placed);
     this.runtime.configureEnvironmentSetup?.(name, placed.scout?.setup ?? placed.environment?.setup, placed.environment?.onStart);
     await onLeave();
@@ -326,14 +328,17 @@ export class PetPlane {
     await this.applyLaunch(name, current, vm);
     await this.runtime.configureResources?.(name, petResources(placed));
     await this.runtime.startContainer(name);
+    moved?.();
   }
 
   /**
    * Links the pet's instructions where its harness reads them, and retires the links other harnesses (after a switch)
    * and earlier Household versions read: two links to one document must not load it twice, and a user-level one
    * would reach its sideworkers. Existing native files may need manual migration; that must never block VM lifecycle.
+   * A move is announced by calling what this returns once the VM is (re)started: told sooner, a session about to be
+   * replaced by the new VM would take the notice with it.
    */
-  private async prepareInstructions(placed: PlacedPet): Promise<void> {
+  private async prepareInstructions(placed: PlacedPet): Promise<(() => void) | undefined> {
     const target = petInstructionsPath(placed.agent);
     if (placed.scout || placed.sideworker || !this.instructions || !target) return;
     const overrides = (placed.agent.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`);
@@ -342,9 +347,10 @@ export class PetPlane {
       const { retired = [] } = await this.instructions.read(placed.house, placed.pet, target, overrides, [...new Set(others)]);
       if (retired.length) {
         console.log(`bot ${placed.house}/${placed.pet}: instructions now linked at ~/${target}; retired ${retired.map(path => `~/${path}`).join(", ")}`);
-        this.instructionsMoved?.(placed.house, placed.pet, target, retired);
+        return () => this.instructionsMoved?.(placed.house, placed.pet, target, retired);
       }
     } catch (error) { console.warn(`bot ${placed.house}/${placed.pet}: instructions unavailable: ${(error as Error).message}`); }
+    return undefined;
   }
 
   /** Waits for each pet to get ready, up to the timeout. */

@@ -839,10 +839,11 @@ test("a pet's instruction link moves into its working directory once, and the pe
   await instructions.read("work", "sibling", ".claude/CLAUDE.md"); // as an earlier Household linked it
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
   const moved: unknown[][] = [];
-  plane.instructionsMoved = (...args) => { moved.push(args); };
+  // Told once its VM is started, not before: a session the new VM replaces would take the notice with it.
+  plane.instructionsMoved = (...args) => { moved.push([...args, runtime.calls.some(call => call.startsWith("run "))]); };
   const configured = [{ ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" } }];
   await plane.reconcile(configured);
-  expect(moved).toEqual([["work", "sibling", "work/CLAUDE.md", [".claude/CLAUDE.md"]]]);
+  expect(moved).toEqual([["work", "sibling", "work/CLAUDE.md", [".claude/CLAUDE.md"], true]]);
   expect(readlinkSync(join(home, "work/CLAUDE.md"))).toBe("../.household/AGENTS.md");
   expect(existsSync(join(home, ".claude/CLAUDE.md"))).toBe(false);
   await plane.reconcile(configured);
