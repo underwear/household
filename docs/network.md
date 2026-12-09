@@ -39,7 +39,7 @@ A secret is a token saved with its hosts and a variable name, say `GITHUB_TOKEN`
 
 **Add one** under **Workspace → Secrets**. A secret chooses where its value is filled in, not where bots may go: its hosts still have to be allowed. With scout capabilities, you can give a secret to scouts only, keeping even the placeholder from bots.
 
-**From the chat.** When a bot asks for a token, reply `/secret <value>` (`!secret` in Slack). Household deletes your message before the bot sees it. In Slack, and in a Telegram group where the bot cannot delete messages, delete it yourself.
+**From the chat.** When a bot asks for a token, reply `/secret <value>` (`!secret` in Slack); a value with spaces goes in quotes. Household deletes your message before the bot sees it. In Slack, and in a Telegram group where the bot cannot delete messages, delete it yourself.
 
 <details>
 <summary>Advanced: other headers, and saving a secret unasked</summary>

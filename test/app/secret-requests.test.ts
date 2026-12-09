@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { SecretRequests, type SecretDecision, type SecretInput } from "../../src/app/secret-requests";
+import { SecretRequests, commandFields, unquoted, type SecretDecision, type SecretInput } from "../../src/app/secret-requests";
 import type { OwnerCard } from "../../src/app/chat";
 import type { House } from "../../src/core/household";
 import type { Secret } from "../../src/core/secrets";
@@ -87,6 +87,33 @@ test("failed deletion and invalid commands fail closed without echoing values", 
   expect(s.saved).toHaveLength(0);
   expect(s.card()).toBeUndefined();
   expect(JSON.stringify([s.notices, s.logs])).not.toContain("secret-do-not-print");
+  await s.requests.stop();
+});
+
+test("a quoted value may hold spaces and quotes; straight, curly and angle quotes all work", async () => {
+  expect(commandFields(`/secret db "pass word" api.example.com`)).toEqual(["/secret", "db", "pass word", "api.example.com"]);
+  expect(commandFields(`/secret db 'say "hi" now' api.example.com`)).toEqual(["/secret", "db", 'say "hi" now', "api.example.com"]);
+  expect(commandFields(`/secret db "a"b c" api.example.com`)).toEqual(["/secret", "db", 'a"b c', "api.example.com"]);
+  expect(commandFields(`/secret “two words”`)).toEqual(["/secret", "two words"]);
+  expect(commandFields(`/secret «два слова»`)).toEqual(["/secret", "два слова"]);
+  expect(commandFields(`/secret ‘x y’`)).toEqual(["/secret", "x y"]);
+  expect(commandFields(`/secret ab"c d`)).toEqual(["/secret", 'ab"c', "d"]);
+  expect(commandFields(`/secret "open quote`)).toBeUndefined();
+  expect(unquoted(`"a b"`)).toBe("a b");
+  expect(unquoted(`a "b"`)).toBe(`a "b"`);
+  expect(unquoted(`"a" "b"`)).toBe(`"a" "b"`);
+
+  const s = setup();
+  await s.requests.handle(s.input(`/secret manual "SYNTHETIC VALUE" api.github.com`));
+  s.decide("save"); await flush();
+  expect(s.saved[0]).toEqual(["work", "manual", "SYNTHETIC VALUE", ["api.github.com"], "SECRET_MANUAL", "authorization"]);
+  await s.requests.request("work", "pet", { name: "short", env: "SHORT_TOKEN", domains: ["api.github.com"], reason: "Test" });
+  await s.requests.handle(s.input(`/secret “SHORT VALUE”`));
+  s.decide("save"); await flush();
+  expect(s.saved[1]).toEqual(["work", "short", "SHORT VALUE", ["api.github.com"], "SHORT_TOKEN", "authorization"]);
+  await s.requests.handle(s.input(`/secret other "open-do-not-print api.github.com`));
+  expect(s.notices.at(-1)).toContain("in quotes");
+  expect(JSON.stringify([s.notices, s.logs])).not.toContain("open-do-not-print");
   await s.requests.stop();
 });
 

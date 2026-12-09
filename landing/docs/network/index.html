@@ -208,7 +208,7 @@
 <h2 id="secrets">Secrets</h2>
 <p>A secret is a token saved with its hosts and a variable name, say <code>GITHUB_TOKEN</code> for <code>api.github.com</code>. In the VM the variable holds a placeholder; when the bot sends it in a header to one of those hosts, Household swaps in the real token. The real value never enters a VM, so a bot cannot leak it.</p>
 <p><strong>Add one</strong> under <strong>Workspace → Secrets</strong>. A secret chooses where its value is filled in, not where bots may go: its hosts still have to be allowed. With scout capabilities, you can give a secret to scouts only, keeping even the placeholder from bots.</p>
-<p><strong>From the chat.</strong> When a bot asks for a token, reply <code>/secret &lt;value&gt;</code> (<code>!secret</code> in Slack). Household deletes your message before the bot sees it. In Slack, and in a Telegram group where the bot cannot delete messages, delete it yourself.</p>
+<p><strong>From the chat.</strong> When a bot asks for a token, reply <code>/secret &lt;value&gt;</code> (<code>!secret</code> in Slack); a value with spaces goes in quotes. Household deletes your message before the bot sees it. In Slack, and in a Telegram group where the bot cannot delete messages, delete it yourself.</p>
 <details>
 <summary>Advanced: other headers, and saving a secret unasked</summary>
 <p>A service that does not use <code>Authorization</code> gets its header under <strong>Advanced</strong>. Unasked, <code>/secret &lt;name&gt; &lt;value&gt; &lt;domain&gt;</code> saves <code>SECRET_&lt;NAME&gt;</code>, never overwriting one.</p>

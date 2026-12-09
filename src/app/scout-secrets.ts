@@ -1,6 +1,6 @@
 import type { PetIdentity } from '../infra/agent-api';
 import type { McpTool } from '../infra/mcp-server';
-import type { SecretInput } from './secret-requests';
+import { unquoted, type SecretInput } from './secret-requests';
 import type { Scouts } from './scouts';
 import { html } from '../core/card';
 /**
@@ -29,7 +29,7 @@ export class ScoutSecretRequests {
     if(!input.pet||!this.scouts.isScout({house:input.house,pet:input.pet})||!/^\s*\/secret(?:@\w+)?(?:\s|$)/i.test(input.text))return false;
     if(!input.owner){await input.notice('Only the owner may supply a scout secret.');return true;}
     try {await input.remove();}catch{await input.notice("Could not delete the secret command. Nothing was delivered.");return true;}
-    const request=this.pending.get(input.pet),value=input.text.replace(/^\s*\/secret(?:@\w+)?\s*/i,'');
+    const request=this.pending.get(input.pet),value=unquoted(input.text.replace(/^\s*\/secret(?:@\w+)?\s*/i,''));
     if(!request||request.expires<Date.now()||request.confirming||input.edited||input.relayed){await input.notice('No active secret request in this scout topic.');return true;}
     if(!value||value.length>4096||value.includes('\0')){await input.notice('Supply a value of 1–4096 characters.');return true;}
     request.confirming=true;clearTimeout(request.timer);const c={house:input.house,pet:input.pet},controller=new AbortController();const timer=setTimeout(()=>controller.abort(),Math.max(0,request.expires-Date.now()));

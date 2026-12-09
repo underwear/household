@@ -45,7 +45,39 @@ const TOKEN = /(?:^|[^\p{L}\p{N}_])(?:ghp_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9
 const WAIT_MS = 10 * 60_000;
 const HOUR = 60 * 60_000;
 const MAX_REQUESTS = 10;
-const USAGE = "Usage: /secret <name> <value> <domain>[,<domain>…]: the value in one word, the exact domains it is for.";
+const USAGE = "Usage: /secret <name> <value> <domain>[,<domain>…]: the value in one word or in quotes, the exact domains it is for.";
+/** Each opening quote and the marks that close it: straight quotes, and the curly or angle ones phones and keyboards put in their place. */
+const QUOTES: Record<string, string> = { '"': '"', "'": "'", "“": "”“", "„": "“”", "‘": "’", "«": "»" };
+
+/**
+ * A `/secret` command's words. A word that opens with a quote runs to the matching quote that is followed by a space
+ * or the end, so a value may hold spaces (and quotes of its own); the quotes are not part of it. Undefined when a quote is left open.
+ */
+export function commandFields(text: string): string[] | undefined {
+  const fields: string[] = [];
+  let i = 0;
+  while (true) {
+    while (i < text.length && /\s/.test(text[i]!)) i++;
+    if (i >= text.length) return fields;
+    const closers = QUOTES[text[i]!];
+    if (closers) {
+      let end = i + 1;
+      while (end < text.length && !(closers.includes(text[end]!) && (end + 1 === text.length || /\s/.test(text[end + 1]!)))) end++;
+      if (end >= text.length) return undefined;
+      fields.push(text.slice(i + 1, end)); i = end + 1;
+    } else {
+      let end = i;
+      while (end < text.length && !/\s/.test(text[end]!)) end++;
+      fields.push(text.slice(i, end)); i = end;
+    }
+  }
+}
+
+/** A whole value in quotes, without them; anything else as is. */
+export function unquoted(value: string): string {
+  const fields = QUOTES[value.trimStart()[0] ?? ""] ? commandFields(value) : undefined;
+  return fields?.length === 1 ? fields[0]! : value;
+}
 /** Hosts in a card: each as code, on one line. */
 const hostList = (hosts: string[]) => hosts.map(host => `<code>${html(host)}</code>`).join(", ");
 const keyOf = (house: string, pet: string) => `${house}/${pet}`;
@@ -218,12 +250,12 @@ export class SecretRequests {
       await input.notice("Only the house's owner adds a secret, with a new /secret message. Nothing saved.").catch(() => {});
       return true;
     }
-    const fields = raw.trim().split(/\s+/);
+    const fields = commandFields(raw) ?? [];
     const active = [...this.pending.values()].find(r => r.house === input.house);
     const short = fields.length === 2;
     const request = short ? active : undefined;
     const supplied = short ? fields[1] : fields[2];
-    if (fields[0]!.toLowerCase() !== "/secret" || ![2, 4].includes(fields.length) || !supplied || supplied.length > CREDENTIAL_MAX || /[\p{Cc}\p{Cf}]/u.test(supplied)) {
+    if (fields[0]?.toLowerCase() !== "/secret" || ![2, 4].includes(fields.length) || !supplied || supplied.length > CREDENTIAL_MAX || /[\p{Cc}\p{Cf}]/u.test(supplied)) {
       await input.notice(USAGE).catch(() => {}); return true;
     }
     if (short && (!request || request.expiresAt <= this.clock.now())) {
