@@ -1168,8 +1168,10 @@ test("setup: a ChatGPT sign-in gives the page its link and code, and the key onc
   expect({ url, code }).toEqual({ url: login.url, code: login.code });
   expect(await (await call("GET", `/api/onboarding/codex/login/${id}`)).json()).toEqual({ status: "waiting" });
   finish();
-  await Bun.sleep(10);
-  expect(await (await call("GET", `/api/onboarding/codex/login/${id}`)).json()).toEqual({ status: "done", key: "chatgpt" });
+  // The key is saved once the sign-in settles, after a config write: wait for it, as a slow machine takes longer.
+  const status = async () => await (await call("GET", `/api/onboarding/codex/login/${id}`)).json() as { status: string };
+  for (const end = Date.now() + 2_000; (await status()).status === "waiting" && Date.now() < end;) await Bun.sleep(10);
+  expect(await status()).toEqual({ status: "done", key: "chatgpt" });
   expect((await call("POST", "/api/onboarding/codex/import", { name: "codex" })).status).toBe(404); // copying this machine's Codex login is gone
 
   const bare = setup();
