@@ -316,7 +316,8 @@ export function modeMismatch(screen: string, mode: string | undefined): string |
 export const claudeCodeTmux: AgentAdapter = {
   name: "claude-code-tmux",
   imageContext: import.meta.dir,
-  // CLAUDE.md, not AGENTS.md: the pinned release is not known to read AGENTS.md on its own.
+  // Claude Code reads AGENTS.md too (2.1.323 and later), so a project with only AGENTS.md works; the bot keeps
+  // CLAUDE.md, where its link already is, rather than moving it again.
   workspaceInstructionsFile: "CLAUDE.md",
   formerInstructionsFiles: [".claude/CLAUDE.md"],
   skillsDirectory: ".claude/skills",

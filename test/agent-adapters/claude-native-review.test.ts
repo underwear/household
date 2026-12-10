@@ -8,7 +8,7 @@ import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 // Malformed classifier answers deliberately exercise native fail-closed denial. This
 // proves hook observability, not a successful real-provider classifier verdict.
 test.skipIf(process.env.HOUSEHOLD_NATIVE_ADAPTER_SMOKE !== "1" || !Bun.which("claude"))("native pinned Claude emits correlated auto denial without executing the tool", async () => {
-  expect(Bun.spawnSync(["claude", "--version"]).stdout.toString().trim()).toStartWith("2.1.323 ");
+  expect(Bun.spawnSync(["claude", "--version"]).stdout.toString().trim()).toStartWith("2.1.332 ");
   const home = mkdtempSync(join(tmpdir(), "household-claude-review-"));
   let mainRequests = 0, classifierRequests = 0, executed = false;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request): Promise<Response> {

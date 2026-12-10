@@ -600,7 +600,7 @@ test.skipIf(process.env.HOUSEHOLD_NATIVE_ADAPTER_SMOKE !== "1" || !Bun.which("cl
   const home = mkdtempSync(join(tmpdir(), "household-claude-effort-native-"));
   try {
     const version = Bun.spawnSync(["claude", "--version"]);
-    expect(version.stdout.toString().trim()).toStartWith("2.1.323 ");
+    expect(version.stdout.toString().trim()).toStartWith("2.1.332 ");
     for (const model of claudeCodeTmux.models) {
       for (const reasoningEffort of [undefined, "low", "max"]) {
         const context = { caCertPath: "/unused", eventsUrl: "http://unused/events", mcpUrl: "http://unused/mcp", instructions: "", model, reasoningEffort };

@@ -5,7 +5,7 @@ import type { Exec } from "../../src/core/agent";
 
 // E2E_CLAUDE_TMUX=1 bun test test/agent-adapters/claude-tmux-native.test.ts
 // Build the current adapter as household-qa-claude:0.9.3 first. No real accounts or network.
-test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.323 + tmux: startup, paste, queue, permissions, copy mode and interrupt", async () => {
+test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.332 + tmux: startup, paste, queue, permissions, copy mode and interrupt", async () => {
   const name = `household-qa-tmux-${process.pid}`;
   const instructions = "Synthetic QA\n" + 'literal $HOME $(touch /tmp/prompt-must-stay-data) `echo nope` "quotes" Привет 🐾\n'.repeat(500);
   async function docker(args: string[], stdin?: string) {
@@ -27,19 +27,21 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.323 + tmux: 
     throw new Error(`Timed out: ${label}\n${await screen().catch(() => "no pane")}`);
   }
   const setNext = (step: object) => run(["sh", "-c", "cat > /tmp/qa/next.json"], JSON.stringify(step));
-  const accepted = async (text: string) => (await hooks()).some(h => h.hook_event_name === "UserPromptSubmit" && h.prompt === text);
+  // A long paste reaches the hook whole inside Claude's <pasted_content id="…"> envelope (2.1.332): its body is the prompt.
+  const promptOf = (h: { prompt?: string }) => h.prompt?.trim().match(/^<pasted_content id=(["'])([^"']+)\1>\n?([\s\S]*?)\n?<\/pasted_content(?: id=\1\2\1)?>$/)?.[3] ?? h.prompt;
+  const accepted = async (text: string) => (await hooks()).some(h => h.hook_event_name === "UserPromptSubmit" && promptOf(h) === text);
   const idle = () => until(() => claudeCodeTmux.isIdle!(exec), "idle input");
   async function done(text: string) {
     await until(async () => {
       const all = await hooks();
-      const turn = all.find(h => h.hook_event_name === "UserPromptSubmit" && h.prompt === text)?.prompt_id;
+      const turn = all.find(h => h.hook_event_name === "UserPromptSubmit" && promptOf(h) === text)?.prompt_id;
       return !!turn && all.some(h => h.hook_event_name === "Stop" && h.prompt_id === turn);
     }, `turn finished: ${text}`);
     await idle();
   }
   try {
     await docker(["run", "-d", "--name", name, "--network", "none", "--entrypoint", "sleep", "-e", "ANTHROPIC_API_KEY=sk-ant-api03-qa-fixture", "-e", "ANTHROPIC_BASE_URL=http://127.0.0.1:18080", "-e", "HOUSEHOLD_MODEL=sonnet", "-e", "HOUSEHOLD_PERMISSION_MODE=manual", "-e", `HOUSEHOLD_INSTRUCTIONS=${instructions}`, "-e", "HOUSEHOLD_EVENTS_URL=http://127.0.0.1:18080/events", "-e", "HOUSEHOLD_MCP_URL=http://127.0.0.1:18080/mcp", "-e", "DISABLE_TELEMETRY=1", "-e", 'HOUSEHOLD_ADDITIONAL_DIRECTORIES=["/volumes/server"]', process.env.CLAUDE_QA_IMAGE ?? "household-qa-claude:0.9.3", "infinity"]);
-    expect(await run(["claude", "--version"])).toStartWith("2.1.323 ");
+    expect(await run(["claude", "--version"])).toStartWith("2.1.332 ");
     // An existing home can contain Python modules and user settings. Neither may change startup plumbing.
     await run(["sh", "-c", 'printf \'raise RuntimeError("must not import from bot home")\n\' > "$HOME/json.py"; mkdir -p "$HOME/.claude"; printf \'{"promptSuggestionEnabled":true}\' > "$HOME/.claude/settings.json"']);
     await docker(["cp", join(import.meta.dir, "native-fixtures/claude-provider.py"), `${name}:/tmp/provider.py`]);
@@ -71,7 +73,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.323 + tmux: 
         canWait: () => true, accepted: () => false, recoverIdle: async () => {},
       })).toEqual({ status: "sent" });
       await until(() => accepted(text), "scheduled draft accepted once");
-      expect((await hooks()).filter(h => h.hook_event_name === "UserPromptSubmit" && h.prompt === text)).toHaveLength(1);
+      expect((await hooks()).filter(h => h.hook_event_name === "UserPromptSubmit" && promptOf(h) === text)).toHaveLength(1);
       await done(text);
     }
     const quotedDialog = 'Explain "Do you trust the files in this folder" and "Bypass Permissions mode"';
