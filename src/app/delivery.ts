@@ -312,7 +312,6 @@ export class Delivery {
     for (const asking of box.asking) asking.controller.abort();
     while (box.flushing) await Bun.sleep(10);
     this.restarted(house, pet);
-    box.inbox.stopped();
     box.inbox.markInboxCatchup();
   }
 
@@ -335,6 +334,10 @@ export class Delivery {
     box.sessionEpoch++;
     for (const asking of box.asking) asking.controller.abort();
     box.dialogState.clear();
+    // The new process waits for input, even when it resumes the old session: a `session-started` that continues
+    // keeps the activity it finds (a compaction mid-turn), so a turn cut off here would hold back scheduled prompts
+    // for good.
+    box.inbox.stopped();
     this.recoverInbox(box);
     for (const message of box.awaiting) this.mark(message, "failed");
     box.awaiting = [];

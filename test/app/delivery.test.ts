@@ -441,6 +441,20 @@ test("what a restarted pet had been given fails quietly (Household announces the
   }
 });
 
+test("a turn cut off by a restart is over, even when the new process resumes the old session", async () => {
+  const { delivery, post } = setup();
+  try {
+    await post({ kind: "prompt-accepted", text: "working", turn: "t1" });
+    expect(delivery.send("work", "sibling", { text: "and?", origin: "cli" }).activity).toBe("busy");
+    // A reload that relaunches the VM (a changed model): no turn ends, and the session goes on.
+    delivery.restarted("work", "sibling");
+    await post({ kind: "session-started", continues: true });
+    expect(delivery.send("work", "sibling", { text: "still there?", origin: "cli" }).activity).toBe("idle");
+  } finally {
+    delivery.stop();
+  }
+});
+
 test("a message redelivered after a restart has the same header", async () => {
   const store = new SqliteStore(":memory:");
   const header: Header = {
