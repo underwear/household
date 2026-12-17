@@ -79,3 +79,9 @@ test("native reasoning metadata preserves model-specific levels and defaults wit
   expect(codexAppServer.acceptsReasoningEffort!("gpt-6.3-astra", "persistent")).toBe(true);
   expect(codexAppServer.modelOptions!("gpt-6.9-terra").supportedReasoningEfforts).toBeUndefined();
 });
+
+test("the picker's offline list names only models the pinned Codex knows offline, the default first", () => {
+  expect(codexAppServer.models[0]).toBe(codexAppServer.defaultModel);
+  expect(codexAppServer.models).toContain("gpt-6.3-astra");
+  for (const id of codexAppServer.models) expect(codexAppServer.modelOptions!(id).defaultReasoningEffort).toBeDefined();
+});

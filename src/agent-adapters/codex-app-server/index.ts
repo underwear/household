@@ -24,7 +24,8 @@ export const codexAppServer: AgentAdapter = {
   skillsDirectory: ".agents/skills",
   workspaceSkillsDirectory: ".agents/skills",
   home: "/home/agent",
-  models: ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"],
+  // The picker's list when no account catalog is at hand: the pinned Codex's offline GPT-6 models, the default first.
+  models: ["gpt-6.1-terra", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"],
   acceptsModel: acceptsCodexModel,
   modelOptions: codexFallbackModel,
   acceptsReasoningEffort: acceptsCodexReasoningEffort,
