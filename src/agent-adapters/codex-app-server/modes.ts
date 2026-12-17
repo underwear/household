@@ -1,5 +1,5 @@
 /**
- * Codex 0.162.1 native presets. Household's host allowlist applies independently to every one. There is no plain
+ * Codex 0.178.0 native presets. Household's host allowlist applies independently to every one. There is no plain
  * sandboxed "Auto": the bot's VM is already its boundary, and Codex's default sandbox (no network, writes only in
  * the workspace) made it ask the person before every call Household's own instructions require (an API call, a
  * file to send, an edit of its instructions). A bot configured as `auto` (or the older `manual`) runs with full

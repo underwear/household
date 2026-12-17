@@ -6,7 +6,7 @@ export function acceptsCodexModel(id: string): boolean {
   return id.length <= 128 && /^(?:gpt-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)*|o[1-9][0-9]*(?:-[a-z0-9]+)*|codex-mini(?:-[a-z0-9]+)*)$/.test(id);
 }
 
-/** Public fields from the installed 0.162.1 ModelListResponse. Hidden entries never leave the bridge. */
+/** Public fields from the installed 0.178.0 ModelListResponse. Hidden entries never leave the bridge. */
 export function codexModelOptions(data: unknown): AgentModel[] {
   if (!Array.isArray(data) || data.length > 1000) throw new Error("invalid Codex model catalog");
   const models = new Map<string, AgentModel>();
@@ -27,8 +27,8 @@ export function codexModelOptions(data: unknown): AgentModel[] {
   return [...models.values()];
 }
 
-// Observed from the pinned 0.162.1 app-server's credential-free built-in model/list.
-// Unknown models (including Terra, absent from that offline list) need their live account catalog.
+// Observed from the pinned 0.178.0 app-server's credential-free built-in model/list.
+// Unknown models (absent from that offline list) need their live account catalog.
 const EFFORTS = [
   { reasoningEffort: "low", description: "Fast responses with lighter reasoning" },
   { reasoningEffort: "medium", description: "Balances speed and reasoning depth for everyday tasks" },
@@ -36,12 +36,13 @@ const EFFORTS = [
   { reasoningEffort: "xhigh", description: "Extra high reasoning depth for complex problems" },
   { reasoningEffort: "max", description: "Maximum reasoning depth for the hardest problems" },
   { reasoningEffort: "ultra", description: "Maximum reasoning with automatic task delegation" },
+  { reasoningEffort: "persistent", description: "Keep working on long-running tasks" },
 ];
-const DEFAULTS: Record<string, string> = { "gpt-6.1-sol": "low", "gpt-6-astra": "low", "gpt-6-sol": "medium", "gpt-6-luna": "medium", "gpt-5.6-sol": "low", "gpt-5.6-terra": "medium", "gpt-5.6-luna": "medium", "gpt-5.5": "medium" };
+const DEFAULTS: Record<string, string> = { "gpt-6.3-astra": "low", "gpt-6.2-sol": "low", "gpt-6.2-astra": "low", "gpt-6.1-terra": "low", "gpt-6.1-sol": "low", "gpt-6-astra": "low", "gpt-6-sol": "medium", "gpt-6-luna": "medium", "gpt-5.6-sol": "low", "gpt-5.6-terra": "medium", "gpt-5.6-luna": "medium", "gpt-5.5": "medium" };
 export function codexFallbackModel(model: string): AgentModel {
   const defaultReasoningEffort = DEFAULTS[model];
   if (!defaultReasoningEffort) return { id: model, label: model };
-  const count = model === "gpt-5.5" ? 4 : model.endsWith("-luna") ? 5 : 6;
+  const count = model === "gpt-5.5" ? 4 : model.endsWith("-luna") ? 5 : model === "gpt-6.3-astra" ? 7 : 6;
   return { id: model, label: model, supportedReasoningEfforts: EFFORTS.slice(0, count), defaultReasoningEffort };
 }
 export function acceptsCodexReasoningEffort(model: string, effort: string): boolean {

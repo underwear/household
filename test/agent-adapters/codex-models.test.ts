@@ -73,5 +73,9 @@ test("native reasoning metadata preserves model-specific levels and defaults wit
   expect(JSON.stringify(model)).not.toContain("secret");
   expect(codexAppServer.modelOptions!("gpt-6-luna").supportedReasoningEfforts!.map(option => option.reasoningEffort)).toEqual(["low", "medium", "high", "xhigh", "max"]);
   expect(codexAppServer.acceptsReasoningEffort!("gpt-6-luna", "ultra")).toBe(false);
-  expect(codexAppServer.modelOptions!("gpt-6.1-terra").supportedReasoningEfforts).toBeUndefined();
+  expect(codexAppServer.modelOptions!("gpt-6.1-terra")).toMatchObject({ defaultReasoningEffort: "low" });
+  expect(codexAppServer.acceptsReasoningEffort!("gpt-6.1-terra", "ultra")).toBe(true);
+  expect(codexAppServer.acceptsReasoningEffort!("gpt-6.1-terra", "persistent")).toBe(false);
+  expect(codexAppServer.acceptsReasoningEffort!("gpt-6.3-astra", "persistent")).toBe(true);
+  expect(codexAppServer.modelOptions!("gpt-6.9-terra").supportedReasoningEfforts).toBeUndefined();
 });
