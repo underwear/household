@@ -820,7 +820,7 @@ test("after a restart, a message refused between two queued ones still keeps the
 
 test("a prompt the agent takes is matched to the batch typed as it, also when it says so before the typing is over", async () => {
   let typed!: (result: SendResult) => void;
-  const { delivery, sent, say, send, clock, post, updates, has } = setup({ sends: [new Promise((resolve) => (typed = resolve)), { status: "sent" }] });
+  const { delivery, sent, say, send, clock, post, updates } = setup({ sends: [new Promise((resolve) => (typed = resolve)), { status: "sent" }] });
   try {
     say(1);
     say(2);
@@ -1761,7 +1761,7 @@ test("the owner's stop dismisses a terminal-only request and resumes its queued 
 
 test("Claude identical parallel calls remain ambiguous until a matching id or terminal closure resolves them", async () => {
   const signals: AbortSignal[] = [];
-  const { delivery, post } = setup({ nativeClaude: true, visible: async () => true, answer: signal => {
+  const { delivery } = setup({ nativeClaude: true, visible: async () => true, answer: signal => {
     signals.push(signal!);
     return new Promise(resolve => signal!.addEventListener("abort", () => resolve(undefined)));
   } });

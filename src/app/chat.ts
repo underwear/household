@@ -483,7 +483,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * the channel it went to.
    */
   replyFormat(house: string, pet: string, channel?: string, place?: string) {
-    const { found, spots } = this.channels.spotsOf(house, pet);
+    const { found } = this.channels.spotsOf(house, pet);
     if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     const target = this.destination(house, pet, channel, place);
     if (target.problem) throw new HouseholdError(target.problem);
@@ -574,7 +574,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (text.length > replyChars) throw new HouseholdError(`the text has ${text.length} characters, over ${replyChars}: shorten it`);
     const choices = buttons && checkButtons(buttons);
     if (carriesHouseholdTag([text, choices])) throw new HouseholdError("the text or a button carries a Household tag (household-…): not sent, write it some other way");
-    const { found, spots } = this.channels.spotsOf(house, pet);
+    const { found } = this.channels.spotsOf(house, pet);
     if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     const target = this.destination(house, pet, channel, place);
     if (target.problem) throw new HouseholdError(`${target.problem}; the reply was not sent`);
@@ -899,7 +899,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if (previous) this.turnPlaces.set(`${house}/${pet}`, { ...previous, turn });
       return this.live.continued(house, pet, turn);
     }
-    const { found, spots } = this.channels.spotsOf(house, pet);
+    const { found } = this.channels.spotsOf(house, pet);
     if (!found) return;
     const last = messages.filter((message) => (message.origin === "chat" || message.origin === "inbox") && message.place !== undefined).at(-1);
     this.turnPlaces.set(`${house}/${pet}`, { turn, place: last?.place });

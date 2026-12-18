@@ -37,7 +37,7 @@ test.skipIf(process.env.HOUSEHOLD_NATIVE_ADAPTER_SMOKE !== "1" || !Bun.which("cl
   try {
     writeFileSync(join(home, "fixture.txt"), "Public synthetic fixture only");
     const settings = JSON.parse(readFileSync(join(claudeCodeTmux.imageContext, "claude-settings.json"), "utf8"));
-    for (const [event, entries] of Object.entries(settings.hooks) as [string, any[]][]) {
+    for (const [, entries] of Object.entries(settings.hooks) as [string, any[]][]) {
       // Keep production matchers/timeouts, replace only its network transport with capture.
       for (const entry of entries) for (const hook of entry.hooks) hook.command = `cat >> '${home}/hooks.jsonl'; printf '\\n' >> '${home}/hooks.jsonl'`;
     }

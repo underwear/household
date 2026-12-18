@@ -632,3 +632,27 @@ test("import refuses current workers even when configured pets are stopped", asy
   expect(target.runtime.calls).toEqual([]);
   store.close();
 });
+
+test("a skills export that fails resumes the bots and throws its own failure; when a resume fails too, both are kept as the cause", async () => {
+  for (const resumeFails of [false, true]) {
+    const { deps, runtime, paths } = await household();
+    await new HouseSkills(houseSkillsRoot(paths.stateDir)).write("work", "review/SKILL.md", "# Shared\n", null);
+    // A special file makes the skills archive fail after the bots are paused.
+    expect((await runCommand(["mkfifo", join(houseSkillsRoot(paths.stateDir), "work", "fifo")])).ok).toBe(true);
+    const unpause = runtime.unpause.bind(runtime);
+    let unpauses = 0;
+    runtime.unpause = async (name) => { if (++unpauses === 2 && resumeFails) throw new Error("unpause failed"); await unpause(name); };
+    const file = join(tempDir(), "skills.tar.gz");
+    const error = await exportHousehold(deps, file).then(() => undefined, (e: Error) => e);
+    expect(existsSync(file)).toBe(false);
+    if (!resumeFails) {
+      expect(error?.message).toContain("unsafe Household home archive");
+      expect(runtime.containers.get(SIBLING)!.state).toBe("running");
+      continue;
+    }
+    expect(error?.message).toBe("could not resume every bot after skills export; check house status");
+    const cause = error?.cause as AggregateError;
+    expect(cause).toBeInstanceOf(AggregateError);
+    expect(cause.errors.map((e: Error) => e.message)).toEqual([expect.stringContaining("unsafe Household home archive"), "unpause failed"]);
+  }
+});

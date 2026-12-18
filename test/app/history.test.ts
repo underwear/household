@@ -7,7 +7,7 @@ import { Chat } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
 import { History, HISTORY_LIMITS } from "../../src/app/history";
 import { renderHeader, type Header } from "../../src/core/header";
-import { channelKey, inboxKey, petPlaceKey, type ChannelConfig } from "../../src/core/channels";
+import { channelKey, petPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 import type { MessageDraft } from "../../src/core/message";
 import { EventLog } from "../../src/infra/event-log";

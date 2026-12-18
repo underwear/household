@@ -123,7 +123,7 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
 
 test("a group without topics: every message reaches a bot, marked as a group's; addressed only by what names that bot", async () => {
   const GROUP: ChannelConfig = { kind: "telegram-plain-group", token: "telegram-work", chat: "-5560911573", pets: ["sibling", "chair"], default: "sibling" };
-  const { chat, opened, headers, calls } = setup();
+  const { chat, opened, headers } = setup();
   await chat.setHouses([work([GROUP])]);
   const [channel] = opened;
   const anna = { ref: "fake.user.5" as SenderRef, name: "Anna" };
@@ -950,7 +950,7 @@ test("a press goes to the pet whose reply it is, wherever the channel says it wa
 const FAMILY: ChannelConfig = { kind: "telegram-private", name: "Family", token: "telegram-work", chat: "2", pets: ["sibling"] };
 
 test("two channels: each message is routed in its own channel, its header names that channel, its notes stay there", async () => {
-  const { chat, calls, opened, records } = setup();
+  const { chat, calls, opened } = setup();
   await chat.setHouses([work([DM, FAMILY])]);
   const [dm, family] = opened;
   const inFamily = petPlaceKey("sibling", channelKey(FAMILY));
@@ -1101,7 +1101,7 @@ test("a press in a channel without pets still resolves the post pressed", async 
 });
 
 test("a stuck batch's notice goes to the channel it came from, not where the pet was last written to", async () => {
-  const { chat, opened, records } = setup();
+  const { chat, opened } = setup();
   await chat.setHouses([work([DM, FAMILY])]);
   const [dm, family] = opened;
   const familyInbox = inboxKey(channelKey(FAMILY));
@@ -1607,7 +1607,7 @@ test("unsupported and failed uploads create no record and do not mark a question
 
 
 test("reply format is adapter-owned, available without a prompt, and respects destination membership", async () => {
-  const { chat, opened, records } = setup();
+  const { chat, opened } = setup();
   await chat.setHouses([work([DM, FAMILY])]);
   expect(chat.replyFormat("work", "sibling", "c1")).toEqual({ channel: "c1", ...telegramPrivate.replyFormat });
   expect(chat.replyFormat("work", "sibling", "c2")).toEqual({ channel: "c2", ...telegramPrivate.replyFormat });
@@ -1698,7 +1698,7 @@ test("secret entry is deleted before history, rejection records and agent delive
     notify: (_, __, text) => { notifications.push(text); }, log: line => lines.push(line),
   });
   chat.setSecretRequests(service);
-  const requested = await service.request("work", "sibling", { name: "qa", env: "QA_TOKEN", domains: ["example.com"], reason: "QA synthetic token" });
+  await service.request("work", "sibling", { name: "qa", env: "QA_TOKEN", domains: ["example.com"], reason: "QA synthetic token" });
   const marker = "ghp_SYNTHETIC_ONLY_20261107";
   await channel.say(text(`/secret ${marker}`, { place: SIBLING, ref: ref("secret-input") }));
   await waitFor(() => channel.calls.some(call => call.includes("Yes, save")));
@@ -1777,7 +1777,7 @@ test("owner can cancel a secret request card and short entry is refused afterwar
     choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal), notify: () => {}, log: () => {},
   });
   chat.setSecretRequests(service);
-  const result = await service.request("work", "sibling", { name: "qa-cancel", env: "QA_CANCEL_TOKEN", domains: ["api.github.com"], reason: "QA" });
+  await service.request("work", "sibling", { name: "qa-cancel", env: "QA_CANCEL_TOKEN", domains: ["api.github.com"], reason: "QA" });
   await waitFor(() => channel.calls.some(line => line.includes("Cancel request")));
   await channel.press("post-1", 0, "Cancel request", { place: SIBLING });
   await Bun.sleep(0);

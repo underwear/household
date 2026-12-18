@@ -1,6 +1,6 @@
 import { CONNECTOR_ACCESS_OPTIONS, connectorAccessWords, connectorWritePolicy, type ConnectorWritePolicy } from "../../src/core/connector-write-policy";
 import { useEffect, useState } from "react";
-import { api, type SlackConnectionView, type WorkspaceView } from "../api";
+import { api, type SlackConnectionView } from "../api";
 import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
 import { Dialog } from "./dialog";
 import { ChoiceList, FormGroup, SwitchList, TextField } from "./fields";

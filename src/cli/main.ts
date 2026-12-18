@@ -145,7 +145,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore): Promise<void>
     },
     watch: (token, options) => watchSetup(token, { ...options, apiBase: telegramApi }),
     checkGroup: (token, chat) => checkGroup(token, chat, telegramApi),
-    codexLogin: (name) => connectCodex(paths, config, name),
+    codexLogin: (name) => connectCodex(paths, config, name, console.log),
     claudeSignin: (name, terminal) => signInClaude(terminal, paths, name),
     claudeHere: async () => Bun.which("claude") !== null,
     async claudeSetupToken() {
@@ -376,7 +376,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "key" && args[0] === "codex" && args.length === 2) {
     if (values.local) throw new HouseholdError("Household no longer copies this machine's Codex login: `house key codex <name>` signs it in on its own");
-    await connectCodex(paths, config, args[1]!, values.note);
+    await connectCodex(paths, config, args[1]!, console.log, values.note);
     return notifyDaemon(paths);
   }
   // The daemon boots the sign-in VM and saves the key; it reloads by itself.

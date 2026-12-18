@@ -1,0 +1,96 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["eslint", "typescript", "unicorn", "oxc"],
+  "jsPlugins": ["./scripts/oxlint-plugin.mjs"],
+  "categories": {
+    "correctness": "error"
+  },
+  "rules": {
+    "eslint/no-control-regex": "off",
+    "unicorn/no-useless-spread": "off",
+    "eslint/no-useless-escape": "off",
+    "typescript/no-this-alias": "off",
+    "unicorn/no-new-array": "off",
+    "unicorn/no-useless-fallback-in-spread": "off",
+    "unicorn/prefer-string-starts-ends-with": "off",
+    "eslint/no-unused-vars": ["error", { "argsIgnorePattern": "^_", "varsIgnorePattern": "^_", "caughtErrorsIgnorePattern": "^_", "ignoreRestSiblings": true }],
+    "eslint/no-unused-expressions": ["error", { "allowShortCircuit": true, "allowTernary": true }],
+
+    "eslint/no-implied-eval": "error",
+    "eslint/no-extend-native": "error",
+    "eslint/no-unexpected-multiline": "error",
+    "oxc/misrefactored-assign-op": "error",
+    "typescript/no-non-null-asserted-nullish-coalescing": "error",
+    "typescript/no-confusing-non-null-assertion": "error",
+    "unicorn/no-accessor-recursion": "error",
+    "unicorn/no-array-fill-with-reference-type": "error"
+  },
+  "overrides": [
+    {
+      "files": ["web/**"],
+      "plugins": ["react"],
+      "rules": {
+        "react/rules-of-hooks": "error",
+        "react/exhaustive-deps": "error",
+        "react/jsx-no-script-url": "error",
+
+        "react/error-boundaries": "off",
+        "react/globals": "off",
+        "react/immutability": "off",
+        "react/incompatible-library": "off",
+        "react/preserve-manual-memoization": "off",
+        "react/purity": "off",
+        "react/refs": "off",
+        "react/set-state-in-effect": "off",
+        "react/set-state-in-render": "off",
+        "react/static-components": "off",
+        "react/use-memo": "off",
+        "react/void-use-memo": "off"
+      }
+    },
+    {
+      "files": ["src/**", "web/**"],
+      "excludeFiles": ["**/*.test.ts", "**/*.test.tsx", "**/*.d.ts"],
+      "rules": {
+        "house/no-any": "error",
+        "house/no-ts-directive": "error"
+      }
+    },
+    {
+      "files": ["src/**"],
+      "excludeFiles": [
+        "src/cli/main.ts",
+        "src/app/daemon.ts",
+        "src/agent-adapters/codex-app-server/entrypoint.ts",
+        "src/agent-adapters/codex-app-server/control.ts",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.d.ts"
+      ],
+      "rules": {
+        "house/no-env-read": "error"
+      }
+    },
+    {
+      "files": ["src/**"],
+      "excludeFiles": ["src/cli/**", "**/*.test.ts", "**/*.test.tsx", "**/*.d.ts"],
+      "rules": {
+        "house/no-blocking-child-process": "error"
+      }
+    },
+    {
+      "files": ["src/**"],
+      "excludeFiles": [
+        "src/cli/**",
+        "src/agent-adapters/codex-app-server/entrypoint.ts",
+        "src/agent-adapters/codex-app-server/control.ts",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.d.ts"
+      ],
+      "rules": {
+        "house/no-console": "error"
+      }
+    }
+  ]
+}

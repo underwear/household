@@ -1,5 +1,4 @@
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { codexAuthEnvironment, readLocalCodexAuth, refreshLocalCodexAuth, type LocalCodexAuth } from "../agent-adapters/codex-app-server/host-auth";
 import { hostCodex } from "../agent-adapters/codex-app-server/host-codex";
@@ -49,13 +48,14 @@ async function saveSubscription(config: ConfigStore, name: string, file: string,
 
 /**
  * A subscription belongs to Household's config, independently of any host Codex installation: Household's own Codex
- * signs in (a device code, so from any browser, a phone too) into its own auth store.
+ * signs in (a device code, so from any browser, a phone too) into its own auth store. `say` shows a line to the person
+ * at the terminal; Codex's own sign-in prompts go to the terminal directly.
  */
-export async function connectCodex(paths: Paths, config: ConfigStore, name: string, note?: string): Promise<void> {
+export async function connectCodex(paths: Paths, config: ConfigStore, name: string, say: (line: string) => void, note?: string): Promise<void> {
   const { existing, home, file, present } = await dedicatedHome(paths, config, name);
   let auth = present ? await usableLogin(home) : undefined; // a failed or expired login is replaced by a new one
   if (!auth) {
-    console.log(`Sign in to ChatGPT for Household subscription '${name}'; this login is stored with Household and included in its backups.`);
+    say(`Sign in to ChatGPT for Household subscription '${name}'; this login is stored with Household and included in its backups.`);
     let child;
     try {
       child = Bun.spawn([hostCodex(), "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"', "login", "--device-auth"], {
@@ -76,7 +76,7 @@ export async function connectCodex(paths: Paths, config: ConfigStore, name: stri
     auth = await readLocalCodexAuth(undefined, { home });
   }
   await saveSubscription(config, name, file, auth, note ?? "Household ChatGPT subscription", existing);
-  console.log(`subscription '${name}' connected; dedicated credentials stay with Household`);
+  say(`subscription '${name}' connected; dedicated credentials stay with Household`);
 }
 
 /** A ChatGPT sign-in under way for the web: where to sign in and the code to enter, and its end. */
@@ -88,7 +88,7 @@ export interface DeviceLogin {
   cancel(): void;
 }
 
-// eslint-disable-next-line no-control-regex
+// Terminal colour codes, which start with the ESC control character.
 const ANSI = /\u001b\[[0-9;]*[A-Za-z]/g;
 
 /** Where Codex's device sign-in says to go, and its one-time code, from what it printed so far. */

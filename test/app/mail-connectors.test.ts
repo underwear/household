@@ -4,7 +4,7 @@ import { MailConnectors, type MailApproval } from "../../src/app/mail-connectors
 import { mailConnectorTools } from "../../src/app/mail-connector-tools";
 import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
 import { mailApprovalCard } from "../../src/app/mail-approval";
-import { mailConnectionSchema, type MailSendView } from "../../src/core/mail-connectors";
+import { mailConnectionSchema } from "../../src/core/mail-connectors";
 import { MailTransportError, type MailDriver } from "../../src/infra/mail/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
@@ -209,7 +209,8 @@ test("Sent copy failure preserves accepted delivery and never resubmits SMTP", a
 
 test("restart cancels pending requests and marks interrupted submission unknown; no replay", async () => {
   const s = setup(), id = await s.connect();
-  const call = s.service.sendMessage(caller, id, message()), p = await s.pending();
+  const call = s.service.sendMessage(caller, id, message());
+  await s.pending();
   const saved = s.store.get("house.connectors.mail.sends.v1")!;
   s.service.stop(); await call;
   s.store.set("house.connectors.mail.sends.v1", saved);

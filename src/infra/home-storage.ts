@@ -12,7 +12,8 @@ const validVolume = (name: string) => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/.test(
 /** Host homes retain the existing volume names and plain-tar backup format. */
 export class HostHomeStorage implements StorageRuntime {
   private running = new AbortController();
-  constructor(private readonly homesDir: string) {}
+  /** `move` is the rename that swaps a restored home in; tests make it fail. */
+  constructor(private readonly homesDir: string, private readonly move: (from: string, to: string) => Promise<void> = rename) {}
 
   cancel(): void {
     this.running.abort();
@@ -65,6 +66,7 @@ export class HostHomeStorage implements StorageRuntime {
     const saved = join(stage, "previous");
     const incoming = join(stage, "home");
     let moved = false;
+    let failure: { error: unknown } | undefined;
     try {
       const archive = join(stage, "home.tar");
       await pipeline(createReadStream(file), createWriteStream(archive, { mode: 0o600, flags: "wx" }), { signal });
@@ -77,16 +79,22 @@ export class HostHomeStorage implements StorageRuntime {
       signal.throwIfAborted();
       // Re-check the destination after the asynchronous extraction, before any rename.
       await this.path(volume);
-      try { await rename(target, saved); moved = true; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-      try { await rename(incoming, target); } catch (error) {
-        if (moved) { await rename(saved, target); moved = false; }
+      try { await this.move(target, saved); moved = true; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      try { await this.move(incoming, target); } catch (error) {
+        if (moved) {
+          try { await this.move(saved, target); moved = false; } catch (rollback) {
+            throw new AggregateError([error, rollback], "could not put the restored home in place, nor the old one back");
+          }
+        }
         throw error;
       }
-    } finally {
-      // If a rollback rename itself failed, retain the old home for recovery rather than deleting it.
-      if (moved && !(await lstat(target).catch(() => undefined))) throw new Error(`old Household home retained at ${saved}`);
-      await rm(stage, { recursive: true, force: true });
+    } catch (error) {
+      failure = { error };
     }
+    // If a rollback rename itself failed, retain the old home for recovery rather than deleting it.
+    if (moved && !(await lstat(target).catch(() => undefined))) throw new Error(`old Household home retained at ${saved}`, failure && { cause: failure.error });
+    await rm(stage, { recursive: true, force: true });
+    if (failure) throw failure.error;
   }
 }
 

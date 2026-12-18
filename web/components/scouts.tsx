@@ -325,7 +325,7 @@ const resourcesValid = (r: Resources) => Object.values(r).every(n => Number.isIn
 /**
  * The workspace's default harness and VM size; callers can choose a size within the shared budget.
  */
-function ScoutSettingsDialog({ view, agents, keys, host, onClose, save }: {
+function ScoutSettingsDialog({ view, agents, keys, onClose, save }: {
   view: ScoutListView; agents: HarnessView[]; keys: KeyView[]; host?: HostCapacity; onClose: () => void;
   save: (limits: ScoutLimits, agent?: ScoutHarness) => Promise<void>;
 }) {

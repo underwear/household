@@ -1,6 +1,6 @@
 import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { notReady, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
@@ -110,7 +110,7 @@ test("status over the socket; config edits apply on reload; stop cleans up", asy
 });
 
 test("web UI: `house dashboard`'s link signs a browser in; its writes reload like the CLI's; its session survives a restart", async () => {
-  const { paths, config, runtime, deps, network, channels } = setup();
+  const { paths, config, deps, network, channels } = setup();
   // A fixed port, so the restarted daemon is on the same one: the cookie's name says which.
   const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const port = free.port!;

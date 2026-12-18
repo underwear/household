@@ -271,7 +271,7 @@ test("adoption reports idle/dead-job VMs as exited and managed main jobs survive
   env.jobStates.set(env.job, "completed");
   expect((await env.runtime.container("pet"))!.state).toBe("exited");
   env.jobStates.set(env.job, "running");
-  const adopted = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+  const adopted = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command) => {
     // Reuse the same persistent VM metadata, without creating or launching another image process.
     if (command[1] === "--version") return { ok: true, stdout: "msb 0.7.13", stderr: "" };
     if (command[1] === "list") return { ok: true, stdout: JSON.stringify([{ name: "pet", status: "Running" }]), stderr: "" };
