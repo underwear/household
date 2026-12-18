@@ -1,15 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { gib, type HostCapacity } from "../../src/core/resources";
-import { api, type BotListenStatus, type BotListenView, type DeviceLoginView, type KeyView, type SetupFields, type WorkspaceView } from "../api";
+import { api, type BotListenStatus, type BotListenView, type KeyView, type SetupFields, type WorkspaceView } from "../api";
 import { botPath, navigate, workspacePath } from "../router";
-import { ChoiceList, StepperField, Switch, TextField } from "./fields";
+import { ChoiceList, StepperField, TextField } from "./fields";
 import { Cell, Cluster, FormGrid, List, ListRow, Page, Panel, Stack } from "./layout";
 import { harnessLabel } from "./bots";
 import { Link } from "./link";
 import { Guide, useKeyConnect } from "./key-connect";
 import { petState } from "./bot-state";
-import { CHANNELS, DEFAULT_BOT, KEY_METHODS, PROVIDERS, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, suggestedBudget, type ChannelOption, type KeyMethod, type Provider } from "../../src/core/onboarding";
+import { CHANNELS, DEFAULT_BOT, KEY_METHODS, PROVIDERS, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, suggestedBudget, type ChannelOption, type KeyMethod, type Provider } from "../../src/core/onboarding";
 
 /** The setup's steps, each with its own screens (listed under it in the stepper while it is the current one). */
 export const SETUP_STEPS = [

@@ -10,10 +10,11 @@ read [AGENTS.md](AGENTS.md) (the rules, for people and coding agents alike) and
 bun run setup        # bun install for the root package and for web/
 bun run typecheck    # tsc --noEmit over src/, test/ and web/
 bun test             # unit and integration tests, web/ included
-bun run check:rules  # the layer, vendor-name and module-state rules of AGENTS.md
+bun run lint         # oxlint with the project rules, then check:rules; each against its baseline
+bun run check:rules  # only the layer, vendor-name and module-state rules of AGENTS.md
 ```
 
-CI runs the typecheck and the tests on Linux and macOS, the rules check on Linux, plus a job that drives a real
+CI runs the typecheck and the tests on Linux and macOS, `bun run lint` on Linux, plus a job that drives a real
 Claude Code in tmux inside Docker. Locally, the tests that need real VMs, Docker or a local harness skip unless you
 opt in:
 
@@ -40,6 +41,34 @@ When a count goes down, the check fails as well until you run `bun scripts/check
 lower baseline, so the debt cannot creep back. `--write` refuses to raise a count. If you only moved existing code
 from one file to another, `--write --allow-increase` accepts it; say so in the pull request, where reviewers see the
 baseline change.
+
+## Lint
+
+`bun run lint` (`scripts/lint.ts`) runs the pinned [oxlint](https://oxc.rs/docs/guide/usage/linter) under Bun with
+`.oxlintrc.json` over `src/`, `web/`, `scripts/` and `test/`, then the rules check above. The config turns on
+oxlint's `correctness` category (minus a few rules that are style or misfire here, each turned off by name) and a
+short list of `suspicious` and React rules. Every rule is `error` or `off`: the ratchet counts every hit alike, so a
+rule set to `warn` stops the check. Its project rules live in `scripts/oxlint-plugin.mjs`; each says what to
+do instead. Like the repo rules, they catch honest mistakes and are not a security boundary.
+
+Every hit counts against `scripts/lint-baseline.json`, per rule and per file, with the same ratchet as the rules
+check: `bun scripts/lint.ts --list` prints every hit, `bun scripts/lint.ts --write` locks in improvements of both
+baselines (it writes both or neither), and `--write --allow-increase` is for moved code, said in the pull request.
+`--only=oxlint` or `--only=rules` runs, and writes, just one of the two. A rule that stops reporting drops out of the
+baseline at the next `--write`. An inline `oxlint-disable…` or `eslint-disable…` comment counts as a
+hit of `lint/inline-disable`, so it cannot hide a hit from the ratchet: fix the code, or turn the rule off for that
+file in `.oxlintrc.json`, where reviewers see it.
+
+To add a project rule:
+
+1. Write it in `scripts/oxlint-plugin.mjs` (the ESLint rule API: `create(context)` returns AST visitors) and register
+   it under `rules`. Its message names the fix and, where there is one, the AGENTS.md rule.
+2. Turn it on in `.oxlintrc.json`, in an `overrides` entry whose `files` and `excludeFiles` say where it applies.
+3. Add cases that must hit and cases that must not to `test/scripts/lint.test.ts`, which runs the real config.
+4. Run `bun scripts/lint.ts --only=oxlint --write --allow-increase` to put today's hits into the lint baseline
+   (`--only` keeps the repo-rules baseline out of it), and say so in the PR.
+
+A built-in oxlint rule is the same from step 2 on: `bunx oxlint --rules` lists them.
 
 ## Run it from a checkout
 

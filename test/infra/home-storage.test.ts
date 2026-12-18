@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { HostHomeStorage } from "../../src/infra/home-storage";
 import { runCommand } from "../../src/infra/process";
@@ -126,4 +127,31 @@ test("cancel aborts active restore without changing old files, while later opera
   expect(existsSync(join(target, "new"))).toBe(false);
   await storage.loadVolume("pet.home", tar);
   expect(readFileSync(join(target, "new"), "utf8")).toBe("new memory");
+});
+
+test("a restore whose swap fails puts the old home back and throws that failure", async () => {
+  const root = tempDir(), target = join(root, "pet.home"); mkdirSync(target);
+  writeFileSync(join(target, "old"), "old memory");
+  const source = tempDir(); writeFileSync(join(source, "new"), "new memory");
+  const tar = join(tempDir(), "home.tar"); await archive(source, tar);
+  const swap = new Error("swap failed");
+  const storage = new HostHomeStorage(root, async (from, to) => { if (to.endsWith("/pet.home") && from.endsWith("/home")) throw swap; await rename(from, to); });
+  await expect(storage.loadVolume("pet.home", tar)).rejects.toBe(swap);
+  expect(readFileSync(join(target, "old"), "utf8")).toBe("old memory");
+  expect(readdirSync(root)).toEqual(["pet.home"]); // the staging folder is gone
+});
+
+test("a restore whose swap and rollback both fail retains the old home and keeps both failures as the cause", async () => {
+  const root = tempDir(), target = join(root, "pet.home"); mkdirSync(target);
+  writeFileSync(join(target, "old"), "old memory");
+  const source = tempDir(); writeFileSync(join(source, "new"), "new memory");
+  const tar = join(tempDir(), "home.tar"); await archive(source, tar);
+  const storage = new HostHomeStorage(root, async (from, to) => { if (to.endsWith("/pet.home")) throw new Error(`cannot move ${from.endsWith("/home") ? "new" : "old"} home`); await rename(from, to); });
+  const error = await storage.loadVolume("pet.home", tar).then(() => undefined, (e: Error) => e);
+  expect(error?.message).toStartWith("old Household home retained at ");
+  const cause = error?.cause as AggregateError;
+  expect(cause).toBeInstanceOf(AggregateError);
+  expect(cause.errors.map((e: Error) => e.message)).toEqual(["cannot move new home", "cannot move old home"]);
+  const saved = error!.message.slice("old Household home retained at ".length);
+  expect(readFileSync(join(saved, "old"), "utf8")).toBe("old memory");
 });

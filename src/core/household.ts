@@ -1,7 +1,7 @@
 import type { HouseInbox } from "./house-inboxes";
 import type { CapabilityDefinition, ScoutAgent, ScoutDefinition, ScoutLimits } from "./scouts";
 import type { HouseFeatures, PreviewSettings } from "./house-features";
-import type { Place, SenderRef } from "./channel";
+import type { Place } from "./channel";
 import type { ChannelConfig, Platform } from "./channels";
 import type { PetEnvironment } from "./environment";
 import type { PetLifecycle } from "./lifecycle";

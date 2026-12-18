@@ -210,7 +210,7 @@ test("raw-secret cancellation, expiry and shutdown discard pending text", async 
 test("one house-wide request, short command, manual entry fallback, and a shared confirmation deadline", async () => {
   const s = setup();
   const args = { name: "github-atlas", env: "ATLAS_TOKEN", domains: ["api.github.com"], reason: "Read Atlas issues" };
-  const request = await s.requests.request("work", "pet", args);
+  await s.requests.request("work", "pet", args);
   expect(await s.requests.request("work", "worker", { ...args, name: "github-other", env: "OTHER_TOKEN" })).toMatchObject({ status: "busy" });
   await s.requests.handle(s.input("/secret rwrong SYNTHETIC_VALUE"));
   expect(s.card()).toBeUndefined();
@@ -238,11 +238,11 @@ test("multiple tokens share domains with unique names/env; env conflicts are che
   s.secrets.push({ name: "github", value: "hidden", hosts: [{ host: "api.github.com", port: 443 }], header: "authorization", env: "GITHUB_TOKEN" });
   expect(await s.requests.request("work", "pet", { ...args, env: "GITHUB_TOKEN" })).toMatchObject({ status: "refused" });
   await expect(s.requests.request("work", "pet", { ...args, env: "PATH" })).rejects.toThrow("env");
-  const request = await s.requests.request("work", "pet", args);
+  await s.requests.request("work", "pet", args);
   await s.requests.handle(s.input(`/secret SYNTHETIC_VALUE`));
   s.decide("save"); await flush();
   expect(s.saved[0]).toEqual(["work", "github-atlas", "SYNTHETIC_VALUE", ["api.github.com"], "ATLAS_TOKEN", "authorization"]);
-  const second = await s.requests.request("work", "pet", { ...args, name: "github-second", env: "SECOND_TOKEN" });
+  await s.requests.request("work", "pet", { ...args, name: "github-second", env: "SECOND_TOKEN" });
   await s.requests.handle(s.input(`/secret SYNTHETIC_VALUE`));
   s.secrets.push({ ...s.secrets[0]!, name: "race", env: "SECOND_TOKEN" });
   s.decide("save"); await flush();

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Boxes, FlaskConical, Globe, KeyRound, Wrench } from "lucide-react";
+import { Boxes, FlaskConical, Globe, Wrench } from "lucide-react";
 import { houseFeatures } from "../../src/core/house-features";
 import { NAME_PATTERN } from "../../src/core/names";
 import { envProblem } from "../../src/core/secrets";

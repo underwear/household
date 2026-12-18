@@ -362,7 +362,9 @@ test("uploads read caller outbox and perform allocation, byte POST, completion w
   expect(new URLSearchParams(s.calls[1]!.init?.body as URLSearchParams).get("filename")).toBe("demo.mp4");
   expect(new URLSearchParams(s.calls[1]!.init?.body as URLSearchParams).get("length")).toBe("3");
   expect(new Headers(s.calls[2]!.init?.headers).has("authorization")).toBe(false);
-  expect(await (s.calls[2]!.init?.body as Blob).bytes()).toEqual(new Uint8Array([1, 2, 3]));
+  const uploaded = s.calls[2]!.init?.body;
+  expect(uploaded).toBeInstanceOf(Blob);
+  expect(await (uploaded as Blob).bytes()).toEqual(new Uint8Array([1, 2, 3]));
   expect(JSON.parse(s.calls[3]!.init?.body as string)).toEqual({ files: [{ id: "F123", title: "demo.mp4" }], channel_id: "C123", thread_ts: "123.456", initial_comment: "Demo" });
   expect(JSON.stringify(result)).not.toContain("private-signed");
 });

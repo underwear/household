@@ -72,6 +72,7 @@ export async function exportHousehold(
       signal?.throwIfAborted();
       if (!(await skillStorage.volumeHasFiles(house.name))) continue;
       const paused: string[] = [];
+      let failure: { error: unknown } | undefined;
       try {
         for (const pet of house.pets) {
           const name = petContainer(house.name, pet.name);
@@ -80,10 +81,14 @@ export async function exportHousehold(
           if (info?.state === "running") { paused.push(name); await runtime.pause(name); }
         }
         await skillStorage.saveVolume(house.name, join(staging, BACKUP.skills, `${house.name}.tar`));
-      } finally {
-        const resumed = await Promise.allSettled(paused.map(name => runtime.unpause(name)));
-        if (resumed.some(result => result.status === "rejected")) throw new HouseholdError("could not resume every bot after skills export; check house status");
+      } catch (error) {
+        failure = { error };
       }
+      const resumed = await Promise.allSettled(paused.map(name => runtime.unpause(name)));
+      const unresumed = resumed.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+      // Says that bots stay paused; what failed, the save and every resume, is kept as the cause.
+      if (unresumed.length) throw new HouseholdError("could not resume every bot after skills export; check house status", { cause: new AggregateError(failure ? [failure.error, ...unresumed] : unresumed) });
+      if (failure) throw failure.error;
       log(`house ${house.name}: shared skills saved`);
     }
     signal?.throwIfAborted();

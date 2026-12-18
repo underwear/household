@@ -1,0 +1,57 @@
+{
+  "//": "Per-file counts of known debt, written by `bun scripts/lint.ts --write`. They may only go down; see CONTRIBUTING.md.",
+  "rules": {
+    "house/no-any": {
+      "src/agent-adapters/codex-app-server/dialogs.ts": 2,
+      "src/agent-adapters/codex-app-server/entrypoint.ts": 7,
+      "src/agent-adapters/codex-app-server/index.ts": 1,
+      "src/agent-adapters/codex-app-server/models.ts": 2,
+      "src/agent-adapters/codex-app-server/translate.ts": 5,
+      "src/app/google-connectors.ts": 2,
+      "src/app/mail-connectors.ts": 2,
+      "src/app/scouts.ts": 1,
+      "src/app/slack-connectors.ts": 1,
+      "src/app/whatsapp-connectors.ts": 1,
+      "src/channel-adapters/slack/bot.ts": 1,
+      "src/infra/google/operations.ts": 7,
+      "src/infra/inbox-pollers/watchers.ts": 3,
+      "src/infra/mail/client.ts": 1,
+      "src/infra/memory-store.ts": 1,
+      "src/infra/microsandbox-runtime.ts": 1,
+      "src/infra/microsoft/operations.ts": 9,
+      "src/infra/whatsapp/client.ts": 23,
+      "src/infra/whatsapp/operations.ts": 1,
+      "src/infra/whatsapp/store.ts": 5
+    },
+    "house/no-console": {
+      "src/app/pet-plane.ts": 3
+    },
+    "house/no-env-read": {
+      "src/app/slack-connectors.ts": 1,
+      "src/cli/terminal.ts": 1,
+      "src/cli/update.ts": 1,
+      "src/infra/google/client.ts": 2,
+      "src/infra/microsoft/client.ts": 1
+    },
+    "lint/inline-disable": {
+      "web/app.tsx": 1,
+      "web/components/key-connect.tsx": 1,
+      "web/components/logs.tsx": 1
+    },
+    "react-hooks/exhaustive-deps": {
+      "web/components/bot-memory.tsx": 4,
+      "web/components/bot-previews.tsx": 1,
+      "web/components/dialog.tsx": 1,
+      "web/components/emoji-field.tsx": 2,
+      "web/components/markdown-editor.tsx": 1,
+      "web/components/microsoft-connectors.tsx": 1,
+      "web/components/skills.tsx": 2,
+      "web/components/slack-connectors.tsx": 1,
+      "web/components/whatsapp-connectors.tsx": 2,
+      "web/components/workspace-connectors.tsx": 1
+    },
+    "react/jsx-key": {
+      "web/components/scouts.tsx": 1
+    }
+  }
+}

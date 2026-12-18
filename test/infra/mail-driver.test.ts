@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tempDir } from "../helpers";
 import { runCommand } from "../../src/infra/process";
 import { mailDriver } from "../../src/infra/mail/client";
-import { mailConnectionSchema, type MailConnectionInput } from "../../src/core/mail-connectors";
+import { mailConnectionSchema } from "../../src/core/mail-connectors";
 
 let cert: string, key: string, wrongCert: string, wrongKey: string;
 beforeAll(async () => {

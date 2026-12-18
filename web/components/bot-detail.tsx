@@ -11,7 +11,6 @@ import { BotInstructions } from "./bot-instructions";
 import { BotLifecycleTab } from "./bot-lifecycle";
 import { BotEnvironment } from "./bot-environment";
 import { BotVolumes } from "./volumes";
-import { Link } from "./link";
 import { BotMemory } from "./bot-memory";
 import { CalendarClock, Gauge, MessagesSquare, Pickaxe } from "lucide-react";
 import { BotCrons, relative, scheduledCount, useBotCrons, type Run } from "./bot-crons";

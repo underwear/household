@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import type { SenderRef } from "../../src/core/channel";
 import { emojiOf } from "../../src/core/emoji";
 import { assertCanAddPet, assertCanCreateHouse, petDisplay, petPlace, trustOf, type Household, type Owner, type People } from "../../src/core/household";
 import type { Platform } from "../../src/core/channels";

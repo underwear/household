@@ -9,7 +9,7 @@
 //
 // The baseline holds, per rule, how many hits each file has today. A file may never have more than its baseline
 // (a file missing from it has 0). When a file has fewer, the check fails too and asks for --write, so the
-// improvement is locked in and the count can only go down.
+// improvement is locked in and the count can only go down (scripts/ratchet.ts, shared with scripts/lint.ts).
 //
 // Files: .ts and .tsx under src/ and web/, without tests (*.test.ts[x]) and declarations (*.d.ts). Each is parsed
 // with oxc-parser; a file it cannot parse stops the check with the file name.
@@ -41,9 +41,10 @@
 //   A call on a parameter or local of the same name doesn't count; the scope walk treats a `var` as scoped to its
 //   block, which only matters for a function-level `var` shadowing a module collection.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { parseSync } from "oxc-parser";
+import { checkRatchet, runRatchet, type Hit as RatchetHit, type Ratchet, type RatchetRun } from "./ratchet";
 
 export const BASELINE_FILE = "scripts/repo-rules-baseline.json";
 const COMMAND = "bun scripts/check-repo-rules.ts";
@@ -61,9 +62,7 @@ export const RULES = {
 export type RuleId = keyof typeof RULES;
 const RULE_IDS = Object.keys(RULES) as RuleId[];
 
-export interface Hit { rule: RuleId; file: string; line: number; detail: string }
-/** rule → file → count; only non-zero counts. */
-export type Counts = Record<RuleId, Record<string, number>>;
+export interface Hit extends RatchetHit { rule: RuleId }
 
 // ---------------------------------------------------------------------------------------------------------------
 // The syntax tree (ESTree with TypeScript and JSX nodes, as oxc-parser returns it)
@@ -441,139 +440,26 @@ export function collectHits(root: string): Hit[] {
   return hits;
 }
 
-export function countHits(hits: Hit[]): Counts {
-  // Without a prototype, so a file named like `__proto__` or `constructor` is just a key.
-  const counts = Object.fromEntries(RULE_IDS.map((r) => [r, Object.create(null)])) as Counts;
-  for (const h of hits) counts[h.rule][h.file] = (counts[h.rule][h.file] ?? 0) + 1;
-  return counts;
-}
-
 // ---------------------------------------------------------------------------------------------------------------
-// Baseline and report
+// The ratchet (scripts/ratchet.ts)
 
-/** Reads and validates the baseline; a missing file is an empty baseline. */
-export function readBaseline(root: string): Counts {
-  const path = join(root, BASELINE_FILE);
-  const counts = countHits([]);
-  if (!existsSync(path)) return counts;
-  const fail = (problem: string): never => {
-    throw new Error(`${BASELINE_FILE} is not a valid baseline: ${problem}. Fix it, or delete it and run \`${COMMAND} --write --allow-increase\`.`);
-  };
-  let data: unknown;
-  try {
-    data = JSON.parse(readFileSync(path, "utf8"));
-  } catch (error) {
-    fail(error instanceof Error ? error.message : String(error));
-  }
-  const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-  if (!isObject(data)) return fail("it is not a JSON object");
-  const extra = Object.keys(data).filter((k) => k !== "//" && k !== "rules");
-  if (extra.length) fail(`unknown key ${JSON.stringify(extra[0])}`);
-  const rules = Object.hasOwn(data, "rules") ? data.rules : {};
-  if (!isObject(rules)) return fail('"rules" is not an object');
-  for (const [rule, files] of Object.entries(rules)) {
-    if (!Object.hasOwn(RULES, rule)) fail(`unknown rule ${JSON.stringify(rule)}`);
-    if (!isObject(files)) return fail(`${rule} is not an object of file counts`);
-    for (const [file, count] of Object.entries(files)) {
-      if (!file || file.includes("\\") || file.startsWith("/") || posix.normalize(file) !== file || file === ".." || file.startsWith("../")) fail(`${rule}: ${JSON.stringify(file)} is not a relative repository path`);
-      if (typeof count !== "number" || !Number.isInteger(count) || count < 0) fail(`${rule}: ${file} has ${JSON.stringify(count)}, not a count`);
-      if ((count as number) > 0) counts[rule as RuleId][file] = count as number;
-    }
-  }
-  return counts;
-}
-
-function writeBaseline(root: string, counts: Counts) {
-  const rules = Object.fromEntries(RULE_IDS.map((rule) => [rule, Object.fromEntries(Object.entries(counts[rule]).sort(([a], [b]) => (a < b ? -1 : 1)))]));
-  const data = { "//": `Per-file counts of known debt, written by \`${COMMAND} --write\`. They may only go down; see CONTRIBUTING.md.`, rules };
-  mkdirSync(dirname(join(root, BASELINE_FILE)), { recursive: true });
-  writeFileSync(join(root, BASELINE_FILE), `${JSON.stringify(data, null, 2)}\n`);
-}
-
-interface Change { rule: RuleId; file: string; live: number; baseline: number }
-
-export function compare(baseline: Counts, live: Counts): { worse: Change[]; better: Change[] } {
-  const worse: Change[] = [];
-  const better: Change[] = [];
-  for (const rule of RULE_IDS) {
-    const files = new Set([...Object.keys(baseline[rule]), ...Object.keys(live[rule])]);
-    for (const file of [...files].sort()) {
-      const change = { rule, file, live: live[rule][file] ?? 0, baseline: baseline[rule][file] ?? 0 };
-      if (change.live > change.baseline) worse.push(change);
-      else if (change.live < change.baseline) better.push(change);
-    }
-  }
-  return { worse, better };
-}
-
-const totals = (counts: Counts) => RULE_IDS.map((r) => `${r} ${Object.values(counts[r]).reduce((a, b) => a + b, 0)}`).join(", ");
-
-function describeWorse(worse: Change[], hits: Hit[]): string[] {
-  const out: string[] = [];
-  for (const rule of RULE_IDS) {
-    const changes = worse.filter((c) => c.rule === rule);
-    if (!changes.length) continue;
-    out.push(`${rule}: ${RULES[rule]}`);
-    for (const c of changes) {
-      out.push(`  ${c.file}: ${c.live} (baseline ${c.baseline})`);
-      for (const h of hits.filter((h) => h.rule === rule && h.file === c.file)) out.push(`    ${h.file}:${h.line}  ${h.detail}`);
-    }
-  }
-  return out;
-}
+export const RATCHET: Ratchet = {
+  name: "Repo rules",
+  baselineFile: BASELINE_FILE,
+  command: COMMAND,
+  rules: RULE_IDS,
+  explain: (rule) => RULES[rule as RuleId],
+  seeAlso: "see AGENTS.md",
+};
 
 /** Runs the check as the command line does; returns the exit code and the text to print. */
 export function runCli(args: string[], root: string): { code: number; output: string } {
-  const write = args.includes("--write");
-  const allowIncrease = args.includes("--allow-increase");
-  const unknown = args.filter((a) => !["--write", "--allow-increase", "--list"].includes(a));
-  if (unknown.length) return { code: 2, output: `Unknown arguments: ${unknown.join(" ")}\nUsage: ${COMMAND} [--list] [--write [--allow-increase]]\n` };
+  return runRatchet(RATCHET, args, root, collectHits);
+}
 
-  let hits: Hit[];
-  let baseline: Counts;
-  try {
-    hits = collectHits(root);
-    baseline = readBaseline(root);
-  } catch (error) {
-    return { code: 1, output: `Repo rules: cannot check.\n${error instanceof Error ? error.message : String(error)}\n` };
-  }
-  const live = countHits(hits);
-  const { worse, better } = compare(baseline, live);
-  const out: string[] = [];
-
-  if (args.includes("--list")) {
-    for (const rule of RULE_IDS) {
-      const ruleHits = hits.filter((h) => h.rule === rule);
-      out.push(`${rule} (${ruleHits.length})`);
-      for (const h of ruleHits) out.push(`  ${h.file}:${h.line}  ${h.detail}`);
-    }
-    out.push("");
-  }
-
-  if (write) {
-    if (worse.length && !allowIncrease) {
-      out.push("Repo rules: not writing the baseline, these counts went up. Fix them; if you only moved existing code, rerun with --allow-increase and say so in the PR.", ...describeWorse(worse, hits));
-      return { code: 1, output: `${out.join("\n")}\n` };
-    }
-    writeBaseline(root, live);
-    out.push(`Repo rules: wrote ${BASELINE_FILE} (${totals(live)}).`);
-    if (worse.length) out.push("Raised for:", ...worse.map((c) => `  ${c.rule}  ${c.file}: ${c.baseline} -> ${c.live}`));
-    return { code: 0, output: `${out.join("\n")}\n` };
-  }
-
-  if (!worse.length && !better.length) {
-    out.push(`Repo rules: OK (${totals(live)}).`);
-    return { code: 0, output: `${out.join("\n")}\n` };
-  }
-  if (worse.length) {
-    out.push("Repo rules: these files have more hits than their baseline (see AGENTS.md):", ...describeWorse(worse, hits));
-  }
-  if (better.length) {
-    if (worse.length) out.push("");
-    out.push(`Repo rules: these files improved. Lock it in with \`${COMMAND} --write\` and commit ${BASELINE_FILE}:`);
-    for (const c of better) out.push(`  ${c.rule}  ${c.file}: ${c.live} (baseline ${c.baseline})`);
-  }
-  return { code: 1, output: `${out.join("\n")}\n` };
+/** The check without writing the baseline, for scripts/lint.ts. */
+export function checkRules(args: string[], root: string): RatchetRun {
+  return checkRatchet(RATCHET, args, root, collectHits);
 }
 
 if (import.meta.main) {

@@ -1179,8 +1179,6 @@ test("setup: a ChatGPT sign-in gives the page its link and code, and the key onc
   expect((await bare.call("POST", "/api/onboarding/codex/login", { name: "chatgpt" })).status).toBe(400);
 });
 
-const findLab = (household: { houses: { name: string }[] }) => household.houses.find((house) => house.name === "lab");
-
 /** What the setup page sends for a new workspace `lab`: the claude key and `channel`. */
 const setupOf = (channel: unknown, more: Record<string, unknown> = {}) => ({
   key: "claude",

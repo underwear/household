@@ -59,7 +59,7 @@ describe("HTTP previews", () => {
     const house: House = { name: "work", features: { preview: true }, network: { kind: "allowlist", allow: [] }, pets: [{ name: "pet" }], channels: [], people: { owners: [] } };
     const service = new Previews({ house: () => house, ready: async () => true, open: () => opening.promise,
       choose: async (_, c, signal) => { card = c; return new Promise(resolve => signal.addEventListener("abort", () => resolve(undefined))); }, notify: () => {}, log: () => {} });
-    const item = service.request(caller, input);
+    service.request(caller, input);
     const pressed = card!.act!(card!.start, 0); await tick();
     const closing = service.closePet(caller).then(() => { closeDone = true; }); await tick(); expect(closeDone).toBe(false);
     opening.resolve({ url: "http://127.0.0.1:12345", close: async () => { destroyed = true; } });

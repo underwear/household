@@ -24,9 +24,10 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      - name: Repo rules (AGENTS.md)
+      # oxlint with the project rules, then the repo rules, each against its ratchet baseline (CONTRIBUTING.md).
+      - name: Lint and repo rules (AGENTS.md)
         if: runner.os == 'Linux'
-        run: bun scripts/check-repo-rules.ts
+        run: bun run lint
       - run: bun install --frozen-lockfile --cwd web
       - run: bunx tsc --noEmit
       - run: bun test

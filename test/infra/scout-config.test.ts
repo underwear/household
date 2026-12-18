@@ -70,10 +70,10 @@ test("capability keys never appear in pet placements; a scout gets only its capa
     "other-token": secret({ onlyForCapabilities: ["other"], env: "OTHER_TOKEN" }),
   }, [heroku]), "test");
   const keys = scoutKeys(household.houses[0]!.scouts![0]!, household.houses[0]!.capabilities!);
-  expect(houseSecrets(household.houses[0]!.secrets! ?? []).map(item => item.name)).toEqual(["house-token"]);
-  expect(scoutSecrets(household.houses[0]!.secrets! ?? [], keys).map(item => item.name)).toEqual(["scout-token"]);
+  expect(houseSecrets(household.houses[0]!.secrets ?? []).map(item => item.name)).toEqual(["house-token"]);
+  expect(scoutSecrets(household.houses[0]!.secrets ?? [], keys).map(item => item.name)).toEqual(["scout-token"]);
   expect(scoutSecrets([], keys)).toEqual([]);
-  expect(JSON.stringify(scoutSecrets(household.houses[0]!.secrets! ?? [], keys))).not.toContain("synthetic");
+  expect(JSON.stringify(scoutSecrets(household.houses[0]!.secrets ?? [], keys))).not.toContain("synthetic");
 });
 
 test("a capability cannot take a house secret or another capability's", () => {
@@ -91,7 +91,7 @@ test("earlier scouts load as blueprints (their own keys, setup, agent and call d
   }, "test");
   expect(household.houses[0]!.scouts).toEqual([{ name: "breaker", description: "x", instructions: "", capabilities: [] }]); // kept in place: edits address scouts by index
   expect(household.houses[0]!.secrets![0]!.onlyForCapabilities).toEqual([]);
-  expect(houseSecrets(household.houses[0]!.secrets! ?? [])).toEqual([]); // never the pets'
+  expect(houseSecrets(household.houses[0]!.secrets ?? [])).toEqual([]); // never the pets'
 });
 
 test("config CRUD: capabilities keep scripts; a used capability and its keys stay protected", async () => {
@@ -116,7 +116,7 @@ test("config CRUD: capabilities keep scripts; a used capability and its keys sta
   await store.removeCapability("work", "heroku");
   const result = await store.load();
   expect(result.houses[0]!.secrets![0]!.onlyForCapabilities).toEqual(["heroku"]); // removing it never widens its keys
-  expect(houseSecrets(result.houses[0]!.secrets! ?? [])).toEqual([]);
+  expect(houseSecrets(result.houses[0]!.secrets ?? [])).toEqual([]);
 });
 
 test("turning scouts on gives a house the General scout, made of the open tools", async () => {

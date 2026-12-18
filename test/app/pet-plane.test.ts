@@ -359,7 +359,7 @@ test("stopWaiting cuts a readiness wait short", async () => {
 });
 
 test("status comes from one container listing", async () => {
-  const { runtime, plane } = setup();
+  const { plane } = setup();
   await plane.reconcile([pets[0]!]);
   expect(await plane.status(pets)).toEqual([
     { house: "work", pet: "sibling", agent: "fake-agent", container: "household.work.sibling", state: "running" },
