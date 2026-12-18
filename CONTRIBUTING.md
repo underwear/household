@@ -1,7 +1,7 @@
 # Contributing to Household
 
 Thanks for helping. Household is TypeScript on [Bun](https://bun.sh), licensed AGPL-3.0. Before you change code,
-read [AGENTS.md](AGENTS.md) (the rules the checks cannot enforce, for people and coding agents alike) and
+read [AGENTS.md](AGENTS.md) (the rules, for people and coding agents alike) and
 [contributing/architecture.md](contributing/architecture.md) (how the pieces fit and where to extend them).
 
 ## Set up and test
@@ -10,10 +10,12 @@ read [AGENTS.md](AGENTS.md) (the rules the checks cannot enforce, for people and
 bun run setup        # bun install for the root package and for web/
 bun run typecheck    # tsc --noEmit over src/, test/ and web/
 bun test             # unit and integration tests, web/ included
+bun run check:rules  # the layer, vendor-name and module-state rules of AGENTS.md
 ```
 
-CI runs the typecheck and the tests on Linux and macOS, plus a job that drives a real Claude Code in tmux inside
-Docker. Locally, the tests that need real VMs, Docker or a local harness skip unless you opt in:
+CI runs the typecheck and the tests on Linux and macOS, the rules check on Linux, plus a job that drives a real
+Claude Code in tmux inside Docker. Locally, the tests that need real VMs, Docker or a local harness skip unless you
+opt in:
 
 | Test | Enable with | Needs |
 |---|---|---|
@@ -24,6 +26,20 @@ Docker. Locally, the tests that need real VMs, Docker or a local harness skip un
 `test/helpers.ts`, preloaded for every test, removes `HOUSEHOLD_*` and proxy variables from the environment so the
 machine running the tests cannot leak into them. It keeps the opt-in ones: `HOUSEHOLD_QA_*`,
 `HOUSEHOLD_NATIVE_ADAPTER_SMOKE` and `HOUSEHOLD_PRIVATE_BACKUP`.
+
+## The rules check and its baseline
+
+`bun run check:rules` (`scripts/check-repo-rules.ts`) checks the production code under `src/` and `web/` for the
+rules of AGENTS.md a script can see: which layer imports which, CommonJS module loaders, where vendor names appear,
+and mutable module state. Each failure names its rule, the file and line, and what to do instead; `--list` prints
+every hit. The rules catch honest mistakes; they are not a security boundary against code written to evade them.
+
+The code has older exceptions, so the check is a ratchet: `scripts/repo-rules-baseline.json` holds, per rule, how
+many hits each file has. A file may not go above its count, and a file that isn't listed (a new one, say) has 0.
+When a count goes down, the check fails as well until you run `bun scripts/check-repo-rules.ts --write` and commit the
+lower baseline, so the debt cannot creep back. `--write` refuses to raise a count. If you only moved existing code
+from one file to another, `--write --allow-increase` accepts it; say so in the pull request, where reviewers see the
+baseline change.
 
 ## Run it from a checkout
 
@@ -76,5 +92,3 @@ Use the forms under **New issue**: a bug report or a feature request. A good bug
 the problem without asking you anything: the version (`house --version`), your OS, the harness and messenger
 involved, exact steps, what you expected and what happened, and the relevant lines of `house logs --problems`.
 Remove tokens, ids and personal data from anything you paste.
-
-Don't report vulnerabilities in public issues. Use GitHub's private vulnerability reporting (Security tab → Report a vulnerability).

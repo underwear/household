@@ -1,0 +1,356 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { BASELINE_FILE, checkFile, runCli, type Hit } from "../../scripts/check-repo-rules";
+import { tempDir } from "../helpers";
+
+function tree(files: Record<string, string>): string {
+  const root = tempDir();
+  for (const [path, content] of Object.entries(files)) write(root, path, content);
+  return root;
+}
+
+function write(root: string, path: string, content: string) {
+  mkdirSync(dirname(join(root, path)), { recursive: true });
+  writeFileSync(join(root, path), content);
+}
+
+const rules = (hits: Hit[]) => hits.map((h) => `${h.rule} ${h.line}`);
+const baseline = (root: string) => JSON.parse(readFileSync(join(root, BASELINE_FILE), "utf8")).rules;
+
+describe("the ratchet", () => {
+  test("a violation in a file without a baseline fails with its rule, the fix and the line", () => {
+    const root = tree({ "src/core/a.ts": 'import { x } from "../infra/x";\nimport YAML from "yaml";\nimport { z } from "zod";\n' });
+    const { code, output } = runCli([], root);
+    expect(code).toBe(1);
+    expect(output).toContain("src/core/a.ts: 2 (baseline 0)");
+    expect(output).toContain("src/core/a.ts:1  ../infra/x");
+    expect(output).toContain("src/core/a.ts:2  yaml");
+    expect(output).toContain("core-imports: src/core is pure");
+    expect(output).toContain("AGENTS.md");
+  });
+
+  test("the baseline holds today's debt; more in the same file fails, a new file starts at 0", () => {
+    const root = tree({ "src/infra/a.ts": 'import { s } from "../app/scouts";\n' });
+    expect(runCli(["--write"], root).code).toBe(1); // a first baseline raises counts from 0
+    expect(runCli(["--write", "--allow-increase"], root).code).toBe(0);
+    expect(baseline(root)["infra-no-app"]).toEqual({ "src/infra/a.ts": 1 });
+    expect(runCli([], root)).toEqual({ code: 0, output: expect.stringContaining("Repo rules: OK") });
+
+    write(root, "src/infra/a.ts", 'import { s } from "../app/scouts";\nimport { m } from "../cli/main";\n');
+    const worse = runCli([], root);
+    expect(worse.code).toBe(1);
+    expect(worse.output).toContain("infra-no-app: src/infra never imports src/app");
+    expect(worse.output).toContain("src/infra/a.ts: 2 (baseline 1)");
+
+    write(root, "src/infra/a.ts", 'import { s } from "../app/scouts";\n');
+    write(root, "src/infra/b.ts", 'import { s } from "../app/scouts";\n');
+    const fresh = runCli([], root);
+    expect(fresh.code).toBe(1);
+    expect(fresh.output).toContain("src/infra/b.ts: 1 (baseline 0)");
+  });
+
+  test("an improvement fails until --write locks it in", () => {
+    const root = tree({ "src/infra/a.ts": 'import { s } from "../app/scouts";\nlet n = 0;\n' });
+    runCli(["--write", "--allow-increase"], root);
+    write(root, "src/infra/a.ts", 'import { s } from "../app/scouts";\n');
+    const better = runCli([], root);
+    expect(better.code).toBe(1);
+    expect(better.output).toContain("these files improved");
+    expect(better.output).toContain("module-mutable-state  src/infra/a.ts: 0 (baseline 1)");
+    expect(better.output).toContain("bun scripts/check-repo-rules.ts --write");
+    expect(runCli(["--write"], root).code).toBe(0);
+    expect(baseline(root)["module-mutable-state"]).toEqual({});
+    expect(runCli([], root).code).toBe(0);
+  });
+
+  test("a deleted file's baseline entry counts as an improvement", () => {
+    const root = tree({ "src/infra/a.ts": "let n = 0;\n" });
+    runCli(["--write", "--allow-increase"], root);
+    rmSync(join(root, "src/infra/a.ts"));
+    expect(runCli([], root).output).toContain("src/infra/a.ts: 0 (baseline 1)");
+  });
+
+  test("--write refuses higher counts unless told they are moved code", () => {
+    const root = tree({ "src/infra/a.ts": "export const a = 1;\n" });
+    runCli(["--write"], root);
+    write(root, "src/infra/a.ts", "export let a = 1;\n");
+    const refused = runCli(["--write"], root);
+    expect(refused.code).toBe(1);
+    expect(refused.output).toContain("not writing the baseline");
+    expect(baseline(root)["module-mutable-state"]).toEqual({});
+    const raised = runCli(["--write", "--allow-increase"], root);
+    expect(raised.code).toBe(0);
+    expect(raised.output).toContain("module-mutable-state  src/infra/a.ts: 0 -> 1");
+  });
+
+  test("--list prints every hit; tests and declarations are not checked", () => {
+    const root = tree({ "src/app/a.ts": "let x = 1;\nlet y = 2;\n", "src/app/a.test.ts": "let z = 1;\n", "web/x.test.tsx": "let z = 1;\n", "src/types.d.ts": "declare let z: number;\n" });
+    const { output } = runCli(["--list"], root);
+    expect(output).toContain("module-mutable-state (2)");
+    expect(output).toContain("  src/app/a.ts:1  let x");
+    expect(output).toContain("  src/app/a.ts:2  let y");
+    expect(output).not.toContain("test.ts");
+    expect(output).not.toContain("d.ts");
+  });
+
+  test("unknown arguments are refused", () => {
+    expect(runCli(["--wirte"], tree({})).code).toBe(2);
+  });
+});
+
+const only = (rule: Hit["rule"], hits: Hit[]) => hits.filter((h) => h.rule === rule);
+
+describe("import rules", () => {
+  test("core imports only core and the pure packages", () => {
+    const src = 'import { a } from "./ids";\nimport type { D } from "bun:sqlite";\nimport { b } from "tldts";\nimport { c } from "node:url";\nimport { e } from "../infra/paths";\nimport { f } from ".";\n';
+    expect(rules(checkFile("src/core/x.ts", src))).toEqual(["core-imports 2", "core-imports 5"]);
+  });
+
+  test("infra does not import app, cli or adapters, type-only imports included", () => {
+    const src = 'import type { A } from "../app/scouts";\nimport { b } from "../core/ids";\nexport { c } from "../agent-adapters/codex-app-server/auth";\nimport { d } from "../app";\n';
+    expect(rules(checkFile("src/infra/x.ts", src))).toEqual(["infra-no-app 1", "infra-no-app 3", "adapter-registry-only 3", "infra-no-app 4"]);
+  });
+
+  test("an adapter imports core, its own folder and packages, never another adapter or app", () => {
+    const src = 'import { a } from "../../core/agent";\nimport { b } from "./auth";\nimport { c } from "@openai/codex";\nimport { d } from "../claude-code-tmux/signin";\nimport { e } from "../../app/keys";\n';
+    expect(rules(checkFile("src/agent-adapters/codex-app-server/x.ts", src))).toEqual(["adapter-imports 4", "adapter-imports 5"]);
+    expect(checkFile("src/agent-adapters/codex-app-server/sub/y.ts", 'import { x } from "..";\nimport { y } from "../index";\n')).toEqual([]);
+  });
+
+  test("only the registries import adapters, also dynamically or in a type position", () => {
+    const src = 'import { t } from "../channel-adapters/telegram";\nconst m = await import("../agent-adapters/claude-code-tmux/signin");\ntype T = import("../channel-adapters/slack/kind").K;\ntype U = typeof import("../channel-adapters/http");\n';
+    expect(only("adapter-registry-only", checkFile("src/app/agents.ts", src))).toEqual([]);
+    expect(only("adapter-registry-only", checkFile("src/app/keys.ts", src)).map((h) => h.line)).toEqual([1, 2, 3, 4]);
+  });
+
+  test("import = require counts, type-only or not; web may use the type-only form", () => {
+    const src = 'import X = require("../infra/x");\nimport type Y = require("../app/y");\n';
+    expect(rules(checkFile("src/core/x.ts", src))).toEqual(["core-imports 1", "no-commonjs-loaders 1", "core-imports 2"]);
+    expect(rules(checkFile("web/x.ts", src.replaceAll("../", "../src/")))).toEqual(["web-no-server-values 1", "no-commonjs-loaders 1"]);
+  });
+
+  test("template-literal imports are literals; computed ones count against the layer's rule", () => {
+    const src = "const a = await import(`../app/scouts`);\nconst b = await import(name);\nconst c = await import(`${dir}/x`);\nconst d = await import(\"../core/ids\");\n";
+    expect(checkFile("src/infra/x.ts", src).map((h) => `${h.rule} ${h.line} ${h.detail}`)).toEqual([
+      "infra-no-app 1 ../app/scouts",
+      "infra-no-app 2 import() with a computed specifier",
+      "infra-no-app 3 import() with a computed specifier",
+    ]);
+    expect(rules(checkFile("src/core/x.ts", src))).toEqual(["core-imports 1", "core-imports 2", "core-imports 3"]);
+    expect(rules(checkFile("src/agent-adapters/a/x.ts", src))).toEqual(["adapter-imports 1", "adapter-imports 2", "adapter-imports 3", "adapter-imports 4"]); // ../core is src/agent-adapters/core here
+    expect(rules(checkFile("web/x.ts", src.replaceAll("../", "../src/")))).toEqual(["web-no-server-values 1", "web-no-server-values 2", "web-no-server-values 3"]);
+    // Outside the registries a computed specifier could reach an adapter.
+    expect(rules(checkFile("src/app/x.ts", src))).toEqual(["adapter-registry-only 2", "adapter-registry-only 3"]);
+    expect(rules(checkFile("src/cli/x.ts", src))).toEqual(["adapter-registry-only 2", "adapter-registry-only 3"]);
+    expect(rules(checkFile("src/app/kinds.ts", src))).toEqual([]);
+  });
+
+  test("web may import types from anywhere in src and values only from src/core", () => {
+    const src = [
+      'import type { BotView } from "../src/app/web-views";',
+      'import { type KeyView, type HarnessView } from "../src/app/web-views";',
+      'import { covers } from "../src/core/network-policy";',
+      'import { useState } from "react";',
+      'import { defaults } from "../src/infra/config-schema";',
+      'export { thing } from "../src/app/things";',
+      'type T = import("../src/app/web-views").BotView;',
+      'import { builtin } from "../src/builtin-capabilities";',
+      'import { app } from "../src/app";',
+      "export const A = () => <div>{covers ? <b>yes</b> : 'no'}</div>;",
+    ].join("\n");
+    expect(rules(checkFile("web/x.tsx", src))).toEqual(["web-no-server-values 5", "web-no-server-values 6", "web-no-server-values 8", "web-no-server-values 9"]);
+  });
+});
+
+describe("vendor names", () => {
+  const vendorHits = (file: string, src: string) => only("vendor-names", checkFile(file, src)).map((h) => `${h.line} ${h.detail.split(" ").slice(0, 2).join(" ")}`);
+
+  test("identifiers, space-free strings and template parts, regexes and vendor packages count", () => {
+    const src = [
+      'import OpenAI from "openai";',
+      'import type { SlackClient } from "@slack/web-api";',
+      'import { k } from "../channel-adapters/slack/kind";',
+      'const telegramChat = "codex";',
+      "const t = `${prefix}-claude-code`;",
+      "const r = /^api\\.anthropic\\.com$/;",
+      "export const WHATSAPP = 1;",
+    ].join("\n");
+    expect(vendorHits("src/app/x.ts", src)).toEqual(["1 openai package", "1 openai identifier", "2 slack identifier", "4 telegram identifier", "4 codex string", "5 claude template", "6 anthropic regex", "7 whatsapp identifier"]);
+    expect(vendorHits("src/app/y.ts", 'import "openai";\nawait import("@anthropic-ai/sdk");\n')).toEqual(["1 openai package", "2 anthropic package"]);
+  });
+
+  test("prose, JSX text, comments and module specifiers don't count", () => {
+    const src = [
+      "// Telegram and Slack in a comment",
+      "/* nor Claude here */",
+      'const message = "Sign in to Claude first";',
+      "const note = `uses ${x} via OpenAI`;",
+      'import { k } from "../channel-adapters/slack/kind";',
+      "export const B = () => <p title=\"Connect Slack\">Don't use WhatsApp {/* or Anthropic */}</p>;",
+    ].join("\n");
+    expect(vendorHits("web/x.tsx", src)).toEqual([]);
+  });
+
+  test("a template is prose as a whole; its substitutions are still code", () => {
+    const src = ["const a = `Sign into ${account}OpenAI`;", "const b = `${slackTeam}: ${name}`;", "const c = `${kind}-codex`;", "const d = tag`claude${x}`;"].join("\n");
+    expect(vendorHits("src/app/x.ts", src)).toEqual(["2 slack identifier", "3 codex template", "4 claude template"]);
+  });
+
+  test("homes: adapters, registries and modules named after the vendor", () => {
+    const src = 'const slackApi = "slack.com";\nconst claude = 1;\nimport "@slack/web-api";\n';
+    for (const file of ["src/infra/slack/client.ts", "src/app/slack-connector-tools.ts", "src/core/slack-connectors.ts", "src/infra/inbox-pollers/slack.ts"]) {
+      expect(vendorHits(file, src)).toEqual(["2 claude identifier"]);
+    }
+    expect(vendorHits("src/agent-adapters/claude-code-tmux/x.ts", src)).toEqual([]);
+    expect(vendorHits("src/app/channels.ts", src)).toEqual([]);
+    expect(vendorHits("src/app/claude-signins.ts", src)).toHaveLength(4);
+  });
+});
+
+describe("module state", () => {
+  const stateHits = (src: string) => only("module-mutable-state", checkFile("src/app/x.ts", src)).map((h) => `${h.line} ${h.detail}`);
+
+  test("top-level let/var and changed module collections count, constants and locals don't", () => {
+    const src = [
+      "export let current = 0;",
+      "var legacy;",
+      'const LOOKUP = new Set(["a", "b"]);',
+      "const cache = new Map<string, number>();",
+      "export const seen: Set<string> = new Set();",
+      "const parse = (x: string) => x;",
+      "declare let ambient: number;",
+      "export function f(x: number) {",
+      "  let local = x;",
+      "  for (let i = 0; i < 2; i++) local += i;",
+      '  cache.set("k", local);',
+      "  seen.add(String(x));",
+      '  return LOOKUP.has("a") ? local! / 2 : 0;',
+      "}",
+      "class C { private n = 0; m() { let y = 1; return y; } }",
+    ].join("\n");
+    expect(stateHits(src)).toEqual(["1 let current", "2 var legacy", "4 module-level cache is changed at run time", "5 module-level seen is changed at run time"]);
+  });
+
+  test("bracket-form mutation counts; a parameter or local of the same name doesn't", () => {
+    const src = [
+      "const byKey = new Map();",
+      "const names = new Set();",
+      "const ids = new WeakSet();",
+      'export function f() { byKey["set"]("k", 1); }',
+      "export function g(names: Set<string>) { names.add(\"x\"); }",
+      "export function h() { const ids = new WeakSet(); ids.add({}); }",
+    ].join("\n");
+    expect(stateHits(src)).toEqual(["1 module-level byKey is changed at run time"]);
+  });
+
+  test("a mutated let collection counts once, as a let", () => {
+    expect(stateHits('let state = new Map();\nexport function f() { state.set("k", 1); }\n')).toEqual(["1 let state"]);
+  });
+
+  test("a var in a block or loop outside a function is module state; inside a function or namespace it isn't", () => {
+    const src = ["if (ready) { var flag = true; }", "for (var i = 0; i < 2; i++) {}", "export function f() { var local = 1; return local; }", "namespace N { var inner = 1; }"].join("\n");
+    expect(stateHits(src)).toEqual(["1 var flag outside a function", "2 var i outside a function"]);
+  });
+});
+
+describe("module loaders", () => {
+  const loaderHits = (src: string) => only("no-commonjs-loaders", checkFile("src/app/x.ts", src)).map((h) => `${h.line} ${h.detail}`);
+
+  test("require, module.require and createRequire count under any local name; they are not import sites", () => {
+    const src = [
+      'import { createRequire as makeLoader } from "node:module";',
+      "const load = makeLoader(import.meta.url);",
+      'const a = load("../agent-adapters/x");',
+      'const b = module.require("../channel-adapters/y");',
+      'const c = module["require"](name);',
+      'const d = require("../agent-adapters/w");',
+      "const e = require;",
+      'import * as nodeModule from "node:module";',
+      "const f = nodeModule.createRequire(import.meta.url);",
+    ].join("\n");
+    expect(loaderHits(src)).toEqual(["1 imports node:module", "2 uses makeLoader", "4 uses module", "5 uses module", "6 uses require", "7 uses require", "8 imports node:module"]);
+    expect(only("adapter-registry-only", checkFile("src/app/x.ts", src))).toEqual([]);
+  });
+
+  test("a local function named require counts; a method named require doesn't", () => {
+    const src = [
+      'export function g() { function require(id: string) { return id; } return require("x"); }',
+      "class Runs {",
+      "  private require(id: string) { return id; }",
+      '  get(id: string) { return this.require(id) ?? other.require(id); }',
+      "}",
+      "const api = { require: (id: string) => id };",
+      "type T = { require(id: string): string };",
+    ].join("\n");
+    expect(loaderHits(src)).toEqual(["1 uses require", "1 uses require"]);
+  });
+
+  test("a run-time import x = require counts; import type x = require doesn't", () => {
+    expect(loaderHits('import X = require("./x");\nimport type Y = require("./y");\n')).toEqual(["1 import = require"]);
+  });
+
+  test("any value import of node:module counts, however it is bound; a type-only one doesn't", () => {
+    const src = [
+      'const { createRequire: load } = await import("node:module");',
+      'export { builtinModules } from "module";',
+      'import type { Module } from "node:module";',
+      'import "node:module";',
+      'const m = await import(`module`);',
+    ].join("\n");
+    expect(loaderHits(src)).toEqual(["1 imports node:module", "2 imports module", "4 imports node:module", "5 imports module"]);
+  });
+
+  test("a free module identifier counts; a declared one doesn't", () => {
+    expect(loaderHits("const { require: load } = module;\nconst r = module.require;\nexport const x = typeof module;\n")).toEqual(["1 uses module", "2 uses module", "3 uses module"]);
+    expect(loaderHits("export function f(module: { require(id: string): string }) { return module.require(\"x\"); }\n")).toEqual([]);
+    expect(loaderHits('import module from "./module-info";\nexport const v = module.version;\n')).toEqual([]);
+    expect(loaderHits("const config = { module: 1 };\nexport const m = config.module;\n")).toEqual([]);
+  });
+});
+
+describe("parsing", () => {
+  test("code a hand-written lexer misreads: regex and JSX after if (…), i++ / 2", () => {
+    expect(only("vendor-names", checkFile("src/app/x.ts", "if (a) /slack/.test(b);\nlet i = 0;\nconst half = i++ / 2;\nconst k = \"codex\";\n")).map((h) => h.line)).toEqual([1, 4]);
+    const tsx = "export function F({ a }: { a: boolean }) {\n  if (a) return <b>x</b>;\n  if (!a) <i>{telegramName}</i>;\n  return null;\n}\nconst w = \"whatsapp\";\n";
+    expect(only("vendor-names", checkFile("web/x.tsx", tsx)).map((h) => h.line)).toEqual([3, 6]);
+  });
+
+  test("a file oxc-parser cannot parse stops the check with its name and line", () => {
+    expect(() => checkFile("src/app/x.ts", 'const ok = 1;\nconst s = "open\nconst t = 1;\n')).toThrow("src/app/x.ts:2: oxc-parser cannot parse this file");
+    const { code, output } = runCli([], tree({ "src/app/x.ts": "const = ;\n" }));
+    expect(code).toBe(1);
+    expect(output).toContain("Repo rules: cannot check.\nsrc/app/x.ts:1: oxc-parser cannot parse this file");
+  });
+});
+
+describe("the baseline file", () => {
+  const withBaseline = (content: string) => tree({ "src/app/a.ts": "export const a = 1;\n", [BASELINE_FILE]: content });
+
+  test.each([
+    ["{ not json", "not a valid baseline"],
+    ["[]", "it is not a JSON object"],
+    ['{"rules": {"no-such-rule": {}}}', 'unknown rule "no-such-rule"'],
+    ['{"rules": {"toString": {}}}', 'unknown rule "toString"'],
+    ['{"rules": {"constructor": {}}}', 'unknown rule "constructor"'],
+    ['{"rules": null}', '"rules" is not an object'],
+    ['{"rules": []}', '"rules" is not an object'],
+    ['{"rules": {"vendor-names": null}}', "vendor-names is not an object of file counts"],
+    ['{"extra": 1}', 'unknown key "extra"'],
+    ['{"rules": {"vendor-names": {"/abs/a.ts": 1}}}', '"/abs/a.ts" is not a relative repository path'],
+    ['{"rules": {"vendor-names": {"../a.ts": 1}}}', '"../a.ts" is not a relative repository path'],
+    ['{"rules": {"vendor-names": {"src/./a.ts": 1}}}', '"src/./a.ts" is not a relative repository path'],
+    ['{"rules": {"vendor-names": {"src/a.ts": -1}}}', "src/a.ts has -1, not a count"],
+    ['{"rules": {"vendor-names": {"src/a.ts": 1.5}}}', "src/a.ts has 1.5, not a count"],
+    ['{"rules": {"vendor-names": {"src/a.ts": "2"}}}', 'src/a.ts has "2", not a count'],
+  ])("a malformed baseline fails clearly: %s", (content, message) => {
+    const { code, output } = runCli([], withBaseline(content));
+    expect(code).toBe(1);
+    expect(output).toContain(`${BASELINE_FILE} is not a valid baseline`);
+    expect(output).toContain(message);
+  });
+
+  test("a well-formed baseline with zero counts reads", () => {
+    expect(runCli([], withBaseline('{"//": "x", "rules": {"vendor-names": {"src/a.ts": 0}}}')).code).toBe(0);
+  });
+});

@@ -44,7 +44,7 @@ web (own package) ──► /api of the daemon; types from src/
 - **agent-adapters / channel-adapters**: one folder per harness or messenger, implementing a core contract.
   They do their own IO towards their service and may use npm packages for it, but of the repository they import
   only `core`. Only the registries (`app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`)
-  should import them; AGENTS.md lists the modules that still do as debt.
+  should import them; the modules that still do are debt in `scripts/repo-rules-baseline.json`.
 - **app**: services and the daemon that wires them; the web API routes (`web-routes.ts`, typed by `web-views.ts`);
   MCP tools for bots (`*-tools.ts`).
 - **cli**: `cli/main.ts` and friends. Arguments in, app or infra calls out.
@@ -53,7 +53,7 @@ web (own package) ──► /api of the daemon; types from src/
   `app/daemon.ts`). It calls `/api` and nothing else.
 
 Dependencies are passed explicitly: services take stores, the runtime, a `Clock` and callbacks in their constructors
-(a few modules still keep module-level state; AGENTS.md lists them as debt).
+(a few modules still keep module-level state, counted as debt by `bun run check:rules`).
 Unit tests replace the VM runtime with a fake (`test/app/fake-runtime.ts`) and time with `fakeClock()`
 (`test/helpers.ts`); real VMs are covered by the opt-in `test/microvm-e2e.test.ts`.
 
@@ -355,4 +355,4 @@ events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs t
   persisted and survive restarts; dialog waits are in memory and end with the daemon.
 - **Harness- and messenger-agnostic.** Shared behaviour (delivery, live status, cards, network, MCP) never depends on
   a specific harness or messenger; the contracts in `core` are the seams; adapters are imported only by the
-  registries (see the debt in AGENTS.md).
+  registries (today's exceptions are the baseline of `bun run check:rules`).

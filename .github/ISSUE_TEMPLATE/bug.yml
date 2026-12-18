@@ -7,7 +7,6 @@ body:
       value: |
         Good reports let someone else reproduce the problem without asking you anything.
         Remove tokens, keys, chat and user ids, host names and personal data from everything you paste.
-        Don't report vulnerabilities in public issues. Use GitHub's private vulnerability reporting (Security tab → Report a vulnerability).
         Agents: end the report with `> AGENT GENERATED`.
   - type: textarea
     id: summary
