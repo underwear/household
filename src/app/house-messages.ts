@@ -3,6 +3,7 @@ import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
 import { tagFreeJson } from "../core/tags";
 import type { Delivery } from "./delivery";
+import { HouseholdError } from "../core/errors";
 
 export interface HouseMember { name: string; title?: string; parent?: string; enabled?: boolean }
 
@@ -12,18 +13,18 @@ export class HouseMessages {
 
   list(caller: PetIdentity): HouseMember[] {
     const members = this.members(caller.house);
-    if (!members.some(member => member.name === caller.pet)) throw new Error("You are no longer in this workspace");
+    if (!members.some(member => member.name === caller.pet)) throw new HouseholdError("You are no longer in this workspace");
     return members;
   }
 
   async send(caller: PetIdentity, to: unknown, text: unknown, ref?: MessageRef) {
-    if (typeof to !== "string" || !to) throw new Error("to must name a bot or sideworker in your workspace");
-    if (typeof text !== "string" || !text.trim() || text.length > 32_000) throw new Error("text must contain 1–32000 characters");
+    if (typeof to !== "string" || !to) throw new HouseholdError("to must name a bot or sideworker in your workspace");
+    if (typeof text !== "string" || !text.trim() || text.length > 32_000) throw new HouseholdError("text must contain 1–32000 characters");
     const members = this.list(caller);
     const target = members.find(member => member.name === to);
-    if (!target) throw new Error("Recipient is not in your workspace; use house_members");
-    if (to === caller.pet) throw new Error("Choose another bot or sideworker");
-    if (target.enabled === false) throw new Error("Recipient is disabled");
+    if (!target) throw new HouseholdError("Recipient is not in your workspace; use house_members");
+    if (to === caller.pet) throw new HouseholdError("Choose another bot or sideworker");
+    if (target.enabled === false) throw new HouseholdError("Recipient is disabled");
     const result = this.delivery.send(caller.house, to, {
       origin: "internal",
       ...(ref ? { ref } : {}),

@@ -3,7 +3,8 @@ import { fetched, inboxFileName, INBOX_DAYS, INBOX_DIR, type Attachment } from "
 import { DownloadRefused } from "../core/channel";
 import type { Message } from "../core/message";
 import type { PetInboxFiles } from "../infra/pet-inbox";
-import { petVolume } from "./pet-plane";
+import { petVolume } from "../core/names";
+import { botErrors as botErrorsOf, failureLog, type BotErrors } from "./bot-errors";
 
 export interface FetchTiming {
   /** The waits before each new try of a download that failed passingly: one try more than there are waits. */
@@ -36,6 +37,8 @@ export class AttachmentFetcher {
     private readonly timezone: () => string,
     private readonly timing: FetchTiming = FETCH_TIMING,
     private readonly homeOf: InboxHome = () => undefined,
+    /** What the pet may read of why a file did not come (app/bot-errors.ts); the owner's log has the rest. */
+    private readonly botErrors: BotErrors = botErrorsOf(failureLog((text) => log.error(text))),
   ) {}
 
   /**
@@ -58,8 +61,10 @@ export class AttachmentFetcher {
     try {
       bytes = await this.downloaded(house, place, attachment);
     } catch (error) {
-      this.log.error(`${name} not downloaded: ${(error as Error).message}`);
-      return { ...attachment, failed: `not downloaded: ${(error as Error).message}` };
+      // A refusal says why (too big, gone); anything else only a ref to the log, where it is.
+      const why = this.botErrors.text(error, { house, pet, what: `the download of the ${attachment.kind} of ${id}` });
+      this.log.error(`${name} not downloaded: ${why}`);
+      return { ...attachment, failed: `not downloaded: ${why}` };
     }
     const day = new Intl.DateTimeFormat("sv-SE", { timeZone: this.timezone(), dateStyle: "short" }).format(Date.now());
     try {
@@ -68,8 +73,9 @@ export class AttachmentFetcher {
       this.log.info(`${name} saved to ${saved}`);
       return { ...attachment, path: posix.join(home, saved) };
     } catch (error) {
-      this.log.error(`${name} not saved: ${(error as Error).message}`);
-      return { ...attachment, failed: `not downloaded: could not write to ~/${INBOX_DIR} (${(error as Error).message})` };
+      const why = this.botErrors.text(error, { house, pet, what: `saving the ${attachment.kind} of ${id}` });
+      this.log.error(`${name} not saved: ${why}`);
+      return { ...attachment, failed: `not downloaded: could not write to ~/${INBOX_DIR} (${why})` };
     }
   }
 

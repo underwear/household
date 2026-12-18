@@ -9,6 +9,7 @@ import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
 import { ensureFolder, inspectFolder, type FolderInfo } from "../infra/volume-folders";
 import type { OwnerCard } from "./chat";
+import { botErrors, failureLog, type BotErrors } from "./bot-errors";
 
 type Decision = "waiting" | "approve" | "deny";
 type Action = "create" | "update" | "delete";
@@ -32,6 +33,8 @@ export interface VolumeRequestOptions {
   /** An internal message to a bot (queued: a restarting one gets it in its new session). */
   notify(house: string, pet: string, text: string): void;
   log(text: string): void;
+  /** What the asking bot may be told of a failure (app/bot-errors.ts); the owner's log has the rest. */
+  botErrors?: BotErrors;
   clock?: Clock;
   waitMs?: number;
 }
@@ -51,21 +54,25 @@ export class VolumeRequests {
   private readonly tasks = new Set<Promise<void>>();
   private stopped = false;
 
-  constructor(private readonly options: VolumeRequestOptions) { this.clock = options.clock ?? CLOCK; }
+  private readonly botErrors: BotErrors;
+  constructor(private readonly options: VolumeRequestOptions) {
+    this.clock = options.clock ?? CLOCK;
+    this.botErrors = options.botErrors ?? botErrors(failureLog((text) => options.log(text)));
+  }
 
   async request(house: string, pet: string, args: { action?: unknown; name?: unknown; path?: unknown; access?: unknown; bots?: unknown; reason?: unknown }): Promise<Record<string, unknown>> {
     const action = (args.action ?? "create") as Action;
-    if (!["create", "update", "delete"].includes(action)) throw new Error("action must be create, update or delete");
-    if (!volumeNameSchema.safeParse(args.name).success) throw new Error("name must start with a–z and contain only a–z, 0–9 or hyphens, up to 31 characters");
+    if (!["create", "update", "delete"].includes(action)) throw new HouseholdError("action must be create, update or delete");
+    if (!volumeNameSchema.safeParse(args.name).success) throw new HouseholdError("name must start with a–z and contain only a–z, 0–9 or hyphens, up to 31 characters");
     const name = args.name as string;
     if (typeof args.reason !== "string" || !args.reason.trim() || args.reason.length > 600 || /[\p{Cc}\p{Cf}]/u.test(args.reason) || carriesHouseholdTag(args.reason))
-      throw new Error("reason must be 1–600 characters without control characters or Household tags");
-    if (args.access !== undefined && !VOLUME_ACCESS.includes(args.access as VolumeAccess)) throw new Error("access must be read or write");
-    if (args.path !== undefined && (typeof args.path !== "string" || args.path.length > 1024)) throw new Error("path must be a host folder: an absolute path or ~/…");
-    if (args.bots !== undefined && (!Array.isArray(args.bots) || args.bots.length > 64 || args.bots.some(bot => typeof bot !== "string"))) throw new Error("bots must be a list of bot names");
-    if (action === "delete" && [args.path, args.access, args.bots].some(value => value !== undefined)) throw new Error("delete only takes name and reason");
-    if (action === "update" && [args.path, args.access, args.bots].every(value => value === undefined)) throw new Error("update needs path, access or bots");
-    if (action === "create" && args.path === undefined) throw new Error("create needs path: the host folder to share");
+      throw new HouseholdError("reason must be 1–600 characters without control characters or Household tags");
+    if (args.access !== undefined && !VOLUME_ACCESS.includes(args.access as VolumeAccess)) throw new HouseholdError("access must be read or write");
+    if (args.path !== undefined && (typeof args.path !== "string" || args.path.length > 1024)) throw new HouseholdError("path must be a host folder: an absolute path or ~/…");
+    if (args.bots !== undefined && (!Array.isArray(args.bots) || args.bots.length > 64 || args.bots.some(bot => typeof bot !== "string"))) throw new HouseholdError("bots must be a list of bot names");
+    if (action === "delete" && [args.path, args.access, args.bots].some(value => value !== undefined)) throw new HouseholdError("delete only takes name and reason");
+    if (action === "update" && [args.path, args.access, args.bots].every(value => value === undefined)) throw new HouseholdError("update needs path, access or bots");
+    if (action === "create" && args.path === undefined) throw new HouseholdError("create needs path: the host folder to share");
 
     const configured = this.options.house(house);
     const member = configured?.pets.find(p => p.name === pet && !p.sideworker && !p.scout);
@@ -123,8 +130,9 @@ export class VolumeRequests {
         cancelTimer();
         await this.apply(house, pet, action, name, after, snapshot);
       } catch (error) {
-        this.notify(house, pet, `Household: your folder request (${action} ${name}) could not be applied: ${(error as Error).message}. Nothing changed; your human can check the workspace's Volumes page.`);
-        this.options.log(`volume request failed: ${house}/${pet} ${action} ${name}: ${(error as Error).message}`);
+        const reason = this.botErrors.text(error, { house, pet, what: `folder request ${action} ${name}` });
+        this.notify(house, pet, `Household: your folder request (${action} ${name}) could not be applied: ${reason}. Nothing changed; your human can check the workspace's Volumes page.`);
+        this.options.log(`volume request failed: ${house}/${pet} ${action} ${name}: ${reason}`);
       } finally {
         cancelTimer();
         pending.controller.abort();
@@ -175,12 +183,12 @@ export class VolumeRequests {
   /** Lets the touched bots finish their turns, writes the change and reloads, then tells the asking bot. */
   private async apply(house: string, pet: string, action: Action, name: string, after: Volume | undefined, snapshot: Volume | null): Promise<void> {
     const current = await this.options.current(house);
-    if (!current?.pets.some(p => p.name === pet)) throw new Error("the bot is gone");
-    if (JSON.stringify(current.volumes?.find(volume => volume.name === name) ?? null) !== JSON.stringify(snapshot)) throw new Error("the volume changed while waiting for approval");
-    if (after?.bots.some(bot => !current.pets.some(p => p.name === bot))) throw new Error("one of its bots is gone");
+    if (!current?.pets.some(p => p.name === pet)) throw new HouseholdError("the bot is gone");
+    if (JSON.stringify(current.volumes?.find(volume => volume.name === name) ?? null) !== JSON.stringify(snapshot)) throw new HouseholdError("the volume changed while waiting for approval");
+    if (after?.bots.some(bot => !current.pets.some(p => p.name === bot))) throw new HouseholdError("one of its bots is gone");
     // Checked again: the folder may have changed in the minutes the card waited (a part of its path made a link).
     const fresh = after && (await inspectFolder(after.path, this.options.protectedDirs)).path;
-    if (after && fresh !== after.path) throw new Error("the folder is no longer the one that was shown");
+    if (after && fresh !== after.path) throw new HouseholdError("the folder is no longer the one that was shown");
     // Made only for a new folder: an unplugged disk's mount point is not filled with an empty one.
     if (after && after.path !== snapshot?.path) await ensureFolder(after.path);
     const touched = botsTouched(snapshot ? [snapshot] : [], after ? [after] : []);
@@ -191,7 +199,7 @@ export class VolumeRequests {
         ? `Household: your human approved your folder request (${action} ${name}). Household will restart your VM to apply it. Save what you need to Household memory now, then finish this turn; do not start new work. Your home stays. You have at most three minutes.`
         : `Household: your human changed the shared folders of your workspace (${name}). Household will restart your VM to apply it. Save what you need to Household memory now, then finish this turn; do not start new work. Your home stays. You have at most three minutes.`)));
       for (const result of done) if (result.status === "fulfilled") releases.push(result.value);
-      if (this.stopped) throw new Error("Household stopped before it could apply it");
+      if (this.stopped) throw new HouseholdError("Household stopped before it could apply it");
       await this.options.write(house, name, after, snapshot);
     } finally {
       for (const release of releases) release();

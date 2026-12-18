@@ -12,7 +12,7 @@ import { exportHousehold } from "../app/export";
 import { importHousehold } from "../app/import";
 import { backupRuntime } from "../app/backup-runtime";
 import { attachPet } from "../app/attach";
-import { HouseholdError } from "../core/errors";
+import { HouseholdError, OwnerError } from "../core/errors";
 import { channelName, defaultPet } from "../core/channels";
 import { findHouse, petDisplay } from "../core/household";
 import { formatEndpoint } from "../core/network-policy";
@@ -565,6 +565,6 @@ function resources(cpus: string | undefined, memory: string | undefined): { cpus
 // A compiled house is also its own history process (infra/history-runner.ts).
 if (Bun.argv[2] === HISTORY_PROCESS_COMMAND) runHistoryProcess(Bun.argv[3]!);
 else main(Bun.argv.slice(2)).catch((error) => {
-  console.error(error instanceof HouseholdError ? error.message : error);
+  console.error(error instanceof HouseholdError || error instanceof OwnerError ? error.message : error);
   process.exit(1);
 });

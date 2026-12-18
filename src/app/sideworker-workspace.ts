@@ -1,4 +1,5 @@
 import type { Exec } from "../core/agent";
+import { HouseholdError } from "../core/errors";
 
 /** Where a sideworker works when its directory is in a git repository: its own worktree, on its own branch. */
 export interface SideworkerWorktree {
@@ -13,13 +14,16 @@ export interface SideworkerWorktree {
 const DONE = "household-worktree";
 /** What the script prints for a directory outside any git repository. */
 const NOT_GIT_MARK = "household-not-git";
+/** What the script prints for a repository without a commit to start from. */
+const NO_COMMIT_MARK = "household-no-commit";
 
 /**
  * Makes the worktree, run in the parent's VM as its user (`$1` the directory asked for, `$2` the worker's name):
  * git runs there, never on the host, so the repository's hooks and filters only ever run inside a VM. The worktree
  * goes under the repository's `.worktrees/` (kept out of `git status` through `info/exclude`) on `sideworker/<name>`
  * from HEAD; a name used before takes up its worktree, or its branch, where the earlier worker left them. Prints
- * git's own words when it fails.
+ * git's own words when it fails: those never reach a bot (a repository's hooks and remotes can put anything there,
+ * a token-bearing URL too), only Household's words for the failures it knows, or a ref to them in the log.
  */
 export const WORKTREE_SCRIPT = String.raw`
 set -eu
@@ -27,7 +31,7 @@ exec 2>&1
 cwd=$1 name=$2
 top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { echo ${NOT_GIT_MARK}; exit 3; }
 prefix=$(git -C "$cwd" rev-parse --show-prefix)
-if ! git -C "$top" rev-parse --verify --quiet HEAD >/dev/null; then echo "the repository has no commit yet"; exit 4; fi
+if ! git -C "$top" rev-parse --verify --quiet HEAD >/dev/null; then echo ${NO_COMMIT_MARK}; exit 4; fi
 common=$(git -C "$top" rev-parse --path-format=absolute --git-common-dir)
 mkdir -p "$common/info"
 grep -qxF '/.worktrees/' "$common/info/exclude" 2>/dev/null || printf '/.worktrees/\n' >> "$common/info/exclude"
@@ -46,13 +50,19 @@ printf '${DONE}\t%s\t%s\n' "$dir" "$(git -C "$top/.worktrees/$name" rev-parse --
 
 /**
  * Gives a sideworker its own worktree of the repository `cwd` is in, through the parent's VM (`exec`): undefined
- * when `cwd` is in no repository (it then works in the shared directory), an error with git's words when the
- * repository has one but the worktree could not be made.
+ * when `cwd` is in no repository (it then works in the shared directory), a `HouseholdError` in Household's words
+ * when the worktree could not be made. Git's own output goes only to `report` (the owner's log), which returns
+ * the ref the error cites.
  */
-export async function makeWorktree(exec: Exec, cwd: string, name: string): Promise<SideworkerWorktree | undefined> {
+export async function makeWorktree(exec: Exec, cwd: string, name: string, report?: (output: string) => string): Promise<SideworkerWorktree | undefined> {
   const { ok, output } = await exec(["bash", "-c", WORKTREE_SCRIPT, "worktree", cwd, name]);
   const done = output.trim().split("\n").at(-1)?.split("\t");
   if (ok && done?.[0] === DONE && done[1] && done[2]) return { cwd: done[1], branch: `sideworker/${name}`, base: done[2] };
   if (!ok && output.trim() === NOT_GIT_MARK) return undefined;
-  throw new Error(`Could not make a git worktree for the sideworker: ${output.trim().split("\n").slice(-3).join(" ") || "git failed"}. Pass worktree: false to work in the shared directory instead.`);
+  const failed = "Could not make a git worktree for the sideworker", instead = "pass worktree: false to work in the shared directory instead";
+  if (output.trim().split("\n").at(-1) === NO_COMMIT_MARK) throw new HouseholdError(`${failed}: the repository has no commit yet. Commit once, or ${instead}.`);
+  if (/is already (checked out|used by worktree)/.test(output)) throw new HouseholdError(`${failed}: its branch sideworker/${name} is checked out in another worktree. Choose another name, or ${instead}.`);
+  if (/already exists/.test(output)) throw new HouseholdError(`${failed}: .worktrees/${name} already exists in the repository and is not its worktree. Choose another name, or ${instead}.`);
+  const ref = report?.(output.trim() || "git failed without output");
+  throw new HouseholdError(`${failed}${ref ? ` (git's output is in Household's log, ref ${ref})` : ""}: ${instead}.`);
 }

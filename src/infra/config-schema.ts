@@ -9,7 +9,7 @@ import { botProblems, channelProblems, PLATFORMS, type Platform } from "../core/
 import { emojiOf } from "../core/emoji";
 import { environmentSetupProblem } from "../core/environment";
 import { lifecycleSchema } from "../core/lifecycle";
-import { HouseholdError } from "../core/errors";
+import { OwnerError } from "../core/errors";
 import type { Household, Owner } from "../core/household";
 import { PROVIDERS } from "../core/keys";
 import { DEFAULT_SECRET_HEADER, envProblem, secretHost } from "../core/secrets";
@@ -367,6 +367,25 @@ const daemon = z.strictObject({ agentPort: port, webPort: port });
 // An empty file is YAML null too.
 const file = z.strictObject({ version: z.number().int().min(0).optional(), timezone: z.string().max(100).refine(validTimezone, "Expected an IANA timezone").optional(), daemon: daemon.optional(), keys: map(key), houses: map(house) }).nullable();
 
+/** One thing wrong in household.yaml, and where: the path into the document (`[]`: the config as a whole). */
+export interface ConfigIssue { path: PropertyKey[]; message: string }
+
+/**
+ * household.yaml would not be a valid config: the owner reads where (`source`, its path) and what (`issues`). A
+ * bot reads none of it, but for what its own edit broke (`stage` "edit": the config was valid when the edit
+ * read it, under the same lock) inside what that edit wrote (`touched`, paths into the document): a draft's dry run.
+ */
+export class ConfigInvalid extends OwnerError {
+  constructor(
+    readonly source: string,
+    /** The owner's words for `list`. */
+    readonly issues: string,
+    readonly list: ConfigIssue[] = [],
+    readonly stage: "read" | "edit" = "read",
+    readonly touched: PropertyKey[][] = [],
+  ) { super(`invalid config ${source}:\n${issues}`); }
+}
+
 /** Validates the plain-JS form of household.yaml and turns it into the domain model. */
 export function parseHousehold(raw: unknown, source: string): Household {
   if (raw && typeof raw === "object" && "secrets" in raw && (!("version" in raw) || Number(raw.version) < 4)) {
@@ -375,7 +394,7 @@ export function parseHousehold(raw: unknown, source: string): Household {
     raw = doc.toJS();
   }
   const result = file.safeParse(raw);
-  if (!result.success) throw new HouseholdError(`invalid config ${source}:\n${z.prettifyError(result.error)}`);
+  if (!result.success) throw new ConfigInvalid(source, z.prettifyError(result.error), result.error.issues.map(({ path, message }) => ({ path, message })));
   const household: Household = {
     daemon: result.data?.daemon ?? {},
     ...(result.data?.timezone ? {timezone: result.data.timezone} : {}),
@@ -424,31 +443,34 @@ export function parseHousehold(raw: unknown, source: string): Household {
       })),
     })),
   };
-  const problems = [...household.houses.flatMap(channelProblems), ...botProblems(household.houses), ...telegramInboxProblems(household.houses)];
+  /** Each problem with where it is: a capability's or a scout's by its index in its house's list (a draft's dry run tells its bot only its own), the rest at the config's root. */
+  const problems: ConfigIssue[] = [...household.houses.flatMap(channelProblems), ...botProblems(household.houses), ...telegramInboxProblems(household.houses)].map((message) => ({ path: [], message }));
+  const at = (path: PropertyKey[], message: string) => { problems.push({ path, message }); };
   for (const house of household.houses) {
     const budget = workspaceBudget(house);
-    if (budget.reserved.cpus > budget.total.cpus || budget.reserved.memoryMiB > budget.total.memoryMiB) problems.push(`workspace '${house.name}': pet reservations exceed the CPU/RAM budget`);
+    if (budget.reserved.cpus > budget.total.cpus || budget.reserved.memoryMiB > budget.total.memoryMiB) at([], `workspace '${house.name}': pet reservations exceed the CPU/RAM budget`);
     for (const volume of house.volumes ?? []) for (const bot of volume.bots) if (!house.pets.some(pet => pet.name === bot))
-      problems.push(`volume '${house.name}/${volume.name}' is for unknown bot '${bot}'`);
+      at([], `volume '${house.name}/${volume.name}' is for unknown bot '${bot}'`);
     for (const volume of house.volumes ?? []) {
       const nested = nestingIn(household.houses, house.name, volume.name, volume.path, volume.access);
-      if (nested) problems.push(`volume '${house.name}/${volume.name}': ${nested}`);
+      if (nested) at([], `volume '${house.name}/${volume.name}': ${nested}`);
     }
-    for (const capability of house.capabilities ?? []) for (const key of capability.keys) {
+    for (const [index, capability] of (house.capabilities ?? []).entries()) for (const key of capability.keys) {
       const secret = (house.secrets ?? []).find(item => item.name === key.secret);
       if (!secret || !secret.onlyForCapabilities?.includes(capability.name))
-        problems.push(`capability '${house.name}/${capability.name}' key '${key.secret}' must be a secret restricted to this capability and house`);
+        at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' key '${key.secret}' must be a secret restricted to this capability and house`);
     }
-    for (const capability of house.capabilities ?? []) if (capability.owner && !house.scouts?.some(scout => scout.name === capability.owner))
-      problems.push(`capability '${house.name}/${capability.name}' belongs to unknown scout blueprint '${capability.owner}'`);
-    for (const scout of house.scouts ?? []) {
-      for (const name of scout.capabilities) if (house.capabilities?.find(capability => capability.name === name)?.owner) problems.push(`scout '${house.name}/${scout.name}': '${name}' is another blueprint's own capability`);
+    for (const [index, capability] of (house.capabilities ?? []).entries()) if (capability.owner && !house.scouts?.some(scout => scout.name === capability.owner))
+      at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' belongs to unknown scout blueprint '${capability.owner}'`);
+    for (const [index, scout] of (house.scouts ?? []).entries()) {
+      const here = ["houses", house.name, "scouts", index];
+      for (const name of scout.capabilities) if (house.capabilities?.find(capability => capability.name === name)?.owner) at(here, `scout '${house.name}/${scout.name}': '${name}' is another blueprint's own capability`);
       for (const problem of scoutProblems({ capabilities: blueprintCapabilities(scout, house.capabilities ?? []) }, house.capabilities ?? [], secret => (house.secrets ?? []).find(item => item.name === secret)?.env))
-        problems.push(`scout '${house.name}/${scout.name}': ${problem}`);
+        at(here, `scout '${house.name}/${scout.name}': ${problem}`);
       // Routine skips the owner's Run and Pass: only for a scout that reaches listed hosts alone, so a bot's errand cannot carry its data anywhere.
-      for (const bot of scout.routine ?? []) if (!house.pets.some(pet => pet.name === bot)) problems.push(`scout '${house.name}/${scout.name}' is routine for unknown bot '${bot}'`);
+      for (const bot of scout.routine ?? []) if (!house.pets.some(pet => pet.name === bot)) at(here, `scout '${house.name}/${scout.name}' is routine for unknown bot '${bot}'`);
       const blocker = scout.routine?.length ? routineBlocker(blueprintNetwork(scout, house.capabilities ?? [])) : undefined;
-      if (blocker) problems.push(`scout '${house.name}/${scout.name}' cannot be routine: ${blocker[0]!.toLowerCase()}${blocker.slice(1)}. Limit its network to exact hosts first, or remove its routine bots`);
+      if (blocker) at(here, `scout '${house.name}/${scout.name}' cannot be routine: ${blocker[0]!.toLowerCase()}${blocker.slice(1)}. Limit its network to exact hosts first, or remove its routine bots`);
     }
   }
   for (const house of household.houses) {
@@ -458,10 +480,10 @@ export function parseHousehold(raw: unknown, source: string): Household {
       for (const second of secrets.slice(i + 1)) {
         if (first.env !== second.env) continue;
         const sharedRecipients = first.onlyForCapabilities === undefined && second.onlyForCapabilities === undefined || !!first.onlyForCapabilities?.some(capability => second.onlyForCapabilities?.includes(capability));
-        if (sharedRecipients) problems.push(`secrets '${first.name}' and '${second.name}' use the same environment variable '${first.env}' in workspace '${house.name}'`);
+        if (sharedRecipients) at([], `secrets '${first.name}' and '${second.name}' use the same environment variable '${first.env}' in workspace '${house.name}'`);
       }
     }
   }
-  if (problems.length > 0) throw new HouseholdError(`invalid config ${source}:\n${problems.map((problem) => `✖ ${problem}`).join("\n")}`);
+  if (problems.length > 0) throw new ConfigInvalid(source, problems.map(({ message }) => `✖ ${message}`).join("\n"), problems);
   return household;
 }

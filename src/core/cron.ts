@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { block, carriesHouseholdTag, CONTENT_TAG, HEADER_TAG, TASK_TAG, tagFreeJson } from "./tags";
+import { HouseholdError } from "./errors";
 
 /**
  * A task's limits. Its body reaches the pet's session as one prompt, typed into the agent's terminal together
@@ -62,7 +63,8 @@ export interface CronView {
   runs: CronRun[];
   events: CronEvent[];
 }
-export class CronError extends Error {
+/** A refused scheduled-task call: its message is for whoever called (a bot, the web), `status` the HTTP one. */
+export class CronError extends HouseholdError {
   constructor(
     message: string,
     readonly status = 400,

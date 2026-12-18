@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { cardText, html } from "../core/card";
 import { HouseholdError } from "../core/errors";
+import { ConfigInvalid } from "../infra/config-schema";
 import { assertPlain } from "../core/hidden-text";
 import type { House, Household } from "../core/household";
 import { houseFeatures } from "../core/house-features";
@@ -14,7 +15,7 @@ import { capabilityDefinitionInput, NotFoundError, ScoutRevisionError, scoutDefi
 import type { McpTool } from "../infra/mcp-server";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { draftInstallHosts, draftKeys, draftNetwork, draftText, lineEnds, type Capabilities } from "./capabilities";
-import type { PostedNotice } from "./chat";
+import type { PostedNotice } from "../core/channel";
 import { networkFact } from "./scouts";
 
 /** What a bot proposes for a scout: the fields a scout's description and work are made of. Who runs it how is the owner's. */
@@ -87,7 +88,6 @@ const lines = (script: string) => { const count = script.trimEnd().split("\n").l
 /** The setup's fields: the same as a capability draft's. */
 const SETUP_FIELDS = ["install", "network", "install_hosts", "needs_keys"];
 /** A config error said to a bot: what is wrong, never where the owner keeps their config. */
-const withoutSource = (message: string) => message.replace(/^invalid config [^\n]*:\n/, "");
 
 /** The shared capabilities a composed scout ticks, as the review lists them. */
 function sharedOf(composed: { definition: ScoutDefinition; capabilities: readonly CapabilityDefinition[] }) {
@@ -300,7 +300,17 @@ export class ScoutDrafts {
       this.saves.set(rate, [...recent, this.now()]); // one at a time (serial): `recent` is still the latest
       // The whole config with it in, as the owner's apply will write it: nothing knowable now fails then.
       try { await this.deps.config.putScout(caller.house, composed.definition, composed.own, { dryRun: true }); }
-      catch (error) { throw new HouseholdError(`The workspace would not take this scout: ${withoutSource(error instanceof z.ZodError ? z.prettifyError(error) : (error as Error).message)}`); }
+      catch (error) {
+        // Only what Household words reaches the bot: what its own draft broke, a refusal's words. The config broken as it
+        // was read (an owner's edit meanwhile), its lock, an unreadable file, and anything else go on as they are: the
+        // bot gets a ref to the log.
+        const refused = "The workspace would not take this scout";
+        const own = error instanceof ConfigInvalid ? draftIssues(error) : undefined;
+        if (own) throw new HouseholdError(`${refused}:\n${own}`);
+        if (error instanceof z.ZodError) throw new HouseholdError(`${refused}: ${z.prettifyError(error)}`);
+        if (error instanceof HouseholdError) throw new HouseholdError(`${refused}: ${error.message}`);
+        throw error;
+      }
 
       // A key it already gets (from a capability it ticks, or its own setup's) is no key to ask for.
       const keys = this.keys(house, composed, ownChanges(own, currentOwn)), provided = new Set(keys.map(key => key.env));
@@ -511,4 +521,21 @@ export function scoutDraftTools(drafts: ScoutDrafts, enabled: (caller: PetIdenti
     available: enabled,
     async call(caller, args) { return JSON.stringify(await drafts.draft(caller, args)); },
   }];
+}
+
+/**
+ * What a draft's dry run found wrong in what the draft itself wrote (its scout, its own capability), for its bot:
+ * each issue's message and where in the draft. Nothing else of the config: not the issues of other entries (an
+ * owner's edit made meanwhile), not their values. Everything under those paths is the draft's own. Undefined when
+ * the config was already broken as read, or nothing of it is the draft's.
+ */
+export function draftIssues(error: ConfigInvalid): string | undefined {
+  if (error.stage !== "edit") return undefined;
+  const lines = error.list.flatMap(({ path, message }) => {
+    const prefix = error.touched.find(each => each.length > 0 && each.every((part, index) => path[index] === part));
+    if (!prefix) return [];
+    const part = prefix[2] === "capabilities" ? "setup" : "scout", where = path.slice(prefix.length).map(String);
+    return [`✖ ${message}\n  → at ${[part, ...where].join(".")}`];
+  });
+  return lines.length ? lines.join("\n") : undefined;
 }

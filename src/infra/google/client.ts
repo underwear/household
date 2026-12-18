@@ -1,10 +1,10 @@
 /** Desktop OAuth client metadata is distributable, unlike each user's refresh token. Release builds inject
  * the desktop client secret; source builds can supply the same credentials through environment variables. */
 declare const HOUSEHOLD_BUNDLED_GOOGLE_SECRET: string;
-export function googleClient() {
+export function googleClient(env: Record<string, string | undefined> = process.env) {
   return {
-    id: process.env.HOUSEHOLD_GOOGLE_CLIENT_ID ?? "913496549497-rgjn9recv3nbfvjal37qelau62kuap2h.apps.googleusercontent.com",
-    secret: process.env.HOUSEHOLD_GOOGLE_CLIENT_SECRET ?? (typeof HOUSEHOLD_BUNDLED_GOOGLE_SECRET === "string" ? HOUSEHOLD_BUNDLED_GOOGLE_SECRET : ""),
+    id: env.HOUSEHOLD_GOOGLE_CLIENT_ID ?? "913496549497-rgjn9recv3nbfvjal37qelau62kuap2h.apps.googleusercontent.com",
+    secret: env.HOUSEHOLD_GOOGLE_CLIENT_SECRET ?? (typeof HOUSEHOLD_BUNDLED_GOOGLE_SECRET === "string" ? HOUSEHOLD_BUNDLED_GOOGLE_SECRET : ""),
   };
 }
 export class GoogleHttpError extends Error {

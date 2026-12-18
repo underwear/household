@@ -1,6 +1,6 @@
 import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { expect, test } from "bun:test";
-import { SlackConnectors, type SlackConnectorFiles } from "../../src/app/slack-connectors";
+import { SlackConnectors, slackClientId, type SlackConnectorFiles } from "../../src/app/slack-connectors";
 import { slackConnectorRoutes } from "../../src/app/slack-connector-routes";
 import { slackConnectorTools } from "../../src/app/slack-connector-tools";
 import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
@@ -379,4 +379,9 @@ test("revoking access during outbox read prevents all upload network calls", asy
   resolve(new Uint8Array([1]));
   await expect(pending).rejects.toThrow();
   expect(s.calls).toHaveLength(1);
+});
+
+test("the Slack app is Household's own unless the environment names another (a source build's)", () => {
+  expect(slackClientId({})).toBe("12549799067478.12553676041489");
+  expect(slackClientId({ HOUSEHOLD_SLACK_CLIENT_ID: "1.2" })).toBe("1.2");
 });

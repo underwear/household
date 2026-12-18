@@ -14,6 +14,14 @@ const parent={house:'work',pet:'parent'};
 const settle=()=>new Promise(r=>setTimeout(r,10));
 test('a launch the owner ran gives only catalog/facts and isolates runtime identity',async()=>{const {scouts,config,sent}=fixture();expect(await scouts.catalog(parent)).toEqual([{name:'helper',title:undefined,description:'QA',capabilities:[],network:'open internet'}]);const {id}=await scouts.spawn(parent,{scout:'helper',task:'Check this',report:'owner'});await settle();expect(scouts.status(parent,id).status).toBe('running');expect(scouts.expanded(config).houses[0]!.pets.at(-1)!.scout?.parent).toBe('parent');expect(JSON.stringify(scouts.status(parent,id))).not.toContain('Check this');expect(sent[0]?.pet).toBe(id);await scouts.stop();});
 test('every launch waits for the owner; secrets show by name only, never stored raw',async()=>{const {scouts,launches:cards,state}=fixture(false);const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{card_number:'QA_PRIVATE_123'}});await settle();expect(scouts.status(parent,id).status).toBe('waiting_approval');expect(cards[0]?.text).toContain('card_number');expect(cards[0]?.text).not.toContain('QA_PRIVATE_123');expect([...state.values()].join('')).not.toContain('QA_PRIVATE_123');cards[0]!.resolve('yes');await settle();expect(scouts.status(parent,id).status).toBe('running');await scouts.stop();});
+test('a run\'s one-time secrets reach the failure log\'s redactor, which takes them out in their encoded forms too',async()=>{
+  const {scouts}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{token:'run/only value+9'}});await settle();
+  expect(scouts.secretValues('work',id)).toContain('run/only value+9');
+  const {failureLog}=await import('../../src/app/bot-errors');const lines:string[]=[];
+  failureLog(text=>lines.push(text),(house,pet)=>scouts.secretValues(house,pet))({house:'work',pet:id,what:'tool x',ref:'0123abcd',error:new Error(`sent ${encodeURIComponent('run/only value+9')} as ${btoa('run/only value+9')}`)});
+  expect(lines[0]).toContain('sent [redacted] as [redacted]');
+  await scouts.stop();
+});
 test('scout text is moderated and secrets masked before Pass',async()=>{const {scouts,cards,sent}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{token:'MASK_THIS_VALUE'}});await settle();await scouts.parentSend({house:'work',pet:id},'Result MASK_THIS_VALUE');await settle();expect(sent.filter(s=>s.pet==='parent')).toHaveLength(0);expect(cards[0]!.text).toContain('[masked]');cards[0]!.resolve('yes');await settle();expect(sent.find(s=>s.pet==='parent')?.text).toContain('Result [masked]');await scouts.stop();});
 test('Drop never delivers, other pets cannot send or answer secrets, can cancel',async()=>{const {scouts,cards,sent}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();await scouts.parentSend({house:'work',pet:id},'DROP ME');cards[0]!.resolve('no');await settle();expect(sent.some(s=>s.pet==='parent'&&s.text.includes('DROP ME'))).toBe(false);await expect(scouts.send({house:'work',pet:'other'},id,'hi')).rejects.toThrow();await expect(scouts.askSecret({house:'work',pet:id},'bad key')).rejects.toThrow();await scouts.cancel({house:'work',pet:'other'},id);expect(scouts.status(parent,id).status).toBe('cancelled');await expect(scouts.cancel({house:'another',pet:'parent'},id)).rejects.toThrow();});
 test('scout tools have separate role and feature availability',()=>{const {scouts}=fixture();const tools=scoutTools(scouts,()=>false);expect(tools.find(t=>t.name==='scout_spawn')!.available!(parent)).toBe(false);expect(tools.find(t=>t.name==='parent_send')!.available!(parent)).toBe(false);});
@@ -90,6 +98,9 @@ test("a pet calls scouts only by name, never assembles one; a scout runs on the 
   await expect(scouts.spawn(parent, { capabilities: ["browser"], task: "Test" })).rejects.toThrow("Call a scout by name");
   await expect(scouts.spawn(parent, { task: "Test" })).rejects.toThrow("scout: a name");
   await expect(scouts.spawn(parent, { scout: "nobody", task: "Test" })).rejects.toThrow("Unknown scout");
+  // Refusals a bot must read are HouseholdErrors: a tool passes only those through (infra/mcp-server.ts).
+  await expect(scouts.spawn(parent, { scout: "nobody", task: "Test" })).rejects.toBeInstanceOf((await import("../../src/core/errors")).HouseholdError);
+  expect(() => scouts.status(parent, "scout-none")).toThrow((await import("../../src/core/errors")).HouseholdError);
   const { id } = await scouts.spawn(parent, { scout: "helper", task: "Test" }); await settle();
   expect(scouts.run("work", id)!.definition).toMatchObject({ agent: "codex-app-server", resources: { cpus: 2, memoryMiB: 2048 } });
   expect(scouts.run("work", id)!.blueprint).toBe("helper");

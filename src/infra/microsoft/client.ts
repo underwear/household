@@ -1,6 +1,6 @@
 /** Public client metadata is distributable; user credentials are never bundled. */
-export function microsoftClient() {
-  return { id: process.env.HOUSEHOLD_MICROSOFT_CLIENT_ID ?? "db38d3fa-318d-4940-910f-56e7cf1506be" };
+export function microsoftClient(env: Record<string, string | undefined> = process.env) {
+  return { id: env.HOUSEHOLD_MICROSOFT_CLIENT_ID ?? "db38d3fa-318d-4940-910f-56e7cf1506be" };
 }
 export const MICROSOFT_AUTHORITY = "https://login.microsoftonline.com/common/oauth2/v2.0";
 export type MicrosoftFetch = (url: string | URL, init?: RequestInit) => Promise<Response>;

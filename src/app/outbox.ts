@@ -4,7 +4,8 @@ import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
 import type { PetOutboxFiles } from "../infra/pet-outbox";
 import type { Chat } from "./chat";
-import { petVolume } from "./pet-plane";
+import { petVolume } from "../core/names";
+import { HouseholdError } from "../core/errors";
 
 /**
  * Explicit sends only: writing a file never publishes it. The authenticated pet owns both home and destination.
@@ -24,13 +25,13 @@ export function outboxTool(files: Pick<PetOutboxFiles, "read">, chat: Pick<Chat,
       channel: { type: "string", description: "Legacy Household channel id; prefer place. Omitted destination inherits the current request place" },
     } },
     async call({ house, pet }, args, signal) {
-      if (typeof args.path !== "string" || !args.path || args.path.length > 1024 || /[\x00-\x1f\x7f]/.test(args.path)) throw new Error("path must be a relative file path inside ~/.household/outbox");
+      if (typeof args.path !== "string" || !args.path || args.path.length > 1024 || /[\x00-\x1f\x7f]/.test(args.path)) throw new HouseholdError("path must be a relative file path inside ~/.household/outbox");
       const kind = args.kind ?? "document";
-      if (kind !== "document" && kind !== "photo" && kind !== "voice" && kind !== "video") throw new Error("kind must be document, photo, voice or video");
-      if (args.caption !== undefined && (typeof args.caption !== "string" || args.caption.length > 1024)) throw new Error("caption must be text up to 1024 characters");
-      if (args.channel !== undefined && typeof args.channel !== "string") throw new Error("channel must be a Household channel id");
-      if (args.place !== undefined && typeof args.place !== "string") throw new Error("place must be a Household place id");
-      if (args.place !== undefined && args.channel !== undefined) throw new Error("Pass place or channel, not both");
+      if (kind !== "document" && kind !== "photo" && kind !== "voice" && kind !== "video") throw new HouseholdError("kind must be document, photo, voice or video");
+      if (args.caption !== undefined && (typeof args.caption !== "string" || args.caption.length > 1024)) throw new HouseholdError("caption must be text up to 1024 characters");
+      if (args.channel !== undefined && typeof args.channel !== "string") throw new HouseholdError("channel must be a Household channel id");
+      if (args.place !== undefined && typeof args.place !== "string") throw new HouseholdError("place must be a Household place id");
+      if (args.place !== undefined && args.channel !== undefined) throw new HouseholdError("Pass place or channel, not both");
       try {
         const home = homeOf?.(house, pet);
         const bytes = await (home?.files ?? files).read(home?.volume ?? petVolume(house, pet), args.path, (kind === "photo" ? 10 : 50) * 1024 * 1024);

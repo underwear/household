@@ -59,11 +59,11 @@ test("each file is saved in the pet's inbox under Household's name; one that can
   const fetched = await fetcher.fetch("work", "sibling", "/home/agent", message([voice, photo, keys, big, gone, done]));
   const inbox = `/home/agent/.household/inbox/${today}`;
   expect(fetched).toEqual([
-    { ...voice, failed: "not downloaded: file: 502 refused" },
+    { ...voice, failed: "not downloaded: Telegram file failed (502): refused" },
     { ...photo, path: `${inbox}/m3-photo.jpg` },
     { ...keys, path: `${inbox}/m3-authorized_keys.bin` },
     { ...big, failed: "not downloaded: over 20 MB, and Telegram does not give bots larger files" },
-    { ...gone, failed: "not downloaded: Telegram refused (getFile: 400 Bad Request: invalid file_id)" },
+    { ...gone, failed: "not downloaded: Telegram getFile failed (400): Bad Request: invalid file_id" },
     done, // fetched before: as it was
   ]);
   const day = join(home, ".household/inbox", today);
@@ -71,7 +71,7 @@ test("each file is saved in the pet's inbox under Household's name; one that can
   expect(readFileSync(join(day, "m3-photo.jpg"), "utf8")).toBe("jpeg");
   expect(api.sent("getFile").map(({ file_id }) => file_id)).toEqual(["voice", "voice", "voice", "photo", "keys", "gone"]);
   expect(places.every((place) => place === "c1.sibling")).toBe(true);
-  expect(lines).toContain("ERROR bot work/sibling: voice of m3 not downloaded: file: 502 refused");
+  expect(lines).toContain("ERROR bot work/sibling: voice of m3 not downloaded: Telegram file failed (502): refused");
   expect(lines).toContain(`bot work/sibling: photo of m3 saved to .household/inbox/${today}/m3-photo.jpg`);
   expect(lines.some((line) => line.includes(TOKEN))).toBe(false);
 });

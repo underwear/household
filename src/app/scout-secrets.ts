@@ -3,6 +3,7 @@ import type { McpTool } from '../infra/mcp-server';
 import { unquoted, type SecretInput } from './secret-requests';
 import type { Scouts } from './scouts';
 import { html } from '../core/card';
+import { HouseholdError } from "../core/errors";
 /**
  * A scout asks only its calling pet for a secret. The pet may hand the request to its human (`scout_secret_escalate`):
  * the owner types the value in the scout's thread. It belongs to that one run, never to the house vault or chat journal.
@@ -12,8 +13,8 @@ export class ScoutSecretRequests {
   constructor(private scouts:Scouts,private notice:(c:PetIdentity,text:string)=>Promise<void>){}
   /** The calling pet escalates a pending request of its scout: the owner is asked for `/secret <value>` in the scout's thread. */
   async escalate(c:PetIdentity,id:unknown,key:unknown,reason?:unknown){
-    if(typeof id!=='string')throw new Error('id: a scout run you called');
-    if(reason!==undefined&&(typeof reason!=='string'||reason.length>300))throw new Error('reason must be at most 300 characters');
+    if(typeof id!=='string')throw new HouseholdError('id: a scout run you called');
+    if(reason!==undefined&&(typeof reason!=='string'||reason.length>300))throw new HouseholdError('reason must be at most 300 characters');
     const {run,key:k,pet,scout:name}=this.scouts.escalation(c,id,key),scout={house:c.house,pet:run.id};
     const prior=this.pending.get(run.id);if(prior&&prior.expires>Date.now())return {status:'busy',key:prior.key};
     if(prior)clearTimeout(prior.timer);

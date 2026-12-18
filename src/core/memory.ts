@@ -1,6 +1,8 @@
 import { z } from "zod";
+import { HouseholdError } from "./errors";
 
-export class MemoryError extends Error {
+/** A refused memory call: its message is for whoever called (a bot, the web), `status` the HTTP one. */
+export class MemoryError extends HouseholdError {
   constructor(message: string, public readonly status = 400) { super(message); }
 }
 export const memoryKey = z.string().min(1).max(200).regex(/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/, "Use lowercase segments separated by dots");

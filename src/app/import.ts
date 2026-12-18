@@ -10,7 +10,8 @@ import { copyPlainTree } from "../infra/plain-tree";
 import { SCHEMA_VERSION } from "../infra/sqlite-store";
 import { unpackFile } from "../infra/tarball";
 import { BACKUP, parseManifest, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
-import { instanceId, ownerOf, petContainer, petVolume } from "./pet-plane";
+import { instanceId, ownerOf } from "./pet-plane";
+import { petContainer, petVolume } from "../core/names";
 import { VERSION } from "./version";
 import { CODEX_AUTH_BACKUP, assertAuthDestination, copyDedicatedAuth, dedicatedAuthRoot, readDedicatedAuth, subscriptionAuthKeys } from "./codex-auth-backup";
 

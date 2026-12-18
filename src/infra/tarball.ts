@@ -1,6 +1,6 @@
 import { createReadStream } from "node:fs";
 import { createGunzip } from "node:zlib";
-import { HouseholdError } from "../core/errors";
+import { OwnerError } from "../core/errors";
 import { runCommand } from "./process";
 
 const TIMEOUT_MS = 10 * 60_000;
@@ -20,7 +20,7 @@ export async function packDir(dir: string, file: string): Promise<void> {
  */
 export async function unpackFile(file: string, dir: string, maxBytes: number, signal?: AbortSignal): Promise<void> {
   if ((await tarSize(file, maxBytes, signal)) > maxBytes) {
-    throw new HouseholdError(`${file} unpacks to more than ${maxBytes} bytes; not unpacked`);
+    throw new OwnerError(`${file} unpacks to more than ${maxBytes} bytes; not unpacked`);
   }
   const result = await runCommand(["tar", "-xzf", file, "-C", dir], { timeoutMs: TIMEOUT_MS, env: ENV, signal });
   if (!result.ok) throw new Error(`cannot unpack ${file}: ${result.stderr}`);
@@ -39,7 +39,7 @@ async function tarSize(file: string, cap: number, signal?: AbortSignal): Promise
       if (bytes > cap || signal?.aborted) break;
     }
   } catch (error) {
-    throw new HouseholdError(`cannot unpack ${file}: ${(error as Error).message}`);
+    throw new OwnerError(`cannot unpack ${file}: ${(error as Error).message}`);
   } finally {
     gunzip.destroy();
   }

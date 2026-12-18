@@ -13,10 +13,10 @@ import { fakeClock, tempDir } from "../helpers";
 
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); await Bun.sleep(5); };
 
-function setup(volumes: Volume[] = [], protectedDirs: string[] = []) {
+function setup(volumes: Volume[] = [], protectedDirs: string[] = [], failWrite?: Error) {
   const clock = fakeClock();
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }, { name: "helper" }, { name: "w1", sideworker: { parent: "sibling", cwd: "/x" } }], people: { owners: [] }, channels: [], volumes };
-  const notified: string[] = [], written: unknown[][] = [], prepared: string[] = [], released: string[] = [];
+  const notified: string[] = [], written: unknown[][] = [], prepared: string[] = [], released: string[] = [], logs: string[] = [];
   let card: OwnerCard<"waiting" | "approve" | "deny"> | undefined;
   let decide!: (value: "waiting" | "approve" | "deny" | undefined) => void;
   const requests = new VolumeRequests({
@@ -24,14 +24,14 @@ function setup(volumes: Volume[] = [], protectedDirs: string[] = []) {
     house: () => house,
     current: async () => house,
     volumes: () => (house.volumes ?? []).map(volume => ({ ...volume, house: "work" })),
-    write: async (...args) => { written.push(args); },
+    write: async (...args) => { if (failWrite) throw failWrite; written.push(args); },
     affected: async (_house, bots) => house.pets.filter(p => bots.includes(p.name) || (p.sideworker && bots.includes(p.sideworker.parent))).map(p => p.name),
     prepareRestart: async (_house, pet) => { prepared.push(pet); return () => { released.push(pet); }; },
     choose: async (_house, _pet, shown, signal) => { card = shown; return new Promise(resolve => { decide = resolve; signal.addEventListener("abort", () => resolve(undefined), { once: true }); }); },
     notify: (_house, pet, text) => { notified.push(`${pet}: ${text}`); },
-    log: () => {},
+    log: (text) => { logs.push(text); },
   });
-  return { requests, clock, house, notified, written, prepared, released, card: () => card!, decide: (value: "approve" | "deny" | undefined) => decide(value) };
+  return { requests, clock, house, notified, written, prepared, released, logs, card: () => card!, decide: (value: "approve" | "deny" | undefined) => decide(value) };
 }
 
 test("a bot asks for a folder with files: the card says what is in it, approval restarts it after its turn and writes it", async () => {
@@ -161,4 +161,16 @@ test("an approval checks the folder again; an unchanged path is never created", 
   t.decide("approve"); await flush();
   expect(t.written).toEqual([]);
   expect(t.notified.at(-1)).toContain("no longer the one that was shown");
+});
+
+test("an approved change that cannot be written tells the bot only a ref; the owner's log has why", async () => {
+  const folder = await realpath(tempDir());
+  const s = setup([], [], new Error("EACCES: permission denied, open '/Users/someone/.config/household/household.yaml'"));
+  await s.requests.request("work", "sibling", { name: "photos", path: folder, access: "read", reason: "Sort the photos" });
+  s.decide("approve"); await flush();
+  const told = s.notified.at(-1)!;
+  expect(told).toMatch(/could not be applied: internal error \(ref [0-9a-f]{8}\)[^.]*\. Nothing changed/);
+  expect(told).not.toContain("/Users/");
+  const ref = /\(ref ([0-9a-f]{8})\)/.exec(told)![1]!;
+  expect(s.logs).toContainEqual(expect.stringMatching(new RegExp(`^bot work/sibling: folder request create photos failed \\(ref ${ref}\\): Error: EACCES`)));
 });

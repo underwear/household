@@ -3,6 +3,7 @@ import { createServer, request, Agent, type IncomingHttpHeaders } from "node:htt
 import { isIP } from "node:net";
 import { Duplex } from "node:stream";
 import { msbCommand } from "./release";
+import { HouseholdError } from "../core/errors";
 
 export interface PreviewListener { url: string; close(): Promise<void> }
 export interface PreviewTarget { machine: string; port: number; bindAddress: string; publicHost: string; signal?: AbortSignal }
@@ -37,7 +38,7 @@ export const dialPreviewVm: PreviewDial = (machine, port) => new Promise((resolv
   const child = spawn(msbCommand(), ["exec", "--quiet", "--stream", "--timeout", "15m", machine, "--", "python3", "-u", "-c", CONNECT, String(port)], { stdio: ["pipe", "pipe", "ignore"] });
   let connected = false;
   const timer = setTimeout(() => fail(), 10_000);
-  const fail = () => { clearTimeout(timer); child.kill("SIGKILL"); if (!connected) reject(new Error("Could not connect to the application inside the VM")); };
+  const fail = () => { clearTimeout(timer); child.kill("SIGKILL"); if (!connected) reject(new HouseholdError("Could not connect to the application inside the VM")); };
   child.once("error", fail);
   child.once("exit", () => { if (!connected) fail(); });
   child.stdout.once("data", (chunk: Buffer) => {

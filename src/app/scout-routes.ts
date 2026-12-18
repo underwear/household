@@ -11,7 +11,8 @@ import type { ScoutStorage } from "../infra/scout-storage";
 import type { Capabilities } from "./capabilities";
 import type { CapabilityTests } from "./capability-test";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogSource, type PetLogView } from "./pet-logs";
-import type { Scouts, ScoutRun } from "./scouts";
+import type { Scouts } from "./scouts";
+import type { ScoutRun } from "../core/scouts";
 import { AppliedNotLiveError, type ScoutDrafts } from "./scout-drafts";
 
 export interface ScoutRoutesDeps {

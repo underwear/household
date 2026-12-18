@@ -9,6 +9,7 @@ import type { Household } from "../../src/core/household";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { PetMemory } from "../../src/app/memory";
 import { mcpHandler } from "../../src/infra/mcp-server";
+import { HouseholdError } from "../../src/core/errors";
 
 function fixture(overrides: Partial<SideworkerDeps> = {}) {
   const store = new SqliteStore(":memory:");
@@ -71,11 +72,15 @@ test("invalid directories, inputs and failed creation leave no worker reservatio
   await expect(f.workers.spawn(parent, { ...task, task: "" })).rejects.toThrow("task");
   expect(f.workers.list("home")).toEqual([]); f.store.close();
   // The VM fails in the background: the spawn itself returned; its parent is told why, and nothing more runs.
-  const broken = fixture({ reload: async () => { throw new Error("VM failed"); } });
+  // Why it failed is Household's own trouble (a host path here): the parent gets a ref, the owner's log the error under it.
+  const broken = fixture({ reload: async () => { throw new Error("VM failed: /Users/someone/.local/state/household/vm.lock"); } });
   await spawned(broken, parent, task);
   expect(new Sideworkers(broken.deps).list("home")).toMatchObject([{ name: "sw-review", closing: true }]);
   expect(broken.workers.expanded(broken.config).houses[0]!.pets).toHaveLength(2);
-  expect(broken.sent).toEqual([{ house: "home", pet: "parent", text: expect.stringContaining("sideworker sw-review did not start: VM failed. Cleanup is pending") }]);
+  expect(broken.sent).toEqual([{ house: "home", pet: "parent", text: expect.stringMatching(/sideworker sw-review did not start: internal error \(ref [0-9a-f]{8}\)[^.]*\. Cleanup is pending/) }]);
+  expect(broken.sent[0]!.text).not.toContain("/Users/");
+  const ref = /\(ref ([0-9a-f]{8})\)/.exec(broken.sent[0]!.text)![1]!;
+  expect(broken.logs).toContainEqual(expect.stringMatching(new RegExp(`^bot home/parent: the start of sideworker sw-review failed \\(ref ${ref}\\): Error: VM failed: /Users/someone/`)));
   broken.store.close();
 });
 
@@ -156,7 +161,8 @@ test("the spawn returns while the VM starts: a second one for the same name is r
 
 test("a failed destination rolls back the worker without dispatching; the card and the parent say why", async () => {
   const shown: string[] = [];
-  const f = fixture({ ensurePlace: async () => { throw new Error("BOT_TOPIC_WRONG_HOME"); },
+  // A refusal (a channel's own words, as a HouseholdError): the card and the parent read it as it is.
+  const f = fixture({ ensurePlace: async () => { throw new HouseholdError("BOT_TOPIC_WRONG_HOME"); },
     announce: async (_worker, text) => { shown.push(text); return { place: "parent-place", ref: "post-1" as never }; },
     rewrite: async (_worker, _notice, text, link) => { shown.push(`${text}${link ? ` [${link}]` : ""}`); } });
   await spawned(f, parent, task);

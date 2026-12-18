@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeWorktree } from "../../src/app/sideworker-workspace";
+import { HouseholdError } from "../../src/core/errors";
 import { tempDir } from "../helpers";
 
 // The script runs in the parent's VM; here it runs on this machine's bash and git, against a throwaway repository.
@@ -68,4 +69,19 @@ test("an untracked working directory exists in the new worktree without copying 
   expect(Bun.spawnSync(["test", "-d", made!.cwd]).exitCode).toBe(0);
   expect(Bun.spawnSync(["test", "-e", join(made!.cwd, "draft.txt")]).exitCode).toBe(1);
   expect(git(made!.cwd, "status", "--porcelain").stdout.toString()).toBe("");
+});
+
+test("git's own output never reaches the bot: known failures in Household's words, anything else as a ref to the log", async () => {
+  const failing = (output: string) => async () => ({ ok: false, output });
+  const leak = "fatal: unable to access 'https://ghp_abcdefghijklmnopqrstuvwxyz0123@github.com/o/r.git/': hook said /Users/someone/x";
+  const reported: string[] = [];
+  const error = await makeWorktree(failing(leak), "/work", "sw-a", (output) => { reported.push(output); return "0123abcd"; }).catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(HouseholdError);
+  expect((error as Error).message).toBe("Could not make a git worktree for the sideworker (git's output is in Household's log, ref 0123abcd): pass worktree: false to work in the shared directory instead.");
+  expect(reported).toEqual([leak]);
+  // No log to put it in: still none of git's words.
+  expect((await makeWorktree(failing(leak), "/work", "sw-a").catch((e: Error) => e.message))).toBe("Could not make a git worktree for the sideworker: pass worktree: false to work in the shared directory instead.");
+  // What Household knows, it says: the branch is taken, the folder is someone else's.
+  await expect(makeWorktree(failing("fatal: 'sideworker/sw-a' is already checked out at '/x'"), "/work", "sw-a")).rejects.toThrow("its branch sideworker/sw-a is checked out in another worktree");
+  await expect(makeWorktree(failing("fatal: '/r/.worktrees/sw-a' already exists"), "/work", "sw-a")).rejects.toThrow(".worktrees/sw-a already exists in the repository");
 });

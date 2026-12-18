@@ -63,3 +63,13 @@ test("a house that install.sh did not put there, or a checkout, is told how to u
   await expect(update({ binary: join(tempDir(), "house"), fetchImpl, log: () => {} })).rejects.toThrow("not installed by install.sh");
   await expect(update({ fetchImpl, log: () => {} })).rejects.toThrow("runs from a checkout");
 });
+
+test("the environment can name where releases are downloaded from; the option wins over it", async () => {
+  const { binary } = installed(["v0.1.0"]);
+  const { fetchImpl, asked } = await release("v9.9.9");
+  expect(await update({ binary, fetchImpl, log: () => {} }, { HOUSEHOLD_DOWNLOADS: "https://mirror.test" })).toEqual({ tag: "v9.9.9", changed: true });
+  expect(asked).toContain(`https://mirror.test/v9.9.9/household-v9.9.9-${platform}.tar.gz`);
+  const again = installed(["v0.1.0"]), served = await release("v9.9.9");
+  await update({ binary: again.binary, fetchImpl: served.fetchImpl, downloads: "https://dl.test", log: () => {} }, { HOUSEHOLD_DOWNLOADS: "https://mirror.test" });
+  expect(served.asked.filter((url) => url.includes("mirror.test"))).toEqual([]);
+});

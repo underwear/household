@@ -1,25 +1,26 @@
 import { deflateSync } from "node:zlib";
 import type { ChannelTool, Place, PostRef } from "../../core/channel";
+import { HouseholdError } from "../../core/errors";
 
 const dataProperty = { type: "string", description: "Complete state string (usually JSON), at most 1024 UTF-8 bytes. Empty clears it." };
 
 /** Keep validation here: MCP schemas describe tools but are not runtime validators. */
 function validate(args: Record<string, unknown>, sending: boolean): Record<string, unknown> {
   const allowed = sending ? ["html", "caption", "chat_data", "public_data", "width", "height"] : ["chat_data", "public_data"];
-  if (Object.keys(args).some(key => !allowed.includes(key))) throw new Error("Unknown widget argument");
+  if (Object.keys(args).some(key => !allowed.includes(key))) throw new HouseholdError("Unknown widget argument");
   for (const key of ["chat_data", "public_data", "caption"]) {
     const value = args[key];
     if (value !== undefined && (typeof value !== "string" || (key === "caption" ? [...value].length : Buffer.byteLength(value)) > 1024))
-      throw new Error(`${key} must be a string of at most 1024 ${key === "caption" ? "characters" : "UTF-8 bytes"}`);
+      throw new HouseholdError(`${key} must be a string of at most 1024 ${key === "caption" ? "characters" : "UTF-8 bytes"}`);
   }
   if (sending) {
     if (typeof args.html !== "string" || !args.html.trim() || Buffer.byteLength(args.html) > 32768 || deflateSync(args.html, { level: 9 }).length > 4096)
-      throw new Error("html must be nonempty, at most 32768 UTF-8 bytes and 4096 bytes compressed with zlib level 9");
+      throw new HouseholdError("html must be nonempty, at most 32768 UTF-8 bytes and 4096 bytes compressed with zlib level 9");
     for (const key of ["width", "height"]) {
       if (args[key] !== undefined && (typeof args[key] !== "number" || !Number.isInteger(args[key]) || args[key] < 0 || args[key] > 600))
-        throw new Error(`${key} must be an integer from 0 to 600`);
+        throw new HouseholdError(`${key} must be an integer from 0 to 600`);
     }
-  } else if (args.chat_data === undefined && args.public_data === undefined) throw new Error("Provide chat_data or public_data");
+  } else if (args.chat_data === undefined && args.public_data === undefined) throw new HouseholdError("Provide chat_data or public_data");
   return args;
 }
 
@@ -37,7 +38,7 @@ export function widgetTools(ops: {
     } },
     async call({ place, signal }, args) {
       validate(args, true);
-      if (typeof args.caption !== "string" || !args.caption.trim()) throw new Error("A nonempty caption is required");
+      if (typeof args.caption !== "string" || !args.caption.trim()) throw new HouseholdError("A nonempty caption is required");
       const post = await ops.send(place, args, signal);
       return { post, text: `Widget: ${args.caption}` };
     },
@@ -47,7 +48,7 @@ export function widgetTools(ops: {
     inputSchema: { type: "object", additionalProperties: false, properties: { chat_data: dataProperty, public_data: dataProperty } },
     async call({ place, target, signal }, args) {
       validate(args, false);
-      if (!target) throw new Error("A widget target is required");
+      if (!target) throw new HouseholdError("A widget target is required");
       await ops.update(place, target, args, signal);
       return { text: "Widget data updated" };
     },

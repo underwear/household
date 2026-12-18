@@ -131,11 +131,11 @@ export function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => voi
       if (!opener || document.activeElement !== opener) focusPage();
     };
   }, []);
-  // On opening, and on every step.
+  // On opening, on every step, and when a step turns safe or not (Cancel or the first field gets it).
   useEffect(() => {
     const root = form.current!;
     firstFocus(root.elements as Iterable<HTMLElement & Control>, root as HTMLElement & Control, matchMedia("(pointer: coarse)").matches, spec.safe).focus();
-  }, [spec.step]);
+  }, [spec.step, spec.safe]);
 
   const confirm = async () => {
     setBusy(true);

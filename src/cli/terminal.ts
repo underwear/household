@@ -10,7 +10,9 @@ export interface Terminal {
 }
 
 const BOLD = "\x1b[1m", DIM = "\x1b[2m", GREEN = "\x1b[32m", YELLOW = "\x1b[33m", RESET = "\x1b[0m";
-const color = process.stdout.isTTY && !process.env.NO_COLOR;
+/** Colors only on a terminal, and not when NO_COLOR asks for none. */
+export const colorOn = (stdout: { isTTY?: boolean } = process.stdout, env: Record<string, string | undefined> = process.env) => Boolean(stdout.isTTY) && !env.NO_COLOR;
+const color = colorOn();
 const paint = (code: string) => (text: string) => (color ? `${code}${text}${RESET}` : text);
 export const bold = paint(BOLD), dim = paint(DIM), green = paint(GREEN), yellow = paint(YELLOW);
 

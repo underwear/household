@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { HouseholdError } from "../../core/errors";
 
 const id = z.string().min(1).max(2048).refine(v => v !== "." && v !== ".." && !/[\/\\\x00-\x1f]/.test(v), "invalid Microsoft resource id");
 const text = z.string().max(2000);
@@ -56,13 +57,19 @@ function continuation(value: string, path: string): URL {
   if (top === null) url.searchParams.set("$top", "20");
   return url;
 }
+/** A bot's page token, checked: one this connector did not give out is refused by name, never with the URL parser's words. */
+function pageUrl(token: string, path: string): URL {
+  try { return continuation(token, path); } catch (error) {
+    throw new HouseholdError(error instanceof Error && error.message.startsWith("Invalid Microsoft page") ? error.message : "Invalid Microsoft page token");
+  }
+}
 export function microsoftRequest(operation: string, input: unknown) {
-  if (!Object.hasOwn(MICROSOFT_OPERATIONS, operation)) throw new Error("Unknown Microsoft operation; call household_connectors_microsoft_operations");
+  if (!Object.hasOwn(MICROSOFT_OPERATIONS, operation)) throw new HouseholdError("Unknown Microsoft operation; call household_connectors_microsoft_operations");
   const spec: Operation = MICROSOFT_OPERATIONS[operation as keyof typeof MICROSOFT_OPERATIONS];
   const parsed = spec.schema.safeParse(input);
-  if (!parsed.success) throw new Error(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+  if (!parsed.success) throw new HouseholdError(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
   const a = parsed.data as any, path = spec.path(a);
-  const url = spec.paged && a.pageToken ? continuation(a.pageToken, path) : new URL(path, "https://graph.microsoft.com");
+  const url = spec.paged && a.pageToken ? pageUrl(a.pageToken, path) : new URL(path, "https://graph.microsoft.com");
   if (!a.pageToken) {
     if (spec.paged) url.searchParams.set("$top", String(a.top));
     for (const [k, v] of Object.entries(spec.query?.(a) ?? {})) url.searchParams.set(k, v);

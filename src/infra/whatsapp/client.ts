@@ -154,21 +154,23 @@ const contact = (c: { id: string; lid?: string; phoneNumber?: string; name?: str
  * The WhatsApp Web version a socket presents. The one Baileys ships with ages: WhatsApp then refuses it (405
  * "Connection Failure"), before any QR, and a linked device stays offline. The current one is asked of WhatsApp
  * (`fetchLatestWaWebVersion`), kept for six hours and asked again after a refusal; Baileys' own when it cannot be.
+ * One is shared by the clients of one factory (`baileysClients`).
  */
 type WaVersion = [number, number, number];
-let knownVersion: { version: WaVersion; at: number } | undefined;
 const VERSION_TTL_MS = 6 * 60 * 60_000;
-export async function waWebVersion(fetchLatest: () => Promise<{ version: WaVersion; isLatest?: boolean }> = () => fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) }), now = Date.now(), fresh = false): Promise<WaVersion | undefined> {
-  if (!fresh && knownVersion && now - knownVersion.at < VERSION_TTL_MS) return knownVersion.version;
-  try {
-    const { version, isLatest } = await fetchLatest();
-    if (isLatest === false || !Array.isArray(version) || version.length !== 3 || !version.every(Number.isSafeInteger)) return knownVersion?.version;
-    knownVersion = { version, at: now };
-    return version;
-  } catch { return knownVersion?.version; }
+export class WaWebVersion {
+  private known: { version: WaVersion; at: number } | undefined;
+  constructor(private readonly fetchLatest: () => Promise<{ version: WaVersion; isLatest?: boolean }> = () => fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) })) {}
+  async current(now = Date.now(), fresh = false): Promise<WaVersion | undefined> {
+    if (!fresh && this.known && now - this.known.at < VERSION_TTL_MS) return this.known.version;
+    try {
+      const { version, isLatest } = await this.fetchLatest();
+      if (isLatest === false || !Array.isArray(version) || version.length !== 3 || !version.every(Number.isSafeInteger)) return this.known?.version;
+      this.known = { version, at: now };
+      return version;
+    } catch { return this.known?.version; }
+  }
 }
-/** Forgets the version kept (tests). */
-export const forgetWaWebVersion = () => { knownVersion = undefined; };
 
 /** Why a socket closed, in words for the log and the admin: the status code WhatsApp gave, named. */
 export function closeReason(code: number | undefined, message?: string): string {
@@ -187,12 +189,15 @@ export function closeReason(code: number | undefined, message?: string): string 
   return `${code ? `${named[code] ?? "closed"} (${code})` : "closed"}${message && !named[code ?? 0] ? `: ${message}` : ""}`;
 }
 
+/** Makes Baileys clients that share one WhatsApp Web version, asked of WhatsApp at most every six hours. */
+export const baileysClients = (versions = new WaWebVersion()): WhatsAppClientFactory => (options) => baileysClient(options, versions);
+
 /**
  * Baileys, as one linked device: the keys and what it sees go to the store; it reconnects on its own (backing off)
  * until WhatsApp logs the device out or `end` is called. It never marks the account online, so the phone keeps
  * its notifications.
  */
-export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, events, log }) => {
+const baileysClient = ({ auth, connection, store, events, log }: WhatsAppClientOptions, versions: WaWebVersion): WhatsAppClient => {
   const { state, saveCreds } = authState(store, auth);
   const logger = silent(log);
   let sock: WASocket | undefined, ended = false, failures = 0, timer: ReturnType<typeof setTimeout> | undefined, codeAsked = false, opened = false;
@@ -293,7 +298,7 @@ export const baileysClient: WhatsAppClientFactory = ({ auth, connection, store, 
   const connect = async () => {
     if (ended) return;
     events.status("connecting");
-    const version = await waWebVersion(undefined, Date.now(), refreshVersion);
+    const version = await versions.current(Date.now(), refreshVersion);
     refreshVersion = false;
     if (ended) return;
     sock = makeWASocket({

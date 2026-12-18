@@ -1,6 +1,7 @@
 import { formatAllowEntry, isAllowed, isWholeInternet, type AllowEntry } from "./network-policy";
 import { houseFeatures, type HouseFeatures } from "./house-features";
 import { block, SCOUTS_TAG, tagFreeJson } from "./tags";
+import type { PostedNotice } from "./channel";
 
 /**
  * What a scout can do: software its install script fetches at the start of every run, skills (a folder of its own),
@@ -231,4 +232,48 @@ export function scoutsBlock(house: { features?: Partial<HouseFeatures>; scouts?:
   const note = "The house's scouts now, from Household: specialists for one task each (skill household-scouts). Call one by name with scout_spawn({scout, task}) when its description and network fit the task; prefer the narrowest that fits. A scout limited to some hosts reaches nothing else unless your human allows more for that run. Every run waits for your human's Run, except one marked routine: true, which your human set to start for you without asking (pass it no secrets). If none fits, propose one with scout_draft (your human reviews and applies it). This replaces any older scouts list; the scouts tool has the same.";
   const lines = (house.scouts ?? []).map(scout => tagFreeJson({ name: scout.name, title: `${scout.emoji ? `${scout.emoji} ` : ""}${scout.title ?? scout.name}`, description: short(scout.description), network: scoutNetworkWords(scout, house.capabilities ?? []), ...(pet !== undefined && routineFor(scout, house.capabilities ?? [], pet) ? { routine: true } : {}) }));
   return block(SCOUTS_TAG, [tagFreeJson({ note, count: lines.length }), ...lines]) + "\n";
+}
+
+export type ScoutStatus = "waiting_approval" | "running" | "waiting_owner" | "done" | "failed" | "cancelled";
+export type ScoutOutcome = "success" | "failed" | "blocked";
+export interface ScoutFile { id: string; type: string; size: number; sha256: string }
+export interface ScoutRun {
+  /** Captured at launch: a helper belongs to one conversation, never every channel of its parent. */
+  channel?: string;
+  originPlace?: string;
+  place?: string;
+  placement?: "same" | "thread";
+  /** A capability's "Test install": a disposable VM with no task, no pet and no thread. */
+  cleanupPending?: boolean; probe?: boolean; id: string; house: string; scout: string; parent: string; task: string; report: "pet" | "owner";
+  status: ScoutStatus; outcome?: ScoutOutcome; createdAt: number; startedAt?: number; endedAt?: number;
+  /** Which run of its scout this is in its house (1, 2, …): its thread is called "General #3". */
+  number?: number;
+  /** When its pet was last reminded that it idles; cleared by its next activity. */
+  remindedAt?: number;
+  infrastructure?: number; networkRequests?: {domain:string;status:string}[]; steps: number; actions: { at: number; tool: string; domain?: string }[];
+  secretRequests: { key: string; status: "pending" | "given" | "refused" }[];
+  files: ScoutFile[]; definition: ScoutRunDefinition; reportText?: string;
+  /** Started by the owner (`house scout run`), not called by a pet: no Run card, its result is the owner's, and its pet hears nothing of it. */
+  byOwner?: boolean;
+  /**
+   * Its owner marked the scout routine for its pet, and it reaches listed hosts only (as of the call): it started with
+   * no Run card, its pet's messages need no Pass, and `scout_finish` closes it. Everything else still asks.
+   */
+  routine?: boolean;
+  /** Why its setup failed (its capabilities' install scripts, its workspace clone), with its log's tail: its VM is gone after. */
+  setupFailure?: string;
+  /** How many characters no one could see its task held: removed before its Run card showed it (and before the scout got it). */
+  taskHidden?: number;
+  /** What it runs on, in words, when its scout set its own agent or resources (the launch card shows it). */
+  runtime?: string;
+  /** The scout it was called by name; absent on earlier runs a pet assembled from capabilities (and on install tests). */
+  blueprint?: string;
+  /** The capabilities as they were when the pet called it: a later edit never changes a run under way. */
+  capabilities: CapabilityDefinition[];
+  /** Registrable domains it reached, and when each was first seen: only counted for its pet, never named. */
+  domains?: Record<string, number>;
+  /** Its launch card in its pet's place, and that card's text: rewritten once its thread is there (a button to it), and when the thread goes. */
+  announcement?: PostedNotice & { text: string };
+  /** Its thread was deleted at its pet's request, with its human's yes (`deleteThread`). */
+  threadDeleted?: boolean;
 }

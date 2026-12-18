@@ -6,6 +6,7 @@ import { SlackError, statusCall } from "./api";
 import { isSlackChat, isSlackOwner } from "./kind";
 import { parseInbound, senderRef, messageRef, timestamp, type SlackPayload } from "./events";
 import { blocks, cut, escapeSlack, pieces, plainHtml, quietMarkdown, slackCommands, statusText } from "./render";
+import { HouseholdError } from "../../core/errors";
 export { SlackBot } from "./bot";
 export { slack, slackPrivate, slackTokenCheck, slackAppTokenCheck, isSlackBotToken, isSlackAppToken } from "./kind";
 
@@ -170,7 +171,7 @@ export class SlackChannel implements Channel {
     return result;
   }
   async editPost(place: Place, ref: PostRef, text: string, choices?: Choices): Promise<void> {
-    if (pieces(text).length > 1) throw new Error("Edited Slack reply is too long; send a new reply");
+    if (pieces(text).length > 1) throw new HouseholdError("Edited Slack reply is too long; send a new reply");
     const body = `*${escapeSlack(place.title)}*\n${quietMarkdown(text)}`;
     await this.update(ref, body, blocks(body, choices));
     if (choices?.length) this.remember(ref, { text: body });
@@ -220,7 +221,7 @@ export class SlackChannel implements Channel {
     const key = this.key("reaction", ts);
     const old = this.state.get(key);
     const name = emoji ? EMOJI[emoji] ?? emoji.replace(/^:|:$/g, "") : undefined;
-    if (name && !/^[a-z0-9_+\-]+$/.test(name)) throw new Error("Unsupported Slack emoji; use a Slack emoji name");
+    if (name && !/^[a-z0-9_+\-]+$/.test(name)) throw new HouseholdError("Unsupported Slack emoji; use a Slack emoji name");
     if (old === name) return;
     if (old) {
       try { await this.bot.api.call("reactions.remove", { channel: this.chat, timestamp: ts, name: old }); }
@@ -278,7 +279,7 @@ export class SlackChannel implements Channel {
     return bytes;
   }
   async sendAttachment(place: Place, attachment: OutgoingAttachment, signal?: AbortSignal): Promise<PostRef> {
-    if (!attachment.bytes.length || attachment.bytes.length > MAX_FILE) throw new Error("Slack files must be between 1 byte and 20 MB");
+    if (!attachment.bytes.length || attachment.bytes.length > MAX_FILE) throw new HouseholdError("Slack files must be between 1 byte and 20 MB");
     const where = await this.where(place);
     const upload = await this.bot.api.call<{ upload_url: string; file_id: string }>("files.getUploadURLExternal", { filename: attachment.name, length: attachment.bytes.length });
     const url = new URL(upload.upload_url);

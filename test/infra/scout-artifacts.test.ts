@@ -4,7 +4,7 @@ import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {ScoutStorage} from "../../src/infra/scout-storage";
 import {ScoutArtifacts} from "../../src/infra/scout-artifacts";
-import type {ScoutRun} from "../../src/app/scouts";
+import type {ScoutRun} from "../../src/core/scouts";
 const run={house:"work",id:"sc-test",parent:"sibling"} as ScoutRun;
 test("artifacts reject a guest symlink in an intermediate host path",async()=>{const root=await mkdtemp(join(tmpdir(),"scout-artifact-"));try{const storage=new ScoutStorage(root),artifacts=new ScoutArtifacts(root,storage,(_,s)=>s),base=storage.runPath(run.house,run.id);await mkdir(join(base,"home"),{recursive:true});await mkdir(join(root,"outside","out"),{recursive:true});await writeFile(join(root,"outside","out","secret"),"HOST_PRIVATE");await symlink(join(root,"outside"),join(base,"home","work"));await expect(artifacts.collect(run)).rejects.toThrow("unavailable");}finally{await rm(root,{recursive:true,force:true});}});
 test("artifacts snapshot bytes and redact text before moderation",async()=>{const root=await mkdtemp(join(tmpdir(),"scout-artifact-"));try{const storage=new ScoutStorage(root),artifacts=new ScoutArtifacts(root,storage,(_,s)=>s.replaceAll("TOKEN","[masked]")),out=join(storage.runPath(run.house,run.id),"home","work","out");await mkdir(out,{recursive:true});await writeFile(join(out,"a.md"),"TOKEN visible");await symlink("/etc/passwd",join(out,"escape"));const files=await artifacts.collect(run);expect(files).toHaveLength(1);expect(files[0]?.type).toBe("text");expect(files[0]).not.toHaveProperty("name");expect((await artifacts.list(run))[0]?.name).toBe("a.md");}finally{await rm(root,{recursive:true,force:true});}});

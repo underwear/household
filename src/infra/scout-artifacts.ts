@@ -2,10 +2,11 @@ import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { runCommand } from './process';
-import type { ScoutFile, ScoutRun } from '../app/scouts';
+import type { ScoutFile, ScoutRun } from '../core/scouts';
 import type { ScoutStorage } from './scout-storage';
 import type { PetInboxFiles } from './pet-inbox';
-import { petVolume } from '../app/pet-plane';
+import { petVolume } from '../core/names';
+import { HouseholdError } from "../core/errors";
 interface Stored extends ScoutFile { name:string }
 /** Snapshot artifacts through no-follow descriptors, before moderation. Never reread guest bytes on Pass. */
 export class ScoutArtifacts {
@@ -63,7 +64,7 @@ print(json.dumps(result))
       let bytes=Buffer.from(file.data,'base64');const type=magic(bytes);
       const decoded=bytes.toString('utf8'),redacted=this.redact(r,decoded);
       if(type==='text')bytes=Buffer.from(redacted);
-      else if(redacted!==decoded)throw new Error('Scout artifact contains a secret; remove it before sharing');
+      else if(redacted!==decoded)throw new HouseholdError('Scout artifact contains a secret; remove it before sharing');
       const sha256=createHash('sha256').update(bytes).digest('hex');
       let record=existing.find(f=>f.name===file.name&&f.sha256===sha256);
       if(!record){record={id:`file-${existing.length+1}`,name:file.name,type,size:bytes.length,sha256};existing.push(record);await writeFile(join(this.directory(r),record.id),bytes,{mode:0o600});}

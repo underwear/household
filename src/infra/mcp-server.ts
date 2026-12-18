@@ -1,4 +1,10 @@
-/** One MCP tool; `call` resolves to its text result. A thrown error goes back to the model as an error result. */
+import { randomBytes } from "node:crypto";
+import { HouseholdError } from "../core/errors";
+
+/**
+ * One MCP tool; `call` resolves to its text result. A thrown `HouseholdError` goes back to the model as an error
+ * result with its message; any other error as "internal error" with a reference, its details only to the log.
+ */
 export interface McpTool<Caller> {
   name: string;
   /** Hide and refuse tools unavailable to this authenticated caller. */
@@ -18,12 +24,22 @@ const rpcError = (id: Id | null, code: number, message: string) => Response.json
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 
+/** A tool's unexpected failure, as the log is told it: `ref` is what the bot was given instead of the error. */
+export interface McpFailure<Caller> { caller: Caller; tool: string; ref: string; error: unknown }
+
+/** A short reference to one failure: the bot is told it, the owner's log has the error under it. */
+export const errorRef = () => randomBytes(4).toString("hex");
+
+/** What the bot is told when a tool fails unexpectedly: nothing of the error itself, which may name host paths or hosts. */
+export const internalErrorText = (ref: string) => `internal error (ref ${ref}): Household could not do this; your human can look this ref up in Household's log`;
+
 /**
  * A minimal MCP server over streamable HTTP: every request is a POST of one JSON-RPC message, answered with
  * plain JSON (no event streams, no sessions). Enough for tools: initialize, tools/list, tools/call, ping.
- * `Caller` is who is asking, as established by the transport in front of it.
+ * `Caller` is who is asking, as established by the transport in front of it. `failed` hears every unexpected tool
+ * failure, to log it under the ref the bot got (redacting secrets first).
  */
-export function mcpHandler<Caller>(server: { name: string; version: string }, tools: McpTool<Caller>[]) {
+export function mcpHandler<Caller>(server: { name: string; version: string }, tools: McpTool<Caller>[], failed: (failure: McpFailure<Caller>) => void = () => {}) {
   return async (caller: Caller, request: Request): Promise<Response> => {
     // GET would open a server-to-client stream; clients carry on without one.
     if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
@@ -62,7 +78,14 @@ export function mcpHandler<Caller>(server: { name: string; version: string }, to
           const text = await tool.call(caller, args, request.signal);
           return rpcResult(id, { content: [{ type: "text", text }] });
         } catch (error) {
-          return rpcResult(id, { content: [{ type: "text", text: (error as Error).message }], isError: true });
+          // A bot is untrusted: only a failure meant for it says what went wrong.
+          if (error instanceof HouseholdError) return rpcResult(id, { content: [{ type: "text", text: error.message }], isError: true });
+          const ref = errorRef();
+          try { failed({ caller, tool: tool.name, ref, error }); } catch {
+            // The bot's answer does not depend on the log; the failure still leaves a trace in the service's own output.
+            try { process.stderr.write(`household: tool ${tool.name} failed (ref ${ref}); its log entry could not be written\n`); } catch { /* nowhere left */ }
+          }
+          return rpcResult(id, { content: [{ type: "text", text: internalErrorText(ref) }], isError: true });
         }
       }
       default:

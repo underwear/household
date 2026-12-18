@@ -39,8 +39,7 @@ web (own package) ──► /api of the daemon; types from src/
 - **infra**: IO behind narrow interfaces: config file (`config-store.ts`, `config-schema.ts`), SQLite
   (`sqlite-schema.ts`, `sqlite-store.ts`, other `*-store.ts`), the gateway (`proxy-server.ts`, `mitm-server.ts`,
   `relay-server.ts`), the microVM runtime, provider clients (`google/`, `slack/`, `microsoft/`, `mail/`,
-  `whatsapp/`), inbox pollers, the web and control servers, the event log. It does not import `app` (known debt:
-  `infra/scout-artifacts.ts`).
+  `whatsapp/`), inbox pollers, the web and control servers, the event log. It does not import `app`.
 - **agent-adapters / channel-adapters**: one folder per harness or messenger, implementing a core contract.
   They do their own IO towards their service and may use npm packages for it, but of the repository they import
   only `core`. Only the registries (`app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`)

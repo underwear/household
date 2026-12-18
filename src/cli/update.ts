@@ -31,7 +31,7 @@ export interface UpdateOptions {
  * SHA256SUMS, unpacked into `<home>/releases/<tag>`, and `<home>/current` moved to it in one rename; the release
  * before stays, to go back to. A running daemon goes on with its files until it is restarted.
  */
-export async function update(options: UpdateOptions = {}): Promise<{ tag: string; changed: boolean }> {
+export async function update(options: UpdateOptions = {}, env: Record<string, string | undefined> = process.env): Promise<{ tag: string; changed: boolean }> {
   const log = options.log ?? console.log;
   const fetchImpl = options.fetchImpl ?? fetch;
   const binary = options.binary ?? (COMPILED ? process.execPath : undefined);
@@ -48,7 +48,7 @@ export async function update(options: UpdateOptions = {}): Promise<{ tag: string
   }
   const platform = releasePlatform();
   const archive = `household-${tag}-${platform}.tar.gz`;
-  const downloads = options.downloads ?? process.env.HOUSEHOLD_DOWNLOADS ?? `https://github.com/${REPO}/releases/download`;
+  const downloads = options.downloads ?? env.HOUSEHOLD_DOWNLOADS ?? `https://github.com/${REPO}/releases/download`;
   log(`Household ${tag} for ${platform}`);
   const [bytes, sums] = await Promise.all([download(fetchImpl, `${downloads}/${tag}/${archive}`), download(fetchImpl, `${downloads}/${tag}/SHA256SUMS`)]);
   const expected = new TextDecoder().decode(sums).split("\n").find((line) => line.endsWith(`  ${archive}`) || line.endsWith(` ${archive}`))?.split(/\s+/)[0];

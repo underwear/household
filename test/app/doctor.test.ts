@@ -62,7 +62,7 @@ test("each problem is said in plain words: no docker or openssl, a config others
     "python3: required for house skills, pet instructions and inbox files",
     "openssl: not found; Household makes its certificates with it, install it",
     `config: others can read it (mode 644), and it holds keys and bot tokens; chmod 600 ${paths.configFile}`,
-    "bot of house work, channel Telegram Bot DM (threaded): Telegram did not accept the token (getMe: 401 Unauthorized)",
+    "bot of house work, channel Telegram Bot DM (threaded): Telegram did not accept the token (Telegram getMe failed (401): Unauthorized)",
   ]);
   expect(JSON.stringify(findings)).not.toContain("wrong"); // never the token
   expect(JSON.stringify(findings)).not.toContain("doctor-test"); // nor the key
@@ -96,7 +96,7 @@ test("a Telegram that does not answer is unreachable, not a refusal", async () =
   await house(config);
   const nowhere = await doctor({ paths, config, agents: knownAgents(), run: healthy, telegramApi: "http://127.0.0.1:1" });
   expect(nowhere.filter((finding) => finding.text.startsWith("bot"))).toEqual([
-    { ok: false, text: "bot of house work, channel Telegram Bot DM (threaded): Telegram unreachable (getMe: unreachable)" },
+    { ok: false, text: "bot of house work, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: unreachable)" },
   ]);
 });
 

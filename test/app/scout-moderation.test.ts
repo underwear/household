@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Scouts } from "../../src/app/scouts";
-import type { ScoutDeps, ScoutFile, ScoutRun } from "../../src/app/scouts";
+import type { ScoutDeps } from "../../src/app/scouts";
+import type { ScoutFile, ScoutRun } from "../../src/core/scouts";
 import { scoutDefinitionSchema } from "../../src/infra/config-schema";
 
 const definition = { ...scoutDefinitionSchema.parse({ name: "browser", title: "Browser", description: "Test" }), agent: "codex-app-server", key: "codex", resources: { cpus: 1, memoryMiB: 1024 } };

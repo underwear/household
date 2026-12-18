@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Scouts } from "../../src/app/scouts";
-import type { ScoutDeps, ScoutRun } from "../../src/app/scouts";
+import type { ScoutDeps } from "../../src/app/scouts";
+import type { ScoutRun } from "../../src/core/scouts";
 import { scoutDefinitionSchema } from "../../src/infra/config-schema";
 const definition = { ...scoutDefinitionSchema.parse({ name: "expert", description: "Test" }), agent: "codex-app-server", key: "codex", resources: { cpus: 1, memoryMiB: 1024 } };
 function fixture() {

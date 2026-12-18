@@ -1,13 +1,24 @@
 import { WebClient, LogLevel } from "@slack/web-api";
 import { RateLimited, StatusGone } from "../../core/channel";
+import { HouseholdError } from "../../core/errors";
 
 export interface SlackApi {
   call<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T>;
 }
 
-/** Do not retain SDK errors: request objects can contain Authorization and message bodies. */
-export class SlackError extends Error {
-  constructor(readonly code: string) { super(`Slack: ${code}`); }
+/** What a bot can do about Slack's commonest refusals. */
+const SLACK_HINTS: Record<string, string> = {
+  not_in_channel: "the bot is not a member of this channel; ask your human to invite it",
+  is_archived: "the channel is archived; ask your human to unarchive it or use another channel",
+  channel_not_found: "the channel does not exist or the bot cannot see it",
+};
+
+/**
+ * Do not retain SDK errors: request objects can contain Authorization and message bodies. Only Slack's error code
+ * stays (checked to be one: `safeSlackError`), and it is for the bot whose call it refused.
+ */
+export class SlackError extends HouseholdError {
+  constructor(readonly code: string) { super(`Slack refused the call: ${code}${SLACK_HINTS[code] ? ` (${SLACK_HINTS[code]})` : ""}`); }
 }
 export function safeSlackError(error: unknown): Error {
   const e = error as { code?: string; retryAfter?: number; data?: { error?: string } };

@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Server } from "bun";
 import type { Channel, Choices, InboundMessage, MessageRef, Place, PostRef, SenderRef } from "../../core/channel";
 import { HTTP_WAIT_MAX_S, isHttpSlug } from "./kind";
+import { HouseholdError } from "../../core/errors";
 
 export { http, httpEndpoint, httpTokenCheck, isHttpSlug, isHttpToken, HTTP_TOKEN_MIN, HTTP_WAIT_MAX_S } from "./kind";
 
@@ -262,16 +263,16 @@ export class HttpChannel implements Channel {
 
   async post(_place: Place, text: string, choices?: Choices): Promise<PostRef[]> {
     // Buttons nobody can press would wait for a press forever: the bot learns, and asks in words.
-    if (choices?.length) throw new Error("an HTTP endpoint shows no buttons: ask in words, or send them in another channel");
+    if (choices?.length) throw new HouseholdError("an HTTP endpoint shows no buttons: ask in words, or send them in another channel");
     const waiter = this.waiter;
-    if (!waiter?.signal || waiter.signal.aborted) throw new Error("no request waits on this HTTP endpoint now: this reply reached nobody (send it in another channel if it matters)");
+    if (!waiter?.signal || waiter.signal.aborted) throw new HouseholdError("no request waits on this HTTP endpoint now: this reply reached nobody (send it in another channel if it matters)");
     waiter.texts.push(text);
     return [this.ref()];
   }
 
   /** Household's words go into the answer of a request waiting; a card's choices cannot be shown, so it fails. */
   async notice(_place: Place, text: string, choices?: Choices, format?: "plain" | "html"): Promise<PostRef[]> {
-    if (choices?.length) throw new Error("an HTTP endpoint shows no choices");
+    if (choices?.length) throw new HouseholdError("an HTTP endpoint shows no choices");
     this.waiter?.texts.push(format === "html" ? plainText(text) : text);
     return [this.ref()];
   }

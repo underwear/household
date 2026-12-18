@@ -14,7 +14,7 @@ function fixture() {
   let fail = false;
   const service = new Previews({ house: () => house, ready: async () => true,
     clock: { now: () => now, after: (ms, fn) => { timers.set(fn, now + ms); return () => { timers.delete(fn); }; } },
-    open: async () => { if (fail) throw new Error("port refused"); opened++; return { url: "http://127.0.0.1:43210", close: async () => { closed++; } }; },
+    open: async () => { if (fail) throw new Error("port refused by /Users/someone/.local/state/household/msb"); opened++; return { url: "http://127.0.0.1:43210", close: async () => { closed++; } }; },
     choose: async (_, card, signal) => new Promise(resolve => { cards.push({ card, answer: resolve }); signal.addEventListener("abort", () => resolve(undefined)); }),
     notify: (_, text) => { notices.push(text); }, log: (_, text) => { logs.push(text); },
   });
@@ -39,6 +39,12 @@ describe("HTTP previews", () => {
     f.service.request(caller, input); await f.advance(PREVIEW_WAIT_MS); expect(f.service.list(caller)).toEqual([]);
     f.service.request(caller, input); f.fail(); const result = await f.decide(0, 2); expect(result.text).toContain("could not be opened");
     expect(f.opened).toBe(0); expect(f.service.list(caller)).toEqual([]); await f.service.stop();
+    // Household's own failure: the card and the bot get a ref, the owner's log the error under it.
+    const ref = /\(ref ([0-9a-f]{8})\)/.exec(result.text!)![1]!;
+    expect(result.text).not.toContain("/Users/");
+    expect(f.notices.at(-1)).toContain(`opening failed: internal error (ref ${ref})`);
+    expect(f.notices.join("\n")).not.toContain("/Users/");
+    expect(f.logs).toContainEqual(expect.stringMatching(new RegExp(`^bot work/pet: preview .+ failed \\(ref ${ref}\\): Error: port refused by /Users/someone/`)));
   });
   test("disabled feature and cross-pet closure refused; settings changes cancel", async () => {
     const f = fixture(); f.house.features = { preview: false };

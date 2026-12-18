@@ -5,6 +5,8 @@ import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
 import type { OwnerCard } from "./chat";
 import { cardText, html } from "../core/card";
+import { HouseholdError } from "../core/errors";
+import { botErrors, failureLog, type BotErrors } from "./bot-errors";
 
 export const PREVIEW_TTL_MS = 15 * 60_000;
 export const PREVIEW_WAIT_MS = 5 * 60_000;
@@ -22,11 +24,13 @@ export interface PreviewDeps {
   choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal): Promise<Decision | undefined>;
   notify(caller: PetIdentity, text: string): void;
   log(caller: PetIdentity, text: string): void;
+  /** What the bot (and the card) may say of a preview that could not open (app/bot-errors.ts); the owner's log has the rest. */
+  botErrors?: BotErrors;
   clock?: Clock;
 }
 const same = (a: PetIdentity, b: PetIdentity) => a.house === b.house && a.pet === b.pet;
 function text(value: unknown, name: string, max: number) {
-  if (typeof value !== "string" || !value.trim() || value.length > max || /[\p{Cc}\p{Cf}]/u.test(value)) throw new Error(`${name} must be 1–${max} characters without control characters`);
+  if (typeof value !== "string" || !value.trim() || value.length > max || /[\p{Cc}\p{Cf}]/u.test(value)) throw new HouseholdError(`${name} must be 1–${max} characters without control characters`);
   return value.trim();
 }
 /** Ephemeral owner-approved routes. Nothing is persisted or restored after daemon restart. */
@@ -35,20 +39,24 @@ export class Previews {
   private tasks = new Set<Promise<unknown>>();
   private stopped = false;
   private clock: Clock;
-  constructor(private deps: PreviewDeps) { this.clock = deps.clock ?? CLOCK; }
+  private botErrors: BotErrors;
+  constructor(private deps: PreviewDeps) {
+    this.clock = deps.clock ?? CLOCK;
+    this.botErrors = deps.botErrors ?? botErrors(failureLog((text, failure) => deps.log({ house: failure.house, pet: failure.pet }, text)));
+  }
   list(caller: PetIdentity): PreviewView[] { return [...this.entries.values()].filter(e => !e.done && same(e.view, caller)).map(e => ({ ...e.view })); }
   private allowed(caller: PetIdentity) {
     const house = this.deps.house(caller.house);
     return !!house && houseFeatures(house).preview && house.pets.some(p => p.name === caller.pet && p.enabled !== false);
   }
   request(caller: PetIdentity, args: Record<string, unknown>) {
-    if (this.stopped || !this.allowed(caller)) throw new Error("HTTP previews are disabled for this workspace or bot. Ask your owner to enable them in workspace settings.");
-    if (typeof args.port !== "number" || !Number.isInteger(args.port) || args.port < 1 || args.port > 65535) throw new Error("port must be an integer from 1 to 65535 in your own VM");
+    if (this.stopped || !this.allowed(caller)) throw new HouseholdError("HTTP previews are disabled for this workspace or bot. Ask your owner to enable them in workspace settings.");
+    if (typeof args.port !== "number" || !Number.isInteger(args.port) || args.port < 1 || args.port > 65535) throw new HouseholdError("port must be an integer from 1 to 65535 in your own VM");
     const title = text(args.title, "title", 100), reason = text(args.reason, "reason", 600);
     const existing = [...this.entries.values()].find(e => same(e.view, caller) && e.view.port === args.port);
-    if (existing?.done) throw new Error("This preview is closing; retry once it has closed.");
+    if (existing?.done) throw new HouseholdError("This preview is closing; retry once it has closed.");
     if (existing) return { ...existing.view };
-    if (this.list(caller).length >= 8) throw new Error("Close a preview before requesting another (8 per bot maximum).");
+    if (this.list(caller).length >= 8) throw new HouseholdError("Close a preview before requesting another (8 per bot maximum).");
     const entry: Entry = { view: { ...caller, id: crypto.randomUUID(), port: args.port, title, status: "pending", requested_at: new Date(this.clock.now()).toISOString() }, reason, controller: new AbortController(), cancelTimer: () => {}, done: false };
     this.entries.set(entry.view.id, entry);
     entry.cancelTimer = this.clock.after(PREVIEW_WAIT_MS, () => { this.track(this.finish(entry, "approval timed out")); });
@@ -97,11 +105,11 @@ export class Previews {
     entry.view.status = "opening";
     this.deps.log(entry.view, `approved ${entry.view.id} port ${entry.view.port}`);
     try {
-      if (!this.allowed(entry.view) || this.stopped || !await this.deps.ready(entry.view)) throw new Error("The VM is not running or previews are disabled");
-      if (entry.done) throw new Error("Request closed");
+      if (!this.allowed(entry.view) || this.stopped || !await this.deps.ready(entry.view)) throw new HouseholdError("The VM is not running or previews are disabled");
+      if (entry.done) throw new HouseholdError("Request closed");
       // Use the exact owner settings shown in the approval card. A config change cancels pending requests.
       const listener = await this.deps.open(entry.view, entry.view.port, settings, entry.controller.signal);
-      if (entry.done || this.stopped || !this.allowed(entry.view)) { await listener.close(); throw new Error("Request closed"); }
+      if (entry.done || this.stopped || !this.allowed(entry.view)) { await listener.close(); throw new HouseholdError("Request closed"); }
       entry.listener = listener;
       entry.view.status = "active";
       entry.view.url = listener.url;
@@ -111,7 +119,7 @@ export class Previews {
       this.deps.notify(entry.view, `Preview opened: ${JSON.stringify(entry.view)}`);
       return { state: "done", text: `<b>Open for 15 minutes:</b> <a href="${html(listener.url)}">${html(listener.url)}</a>` };
     } catch (error) {
-      const message = (error as Error).message;
+      const message = this.botErrors.text(error, { house: entry.view.house, pet: entry.view.pet, what: `preview ${entry.view.id} (port ${entry.view.port})` });
       if (!entry.done) await this.finish(entry, `opening failed: ${message}`, false, false);
       return { state: "done", text: `<b>Preview could not be opened.</b>\n\n${html(message)}` };
     }
@@ -135,7 +143,7 @@ export class Previews {
   }
   async close(caller: PetIdentity, id: string) {
     const entry = this.entries.get(id);
-    if (!entry || !same(entry.view, caller)) throw new Error("Unknown preview for this bot");
+    if (!entry || !same(entry.view, caller)) throw new HouseholdError("Unknown preview for this bot");
     await this.finish(entry, "closed manually");
   }
   async closePet(caller: PetIdentity, reason = "VM stopped") {
@@ -158,6 +166,6 @@ export function previewTools(previews: Previews): McpTool<PetIdentity>[] {
   return [
     { name: "preview_open", description: "Request owner approval for an HTTP/WebSocket preview of a port in your own VM, for up to 15 minutes. Returns pending; Household sends the result internally. Does not extend an existing preview. See skill household-preview.", inputSchema: { type: "object", properties: { port: { type: "integer", minimum: 1, maximum: 65535 }, title: { type: "string" }, reason: { type: "string" } }, required: ["port", "title", "reason"], additionalProperties: false }, call: async (caller, args) => JSON.stringify(previews.request(caller, args)) },
     { name: "preview_list", description: "List your pending and active HTTP previews, URLs and deadlines.", inputSchema: { type: "object", additionalProperties: false }, call: async caller => JSON.stringify(previews.list(caller)) },
-    { name: "preview_close", description: "Close your preview (including active connections), or cancel its pending approval. The app keeps running.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false }, call: async (caller, args) => { if (typeof args.id !== "string") throw new Error("id is required"); await previews.close(caller, args.id); return JSON.stringify({ status: "closed" }); } },
+    { name: "preview_close", description: "Close your preview (including active connections), or cancel its pending approval. The app keeps running.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false }, call: async (caller, args) => { if (typeof args.id !== "string") throw new HouseholdError("id is required"); await previews.close(caller, args.id); return JSON.stringify({ status: "closed" }); } },
   ];
 }

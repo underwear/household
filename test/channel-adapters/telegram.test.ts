@@ -1,6 +1,7 @@
+import { HouseholdError } from "../../src/core/errors";
 import { afterEach, expect, test, spyOn } from "bun:test";
 import { TelegramBot, TelegramChannel, type TelegramBotOptions } from "../../src/channel-adapters/telegram";
-import { TelegramError } from "../../src/channel-adapters/telegram/bot-api";
+import { BotApi, TelegramError } from "../../src/channel-adapters/telegram/bot-api";
 import { splitText } from "../../src/channel-adapters/telegram/split";
 import { renderStatus } from "../../src/channel-adapters/telegram/status";
 import type { Update } from "../../src/channel-adapters/telegram/updates";
@@ -152,7 +153,7 @@ test("polling outlives 409 and other failures, with one log line per kind; a fai
   });
   await waitFor(() => taken.length === 1);
   expect(lines.filter((line) => line.includes("409"))).toEqual([
-    "ERROR telegram house work: polling failed (getUpdates: 409 Conflict: terminated by other getUpdates request), another client polls this bot; retrying",
+    "ERROR telegram house work: polling failed (Telegram getUpdates failed (409): Conflict: terminated by other getUpdates request), another client polls this bot; retrying",
   ]);
   expect(lines.filter((line) => line.includes("502"))).toHaveLength(1);
   expect(lines).toContain("telegram house work: polling again");
@@ -282,7 +283,7 @@ test("a refused rename is logged once and the thread keeps its name; 429 is wait
   await channel.retitle({ ...sibling, title: "🦉 Sibling" });
   expect(api.sent("editForumTopic")).toHaveLength(1);
   expect(lines.filter((line) => line.startsWith("ERROR"))).toEqual([
-    "ERROR telegram house work: thread for c1 not renamed (editForumTopic: 400 Bad Request: not enough rights to manage topics); it keeps its name",
+    "ERROR telegram house work: thread for c1 not renamed (Telegram editForumTopic failed (400): Bad Request: not enough rights to manage topics); it keeps its name",
   ]);
   await channel.post({ ...sibling, title: "🦉 Sibling" }, "two");
   expect(api.sent("createForumTopic")).toHaveLength(1); // never a new thread for it
@@ -391,7 +392,14 @@ test("a 429 in the middle of a long post is waited out, so the pieces before it 
   expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
   expect(api.sent("sendMessage").map((params) => String(params.text).slice(0, 3))).toEqual(["war", "aaa", "aaa", "bbb"]);
   api.fail("sendMessage", 400, "Bad Request: chat not found");
-  await expect(channel.post(sibling, "x")).rejects.toThrow("sendMessage: 400 Bad Request: chat not found");
+  await expect(channel.post(sibling, "x")).rejects.toThrow("Telegram sendMessage failed (400): Bad Request: chat not found");
+  // Telegram's words reach the bot that sent the reply (a HouseholdError), cleaned: one line, short, no credential shapes.
+  api.fail("sendMessage", 400, `Bad Request: can't parse entities:\nunsupported start tag "x" at https://evil.example/?token=abc ${"y".repeat(400)}`);
+  const refused = await channel.post(sibling, "x").catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(HouseholdError);
+  expect((refused as Error).message).toStartWith(`Telegram sendMessage failed (400): Bad Request: can't parse entities: unsupported start tag "x" at https://evil.example/?[redacted] yyy`);
+  expect((refused as Error).message).not.toContain("\n");
+  expect((refused as Error).message.length).toBeLessThanOrEqual("Telegram sendMessage failed (400): ".length + 300);
 });
 
 test("edits (each version its own ref), forwards, non-text content, the bot's own service messages and /start", async () => {
@@ -558,27 +566,47 @@ test("a file is downloaded with the bot's token, which no failure shows; one ove
   expect(api.calls.length).toBe(calls);
   api.fail("getFile", 400, "Bad Request: file is too big");
   await expect(channel.download(photo, signal)).rejects.toBeInstanceOf(DownloadRefused);
-  await expect(channel.download({ ...photo, file: "unknown" as FileRef }, signal)).rejects.toThrow(new DownloadRefused("Telegram refused (getFile: 400 Bad Request: invalid file_id)"));
+  await expect(channel.download({ ...photo, file: "unknown" as FileRef }, signal)).rejects.toThrow(new DownloadRefused("Telegram getFile failed (400): Bad Request: invalid file_id"));
   // Telegram's own trouble passes: tried again by Household, not refused here.
   api.fail("file", 502, "Bad Gateway");
   const passing = await channel.download(photo, signal).catch((error) => error);
   expect(passing).not.toBeInstanceOf(DownloadRefused);
-  expect(passing.message).toBe("file: 502 refused");
+  expect(passing.message).toBe("Telegram file failed (502): refused");
   api.fail("getFile", 429, "Too Many Requests", 1, 1);
   expect(await channel.download(photo, signal).catch((error) => error)).not.toBeInstanceOf(DownloadRefused);
   const unreachable = setup({ apiBase: "http://127.0.0.1:1" }).open();
   const error = await unreachable.download(photo, signal).catch((failure) => failure);
-  expect(error.message).toBe("getFile: unreachable");
+  expect(error.message).toBe("Telegram getFile failed: unreachable");
   expect(error.message.includes(TOKEN)).toBe(false);
 });
 
 test("a failed call says which method and why, and never shows the token", async () => {
   const { lines, open, listen } = setup({ apiBase: "http://127.0.0.1:1" });
   const channel = listen(open());
-  await expect(channel.post(sibling, "x")).rejects.toThrow("createForumTopic: unreachable");
+  await expect(channel.post(sibling, "x")).rejects.toThrow("Telegram createForumTopic failed: unreachable");
   await waitFor(() => lines.length > 0);
-  expect(lines[0]).toBe("ERROR telegram house work: polling failed (getUpdates: unreachable); retrying");
+  expect(lines[0]).toBe("ERROR telegram house work: polling failed (Telegram getUpdates failed: unreachable); retrying");
   expect(lines.some((line) => line.includes(TOKEN))).toBe(false);
+});
+
+test("a failure's envelope is checked field by field, and its description loses the bot's token in any form", async () => {
+  const token = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", secret = token.slice(token.indexOf(":") + 1);
+  let body: unknown = {};
+  const server = Bun.serve({ port: 0, fetch: () => Response.json(body, { status: 400 }) });
+  try {
+    const api = new BotApi(token, `http://127.0.0.1:${server.port}`);
+    const fail = (answer: unknown): Promise<TelegramError> => { body = answer; return api.call("sendMessage", {}).then(() => { throw new Error("it did not fail"); }, (error: unknown) => error as TelegramError); };
+    // A code that is no integer is not Telegram's: the HTTP status stands for it. A retry_after that is no number is none.
+    const odd = await fail({ ok: false, error_code: "429; drop table", description: "Too Many Requests", parameters: { retry_after: "soon" } });
+    expect(odd).toBeInstanceOf(HouseholdError);
+    expect([odd.code, odd.retryAfter, odd.message]).toEqual([400, undefined, "Telegram sendMessage failed (400): Too Many Requests"]);
+    expect((await fail({ ok: false, error_code: 403.5, description: 42 })).message).toBe("Telegram sendMessage failed (400): unreadable answer");
+    expect((await fail(null)).message).toBe("Telegram sendMessage failed (400): unreadable answer");
+    // The token, as is, URL-encoded, in base64, or its secret half alone: never in what a bot or the log reads.
+    const echoed = await fail({ ok: false, error_code: 400, description: `bad ${token} ${encodeURIComponent(token)} ${btoa(token)} ${secret}`, parameters: { retry_after: 3 } });
+    expect([echoed.code, echoed.retryAfter]).toEqual([400, 3]);
+    expect(echoed.message).toBe("Telegram sendMessage failed (400): bad [redacted] [redacted] [redacted] [redacted]");
+  } finally { server.stop(true); }
 });
 
 test("splitting prefers line breaks, then spaces, and keeps surrogate pairs whole", () => {
@@ -1155,7 +1183,7 @@ test("a topic Telegram refused outright (chat not found: Start not pressed yet) 
   api.fail("createForumTopic", 400, "Bad Request: chat not found");
   const now = Date.now();
   await expect(open().ensurePlace(sibling)).rejects.toThrow("chat not found");
-  await expect(open().ensurePlace(sibling)).rejects.toThrow(/blocked for \d+s more \(createForumTopic: 400 Bad Request: chat not found\)/);
+  await expect(open().ensurePlace(sibling)).rejects.toThrow(/blocked for \d+s more \(Telegram createForumTopic failed \(400\): Bad Request: chat not found\)/);
   expect(api.sent("createForumTopic")).toHaveLength(1);
   const clock = spyOn(Date, "now").mockReturnValue(now + 61_000);
   try {
