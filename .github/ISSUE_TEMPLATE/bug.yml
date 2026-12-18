@@ -1,0 +1,72 @@
+name: Bug report
+description: Something in Household does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Good reports let someone else reproduce the problem without asking you anything.
+        Remove tokens, keys, chat and user ids, host names and personal data from everything you paste.
+        Don't report vulnerabilities in public issues. Use GitHub's private vulnerability reporting (Security tab → Report a vulnerability).
+        Agents: end the report with `> AGENT GENERATED`.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: "Two or three sentences: what you did, what happened, what you expected."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Household version
+      description: The output of `house --version`, or the version in the web admin's sidebar.
+      placeholder: household 0.0.0
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      description: OS and version, and the machine (Apple silicon Mac, Linux with KVM, a VPS).
+      placeholder: macOS 15 on Apple silicon
+    validations:
+      required: true
+  - type: input
+    id: harness-messenger
+    attributes:
+      label: Harness and messenger involved
+      description: The bot's harness (and model, if it matters) and the channel kind or connector, if any.
+      placeholder: Codex, Telegram
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered and minimal. Exact commands, messages and settings; prefer `house` commands over clicks where both work.
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected and actual
+      description: What you expected, then what happened. Paste the exact output, with tokens, keys, ids and other sensitive values replaced by placeholders.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: |
+        `house doctor` output, and the relevant lines of `house logs --problems` (or `house logs --bot <bot>`). The log file
+        itself is `events.jsonl` in Household's state directory (`~/.local/state/household` unless `HOUSEHOLD_STATE_DIR`
+        says otherwise). If Household runs as a service, its own output too (for example `journalctl --user -u household`).
+      render: text
+  - type: textarea
+    id: ruled-out
+    attributes:
+      label: What you ruled out
+      description: Optional. Duplicates checked, versions tried, workarounds that did or did not help.

@@ -1,0 +1,49 @@
+# Household: rules for contributors and coding agents
+
+CI runs the typecheck and the tests; follow what their failures say. This file holds only what they cannot check.
+Setup and commands: [CONTRIBUTING.md](CONTRIBUTING.md). How the system fits together:
+[contributing/architecture.md](contributing/architecture.md).
+
+## Layers
+
+New production code under `src/` and `web/` follows these rules; tests and `scripts/` are exempt (a test may import an adapter directly). Known exceptions are listed as debt: don't add more, and don't copy them.
+
+- `src/core`: domain types, schemas and pure logic. No IO (files, processes, sockets, network, YAML, SQLite). It may import only pure packages (`zod`, `tldts`, `node:url`).
+- `src/infra`: IO behind small interfaces. Never imports `app`, `cli` or the adapters. Debt: `infra/scout-artifacts.ts` imports from `app`.
+- `src/agent-adapters/<harness>` and `src/channel-adapters/<messenger>` implement `AgentAdapter` (`core/agent.ts`) and `Channel` (`core/channel.ts`). Of the repository they import only `src/core` (npm packages for their own service are fine).
+- Only the registries import adapters: `app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`. Vendor names belong at these seams. Debt: `cli/main.ts`, `cli/onboard.ts`, `app/keys.ts`, `app/subscription-keys.ts`, `app/doctor.ts`, `app/daemon.ts`, `app/web-routes.ts`, `app/codex-login.ts`, `app/claude-signins.ts`, `app/codex-auth-backup.ts`, `app/onboarding.ts`.
+- `src/app`: services and wiring; `app/daemon.ts` is the composition root. `src/cli` stays thin.
+- `web/` is its own package. It talks to the daemon only over `/api`; from `src/` it imports response types (`import type`) and IO-free helpers from `src/core`.
+- No module-level singletons or mutable module state: pass collaborators through constructors and parameters. Debt includes `infra/whatsapp/client.ts` (`knownVersion`), `agent-adapters/codex-app-server/host-auth.ts` (`refreshing`) and `web/api.ts` (`onSignedOut`).
+- Parse and validate at boundaries (household.yaml, API bodies, MCP arguments, provider and messenger responses, anything read from a VM), then pass typed values inside. Expected, user-facing failures are `HouseholdError`.
+
+## Harnesses and messengers
+
+- A fix must hold for every harness. Never solve a cross-harness problem with one harness's setting, flag or file; find the structural fix (what Household mounts, writes or routes). Harness specifics belong only in what the adapter declares.
+- The same for messengers: core and app speak `Channel`, `Place` and `Choices`; one messenger's API stays in its adapter.
+
+## Security invariants
+
+- The bot inside its VM is untrusted: assume anything it reads can talk it into anything. Protection is what the host enforces, never what its instructions say.
+- Three separate checks; keep them separate. The **proxy** decides where a bot's traffic may go (its workspace's policy). The **relay** authenticates the caller by its per-bot token and replaces any identity headers. **Tools** authorize against that identity: never take the calling workspace or bot from arguments, and resolve any named target (`house_send`'s `to`) inside the caller's workspace.
+- Secrets never enter a bot's or sideworker's VM: it gets placeholders, the gateway substitutes values on the secret's hosts. No env passthrough or free-form env settings (a base-URL or key variable would bypass the swap); harness options are a declared list (`AgentAdapter.settings`). The deliberate exceptions are scouts': capability keys with `via: "vm"` and secrets the owner approves for one run go into that disposable VM. Do not "fix" them and do not widen them.
+- Secrets and tokens (keys, secret values, bot and session tokens, sign-in codes) never go into logs or error messages. The event log writes what it is given verbatim: redact before you log.
+- What reaches outside or the host follows owner decisions made on owner cards a bot cannot forge: connector writes per the connection's policy (`app/connector-writes.ts`), network grants (a permanent grant of a name reaches public addresses only; a temporary local-network grant is pinned to the approved addresses; only a local IP literal can be allowed for good, as an exact allowlist entry), host folder mounts, previews, secrets. Never add a path around them.
+- `trust` describes the sender, not the content. An owner's forward keeps `trust: owner` but carries `relayed`: check both before treating text as an owner's instruction. `guest` and `automation` never command.
+
+## Product rules
+
+- Parity: an end-user feature works in the web admin, the `house` CLI, bot tools (MCP) where a bot needs it, and `docs/`. Implement it once as an app `/api` route; the web and the CLI (`cli/commands.ts`, over the control socket) both call it. Don't duplicate logic in the CLI.
+- Users see "workspace", "bot", "harness"; code says house, pet, agent (`cli/terminology.ts`). Use the users' words in everything they read.
+- `docs/` is public user documentation (`bun scripts/build-docs.ts` publishes it; a new page needs an entry there): concepts, when to use what, decisions and trade-offs. No click-path walkthroughs, no internals. Contributor material goes in `contributing/`.
+- A change in what household.yaml or the database holds is an append-only migration (`infra/config-migrations.ts`, `app/migrations.ts`, `infra/sqlite-schema.ts`).
+
+## Build, test, run
+
+- `bun run typecheck` and `bun test` pass before every PR.
+- Never let a dev run touch a live Household: set `HOUSEHOLD_CONFIG_DIR` and `HOUSEHOLD_STATE_DIR` to a scratch directory for any dev `start`, CLI edit or manual check (details in CONTRIBUTING.md). Tests stay isolated through `test/helpers.ts` and `tempDir()`.
+
+## Issues and pull requests
+
+- Use `.github/PULL_REQUEST_TEMPLATE.md` and the issue forms. End every agent-created issue and PR body with `> AGENT GENERATED`.
+- No real secrets, tokens, chat or user ids, host names or personal data in code, tests, docs, issues or PRs.

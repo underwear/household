@@ -1,0 +1,80 @@
+# Contributing to Household
+
+Thanks for helping. Household is TypeScript on [Bun](https://bun.sh), licensed AGPL-3.0. Before you change code,
+read [AGENTS.md](AGENTS.md) (the rules the checks cannot enforce, for people and coding agents alike) and
+[contributing/architecture.md](contributing/architecture.md) (how the pieces fit and where to extend them).
+
+## Set up and test
+
+```sh
+bun run setup        # bun install for the root package and for web/
+bun run typecheck    # tsc --noEmit over src/, test/ and web/
+bun test             # unit and integration tests, web/ included
+```
+
+CI runs the typecheck and the tests on Linux and macOS, plus a job that drives a real Claude Code in tmux inside
+Docker. Locally, the tests that need real VMs, Docker or a local harness skip unless you opt in:
+
+| Test | Enable with | Needs |
+|---|---|---|
+| `test/microvm-e2e.test.ts` | `E2E_MICROVM=1` | microsandbox, Docker to build images, `openssl`, hardware virtualization |
+| `test/agent-adapters/claude-tmux-native.test.ts` | `E2E_CLAUDE_TMUX=1` and `CLAUDE_QA_IMAGE=<tag>` | Docker and the pinned image: `docker build --tag household-qa-claude:ci src/agent-adapters/claude-code-tmux` |
+| the native adapter smoke tests | `HOUSEHOLD_NATIVE_ADAPTER_SMOKE=1` | `claude` installed locally |
+
+`test/helpers.ts`, preloaded for every test, removes `HOUSEHOLD_*` and proxy variables from the environment so the
+machine running the tests cannot leak into them. It keeps the opt-in ones: `HOUSEHOLD_QA_*`,
+`HOUSEHOLD_NATIVE_ADAPTER_SMOKE` and `HOUSEHOLD_PRIVATE_BACKUP`.
+
+## Run it from a checkout
+
+A checkout's `house` reads `~/.config/household` and `~/.local/state/household`, the same files an installed
+Household on that account uses, unless told otherwise. Never run a dev daemon or a CLI edit against them:
+
+```sh
+dev="$HOME/household-dev"   # any directory outside the repository, used only for this
+export HOUSEHOLD_CONFIG_DIR="$dev/config" HOUSEHOLD_STATE_DIR="$dev/state"
+bun src/cli/main.ts --help
+```
+
+Before you `start` it:
+
+- give its config other `daemon.agentPort` and `daemon.webPort` values than the defaults (7341 and 8780);
+- use workspace names of its own: VM names (`household.<workspace>.<bot>`) are shared by the whole machine;
+- have microsandbox exactly at the pinned version (`MICROSANDBOX_VERSION` in `src/infra/microsandbox-runtime.ts`), as
+  `msb` on `PATH` or at the path in `HOUSEHOLD_MSB`;
+- have Docker running: a checkout builds the bots' images locally unless its adapter code matches a release tag;
+- have `python3` and `openssl`. `house doctor` says what is still missing.
+
+## Where things live
+
+| Path | What |
+|---|---|
+| `src/core` | domain types, schemas and pure logic (no IO) |
+| `src/infra` | IO: config, SQLite, the network gateway, the VM runtime, provider clients |
+| `src/app` | services, the daemon (`daemon.ts`), web API routes, bot tools |
+| `src/agent-adapters` | one folder per harness |
+| `src/channel-adapters` | one folder per messenger |
+| `src/cli` | the `house` command |
+| `src/builtin-skills`, `src/builtin-capabilities` | skills every bot gets; scout capability templates |
+| `web/` | the web admin (its own package) |
+| `test/` | tests, mirroring `src/` |
+| `docs/` | public user documentation (built into the site by `scripts/build-docs.ts`) |
+| `contributing/` | documentation for contributors |
+
+## Changes
+
+- Every user-facing feature ships with its web admin screen, CLI command, bot tool where a bot needs it, and a
+  `docs/` page or section. Build it once as an `/api` route that the web and the CLI both call.
+- A change to the config file or the database comes with a migration.
+- Add tests that fail before your change and pass after it.
+- Open an issue before a large feature or a UI change, so we can agree on the shape first.
+- Fill in the pull request template. If an agent wrote the PR, its body ends with `> AGENT GENERATED`.
+
+## Issues
+
+Use the forms under **New issue**: a bug report or a feature request. A good bug report lets someone else reproduce
+the problem without asking you anything: the version (`house --version`), your OS, the harness and messenger
+involved, exact steps, what you expected and what happened, and the relevant lines of `house logs --problems`.
+Remove tokens, ids and personal data from anything you paste.
+
+Don't report vulnerabilities in public issues. Use GitHub's private vulnerability reporting (Security tab → Report a vulnerability).
