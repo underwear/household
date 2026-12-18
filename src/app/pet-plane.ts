@@ -3,6 +3,7 @@ import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/ho
 import { petResources, type ResourceAllocation } from "../core/resources";
 import type { EnvironmentPhase } from "../core/environment";
 import type { PetInstructions } from "../infra/pet-instructions";
+import type { EventLog } from "../infra/event-log";
 import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSONAL_SKILLS } from "../infra/house-skills";
 import { knownAgents } from "./agents";
 import { createHash } from "node:crypto";
@@ -12,13 +13,8 @@ import type { PlacedPet } from "./agents";
 import { VOLUMES_ROOT, volumeTarget } from "../core/volumes";
 import { mountable } from "../infra/volume-folders";
 import { LifecycleProgress } from "./lifecycle-progress";
+import { petContainer, petDockerDisk, petVolume } from "../core/names";
 
-/** House and pet names cannot contain `.`, so no two (house, pet) pairs share a container or volume name. */
-export const petContainer = (house: string, pet: string) => `household.${house}.${pet}`;
-/** The pet's `$HOME`: its memory, kept when its container goes. */
-export const petVolume = (house: string, pet: string) => `${petContainer(house, pet)}.home`;
-/** The pet's Docker disk (images, containers, named volumes): kept when its VM is recreated, removed with the pet. */
-export const petDockerDisk = (house: string, pet: string) => `${petContainer(house, pet)}.docker`;
 export const agentImage = (agent: AgentAdapter) => `household-agent-${agent.name}`;
 
 const LABEL = { owner: "household.owner", house: "household.house", pet: "household.pet", identity: "household.identity", launch: "household.launch", env: "household.env", volumes: "household.volumes" };
@@ -144,6 +140,14 @@ export class PetPlane {
 
   /** A pet's instruction link moved (`prepareInstructions`): it is told, once, as the move happens. */
   instructionsMoved?: (house: string, pet: string, path: string, retired: readonly string[]) => void;
+
+  /** What it reports for `house logs` (the daemon's event log): an instruction link it moved, a volume it left out. */
+  private log: Pick<EventLog, "info" | "error"> = { info: () => {}, error: () => {} };
+  onLog(log: Pick<EventLog, "info" | "error">) { this.log = log; }
+  /** Best effort: a log that cannot be written never stops a VM from being prepared, nor a pet from being told of a move. */
+  private note(level: "info" | "error", text: string) {
+    try { this.log[level](text); } catch { /* the event log is the owner's record; the VM's start does not wait on it */ }
+  }
 
   /** A scout's install scripts have run: what was open for them closes before its agent starts (the daemon's). */
   scoutSetupDone?: (house: string, pet: string) => Promise<void>;
@@ -346,10 +350,10 @@ export class PetPlane {
     try {
       const { retired = [] } = await this.instructions.read(placed.house, placed.pet, target, overrides, [...new Set(others)]);
       if (retired.length) {
-        console.log(`bot ${placed.house}/${placed.pet}: instructions now linked at ~/${target}; retired ${retired.map(path => `~/${path}`).join(", ")}`);
+        this.note("info", `bot ${placed.house}/${placed.pet}: instructions now linked at ~/${target}; retired ${retired.map(path => `~/${path}`).join(", ")}`);
         return () => this.instructionsMoved?.(placed.house, placed.pet, target, retired);
       }
-    } catch (error) { console.warn(`bot ${placed.house}/${placed.pet}: instructions unavailable: ${(error as Error).message}`); }
+    } catch (error) { this.note("error", `bot ${placed.house}/${placed.pet}: instructions unavailable: ${(error as Error).message}`); }
     return undefined;
   }
 
@@ -566,7 +570,7 @@ export class PetPlane {
     for (const volume of placed.volumes ?? []) {
       const state = await mountable(volume.path, this.protectedDirs);
       if (state === "ok") mounts.push({ type: "bind", source: volume.path, target: volumeTarget(volume.name), readOnly: volume.access === "read" });
-      else console.warn(`bot ${placed.house}/${placed.pet}: volume ${volume.name} not mounted: ${state === "missing" ? `${volume.path} is not there` : `${volume.path} is no longer the plain folder that was shared (a link, or Household's own)`}`);
+      else this.note("error", `bot ${placed.house}/${placed.pet}: volume ${volume.name} not mounted: ${state === "missing" ? `${volume.path} is not there` : `${volume.path} is no longer the plain folder that was shared (a link, or Household's own)`}`);
     }
     return mounts;
   }

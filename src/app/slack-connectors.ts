@@ -23,6 +23,8 @@ interface Connection extends SlackConnectionView { house: string; token: string;
 interface Pending { writePolicy: ConnectorWritePolicy; allowWrite: boolean; house: string; pets: string[]; binding: string; redirect: string; verifier: string; expires: number; consumed?: boolean }
 const nonce = () => randomBytes(32).toString("base64url");
 const oauthInput = z.strictObject({ writePolicy: connectorWritePolicySchema.optional(), allowWrite: z.boolean().default(false), pets: z.array(z.string().min(1).max(64)).max(100) });
+/** Household's Slack app, or the one `HOUSEHOLD_SLACK_CLIENT_ID` names (a source build's own). */
+export const slackClientId = (env: Record<string, string | undefined> = process.env) => env.HOUSEHOLD_SLACK_CLIENT_ID ?? "12549799067478.12553676041489";
 /** Owner-enrolled user tokens; each grant belongs to one house and explicitly selected regular bots. */
 export class SlackConnectors {
   private houses: House[] = [];
@@ -31,7 +33,7 @@ export class SlackConnectors {
   private generation = 0;
   private pending = new Map<string, Pending>();
   private refreshes = new Map<string, Promise<string>>();
-  constructor(private store: KeyValueStore, private fetcher: SlackFetch = fetch, private clientId = process.env.HOUSEHOLD_SLACK_CLIENT_ID ?? "12549799067478.12553676041489", private now = Date.now, private files?: SlackConnectorFiles, private writes?: ConnectorWrites) {}
+  constructor(private store: KeyValueStore, private fetcher: SlackFetch = fetch, private clientId = slackClientId(), private now = Date.now, private files?: SlackConnectorFiles, private writes?: ConnectorWrites) {}
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
   private view(c: Connection): SlackConnectionView {

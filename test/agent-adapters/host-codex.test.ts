@@ -12,5 +12,8 @@ test("on this machine it is the pinned package's binary, not one on PATH; elsewh
   expect(binary).toContain(`@openai/codex-${process.platform}-${process.arch}`);
   expect(Bun.spawnSync([binary, "--version"]).stdout.toString()).toContain(image.dependencies["@openai/codex"]);
   expect(hostCodex("sunos", "x64", {})).toBe("codex");
+  // A platform Codex ships for, whose package this machine didn't install: PATH's, not a throw.
+  const other = ["darwin-arm64", "linux-x64"].find((key) => key !== `${process.platform}-${process.arch}`)!.split("-");
+  expect(hostCodex(other[0] as NodeJS.Platform, other[1] as NodeJS.Architecture, {})).toBe("codex");
   expect(hostCodex(process.platform, process.arch, { HOUSEHOLD_CODEX: "/opt/my/codex" })).toBe("/opt/my/codex");
 });

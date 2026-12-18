@@ -1,5 +1,5 @@
 import { closeSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
-import { HouseholdError } from "../core/errors";
+import { OwnerError } from "../core/errors";
 
 /** A lock older than this is left over: an edit holds it for milliseconds. */
 const STALE_MS = 30_000;
@@ -20,7 +20,7 @@ export async function withFileLock<T>(path: string, work: () => Promise<T>, time
       continue;
     }
     if (Date.now() > deadline) {
-      throw new HouseholdError(`${path} is being edited by another process (pid ${holder ?? "?"}): try again; if no one is, remove ${lock}`);
+      throw new OwnerError(`${path} is being edited by another process (pid ${holder ?? "?"}): try again; if no one is, remove ${lock}`);
     }
     await Bun.sleep(20);
   }

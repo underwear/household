@@ -679,10 +679,16 @@ test("instruction migration errors never prevent adopting or disabling a pet", a
   let attempts = 0;
   instructions.read = async () => { attempts++; throw new Error("native instructions need migration"); };
   const next = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
+  const logged: string[] = [];
+  next.onLog({ info: (text) => logged.push(`info ${text}`), error: (text) => logged.push(`error ${text}`) });
   const configured = pets.map(p => ({...p, agent:{...p.agent,workspaceInstructionsFile:"AGENTS.md"}}));
   runtime.calls = [];
   expect((await next.reconcile(configured)).started).toEqual([]);
   expect(attempts).toBe(2);
+  expect(logged).toEqual([
+    "error bot work/sibling: instructions unavailable: native instructions need migration",
+    "error bot work/chair: instructions unavailable: native instructions need migration",
+  ]);
   expect(runtime.calls.some(c=>c.startsWith("run "))).toBe(false);
   Object.assign(runtime, { stopContainer: async (name: string) => { runtime.containers.get(name)!.state = "stopped"; } });
   await next.reconcile(configured.map(p=>({...p,enabled:false})));
@@ -812,13 +818,17 @@ test("volumes: a stopped VM whose folder is gone is made anew without it, so it 
   await mkdir(folder);
   const { runtime, plane } = setup();
   const pet: PlacedPet = { ...pets[0]!, volumes: [{ name: "nas", path: folder, access: "write" }] };
+  const logged: string[] = [];
+  plane.onLog({ info: (text) => logged.push(`info ${text}`), error: (text) => logged.push(`error ${text}`) });
   await plane.reconcile([pet]);
+  expect(logged).toEqual([]);
   await runtime.stopContainer("household.work.sibling");
   await rm(folder, { recursive: true });
   runtime.specs.length = 0;
   await plane.reconcile([pet]);
   expect(runtime.specs).toHaveLength(1);
   expect(runtime.specs[0]!.mounts!.some((mount) => mount.target === "/volumes/nas")).toBe(false);
+  expect(logged).toEqual([`error bot work/sibling: volume nas not mounted: ${folder} is not there`]); // the owner reads why in `house logs`
 });
 
 test("native additional directories name only configured guest shares; absent shares are not mounted", async () => {
@@ -839,13 +849,34 @@ test("a pet's instruction link moves into its working directory once, and the pe
   await instructions.read("work", "sibling", ".claude/CLAUDE.md"); // as an earlier Household linked it
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
   const moved: unknown[][] = [];
+  const logged: string[] = [];
+  plane.onLog({ info: (text) => logged.push(`info ${text}`), error: (text) => logged.push(`error ${text}`) });
   // Told once its VM is started, not before: a session the new VM replaces would take the notice with it.
   plane.instructionsMoved = (...args) => { moved.push([...args, runtime.calls.some(call => call.startsWith("run "))]); };
   const configured = [{ ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" } }];
   await plane.reconcile(configured);
   expect(moved).toEqual([["work", "sibling", "work/CLAUDE.md", [".claude/CLAUDE.md"], true]]);
+  expect(logged).toEqual(["info bot work/sibling: instructions now linked at ~/work/CLAUDE.md; retired ~/.claude/CLAUDE.md"]);
   expect(readlinkSync(join(home, "work/CLAUDE.md"))).toBe("../.household/AGENTS.md");
   expect(existsSync(join(home, ".claude/CLAUDE.md"))).toBe(false);
   await plane.reconcile(configured);
   expect(moved).toHaveLength(1);
+});
+
+test("a log that cannot be written stops no VM and hides no instruction move", async () => {
+  const { mkdir, rm, realpath } = await import("node:fs/promises");
+  const { runtime } = setup();
+  const homes = tempDir();
+  const instructions = new PetInstructions(homes);
+  await instructions.read("work", "sibling", ".claude/CLAUDE.md"); // as an earlier Household linked it
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
+  plane.onLog({ info: () => { throw new Error("disk full"); }, error: () => { throw new Error("disk full"); } });
+  const moved: string[] = [];
+  plane.instructionsMoved = (_house, _pet, path) => { moved.push(path); };
+  const folder = join(await realpath(tempDir()), "gone");
+  await mkdir(folder); await rm(folder, { recursive: true }); // a volume whose folder is not there: logged, left out
+  const pet = { ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" }, volumes: [{ name: "gone", path: folder, access: "read" as const }] };
+  expect((await plane.reconcile([pet])).started).toHaveLength(1);
+  expect(runtime.specs).toHaveLength(1);
+  expect(moved).toEqual(["work/CLAUDE.md"]);
 });

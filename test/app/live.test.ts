@@ -192,7 +192,7 @@ test("failures: a 429 holds the chat as long as asked, others 3 s; a post that c
   channel.statusFailures = [10_000, "no answer in time"];
   tool("c2", "two");
   await tick(1_000);
-  expect(errors).toEqual(["bot work/sibling: live message not updated: rate limited for 10 s"]);
+  expect(errors).toEqual(["bot work/sibling: live message not updated: rate limited: retry after 10 s"]);
   await tick(9_000);
   expect(errors).toHaveLength(1); // held for the 10 s asked
   await tick(1_000);

@@ -1,8 +1,10 @@
+import { HouseholdError } from "../../core/errors";
+
 /** Telegram HTML input is decoded once into native entities, so splitting and button edits never break markup. */
 export interface Entity { type: string; offset: number; length: number; url?: string; language?: string }
 export interface Formatted { text: string; entities: Entity[] }
 const types: Record<string, string> = { b: "bold", strong: "bold", i: "italic", em: "italic", u: "underline", ins: "underline", s: "strikethrough", strike: "strikethrough", del: "strikethrough", "tg-spoiler": "spoiler", span: "spoiler", code: "code", pre: "pre", a: "text_link", blockquote: "blockquote" };
-function invalid(detail: string): never { throw new Error(`Invalid Telegram HTML: ${detail}. Use supported tags, close them in order, and escape literal <, > and & as &lt;, &gt; and &amp;.`); }
+function invalid(detail: string): never { throw new HouseholdError(`Invalid Telegram HTML: ${detail}. Use supported tags, close them in order, and escape literal <, > and & as &lt;, &gt; and &amp;.`); }
 
 function decode(text: string): string {
   return text.replace(/&[^;\s]*;?|[<>]/g, value => {

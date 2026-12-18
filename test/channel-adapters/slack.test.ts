@@ -6,6 +6,7 @@ import { blocks, pieces, choiceBlocks, quietMarkdown } from "../../src/channel-a
 import type { SlackApi } from "../../src/channel-adapters/slack/api";
 import type { InboundMessage, MessageRef, SenderRef } from "../../src/core/channel";
 import { DownloadRefused, RateLimited, StatusGone } from "../../src/core/channel";
+import { HouseholdError } from "../../src/core/errors";
 import { knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { isSlackOwner, isSlackChat, slackTokenCheck } from "../../src/channel-adapters/slack/kind";
 
@@ -137,6 +138,18 @@ test("status is one editable post with stop, then deleted; errors retain core se
   await expect(s.channel.editStatus(status, { state: "over", title: "Stopped" })).rejects.toBeInstanceOf(StatusGone);
   await s.channel.dropStatus(status);
   expect(s.calls.at(-1)?.method).toBe("chat.delete");
+});
+
+test("Slack's refusal of a post reaches the bot that sent it: its code, with a hint for the common ones; a rate limit says when", async () => {
+  const s = setup();
+  await s.channel.post(pet, "warm-up"); // the thread exists
+  s.fail("chat.postMessage", new SlackError("not_in_channel"));
+  const refused = await s.channel.post(pet, "Hi").catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(HouseholdError);
+  expect((refused as Error).message).toBe("Slack refused the call: not_in_channel (the bot is not a member of this channel; ask your human to invite it)");
+  expect(new SlackError("ratelimited_weird").message).toBe("Slack refused the call: ratelimited_weird");
+  expect(new RateLimited(1500)).toBeInstanceOf(HouseholdError);
+  expect(new RateLimited(1500).message).toBe("rate limited: retry after 2 s");
 });
 
 test("delivery reaction replaces prior reaction; reactions and file handles parse without URLs", async () => {

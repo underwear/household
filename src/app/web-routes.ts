@@ -20,7 +20,7 @@ import { PetInstructions, InstructionFileError } from "../infra/pet-instructions
 import { HouseSkills, PetSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSkillPath, PERSONAL_SKILLS } from "../infra/house-skills";
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
-import { HouseholdError } from "../core/errors";
+import { HouseholdError, OwnerError } from "../core/errors";
 import { channelKey, channelName, defaultPet } from "../core/channels";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
@@ -53,7 +53,7 @@ import { DEFAULT_LIFECYCLE, lifecycleSchema } from "../core/lifecycle";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumeTarget, type Volume } from "../core/volumes";
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { ensureFolder, inspectFolder, mountable } from "../infra/volume-folders";
-import { petVolume } from "./pet-plane";
+import { petVolume } from "../core/names";
 import { join } from "node:path";
 import type { VolumesView } from "./web-views";
 
@@ -1012,7 +1012,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (error instanceof CronError) return failure(error.status, error.message);
       if (error instanceof SkillFileError) return failure(error.status, error.message);
       if (error instanceof NotFoundError) return failure(404, error.message);
-      if (error instanceof HouseholdError) return failure(400, withoutPaths(error.message));
+      // An owner's error reads as a refusal does here: this is the owner's page.
+      if (error instanceof HouseholdError || error instanceof OwnerError) return failure(400, withoutPaths(error.message));
       // The reload logged its failure already.
       if (error instanceof NotApplied) return failure(500, "saved in household.yaml, but the daemon could not apply it: see its log");
       events.error(`web: ${request.method} ${path} failed: ${(error as Error).message}`);

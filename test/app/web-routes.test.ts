@@ -371,6 +371,13 @@ test("error bodies carry no absolute paths; an unexpected failure is a generic 5
   const { error } = (await invalid.json()) as { error: string };
   expect(error).toStartWith("invalid config household.yaml:");
   expect(error).not.toContain(configFile);
+  // An owner's error (it names the config's path; no bot is told it) reads here as before: 400, its path cut.
+  writeFileSync(configFile, "houses: [\n");
+  const unreadable = await call("GET", "/api/houses");
+  expect(unreadable.status).toBe(400);
+  const yaml = ((await unreadable.json()) as { error: string }).error;
+  expect(yaml).toStartWith("invalid YAML in household.yaml:");
+  expect(yaml).not.toContain(configFile);
 
   writeFileSync(configFile, CONFIG);
   const broken = setup();

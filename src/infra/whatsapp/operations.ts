@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { HouseholdError } from "../../core/errors";
 
 /** A chat: a JID from chats.list, or a phone number in international format (digits, an optional +). */
 const chat = z.string().min(3).max(200).refine(v => /^\+?[\d\s()-]{6,24}$/.test(v) || /^[\w.:-]+@(s\.whatsapp\.net|g\.us|lid)$/.test(v), "a chat JID from chats.list or a phone number like +34600111222");
@@ -19,10 +20,10 @@ export const WHATSAPP_OPERATIONS = {
 export type WhatsAppOperation = keyof typeof WHATSAPP_OPERATIONS;
 
 export function whatsappOperation(operation: string, input: unknown): { name: WhatsAppOperation; spec: Operation; params: any } {
-  if (!Object.hasOwn(WHATSAPP_OPERATIONS, operation)) throw new Error("Unknown WhatsApp operation; call household_connectors_whatsapp_operations");
+  if (!Object.hasOwn(WHATSAPP_OPERATIONS, operation)) throw new HouseholdError("Unknown WhatsApp operation; call household_connectors_whatsapp_operations");
   const spec: Operation = WHATSAPP_OPERATIONS[operation as WhatsAppOperation];
   const parsed = spec.schema.safeParse(input);
-  if (!parsed.success) throw new Error(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+  if (!parsed.success) throw new HouseholdError(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
   return { name: operation as WhatsAppOperation, spec, params: parsed.data };
 }
 export function whatsappCatalog(writable: boolean) {

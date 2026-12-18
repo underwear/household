@@ -5,7 +5,7 @@ import { ScoutStorage } from "../../src/infra/scout-storage";
 import { scoutRoutes } from "../../src/app/scout-routes";
 import { Capabilities } from "../../src/app/capabilities";
 import { CapabilityTests } from "../../src/app/capability-test";
-import type { ScoutRun } from "../../src/app/scouts";
+import type { ScoutRun } from "../../src/core/scouts";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
 

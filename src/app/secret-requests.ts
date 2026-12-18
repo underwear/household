@@ -9,6 +9,7 @@ import type { McpTool } from "../infra/mcp-server";
 import type { OwnerCard } from "./chat";
 import { cardText, html } from "../core/card";
 import { CREDENTIAL_MAX } from "../infra/config-schema";
+import { HouseholdError } from "../core/errors";
 
 export type SecretDecision = "waiting" | "save" | "cancel" | "raw-warning" | "raw-confirm" | "raw-send";
 export interface SecretInput {
@@ -98,16 +99,16 @@ export class SecretRequests {
   constructor(private readonly options: SecretRequestOptions) { this.clock = options.clock ?? CLOCK; }
 
   async request(house: string, pet: string, args: { name: unknown; env?: unknown; domains?: unknown; reason: unknown; header?: unknown; action?: unknown }) {
-    if (!validName(args.name)) throw new Error("name must start with a–z and contain only a–z, 0–9 or hyphens, up to 31 characters");
+    if (!validName(args.name)) throw new HouseholdError("name must start with a–z and contain only a–z, 0–9 or hyphens, up to 31 characters");
     if (typeof args.reason !== "string" || !args.reason.trim() || args.reason.length > 600 || /[\p{Cc}\p{Cf}]/u.test(args.reason) || carriesHouseholdTag(args.reason))
-      throw new Error("reason must be 1–600 characters without control characters or Household tags");
+      throw new HouseholdError("reason must be 1–600 characters without control characters or Household tags");
     const action = args.action ?? "create";
-    if (!["create", "update", "delete"].includes(action as string)) throw new Error("action must be create, update or delete");
-    if (args.header !== undefined && (typeof args.header !== "string" || !/^[a-z0-9-]{1,64}$/i.test(args.header))) throw new Error("header must be a header name: 1–64 letters, digits or hyphens");
+    if (!["create", "update", "delete"].includes(action as string)) throw new HouseholdError("action must be create, update or delete");
+    if (args.header !== undefined && (typeof args.header !== "string" || !/^[a-z0-9-]{1,64}$/i.test(args.header))) throw new HouseholdError("header must be a header name: 1–64 letters, digits or hyphens");
     if (action !== "create") return this.change(house, pet, args, action as "update" | "delete");
     const header = typeof args.header === "string" ? args.header.toLowerCase() : DEFAULT_SECRET_HEADER;
-    if (typeof args.env !== "string" || envProblem(args.env)) throw new Error("env must be a non-reserved uppercase environment variable name (A–Z, 0–9, _; up to 64 characters)");
-    if (!Array.isArray(args.domains) || args.domains.length < 1 || args.domains.length > 16 || args.domains.some(domain => typeof domain !== "string" || domain.length > 253 || "problem" in secretHost(domain))) throw new Error("domains must contain 1–16 exact hostnames, optionally with ports");
+    if (typeof args.env !== "string" || envProblem(args.env)) throw new HouseholdError("env must be a non-reserved uppercase environment variable name (A–Z, 0–9, _; up to 64 characters)");
+    if (!Array.isArray(args.domains) || args.domains.length < 1 || args.domains.length > 16 || args.domains.some(domain => typeof domain !== "string" || domain.length > 253 || "problem" in secretHost(domain))) throw new HouseholdError("domains must contain 1–16 exact hostnames, optionally with ports");
     const hosts = [...new Set(args.domains.map(domain => formatHosts([secretHost(domain) as { host: string; port: number }])[0]!))];
     const env = args.env;
     const { name } = args;
@@ -161,18 +162,18 @@ export class SecretRequests {
     if (!this.options.choose || (action === "update" ? !this.options.update : !this.options.remove)) return { status: "unavailable" };
     if (this.changes.has(house) || this.confirmations.has(house) || [...this.pending.values()].some(r => r.house === house)) return { status: "busy" };
     const fields: { header?: string; env?: string; hosts?: string[] } = {};
-    if (action === "delete" && [args.header, args.env, args.domains].some(v => v !== undefined)) throw new Error("delete only accepts name and reason");
+    if (action === "delete" && [args.header, args.env, args.domains].some(v => v !== undefined)) throw new HouseholdError("delete only accepts name and reason");
     if (args.header !== undefined) fields.header = (args.header as string).toLowerCase();
     if (args.env !== undefined) {
-      if (typeof args.env !== "string" || envProblem(args.env)) throw new Error("env must be a non-reserved uppercase environment variable name");
+      if (typeof args.env !== "string" || envProblem(args.env)) throw new HouseholdError("env must be a non-reserved uppercase environment variable name");
       fields.env = args.env;
       if (this.options.secrets(house).some(s => s.name !== existing.name && s.env === fields.env)) return { status: "refused", message: "That env is already used." };
     }
     if (args.domains !== undefined) {
-      if (!Array.isArray(args.domains) || args.domains.length < 1 || args.domains.length > 16 || args.domains.some(d => typeof d !== "string" || d.length > 253 || "problem" in secretHost(d))) throw new Error("domains must contain 1–16 exact hostnames, optionally with ports");
+      if (!Array.isArray(args.domains) || args.domains.length < 1 || args.domains.length > 16 || args.domains.some(d => typeof d !== "string" || d.length > 253 || "problem" in secretHost(d))) throw new HouseholdError("domains must contain 1–16 exact hostnames, optionally with ports");
       fields.hosts = [...new Set(args.domains.map(d => formatHosts([secretHost(d) as { host: string; port: number }])[0]!))];
     }
-    if (action === "update" && !Object.keys(fields).length) throw new Error("update requires header, env or domains");
+    if (action === "update" && !Object.keys(fields).length) throw new HouseholdError("update requires header, env or domains");
     const recent = (this.rate.get(house) ?? []).filter(t => t > this.clock.now() - HOUR);
     if (recent.length >= MAX_REQUESTS) return { status: "busy" };
     recent.push(this.clock.now()); this.rate.set(house, recent);

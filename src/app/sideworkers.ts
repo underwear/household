@@ -1,4 +1,4 @@
-import { assertWorkspaceCapacity, workspaceBudget, workspaceResourcesSchema, type ResourceAllocation } from "../core/resources";
+import { assertWorkspaceCapacity, requestedResources, workspaceBudget, type ResourceAllocation } from "../core/resources";
 import type { MessageRef } from "../core/channel";
 import { channelKey, parsePlaceKey, petPlaceKey } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
@@ -10,8 +10,10 @@ import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { McpTool } from "../infra/mcp-server";
 import type { SideworkerWorktree } from "./sideworker-workspace";
-import type { PostedNotice } from "./chat";
+import type { PostedNotice } from "../core/channel";
 import { cardText, html } from "../core/card";
+import { HouseholdError } from "../core/errors";
+import { botErrors, failureLog, type BotErrors } from "./bot-errors";
 
 /** Resolved adapter settings captured at spawn; credential values never enter worker state. */
 export interface SideworkerLaunch {
@@ -111,6 +113,8 @@ export interface SideworkerDeps {
   isIdle(house: string, pet: string): Promise<boolean>;
   send(house: string, pet: string, text: string): void;
   log(message: string): void;
+  /** What its parent may be told of a failed start (app/bot-errors.ts); the owner's log has the rest. */
+  botErrors?: BotErrors;
   now?(): number;
 }
 
@@ -129,7 +133,9 @@ export class Sideworkers {
   private timer?: ReturnType<typeof setInterval>;
   private ticking = false;
   private readonly now: () => number;
+  private readonly botErrors: BotErrors;
   constructor(private readonly deps: SideworkerDeps) {
+    this.botErrors = deps.botErrors ?? botErrors(failureLog((text) => deps.log(text)));
     this.records = JSON.parse(deps.store.get(STATE_KEY) ?? "[]");
     this.usedNames = new Set(JSON.parse(deps.store.get(`${STATE_KEY}.used-names`) ?? "[]"));
     this.usedBy = JSON.parse(deps.store.get(`${STATE_KEY}.used-by`) ?? "{}");
@@ -141,7 +147,7 @@ export class Sideworkers {
   allocations(house: string): ResourceAllocation[] { return this.list(house).map(w => ({ name: w.name, kind: "sideworker", cpus: w.cpus, memoryMiB: w.memoryMiB, state: w.closing ? "closing" : "allocated" })); }
   async resources(caller: PetIdentity) {
     const house = (await this.deps.configured()).houses.find(h => h.name === caller.house);
-    if (!house) throw new Error("Unknown workspace");
+    if (!house) throw new HouseholdError("Unknown workspace");
     return workspaceBudget(house, [...this.allocations(house.name), ...this.deps.otherAllocations?.(house.name) ?? []]);
   }
   worker(house: string, name: string) { return this.records.find(item => item.house === house && item.name === name); }
@@ -190,7 +196,7 @@ export class Sideworkers {
   }
   private launch(config: Household, house: string, pet: Pet): { launch: SideworkerLaunch; home: string } {
     const found = agentOf(this.deps.agents, pet, config.keys, house);
-    if ("problem" in found) throw new Error(found.problem);
+    if ("problem" in found) throw new HouseholdError(found.problem);
     return { home: found.agent.home, launch: { agent: found.agent.name, key: found.key.name, model: found.model,
       ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...(found.mode === undefined ? {} : { mode: found.mode }), ...(found.settings ? { settings: { ...found.settings } } : {}) } };
   }
@@ -198,27 +204,27 @@ export class Sideworkers {
     const config = await this.deps.configured();
     const house = config.houses.find(item => item.name === caller.house);
     const parent = house?.pets.find(item => item.name === caller.pet);
-    if (!house || !parent) throw new Error("Only configured bots may select sideworker profiles");
+    if (!house || !parent) throw new HouseholdError("Only configured bots may select sideworker profiles");
     return { inherited: this.launch(config, house.name, parent).launch,
       profiles: (house.sideworkerProfiles ?? []).map(profile => ({ name: profile.name, ...this.launch(config, house.name, profile).launch })) };
   }
   spawn(caller: PetIdentity, input: { cpus?: number; memoryMiB?: number; cwd: string; task: string; name?: string; profile?: string; worktree?: boolean; place?: string; placement?: "same" | "thread" }): Promise<SideworkerRecord> {
-    if (input.place !== undefined && typeof input.place !== "string") return Promise.reject(new Error("place must be a place.id"));
-    if (input.placement !== undefined && !["same", "thread"].includes(input.placement)) return Promise.reject(new Error("placement must be same or thread"));
+    if (input.place !== undefined && typeof input.place !== "string") return Promise.reject(new HouseholdError("place must be a place.id"));
+    if (input.placement !== undefined && !["same", "thread"].includes(input.placement)) return Promise.reject(new HouseholdError("placement must be same or thread"));
     const destination = this.deps.place?.(caller.house, caller.pet, input.place);
-    if (input.place !== undefined && !destination) return Promise.reject(new Error("Explicit place routing is unavailable"));
+    if (input.place !== undefined && !destination) return Promise.reject(new HouseholdError("Explicit place routing is unavailable"));
     return this.serial(async () => {
       const config = await this.deps.configured();
       const house = config.houses.find(item => item.name === caller.house);
       const parent = house?.pets.find(item => item.name === caller.pet);
-      if (!house || !parent || parent.enabled === false) throw new Error("Only an enabled bot may spawn sideworkers");
-      if (!houseFeatures(house).sideworkers) throw new Error("Sideworkers are disabled in this workspace. Ask your human to enable them in Workspace Settings.");
-      if (input.profile !== undefined && (typeof input.profile !== "string" || !input.profile)) throw new Error("profile must name a configured workspace sideworker profile");
+      if (!house || !parent || parent.enabled === false) throw new HouseholdError("Only an enabled bot may spawn sideworkers");
+      if (!houseFeatures(house).sideworkers) throw new HouseholdError("Sideworkers are disabled in this workspace. Ask your human to enable them in Workspace Settings.");
+      if (input.profile !== undefined && (typeof input.profile !== "string" || !input.profile)) throw new HouseholdError("profile must name a configured workspace sideworker profile");
       const selected = input.profile === undefined ? parent : house.sideworkerProfiles?.find(profile => profile.name === input.profile);
-      if (!selected) throw new Error(`Unknown sideworker profile '${input.profile}'; use sideworker_profiles`);
+      if (!selected) throw new HouseholdError(`Unknown sideworker profile '${input.profile}'; use sideworker_profiles`);
       const inherited = this.launch(config, house.name, parent);
       const parentHome = inherited.home;
-      if (parentHome === SIDEWORKER_HOME) throw new Error("Parent home conflicts with the private worker home");
+      if (parentHome === SIDEWORKER_HOME) throw new HouseholdError("Parent home conflicts with the private worker home");
       const { launch } = this.launch(config, house.name, selected);
       // Pet-only settings follow the parent even when a profile selects another model/key.
       const adapter = this.deps.agents.get(launch.agent);
@@ -228,37 +234,37 @@ export class Sideworkers {
         if (value !== undefined && inherited.launch.agent === launch.agent) (launch.settings ??= {})[setting.key] = value;
       }
       // The bot sizes each worker for its job: there is no workspace default to fall back on.
-      if (input.cpus === undefined || input.memoryMiB === undefined) throw new Error("Choose cpus and memoryMiB for the sideworker's VM: workspace_resources shows what is free");
-      const resources = workspaceResourcesSchema.parse({ cpus: input.cpus, memoryMiB: input.memoryMiB });
+      if (input.cpus === undefined || input.memoryMiB === undefined) throw new HouseholdError("Choose cpus and memoryMiB for the sideworker's VM: workspace_resources shows what is free");
+      const resources = requestedResources({ cpus: input.cpus, memoryMiB: input.memoryMiB });
       assertWorkspaceCapacity(house, [...this.allocations(caller.house), ...this.deps.otherAllocations?.(caller.house) ?? []], resources);
-      if (!house.channels.some(channel => channel.pets.includes(caller.pet))) throw new Error("Attach your bot to a channel before spawning a sideworker");
-      if (typeof input.cwd !== "string" || !input.cwd.startsWith("/") || /[\x00-\x1f]/.test(input.cwd) || input.cwd.length > 4096) throw new Error("cwd must be an absolute guest directory path");
+      if (!house.channels.some(channel => channel.pets.includes(caller.pet))) throw new HouseholdError("Attach your bot to a channel before spawning a sideworker");
+      if (typeof input.cwd !== "string" || !input.cwd.startsWith("/") || /[\x00-\x1f]/.test(input.cwd) || input.cwd.length > 4096) throw new HouseholdError("cwd must be an absolute guest directory path");
       const channels = house.channels.filter(channel => channel.pets.includes(caller.pet));
       const originChannel = destination?.channel ?? (channels.length === 1 ? channelKey(channels[0]!) : undefined);
-      if (!originChannel || !channels.some(channel => channelKey(channel) === originChannel)) throw new Error("Choose an explicit place for this sideworker");
+      if (!originChannel || !channels.some(channel => channelKey(channel) === originChannel)) throw new HouseholdError("Choose an explicit place for this sideworker");
       const requestedCwd = posix.normalize(input.cwd);
-      if (typeof input.task !== "string" || !input.task.trim() || input.task.length > 32_000) throw new Error("task must contain 1–32000 characters");
-      if (input.worktree !== undefined && typeof input.worktree !== "boolean") throw new Error("worktree must be true or false");
+      if (typeof input.task !== "string" || !input.task.trim() || input.task.length > 32_000) throw new HouseholdError("task must contain 1–32000 characters");
+      if (input.worktree !== undefined && typeof input.worktree !== "boolean") throw new HouseholdError("worktree must be true or false");
       const resolved = await this.deps.resolveDirectory(caller.house, caller.pet, requestedCwd);
-      if (!resolved) throw new Error("cwd must resolve to an existing directory within the parent’s shared home; rootfs directories are not shared");
+      if (!resolved) throw new HouseholdError("cwd must resolve to an existing directory within the parent’s shared home; rootfs directories are not shared");
       // The parent's own instructions and skills are in its working directory, where a harness that reads the folders
       // above its own would take them on: whatever the harness, a worker starts outside it.
       const ownWorkspace = posix.join(parentHome, PET_WORKSPACE);
       const workspace = await this.deps.resolveDirectory(caller.house, caller.pet, ownWorkspace) ?? ownWorkspace;
       if (resolved === workspace || resolved.startsWith(`${workspace}/`)) {
-        throw new Error(`cwd is inside your working directory ${ownWorkspace}, which holds your own instructions and skills: a sideworker started there would take them on. Keep the project elsewhere in your home, such as ${posix.join(parentHome, "projects", "<name>")}: tell your human before moving one, since your memory, schedules and scripts may name its path.`);
+        throw new HouseholdError(`cwd is inside your working directory ${ownWorkspace}, which holds your own instructions and skills: a sideworker started there would take them on. Keep the project elsewhere in your home, such as ${posix.join(parentHome, "projects", "<name>")}: tell your human before moving one, since your memory, schedules and scripts may name its path.`);
       }
       const name = input.name ?? `sw-${randomBytes(4).toString("hex")}`;
-      if (!/^sw-[a-z0-9][a-z0-9-]{0,27}$/.test(name)) throw new Error("name must start with sw- and contain lowercase letters, digits and hyphens (31 characters maximum)");
+      if (!/^sw-[a-z0-9][a-z0-9-]{0,27}$/.test(name)) throw new HouseholdError("name must start with sw- and contain lowercase letters, digits and hyphens (31 characters maximum)");
       const key = `${caller.house}/${name}`;
-      if (this.spawning.has(key)) throw new Error(`Sideworker ${name} is still starting: Household tells you when it is up and has its task. Do not spawn it again.`);
-      if (house.pets.some(pet => pet.name === name) || this.worker(caller.house, name)) throw new Error("This worker name is in use by a running sideworker or a bot; close it first or choose another name");
+      if (this.spawning.has(key)) throw new HouseholdError(`Sideworker ${name} is still starting: Household tells you when it is up and has its task. Do not spawn it again.`);
+      if (house.pets.some(pet => pet.name === name) || this.worker(caller.house, name)) throw new HouseholdError("This worker name is in use by a running sideworker or a bot; close it first or choose another name");
       // A name used before is fine for the bot that used it: its kept home gets a new session; its worktree and branch
       // are taken up again. Another bot's former worker home is never handed over, nor one whose bot is not known
       // (used before Household kept who used it).
       const reused = this.usedNames.has(key);
       const formerParent = this.usedBy[key];
-      if (reused && formerParent !== caller.pet) throw new Error(formerParent === undefined
+      if (reused && formerParent !== caller.pet) throw new HouseholdError(formerParent === undefined
         ? `The name ${name} was used by an earlier sideworker whose bot is not known; choose another name`
         : `The name ${name} was used by ${formerParent}'s sideworker; choose another name`);
       // In a repository, by default, the worker gets its own checkout: its files, builds and bind-mounted data do not
@@ -266,13 +272,13 @@ export class Sideworkers {
       const worktree = input.worktree === false ? undefined : await this.deps.makeWorktree?.(caller.house, caller.pet, resolved, name);
       const worktreeCwd = worktree && await this.deps.resolveDirectory(caller.house, caller.pet, worktree.cwd);
       if (worktree && (!worktreeCwd || !(worktreeCwd === parentHome || worktreeCwd.startsWith(`${parentHome}/`)))) {
-        throw new Error("The git worktree resolves outside the parent's shared home; keep the repository and .worktrees directory inside it, or use worktree: false.");
+        throw new HouseholdError("The git worktree resolves outside the parent's shared home; keep the repository and .worktrees directory inside it, or use worktree: false.");
       }
       const cwd = worktreeCwd ?? resolved;
       const record: SideworkerRecord = { channel: originChannel, originPlace: destination?.origin ?? petPlaceKey(caller.pet, originChannel), placement: input.placement ?? "thread", ...(destination ? { place: input.placement === "same" ? destination.publicOrigin : petPlaceKey(name, parsePlaceKey(destination.publicOrigin)!.channel) } : {}), house: caller.house, name, parent: caller.pet, parentHome, ...(input.profile === undefined ? {} : { profile: input.profile }), launch, cwd, ...(worktree ? { worktree: { branch: worktree.branch, base: worktree.base } } : {}), createdAt: this.now(), ...resources };
       if (reused) await this.deps.resetSession?.(caller.house, name, launch.agent);
       const latest = (await this.deps.configured()).houses.find(h => h.name === caller.house);
-      if (!latest) throw new Error("Workspace was removed");
+      if (!latest) throw new HouseholdError("Workspace was removed");
       // Check and publish synchronously, with no await between: scouts see this allocation before any VM work starts.
       assertWorkspaceCapacity(latest, [...this.allocations(caller.house), ...this.deps.otherAllocations?.(caller.house) ?? []], resources);
       this.usedNames.add(key); this.usedBy[key] = caller.pet;
@@ -312,12 +318,13 @@ export class Sideworkers {
       try {
         await this.deps.reload();
         await this.deps.ensurePlace?.(house, name);
-        if (!await this.deps.ready(house, name)) throw new Error("Sideworker VM started, but its harness did not become ready");
+        if (!await this.deps.ready(house, name)) throw new HouseholdError("Sideworker VM started, but its harness did not become ready");
         await this.deps.dispatch(caller, name, task, sideworkerTaskRef(record));
         delete record.starting; this.save();
         this.deps.releaseDelivery?.(house, name);
       } catch (error) {
-        const reason = (error as Error).message;
+        // Its parent and the chat read this: a refusal's words, or a ref to the log for anything else.
+        const reason = this.botErrors.text(error, { house, pet: record.parent, what: `the start of sideworker ${name}` });
         record.closing = true; this.save();
         const queued = this.deps.pendingMessages?.(house, name) ?? 0;
         const queueNotice = queued ? ` ${queued} queued message(s) remain undelivered and are kept for the next spawn with the same name.` : "";
@@ -347,8 +354,8 @@ export class Sideworkers {
   }
   close(caller: PetIdentity, name: string) {
     const worker = this.worker(caller.house, name);
-    if (!worker || worker.parent !== caller.pet) return Promise.reject(new Error("You may close only your own sideworkers"));
-    if (this.spawning.has(`${caller.house}/${name}`)) return Promise.reject(new Error(`Sideworker ${name} is still starting: close it once Household told you it is up or did not start`));
+    if (!worker || worker.parent !== caller.pet) return Promise.reject(new HouseholdError("You may close only your own sideworkers"));
+    if (this.spawning.has(`${caller.house}/${name}`)) return Promise.reject(new HouseholdError(`Sideworker ${name} is still starting: close it once Household told you it is up or did not start`));
     return this.closeForOwner(caller.house, name);
   }
   async closeForOwner(house: string, name: string): Promise<void> {
@@ -356,7 +363,7 @@ export class Sideworkers {
     await this.started(house, name);
     return this.serial(async () => {
       const worker = this.worker(house, name);
-      if (!worker) throw new Error("Unknown sideworker");
+      if (!worker) throw new HouseholdError("Unknown sideworker");
       const noticeKey = `${house}/${name}`;
       if (!this.closedNotices.has(noticeKey) && this.deps.prepareClosedNotice) this.closedNotices.set(noticeKey, this.deps.prepareClosedNotice(house, name, false));
       // Its thread stays: the button under its notice keeps opening it, so its address is taken while it runs.
@@ -419,6 +426,6 @@ export function sideworkerTools(workers: Sideworkers): McpTool<PetIdentity>[] {
     { name: "sideworker_close", description: "Stop and remove one of your sideworker VMs. Shared project files, its worktree and branch remain; the worker's private home is retained for inspection. Ends its session immediately; its chat thread stays with its history.",
       inputSchema: { type: "object", additionalProperties: false, required: ["name"], properties: { name: { type: "string" } } },
       available: caller => !workers.worker(caller.house, caller.pet),
-      async call(caller, args) { if (typeof args.name !== "string") throw new Error("name must be a string"); await workers.close(caller, args.name); return JSON.stringify({ closed: args.name }); } },
+      async call(caller, args) { if (typeof args.name !== "string") throw new HouseholdError("name must be a string"); await workers.close(caller, args.name); return JSON.stringify({ closed: args.name }); } },
   ];
 }

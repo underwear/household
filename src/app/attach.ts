@@ -4,7 +4,7 @@ import { ConfigStore } from "../infra/config-store";
 import { microvmRuntime } from "./runtime-services";
 import type { Paths } from "../infra/paths";
 import { DEFAULT_AGENT, knownAgents } from "./agents";
-import { petContainer } from "./pet-plane";
+import { petContainer } from "../core/names";
 
 /** `house pet attach`: puts the caller's terminal into the pet's agent session. Resolves to the exit code. */
 export async function attachPet(paths: Paths, houseName: string, petName: string): Promise<number> {

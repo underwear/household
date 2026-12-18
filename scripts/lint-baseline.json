@@ -23,16 +23,6 @@
       "src/infra/whatsapp/operations.ts": 1,
       "src/infra/whatsapp/store.ts": 5
     },
-    "house/no-console": {
-      "src/app/pet-plane.ts": 3
-    },
-    "house/no-env-read": {
-      "src/app/slack-connectors.ts": 1,
-      "src/cli/terminal.ts": 1,
-      "src/cli/update.ts": 1,
-      "src/infra/google/client.ts": 2,
-      "src/infra/microsoft/client.ts": 1
-    },
     "lint/inline-disable": {
       "web/app.tsx": 1,
       "web/components/key-connect.tsx": 1,
@@ -41,7 +31,6 @@
     "react-hooks/exhaustive-deps": {
       "web/components/bot-memory.tsx": 4,
       "web/components/bot-previews.tsx": 1,
-      "web/components/dialog.tsx": 1,
       "web/components/emoji-field.tsx": 2,
       "web/components/markdown-editor.tsx": 1,
       "web/components/microsoft-connectors.tsx": 1,

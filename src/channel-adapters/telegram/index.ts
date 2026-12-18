@@ -11,6 +11,8 @@ import { telegramHtml, splitFormatted } from "./html";
 import { MAX_TEXT, splitText } from "./split";
 import { renderStatus } from "./status";
 import { inboundMessage, messageIdOf, postRef, senderRef, type Parsed, type Update, type TelegramMessage } from "./updates";
+import { HouseholdError } from "../../core/errors";
+import { sanitizeDescription } from "../../core/redact";
 
 export { TelegramBot, type TelegramBotOptions, type TelegramState } from "./bot";
 export { isTelegramId, telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "./kind";
@@ -111,7 +113,7 @@ export class TelegramChannel implements Channel, BotChat {
     if (!this.flat) this.removePlace = (place) => this.removeThread(place);
     this.prefix = `telegram.${bot.id}.${chat}`;
     if (mode === "group") this.createPlace = async title => {
-      if (!title.trim() || title.trim().length > 128) throw new Error("Topic title must contain 1–128 characters");
+      if (!title.trim() || title.trim().length > 128) throw new HouseholdError("Topic title must contain 1–128 characters");
       const place: Place = { id: topicPlaceKey(randomUUID(), `telegram-group:${chat}`), kind: "topic", title: title.trim() };
       await this.thread(place);
       this.saveTopic(place);
@@ -137,7 +139,7 @@ export class TelegramChannel implements Channel, BotChat {
       },
       update: async (place, target, params, signal) => {
         const id = messageIdOf(this.prefix, target);
-        if (id === undefined || this.bot.options.state.get(`${this.prefix}.widget.${id}`) !== place.id) throw new Error("Not a widget in this place");
+        if (id === undefined || this.bot.options.state.get(`${this.prefix}.widget.${id}`) !== place.id) throw new HouseholdError("Not a widget in this place");
         await this.bot.api.call("editMessageWidgetData", { ...params, chat_id: this.chat, message_id: id }, { signal });
       },
     });
@@ -222,7 +224,7 @@ export class TelegramChannel implements Channel, BotChat {
   }
 
   private async postRich(place: Place, text: string, choices?: Choices): Promise<PostRef[]> {
-    if (this.chat < 0) throw new Error("Rich replies are not supported in Telegram groups; use regular Telegram HTML");
+    if (this.chat < 0) throw new HouseholdError("Rich replies are not supported in Telegram groups; use regular Telegram HTML");
     const markdown = richMarkdown(place, text, !this.flat || this.attributeDm(place));
     const where = await this.where(place);
     const sent = await this.sendPiece({ chat_id: this.chat, ...where, rich_message: { markdown }, ...(choices ? { reply_markup: keyboard(choices) } : {}) }, "sendRichMessage");
@@ -237,17 +239,17 @@ export class TelegramChannel implements Channel, BotChat {
     let content: object;
     let shown: Shown;
     if (format === "rich") {
-      if (this.chat < 0) throw new Error("Rich replies are not supported in Telegram groups; use regular Telegram HTML");
+      if (this.chat < 0) throw new HouseholdError("Rich replies are not supported in Telegram groups; use regular Telegram HTML");
       const markdown = richMarkdown(place, text, !this.flat || this.attributeDm(place));
       content = { rich_message: { markdown } };
       shown = { text: markdown, rich: true };
     } else {
       const parsed = telegramHtml(text);
-      if (!parsed.text.trim()) throw new Error("The edited text is empty");
+      if (!parsed.text.trim()) throw new HouseholdError("The edited text is empty");
       const prefix = this.attributeDm(place) || looksLikeNotice(parsed.text) ? `${place.title}: ` : "";
       const rendered = prefix + parsed.text;
-      if (!rendered.trim()) throw new Error("The edited text is empty");
-      if (rendered.length > MAX_TEXT) throw new Error("The edited message exceeds Telegram's 4096 character limit; send a new reply instead");
+      if (!rendered.trim()) throw new HouseholdError("The edited text is empty");
+      if (rendered.length > MAX_TEXT) throw new HouseholdError("The edited message exceeds Telegram's 4096 character limit; send a new reply instead");
       const entities = parsed.entities.map(entity => ({ ...entity, offset: entity.offset + prefix.length }));
       content = { text: rendered, entities };
       shown = { text: rendered, entities };
@@ -271,16 +273,16 @@ export class TelegramChannel implements Channel, BotChat {
   async sendAttachment(place: Place, attachment: OutgoingAttachment, signal?: AbortSignal): Promise<PostRef> {
     const { kind, name, bytes, mime } = attachment;
     const limit = (kind === "photo" ? 10 : 50) * 1024 * 1024;
-    if (bytes.byteLength === 0) throw new Error("cannot send an empty file");
-    if (bytes.byteLength > limit) throw new Error(`Telegram ${kind} limit is ${limit / 1024 / 1024} MB`);
+    if (bytes.byteLength === 0) throw new HouseholdError("cannot send an empty file");
+    if (bytes.byteLength > limit) throw new HouseholdError(`Telegram ${kind} limit is ${limit / 1024 / 1024} MB`);
     if (kind === "voice" && !/\.(ogg|opus|mp3|m4a)$/i.test(name)) {
-      throw new Error("Voice messages need OGG/Opus, MP3 or M4A; convert the audio or send it as a document");
+      throw new HouseholdError("Voice messages need OGG/Opus, MP3 or M4A; convert the audio or send it as a document");
     }
     if (kind === "video" && !/\.(mp4|m4v|mov)$/i.test(name)) {
-      throw new Error("Videos play in the chat as MP4 (H.264 + AAC); convert the video or send it as a document");
+      throw new HouseholdError("Videos play in the chat as MP4 (H.264 + AAC); convert the video or send it as a document");
     }
     const caption = this.attributeDm(place) ? `${place.title}: ${attachment.caption ?? ""}`.trimEnd() : attachment.caption && looksLikeNotice(attachment.caption) ? `${place.title}: ${attachment.caption}` : attachment.caption;
-    if ((caption?.length ?? 0) > 1024) throw new Error("Telegram attachment captions must be at most 1024 characters");
+    if ((caption?.length ?? 0) > 1024) throw new HouseholdError("Telegram attachment captions must be at most 1024 characters");
     const where = await this.where(place);
     const form = new FormData();
     form.set("chat_id", String(this.chat));
@@ -437,7 +439,7 @@ export class TelegramChannel implements Channel, BotChat {
     } catch (error) {
       if (!(error instanceof TelegramError)) throw error;
       if (error.code === 413 || /too big/i.test(error.message)) throw new DownloadRefused(TOO_BIG);
-      if (error.code >= 400 && error.code < 500 && error.code !== 429) throw new DownloadRefused(`Telegram refused (${error.message})`);
+      if (error.code >= 400 && error.code < 500 && error.code !== 429) throw new DownloadRefused(error.message);
       throw error;
     }
   }
@@ -445,13 +447,13 @@ export class TelegramChannel implements Channel, BotChat {
   /** Telegram takes only its standard reaction emoji from a bot; its refusal says so. */
   async react(ref: MessageRef | PostRef, emoji: string | undefined): Promise<void> {
     const messageId = messageIdOf(this.prefix, ref);
-    if (messageId === undefined) throw new Error("not a message of this chat");
+    if (messageId === undefined) throw new HouseholdError("not a message of this chat");
     const reaction = emoji ? [{ type: "emoji", emoji }] : [];
     try {
       await this.bot.api.call("setMessageReaction", { chat_id: this.chat, message_id: messageId, reaction });
     } catch (error) {
       if (!(error as Error).message.includes("REACTION_INVALID")) throw error;
-      throw new Error(`Telegram does not take ${emoji} as a reaction: use one of its standard reaction emoji`);
+      throw new HouseholdError(`Telegram does not take ${emoji} as a reaction: use one of its standard reaction emoji`);
     }
   }
 
@@ -576,7 +578,7 @@ export class TelegramChannel implements Channel, BotChat {
       if (reply_markup && i === pieces.length - 1) this.remember(sent.message_id, { text: piece, ...first, ...(quiet ? { quiet: true as const } : {}) });
       refs.push(postRef(this.prefix, sent.message_id));
     }
-    if (refs.length === 0) throw new Error("nothing to post: the text is empty");
+    if (refs.length === 0) throw new HouseholdError("nothing to post: the text is empty");
     return refs;
   }
 
@@ -649,9 +651,9 @@ export class TelegramChannel implements Channel, BotChat {
 
   private async checkForum(): Promise<void> {
     const chat = await this.bot.api.call<{ type: string; is_forum?: boolean }>("getChat", { chat_id: this.chat });
-    if (chat.type !== "supergroup" || !chat.is_forum) throw new Error("Enable Topics in this Telegram supergroup before connecting it");
+    if (chat.type !== "supergroup" || !chat.is_forum) throw new HouseholdError("Enable Topics in this Telegram supergroup before connecting it");
     const member = await this.bot.api.call<{ status: string; can_manage_topics?: boolean; can_delete_messages?: boolean }>("getChatMember", { chat_id: this.chat, user_id: Number(this.bot.id) });
-    if (member.status !== "administrator" || !member.can_manage_topics || !member.can_delete_messages) throw new Error("Make the Telegram bot an administrator with Manage topics and Delete messages rights");
+    if (member.status !== "administrator" || !member.can_manage_topics || !member.can_delete_messages) throw new HouseholdError("Make the Telegram bot an administrator with Manage topics and Delete messages rights");
   }
 
   private async createThread(place: Place): Promise<number> {
@@ -666,16 +668,17 @@ export class TelegramChannel implements Channel, BotChat {
       try {
         const attempt = JSON.parse(previous);
         retryAt = attempt.retryAt;
-        failure = typeof attempt.failure === "string" ? attempt.failure : undefined;
+        // Kept by an earlier attempt (an earlier version's words too): shown again, so cleaned again.
+        failure = typeof attempt.failure === "string" ? sanitizeDescription(attempt.failure) : undefined;
         refusedWait = typeof attempt.wait === "number" && Number.isFinite(attempt.wait) ? attempt.wait : 0;
       } catch { /* An unreadable attempt is uncertain too. */ }
       if (typeof retryAt === "number" && Number.isFinite(retryAt) && retryAt > Date.now()) {
-        throw new Error(`Topic creation for ${place.id} is blocked for ${Math.ceil((retryAt - Date.now()) / 1000)}s more${failure ? ` (${failure})` : ""}; it is tried again then.`);
+        throw new HouseholdError(`Topic creation for ${place.id} is blocked for ${Math.ceil((retryAt - Date.now()) / 1000)}s more${failure ? ` (${failure})` : ""}; it is tried again then.`);
       }
       // A refusal 0.9.0 kept as a block for good (no retryAt): Telegram made no topic then either.
-      const refusedBefore = /^createForumTopic: (400|403) /.test(failure ?? "");
+      const refusedBefore = /^(createForumTopic: (400|403) |Telegram createForumTopic failed \((400|403)\))/.test(failure ?? "");
       if (!refusedBefore && (typeof retryAt !== "number" || !Number.isFinite(retryAt))) {
-        throw new Error(`Topic creation for ${place.id} is blocked after an earlier attempt${failure ? ` (${failure})` : ""}; inspect existing Telegram topics before repairing its mapping. No new topic was requested.`);
+        throw new HouseholdError(`Topic creation for ${place.id} is blocked after an earlier attempt${failure ? ` (${failure})` : ""}; inspect existing Telegram topics before repairing its mapping. No new topic was requested.`);
       }
     }
     if (this.mode === "group") await this.checkForum();
@@ -803,9 +806,9 @@ function statusMessage(view: StatusView): object {
 
 /** Attribution avoids parsing rich Markdown just to distinguish pet reports from Household notices. */
 function richMarkdown(place: Place, text: string, attribute = true): string {
-  if (!text.trim()) throw new Error("The rich message text is empty");
+  if (!text.trim()) throw new HouseholdError("The rich message text is empty");
   const title = place.title.replace(/[\\`*_{}[\]()<>#+.!|~-]/g, "\\$&");
   const markdown = attribute || looksLikeNotice(text) ? `**${title}**\n\n${text}` : text;
-  if ([...markdown].length > 32768) throw new Error("The rich message exceeds Telegram's 32768 character limit including its bot title");
+  if ([...markdown].length > 32768) throw new HouseholdError("The rich message exceeds Telegram's 32768 character limit including its bot title");
   return markdown;
 }

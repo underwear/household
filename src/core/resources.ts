@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { HouseholdError } from "./errors";
 
 export const DEFAULT_PET_CPUS = 2;
 export const DEFAULT_PET_MEMORY_MIB = 1024;
@@ -50,6 +51,12 @@ export function allocatedTotal(pets: CountedPet[], editing?: CountedPet): PetRes
 
 
 export const workspaceResourcesSchema = z.strictObject({ cpus: petCpuSchema, memoryMiB: petMemorySchema });
+/** A size a bot asked for (a sideworker's, a scout's), checked: a `HouseholdError` naming what is wrong, else the size. */
+export function requestedResources(input: unknown): PetResources {
+  const parsed = workspaceResourcesSchema.safeParse(input);
+  if (!parsed.success) throw new HouseholdError(z.prettifyError(parsed.error));
+  return parsed.data;
+}
 export const DEFAULT_WORKSPACE_RESOURCES: PetResources = { cpus: 8, memoryMiB: 8192 };
 export interface ResourceAllocation extends PetResources { name: string; kind: "pet" | "scout" | "sideworker"; state?: string; resident?: PetResources }
 export interface WorkspaceBudget {
@@ -78,5 +85,5 @@ export function assertWorkspaceCapacity(house: Parameters<typeof workspaceBudget
   workspaceResourcesSchema.parse(requested);
   const budget = workspaceBudget(house, helpers);
   if (requested.cpus > budget.available.cpus || requested.memoryMiB > budget.available.memoryMiB)
-    throw new Error(`Workspace resource budget exceeded: requested ${requested.cpus} vCPU / ${gib(requested.memoryMiB)}; available ${budget.available.cpus} vCPU / ${gib(budget.available.memoryMiB)}. Choose a smaller VM or close a helper; use workspace_resources for allocations.`);
+    throw new HouseholdError(`Workspace resource budget exceeded: requested ${requested.cpus} vCPU / ${gib(requested.memoryMiB)}; available ${budget.available.cpus} vCPU / ${gib(budget.available.memoryMiB)}. Choose a smaller VM or close a helper; use workspace_resources for allocations.`);
 }

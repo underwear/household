@@ -2,9 +2,7 @@
   "//": "Per-file counts of known debt, written by `bun scripts/check-repo-rules.ts --write`. They may only go down; see CONTRIBUTING.md.",
   "rules": {
     "core-imports": {},
-    "infra-no-app": {
-      "src/infra/scout-artifacts.ts": 2
-    },
+    "infra-no-app": {},
     "adapter-imports": {},
     "adapter-registry-only": {
       "src/app/claude-signins.ts": 1,
@@ -64,11 +62,8 @@
     },
     "module-mutable-state": {
       "src/agent-adapters/codex-app-server/host-auth.ts": 1,
-      "src/infra/whatsapp/client.ts": 1,
       "web/api.ts": 1
     },
-    "no-commonjs-loaders": {
-      "src/agent-adapters/codex-app-server/host-codex.ts": 2
-    }
+    "no-commonjs-loaders": {}
   }
 }

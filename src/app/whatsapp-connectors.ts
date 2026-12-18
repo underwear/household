@@ -7,7 +7,7 @@ import { inboxFileName } from "../core/attachment";
 import { whatsappAccessSchema, whatsappConnectSchema, type WhatsAppConnectionView, type WhatsAppLink, type WhatsAppPairingView, type WhatsAppPollView } from "../core/whatsapp-connectors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
-import { baileysClient, type WhatsAppClient, type WhatsAppClientFactory, type WhatsAppIdentity, type WhatsAppMessageRef } from "../infra/whatsapp/client";
+import { baileysClients, type WhatsAppClient, type WhatsAppClientFactory, type WhatsAppIdentity, type WhatsAppMessageRef } from "../infra/whatsapp/client";
 import { phoneDigits, whatsappCatalog, whatsappOperation } from "../infra/whatsapp/operations";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorWrites } from "./connector-writes";
@@ -48,7 +48,7 @@ export class WhatsAppConnectors {
   private budgets = new Map<string, TokenBucket>();
   private started = false;
   private stopped = false;
-  constructor(private store: KeyValueStore, private data: WhatsAppStore, private files?: WhatsAppConnectorFiles, private writes?: ConnectorWrites, private factory: WhatsAppClientFactory = baileysClient, private now = Date.now, private log?: (text: string) => void) {}
+  constructor(private store: KeyValueStore, private data: WhatsAppStore, private files?: WhatsAppConnectorFiles, private writes?: ConnectorWrites, private factory: WhatsAppClientFactory = baileysClients(), private now = Date.now, private log?: (text: string) => void) {}
 
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }

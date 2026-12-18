@@ -6,13 +6,15 @@ import type { Choices } from "../core/channel";
 import { renderHistory } from "../core/history";
 import { ENVIRONMENT_GET_TOOL, ENVIRONMENT_UPDATE_TOOL, ENVIRONMENT_SETUP_TOOL, HISTORY_TOOL, MCP_SERVER, NETWORK_LIST_TOOL, NETWORK_REQUEST_TOOL, REACT_TOOL, REPLY_TOOL } from "../core/instructions";
 import type { PetIdentity } from "../infra/agent-api";
-import { mcpHandler, type McpTool } from "../infra/mcp-server";
+import { mcpHandler, type McpFailure, type McpTool } from "../infra/mcp-server";
 import { BUTTONS, type Chat } from "./chat";
 import type { Delivery } from "./delivery";
 import { HISTORY_LIMITS, type History, type HistoryArgs } from "./history";
 import { requestPort, type NetworkRequests } from "./network-requests";
 import type { PetEnvironment } from "./environment";
 import { ENVIRONMENT_SETUP_MAX_BYTES, environmentSetupProblem } from "../core/environment";
+import { HouseholdError } from "../core/errors";
+import type { FailureLog } from "./bot-errors";
 
 const isLabels = (value: unknown): value is string[] => Array.isArray(value) && value.every((label) => typeof label === "string");
 
@@ -23,14 +25,14 @@ const isLabels = (value: unknown): value is string[] => Array.isArray(value) && 
 function idArg(name: string, value: unknown): string {
   if (typeof value === "string") return value;
   if (typeof value === "number") return String(value);
-  throw new Error(`${name} must be a Household id (a string), e.g. from a header`);
+  throw new HouseholdError(`${name} must be a Household id (a string), e.g. from a header`);
 }
 
 /** `buttons`: rows of labels. */
 function rowsOf(buttons: unknown): Choices | undefined {
   if (buttons === undefined) return undefined;
   if (Array.isArray(buttons) && buttons.every(isLabels)) return buttons;
-  throw new Error('buttons must be rows of labels, e.g. [["Yes", "No"]]');
+  throw new HouseholdError('buttons must be rows of labels, e.g. [["Yes", "No"]]');
 }
 
 function replyTool(chat: Pick<Chat, "reply">): McpTool<PetIdentity> {
@@ -64,8 +66,8 @@ function replyTool(chat: Pick<Chat, "reply">): McpTool<PetIdentity> {
     },
     // A channel is only ever Household's id, checked by Chat (one the pet is in).
     async call({ house, pet }, { text, buttons, channel, format, place }) {
-      if (typeof text !== "string") throw new Error("text must be a string");
-      if (format !== undefined && format !== "regular" && format !== "rich") throw new Error("format must be regular or rich");
+      if (typeof text !== "string") throw new HouseholdError("text must be a string");
+      if (format !== undefined && format !== "regular" && format !== "rich") throw new HouseholdError("format must be regular or rich");
       const sent = await chat.reply(house, pet, text, rowsOf(buttons), channel === undefined ? undefined : idArg("channel", channel), format, place === undefined ? undefined : idArg("place", place));
       return JSON.stringify(sent);
     },
@@ -92,7 +94,7 @@ function reactTool(chat: Pick<Chat, "react">): McpTool<PetIdentity> {
       additionalProperties: false,
     },
     async call({ house, pet }, { channel, message, emoji }) {
-      if (typeof emoji !== "string") throw new Error("emoji must be a string");
+      if (typeof emoji !== "string") throw new HouseholdError("emoji must be a string");
       return JSON.stringify(await chat.react(house, pet, idArg("channel", channel), idArg("message", message), emoji));
     },
   };
@@ -101,7 +103,7 @@ function reactTool(chat: Pick<Chat, "react">): McpTool<PetIdentity> {
 /** An optional text argument; throws, naming it, when it is something else. */
 function textArg(name: string, value: unknown): string | undefined {
   if (value === undefined || typeof value === "string") return value;
-  throw new Error(`${name} must be a string`);
+  throw new HouseholdError(`${name} must be a string`);
 }
 
 function historyTool(history: Pick<History, "find">): McpTool<PetIdentity> {
@@ -132,7 +134,7 @@ function historyTool(history: Pick<History, "find">): McpTool<PetIdentity> {
       additionalProperties: false,
     },
     async call({ house, pet }, { query, channel, from, since, until, before, limit }) {
-      if (limit !== undefined && typeof limit !== "number") throw new Error(`limit must be a whole number from 1 to ${maxResults}`);
+      if (limit !== undefined && typeof limit !== "number") throw new HouseholdError(`limit must be a whole number from 1 to ${maxResults}`);
       const id = (name: string, value: unknown) => (value === undefined ? undefined : idArg(name, value));
       const args: HistoryArgs = {
         channel: idArg("channel", channel),
@@ -148,8 +150,13 @@ function historyTool(history: Pick<History, "find">): McpTool<PetIdentity> {
   };
 }
 
+/** Where an unexpected tool failure goes: the bot got only its ref (`mcpHandler`), the owner's log the error under it (`failureLog`). */
+export function toolFailureLog(failures: FailureLog) {
+  return ({ caller, tool, ref, error }: McpFailure<PetIdentity>) => failures({ house: caller.house, pet: caller.pet, what: `tool ${tool}`, ref, error });
+}
+
 /** What the agent API answers, per path: hook events at /events, Household's MCP server (tools `reply`, `react`, `history`) at /mcp. */
-export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], isSideworker: (identity: PetIdentity) => boolean = () => false, guard?: { allow(caller: PetIdentity, tool: string): boolean; redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }) {
+export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], isSideworker: (identity: PetIdentity) => boolean = () => false, guard?: { allow(caller: PetIdentity, tool: string): boolean; redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void) {
   const tools = [replyTool(chat), reactTool(chat), historyTool(history), ...extraTools];
   if (chat.channelTools && chat.channelTool) {
     tools.push({
@@ -162,7 +169,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       available: caller => !isSideworker(caller),
       inputSchema: { type: "object", properties: { name: { type: "string" }, arguments: { type: "object" }, place: { type: "string" }, id: { type: "string" } }, required: ["name", "arguments"], additionalProperties: false },
       call: async ({ house, pet }, args, signal) => {
-        if (typeof args.name !== "string" || !args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments)) throw new Error("name and arguments are required");
+        if (typeof args.name !== "string" || !args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments)) throw new HouseholdError("name and arguments are required");
         return JSON.stringify(await chat.channelTool!(house, pet, args.name, args.arguments as Record<string, unknown>, textArg("place", args.place), textArg("id", args.id), signal));
       },
     });
@@ -176,7 +183,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       text: { type: "string", description: "Complete replacement text in the original message format" },
     } },
     async call({ house, pet }, { id, channel, text }) {
-      if (typeof text !== "string") throw new Error("text must be a string");
+      if (typeof text !== "string") throw new HouseholdError("text must be a string");
       return JSON.stringify(await chat.editReply!(house, pet, idArg("channel", channel), idArg("id", id), text));
     },
   });
@@ -186,10 +193,10 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
     description: "Create a shared topic in a channel supporting this capability (see places.canCreatePlace). Messages there go to the channel's default bot. Only the channel default bot can create or access these topics; helpers cannot use them. Returns its place.id for reply. Without place, uses the current request channel.",
     inputSchema: { type: "object", properties: { title: { type: "string", minLength: 1, maxLength: 128 }, place: { type: "string", description: "An existing place.id selecting the channel" } }, required: ["title"], additionalProperties: false },
     call: async ({house,pet},args) => {
-      if (Object.keys(args).some(key => !["title","place"].includes(key))) throw new Error("Unknown argument");
+      if (Object.keys(args).some(key => !["title","place"].includes(key))) throw new HouseholdError("Unknown argument");
       const {title,place} = args;
-      if (place !== undefined && typeof place !== "string") throw new Error("place must be a string");
-      if (typeof title !== "string" || !title.trim() || title.trim().length > 128) throw new Error("title must contain 1–128 characters");
+      if (place !== undefined && typeof place !== "string") throw new HouseholdError("place must be a string");
+      if (typeof title !== "string" || !title.trim() || title.trim().length > 128) throw new HouseholdError("title must contain 1–128 characters");
       return JSON.stringify(await chat.createPlace!(house,pet,title,place === undefined ? undefined : idArg("place",place)));
     },
   });
@@ -210,7 +217,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     async call({ house, pet }) {
       try { return JSON.stringify(await environment.runEnvironmentSetup(house, pet)); }
-      catch { throw new Error("Environment setup could not run. Inspect ~/environment/setup.status and ~/environment/setup.log; retry when your bot VM is running."); }
+      catch { throw new HouseholdError("Environment setup could not run. Inspect ~/environment/setup.status and ~/environment/setup.log; retry when your bot VM is running."); }
     },
   });
   if (environment) tools.push({
@@ -219,7 +226,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     async call({ house, pet }) {
       try { return JSON.stringify(await environment.runEnvironmentSetup(house, pet, "onStart")); }
-      catch { throw new Error("On start could not run. Inspect ~/environment/on-start.status and ~/environment/on-start.log; retry when your VM is running."); }
+      catch { throw new HouseholdError("On start could not run. Inspect ~/environment/on-start.status and ~/environment/on-start.log; retry when your VM is running."); }
     },
   });
   if (environment?.getEnvironment) tools.push({
@@ -228,7 +235,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     async call({ house, pet }) {
       try { return JSON.stringify(await environment.getEnvironment!(house, pet)); }
-      catch { throw new Error("Your saved environment is unavailable."); }
+      catch { throw new HouseholdError("Your saved environment is unavailable."); }
     },
   });
   if (environment?.updateEnvironment) tools.push({
@@ -241,19 +248,19 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       for (const key of ["setup", "onStart"] as const) {
         if (!(key in args)) continue;
         const value = args[key];
-        if (value !== null && typeof value !== "string") throw new Error(`${key} must be a string or null`);
+        if (value !== null && typeof value !== "string") throw new HouseholdError(`${key} must be a string or null`);
         if (typeof value === "string") {
           const problem = environmentSetupProblem(value);
-          if (problem) throw new Error(problem);
+          if (problem) throw new HouseholdError(problem);
         }
         fields[key] = value as string | null;
       }
-      if (!Object.keys(fields).length) throw new Error("Provide setup or onStart");
+      if (!Object.keys(fields).length) throw new HouseholdError("Provide setup or onStart");
       try { return JSON.stringify(await environment.updateEnvironment!(house, pet, fields)); }
-      catch { throw new Error("Your environment scripts could not be saved. Check their size and retry."); }
+      catch { throw new HouseholdError("Your environment scripts could not be saved. Check their size and retry."); }
     },
   });
-  const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(tool => ({ ...tool, available: caller => (!tool.available || tool.available(caller)) && (!guard || guard.allow(caller, tool.name)), call: async (caller,args,signal)=>{const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);return result;} })));
+  const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(tool => ({ ...tool, available: caller => (!tool.available || tool.available(caller)) && (!guard || guard.allow(caller, tool.name)), call: async (caller,args,signal)=>{const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);return result;} })), failed);
   return async (pet: PetIdentity, request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     if (pathname === "/mcp") return mcp(pet, request);
@@ -286,7 +293,7 @@ function networkTools(network: Pick<NetworkRequests, "list" | "request">): McpTo
         },
       },
       async call({ house, pet }, { domain, reason, port }, signal) {
-        if (typeof domain !== "string" || typeof reason !== "string") throw new Error("domain and reason must be strings");
+        if (typeof domain !== "string" || typeof reason !== "string") throw new HouseholdError("domain and reason must be strings");
         return JSON.stringify(await network.request(house, pet, domain, reason, requestPort(port), signal));
       },
     },

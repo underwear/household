@@ -5,7 +5,7 @@ import { MailConnectors } from "./mail-connectors";
 import { mailConnectorTools } from "./mail-connector-tools";
 import { mailConnectorRoutes } from "./mail-connector-routes";
 import { mailApprovalCard } from "./mail-approval";
-import { petVolume } from "./pet-plane";
+import { petContainer, petVolume } from "../core/names";
 import { microsoftConnectorTools } from "./microsoft-connector-tools";
 import { microsoftConnectorRoutes } from "./microsoft-connector-routes";
 import { SlackConnectors } from "./slack-connectors";
@@ -36,7 +36,6 @@ import { houseFeatures } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { Previews, previewTools } from "./previews";
 import { PreviewGateway } from "../infra/preview-gateway";
-import { petContainer } from "./pet-plane";
 import { SecretRequests, secretRequestTool } from "./secret-requests";
 import { PetOutboxFiles } from "../infra/pet-outbox";
 import { outboxTool } from "./outbox";
@@ -65,6 +64,8 @@ import { channelKey, channelName, parsePlaceKey } from "../core/channels";
 import type { Clock } from "../core/clock";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
+import { householdSecrets, redactSecrets } from "../core/redact";
+import { botErrors, describeError, failureLog } from "./bot-errors";
 import { petDisplay, type House, type Household } from "../core/household";
 import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
@@ -81,7 +82,7 @@ import { SqliteStore, type ChatIds, type ChatRecords, type KeyValueStore, type M
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
-import { agentRoutes } from "./agent-routes";
+import { agentRoutes, toolFailureLog } from "./agent-routes";
 import { knownAgents, placePets, type Agents, type PlacedPet } from "./agents";
 import { openChannels } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
@@ -227,6 +228,16 @@ export async function startDaemon(deps: DaemonDeps) {
   let timezone = householdTimezone();
   let placed: PlacedPet[] = [];
   let monitoring: Monitoring | undefined;
+  // What a bot may be told of a failure, and the owner's log of the rest: every secret of the config and of a scout taken out.
+  const failures = failureLog((text) => events.error(text), (house, pet) => [...appliedHousehold ? householdSecrets(appliedHousehold) : [], ...scouts.secretValues(house, pet)]);
+  /** An error's words as the log may keep them: the config's secrets and every credential shape out, at the first write. Never throws. */
+  const loggable = (error: unknown) => {
+    try { return redactSecrets(error instanceof Error ? error.message : describeError(error), appliedHousehold ? householdSecrets(appliedHousehold) : []); }
+    catch { return "[details withheld: they could not be redacted]"; }
+  };
+  /** Logs a failure on its way up: whatever happens to the log line, the failure itself goes on unchanged. */
+  const logFailure = (text: () => string) => { try { events.error(text()); } catch { /* the caller rethrows the failure itself */ } };
+  const botError = botErrors(failures);
   const sideworkers = new Sideworkers({
     otherAllocations: house => [...scouts.allocations(house), ...pets.resourceAllocations(house)],
     store: records, agents, place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
@@ -246,7 +257,8 @@ export async function startDaemon(deps: DaemonDeps) {
       return (await pets.exec(house, pet)(["test", "-d", path])).ok ? path : undefined;
     },
     // In the parent's VM, as its user: the repository's hooks and filters never run on the host. A big checkout takes time.
-    makeWorktree: (house, parent, cwd, name) => makeWorktree(pets.exec(house, parent, 120_000), cwd, name),
+    makeWorktree: (house, parent, cwd, name) => makeWorktree(pets.exec(house, parent, 120_000), cwd, name,
+      (output) => botError.report(new Error(output), { house, pet: parent, what: `the git worktree of sideworker ${name}` })),
     ready: async (house, pet) => {
       const current = placed.find(item => item.house === house && item.pet === pet);
       return !!current && (await current.agent.isReady(pets.exec(house, pet), current.mode)).ready;
@@ -260,6 +272,7 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     send: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
     log: text => events.info(text),
+    botErrors: botError,
   });
   const memory = deps.memory ? new PetMemory(deps.memory, (house, pet) => placed.some(item => item.house === house && item.pet === pet), (house, pet) => sideworkers.memoryOwner(house, pet)) : undefined;
   const inboxes = new PetInboxFiles(homesDirectory(paths));
@@ -287,12 +300,13 @@ export async function startDaemon(deps: DaemonDeps) {
       // A scout's home is in its run's storage, not among the pets' homes.
       const home = placed.find(p => p.house === house && p.pet === pet)?.scout?.homePath;
       return home ? { files: new PetInboxFiles(dirname(home)), volume: basename(home) } : undefined;
-    }),
+    }, botError),
     (house, pet, event) => redactAgentEvent(event, text => scouts.redact(house, pet, text)),
     (house, pet) => {
       const worker = sideworkers.worker(house, pet);
       return { blocked: !!(worker?.starting || worker?.closing), ...(worker ? { firstRef: sideworkerTaskRef(worker) } : {}) };
     },
+    botError,
   );
   const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records);
   const houseMessages = new HouseMessages(house => {
@@ -632,6 +646,7 @@ export async function startDaemon(deps: DaemonDeps) {
     choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal),
     notify: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
     log: text => events.info(text),
+    botErrors: botError,
   });
   const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text))throw new Error("The scout's thread is not available yet");});
   chat.setSecretRequests({handle:async input=>await scoutSecretRequests.handle(input)||await secretRequests.handle(input)});
@@ -643,6 +658,7 @@ export async function startDaemon(deps: DaemonDeps) {
     choose: (caller, card, signal) => chat.ownerCard(caller.house, caller.pet, card, signal),
     notify: (caller, text) => { delivery.send(caller.house, caller.pet, { origin: "internal", text }); },
     log: (caller, text) => events.info(`bot ${caller.house}/${caller.pet}: preview ${text}`),
+    botErrors: botError,
   });
   pets.onBeforeStop((house, pet) => previews.closePet({ house, pet }));
   pets.progress.onSlow = operation => {
@@ -656,6 +672,7 @@ export async function startDaemon(deps: DaemonDeps) {
       });
     for (const { house, pet } of targets) void chat.notice(house, pet, text).catch(() => {});
   };
+  pets.onLog({ info: (text) => events.info(text), error: (text) => events.error(text) });
   // A reload that restarts a bot says why: what in its launch changed (names only), or a new image or mounts.
   pets.onRelaunch((house, pet, why) => events.info(`bot ${house}/${pet}: restarting to apply ${why.kind === "recreate" ? "a new image or mounts" : why.changed?.length ? `changed ${why.changed.join(", ")}` : "a changed launch configuration"}`));
   const lifecycleTitle = (house: string, pet: string) => petDisplay(appliedHousehold?.houses.find(item => item.name === house)?.pets.find(item => item.name === pet) ?? { name: pet });
@@ -777,7 +794,7 @@ export async function startDaemon(deps: DaemonDeps) {
     try {
       return await reload();
     } catch (error) {
-      events.error(`reload failed: ${(error as Error).message}`);
+      logFailure(() => `reload failed: ${loggable(error)}`);
       throw error;
     }
   };
@@ -803,7 +820,7 @@ export async function startDaemon(deps: DaemonDeps) {
       if (!start?.ready) throw new Error("bot VM restarted but the harness is not ready");
       delivery.resume(house, pet);
     } catch (error) {
-      events.error(`bot ${house}/${pet} VM restart failed: ${(error as Error).message}`);
+      logFailure(() => `bot ${house}/${pet} VM restart failed: ${loggable(error)}`);
       throw error;
     }
   }, (house, pet, action, notice) => delivery.prepareRestart(house, pet, notice?.timeoutMs, action, notice?.text), async (house, pet) => {
@@ -930,7 +947,8 @@ export async function startDaemon(deps: DaemonDeps) {
         // A scout's home is in its run's storage, not among the pets' homes.
         const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
         return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
-      })], caller => !!sideworkers.worker(caller.house, caller.pet) || scouts.isScout(caller), {allow:(c,name)=>!scouts.isScout(c)||SCOUT_TOOLS.includes(name),redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)}) });
+      })], caller => !!sideworkers.worker(caller.house, caller.pet) || scouts.isScout(caller), {allow:(c,name)=>!scouts.isScout(c)||SCOUT_TOOLS.includes(name),redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
+        toolFailureLog(failures)) });
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
       deps.reservedPorts?.add(agentApi.port);
       try {

@@ -1,10 +1,11 @@
 import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { expect, test } from "bun:test";
+import { HouseholdError } from "../../src/core/errors";
 import { MicrosoftConnectors } from "../../src/app/microsoft-connectors";
 import { microsoftConnectorTools } from "../../src/app/microsoft-connector-tools";
 import { microsoftConnectorRoutes } from "../../src/app/microsoft-connector-routes";
 import { microsoftRequest, microsoftPage } from "../../src/infra/microsoft/operations";
-import { microsoftText, type MicrosoftFetch } from "../../src/infra/microsoft/client";
+import { microsoftClient, microsoftText, type MicrosoftFetch } from "../../src/infra/microsoft/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
 
@@ -190,6 +191,11 @@ test("closed registry and continuation tokens cannot forward credentials, traver
   for (const bad of ["https://evil.test/v1.0/me/todo/lists/l/tasks", "https://graph.microsoft.com/v1.0/users", next + "&access_token=secret", next.replace("$top=20", "$top=500"), next.replace("/lists/l/", "/lists/other/")]) {
     expect(() => microsoftRequest("todo.tasks.list", { listId: "l", pageToken: Buffer.from(bad).toString("base64url") })).toThrow();
   }
+  // What a bot got wrong reaches it (HouseholdError), named; a token that is no URL at all is refused the same way.
+  expect(() => microsoftRequest("todo.tasks.list", { listId: "l", pageToken: Buffer.from(next.replace("$top=20", "$top=500")).toString("base64url") })).toThrow(new HouseholdError("Invalid Microsoft page size"));
+  expect(() => microsoftRequest("todo.tasks.list", { listId: "l", pageToken: "not-a-url" })).toThrow(new HouseholdError("Invalid Microsoft page token"));
+  expect(() => microsoftRequest("todo.lists.nope", {})).toThrow(HouseholdError);
+  expect(() => microsoftRequest("todo.tasks.list", { listId: "l", top: 500 })).toThrow(HouseholdError);
 });
 
 test("refresh is single-flight, persists rotated refresh token, revocation requests reconnect", async () => {
@@ -281,4 +287,9 @@ test("plain-text task bodies become escaped HTML on create and update", () => {
   expect(JSON.parse(create.init.body!).body).toEqual({ contentType: "html", content: "<div>&lt;script&gt;&amp;<br>second</div>" });
   const update = microsoftRequest("todo.tasks.update", { listId: "l", taskId: "t", changes: { body: { content: "a < b", contentType: "text" } } });
   expect(JSON.parse(update.init.body!).body.content).toBe("<div>a &lt; b</div>");
+});
+
+test("the OAuth client is Household's own unless the environment names another (a source build's)", () => {
+  expect(microsoftClient({}).id).toBe("db38d3fa-318d-4940-910f-56e7cf1506be");
+  expect(microsoftClient({ HOUSEHOLD_MICROSOFT_CLIENT_ID: "my-id" })).toEqual({ id: "my-id" });
 });

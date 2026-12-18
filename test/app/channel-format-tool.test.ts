@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { agentRoutes } from "../../src/app/agent-routes";
+import { HouseholdError } from "../../src/core/errors";
 
 test("channel_format resolves the authenticated pet's default or requested channel and returns adapter instructions", async () => {
   const calls: unknown[][] = [];
@@ -11,7 +12,7 @@ test("channel_format resolves the authenticated pet's default or requested chann
       react: async () => ({ id: "m1", reaction: null }),
       replyFormat: (house, pet, channel) => {
         calls.push([house, pet, channel]);
-        if (channel === "c9") throw new Error("not a channel you are in");
+        if (channel === "c9") throw new HouseholdError("not a channel you are in"); // as Chat refuses
         return { channel: channel ?? "c1", ...format };
       },
     },

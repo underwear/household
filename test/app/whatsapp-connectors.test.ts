@@ -4,8 +4,10 @@ import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval, type 
 import { WhatsAppConnectors } from "../../src/app/whatsapp-connectors";
 import { whatsappConnectorTools } from "../../src/app/whatsapp-connector-tools";
 import { whatsappConnectorRoutes } from "../../src/app/whatsapp-connector-routes";
-import { closeReason, convert, forgetWaWebVersion, mediaSource, waWebVersion, type WhatsAppClient, type WhatsAppClientOptions } from "../../src/infra/whatsapp/client";
+import { closeReason, convert, mediaSource, WaWebVersion, type WhatsAppClient, type WhatsAppClientOptions } from "../../src/infra/whatsapp/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { whatsappOperation } from "../../src/infra/whatsapp/operations";
+import { HouseholdError } from "../../src/core/errors";
 import type { House } from "../../src/core/household";
 
 const caller = { house: "home", pet: "alice" };
@@ -49,21 +51,20 @@ function setup(approval?: ConnectorWriteApproval) {
 }
 
 test("the WhatsApp Web version is WhatsApp's current one: kept six hours, asked again after a refusal, Baileys' own when it cannot be asked", async () => {
-  forgetWaWebVersion();
   let calls = 0, answer: () => Promise<{ version: [number, number, number]; isLatest?: boolean }> = async () => ({ version: [2, 3000, 1], isLatest: true });
   const fetch = () => { calls++; return answer(); };
-  expect(await waWebVersion(fetch, 0)).toEqual([2, 3000, 1]);
-  expect(await waWebVersion(fetch, 60 * 60_000)).toEqual([2, 3000, 1]);
+  const versions = new WaWebVersion(fetch);
+  expect(await versions.current(0)).toEqual([2, 3000, 1]);
+  expect(await versions.current(60 * 60_000)).toEqual([2, 3000, 1]);
   expect(calls).toBe(1); // kept
   answer = async () => ({ version: [2, 3000, 2], isLatest: true });
-  expect(await waWebVersion(fetch, 2 * 60 * 60_000, true)).toEqual([2, 3000, 2]); // asked again after a 405
+  expect(await versions.current(2 * 60 * 60_000, true)).toEqual([2, 3000, 2]); // asked again after a 405
   answer = async () => { throw new Error("offline"); };
-  expect(await waWebVersion(fetch, 7 * 60 * 60_000)).toEqual([2, 3000, 2]); // the last known one
+  expect(await versions.current(7 * 60 * 60_000)).toEqual([2, 3000, 2]); // the last known one
   answer = async () => ({ version: [2, 2, 2], isLatest: false });
-  expect(await waWebVersion(fetch, 14 * 60 * 60_000)).toEqual([2, 3000, 2]); // not the current one: kept the last known
-  forgetWaWebVersion();
+  expect(await versions.current(14 * 60 * 60_000)).toEqual([2, 3000, 2]); // not the current one: kept the last known
   answer = async () => { throw new Error("offline"); };
-  expect(await waWebVersion(fetch, 0)).toBeUndefined(); // Baileys' own, then
+  expect(await new WaWebVersion(fetch).current(0)).toBeUndefined(); // Baileys' own, then
   expect(closeReason(405)).toBe("WhatsApp refused this client version (405)");
   expect(closeReason(499, "boom")).toBe("closed (499): boom");
   expect(closeReason(undefined)).toBe("closed");
@@ -421,4 +422,10 @@ test("someone reusing a message id changes nothing; a text can come back in a la
   w.editMessage("c", chat, "z", { text: "C", at: 40 }, { fromMe: false, sender: anna });
   w.editMessage("c", chat, "z", { text: "A", at: 30 }, { fromMe: false, sender: anna });
   expect(w.message("c", chat, "z")).toMatchObject({ text: "C", previous: [{ text: "A" }, { text: "B", until: new Date(30_000).toISOString() }, { text: "A", until: new Date(40_000).toISOString() }] });
+});
+
+test("an unknown operation or wrong parameters are refusals the bot reads (HouseholdError), naming what is wrong", () => {
+  expect(() => whatsappOperation("chats.delete", {})).toThrow(new HouseholdError("Unknown WhatsApp operation; call household_connectors_whatsapp_operations"));
+  expect(() => whatsappOperation("chats.list", { limit: 1000 })).toThrow(HouseholdError);
+  expect(() => whatsappOperation("chats.list", { limit: 1000 })).toThrow("Invalid parameters: limit:");
 });

@@ -225,7 +225,7 @@ export class GoogleConnectors {
       const p = review as { path: string; name?: string; contentType?: string; parents?: string[]; description?: string };
       let bytes: Uint8Array;
       try { bytes = await this.files!.read(caller, p.path, MAX_DRIVE_FILE_BYTES); } catch (error) {
-        throw new HouseholdError(`Could not read ~/.household/outbox/${p.path} (${error instanceof Error ? error.message : "unreadable"}); files up to 50 MiB can be uploaded. Nothing was uploaded.`);
+        throw new HouseholdError(`Could not read ~/.household/outbox/${p.path} (${error instanceof HouseholdError ? error.message : "unreadable"}); files up to 50 MiB can be uploaded. Nothing was uploaded.`);
       }
       const name = p.name ?? basename(p.path), contentType = p.contentType ?? mediaTypeOf(name);
       file = { bytes, contentType };

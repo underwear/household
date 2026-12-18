@@ -1,11 +1,12 @@
 import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { expect, test } from "bun:test";
+import { HouseholdError } from "../../src/core/errors";
 import { GoogleConnectors, inboxName } from "../../src/app/google-connectors";
 import { googleConnectorTools } from "../../src/app/google-connector-tools";
 import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
 import { GOOGLE_SCOPES, GOOGLE_WRITE_SCOPES } from "../../src/core/google-connectors";
 import { googleRequest } from "../../src/infra/google/operations";
-import { boundedText, type GoogleFetch } from "../../src/infra/google/client";
+import { boundedText, googleClient, type GoogleFetch } from "../../src/infra/google/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
 
@@ -163,6 +164,9 @@ test("closed API registry rejects SSRF, traversal, arbitrary parameters, sharing
   for (const name of ["https://evil.test", "__proto__", "drive.permissions.create", "drive.files.delete", "gmail.messages.delete"]) expect(() => googleRequest(name, {})).toThrow();
   for (const params of [{ id: ".." }, { id: "a/b" }, { id: "\\x" }, { id: "a", url: "https://evil.test" }]) expect(() => googleRequest("drive.files.get", params)).toThrow();
   expect(() => googleRequest("gmail.messages.list", { maxResults: 1000 })).toThrow();
+  // What a bot got wrong reaches it (HouseholdError): the operation's name, the parameters' problems.
+  expect(() => googleRequest("gmail.messages.delete", {})).toThrow(HouseholdError);
+  expect(() => googleRequest("gmail.messages.list", { maxResults: 1000 })).toThrow(HouseholdError);
   const { url } = googleRequest("calendar.events.list", { calendarId: "a@example.com", q: "a&access_token=evil" });
   expect(url.origin).toBe("https://www.googleapis.com");
   expect(url.searchParams.get("access_token")).toBeNull();
@@ -409,4 +413,10 @@ test("Drive names fit the inbox: no leading dots or slashes, cut by bytes betwee
   expect(long).toEndWith(".pdf");
   expect(long).not.toContain("\uFFFD");
   expect([...long].every(ch => ch.codePointAt(0)! < 0xd800 || ch.codePointAt(0)! > 0xdfff)).toBe(true);
+});
+
+test("the OAuth client is Household's own unless the environment names another (a source build's)", () => {
+  expect(googleClient({}).id).toEndWith(".apps.googleusercontent.com");
+  expect(googleClient({}).secret).toBe(""); // only a release build has the desktop client's secret bundled
+  expect(googleClient({ HOUSEHOLD_GOOGLE_CLIENT_ID: "my-id", HOUSEHOLD_GOOGLE_CLIENT_SECRET: "my-secret" })).toEqual({ id: "my-id", secret: "my-secret" });
 });

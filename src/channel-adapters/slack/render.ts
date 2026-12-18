@@ -1,4 +1,5 @@
 import type { Choices, StatusView } from "../../core/channel";
+import { HouseholdError } from "../../core/errors";
 
 export const escapeSlack = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 export const slackCommands = (text: string) => text.replace(/\/(secret|stop)\b/g, "!$1");
@@ -7,7 +8,7 @@ export const plainHtml = (text: string) => text.replace(/<br\s*\/?\s*>/gi, "\n")
 export const quietMarkdown = (text: string) => text.replace(/<!(?:here|channel|everyone|subteam\^[^>]*)>/g, match => escapeSlack(match));
 export const cut = (text: string, length: number) => [...text].slice(0, length).join("");
 export function pieces(text: string, limit = 2800): string[] {
-  if (!text.trim()) throw new Error("Nothing to post: the text is empty");
+  if (!text.trim()) throw new HouseholdError("Nothing to post: the text is empty");
   const chars = [...text];
   const result: string[] = [];
   while (chars.length) {
@@ -35,7 +36,7 @@ export function choiceBlocks(choices: Choices = []): object[] {
       };
     }) });
   }
-  if (blocks.length > 40) throw new Error("Too many Slack button rows");
+  if (blocks.length > 40) throw new HouseholdError("Too many Slack button rows");
   return blocks;
 }
 export function blocks(text: string, choices?: Choices, note?: string): object[] {

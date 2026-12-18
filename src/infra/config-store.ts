@@ -12,7 +12,7 @@ import { basename, dirname, join } from "node:path";
 import { isMap, isNode, isScalar, isSeq, Pair, parseDocument, Scalar, type Document } from "yaml";
 import { normalLifecycle, type PetLifecycle } from "../core/lifecycle";
 import { emojiOf } from "../core/emoji";
-import { HouseholdError } from "../core/errors";
+import { HouseholdError, OwnerError } from "../core/errors";
 import { DEFAULT_HARNESS } from "../core/agent";
 import { joining, PLATFORMS, type ChannelConfig } from "../core/channels";
 import { assertCanAddPet, assertCanCreateHouse, findHouse, sameOwner, type House, type Household, type Owner } from "../core/household";
@@ -20,7 +20,7 @@ import { PROVIDERS, type Provider } from "../core/keys";
 import { assertName } from "../core/names";
 import { DEFAULT_SECRET_HEADER, type Secret } from "../core/secrets";
 import { allowEntryError, formatAllowEntry, parseAllowEntry, parseEndpoint, sameEndpoint, type AllowEntry } from "../core/network-policy";
-import { ownerIdOf, parseHousehold, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, capabilityDefinitionSchema } from "./config-schema";
+import { ConfigInvalid, ownerIdOf, parseHousehold, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, capabilityDefinitionSchema } from "./config-schema";
 import { withFileLock } from "./file-lock";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
 import { configVersionOf, setConfigVersion, setIn } from "./yaml-doc";
@@ -355,10 +355,13 @@ export class ConfigStore {
       if (changes.length) throw new ScoutRevisionError(staleDraftMessage(definition.name, changes));
       if (index < 0) append(doc, ["houses", house, "scouts"], raw);
       else doc.setIn(["houses", house, "scouts", index], doc.createNode(raw));
-      if (!ownRaw) return;
+      // What it wrote: the scout (and its own capability), where the parsed lists have them.
+      const touched: PropertyKey[][] = [["houses", house, "scouts", index < 0 ? found.scouts?.length ?? 0 : index]];
+      if (!ownRaw) return touched;
       const at = found.capabilities?.findIndex(capability => capability.owner === definition.name) ?? -1;
       if (at < 0) append(doc, ["houses", house, "capabilities"], ownRaw);
       else doc.setIn(["houses", house, "capabilities", at], doc.createNode(ownRaw));
+      return [...touched, ["houses", house, "capabilities", at < 0 ? found.capabilities?.length ?? 0 : at]];
     }, dryRun);
   }
 
@@ -678,9 +681,9 @@ export class ConfigStore {
     const file = Bun.file(this.path);
     const doc = parseDocument((await file.exists()) ? await file.text() : "");
     // Its first line only: the rest quotes the file, and the file holds tokens and keys.
-    if (doc.errors.length > 0) throw new HouseholdError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}${wildcardHint(doc.errors[0]!.message)}`);
+    if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}${wildcardHint(doc.errors[0]!.message)}`);
     const version = configVersionOf(doc);
-    if (version > CONFIG_VERSION) throw new HouseholdError(`${this.path} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION}): update Household, or restore the backup taken before it migrated (house migrate backups)`);
+    if (version > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION}): update Household, or restore the backup taken before it migrated (house migrate backups)`);
     return { doc, household: parseHousehold(plainOf(doc, this.path), this.path) };
   }
 
@@ -730,7 +733,11 @@ export class ConfigStore {
   }
 
   /** `dryRun`: the edit is made and checked as any other, then not written (whether it would hold, said before it is asked for). */
-  private async edit(change: (doc: Document, household: Household) => void, dryRun = false): Promise<Household> {
+  /**
+   * `change` may return the paths it wrote: a schema failure after it (the config was valid as read, under the same
+   * lock) is then the edit's own (`ConfigInvalid` stage "edit"), and names them.
+   */
+  private async edit(change: (doc: Document, household: Household) => void | PropertyKey[][], dryRun = false): Promise<Household> {
     await mkdir(dirname(this.path), { recursive: true });
     const fresh = !existsSync(this.path);
     return withFileLock(this.path, async () => {
@@ -738,8 +745,14 @@ export class ConfigStore {
       if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
       if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
       const before = new Set(this.check(household));
-      change(doc, household);
-      const written = parseHousehold(doc.toJS(), this.path); // an edit that breaks the config is not written
+      // Most edits return nothing of the kind (a one-line arrow may return whatever its call does).
+      const returned: unknown = change(doc, household), touched = Array.isArray(returned) ? returned as PropertyKey[][] : [];
+      let written: Household;
+      try { written = parseHousehold(doc.toJS(), this.path); } // an edit that breaks the config is not written
+      catch (error) {
+        if (error instanceof ConfigInvalid) throw new ConfigInvalid(error.source, error.issues, error.list, "edit", touched);
+        throw error;
+      }
       if (configVersionOf(doc) < 4 && written.houses.some(house => house.secrets?.length)) throw new HouseholdError("Workspace secrets need config migration first: run house migrate apply, or start Household to migrate with a backup");
       const problem = this.overBudget(household, written);
       if (problem) throw new HouseholdError(problem);
@@ -923,7 +936,7 @@ function plainOf(doc: Document, path: string): unknown {
     return doc.toJS();
   } catch (error) {
     const message = (error as Error).message;
-    throw new HouseholdError(`invalid YAML in ${path}: ${message.split("\n")[0]}${wildcardHint(message)}`);
+    throw new OwnerError(`invalid YAML in ${path}: ${message.split("\n")[0]}${wildcardHint(message)}`);
   }
 }
 

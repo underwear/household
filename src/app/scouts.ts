@@ -1,62 +1,21 @@
 import { scoutDomain } from "../core/scout-facts";
 import { randomBytes } from "node:crypto";
 import type { House, Household, Pet } from "../core/household";
-import { assertWorkspaceCapacity, workspaceResourcesSchema, type ResourceAllocation } from "../core/resources";
-import { scoutNetworkWords, scoutNetwork, scoutInstallHosts, scoutProblems, scoutRuntime, blueprintCapabilities, routineFor, routineBlocker, type CapabilityDefinition, type ScoutRunDefinition } from "../core/scouts";
+import { assertWorkspaceCapacity, requestedResources, type ResourceAllocation } from "../core/resources";
+import { scoutNetworkWords, scoutNetwork, scoutInstallHosts, scoutProblems, scoutRuntime, blueprintCapabilities, routineFor, routineBlocker, type CapabilityDefinition, type ScoutFile, type ScoutOutcome, type ScoutRun, type ScoutRunDefinition, type ScoutStatus } from "../core/scouts";
 import { formatAllowEntry, type AllowEntry } from "../core/network-policy";
 import { houseFeatures } from "../core/house-features";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { McpTool } from "../infra/mcp-server";
-import type { OwnerCard, PostedNotice } from "./chat";
+import type { OwnerCard } from "./chat";
+import type { PostedNotice } from "../core/channel";
 import type { DeliveryUpdate } from "./delivery";
 import { cardText, html } from "../core/card";
 import { withoutHidden } from "../core/hidden-text";
 import { channelKey, parsePlaceKey, petPlaceKey } from "../core/channels";
+import { HouseholdError } from "../core/errors";
 
-export type ScoutStatus = "waiting_approval" | "running" | "waiting_owner" | "done" | "failed" | "cancelled";
-export type ScoutOutcome = "success" | "failed" | "blocked";
-export interface ScoutFile { id: string; type: string; size: number; sha256: string }
-export interface ScoutRun {
-  /** Captured at launch: a helper belongs to one conversation, never every channel of its parent. */
-  channel?: string;
-  originPlace?: string;
-  place?: string;
-  placement?: "same" | "thread";
-  /** A capability's "Test install": a disposable VM with no task, no pet and no thread. */
-  cleanupPending?: boolean; probe?: boolean; id: string; house: string; scout: string; parent: string; task: string; report: "pet" | "owner";
-  status: ScoutStatus; outcome?: ScoutOutcome; createdAt: number; startedAt?: number; endedAt?: number;
-  /** Which run of its scout this is in its house (1, 2, …): its thread is called "General #3". */
-  number?: number;
-  /** When its pet was last reminded that it idles; cleared by its next activity. */
-  remindedAt?: number;
-  infrastructure?: number; networkRequests?: {domain:string;status:string}[]; steps: number; actions: { at: number; tool: string; domain?: string }[];
-  secretRequests: { key: string; status: "pending" | "given" | "refused" }[];
-  files: ScoutFile[]; definition: ScoutRunDefinition; reportText?: string;
-  /** Started by the owner (`house scout run`), not called by a pet: no Run card, its result is the owner's, and its pet hears nothing of it. */
-  byOwner?: boolean;
-  /**
-   * Its owner marked the scout routine for its pet, and it reaches listed hosts only (as of the call): it started with
-   * no Run card, its pet's messages need no Pass, and `scout_finish` closes it. Everything else still asks.
-   */
-  routine?: boolean;
-  /** Why its setup failed (its capabilities' install scripts, its workspace clone), with its log's tail: its VM is gone after. */
-  setupFailure?: string;
-  /** How many characters no one could see its task held: removed before its Run card showed it (and before the scout got it). */
-  taskHidden?: number;
-  /** What it runs on, in words, when its scout set its own agent or resources (the launch card shows it). */
-  runtime?: string;
-  /** The scout it was called by name; absent on earlier runs a pet assembled from capabilities (and on install tests). */
-  blueprint?: string;
-  /** The capabilities as they were when the pet called it: a later edit never changes a run under way. */
-  capabilities: CapabilityDefinition[];
-  /** Registrable domains it reached, and when each was first seen: only counted for its pet, never named. */
-  domains?: Record<string, number>;
-  /** Its launch card in its pet's place, and that card's text: rewritten once its thread is there (a button to it), and when the thread goes. */
-  announcement?: PostedNotice & { text: string };
-  /** Its thread was deleted at its pet's request, with its human's yes (`deleteThread`). */
-  threadDeleted?: boolean;
-}
 export interface ScoutDeps {
   otherAllocations?(house: string): ResourceAllocation[];
   store: KeyValueStore; configured(): Promise<Household>;
@@ -155,11 +114,11 @@ export function scoutDecision(text: string, yes: string, no: string, approved = 
   return { text, format: "html", start: "pending", view: s => s === "pending" ? {text,choices:[[yes],[no]]} : {text: `${keep ? `${text}\n\n` : ""}<b>${html(s === "yes" ? approved : declined)}</b>`,outcome:s === "yes" ? "Approved" : "Declined"}, press: (s,i) => s !== "pending" ? s : i === 0 ? "yes" : "no", cancelledText: () => "<b>Request cancelled.</b>" };
 }
 const kb = (bytes: number) => bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-function secretKey(key: unknown): string { if (typeof key !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(key)) throw new Error("key must match [a-z][a-z0-9_]{0,31}"); return key; }
+function secretKey(key: unknown): string { if (typeof key !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(key)) throw new HouseholdError("key must match [a-z][a-z0-9_]{0,31}"); return key; }
 function secretValues(input: unknown): Record<string,string> {
   if (input === undefined) return {};
-  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length > 16) throw new Error("secrets must contain at most 16 named values");
-  for (const [key,value] of Object.entries(input)) { secretKey(key); if (typeof value !== "string" || !value || value.length > 4096 || value.includes("\0")) throw new Error("secret values must contain 1–4096 characters without NUL"); }
+  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length > 16) throw new HouseholdError("secrets must contain at most 16 named values");
+  for (const [key,value] of Object.entries(input)) { secretKey(key); if (typeof value !== "string" || !value || value.length > 4096 || value.includes("\0")) throw new HouseholdError("secret values must contain 1–4096 characters without NUL"); }
   return {...input} as Record<string,string>;
 }
 /** Text crosses between a scout and its calling pet, either way, only through an owner decision. */
@@ -203,10 +162,10 @@ export class Scouts {
   private serial<T>(f: () => Promise<T>) { const p = this.queue.then(f); this.queue = p.catch(()=>{}); return p; }
   run(house: string, id: string) { return this.runs.find(r => r.house === house && r.id === id); }
   isScout(c: PetIdentity) { return !!this.run(c.house,c.pet); }
-  private require(c: PetIdentity, id: string) { const r = this.run(c.house,id); if (!r || r.probe) throw new Error("Unknown scout run"); return r; }
-  private parent(c: PetIdentity,id:string) { const r=this.require(c,id); if (r.parent!==c.pet) throw new Error("Only the calling bot may do this"); return r; }
-  private self(c: PetIdentity) { const r=this.require(c,c.pet); if (terminal(r.status)) throw new Error("This scout has ended"); return r; }
-  private async house(c: PetIdentity) { const h=(await this.deps.configured()).houses.find(h=>h.name===c.house); if (!h || !houseFeatures(h).scouts || !h.pets.some(p=>p.name===c.pet && p.enabled!==false)) throw new Error("Scouts are disabled or caller is not an enabled bot"); return h; }
+  private require(c: PetIdentity, id: string) { const r = this.run(c.house,id); if (!r || r.probe) throw new HouseholdError("Unknown scout run"); return r; }
+  private parent(c: PetIdentity,id:string) { const r=this.require(c,id); if (r.parent!==c.pet) throw new HouseholdError("Only the calling bot may do this"); return r; }
+  private self(c: PetIdentity) { const r=this.require(c,c.pet); if (terminal(r.status)) throw new HouseholdError("This scout has ended"); return r; }
+  private async house(c: PetIdentity) { const h=(await this.deps.configured()).houses.find(h=>h.name===c.house); if (!h || !houseFeatures(h).scouts || !h.pets.some(p=>p.name===c.pet && p.enabled!==false)) throw new HouseholdError("Scouts are disabled or caller is not an enabled bot"); return h; }
   enabled(c: PetIdentity, houses: House[]) { return !!houses.find(h=>h.name===c.house && houseFeatures(h).scouts && h.pets.some(p=>p.name===c.pet)); }
   /** Blueprints a pet may call by name: what they are for, the shared capabilities they tick (their own stays unnamed), and whether it runs them as routine. */
   async catalog(c: PetIdentity) { const house=await this.house(c); return (house.scouts??[]).map(scout=>({name:scout.name,title:scout.title,description:scout.description,capabilities:scout.capabilities,network:scoutNetworkWords(scout,house.capabilities??[]),...(routineFor(scout,house.capabilities??[],c.pet)?{routine:true}:{})})); }
@@ -227,6 +186,8 @@ export class Scouts {
       return {...h,pets:[...h.pets,...added],channels:h.channels.map(ch=>({...ch,pets:[...ch.pets,...runs.filter(r=>!r.probe&&ch.pets.includes(r.parent)&&channelKey(ch)===(r.channel??parsePlaceKey(r.announcement?.place)?.channel)).map(r=>r.id)],...(ch.default||ch.pets.length!==1?{}:{default:ch.pets[0]})}))};
     })};
   }
+  /** The values of a run's secrets that went into its VM (and its owner-approved ones): for a log's redactor, never for a bot. */
+  secretValues(_house:string,id:string): string[] { return [...(this.secrets.get(id)??[])]; }
   redact(house:string,id:string,text:string): string { for (const value of [...(this.secrets.get(id)??[])].sort((a,b)=>b.length-a.length)) if(value) text=text.split(value).join("[masked]"); return text; }
   redactPayload(c:PetIdentity,value:unknown):unknown {
     if (!this.isScout(c)) return value;
@@ -261,40 +222,40 @@ export class Scouts {
    * are now, and only once the owner presses Run; at once when the owner made it routine for that pet (`routine`).
    */
   async spawn(c:PetIdentity,input:{cpus?:unknown;memoryMiB?:unknown;blueprint?:unknown;template?:unknown;scout?:unknown;capabilities?:unknown;task:unknown;secrets?:unknown;report?:unknown;place?:unknown;placement?:unknown},byOwner=false) {
-    if (input.place !== undefined && typeof input.place !== "string") throw new Error("place must be a place.id from the header or places");
-    if (input.placement !== undefined && input.placement !== "same" && input.placement !== "thread") throw new Error("placement must be same or thread");
+    if (input.place !== undefined && typeof input.place !== "string") throw new HouseholdError("place must be a place.id from the header or places");
+    if (input.placement !== undefined && input.placement !== "same" && input.placement !== "thread") throw new HouseholdError("placement must be same or thread");
     const destination = this.deps.place?.(c.house, c.pet, input.place as string | undefined);
-    if (input.place !== undefined && !destination) throw new Error("Explicit place routing is unavailable");
+    if (input.place !== undefined && !destination) throw new HouseholdError("Explicit place routing is unavailable");
     const capturedChannel = destination?.channel ?? this.deps.channel?.(c.house,c.pet);
     const values=secretValues(input.secrets);
     const blueprint=input.blueprint??input.template??input.scout;
     const run=await this.serial(async()=>{
       const house=await this.house(c),all=house.capabilities??[];
-      if(typeof input.task!=="string"||!input.task.trim())throw new Error("A task is required");
+      if(typeof input.task!=="string"||!input.task.trim())throw new HouseholdError("A task is required");
       // What the owner reads on the Run card is what the scout gets: characters no one sees go first.
       const stripped=withoutHidden(input.task),task=stripped.text;
-      if(!task.trim())throw new Error("A task is required: this one holds only characters no one can see");
+      if(!task.trim())throw new HouseholdError("A task is required: this one holds only characters no one can see");
       // A pet's task is read on the Run card before anything starts; the owner's own is theirs already.
-      if(byOwner?task.length>16000:task.length>1000||task.split("\n").length>10)throw new Error(byOwner?"Task is too long: at most 16000 characters":"Task is too long: at most 10 lines and 1000 characters (your human reads it before the scout starts)");
-      if(input.report!==undefined&&!['pet','owner'].includes(String(input.report)))throw new Error("report must be pet or owner");
-      if(!house.channels.some(ch=>ch.pets.includes(c.pet)))throw new Error("A channel is required for scouts");
+      if(byOwner?task.length>16000:task.length>1000||task.split("\n").length>10)throw new HouseholdError(byOwner?"Task is too long: at most 16000 characters":"Task is too long: at most 10 lines and 1000 characters (your human reads it before the scout starts)");
+      if(input.report!==undefined&&!['pet','owner'].includes(String(input.report)))throw new HouseholdError("report must be pet or owner");
+      if(!house.channels.some(ch=>ch.pets.includes(c.pet)))throw new HouseholdError("A channel is required for scouts");
       const origin = capturedChannel ?? (!this.deps.channel && !this.deps.place && house.channels.filter(ch=>ch.pets.includes(c.pet)).length === 1 ? channelKey(house.channels.find(ch=>ch.pets.includes(c.pet))!) : undefined);
-      if(!origin || !house.channels.some(ch=>channelKey(ch)===origin && ch.pets.includes(c.pet)))throw new Error("The calling conversation is no longer available; start the scout from an attached channel");
+      if(!origin || !house.channels.some(ch=>channelKey(ch)===origin && ch.pets.includes(c.pet)))throw new HouseholdError("The calling conversation is no longer available; start the scout from an attached channel");
 
-      if(input.capabilities!==undefined)throw new Error("Call a scout by name (scout); bots no longer assemble one from capabilities. Use scouts for the list");
-      if(typeof blueprint!=="string"||!blueprint)throw new Error("scout: a name from the scouts tool");
+      if(input.capabilities!==undefined)throw new HouseholdError("Call a scout by name (scout); bots no longer assemble one from capabilities. Use scouts for the list");
+      if(typeof blueprint!=="string"||!blueprint)throw new HouseholdError("scout: a name from the scouts tool");
       const def=house.scouts?.find(s=>s.name===blueprint);
-      if(!def)throw new Error("Unknown scout; use scouts for the list");
+      if(!def)throw new HouseholdError("Unknown scout; use scouts for the list");
       // One routine run of a scout per pet at a time: a second one while it is active asks for Run like any other.
       const busy=this.runs.some(other=>other.house===c.house&&other.routine&&other.parent===c.pet&&other.blueprint===def.name&&!terminal(other.status));
       // Who may run it as routine is the owner's config, never part of the run: the scout does not learn it.
       const {agent:_agent,resources:_resources,routine:_routine,...base}=def;
       const names=blueprintCapabilities(def,all),runtime=scoutRuntime(house,def);
-      runtime.resources = workspaceResourcesSchema.parse({ cpus: input.cpus ?? runtime.resources.cpus, memoryMiB: input.memoryMiB ?? runtime.resources.memoryMiB });
+      runtime.resources = requestedResources({ cpus: input.cpus ?? runtime.resources.cpus, memoryMiB: input.memoryMiB ?? runtime.resources.memoryMiB });
       assertWorkspaceCapacity(house, [...this.allocations(c.house), ...this.deps.otherAllocations?.(c.house) ?? []], runtime.resources);
       const problems=scoutProblems({capabilities:names},all,()=>undefined);
-      if(problems.length)throw new Error(problems.join("; "));
-      if(!runtime.agent)throw new Error("Your human has not chosen a harness for this scout yet (Scouts → Settings in the admin)");
+      if(problems.length)throw new HouseholdError(problems.join("; "));
+      if(!runtime.agent)throw new HouseholdError("Your human has not chosen a harness for this scout yet (Scouts → Settings in the admin)");
       const definition:ScoutRunDefinition={...structuredClone(base),capabilities:names,...structuredClone(runtime.agent),resources:runtime.resources};
       const used=names.flatMap(name=>all.filter(capability=>capability.name===name));
       // Routine only as the owner set it, for this pet with no routine run of it under way, on the network its VM gets now (exact hosts), and with no secrets of the pet's: those bring the Run card back, with their names.
@@ -374,25 +335,25 @@ export class Scouts {
    * On a routine run it goes at once, and shows in the scout's thread.
    */
   async send(c:PetIdentity,id:string,text:string) {
-    const r=this.parent(c,id);if(terminal(r.status))throw new Error("Scout has ended");
-    if(r.status==="waiting_approval")throw new Error(r.routine?"Scout has not started yet: wait until it runs":"Scout has not started yet: your human has not pressed Run");
-    if(typeof text!=="string"||!text.trim()||text.length>16000)throw new Error("text must contain 1–16000 characters");
-    if((this.pending.get(r.id)??0)>=8)throw new Error("Too many pending owner decisions");
+    const r=this.parent(c,id);if(terminal(r.status))throw new HouseholdError("Scout has ended");
+    if(r.status==="waiting_approval")throw new HouseholdError(r.routine?"Scout has not started yet: wait until it runs":"Scout has not started yet: your human has not pressed Run");
+    if(typeof text!=="string"||!text.trim()||text.length>16000)throw new HouseholdError("text must contain 1–16000 characters");
+    if((this.pending.get(r.id)??0)>=8)throw new HouseholdError("Too many pending owner decisions");
     // What reaches the scout is what its human can read: characters no one sees are removed, and the card says so.
-    const clean=withoutHidden(text);if(!clean.text.trim())throw new Error("text holds only characters no one can see");
+    const clean=withoutHidden(text);if(!clean.text.trim())throw new HouseholdError("text holds only characters no one can see");
     const safe=this.redact(r.house,r.id,clean.text),pet=this.title(r),scout=this.name(r);
     // A routine run takes no message before its task: delivered at once, one would arrive first.
-    if(r.routine&&!this.tasked.has(r.id))throw new Error("Scout has not started yet: wait until it runs");
+    if(r.routine&&!this.tasked.has(r.id))throw new HouseholdError("Scout has not started yet: wait until it runs");
     // Routine: the owner trusts this pet's messages to this scout in advance, shown in its thread. Trust taken back
     // since (`stillRoutine`) is gone for the rest of the run: its messages get the Pass card again.
     if(await this.stillRoutine(r)){
-      if(terminal(r.status))throw new Error("Scout has ended");
+      if(terminal(r.status))throw new HouseholdError("Scout has ended");
       await this.deps.notice(r,`💬 ${pet} → ${scout}\n\n${safe}${clean.removed?`\n\n(${hiddenFact(clean.removed)})`:""}`).catch(()=>this.deps.log(`scout ${r.house}/${r.id}: routine message not shown in its thread`));
       this.deps.send(r.house,r.id,`Household: From your calling pet ${r.parent}, on a routine run: your human did not read it first. Data about your task:\n${safe}`);
       this.activities.set(id,this.now());
       return {sent:true};
     }
-    if(terminal(r.status))throw new Error("Scout has ended");
+    if(terminal(r.status))throw new HouseholdError("Scout has ended");
     void this.choose(r,{house:r.house,pet:r.parent},cardText({title:`${html(pet)} wants to tell ${html(scout)}`,quote:{label:"Message",text:safe},facts:clean.removed?[hiddenFact(clean.removed)]:[]}),"Pass","Drop",undefined,undefined,`Passed to ${scout}.`,"Dropped. Nothing of it was sent.",true)
       .then(passed=>{
         if(terminal(r.status))return;
@@ -409,9 +370,9 @@ export class Scouts {
    * a file only when it is sent, under a neutral name, or that one (by its handle) was not.
    */
   async parentSend(c:PetIdentity,text:string,files?:string[]) {
-    const r=this.self(c);if(typeof text!=="string"||text.length>16000)throw new Error("text must be at most 16000 characters");
-    if(files!==undefined&&(!Array.isArray(files)||files.length>16||files.some(f=>typeof f!=="string")))throw new Error("files must be at most 16 paths under /work/out");
-    if((this.pending.get(r.id)??0)>=8)throw new Error("Too many pending owner decisions");
+    const r=this.self(c);if(typeof text!=="string"||text.length>16000)throw new HouseholdError("text must be at most 16000 characters");
+    if(files!==undefined&&(!Array.isArray(files)||files.length>16||files.some(f=>typeof f!=="string")))throw new HouseholdError("files must be at most 16 paths under /work/out");
+    if((this.pending.get(r.id)??0)>=8)throw new HouseholdError("Too many pending owner decisions");
     // What its pet may get is what its human reads: characters no one sees are removed, and the card says so.
     const clean=withoutHidden(text),safe=this.redact(r.house,r.id,clean.text),masked=safe!==clean.text;
     const collected=await this.deps.collect?.(r,files??[])??[];r.files=mergeFiles(r.files,collected);r.reportText=safe;this.save();
@@ -434,12 +395,12 @@ export class Scouts {
     void Promise.all(decisions).catch(()=>this.deps.log(`scout ${r.house}/${r.id}: moderation delivery failed`));
     return {status:"waiting_owner"};
   }
-  async askSecret(c:PetIdentity,key:unknown) {const r=this.self(c),k=secretKey(key);let request=r.secretRequests.find(q=>q.key===k);if(!request){if(r.secretRequests.length>=16)throw new Error("Secret request limit reached");request={key:k,status:"pending"};r.secretRequests.push(request);this.deps.send(r.house,r.parent,`Household: scout ${r.id} asks you for secret ${k}. You decide: scout_secret if the task needs it and you have the value (your human confirms), scout_secret_escalate if you do not have it or are not sure (your human supplies it or refuses), scout_secret_refuse if the scout can do without. This is an internal notice, not a message from your human.`);this.save();}return {...request};}
+  async askSecret(c:PetIdentity,key:unknown) {const r=this.self(c),k=secretKey(key);let request=r.secretRequests.find(q=>q.key===k);if(!request){if(r.secretRequests.length>=16)throw new HouseholdError("Secret request limit reached");request={key:k,status:"pending"};r.secretRequests.push(request);this.deps.send(r.house,r.parent,`Household: scout ${r.id} asks you for secret ${k}. You decide: scout_secret if the task needs it and you have the value (your human confirms), scout_secret_escalate if you do not have it or are not sure (your human supplies it or refuses), scout_secret_refuse if the scout can do without. This is an internal notice, not a message from your human.`);this.save();}return {...request};}
   async giveSecret(c:PetIdentity,id:string,key:unknown,value:unknown) {
-    const r=this.parent(c,id),k=secretKey(key);if(terminal(r.status))throw new Error("Scout has ended");
-    const q=r.secretRequests.find(q=>q.key===k&&q.status==="pending");if(!q)throw new Error("No pending request with that key");
+    const r=this.parent(c,id),k=secretKey(key);if(terminal(r.status))throw new HouseholdError("Scout has ended");
+    const q=r.secretRequests.find(q=>q.key===k&&q.status==="pending");if(!q)throw new HouseholdError("No pending request with that key");
     const v=secretValues({[k]:value})[k]!, decisionKey=`${id}:${k}`;
-    if(this.secretDecisions.has(decisionKey))throw new Error("An owner decision is already pending for this secret");
+    if(this.secretDecisions.has(decisionKey))throw new HouseholdError("An owner decision is already pending for this secret");
     this.secretDecisions.add(decisionKey);
     void (async()=>{
       const approved=await this.choose(r,{house:r.house,pet:r.id},cardText({title:`${html(this.title(r))} gives ${html(r.definition.title??r.scout)} a secret`,facts:[`Secret: <code>${k}</code>`],note:"The value will be inside this scout's VM for this run."}),"Allow","Deny",10*60_000);
@@ -454,9 +415,9 @@ export class Scouts {
   }
   /** A pending request the calling pet may hand to its human (`scout_secret_escalate`): the run and its key. */
   escalation(c:PetIdentity,id:string,key:unknown) {
-    const r=this.parent(c,id),k=secretKey(key);if(terminal(r.status))throw new Error("Scout has ended");
-    if(!r.secretRequests.some(q=>q.key===k&&q.status==="pending"))throw new Error("No pending request with that key");
-    if(this.secretDecisions.has(`${id}:${k}`))throw new Error("An owner decision is already pending for this secret");
+    const r=this.parent(c,id),k=secretKey(key);if(terminal(r.status))throw new HouseholdError("Scout has ended");
+    if(!r.secretRequests.some(q=>q.key===k&&q.status==="pending"))throw new HouseholdError("No pending request with that key");
+    if(this.secretDecisions.has(`${id}:${k}`))throw new HouseholdError("An owner decision is already pending for this secret");
     return {run:r,key:k,pet:this.title(r),scout:this.name(r)};
   }
   /** The owner's answer to an escalated request: the value they typed, given only on their Allow. */
@@ -479,15 +440,15 @@ export class Scouts {
     this.deps.send(r.house,r.id,`Household: secret ${key} was ${why}. Go on without it, or finish as blocked.`);
   }
   recordReply(c:PetIdentity,text:string) {const r=this.run(c.house,c.pet);if(!r)return;r.reportText=this.redact(c.house,c.pet,text);this.save();}
-  refuseSecret(c:PetIdentity,id:string,key:unknown){const r=this.parent(c,id),k=secretKey(key),q=r.secretRequests.find(q=>q.key===k&&q.status==="pending");if(!q)throw new Error("No pending request");q.status="refused";this.save();this.deps.send(r.house,r.id,`Household: secret ${k} refused by your calling pet.`);return {status:"refused"};}
-  async file(c:PetIdentity,id:string,name:string) {const r=this.require(c,id);if(typeof name!=="string"||name.length>1024)throw new Error("Invalid file name");const file=await this.deps.file?.(r,name);return file?{exists:true,file}:{exists:false};}
+  refuseSecret(c:PetIdentity,id:string,key:unknown){const r=this.parent(c,id),k=secretKey(key),q=r.secretRequests.find(q=>q.key===k&&q.status==="pending");if(!q)throw new HouseholdError("No pending request");q.status="refused";this.save();this.deps.send(r.house,r.id,`Household: secret ${k} refused by your calling pet.`);return {status:"refused"};}
+  async file(c:PetIdentity,id:string,name:string) {const r=this.require(c,id);if(typeof name!=="string"||name.length>1024)throw new HouseholdError("Invalid file name");const file=await this.deps.file?.(r,name);return file?{exists:true,file}:{exists:false};}
   /**
    * The scout says it is done. Nothing ends on its word: its human gets a card in its thread, Close (Household stops
    * it) or Keep (it goes on, waiting for their messages). Its pet learns the outcome at once, without text. A routine
    * run ends at once instead: nobody may be watching to press Close. What it offered its pet still waits for Pass.
    */
   async finish(c:PetIdentity,outcome:unknown) {
-    const r=this.self(c);if(!['success','failed','blocked'].includes(String(outcome)))throw new Error("outcome must be success, failed or blocked");
+    const r=this.self(c);if(!['success','failed','blocked'].includes(String(outcome)))throw new HouseholdError("outcome must be success, failed or blocked");
     r.outcome=outcome as ScoutOutcome;this.save();
     const routine=await this.stillRoutine(r);
     // Cancelled while the config was read: nothing left to close.
@@ -560,10 +521,10 @@ export class Scouts {
   /** The pet may request deletion at any time; only the owner's approval stops the run and removes its dedicated place. */
   async deleteThread(c:PetIdentity,id:string,signal?:AbortSignal){
     const r=this.parent(c,id);
-    if(r.placement === "same") throw new Error("This scout shares an existing place; it has no thread to delete");
-    if(r.threadDeleted)throw new Error("Its thread is deleted already");
+    if(r.placement === "same") throw new HouseholdError("This scout shares an existing place; it has no thread to delete");
+    if(r.threadDeleted)throw new HouseholdError("Its thread is deleted already");
     if(!this.deps.removeThread || this.deps.canRemoveThread?.(r) === false) return {deleted:false,reason:"This channel does not support thread deletion; its history stays. Use scout_cancel to stop the VM."};
-    if(this.deleting.has(r.id))throw new Error("Your human already has a card to delete this thread");
+    if(this.deleting.has(r.id))throw new HouseholdError("Your human already has a card to delete this thread");
     this.deleting.add(r.id);
     try{
       const name=this.name(r);

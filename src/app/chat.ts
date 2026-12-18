@@ -2,7 +2,7 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef } from "../core/channel";
+import { DownloadRefused, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice } from "../core/channel";
 import { audienceOf, defaultPet, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -146,12 +146,6 @@ export interface OwnerCard<S> {
   posted?(notice: PostedNotice): void;
 }
 
-/**
- * One of Household's notices, by where it is and its handle there: plain data, kept across restarts, so the notice
- * can be rewritten later (`Chat.rewrite`) as long as its channel is the house's.
- */
-export interface PostedNotice { place: string; ref: PostRef }
-
 /** The label of the button that opens a pet's own place (its thread). */
 export const OPEN_PLACE = "Open thread";
 
@@ -277,7 +271,7 @@ export class Chat {
     if (!at || !this.channels.house(house)?.channels.some((config) => channelKey(config) === at.key)) {
       return Promise.reject(new DownloadRefused("the channel it came through is gone"));
     }
-    if (!at.channel) return Promise.reject(new Error("the channel it came through is not open right now"));
+    if (!at.channel) return Promise.reject(new HouseholdError("the channel it came through is not open right now"));
     if (!at.channel.download) return Promise.reject(new DownloadRefused("this channel does not give files"));
     return at.channel.download(attachment, signal);
   }

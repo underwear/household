@@ -15,6 +15,7 @@ import type { AttachmentFetcher } from "./attachments";
 import { CLOCK, type Clock } from "../core/clock";
 import type { OpenDialog } from "./dialog-state";
 import { Mailbox, TIMING } from "./mailbox";
+import { botErrors as botErrorsOf, failureLog, type BotErrors } from "./bot-errors";
 
 
 /**
@@ -95,6 +96,8 @@ export class Delivery {
     private readonly sanitizeEvent?: (house: string, pet: string, event: AgentEvent) => AgentEvent,
     /** Startup blocks only delivery: hooks and permission dialogs must keep working. */
     private readonly deliveryPolicy?: (house: string, pet: string) => { blocked: boolean; firstRef?: Message["ref"] },
+    /** What a pet may read of a failure (app/bot-errors.ts); the owner's log has the rest. */
+    private readonly botErrors: BotErrors = botErrorsOf(failureLog((text) => events.error(text))),
   ) {}
 
   /**
@@ -691,8 +694,11 @@ export class Delivery {
     const running = box.fetching.get(message.id);
     if (running) return running;
     const files = message.attachments ?? [];
-    const fetching = (this.attachments ? this.attachments.fetch(house, pet, box.home, message) : Promise.reject(new Error("files are not accepted here")))
-      .catch((error) => files.map((file) => (fetched(file) ? file : { ...file, failed: `not downloaded: ${(error as Error).message}` })))
+    const fetching = (this.attachments ? this.attachments.fetch(house, pet, box.home, message) : Promise.reject(new HouseholdError("files are not accepted here")))
+      .catch((error) => {
+        const why = this.botErrors.text(error, { house, pet, what: `the files of message ${message.id}` });
+        return files.map((file) => (fetched(file) ? file : { ...file, failed: `not downloaded: ${why}` }));
+      })
       .then((attachments) => {
         message.attachments = attachments;
         this.store.setAttachments(message.id, attachments);

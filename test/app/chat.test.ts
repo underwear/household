@@ -1,3 +1,4 @@
+import { HouseholdError } from "../../src/core/errors";
 import { SecretRequests } from "../../src/app/secret-requests";
 import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
@@ -445,6 +446,14 @@ test("a file is downloaded from the channel of the place its message was written
   expect(new TextDecoder().decode(await chat.download("work", SIBLING, photo, signal))).toBe("p");
   await expect(chat.download("work", petPlaceKey("sibling", "telegram-private:gone:1"), photo, signal)).rejects.toThrow(new DownloadRefused("the channel it came through is gone"));
   await expect(chat.download("work", undefined, photo, signal)).rejects.toBeInstanceOf(DownloadRefused);
+  // Its channel configured but not open now: a passing failure (tried again), in Household's words a bot may read.
+  const channels = (chat as unknown as { channels: { spotAt(house: string, place: string): object | undefined } }).channels;
+  const spotAt = channels.spotAt.bind(channels);
+  channels.spotAt = (house, place) => { const spot = spotAt(house, place); return spot && { ...spot, channel: undefined }; };
+  const closed = await chat.download("work", SIBLING, photo, signal).catch((error: unknown) => error);
+  expect(closed).toBeInstanceOf(HouseholdError);
+  expect(closed).not.toBeInstanceOf(DownloadRefused);
+  expect((closed as Error).message).toBe("the channel it came through is not open right now");
   await chat.stop();
 });
 

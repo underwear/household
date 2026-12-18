@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** Codex's own names for the platforms it ships a binary for (its npm package's `bin/codex.js`). */
 const TARGETS: Record<string, string> = {
@@ -26,7 +26,8 @@ export function hostCodex(platform = process.platform, arch = process.arch, env 
   const target = TARGETS[key];
   if (!target) return "codex";
   try {
-    const manifest = createRequire(import.meta.url).resolve(`@openai/codex-${key}/package.json`);
+    // Throws where the package isn't installed (another platform's, or a compiled house that has no node_modules).
+    const manifest = fileURLToPath(import.meta.resolve(`@openai/codex-${key}/package.json`));
     const binary = join(dirname(manifest), "vendor", target, "bin", "codex");
     return existsSync(binary) ? binary : "codex";
   } catch {

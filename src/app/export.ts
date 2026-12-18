@@ -8,7 +8,8 @@ import { ConfigStore } from "../infra/config-store";
 import { snapshotDatabase } from "../infra/db-snapshot";
 import { packDir } from "../infra/tarball";
 import { BACKUP, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest } from "./backup";
-import { instanceId, ownerOf, petContainer, petVolume } from "./pet-plane";
+import { instanceId, ownerOf } from "./pet-plane";
+import { petContainer, petVolume } from "../core/names";
 import { householdVersion } from "./version";
 import { CODEX_AUTH_BACKUP, copyDedicatedAuth, dedicatedAuthRoot, readDedicatedAuth, subscriptionAuthKeys } from "./codex-auth-backup";
 

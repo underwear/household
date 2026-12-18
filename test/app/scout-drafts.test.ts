@@ -1,3 +1,5 @@
+import { ConfigInvalid } from "../../src/infra/config-schema";
+import { draftIssues } from "../../src/app/scout-drafts";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { Capabilities } from "../../src/app/capabilities";
@@ -5,7 +7,7 @@ import { mayDraft, ScoutDrafts, scoutDraftTools } from "../../src/app/scout-draf
 import { hiddenCharacter } from "../../src/core/hidden-text";
 import { scoutRoutes } from "../../src/app/scout-routes";
 import { ConfigStore } from "../../src/infra/config-store";
-import { HouseholdError } from "../../src/core/errors";
+import { HouseholdError, OwnerError } from "../../src/core/errors";
 import { ScoutStorage } from "../../src/infra/scout-storage";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { scoutsBlock } from "../../src/core/scouts";
@@ -38,7 +40,7 @@ async function fixture(yaml = "", scouts = true, reload: () => Promise<unknown> 
   const house = async () => (await config.load()).houses.find(h => h.name === "work")!;
   /** The owner's apply with choices, as the review page sends it: with the fingerprint of the view they decided on. */
   const decide = async (id: string, body: Record<string, unknown>) => call("POST", `scout-drafts/${id}/apply`, { ...body, reviewed: (await (await call("GET", `scout-drafts/${id}`)).json()).reviewed });
-  return { config, store, capabilities, drafts, routes, call, decide, house, notices, rewrites, sent, applied: () => applied, later: (minutes: number) => { clock += minutes * 60_000; } };
+  return { path, config, store, capabilities, drafts, routes, call, decide, house, notices, rewrites, sent, applied: () => applied, later: (minutes: number) => { clock += minutes * 60_000; } };
 }
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
 
@@ -542,11 +544,25 @@ test("legitimate writing passes: joiners between letters (Persian, Indic), LRM a
   expect(view!.own!.install).toBe("apt-get update\napt-get install -y curl\n");
 });
 
-test("a config error said to the bot carries no path of the owner's", async () => {
+test("a config error said to the bot carries no path of the owner's; an owner's error is no refusal for the bot at all", async () => {
   const f = await fixture();
-  spyOn(f.config, "putScout").mockImplementation(async () => { throw new HouseholdError("invalid config /Users/someone/.household/household.yaml:\n✖ scout 'work/meter': boom"); });
+  // What its own edit broke (in what it wrote), and only that: never another entry's issue, its path or its values.
+  const touched = [["houses", "work", "scouts", 0], ["houses", "work", "capabilities", 2]];
+  const list = [
+    { path: ["houses", "work", "scouts", 0], message: "scout 'work/meter': boom" },
+    { path: ["houses", "work", "capabilities", 2, "network", "allow", 0], message: "Invalid host" },
+    { path: ["houses", "work", "scouts", 1, "description"], message: "another scout's issue" },
+    { path: ["houses", "work", "secrets", "api", "hosts", 0], message: "'https://user:pw@leak.example' is not a host" },
+    { path: [], message: "workspace 'work': pet reservations exceed the CPU/RAM budget" },
+  ];
+  spyOn(f.config, "putScout").mockImplementation(async () => { throw new ConfigInvalid("/Users/someone/.household/household.yaml", "(the owner's text)", list, "edit", touched); });
   const error = await f.drafts.draft(sibling, meter()).catch(e => e as Error);
-  expect((error as Error).message).toBe("The workspace would not take this scout: ✖ scout 'work/meter': boom");
+  expect(error).toBeInstanceOf(HouseholdError);
+  expect((error as Error).message).toBe("The workspace would not take this scout:\n✖ scout 'work/meter': boom\n  → at scout\n✖ Invalid host\n  → at setup.network.allow.0");
+  // The config's lock, held: its message names host paths, so it goes on as an owner's error (the bot gets a ref).
+  const lock = new OwnerError("/Users/someone/.household/household.yaml is being edited by another process (pid 1): try again; if no one is, remove /Users/someone/.household/household.yaml.lock");
+  spyOn(f.config, "putScout").mockImplementation(async () => { throw lock; });
+  expect(await f.drafts.draft(sibling, meter({ description: "Another" })).catch(e => e)).toBe(lock);
 });
 
 test("once the config is written the draft is done: a reload that fails says applied, not yet live, and the bot is still told", async () => {
@@ -636,4 +652,30 @@ test("a draft is tried against the workspace's whole config before it is kept, a
   await f.drafts.draft(sibling, meter());
   expect(put.mock.calls.map(args => args[3])).toEqual([{ dryRun: true }]);
   expect((await f.house()).scouts ?? []).toEqual([]);
+});
+
+test("a config the owner broke while a draft was being checked is the owner's to read: the bot gets a ref, never its issues", async () => {
+  const f = await fixture();
+  const put = f.config.putScout.bind(f.config);
+  // Between the draft's read and its dry run, the owner saves a secret whose host is a URL with a credential in it.
+  spyOn(f.config, "putScout").mockImplementation(async (...args) => {
+    const text = await Bun.file(f.path).text();
+    await Bun.write(f.path, text.replace("  work:\n", "  work:\n    secrets:\n      api: { value: v, hosts: ['https://user:pw@leak.example'] }\n"));
+    return put(...args);
+  });
+  const error = await f.drafts.draft(sibling, meter()).catch(e => e as Error);
+  expect(error).toBeInstanceOf(ConfigInvalid);
+  expect((error as ConfigInvalid).stage).toBe("read");
+  expect(error).not.toBeInstanceOf(HouseholdError); // so the MCP server answers with a ref, not its words
+});
+
+test("the config store marks a schema failure its own edit caused, with what the edit wrote", async () => {
+  const f = await fixture();
+  // An own capability whose key is no secret restricted to it: only the whole config's check finds that.
+  const own = { name: "meter", owner: "meter", description: "", install: "", network: { any: false, allow: [{ host: "meter.example.com", port: 443 }] }, keys: [{ secret: "nope", via: "gateway" as const }] };
+  const error = await f.config.putScout("work", { name: "meter", description: "Reads", instructions: "", capabilities: [] }, own, { dryRun: true }).then(() => { throw new Error("it took the draft"); }, (e: unknown) => e as ConfigInvalid);
+  expect(error).toBeInstanceOf(ConfigInvalid);
+  expect(error.stage).toBe("edit");
+  expect(error.touched).toEqual([["houses", "work", "scouts", 0], ["houses", "work", "capabilities", 0]]);
+  expect(draftIssues(error)).toBe("✖ capability 'work/meter' key 'nope' must be a secret restricted to this capability and house\n  → at setup");
 });

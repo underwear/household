@@ -1,4 +1,5 @@
 import type { Attachment, OutgoingAttachment } from "./attachment";
+import { HouseholdError } from "./errors";
 
 /**
  * Handles a channel gives out and takes back: a message from the person (one version of it), something
@@ -8,6 +9,12 @@ import type { Attachment, OutgoingAttachment } from "./attachment";
 export type MessageRef = string & { readonly __brand: "MessageRef" };
 export type PostRef = string & { readonly __brand: "PostRef" };
 export type SenderRef = string & { readonly __brand: "SenderRef" };
+
+/**
+ * One of Household's notices, by where it is and its handle there: plain data, kept across restarts, so the notice
+ * can be rewritten later (`Chat.rewrite`) as long as its channel is the house's.
+ */
+export interface PostedNotice { place: string; ref: PostRef }
 
 /**
  * The channel's own facts about something (vendor ids, usernames, who a forward is from, …): never interpreted
@@ -70,10 +77,10 @@ export type InboundMessage = { ref: MessageRef; place?: string; from: Sender; ex
  */
 export type StatusView = { state: "working"; line: string; stop?: string } | { state: "over"; title: string };
 
-/** The channel refuses for now: nothing more to it for `retryAfterMs` (Telegram's 429). */
-export class RateLimited extends Error {
+/** The channel refuses for now: nothing more to it for `retryAfterMs` (Telegram's 429). A bot that caused it reads when to retry. */
+export class RateLimited extends HouseholdError {
   constructor(readonly retryAfterMs: number) {
-    super(`rate limited for ${Math.ceil(retryAfterMs / 1000)} s`);
+    super(`rate limited: retry after ${Math.ceil(retryAfterMs / 1000)} s`);
   }
 }
 
@@ -87,7 +94,7 @@ export class StatusGone extends Error {}
  * A file cannot be downloaded, whatever is tried (too big for the channel to give, gone): the message says why,
  * to the pet. Any other failure of a download is passing: try again.
  */
-export class DownloadRefused extends Error {}
+export class DownloadRefused extends HouseholdError {}
 
 /** A pet's own thread, or the house's inbox (where the person writes to the house as a whole). */
 export type PlaceKind = "pet-thread" | "house-inbox" | "topic";

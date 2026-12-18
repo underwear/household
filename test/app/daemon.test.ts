@@ -197,6 +197,38 @@ test("a broken config fails the reload and keeps the previous subjects", async (
   }
 });
 
+test("a reload that fails is logged once with the config's secrets and credential shapes out", async () => {
+  const { config, lines, deps, runtime, paths } = setup();
+  await config.createHouse("work");
+  const daemon = await startDaemon(deps);
+  try {
+    // The key's value in base64 (no shape to know it by) and a URL with credentials, in the runtime's own words.
+    runtime.listContainers = async () => { throw new Error(`docker said ${btoa(KEY)} at https://u:pw@registry.example/v2?token=abc123`); };
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow();
+    const failed = lines.filter((line) => line.includes("reload failed"));
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toContain("docker said [redacted] at https://[redacted]@registry.example/v2?[redacted]");
+    expect(lines.join("\n")).not.toContain(btoa(KEY));
+    expect(lines.join("\n")).not.toContain("abc123");
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test("a reload failure goes on as it was even when its log line cannot be written", async () => {
+  const { config, deps, runtime, paths } = setup();
+  await config.createHouse("work");
+  // The event log fails exactly when the failure is told to it.
+  const events = new EventLog(paths.eventLog, (line) => { if (line.includes("reload failed")) throw new Error("terminal gone"); });
+  const daemon = await startDaemon({ ...deps, events });
+  try {
+    runtime.listContainers = async () => { throw new Error("the runtime's own failure"); };
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("the runtime's own failure");
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test("a reload applies the network policy and the channels: a gone one stops, a new one opens, no restart", async () => {
   const { paths, config, runtime, deps, channels } = setup();
   await config.createHouse("work");

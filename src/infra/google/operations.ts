@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { GoogleService } from "../../core/google-connectors";
+import { HouseholdError } from "../../core/errors";
 
 const id = z.string().min(1).max(256).refine(v => v !== "." && v !== ".." && !/[\/\\\x00-\x1f]/.test(v), "invalid Google resource id");
 const text = z.string().max(2000);
@@ -99,10 +100,10 @@ export const GOOGLE_OPERATIONS = {
 } satisfies Record<string, Operation>;
 export type GoogleOperation = keyof typeof GOOGLE_OPERATIONS;
 export function googleRequest(operation: string, input: unknown) {
-  if (!Object.hasOwn(GOOGLE_OPERATIONS, operation)) throw new Error("Unknown Google operation; call household_connectors_google_operations");
+  if (!Object.hasOwn(GOOGLE_OPERATIONS, operation)) throw new HouseholdError("Unknown Google operation; call household_connectors_google_operations");
   const spec: Operation = GOOGLE_OPERATIONS[operation as GoogleOperation];
   const parsed = spec.schema.safeParse(input);
-  if (!parsed.success) throw new Error(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+  if (!parsed.success) throw new HouseholdError(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
   const url = new URL(spec.path(parsed.data), "https://www.googleapis.com");
   for (const [key, value] of Object.entries(spec.query?.(parsed.data) ?? {})) if (value !== undefined) url.searchParams.set(key, String(value));
   const body = spec.body?.(parsed.data);

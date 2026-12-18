@@ -18,3 +18,10 @@ export function assertName(what: string, name: string): void {
     throw new HouseholdError(`invalid ${what === "pet" ? "bot" : what === "house" ? "workspace" : what === "agent" ? "harness" : what} name '${name}': must match ${NAME_PATTERN.source}`);
   }
 }
+
+/** House and pet names cannot contain `.`, so no two (house, pet) pairs share a container or volume name. */
+export const petContainer = (house: string, pet: string) => `household.${house}.${pet}`;
+/** The pet's `$HOME`: its memory, kept when its container goes. */
+export const petVolume = (house: string, pet: string) => `${petContainer(house, pet)}.home`;
+/** The pet's Docker disk (images, containers, named volumes): kept when its VM is recreated, removed with the pet. */
+export const petDockerDisk = (house: string, pet: string) => `${petContainer(house, pet)}.docker`;

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { linkSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PetOutboxFiles } from "../../src/infra/pet-outbox";
+import { HouseholdError } from "../../src/core/errors";
 import { tempDir } from "../helpers";
 
 const VOLUME = "household.work.sibling.home";
@@ -58,4 +59,17 @@ test("refuses hard links, directories and FIFOs without blocking", async () => {
   for (const name of ["hardlink", "directory", "pipe"]) {
     await expect(files.read(VOLUME, name, 100)).rejects.toThrow("regular file");
   }
+});
+
+test("its refusals reach the bot (HouseholdError); a failure of its own (no homes folder) does not", async () => {
+  const { home, files } = setup();
+  mkdirSync(join(home, ".household/outbox"), { recursive: true });
+  writeFileSync(join(home, ".household/outbox/big"), "0123456789");
+  await expect(files.read(VOLUME, "big", 5)).rejects.toBeInstanceOf(HouseholdError); // the helper's refusal
+  await expect(files.read(VOLUME, "missing", 10)).rejects.toBeInstanceOf(HouseholdError);
+  await expect(files.read(VOLUME, "../a", 10)).rejects.toBeInstanceOf(HouseholdError);
+  const gone = new PetOutboxFiles(join(tempDir(), "no-homes"));
+  const failure = await gone.read(VOLUME, "a", 10).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(Error);
+  expect(failure).not.toBeInstanceOf(HouseholdError);
 });

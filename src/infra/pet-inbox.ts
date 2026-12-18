@@ -2,6 +2,10 @@ import { readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { runCommand } from "./process";
 import helper from "./pet-inbox-files.py" with { type: "text" };
+import { HouseholdError } from "../core/errors";
+
+/** What pet-inbox-files.py says when it refuses, word for word. */
+const HELPER_REFUSALS = new Set(["Invalid directory", "Invalid day", "Invalid file name", "Too many files of that name", "unsafe or unavailable inbox path"]);
 
 /**
  * Any name as the inbox stores it: no slashes, control characters or leading dots, at most 190 UTF-8 bytes (room
@@ -53,7 +57,8 @@ export class PetInboxFiles {
     const result = await runCommand(["python3", "-c", helper, JSON.stringify(operation)], { ...(stdin ? { stdin } : {}), timeoutMs: 60_000 });
     if (!result.ok) throw new Error("inbox storage unavailable");
     const value = JSON.parse(result.stdout) as Record<string, unknown>;
-    if (typeof value.error === "string") throw new Error(value.error);
+    // Only the helper's own refusals may reach a bot; any other words (Python's, from a stray ValueError) only the log.
+    if (typeof value.error === "string") throw HELPER_REFUSALS.has(value.error) ? new HouseholdError(value.error) : new Error(value.error);
     return value;
   }
 }
