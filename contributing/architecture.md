@@ -1,0 +1,358 @@
+# Household architecture
+
+How the code fits together, where to extend it, and the decisions that shape it. The rules every change follows are
+in [AGENTS.md](../AGENTS.md); user-facing behaviour is in [docs/](../docs/). Module paths are relative to `src/`.
+
+## What Household is
+
+One daemon on the owner's machine (macOS on Apple silicon, or Linux with KVM). It runs each bot, a real coding-agent
+harness such as Claude Code or Codex, in its own microVM, and connects it to the messengers the owner already uses.
+The daemon is deterministic TypeScript on Bun: it holds the keys, the network policy, the owner's buttons, the
+schedules and the logs. It does not think; the bots do.
+
+Words: users see **workspace**, **bot** and **harness**; the code says **house**, **pet** and **agent**
+(`cli/terminology.ts` maps the CLI's flags and commands). Other terms:
+
+| Term | Meaning |
+|---|---|
+| workspace (house) | A trust zone: its bots, channels, network allowlist, secrets, connectors and skills. |
+| bot (pet) | A harness with its own VM, home, instructions and thread in each channel it is placed in. |
+| harness (agent adapter) | How Household builds, starts, watches and talks to one kind of agent. |
+| sideworker | A helper VM a bot starts for one job, inside the same workspace and with no wider rights. |
+| scout | An owner-defined specialist in a disposable VM with only the access its capabilities give it. |
+| capability | A scout building block: install script, network, keys. Templates live in `builtin-capabilities/`. |
+| channel | One chat of a workspace in one messenger. |
+| connector | A bot's access to an outside account (mail, documents, chats), executed on the host. |
+| inbox | A source Household polls (mail, feeds, health checks, alerts) that wakes a bot. |
+
+## Layers
+
+```text
+cli ──► app ──► infra ──► core
+         └────► agent-adapters, channel-adapters ──► core
+web (own package) ──► /api of the daemon; types from src/
+```
+
+- **core**: domain types, zod schemas and pure functions: workspaces and bots, message envelopes, routing, network
+  policy, secrets, channel and agent contracts, ids, prompts. No IO; it imports only pure packages (`zod`, `tldts`,
+  `node:url`).
+- **infra**: IO behind narrow interfaces: config file (`config-store.ts`, `config-schema.ts`), SQLite
+  (`sqlite-schema.ts`, `sqlite-store.ts`, other `*-store.ts`), the gateway (`proxy-server.ts`, `mitm-server.ts`,
+  `relay-server.ts`), the microVM runtime, provider clients (`google/`, `slack/`, `microsoft/`, `mail/`,
+  `whatsapp/`), inbox pollers, the web and control servers, the event log. It does not import `app` (known debt:
+  `infra/scout-artifacts.ts`).
+- **agent-adapters / channel-adapters**: one folder per harness or messenger, implementing a core contract.
+  They do their own IO towards their service and may use npm packages for it, but of the repository they import
+  only `core`. Only the registries (`app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`)
+  should import them; AGENTS.md lists the modules that still do as debt.
+- **app**: services and the daemon that wires them; the web API routes (`web-routes.ts`, typed by `web-views.ts`);
+  MCP tools for bots (`*-tools.ts`).
+- **cli**: `cli/main.ts` and friends. Arguments in, app or infra calls out.
+- **web/**: the React admin, served on `127.0.0.1` only. A checkout builds it in memory with `Bun.build` when the
+  daemon starts (`infra/web-bundle.ts`); a release reads the bundle prebuilt into its assets (`webAssets` in
+  `app/daemon.ts`). It calls `/api` and nothing else.
+
+Dependencies are passed explicitly: services take stores, the runtime, a `Clock` and callbacks in their constructors
+(a few modules still keep module-level state; AGENTS.md lists them as debt).
+Unit tests replace the VM runtime with a fake (`test/app/fake-runtime.ts`) and time with `fakeClock()`
+(`test/helpers.ts`); real VMs are covered by the opt-in `test/microvm-e2e.test.ts`.
+
+## The daemon and its processes
+
+`house start` runs the daemon in the foreground for any supervisor (launchd, systemd). `app/daemon.ts` is the
+composition root: `runDaemon(paths)` takes production services from `app/runtime-services.ts` (microVM runtime,
+host network plane, bot plane), `startDaemon(deps)` builds everything else from `DaemonDeps`, so tests start the
+same daemon over fakes.
+
+At startup the daemon runs pending config and state migrations (`migrateHousehold`; the database schema migrates
+when it opens) and binds its listeners: the agent API and web ports are read only then, so changing
+`daemon.agentPort` or `daemon.webPort` needs a restart.
+
+A reload (`house reload`, any CLI or web edit) re-reads the config and applies it: resolve each bot's harness, model
+and key (`placePets` in `app/agents.ts`), publish the gateway policy, reconcile the VMs, reopen what changed in the
+channels. What a reload guarantees is its preflight: the config is checked first and a config error, reported for all
+bots at once, stops it before anything is touched, so a typo leaves everything running as it was. Edits reach the
+config in two ways: most web-admin features are `/api` routes that the CLI calls too, over the control socket
+(`cli/commands.ts`); older CLI commands still edit through `ConfigStore` in-process (`cli/main.ts`) and then ask the
+daemon to reload. New features take the first way.
+
+The daemon listens on:
+
+| Endpoint | Who uses it | Protection |
+|---|---|---|
+| Control socket `<state>/household.sock` | the `house` CLI | unix socket in a private directory; never TCP |
+| Web server `127.0.0.1:<daemon.webPort>` (default 8780) | the admin | one-time sign-in link from `house dashboard`, session cookie, exact `Host`, same-origin checks |
+| Agent API `127.0.0.1:<daemon.agentPort>` (default 7341) | the relay only | a secret random per daemon start that only the gateway holds |
+| Proxy and relay, two ports chosen once in 20000–32000 (`infra/gateway-ports.ts`) | bots' VMs | a per-bot token |
+| HTTP endpoint channels (beta), each on its configured address and port | outside callers | the channel's own token; only when the workspace turns the feature on (`app/channels.ts`) |
+
+The web admin is optional: if its port is taken or the bundle fails, the daemon logs why and runs without it.
+History search runs in a separate process (`infra/history-runner.ts`) so a slow SQLite query can be killed without
+freezing the daemon.
+
+## Bots and their VMs
+
+Each bot is one microVM run by microsandbox, version pinned in `infra/microsandbox-runtime.ts`. The runtime contract
+is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `StorageRuntime` views);
+`MicrosandboxRuntime` implements it. `app/pet-plane.ts` (`PetPlane`) reconciles wanted bots with running VMs.
+
+- **Images.** Each adapter folder is a Docker build context. A release publishes the images; a release install pulls
+  them, a checkout whose adapter context differs from the release tag builds locally with Docker
+  (`app/agent-images.ts`; `HOUSEHOLD_BUILD_IMAGES=1` forces a build).
+- **Identity and launch.** A VM carries two hashes. *Identity* (image, mounts, gateway host and ports) changing means
+  a new VM (`recreate`); *launch* (environment: prompt, model, effort, mode, placeholders, token) changing means the
+  same VM restarts with the new environment (`relaunch`). `petChange()` decides; reconcile follows it only. Secret
+  variables are left out of the launch hash: a new or changed secret variable waits for the VM's next start, while
+  the gateway uses a new value at once (`app/pet-plane.ts`).
+- **Storage.** The bot's home is a host directory under `<state>/homes/`, kept across VM recreation and included in
+  backups. A separate disk holds the VM's Docker data. Shared host folders are mounted at `/volumes/<name>`.
+- **Ownership.** VM names are `household.<house>.<pet>`, global to the machine; VMs are labelled with their
+  instance, and an instance refuses to replace a VM that belongs to another.
+- **Resources.** CPU and memory per bot, checked against the machine and the workspace's budget (`core/resources.ts`).
+
+## Harnesses: the agent adapter contract
+
+`AgentAdapter` (`core/agent.ts`) is everything Household needs from a harness: its image context and home, its
+environment for a launch (`env(PetContext)`), models and reasoning efforts, permission modes, its own declared
+settings, the providers and keys it accepts (`useKey` → `KeyUse`, which names the hosts and headers its key goes to),
+readiness and idle checks, translating its hook or protocol events into neutral `AgentEvent`s, sending a prompt,
+interrupting, and reading or answering its dialogs.
+
+Registered in `knownAgents()` (`app/agents.ts`). Today: `claude-code-tmux` (interactive Claude Code in tmux, hooks
+posted to the relay) and `codex-app-server` (Codex's app-server over JSON-RPC).
+
+Decisions that hold for every adapter:
+
+- The harness runs as its own interactive product, not through an SDK or one-shot mode, so subscription use stays
+  first-party.
+- Inside its VM a bot may run with broad permissions; the boundary is the VM and the network, not the harness's
+  permission prompts. Permission prompts the harness does raise reach the owner as cards.
+- Household's own tools are trusted inside the harness; their owner checks (network requests and the like) are done
+  by Household.
+- Adapter-specific choices live only in what the adapter declares (instruction file name, skills directory, settings).
+  Household writes, mounts and routes the same way for every harness.
+- Harness options are a declared list (`AgentAdapter.settings`), never a free-form environment: a free-form one would
+  let a key or base-URL variable bypass the gateway.
+
+## Network, keys and secrets
+
+```text
+bot VM ── only two host ports ──► proxy (CONNECT) ── policy ──► internet
+                                  └─ MITM for hosts that need a credential: placeholder → real value
+        └────────────────────────► relay ──► agent API (events, MCP tools)
+```
+
+- The VM has no network of its own (`--no-net` plus two rules: the proxy and relay ports). Without the daemon a bot
+  has no network.
+- Identity is a random token per bot (`infra/pet-token-registry.ts`), not an IP; the gateway publishes only hashes.
+
+Three checks, each in its own place:
+
+1. **Destination (proxy, `infra/proxy-server.ts`).** A CONNECT without a known bot token gets 407; with one, the
+   bot's policy decides. A workspace's policy is its allowlist and permanent grants, its bots' provider hosts and the
+   bots' temporary grants. A secret's hosts are only substitution targets, never a grant. `Reach`
+   (`core/network-policy.ts`) says where an allowed name may resolve: an owner's exact allowlist entry may reach a
+   private address; wildcards and permanent grants reach public addresses only; a regular bot's or sideworker's
+   temporary grant is pinned to the addresses shown on the owner's card (a scout's to the public addresses its approved
+   name resolves to, see below). A denied bot gets one short line; the reason goes to the log.
+2. **Caller (relay, `infra/relay-server.ts`).** The relay identifies the bot by its token, drops every
+   `x-household-*` header the bot sent, sets the house, bot and agent-API secret itself, and limits open requests and
+   body size per bot.
+3. **Authorization (tools).** Each tool acts as the identity the relay set and nothing else (see "Bot tools").
+
+- A bot asks for a host with `network_request`; the owner answers on a card (`app/network-requests.ts`). For a regular
+  bot or sideworker, Household resolves the name first: one that resolves to this machine or a reserved address is
+  refused without a card, otherwise the card shows the resolved addresses. Three kinds of grant come out of it:
+  - **public names**: 15 minutes or forever. "Forever" is written to the workspace's `network.granted`, which reaches
+    public addresses only, whatever the name resolves to later;
+  - **local network, temporary**: a name or address on the local network, for 15 minutes, pinned to the addresses the
+    card showed. A name on the local network gets no "forever" button;
+  - **local network, permanent**: only for an IP literal. "Forever" writes it as an exact entry in `network.allow`
+    (`config.allowHost` in `app/daemon.ts`), which may reach that private address.
+
+  A scout's request works differently: its card offers temporary access only, a scout may not ask for an address or
+  name on the local network, and the owner approves the name before it is resolved. Household resolves it after the
+  approval and pins the grant to its public addresses; if it leads anywhere non-public, the grant is refused.
+- Host folders reach a bot only as owner-approved volumes: a bot's request for one is decided on an owner card and
+  applied through the config (`VolumeRequests` in `app/daemon.ts`).
+- **Model keys** stay on the host. The adapter declares where its key goes (`KeyUse.wire`); the VM gets a placeholder
+  and the MITM substitutes the real credential. Subscription sign-ins (Claude, ChatGPT) are refreshed on the host.
+  For subscription keys the gateway reads the provider's allowance headers (`AgentAdapter.allowance`,
+  `app/key-allowances.ts`) and refuses requests past the allowance unless the owner allows overage.
+- **Owner secrets** (`core/secrets.ts`) name exact hosts, an environment variable and a header. The bot sees
+  `household-secret-<name>`; the MITM substitutes the value only on those hosts and only where that placeholder sits
+  in that header. A secret grants whatever its token can do on its hosts; narrowing it is the issuer's job.
+- A bot's or sideworker's VM never gets secret values. The deliberate exceptions are scouts', whose VM is disposable:
+  a capability key with `via: "vm"` (`infra/config-schema.ts`) puts its value in the scout's environment, and a
+  secret the calling bot or the owner hands a running scout lands in its VM after the owner approves it on a card
+  (`app/scouts.ts`). Keep these exceptions as they are: neither remove them as a "leak" nor extend them to bots.
+
+## Talking to bots: channels, chat and delivery
+
+`Channel` (`core/channel.ts`) is one configured chat of a workspace, in Household's terms: places (a bot's thread,
+the inbox), posting and editing, notices, buttons (`Choices`) and their resolution, the live status message,
+reactions, downloads, sender checks. References (`MessageRef`, `PostRef`) are opaque strings only the adapter reads.
+A kind of channel is described by a `ChannelKindSpec` and its messenger by a `PlatformSpec` (`core/channels.ts`); the
+web form and the config check are drawn from these descriptions.
+
+Registered in `CHANNEL_KINDS` and `PLATFORMS` (`core/channels.ts`), `KINDS` and `PLATFORM_SPECS` (`app/kinds.ts`), opened per config by `openChannels` (`app/channels.ts`),
+field checks (a bot token asked of its service) in `app/channel-fields.ts`, config shape in `infra/config-schema.ts`.
+Today: Telegram (several kinds), Slack, and an HTTP endpoint.
+
+The flow of a message:
+
+1. The adapter turns an update into an `InboundMessage` with facts (`external` shown to the bot, `kept` stored).
+2. `Chat` (`app/chat.ts`) decides trust and the recipient. `trust` describes the sender: `owner` (one of the
+   workspace's owners), `guest` (anyone else, marked rather than dropped) or `automation` (adapter-generated
+   interactions, which cannot establish new user intent; `core/header.ts`). An owner's forward keeps `owner` but
+   carries `relayed: true`: the content is someone else's, so the bot treats it as information. The recipient comes
+   from `core/routing.ts`: exactly one bot per message, the same rule in every messenger.
+3. `Delivery` (`app/delivery.ts`) queues it per bot (persisted in SQLite), batches consecutive messages from one person
+   and place into one prompt, fetches attachments into the bot's `~/.household/inbox`, and never pastes while a
+   dialog is open.
+4. The bot answers with MCP tools (`reply`, `react`, `history`, …). With no channel named it answers where it was last
+   asked; it can only name channels it is placed in.
+
+Chat messages reach a bot as a `household-message` (or `household-batch`) block with a one-line JSON header (`core/header.ts`,
+`core/message.ts`): the event, the sender with its trust, the channel and, when the message has one, its public place
+(the thread or topic inside the channel, named with Household ids, never the messenger's). Two other prompt forms
+exist (`promptText` in `core/message.ts`): text from `house bot send` goes in as it is, and Household's internal
+messages are a `household-internal` block (`origin: "internal"`): another bot's `house_send`, and idle reminders.
+A bot hears through it when one of its sideworkers, or a scout it started, has been idle a while; the reminder for a
+scout the owner started goes to the owner instead, as a notice in that scout's thread (`app/scouts.ts`).
+All service tags start with `household-` (`core/tags.ts`); an inbound message that carries one is rejected, so a body cannot forge a header. Ids are
+Household's own and opaque: `c<n>` channels, `p<n>` people, `m<n>` messages per channel (`core/ids.ts`).
+
+Each bot has a journal (the records it was given or wrote); `history` and `react` reach only that journal. Search is
+SQLite FTS5, run in the history process.
+
+Around a turn: `Live` (`app/live.ts`) keeps one status message per turn with a Stop button; `Dialogs`
+(`app/dialogs.ts`) turns harness questions, plan approvals and permission requests into owner cards. Their timers
+belong to Household, not to the harness, and the waits live in memory: a daemon restart ends them.
+
+**Owner cards.** `Chat.ownerCard` runs a small state machine on one post: each state shows its buttons, only an
+owner's press on a button still visible moves it, the outcome is written under the text. Network requests, connector
+writes, host folder requests, previews, secret requests and scout decisions use it. Cards are Household notices, which a bot's `reply`
+cannot imitate.
+
+## Bot tools (MCP)
+
+Household serves one minimal MCP server (`infra/mcp-server.ts`: streamable HTTP, JSON answers, no sessions) on the
+agent API. A tool is an `McpTool<PetIdentity>`: name, description, JSON Schema with `additionalProperties: false`,
+`call(caller, args, signal)`, and optional `available(caller)` to hide it from some callers. Tools come from the
+`app/*-tools.ts` modules and `app/agent-routes.ts`, and are assembled in `daemon.ts`. Scouts get only `SCOUT_TOOLS`.
+
+Rules for every tool:
+
+- The caller is the identity the relay set. A tool never takes the calling workspace or bot from its arguments.
+- A target a tool names (`house_send`'s `to`, a channel id, a connector) is resolved inside the caller's workspace and
+  its grants (`app/house-messages.ts` looks `to` up among the caller's workspace members); anything else is refused.
+- Errors a bot sees are written for it. The server returns a thrown error's message to the bot as is
+  (`infra/mcp-server.ts`), which is debt: a new tool catches internal failures and throws its own words, never
+  internal error text, paths or provider responses with credentials.
+
+Tool descriptions are part of the bot's instructions: they carry the calling details, so the system prompt and skills
+do not repeat them.
+
+## Connectors and write approvals
+
+A connector gives a workspace's bots an outside account. Credentials and API calls stay on the host; bots call MCP
+tools. Each provider has a client and an operation registry with zod schemas in `infra/<provider>/`, a service in
+`app/<provider>-connectors.ts`, tools in `app/<provider>-connector-tools.ts`, admin routes in
+`app/<provider>-connector-routes.ts` and a screen in `web/components/`.
+
+Each connection has an owner-chosen write policy (`core/connector-write-policy.ts`): read only, ask first, or full
+access. Every write goes through `ConnectorWrites` (`app/connector-writes.ts`): durable, single-use requests keyed by
+the bot's `clientRequestId` and fingerprinted by their parameters, an owner card when the policy asks, and no retry
+after a crash or an uncertain result (the request is marked `unknown` and the owner checks the account).
+
+## Other subsystems
+
+- **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Source kinds are
+  declared in `core/house-inboxes.ts`; `infra/inbox-pollers.ts` has an exhaustive registry, so a new kind without a
+  poller does not compile. Progress is saved before any chat or VM work.
+- **Scheduled tasks** (`app/crons.ts`, `infra/cron-store.ts`): a host scheduler in the household timezone. Firing a
+  job and queuing its message commit in one transaction; a dispatched task is never re-run automatically.
+- **Sideworkers** (`app/sideworkers.ts`): bots a bot starts, kept in the database rather than household.yaml (they
+  survive restarts) and added at every reload, with their own VM and private home and the parent's home mounted. In a
+  git repository each gets its own worktree by default (`app/sideworker-workspace.ts`).
+  Same-workspace messages go through `app/house-messages.ts`.
+- **Scouts** (`app/scouts.ts`, `core/scouts.ts`): a run is a fresh VM from the scout's capabilities, never mounting a
+  bot's home or memory, with its own network subject. Its messages reach the calling bot only after the owner passes
+  them (unless the owner marked the scout routine for that bot and it stays on listed hosts); text is masked for known
+  secrets first.
+- **Previews** (`app/previews.ts`, `infra/preview-gateway.ts`): after owner approval, a separate temporary HTTP origin
+  that bridges to one port in the bot's VM; never persisted across restarts.
+- **Memory** (`app/memory.ts`), **skills** (`infra/house-skills.ts`), **instructions** (`infra/pet-instructions.ts`),
+  **volumes** (`app/volumes.ts`), **lifecycle restarts** (`app/lifecycle.ts`), **monitoring** (`app/monitoring.ts`).
+- **Backup** (`app/export.ts`, `app/import.ts`, `app/backup.ts`): one private `.tar.gz` with the config, a database
+  snapshot, Household's CA and the bots' homes, enough to move to a new machine.
+
+## Instructions and built-in skills
+
+`core/prompts.ts` builds each role's system prompt (bot, sideworker, scout) from the workspace's features. It keeps
+what a harness needs on every turn and every safety rule. Ways of doing something are built-in skills in
+`builtin-skills/` (see its [README](../src/builtin-skills/README.md)): mounted read-only into every VM whose harness has
+a skills directory and linked into the workspace's skills as `household-<name>`. Bots and owners cannot edit them;
+change them in the repository. Calling details of a tool belong in its MCP description.
+
+## Config, state and migrations
+
+- **Config**: `household.yaml` in `HOUSEHOLD_CONFIG_DIR` (default `~/.config/household`). It is the source of truth and
+  holds keys and bot tokens, so it is always written with mode 600. `ConfigStore` edits it through the `yaml`
+  Document API (comments and order survive), one edit at a time under a lock file, written to a temp file and renamed
+  over. The shape is zod (`infra/config-schema.ts`); checks that need the adapters (harness, model, key, host
+  capacity, owners) are `configCheck` in `app/kinds.ts`.
+- **State**: `HOUSEHOLD_STATE_DIR` (default `~/.local/state/household`): the socket, `household.db` (SQLite in WAL mode;
+  the history process only reads it), `events.jsonl` (rotating), gateway ports and secrets, TLS, bot homes, workspace skills,
+  `metrics.db`.
+- **Migrations**: three stores, each versioned. Database schema changes are an append-only list in
+  `infra/sqlite-schema.ts` (`PRAGMA user_version`). Config migrations (`infra/config-migrations.ts`) and state
+  migrations (`app/migrations.ts`) share one append-only id sequence. Before migrating, the daemon copies the config
+  and database aside; a migration is never undone. To go back, stop the daemon and run
+  `house migrate restore <backup>` (`house migrate backups` lists them). A store newer than the code is refused.
+- **Version**: one, `version` in `package.json`. A release is a `vX.Y.Z` tag matching it
+  (`.github/workflows/release.yml`).
+
+## Logs
+
+`events.jsonl` in the state directory is Household's log: daemon, harness and network lines, rotated at 32 MiB with
+three old files kept (`EVENT_LOG_ROTATION` in `infra/event-log.ts`, written by `infra/log-files.ts`), read by `app/household-log.ts` (`house logs`, the admin's Logs). VM logs
+(setup, on-start, Docker, kernel) are read from the guest on demand (`app/pet-logs.ts`).
+
+`EventLog` (`infra/event-log.ts`) serializes whatever it is given, agent events included, without filtering. So the
+caller redacts first: key and secret values, bot and session tokens, sign-in codes, authorization headers, and any
+raw text the owner's secret guard held back never reach `events.info`, `events.error` or an event's fields. Scout
+events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs them.
+
+## Extension points
+
+| To add | Implement | Register |
+|---|---|---|
+| A harness | `AgentAdapter` in `agent-adapters/<name>/` with its Dockerfile | `knownAgents()` in `app/agents.ts`; release image in `.github/workflows/images.yml` |
+| A messenger or channel kind | `Channel`, `ChannelKindSpec`, `PlatformSpec` in `channel-adapters/<name>/` | `CHANNEL_KINDS`, `PLATFORMS` in `core/channels.ts`; `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; `openChannels` in `app/channels.ts`; `app/channel-fields.ts`; `infra/config-schema.ts` |
+| A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | the tool list passed to `agentRoutes` in `app/daemon.ts` |
+| A VM runtime | `ContainerRuntime` in `infra/runtime.ts` | `app/runtime-services.ts` |
+| An inbox source | a `Poller` handler | the source kind in `core/house-inboxes.ts`, the registry in `infra/inbox-pollers.ts` |
+| A connector | client and operations in `infra/<provider>/`, service, tools, routes, web screen | `app/daemon.ts`; writes through `ConnectorWrites` |
+| A config field | zod schema, `ConfigStore` edit, one `/api` route the web form and the CLI both call, docs | a config migration if existing files must change |
+
+## Durable decisions
+
+- **Threat model.** An attack needs, in one agent, something valuable (keys, accounts, money, the machine), untrusted
+  text and a way out. Any agent can be talked into anything, so the locks are outside the model: VMs, placeholders,
+  per-workspace allowlists, connector write policies, owner cards. Household does not force the three apart: an owner
+  can give one workspace broad egress together with provider keys, secrets and full-access connectors
+  (`houseSubject` in `app/daemon.ts` adds whatever the owner allows; `ConnectorWrites` skips the card under full
+  access). Keeping egress narrow where the access is valuable is the owner's decision, and Household supports it.
+- **The workspace is the security boundary.** Bots in one workspace share trust and may talk to each other through
+  Household; bots of different workspaces do not know each other. The recommended setup: a workspace with valuable
+  access keeps a narrow network, one with open internet holds nothing valuable, and risky work on untrusted sites
+  goes to scouts.
+- **Ask, not forbid.** A bot that needs more asks; the owner decides on a card. Commands come only from owners;
+  guests' words reach the bot as a guest's request; forwarded and fetched content is information.
+- **Household owns time.** Schedules, waits and dialog timeouts run on the host, never in a harness. Schedules are
+  persisted and survive restarts; dialog waits are in memory and end with the daemon.
+- **Harness- and messenger-agnostic.** Shared behaviour (delivery, live status, cards, network, MCP) never depends on
+  a specific harness or messenger; the contracts in `core` are the seams; adapters are imported only by the
+  registries (see the debt in AGENTS.md).
