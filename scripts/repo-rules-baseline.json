@@ -1,0 +1,74 @@
+{
+  "//": "Per-file counts of known debt, written by `bun scripts/check-repo-rules.ts --write`. They may only go down; see CONTRIBUTING.md.",
+  "rules": {
+    "core-imports": {},
+    "infra-no-app": {
+      "src/infra/scout-artifacts.ts": 2
+    },
+    "adapter-imports": {},
+    "adapter-registry-only": {
+      "src/app/claude-signins.ts": 1,
+      "src/app/codex-auth-backup.ts": 1,
+      "src/app/codex-login.ts": 3,
+      "src/app/daemon.ts": 2,
+      "src/app/doctor.ts": 3,
+      "src/app/keys.ts": 2,
+      "src/app/onboarding.ts": 1,
+      "src/app/subscription-keys.ts": 3,
+      "src/app/web-routes.ts": 1,
+      "src/cli/main.ts": 2,
+      "src/cli/onboard.ts": 1
+    },
+    "web-no-server-values": {},
+    "vendor-names": {
+      "src/app/claude-signins.ts": 24,
+      "src/app/codex-auth-backup.ts": 6,
+      "src/app/codex-login.ts": 19,
+      "src/app/connector-writes.ts": 11,
+      "src/app/daemon.ts": 71,
+      "src/app/doctor.ts": 17,
+      "src/app/export.ts": 2,
+      "src/app/house-inboxes.ts": 2,
+      "src/app/household-log.ts": 2,
+      "src/app/import.ts": 2,
+      "src/app/onboarding.ts": 1,
+      "src/app/pet-plane.ts": 1,
+      "src/app/subscription-keys.ts": 12,
+      "src/app/web-routes.ts": 66,
+      "src/app/web-views.ts": 2,
+      "src/cli/claude-signin.ts": 15,
+      "src/cli/main.ts": 35,
+      "src/cli/onboard.ts": 37,
+      "src/core/agent.ts": 1,
+      "src/core/channels.ts": 11,
+      "src/core/house-inboxes.ts": 7,
+      "src/core/keys.ts": 2,
+      "src/core/onboarding.ts": 35,
+      "src/core/scout-facts.ts": 2,
+      "src/core/secrets.ts": 4,
+      "src/infra/config-schema.ts": 27,
+      "src/infra/inbox-pollers.ts": 6,
+      "src/infra/sqlite-store.ts": 5,
+      "src/infra/volume-folders.ts": 2,
+      "web/api.ts": 73,
+      "web/components/add-key.tsx": 3,
+      "web/components/bots.tsx": 4,
+      "web/components/channels.tsx": 11,
+      "web/components/claude-signin.tsx": 11,
+      "web/components/key-connect.tsx": 17,
+      "web/components/keys.tsx": 10,
+      "web/components/setup.tsx": 53,
+      "web/components/slack-setup.tsx": 10,
+      "web/components/workspace-connectors.tsx": 106,
+      "web/components/workspace-inboxes.tsx": 5
+    },
+    "module-mutable-state": {
+      "src/agent-adapters/codex-app-server/host-auth.ts": 1,
+      "src/infra/whatsapp/client.ts": 1,
+      "web/api.ts": 1
+    },
+    "no-commonjs-loaders": {
+      "src/agent-adapters/codex-app-server/host-codex.ts": 2
+    }
+  }
+}

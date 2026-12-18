@@ -1,20 +1,21 @@
 # Household: rules for contributors and coding agents
 
-CI runs the typecheck and the tests; follow what their failures say. This file holds only what they cannot check.
+CI runs the typecheck, the tests and the repo-rules check (`bun run check:rules`); follow what their failures say.
 Setup and commands: [CONTRIBUTING.md](CONTRIBUTING.md). How the system fits together:
 [contributing/architecture.md](contributing/architecture.md).
 
 ## Layers
 
-New production code under `src/` and `web/` follows these rules; tests and `scripts/` are exempt (a test may import an adapter directly). Known exceptions are listed as debt: don't add more, and don't copy them.
+New production code under `src/` and `web/` follows these rules; tests and `scripts/` are exempt (a test may import an adapter directly). `bun run check:rules` checks the import rules, module loaders, vendor names and module state below against a per-file baseline of today's debt (`scripts/repo-rules-baseline.json`): no file may go above its count, and a new file starts at 0. Don't copy the debt. When you remove some, the check asks you to lock it in with `bun scripts/check-repo-rules.ts --write`; never raise the baseline to make a new violation pass.
 
 - `src/core`: domain types, schemas and pure logic. No IO (files, processes, sockets, network, YAML, SQLite). It may import only pure packages (`zod`, `tldts`, `node:url`).
-- `src/infra`: IO behind small interfaces. Never imports `app`, `cli` or the adapters. Debt: `infra/scout-artifacts.ts` imports from `app`.
+- `src/infra`: IO behind small interfaces. Never imports `app`, `cli` or the adapters.
 - `src/agent-adapters/<harness>` and `src/channel-adapters/<messenger>` implement `AgentAdapter` (`core/agent.ts`) and `Channel` (`core/channel.ts`). Of the repository they import only `src/core` (npm packages for their own service are fine).
-- Only the registries import adapters: `app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`. Vendor names belong at these seams. Debt: `cli/main.ts`, `cli/onboard.ts`, `app/keys.ts`, `app/subscription-keys.ts`, `app/doctor.ts`, `app/daemon.ts`, `app/web-routes.ts`, `app/codex-login.ts`, `app/claude-signins.ts`, `app/codex-auth-backup.ts`, `app/onboarding.ts`.
+- Only the registries import adapters: `app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`. Vendor names belong at these seams: the adapter folders, the four registries, and a folder or file named after the vendor or `<vendor>-connector…` files (`infra/slack/`, `app/slack-connectors.ts`).
 - `src/app`: services and wiring; `app/daemon.ts` is the composition root. `src/cli` stays thin.
+- Production code is ESM: import with a static `import` or `import()` with a literal specifier, never `require`, `module.require` or `node:module` loaders.
 - `web/` is its own package. It talks to the daemon only over `/api`; from `src/` it imports response types (`import type`) and IO-free helpers from `src/core`.
-- No module-level singletons or mutable module state: pass collaborators through constructors and parameters. Debt includes `infra/whatsapp/client.ts` (`knownVersion`), `agent-adapters/codex-app-server/host-auth.ts` (`refreshing`) and `web/api.ts` (`onSignedOut`).
+- No module-level singletons or mutable module state: pass collaborators through constructors and parameters.
 - Parse and validate at boundaries (household.yaml, API bodies, MCP arguments, provider and messenger responses, anything read from a VM), then pass typed values inside. Expected, user-facing failures are `HouseholdError`.
 
 ## Harnesses and messengers
@@ -40,7 +41,7 @@ New production code under `src/` and `web/` follows these rules; tests and `scri
 
 ## Build, test, run
 
-- `bun run typecheck` and `bun test` pass before every PR.
+- `bun run typecheck`, `bun test` and `bun run check:rules` pass before every PR.
 - Never let a dev run touch a live Household: set `HOUSEHOLD_CONFIG_DIR` and `HOUSEHOLD_STATE_DIR` to a scratch directory for any dev `start`, CLI edit or manual check (details in CONTRIBUTING.md). Tests stay isolated through `test/helpers.ts` and `tempDir()`.
 
 ## Issues and pull requests
