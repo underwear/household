@@ -1,8 +1,7 @@
-import { spawn } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, request, Agent, type IncomingHttpHeaders } from "node:http";
 import { isIP } from "node:net";
 import { Duplex } from "node:stream";
-import { msbCommand } from "./release";
 import { HouseholdError } from "../core/errors";
 
 export interface PreviewListener { url: string; close(): Promise<void> }
@@ -34,8 +33,12 @@ finally:
 `;
 
 /** Only a port in this named VM, via fixed loopback; no agent-provided upstream URL. */
-export const dialPreviewVm: PreviewDial = (machine, port) => new Promise((resolve, reject) => {
-  const child = spawn(msbCommand(), ["exec", "--quiet", "--stream", "--timeout", "15m", machine, "--", "python3", "-u", "-c", CONNECT, String(port)], { stdio: ["pipe", "pipe", "ignore"] });
+/**
+ * `start`: starts the msb process for the stream through every check a launch passes (`MicrosandboxRuntime.spawnStream`):
+ * this never starts msb itself.
+ */
+export const dialPreviewVm = (machine: string, port: number, start: (args: string[]) => ChildProcessWithoutNullStreams): ReturnType<PreviewDial> => new Promise((resolve, reject) => {
+  const child = start(["exec", "--quiet", "--stream", "--timeout", "15m", machine, "--", "python3", "-u", "-c", CONNECT, String(port)]);
   let connected = false;
   const timer = setTimeout(() => fail(), 10_000);
   const fail = () => { clearTimeout(timer); child.kill("SIGKILL"); if (!connected) reject(new HouseholdError("Could not connect to the application inside the VM")); };
@@ -84,7 +87,8 @@ function headers(input: IncomingHttpHeaders, websocket = false): IncomingHttpHea
 }
 
 export class PreviewGateway {
-  constructor(private readonly dial: PreviewDial = dialPreviewVm) {}
+  /** `dial`: how to reach a VM's port (the daemon's: `dialPreviewVm` with its resolved msb and pin). */
+  constructor(private readonly dial: PreviewDial) {}
 
   async open(target: PreviewTarget): Promise<PreviewListener> {
     target.signal?.throwIfAborted();

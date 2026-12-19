@@ -17,13 +17,17 @@ afterAll(() => telegram.stop());
 async function setup(run: DoctorDeps["run"], released?: DoctorDeps["released"]) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   const config = new ConfigStore(paths.configFile);
-  const check = () => doctor({ paths, config, agents: knownAgents(), run, messengers: messengerSetup(telegram.url), ...(released ? { released } : {}) });
+  const check = () => doctor({ paths, config, agents: knownAgents(), run, messengers: messengerSetup(telegram.url), msb: (args) => run([MSB, ...args]), ...(released ? { released } : {}) });
   return { paths, config, check };
 }
 
+/** The msb the doctor checks: the resolver's, given here (this machine's PATH stays out of it). */
+const MSB = "/opt/test/bin/msb";
+/** msb as the runtime runs it (`MicrosandboxRuntime.invoke`), given here: the stub answers as an msb would. */
+const msb: DoctorDeps["msb"] = async (args) => healthy([MSB, ...args]);
 const healthy: DoctorDeps["run"] = async ([command]) => ({
   ok: true,
-  stdout: command === "msb" ? "msb 0.7.13" : command === "docker" ? "OrbStack, Docker 29.4.0" : "OpenSSL 4.0.3 29 Sep 2026",
+  stdout: command === MSB ? "msb 0.7.13" : command === "docker" ? "OrbStack, Docker 29.4.0" : "OpenSSL 4.0.3 29 Sep 2026",
   stderr: "",
 });
 
@@ -95,7 +99,7 @@ test("an invalid config fails its check and skips the bots it would name", async
 test("a Telegram that does not answer is unreachable, not a refusal", async () => {
   const { paths, config } = await setup(healthy);
   await house(config);
-  const nowhere = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup("http://127.0.0.1:1") });
+  const nowhere = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup("http://127.0.0.1:1"), msb });
   expect(nowhere.filter((finding) => finding.text.startsWith("bot"))).toEqual([
     { ok: false, text: "bot of house work, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: unreachable)" },
   ]);
@@ -167,7 +171,7 @@ test("each bot once, Telegram's before Slack's, in plain words: threads on and o
     await config.addChannel("home", { kind: "telegram-plain-group", token: tg(4), chat: "-1004" });
     await config.addChannel("home", { kind: "telegram-dm", token: tg(5), chat: "1" });
     await config.addChannel("home", { kind: "telegram-private", token: tg(6), chat: "2" });
-    const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(bots.url, slack.url) });
+    const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(bots.url, slack.url), msb });
     // The whole report, so the bots' lines keep their place in it: after the keys, before the daemon.
     expect(findings).toEqual([
       { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
@@ -204,4 +208,38 @@ test("with every image released, Docker is not asked for; one built here needs i
   expect(commands).not.toContain("docker");
   const partly = await setup(async () => ({ ok: false, stdout: "", stderr: "no docker" }), async (tag) => tag.endsWith("codex-app-server") ? undefined : `ghcr.io/underwear/${tag}:v${VERSION}`);
   expect((await partly.check())[0]).toEqual({ ok: false, text: "docker: not reachable (no docker); start OrbStack (or Docker)" });
+});
+
+test("a shared folder that msb's config moved its storage into is a failure that names both, and its bots", async () => {
+  const { realpathSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { paths, config } = await setup(healthy);
+  await house(config);
+  const shared = realpathSync(tempDir()), msbHome = tempDir();
+  await config.putVolume("work", "nas", { path: shared, access: "write", bots: ["sibling"] }, { create: true });
+  writeFileSync(join(msbHome, "config.json"), JSON.stringify({ paths: { volumes: join(shared, "vm-disks") } }));
+  const microsandbox = { env: { MSB_HOME: msbHome }, managedFile: null };
+  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), microsandbox, msb });
+  expect(findings).toContainEqual({ ok: false, text: expect.stringMatching(new RegExp(`^workspace work: volume nas \\(${shared}\\) reaches microsandbox's files \\(microsandbox's volumes folder ${join(shared, "vm-disks")} is in a folder bots can write to or that is shared \\(${shared}\\).*its bots \\(sibling\\) are not started; stop sharing that folder$`)) });
+  expect(findings).toContainEqual({ ok: true, text: `microsandbox storage, moved by its config: volumes ${join(shared, "vm-disks")}` });
+});
+
+test("a daemon whose microsandbox storage moved while it runs is a doctor failure, in its words", async () => {
+  const { vmFindings } = await import("../../src/app/doctor");
+  const moved = "microsandbox's storage moved while Household runs (sandboxes /a → /b); restart Household after stopping its bots";
+  expect(vmFindings({ storageMoved: moved })).toEqual([{ ok: false, text: moved }]);
+  expect(vmFindings({})).toEqual([]);
+});
+
+test("doctor runs msb only as the runtime does, through its checks; a refusal is the finding, nothing else runs", async () => {
+  const { paths, config } = await setup(healthy);
+  await house(config);
+  const asked: string[][] = [];
+  await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb: async (args) => { asked.push(args); return healthy([MSB, ...args]); } });
+  expect(asked).toEqual([["--version"], ["doctor"]]);
+  asked.length = 0;
+  const refusal = "no msb executable outside the folders shared with bots: Household runs no msb command";
+  const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb: async (args) => { asked.push(args); throw new Error(refusal); } });
+  expect(findings).toContainEqual({ ok: false, text: `microsandbox: ${refusal}` });
+  expect(asked).toEqual([["--version"]]);
 });

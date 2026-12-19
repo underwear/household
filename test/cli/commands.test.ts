@@ -2,7 +2,8 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ApiCall } from "../../src/app/daemon";
-import { runMore } from "../../src/cli/commands";
+import { runMore, storageRows } from "../../src/cli/commands";
+import { metricGap, type MetricSample } from "../../src/core/metrics";
 import { serveControl } from "../../src/infra/control-socket";
 import type { Paths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
@@ -117,4 +118,21 @@ test("workspace commands use the existing API routes", async () => {
   expect(await runMore(paths, "workspace", ["delete", "work"], {})).toBe(true);
   expect(calls).toEqual([{ method: "DELETE", path: "/api/houses/work" }]);
   expect(said).toEqual(["workspace 'work' deleted"]);
+});
+
+test("house bot show: the home by its host size, age and estimated room, never a total; the disks used of their size", () => {
+  const GiB = 1024 ** 3, at = Date.UTC(2026, 0, 1, 12, 0), now = at + 2 * 3_600_000;
+  const sample: MetricSample = { ...metricGap(at, "unavailable"), status: "ok",
+    disks: { system: { total: 4 * GiB, used: GiB, available: 3 * GiB }, docker: { total: 20 * GiB, used: 2 * GiB, available: 18 * GiB } }, home: { left: 3 * GiB },
+    storage: { home: { bytes: 12 * GiB, partial: true, at }, homeFree: 100 * GiB, system: { bytes: 1.5 * GiB, size: 4 * GiB }, docker: null, free: [{ free: 100 * GiB, holds: ["homes", "system"] }, { free: 50 * GiB, holds: ["docker"] }] } };
+  const rows = Object.fromEntries(storageRows(sample, now));
+  expect(rows.home).toMatch(/^at least 12\.00 GiB on the host \(measured \d+ \w+\D{1,4}\d\d:\d\d, 2 h ago\), room for about 3\.00 GiB more until its next restart \(estimate\)$/);
+  expect(rows.disks).toBe("system disk 1.00 GiB of 4.00 GiB (1.50 GiB on the host)  Docker 2.00 GiB of 20.00 GiB");
+  expect(Object.fromEntries(storageRows({ ...sample, root: "memory" }, now)).disks).toBe("system (in memory) 1.00 GiB of 4.00 GiB  Docker 2.00 GiB of 20.00 GiB");
+  expect(rows["host free"]).toBe("100.00 GiB free for homes and system disks; 50.00 GiB for Docker disks");
+  // Small sizes stay visible; a stopped bot shows what it takes on the host; a home too large to walk says so.
+  const stopped: MetricSample = { ...metricGap(now, "stopped"), storage: { home: null, homeTooLarge: now - 600_000, homeFree: null, system: { bytes: 300 * 1024 ** 2, size: 4 * GiB }, docker: { bytes: 512, size: null }, free: null } };
+  expect(Object.fromEntries(storageRows(stopped, now))).toEqual({ home: "too large to measure in 60 s (tried 10 min ago)", disks: "system disk 300 MiB on the host (a 4.00 GiB disk)  Docker 512 B on the host" });
+  // From a runtime that cannot read the host: the disks as the VM sees them, and the room alone.
+  expect(storageRows({ ...sample, storage: undefined }, now)).toEqual([["home", "room for about 3.00 GiB more until its next restart (estimate)"], ["disks", "system 1.00 GiB of 4.00 GiB  Docker 2.00 GiB of 20.00 GiB"]]);
 });

@@ -17,9 +17,11 @@ const botsOf = (house: WorkspaceView) => house.pets.filter((pet) => !pet.sidewor
 const titleOf = (house: WorkspaceView, bot: string) => house.pets.find((pet) => pet.name === bot)?.display ?? bot;
 
 /** Why a volume is not mounted, in a line. */
-const problemText = (volume: VolumeView) => volume.problem === "unsafe"
-  ? "Not mounted: the folder is no longer the one that was shared (a link now?). Share it again."
-  : "Folder missing: not mounted. Restart its bots once it is back.";
+const problemText = (volume: VolumeView) => volume.problem === "protected"
+  ? "Its bots are not started: the folder now overlaps Household's or microsandbox's own data. Stop sharing it."
+  : volume.problem === "unsafe"
+    ? "Not mounted: the folder is no longer the one that was shared (a link now?). Share it again."
+    : "Folder missing: not mounted. Restart its bots once it is back.";
 
 /** The workspace's volumes and homes, loaded, and how to save a change and load them again. */
 function useVolumes(house: string, notify: Notify) {

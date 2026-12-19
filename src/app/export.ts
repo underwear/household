@@ -11,6 +11,7 @@ import { BACKUP, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type Back
 import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer, petVolume } from "../core/names";
 import { householdVersion } from "./version";
+import { askDaemonMicrosandbox } from "./runtime-services";
 import { CODEX_AUTH_BACKUP, copyDedicatedAuth, dedicatedAuthRoot, readDedicatedAuth, subscriptionAuthKeys } from "./codex-auth-backup";
 
 /**
@@ -26,6 +27,8 @@ export async function exportHousehold(
   file?: string,
   signal?: AbortSignal,
 ): Promise<{ file: string; bytes: number }> {
+  // It pauses VMs with msb: refused while the daemon is fenced or cannot say whether msb is safe to use.
+  await askDaemonMicrosandbox(paths);
   const created = now();
   const target = resolve(file ?? `household-${stamp(created)}.tar.gz`);
   for (const [what, path] of [["config", paths.configFile], ["database", paths.database]] as const) {

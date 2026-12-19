@@ -23,3 +23,8 @@ export function keptLines(report: { kept?: KeptVm[]; deletionRecords?: { entries
     ...(records?.broken ? ["the records of what to delete cannot be read: nothing is deleted (house doctor)"] : records?.entries ? [`${records.entries} record(s) of what to delete cannot be read: nothing is deleted for them`] : []),
   ];
 }
+
+/** What `house status` says of microsandbox: why the daemon runs no msb command, when it does not (its storage moved). */
+export function storageLines(report: { storageMoved?: string }): string[] {
+  return report.storageMoved ? [`microsandbox: ${report.storageMoved}`] : [];
+}

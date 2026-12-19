@@ -138,6 +138,38 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   behind a reload under way, that it waits (202). Reconcile never deletes: a VM of the instance no reload places is
   stopped and kept (no token), listed by `/status`, doctor and `/api/kept-vms`. Records that cannot be read are kept
   as they are; unreadable at all, every change is refused.
+- **msb's storage.** msb resolves where it keeps VMs and disks from its environment and config files on every call
+  (`infra/microsandbox-paths.ts` ports that resolution). The daemon reads that config once at its start into one
+  validated snapshot (`MicrosandboxStorageWatch`): the storage it resolves to and where that really is (links
+  resolved), and a frozen copy of the user config with that storage written as those real places
+  (`<state>/msb-config.<sha256 prefix>.json`, named by its content, written once by a private temporary file and a
+  rename, mode 600; at a daemon's start, pins unused for a week and temporary files older than an hour go, never its
+  own; each msb call marks its pin in use). Every msb process is pinned to it (`MSB_HOME`, `MSB_CONFIG_PATH`), so the
+  user's live config no longer reaches msb and a change to it stops nothing; before each spawn the pin must be intact
+  (there, a plain file of ours, mode 600, its content its name's hash), or no msb runs. The snapshot's storage and
+  runtime files are protected from being shared into a bot, with what msb's config says now. What bots reach, for
+  that check (`msbIsolation`, before every placement and msb spawn), is every folder mounted into a live VM, read-only
+  too (reading msb's files is as much a breach), as msb records it (`sandboxes/<name>/external-mounts.json`), plus the
+  shares of VMs being placed; a VM stopped to be relaunched keeps its reservation until its final stop or removal is
+  confirmed. A live VM's record that cannot be read leaves that unknown, and then no msb runs. Attach and export add the
+  mounts read at their own launch to the daemon's report. A total fence covers what
+  pinning cannot hold: the storage an msb process would use now (the managed config now over the pin and the
+  environment), resolved through the file system, must be where the snapshot's really is, and the essential folders
+  (home, sandboxes, volumes, db) the same folders (one there at the start that is gone or replaced moves; one absent
+  then may be made once, then is held to that); cache, logs, snapshots and secrets may be made again. Fenced, or with no snapshot at the start, no msb command of any kind runs (`PetPlane` and
+  `MicrosandboxRuntime` refuse before spawning; a reload stops at its first step; monitoring probes nothing), running
+  VMs are left alone, and `/status`, `house status` and doctor say why until Household is restarted. `house bot attach`
+  and `house export` ask the daemon first: absent only on proof (no socket, or a connection refused), they take a
+  snapshot of their own; running and unfenced, they use its pin; fenced, or not answering usably (no result, no pin:
+  an older daemon to restart), they refuse. Residual
+  risk, accepted: a change to `managed.json` between a check and a spawn is a trusted administrator's (the file is
+  root-owned) and reaches that one process; the next check sees it and fences everything.
+  *Threat model.* The bot is untrusted, but it cannot change msb's config or `managed.json`: they are host files
+  outside every share, and their folders are protected from being shared. The fence and the pinning guard against an
+  owner or administrator relocating msb's storage while Household runs: a safety net against operator mistakes, not a
+  boundary against a trusted host user. A race between such an operator's edit and a spawn is an accepted residual
+  risk. A command borrowing the daemon's pin (attach, export) holds the folders to the daemon's identities, and every
+  spawn checks the fence and the pin in the same synchronous step that starts it.
 - **Resources.** CPU and memory per bot, checked against the machine and the workspace's budget (`core/resources.ts`).
 
 ## Harnesses: the agent adapter contract

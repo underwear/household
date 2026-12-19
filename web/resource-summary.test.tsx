@@ -21,6 +21,12 @@ test("missing, failed, disabled and stale metrics never become zero usage", () =
   }
   expect(renderToStaticMarkup(<BotResourceSummary pet={{enabled:false}} sample={sample}/>)).toContain('— <span class="faint">/ 2 vCPU</span>');
 });
+test("on its own page a bot's system disk is used of its fixed size; the home, which has none, is never a meter", () => {
+  const html = renderToStaticMarkup(<BotResourceSummary pet={{}} sample={{ ...sample, disks: { system: { total: 4 * 1024 ** 3, used: 1024 ** 3, available: 3 * 1024 ** 3 }, docker: null } }} disk />);
+  expect(html).toContain('<span class="bot-card-meter-label">System</span>');
+  expect(html).toContain('1.00 GiB <span class="faint">/ 4 GiB</span>');
+  expect(html).not.toContain("Home");
+});
 test("a bot near its limit shows an amber bar", () => {
   expect(renderToStaticMarkup(<BotResourceSummary pet={{}} sample={{ ...sample, cpu: 90 }} />)).toContain("monitor-bar busy");
 });

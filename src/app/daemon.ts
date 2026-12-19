@@ -37,7 +37,9 @@ import { agentSubjects } from "./agents";
 import { houseFeatures } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { Previews, previewTools } from "./previews";
-import { PreviewGateway } from "../infra/preview-gateway";
+import { dialPreviewVm, PreviewGateway } from "../infra/preview-gateway";
+import type { FolderIdentities } from "../infra/microsandbox-paths";
+import type { MsbReach } from "../infra/microsandbox-isolation";
 import { SecretRequests, secretRequestTool } from "./secret-requests";
 import { PetOutboxFiles } from "../infra/pet-outbox";
 import { outboxTool } from "./outbox";
@@ -111,8 +113,8 @@ import { codexSigninInfo, dedicatedAuthRoot } from "./codex-auth-backup";
 import { ClaudeSignins, claudeAuthRoot, SigninState, SigninStore, signinReminder, startClaudeRefresh, UTILITY_SUBJECT, utilitySubject, type SigninPhase, type SigninVm } from "./claude-signins";
 import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
-import { VolumeRequests, volumeRequestTool } from "./volumes";
-import { protectedFolders } from "../infra/volume-folders";
+import { VolumeRequests, volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
+import { protectedFolderList, protectedFolders } from "../infra/volume-folders";
 import { DenyFolding } from "./deny-folding";
 import { deletionView, Deletions, heldForDeletion, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps } from "./deletions";
 
@@ -200,6 +202,13 @@ export interface StatusReport {
   petStatusAgeMs?: number;
   /** None until the start gets to it. */
   web?: WebStatus;
+  /** microsandbox's storage moved since the daemon started: no VM is made or changed until it is restarted. */
+  storageMoved?: string;
+  /**
+   * What pins the daemon's msb processes, with its essential folders' identities: a command that runs msb itself while
+   * it runs uses the same storage, held to the same folders.
+   */
+  msbPin?: import("../infra/microsandbox-paths").BorrowedPin;
 }
 
 /** `house dashboard`'s answer: the sign-in link, good once for a minute, or why the UI is off. */
@@ -240,12 +249,19 @@ export function routeProxyLog(entry: ProxyLogEntry, to: { fact: (house: string, 
   to.append(entry.kind === "connect" ? { type: "proxy", ...entry, ...where, address: undefined } : { type: "proxy", ...entry, ...where });
 }
 
+/** The daemon's msb pin, when it has one. */
+const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentities | null, executable: string | undefined, reach: MsbReach | undefined) =>
+  (env.MSB_HOME && env.MSB_CONFIG_PATH && identities && executable && reach ? { MSB_HOME: env.MSB_HOME, MSB_CONFIG_PATH: env.MSB_CONFIG_PATH, identities, executable, reach } : undefined);
+
 export async function startDaemon(deps: DaemonDeps) {
   const { paths, config, agents, network, pets, events, messages, records, history, openChannels } = deps;
   // The database's schema migrated when it opened; the config's and the records' go here, in their order.
   await migrateHousehold({ config, records, log: (text) => events.info(text) });
-  await pets.refreshResources();
-  await pets.removeUtilities().catch(() => {}); // a crash's leftover sign-in VMs
+  // Not while microsandbox's storage moved (or had no baseline): those would run msb. Doctor and reloads say why.
+  if (!pets.storageMoved()) {
+    await pets.refreshResources();
+    await pets.removeUtilities().catch(() => {}); // a crash's leftover sign-in VMs
+  }
   let state: StatusReport["state"] = "starting";
   let timezone = householdTimezone();
   let placed: PlacedPet[] = [];
@@ -619,6 +635,8 @@ export async function startDaemon(deps: DaemonDeps) {
       pets: shown ?? placed.map(({ house, pet, agent }) => ({ house, pet, agent: agent.name, container: petContainer(house, pet), state: "unknown" })),
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
+      ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
+      ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
 
@@ -750,13 +768,15 @@ export async function startDaemon(deps: DaemonDeps) {
     notify: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
     log: text => events.info(text),
   });
-  pets.protectFolders(protectedFolders(paths));
+  // Worked out again at every use: msb reads its config on every call, so its storage can move at any time.
+  pets.protectFolders(() => protectedFolderList(paths));
   // A bot's requests for host folders: each approved in the chat, applied once the bots it touches finish their turns.
   const volumeRequests = new VolumeRequests({
     house: name => appliedHousehold?.houses.find(house => house.name === name),
     current: async name => (await config.load()).houses.find(house => house.name === name),
     volumes: () => (appliedHousehold?.houses ?? []).flatMap(house => (house.volumes ?? []).map(volume => ({ ...volume, house: house.name }))),
-    protectedDirs: protectedFolders(paths),
+    protectedDirs: () => protectedFolders(paths),
+    msbShareCheck: (share) => pets.msbIsolation([share]),
     write: async (house, name, volume, expected) => {
       if (volume) await config.putVolume(house, name, { path: volume.path, access: volume.access, bots: volume.bots, note: volume.note }, { create: expected === null, expected });
       else await config.removeVolume(house, name, expected ?? undefined);
@@ -774,7 +794,8 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text))throw new Error("The scout's thread is not available yet");},text=>events.info(text));
   chat.setSecretRequests({handle:async input=>await scoutSecretRequests.handle(input)||await secretRequests.handle(input)});
-  const previewGateway = new PreviewGateway();
+  // A preview dials into its VM with msb exec, started through every check a launch passes (fence, pin, isolation).
+  const previewGateway = new PreviewGateway((machine, port) => dialPreviewVm(machine, port, (args) => pets.msbStream(args)));
   const previews = new Previews({
     house: name => appliedHousehold?.houses.find(h => h.name === name),
     ready: async caller => (await pets.status(placed)).some(p => p.house === caller.house && p.pet === caller.pet && p.state === "running"),
@@ -956,6 +977,10 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   const reload = () =>
     enqueue(async () => {
+      // microsandbox's storage moved since the start (or had no baseline then): nothing of this reload runs, no deletion
+      // and no VM step (each would run msb); the running VMs are left as they are until Household is restarted.
+      const moved = pets.storageMoved();
+      if (moved) { events.error(moved); return [moved]; }
       // The deletions in force before the config is read: one carried out now for a name this config places was asked
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
@@ -992,7 +1017,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // the owner's: it runs; the record waits for their Retry or Forget.)
       const waiting = new Set(deletions.all().filter((intent) => intent.needsOwner !== undefined).map((intent) => `${intent.house}/${intent.pet}`));
       const deletionWarnings: string[] = [];
-      const household = held.size === 0 && waiting.size === 0 ? candidate : { ...candidate, houses: candidate.houses.map((house) => {
+      const composed = held.size === 0 && waiting.size === 0 ? candidate : { ...candidate, houses: candidate.houses.map((house) => {
         const key = (name: string) => `${house.name}/${name}`;
         const names = new Set<string>();
         for (const pet of house.pets) {
@@ -1013,6 +1038,11 @@ export async function startDaemon(deps: DaemonDeps) {
         return withoutPets(house, names);
       }) };
       for (const warning of deletionWarnings) events.error(warning);
+      // A bot a volume of which overlaps Household's or microsandbox's own folders (msb's storage moved there since it
+      // was shared) is not placed: not started, a running one stopped, until that folder is no longer shared.
+      const guarded = await withoutOverlappingVolumes(composed, protectedFolderList(paths), (path) => pets.msbOverlap([path]));
+      for (const warning of guarded.warnings) events.error(warning);
+      const household = guarded.household;
       const { houses } = household;
       const wanted = placePets(agents, household, knownChannelKinds());
       // Inboxes first: an inbox left, paused or removed checks and queues nothing more while the rest of the reload
@@ -1024,12 +1054,14 @@ export async function startDaemon(deps: DaemonDeps) {
       }));
       withdrawInboxEvents(houses);
       for (const pet of wanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
-      // A pet gone from the config keeps no grant: the network applied next has none of its.
-      networkRequests.setPets(wanted);
+      // A pet gone from the config keeps no grant: the network applied next has none of its. One withheld for an
+      // overlapping share only (a temporary hold) keeps its grants and its requests waiting: it is still configured.
+      const keep = placePets(agents, composed, knownChannelKinds());
+      networkRequests.setPets(keep);
       // Nor drafts, nor their outcome notices: a bot made again under its name inherits none. Never in a reload's way.
       try { scoutDrafts.prune(configured); } catch (error) { events.error(`scout drafts not pruned: ${(error as Error).message}`); }
-      secretRequests.setPets(wanted);
-      volumeRequests.setPets(wanted);
+      secretRequests.setPets(keep);
+      volumeRequests.setPets(keep);
       googleConnectors.setHouses(houses);
       microsoftConnectors.setHouses(houses);
       mailConnectors.setHouses(houses);
@@ -1046,7 +1078,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       delivery.setPets(wanted);
-      const warnings = [...clashes, ...deletionWarnings, ...houses.flatMap((house) =>
+      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...houses.flatMap((house) =>
         house.channels.flatMap((channel) => {
           const problem = chat.problem(house.name, channelKey(channel));
           return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];
@@ -1122,7 +1154,8 @@ export async function startDaemon(deps: DaemonDeps) {
       const handle = webRoutes({
         onboarding,
         homesDir: homesDirectory(paths),
-        protectedDirs: protectedFolders(paths),
+        protectedDirs: () => protectedFolders(paths),
+        msbShareCheck: (share) => pets.msbIsolation([share]),
         resourceAllocations: house => [...sideworkers.allocations(house), ...scouts.allocations(house), ...pets.resourceAllocations(house)],
         connectorRoutes: async request => await googleRoutes(request) ?? await slackRoutes(request) ?? await microsoftRoutes(request) ?? await mailRoutes(request) ?? await whatsappRoutes(request),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
@@ -1241,7 +1274,8 @@ export async function startDaemon(deps: DaemonDeps) {
       deps.reservedPorts?.add(agentApi.port);
       try {
         monitoring = new Monitoring(new MetricsStore(join(paths.stateDir, "metrics.db")), () => pets.monitoringStates(placed),
-          (house, pet, command) => pets.exec(house, pet)(command));
+          (house, pet, command) => pets.exec(house, pet)(command), Date.now,
+          { vm: (pet) => pets.vmStorage(pet), homeFree: (volume) => pets.homeFree(volume), home: (volume, signal) => pets.homeUse(volume, signal), free: () => pets.hostFree(), fenced: () => pets.storageMoved() });
       } catch { events.error("Monitoring unavailable: could not open metrics database"); }
       await startWeb(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
       await network.reset((entry) => {

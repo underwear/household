@@ -19,3 +19,19 @@ Every bot, sideworker and scout runs in its own VM, which takes some of your com
 Leave room for the helpers you expect at once: four default bots fill a new workspace's 8 vCPU, and then no scout or sideworker can start.
 
 Change the workspace's total on **Workspace → Resources**, and a bot's size on its **Resources** tab; a new bot size applies on its next restart.
+
+## Storage
+
+A bot keeps its files in three places, and only two of them have a size:
+
+- **Its home** is a folder on your computer, not a disk. It has no size of its own and grows into the free space of the disk it is on, but between two starts of its VM it can grow only by so much: 4 GiB by default, microsandbox's allowance. A restart gives it a fresh allowance. A bot that renders video or downloads datasets can use up that allowance long before your disk fills up.
+- **Its system disk** holds what is installed outside the home, on top of the image. It has a fixed size, 4 GiB by default.
+- **Its Docker disk** holds Docker's images, containers and volumes. It has a fixed size, 10 GiB by default; a bot made before a default changed keeps the disk it was given.
+
+The admin and `house bot show` count each place by what it really holds, also while a bot is stopped or disabled:
+
+- **The home** shows its size on your computer, never a bar or a total, since it has none. That size is measured at most once every 30 minutes, because walking a big folder is slow, so it comes with when it was measured. A home too large to measure within a minute says so, and is tried again only hours later.
+- **The room left before the next restart** is microsandbox's own estimate, shown as "about X more (estimate)". It is counted lazily, so it can be off, mostly low after files are deleted. Where the free space on the disk holding the home is known and smaller, that is shown instead.
+- **The two disks** show used of their own size, which is a real limit, and what they take on your computer: only what has been written to them, never their full size up front.
+
+Free space on your computer is the outer limit for all of them. It is shown once for each disk that holds homes, system disks or Docker disks, so storage that microsandbox's configuration moves to another disk gets its own figure. Wherever that configuration puts microsandbox's storage, no bot can be given those folders as a volume. The system and Docker disks' fill and the home's size are kept for seven days with the other measurements.

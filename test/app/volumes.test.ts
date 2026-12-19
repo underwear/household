@@ -3,7 +3,7 @@ import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { VolumeRequests } from "../../src/app/volumes";
+import { VolumeRequests, withoutOverlappingVolumes } from "../../src/app/volumes";
 import type { OwnerCard } from "../../src/app/chat";
 import type { House } from "../../src/core/household";
 import type { Volume } from "../../src/core/volumes";
@@ -20,7 +20,7 @@ function setup(volumes: Volume[] = [], protectedDirs: string[] = [], failWrite?:
   let card: OwnerCard<"waiting" | "approve" | "deny"> | undefined;
   let decide!: (value: "waiting" | "approve" | "deny" | undefined) => void;
   const requests = new VolumeRequests({
-    clock, waitMs: 1000, protectedDirs,
+    clock, waitMs: 1000, protectedDirs: () => protectedDirs,
     house: () => house,
     current: async () => house,
     volumes: () => (house.volumes ?? []).map(volume => ({ ...volume, house: "work" })),
@@ -173,4 +173,37 @@ test("an approved change that cannot be written tells the bot only a ref; the ow
   expect(told).not.toContain("/Users/");
   const ref = /\(ref ([0-9a-f]{8})\)/.exec(told)![1]!;
   expect(s.logs).toContainEqual(expect.stringMatching(new RegExp(`^bot work/sibling: folder request create photos failed \\(ref ${ref}\\): Error: EACCES`)));
+});
+
+test("a folder whose path holds ':' is never shared: typed, or reached through a link; a config holding one is refused", async () => {
+  const root = await realpath(tempDir()), colon = join(root, "a:b");
+  await mkdir(colon);
+  await expect(inspectFolder(colon, [])).rejects.toThrow("the folder's path cannot contain ':', ',' or control characters");
+  // Through a link without one: what is shared is the folder itself, so refused the same.
+  const { symlinkSync } = await import("node:fs");
+  symlinkSync(colon, join(root, "plain"));
+  await expect(inspectFolder(join(root, "plain"), [])).rejects.toThrow(`That folder cannot be shared: the folder's path cannot contain ':', ',' or control characters (it is ${colon}).`);
+  const { ConfigStore } = await import("../../src/infra/config-store");
+  const file = join(tempDir(), "household.yaml");
+  await writeFile(file, `houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n    volumes:\n      a:\n        path: ${JSON.stringify(colon)}\n        access: read\n        bots: [sibling]\n`);
+  await expect(new ConfigStore(file).load()).rejects.toThrow("the folder's path cannot contain ':'");
+});
+
+test("a reload places no bot (nor its sideworkers) a volume of which overlaps a protected folder, and says why", async () => {
+  const shared = await realpath(tempDir()), fine = await realpath(tempDir());
+  const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }, { name: "helper" }, { name: "w1", sideworker: { parent: "sibling", cwd: "/x" } }],
+    people: { owners: [] }, channels: [{ kind: "telegram-private", name: "dm", chat: "1", pets: ["sibling", "helper"] }] as House["channels"],
+    volumes: [{ name: "nas", path: shared, access: "write", bots: ["sibling"] }, { name: "docs", path: fine, access: "read", bots: ["helper"] }] };
+  const folders = [{ path: join(shared, "msb"), what: "microsandbox's home" }];
+  const { household, warnings } = await withoutOverlappingVolumes({ houses: [house] } as never, folders);
+  expect(household.houses[0]!.pets.map((pet) => pet.name)).toEqual(["helper"]);
+  expect(household.houses[0]!.channels[0]!.pets).toEqual(["helper"]);
+  expect(warnings).toEqual([
+    `workspace work: bot sibling is not started: its volume nas (${shared}) overlaps microsandbox's home (${join(shared, "msb")}); stop sharing that folder`,
+    `workspace work: sideworker w1 is not started: its volume nas (${shared}) overlaps microsandbox's home (${join(shared, "msb")}); stop sharing that folder`,
+  ]);
+  // Nothing overlapping: the household as it was.
+  const untouched = await withoutOverlappingVolumes({ houses: [house] } as never, [{ path: join(fine, "..", "elsewhere-not-there"), what: "x" }]);
+  expect(untouched.household.houses[0]).toBe(house);
+  expect(untouched.warnings).toEqual([]);
 });

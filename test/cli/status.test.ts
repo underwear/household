@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { keptLines, subjectLine } from "../../src/cli/status";
+import { keptLines, storageLines, subjectLine } from "../../src/cli/status";
 
 test("`house status` names each network subject, an agent by its role", () => {
   expect(subjectLine({ kind: "house", name: "work" })).toBe("house work");
@@ -25,4 +25,10 @@ test("`house status` lists the kept VMs, how their deletions go, and records of 
     "2 record(s) of what to delete cannot be read: nothing is deleted for them",
   ]);
   expect(keptLines({ deletionRecords: { entries: 0, broken: true } })).toEqual(["the records of what to delete cannot be read: nothing is deleted (house doctor)"]);
+});
+
+test("`house status` says why the daemon runs no msb command when its microsandbox storage moved", () => {
+  const moved = "microsandbox's storage moved while Household runs (sandboxes /a → /b); restart Household after stopping its bots";
+  expect(storageLines({ storageMoved: moved })).toEqual([`microsandbox: ${moved}`]);
+  expect(storageLines({})).toEqual([]);
 });

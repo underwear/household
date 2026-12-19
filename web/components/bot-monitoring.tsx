@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChevronRight, Cpu, HardDrive, MemoryStick, type LucideIcon } from "lucide-react";
-import type { MetricSample, MetricsView } from "../../src/core/metrics";
+import { ago, formatBytes, homeRoom, homeRoomText, hostFreeText, systemBacking, type MetricSample, type MetricsView } from "../../src/core/metrics";
 import { api } from "../api";
 import { Section } from "./layout";
 
@@ -12,18 +12,17 @@ const RANGES: { value: Range; label: string; since: string }[] = [
 ];
 
 /** «1.24 GiB»; «—» for no measurement. */
-export const bytes = (value: number | null | undefined) => {
-  if (value == null) return "—";
-  const power = value >= 1024 ** 3 ? 3 : value >= 1024 ** 2 ? 2 : 1;
-  return `${(value / 1024 ** power).toFixed(power === 3 ? 2 : 0)} ${["B", "KiB", "MiB", "GiB"][power]}`;
-};
+export const bytes = formatBytes;
 const percent = (value: number | null | undefined) => (value == null ? "—" : `${value.toFixed(value < 10 ? 1 : 0)}%`);
 const share = (used: number | undefined, total: number | undefined) => (used == null || !total ? null : (used / total) * 100);
 
+/** The VM's fixed-size disks: their used of total is a real limit. */
 const DISKS = [
-  ["system", "Disk"],
+  ["system", "System disk"],
   ["docker", "Docker disk"],
 ] as const;
+/** «19 Dec, 14:05 (2 h ago)». */
+const when = (at: number, now: number) => `${new Date(at).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} (${ago(at, now)})`;
 
 /** The guest services Household keeps running in the VM; one that is down comes back by itself. */
 const SERVICES = [
@@ -75,6 +74,8 @@ export function BotUsage({ house, pet }: { house: string; pet: string }) {
       ? { tone: "off", text: "Waiting for the first sample" }
       : latest.status === "stopped"
         ? { tone: "off", text: "VM not running" }
+        : !stale && latest.reason
+          ? { tone: "danger", text: `Not measured: ${latest.reason}` }
         : stale || latest.status !== "ok"
           ? { tone: "busy", text: `No fresh sample · last at ${new Date(latest.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}` }
           : { tone: "idle", text: `Live · updated ${new Date(latest.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}` };
@@ -135,25 +136,9 @@ export function BotUsage({ house, pet }: { house: string; pet: string }) {
           unit="%"
           since={since}
         />
-        {DISKS.map(([disk, title]) => {
-          const now = current?.disks?.[disk];
-          if (current && !now) return null; // a disk this VM does not have
-          return (
-            <MetricChart
-              key={disk}
-              title={title}
-              icon={HardDrive}
-              value={bytes(now?.used)}
-              detail={now ? `of ${bytes(now.total)} · ${bytes(now.available)} free` : "—"}
-              view={view}
-              read={(sample) => share(sample.disks?.[disk]?.used, sample.disks?.[disk]?.total)}
-              maximum={100}
-              unit="%"
-              since={since}
-            />
-          );
-        })}
+        <StorageTiles current={current} view={view} since={since} />
       </div>
+      <HostFreeSpace current={current} />
       {current && current.cores.length > 0 && (
         <button type="button" className="text-btn plain monitor-toggle" aria-expanded={cores} onClick={() => setCores(!cores)}>
           <ChevronRight size={14} strokeWidth={1.75} aria-hidden />
@@ -173,9 +158,76 @@ export function BotUsage({ house, pet }: { house: string; pet: string }) {
           ))}
         </div>
       )}
-      <p className="hint">Memory excludes reclaimable cache. Disks exclude the bot's home, which lives on the host.</p>
+      <p className="hint">
+        Memory excludes reclaimable cache. The home is a folder on the host with no size of its own: its size there is measured at most once every 30 minutes. Between
+        restarts it can grow only so much; the room shown is microsandbox's own estimate of what is left, which can be off, mostly low after files are deleted. The
+        system and Docker disks have fixed sizes; on the host they take only what has been written to them.
+      </p>
     </Section>
   );
+}
+
+/**
+ * A bot's storage, a tile each, also while its VM is stopped: its home, a host folder with no size of its own (how big
+ * it is on the host and when that was measured, never a share or a total; msb's estimate of the room left until the
+ * VM's next start), then its system and Docker disks, of fixed sizes (used of that size, and what they take on the host).
+ */
+export function StorageTiles({ current, view, since, now = Date.now() }: { current?: MetricSample; view?: MetricsView; since: string; now?: number }) {
+  const storage = current?.storage, home = storage?.home ?? null, tooLarge = storage?.homeTooLarge ?? null;
+  const room = current ? homeRoom(current) : null;
+  const measured = !storage ? "" : home ? `on the host, measured ${when(home.at, now)}` : tooLarge === null ? "on the host, not measured yet" : "on the host";
+  const detail = [measured, tooLarge === null ? "" : `too large to measure in 60 s (tried ${ago(tooLarge, now)})`, room === null ? "" : `room for ${homeRoomText(room)}`];
+  return (
+    <>
+      {(!current || storage || current.home) && (
+        <MetricChart
+          title="Home"
+          icon={HardDrive}
+          value={home ? `${home.partial ? "at least " : ""}${bytes(home.bytes)}` : "—"}
+          detail={detail.filter(Boolean).join(" · ") || "—"}
+          view={view}
+          read={(sample) => (sample.storage?.home ? sample.storage.home.bytes / 1024 ** 3 : null)}
+          unit="GiB"
+          since={since}
+        />
+      )}
+      {DISKS.map(([disk, diskTitle]) => {
+        const guest = current?.disks?.[disk], host = current?.storage?.[disk];
+        if (current && !guest && !host) return null; // a disk this VM does not have, or not known
+        // The system is a disk only once that is known: in memory it takes the VM's RAM, nothing on the host.
+        const backing = disk === "system" && current ? systemBacking(current) : "disk";
+        const title = backing === "disk" ? diskTitle : backing === "memory" ? "System (in memory)" : "System";
+        return (
+          <MetricChart
+            key={disk}
+            title={title}
+            icon={backing === "memory" ? MemoryStick : HardDrive}
+            value={bytes(guest ? guest.used : host?.bytes)}
+            detail={
+              guest && backing === "memory"
+                ? `of ${bytes(guest.total)} · in the VM's memory, nothing on the host`
+                : guest
+                ? `of ${bytes(guest.total)} · ${host ? `${bytes(host.bytes)} on the host` : `${bytes(guest.available)} free`}`
+                : host
+                  ? `on the host${host.size === null ? "" : `, of a ${bytes(host.size)} disk`}`
+                  : "—"
+            }
+            view={view}
+            read={(sample) => share(sample.disks?.[disk]?.used, sample.disks?.[disk]?.total)}
+            maximum={100}
+            unit="%"
+            since={since}
+          />
+        );
+      })}
+    </>
+  );
+}
+
+/** Free space on the host, per volume, for the homes and the VMs' disks: what a home can really grow into. */
+export function HostFreeSpace({ current }: { current?: MetricSample }) {
+  const free = current?.storage?.free;
+  return free?.length ? <span className="bot-state monitor-state">Host disk: {hostFreeText(free)}</span> : null;
 }
 
 /**

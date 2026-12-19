@@ -13,7 +13,9 @@ import { keptVmLine } from "./deletions";
 import { IMAGE_REGISTRY } from "./agent-images";
 import { agentImage } from "./pet-plane";
 import { VERSION } from "./version";
-import { msbCommand } from "../infra/release";
+import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
+import { overlapOf, protectedFolderList } from "../infra/volume-folders";
+import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
 
 /** One line of `house doctor`. */
 export interface Finding {
@@ -33,6 +35,10 @@ export interface DoctorDeps {
   messengers: Pick<MessengerSetup, "checkBots">;
   /** The released image of an agent's build context, or undefined when it is built here; all are built here when absent. */
   released?: (tag: string, contextDir: string) => Promise<string | undefined>;
+  /** The msb to check (`resolveMsbExecutable`, outside the shared folders) unless a test says; none: refused. */
+  msb?: (args: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
+  /** Where msb's config is read from: this process's environment and the platform's files unless a test says. */
+  microsandbox?: MicrosandboxPathOptions & { env?: Record<string, string | undefined> };
 }
 
 const firstLine = (text: string) => text.split("\n")[0]!.trim();
@@ -41,7 +47,7 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents, run, messengers, released }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents, run, messengers, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args) }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
   const built: string[] = [];
   for (const agent of agents.values()) if (!(await released?.(agentImage(agent), agent.imageContext))) built.push(agent.name);
@@ -54,13 +60,17 @@ export async function doctor({ paths, config, agents, run, messengers, released 
         : { ok: false, text: `docker: not reachable (${firstLine(docker.stderr)}); start OrbStack (or Docker)` },
     );
   }
-  const msb = await run([msbCommand(), "--version"]);
+  // msb run as Household runs it (`MicrosandboxRuntime.invoke`): its one executable, pinned, fenced and isolated; a
+  // refusal (no executable outside the shares, folders bots can reach not known, isolation) is the finding.
+  const version = await msb(["--version"]).catch((error: Error) => error);
   const expected = `msb ${MICROSANDBOX_VERSION}`;
-  if (!msb.ok || msb.stdout.trim() !== expected) findings.push({ ok: false, text: `microsandbox: requires ${MICROSANDBOX_VERSION}; install the pinned runtime` });
+  if (version instanceof Error) findings.push({ ok: false, text: `microsandbox: ${version.message}` });
+  else if (!version.ok || version.stdout.trim() !== expected) findings.push({ ok: false, text: `microsandbox: requires ${MICROSANDBOX_VERSION}; install the pinned runtime` });
   else {
-    const ready = await run([msbCommand(), "doctor"]);
+    const ready = await msb(["doctor"]).catch(() => ({ ok: false }));
     findings.push(ready.ok ? { ok: true, text: `microsandbox: ${MICROSANDBOX_VERSION}, virtualization ready` } : { ok: false, text: "microsandbox: virtualization unavailable; run msb doctor (Linux requires /dev/kvm)" });
   }
+  findings.push(...microsandboxStorage(microsandbox.env, microsandbox));
   const python = await run(["python3", "--version"]);
   findings.push({ ok: python.ok, text: python.ok ? "python3: file helpers ready (skills, instructions, inbox)" : "python3: required for house skills, pet instructions and inbox files" });
   const openssl = await run(["openssl", "version"]);
@@ -87,6 +97,16 @@ export async function doctor({ paths, config, agents, run, messengers, released 
         findings.push({ ok: true, warning: true, text });
       }
     }
+    // A shared folder that overlaps Household's own (`protectedFolderList`) or reaches msb's files (`msbIsolation`):
+    // its bots stay off.
+    const folders = protectedFolderList(paths, microsandbox.env);
+    const isolation = standaloneMsbIsolation(paths, microsandbox.env, microsandbox);
+    for (const house of household.houses) for (const volume of house.volumes ?? []) {
+      const folder = await overlapOf(volume.path, folders);
+      const msb = folder ? undefined : isolation.overlap([volume.path]);
+      const why = folder ? `overlaps ${folder.what} (${folder.path})` : msb && `reaches microsandbox's files (${msb})`;
+      if (why) findings.push({ ok: false, text: `workspace ${house.name}: volume ${volume.name} (${volume.path}) ${why}: its bots (${volume.bots.join(", ") || "none"}) are not started; stop sharing that folder` });
+    }
     for (const { key, kind, pets: users } of keyUsers(pets)) findings.push({ ok: true, text: `key ${key} (${kind}): pets ${users.join(", ")}` });
     findings.push(...await messengers.checkBots(household.houses));
   } catch (error) {
@@ -108,12 +128,28 @@ export async function doctor({ paths, config, agents, run, messengers, released 
 }
 
 /**
+ * Where msb keeps its state when its config moved it from the defaults (bots can never get those folders, and the
+ * admin measures the disks there); nothing when it did not. msb's config that cannot be read is a failure: msb refuses
+ * to run on it.
+ */
+export function microsandboxStorage(env: Record<string, string | undefined> = process.env, options: MicrosandboxPathOptions = {}): Finding[] {
+  try {
+    const moved = relocatedMicrosandboxPaths(microsandboxPaths(env, options), defaultMicrosandboxPaths(env, options));
+    return moved.length ? [{ ok: true, text: `microsandbox storage, moved by its config: ${moved.map(([name, path]) => `${name} ${path}`).join(", ")}` }] : [];
+  } catch (error) {
+    return [{ ok: false, text: `microsandbox storage: ${(error as Error).message}` }];
+  }
+}
+
+/**
  * What the daemon keeps that the config no longer has: a bot's VM stopped and kept since it left the config (by hand),
  * a deletion not carried out yet or skipped, and records of what to delete it cannot read. Warnings: the owner decides.
  */
-export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords">): Finding[] {
+export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords" | "storageMoved">): Finding[] {
   const records = status.deletionRecords;
   return [
+    // microsandbox's storage moved since the daemon started: no VM is made or changed until it is restarted.
+    ...(status.storageMoved ? [{ ok: false, text: status.storageMoved }] : []),
     ...(status.kept ?? []).map((vm): Finding => ({ ok: true, warning: true, text: keptVmLine(vm) })),
     ...(records?.broken ? [{ ok: false, text: "the records of what to delete cannot be read: nothing is deleted, and no bot can be removed, until they are restored from a backup (house export keeps them)" }] : []),
     ...(records && !records.broken && records.entries ? [{ ok: true, warning: true as const, text: `${records.entries} record(s) of what to delete cannot be read: kept as they are; nothing is deleted for them` }] : []),

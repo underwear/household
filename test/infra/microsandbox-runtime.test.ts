@@ -6,7 +6,7 @@ import { MAIN_JOB_LABEL, MicrosandboxRuntime, type MicrosandboxRun } from "../..
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript } from "../../src/infra/environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "../../src/infra/guest-services";
 import { GUEST_TRUST_SETUP } from "../../src/infra/guest-trust";
-import { tempDir } from "../helpers";
+import { tempDir, fixedStorage } from "../helpers";
 
 /** Removes a VM the test owns outright, by name (`removeContainerIf` with nothing to check). */
 const removeByName = (runtime: { removeContainerIf(name: string, expected: Readonly<Record<string, string>>): Promise<unknown> }, name: string) => runtime.removeContainerIf(name, {});
@@ -66,7 +66,7 @@ function setup() {
     return { ok: true, stdout, stderr: "", code: 0 };
   };
   const homesDir = join(tempDir(), "homes");
-  const runtime = new MicrosandboxRuntime({ builder, homesDir, proxyPort: 3128, relayPort: 8080, run });
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder, homesDir, proxyPort: 3128, relayPort: 8080, run });
   return { runtime, homesDir, calls, states, run, labels, jobStates, volumes, job, failVolumeList: (failing: boolean) => { listVolumes = failing ? () => ({ ok: false, stdout: "", stderr: "database is locked", code: 1 }) : () => ({ ok: true, stdout: [...volumes].join("\n"), stderr: "", code: 0 }); }, builder, exports: () => exports, cancelled: () => cancelled, version: (value: string) => { version = value; }, setupStatus: (value: typeof setupStatus) => { setupStatus = value; }, failSetupTransport: () => { setupTransportFailed = true; }, guestDocker: (ready = true) => { guestDocker = true; guestReady = ready; } };
 }
 
@@ -151,7 +151,7 @@ test("startup serializes phases and concurrent explicit retries coalesce", async
   const held = new Promise<void>((done) => { release = done; });
   const started = new Promise<void>((done) => { entered = done; });
   let invocations = 0;
-  const runtime = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
     if (command.some(arg => arg === environmentScript("setup") || arg === environmentScript("setup", true) || arg === environmentScript("onStart", true))) {
       invocations++;
       entered();
@@ -175,7 +175,7 @@ test("startup serializes phases and concurrent explicit retries coalesce", async
 test("setup protocol rejects unexpected output without disclosing it and permits a later retry", async () => {
   const env = setup();
   let malformed = true;
-  const runtime = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
     if (malformed && command.some(arg => arg === environmentScript("setup") || arg === environmentScript("setup", true) || arg === environmentScript("onStart", true))) return { ok: true, stdout: "private fixture output", stderr: "private fixture error", code: 0 };
     return env.run(command, options);
   } });
@@ -237,7 +237,7 @@ test("exec preserves all stdin and stdout whitespace in stream mode; attach alon
 test("version drift refuses work and command failures never echo env credentials", async () => {
   const env = setup(); env.version("0.8.0");
   await expect(env.runtime.exec("pet", ["cat"])).rejects.toThrow("requires microsandbox 0.7.13");
-  const runtime = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command) => command[1] === "--version" ? { ok: true, stdout: "msb 0.7.13", stderr: "" } : { ok: false, stdout: "", stderr: "HOUSE_TOKEN=private-value" } });
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command) => command[1] === "--version" ? { ok: true, stdout: "msb 0.7.13", stderr: "" } : { ok: false, stdout: "", stderr: "HOUSE_TOKEN=private-value" } });
   await expect(runtime.runContainer({ name: "pet", image: "image", env: { HOUSE_TOKEN: "private-value" } })).rejects.toThrow("microsandbox create failed");
 });
 
@@ -247,7 +247,7 @@ test("cancel aborts in-flight commands and image work while later commands recei
   let entered!: () => void;
   const started = new Promise<void>((done) => { entered = done; });
   let hold = true;
-  const runtime = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
     if (command[1] === "--version") return { ok: true, stdout: "msb 0.7.13", stderr: "" };
     if (hold) {
       firstSignal = options.signal; entered();
@@ -277,7 +277,7 @@ test("adoption reports idle/dead-job VMs as exited and managed main jobs survive
   env.jobStates.set(env.job, "completed");
   expect((await env.runtime.container("pet"))!.state).toBe("exited");
   env.jobStates.set(env.job, "running");
-  const adopted = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command) => {
+  const adopted = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command) => {
     // Reuse the same persistent VM metadata, without creating or launching another image process.
     if (command[1] === "--version") return { ok: true, stdout: "msb 0.7.13", stderr: "" };
     if (command[1] === "list") return { ok: true, stdout: JSON.stringify([{ name: "pet", status: "Running" }]), stderr: "" };
@@ -306,7 +306,7 @@ test("raw machine lifecycle stays running when a resident VM's managed workload 
 
 test("transient job inspection failures propagate instead of misclassifying a healthy VM for destructive recreation", async () => {
   const env = setup();
-  const runtime = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command) => {
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command) => {
     if (command[1] === "--version") return { ok: true, stdout: "msb 0.7.13", stderr: "" };
     if (command[1] === "list") return { ok: true, stdout: JSON.stringify([{ name: "pet", status: "Running" }]), stderr: "" };
     if (command.includes("--job")) return { ok: false, stdout: "", stderr: "PRIVATE_TOKEN=do-not-print" };
@@ -411,7 +411,7 @@ test("a stopped VM's launch configuration replaces Household's environment, drop
     "--env-rm", "ANTHROPIC_API_KEY", "--label", "household.launch=new", "--label", "household.env-keys=MODEL,CLAUDE_CODE_OAUTH_TOKEN"]);
   expect(env.labels.get("pet")).toMatchObject({ "household.launch": "new", "household.env-keys": "MODEL,CLAUDE_CODE_OAUTH_TOKEN" });
   // A failed modify never echoes the placeholders it carried.
-  const failing = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080,
+  const failing = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080,
     run: async (command, options) => command[1] === "modify" ? { ok: false, stdout: "", stderr: "placeholder-secret" } : env.run(command, options) });
   await expect(failing.configureLaunch("pet", launch)).rejects.toThrow(/^microsandbox modify failed$/);
 });
@@ -442,7 +442,7 @@ test("a VM this runtime is starting or stopping shows so, its last boot's main j
   env.labels.set("pet", { "household.owner": "test-owner", [MAIN_JOB_LABEL]: old });
   env.jobStates.set(old, "lost"); // what the new boot would say of it
   const trust = Promise.withResolvers<void>();
-  const held = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+  const held = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
     if (command.includes(GUEST_TRUST_SETUP)) await trust.promise;
     return env.run(command, options);
   } });
@@ -456,7 +456,7 @@ test("a VM this runtime is starting or stopping shows so, its last boot's main j
   expect((await held.container("pet"))!.state).toBe("running");
 
   const stop = Promise.withResolvers<void>();
-  const stopping = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+  const stopping = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
     if (command[1] === "stop") await stop.promise;
     return env.run(command, options);
   } });
@@ -486,7 +486,7 @@ function pulling(pulls: { ok: boolean; stderr?: string }[], released: string | n
     }
     return env.run(command, options);
   };
-  const runtime = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run, pullRetryMs: 1, released: async () => released ?? undefined });
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run, pullRetryMs: 1, released: async () => released ?? undefined });
   return { ...env, runtime, pulls: () => env.calls.filter(({ command }) => command[1] === "pull").length };
 }
 
@@ -538,7 +538,7 @@ test("resident maxima survive staged shrink and a new runtime instance; stopped 
     if (args[0] === "stop") item.status = "Stopped";
     return { ok: true, stdout: "", stderr: "" };
   };
-  const options = { homesDir: tempDir(), proxyPort: 3128, relayPort: 8080, builder: { buildImage: async () => "", exportImage: async () => {}, cancel() {} }, run: backend };
+  const options = { storage: fixedStorage(), msb: "msb", homesDir: tempDir(), proxyPort: 3128, relayPort: 8080, builder: { buildImage: async () => "", exportImage: async () => {}, cancel() {} }, run: backend };
   const runtime = new MicrosandboxRuntime(options);
   await runtime.configureResources(item.name, { cpus: 2, memoryMiB: 1024 });
   expect(item.config.resources.cpus).toBe(2);
@@ -562,7 +562,7 @@ test("an msb answer whose entries or resource label are of another shape fails a
     if (args[0] === "inspect") return { ok: true, stdout: JSON.stringify(item), stderr: "" };
     return { ok: true, stdout: "", stderr: "" };
   };
-  const runtime = new MicrosandboxRuntime({ homesDir: tempDir(), proxyPort: 3128, relayPort: 8080, builder: { buildImage: async () => "", exportImage: async () => {}, cancel() {} }, run: backend });
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", homesDir: tempDir(), proxyPort: 3128, relayPort: 8080, builder: { buildImage: async () => "", exportImage: async () => {}, cancel() {} }, run: backend });
   const vm = (config: object) => ({ name, status: "Stopped", config: { labels: { "household.owner": "me" }, ...config } });
   for (const config of [{ env: [null] }, { env: [{ value: "no key" }] }, { env: "HOUSEHOLD_SKILLS_DIRECTORY" }]) {
     item = vm(config);
@@ -610,7 +610,7 @@ test("a VM of other labels under the name right after the conditional removal is
   await env.runtime.runContainer({ name: "household.work.sibling", image: "image" });
   env.labels.set("household.work.sibling", { "household.owner": "test-owner", "household.vm": "v1" });
   // Between the remove and the check after it, another instance makes a VM of the same name.
-  const runtime = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
     const result = await env.run(command, options);
     if (command[1] === "remove") { env.states.set("household.work.sibling", "Running"); env.labels.set("household.work.sibling", { "household.owner": "someone-else" }); }
     return result;

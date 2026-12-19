@@ -1,3 +1,4 @@
+import { resolveMsbExecutable } from "../src/infra/microsandbox-paths";
 import { GUEST_METRICS } from "../src/infra/guest-metrics";
 import { metricSnapshot } from "../src/core/metrics";
 // E2E_MICROVM=1 bun test test/microvm-e2e.test.ts
@@ -87,7 +88,7 @@ beforeAll(async () => {
   if (!process.env.HOUSEHOLD_QA_BASE_IMAGE) await new DockerCli().buildImage(baseImage, claudeCodeTmux.imageContext);
   const workload = `printf '%s\\n' '${house}' > /tmp/ready; echo $$ > /tmp/main.pid; exec sleep infinity`;
   writeFileSync(join(context, "Dockerfile"), `FROM ${baseImage}\nENTRYPOINT ${JSON.stringify(["sh", "-c", workload])}\n`);
-  runtime = new MicrosandboxRuntime({ builder: new DockerCli(), homesDir: homesDirectory(paths), proxyPort: proxyPort!, relayPort: relayPort! });
+  runtime = new MicrosandboxRuntime({ msb: resolveMsbExecutable() ?? null, builder: new DockerCli(), homesDir: homesDirectory(paths), proxyPort: proxyPort!, relayPort: relayPort! });
   const target = { host: "localhost", port: upstream.port! };
   const agent: AgentAdapter = {
     ...claudeCodeTmux, name: house, imageContext: context, models: ["fixture"], defaultModel: "fixture", dialogs: undefined,

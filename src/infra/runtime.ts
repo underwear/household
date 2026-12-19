@@ -65,6 +65,8 @@ export interface ContainerInfo {
   /** Physical resident VM maxima, not staged next-boot settings. Absent for stopped VMs. */
   resources?: import("../core/resources").PetResources;
   name: string;
+  /** What holds what the VM writes to its root, by the configuration it runs with; absent when it says neither. */
+  root?: "disk" | "memory";
   /** The runtime's state word: running, stopped, paused, … */
   state: string;
   labels: Record<string, string>;
@@ -115,6 +117,40 @@ export type PetRuntime = Pick<ContainerRuntime,
   configureEnvironmentSetup?(name: string, setup?: string, onStart?: string): void;
   /** Last completed setup result from this runtime instance, without guest IO. */
   environmentSetupResult?(name: string, phase?: EnvironmentPhase): EnvironmentSetupResult | undefined;
+  /** What VM `name`'s root disk and its disk `disk` take on the host and their sizes, without entering the VM: cheap. */
+  diskUse?(name: string, disk: string): Promise<{ system: import("../core/metrics").DiskUse | null; docker: import("../core/metrics").DiskUse | null }>;
+  /** The tag VM `name` mounted home volume `volume` with, as the runtime recorded it; null when not on record. */
+  homeMountTag?(name: string, volume: string): Promise<string | null>;
+  /** A home volume's size on the host: a walk of the folder, slow on a big one (`FolderSize`). */
+  homeUse?(volume: string, signal?: AbortSignal): Promise<import("./host-storage").FolderSize>;
+  /** Free space on the volume that holds a home. */
+  homeFree?(volume: string): Promise<number | null>;
+  /** Free space on the host where the homes and the VMs' disks are. */
+  hostFree?(): Promise<import("../core/metrics").HostFree>;
+  /** The runtime's storage as it was when it started (microsandbox's folders); null when it could not be read. */
+  storageAtStart?(): import("./microsandbox-paths").MicrosandboxSnapshot | null;
+  /** The environment a process of the runtime's CLI started elsewhere (a preview's) must get: pinned to its storage. */
+  msbEnv?(): Readonly<Record<string, string>>;
+  /** Why the runtime's own files are not kept from the bots, `extra` folders counted too; none when they are. */
+  msbIsolation?(extra?: readonly string[]): string | undefined;
+  /** Starts one runtime CLI process for a stream (a preview's), through every check a launch passes; throws when refused. */
+  spawnStream?(args: string[]): import("node:child_process").ChildProcessWithoutNullStreams;
+  /** The host folders mounted writable in VMs as the runtime recorded them: of the VMs `names`, or of all there are. */
+  mountedShares?(names?: readonly string[]): { shares: import("./microsandbox-runtime").MountedShare[]; unknown?: string };
+  /** Why these folders alone would reach the runtime's own files; none when they would not. */
+  msbOverlap?(folders: readonly string[]): string | undefined;
+  /** The isolation predicate's view now: the folders bots can reach (with identities) and its verdict. */
+  msbReach?(): import("../infra/microsandbox-isolation").MsbReach;
+  /** Tells the runtime where the shared folders mounted in placed VMs are (all the isolation check counts of shares). */
+  trackShares?(shares: () => { shares: readonly string[]; unknown?: string }): void;
+  /** The runtime CLI's executable, resolved once, for one of its processes started elsewhere (a preview's). */
+  executable?(): string;
+  /** The runtime's storage folders as it started and their identities, for a command that borrows its pin. */
+  storageIdentities?(): import("./microsandbox-paths").FolderIdentities | null;
+  /** Why no VM may be made or changed now: the runtime's storage moved since it started; none when it did not. */
+  storageMoved?(): string | undefined;
+  /** Which incarnation VM `name` is, read cheaply (no runtime call): changes when it is made again; null when none. */
+  vmFolderId?(name: string): Promise<string | null>;
 };
 
 /** Home storage is independent of the machine that runs a pet. */

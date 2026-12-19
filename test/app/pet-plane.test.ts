@@ -6,7 +6,7 @@ import type { AgentAdapter } from "../../src/core/agent";
 import type { PlacedPet } from "../../src/app/agents";
 import { identityOf, PetPlane, petChange } from "../../src/app/pet-plane";
 import { FakeRuntime } from "./fake-runtime";
-import { existsSync, readlinkSync } from "node:fs";
+import { existsSync, readlinkSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
 const agent: AgentAdapter = {
@@ -187,6 +187,43 @@ test("a changed launch configuration restarts the same VM with it: model, mode, 
   expect(runtime.calls).toEqual(["launch household.work.chair", "start household.work.chair"]);
   expect(stopped).toEqual([]);
   expect(runtime.calls.some((call) => call.startsWith("rm") || call.startsWith("run"))).toBe(false);
+});
+
+test("a VM stopped to be relaunched keeps its shares counted through its start, a failed one too; only a final stop releases them", async () => {
+  const share = realpathSync(tempDir());
+  const runtime = new FakeRuntime();
+  runtime.output = () => "READY";
+  // What the plane counts as reachable; msb's mount records left out (none here), so its own reservation is what shows.
+  let reach!: () => { shares: readonly string[] };
+  Object.assign(runtime, { trackShares: (shares: () => { shares: readonly string[] }) => { reach = shares; } });
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT);
+  const sharing = { ...pets[1]!, volumes: [{ name: "v", path: share, access: "write" as const }] };
+  await plane.reconcile({ wanted: [sharing] });
+  expect(reach().shares).toContain(share);
+  const seen: string[] = [];
+  const stop = runtime.stopContainer.bind(runtime), start = runtime.startContainer.bind(runtime);
+  let failStart = false;
+  runtime.stopContainer = async (name) => { await stop(name); seen.push(`stopped, counted: ${reach().shares.includes(share)}`); };
+  runtime.startContainer = async (name) => {
+    seen.push(`starting, counted: ${reach().shares.includes(share)}`);
+    if (failStart) throw new Error("start failed");
+    await start(name);
+  };
+  await plane.reconcile({ wanted: [{ ...sharing, model: "big" }] });
+  expect(seen).toEqual(["stopped, counted: true", "starting, counted: true"]);
+  expect(reach().shares).toContain(share);
+  // Its start fails: no final stop was confirmed (it may yet run), so they stay counted.
+  failStart = true;
+  seen.length = 0;
+  await expect(plane.reconcile({ wanted: [{ ...sharing, model: "small" }] })).rejects.toThrow("start failed");
+  expect(seen).toEqual(["stopped, counted: true", "starting, counted: true"]);
+  expect(reach().shares).toContain(share);
+  // Disabled: its final stop, once confirmed, releases them.
+  failStart = false;
+  runtime.containers.get("household.work.chair")!.state = "running";
+  await plane.reconcile({ wanted: [{ ...sharing, model: "small", enabled: false }] });
+  expect(runtime.containers.get("household.work.chair")!.state).toBe("stopped");
+  expect(reach().shares).not.toContain(share);
 });
 
 test("a secret's variable restarts nothing: it works at once through the gateway and comes with the VM's next start", async () => {
@@ -855,9 +892,50 @@ test("monitoring uses physical VM state even with a dead agent, skips disabled a
   let reads = 0;
   const plane = new PetPlane(Object.assign(runtime, { machine: async (name: string) => {
     reads++; return { name, state: "running", labels: { "household.owner": name.endsWith("sibling") ? "me" : "other" } };
-  } }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
-  expect((await plane.monitoringStates(pets)).map(p => p.state)).toEqual(["running", "unavailable"]);
-  expect((await plane.monitoringStates([{ ...pets[0]!, enabled: false }]))[0]?.state).toBe("disabled");
+  }, vmFolderId: async (name: string) => `1:${name.length}:7` }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
+  const states = await plane.monitoringStates(pets);
+  expect(states.map(p => p.state)).toEqual(["running", "unavailable"]);
+  // Where its storage is: its home in the VM and on the host; the Docker disk and which incarnation, only of a VM of this instance.
+  expect(states[0]).toMatchObject({ home: pets[0]!.agent.home, volume: "household.work.sibling.home", disk: "household.work.sibling.docker" });
+  expect(states[0]!.vm).toBe("1:22:7");
+  expect(states[1]!.disk).toBeUndefined();
+  expect(states[1]!.vm).toBeUndefined();
+  expect(reads).toBe(2);
+  // Host storage is the runtime's to read; one that cannot says nothing.
+  expect(await plane.vmStorage(states[0]!)).toBeNull();
+  expect(await plane.homeUse("household.work.sibling.home")).toBeNull();
+  expect(await plane.homeFree("household.work.sibling.home")).toBeNull();
+  expect(await plane.hostFree()).toBeNull();
+  const disks = { system: { bytes: 1, size: 4 }, docker: { bytes: 2, size: 10 } };
+  const free = [{ free: 4, holds: ["homes" as const] }];
+  Object.assign(runtime, { diskUse: async () => disks, homeMountTag: async () => "home_agent_1", homeUse: async () => ({ bytes: 3, partial: true }), homeFree: async () => 5, hostFree: async () => free });
+  expect(await plane.vmStorage(states[0]!)).toEqual({ ...disks, homeTag: "home_agent_1" });
+  expect(await plane.vmStorage({ ...states[0]!, vm: undefined })).toBeNull();
+  expect(await plane.vmStorage({ ...states[0]!, vm: "another" })).toBeNull(); // not the incarnation monitoring saw
+  expect(await plane.homeUse("household.work.sibling.home")).toEqual({ bytes: 3, partial: true });
+  expect(await plane.homeFree("household.work.sibling.home")).toBe(5);
+  expect(await plane.hostFree()).toEqual(free);
+  expect(reads).toBe(2); // reading storage asks msb nothing
+});
+
+test("a disabled bot's kept VM is looked up only when its folder changes, for what its disks take on the host", async () => {
+  const runtime = new FakeRuntime();
+  let reads = 0, folder: string | null = "1:1:1";
+  const plane = new PetPlane(Object.assign(runtime, {
+    machine: async (name: string) => { reads++; return { name, state: "stopped", labels: { "household.owner": "me", "household.disk": "household.work.sibling.me.docker" } }; },
+    vmFolderId: async () => folder,
+  }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
+  const disabled = [{ ...pets[0]!, enabled: false }];
+  const [first] = await plane.monitoringStates(disabled);
+  expect(first).toMatchObject({ state: "disabled", disk: "household.work.sibling.me.docker", vm: "1:1:1", volume: "household.work.sibling.home" });
+  await plane.monitoringStates(disabled); await plane.monitoringStates(disabled);
+  expect(reads).toBe(1); // the same VM: not asked again
+  folder = "1:2:3"; // made again
+  expect((await plane.monitoringStates(disabled))[0]!.vm).toBe("1:2:3");
+  expect(reads).toBe(2);
+  folder = null; // gone: its home only
+  expect((await plane.monitoringStates(disabled))[0]).toMatchObject({ state: "disabled", volume: "household.work.sibling.home" });
+  expect((await plane.monitoringStates(disabled))[0]!.disk).toBeUndefined();
   expect(reads).toBe(2);
 });
 
@@ -962,6 +1040,25 @@ test("volumes: mounted at /volumes/<name>; a folder gone or back recreates nothi
   runtime.specs.length = 0;
   await plane.restart(pet);
   expect(runtime.specs[0]!.mounts).toContainEqual({ type: "bind", source: folder, target: "/volumes/photos", readOnly: true });
+});
+
+test("volumes: a folder that overlaps a protected one, read at the mount, stops the start: the bot is not started", async () => {
+  const { mkdir, realpath } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const dir = await realpath(tempDir());
+  const folder = join(dir, "nas");
+  await mkdir(folder);
+  const { runtime, plane } = setup();
+  let folders: { path: string; what: string }[] = [];
+  plane.protectFolders(() => folders);
+  const pet: PlacedPet = { ...pets[0]!, volumes: [{ name: "nas", path: folder, access: "write" }] };
+  await plane.reconcile({ wanted: [pet] });
+  expect(runtime.specs).toHaveLength(1);
+  // msb's storage moved under the shared folder: asked again at this mount, it is refused, and the bot not started.
+  folders = [{ path: join(folder, "msb", "volumes"), what: "microsandbox's volumes folder" }];
+  runtime.specs.length = 0;
+  await expect(plane.restart(pet)).rejects.toThrow(`workspace work: bot sibling is not started: its volume nas (${folder}) overlaps microsandbox's volumes folder (${join(folder, "msb", "volumes")})`);
+  expect(runtime.specs).toEqual([]);
 });
 
 test("volumes: a stopped VM whose folder is gone is made anew without it, so it still starts", async () => {
@@ -1146,4 +1243,38 @@ test("a VM removed outside Household: its disk named for this instance goes, so 
   expect(runtime.calls).toEqual(["rm disk household.work.chair.me.docker", "run household.work.chair"]);
   expect(runtime.disks.has("household.work.chair.me.docker")).toBe(true);
   expect(idOf(runtime, "household.work.chair")).not.toBe(chair);
+});
+
+test("a VM made again while its storage was read gives no figures rather than its successor's", async () => {
+  const runtime = new FakeRuntime();
+  let folder = "1:1:1";
+  const plane = new PetPlane(Object.assign(runtime, {
+    machine: async (name: string) => ({ name, state: "running", labels: { "household.owner": "me" } }),
+    vmFolderId: async () => folder,
+    diskUse: async () => { folder = "1:9:9"; return { system: { bytes: 1, size: 4 }, docker: null }; },
+  }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
+  const [state] = await plane.monitoringStates([pets[0]!]);
+  expect(state!.vm).toBe("1:1:1");
+  expect(await plane.vmStorage(state!)).toBeNull();
+  // Read again, the same VM throughout: its figures.
+  Object.assign(runtime, { diskUse: async () => ({ system: { bytes: 1, size: 4 }, docker: null }) });
+  expect(await plane.vmStorage((await plane.monitoringStates([pets[0]!]))[0]!)).toEqual({ system: { bytes: 1, size: 4 }, docker: null, homeTag: null });
+});
+
+test("a disabled bot's VM lookup that fails is tried again on later ticks, ever less often", async () => {
+  const runtime = new FakeRuntime();
+  let reads = 0, failing = true;
+  const plane = new PetPlane(Object.assign(runtime, {
+    machine: async (name: string) => { reads++; if (failing) throw new Error("msb busy"); return { name, state: "stopped", labels: { "household.owner": "me" } }; },
+    vmFolderId: async () => "1:1:1",
+  }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
+  const disabled = [{ ...pets[0]!, enabled: false }];
+  const ticks: number[] = [];
+  for (let tick = 1; tick <= 12; tick++) { const before = reads; await plane.monitoringStates(disabled); if (reads > before) ticks.push(tick); }
+  expect(ticks).toEqual([1, 3, 7]); // waits 1, then 3 calls between tries
+  failing = false;
+  for (let tick = 13; tick <= 16; tick++) await plane.monitoringStates(disabled);
+  const [state] = await plane.monitoringStates(disabled);
+  expect(state).toMatchObject({ disk: "household.work.sibling.docker", vm: "1:1:1" }); // found on the next try, kept since
+  expect(reads).toBe(4);
 });
