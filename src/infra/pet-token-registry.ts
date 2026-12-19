@@ -38,7 +38,7 @@ interface Issued { house: string; pet: string; token: string; placement?: string
  * An identity the gateway is to publish, with the placement its token is to be issued for and, when its runtime
  * records one, the placement its VM was launched for (`recorded`: metadata Household wrote and the VM cannot change).
  */
-export interface WantedToken extends PetIdentity { placement?: string; recorded?: string }
+export interface WantedToken extends PetIdentity { placement?: string; recorded?: string; fresh?: true }
 
 /** The registry as a publication would leave it: what to publish, and `commit` to make it the registry's. */
 export interface StagedTokens { entries: PetTokenIdentity[]; commit(): void }
@@ -83,7 +83,8 @@ export class PetTokenRegistry {
    * - a name wanted under two placements at once gets a new one issued for `AMBIGUOUS_PLACEMENT`, which no agent has,
    *   and another once it has one placement again;
    * - a token from before placements is kept only when its VM's recorded placement is the one wanted, and issued anew
-   *   otherwise.
+   *   otherwise;
+   * - one asked `fresh` (its old VM was just deleted: a replacement never inherits that VM's token) is issued anew.
    */
   stage(wanted: WantedToken[]): StagedTokens {
     if (!wanted.every(validPet)) throw new HouseholdError("invalid bot identity for capability registry");
@@ -91,6 +92,7 @@ export class PetTokenRegistry {
     const next = new Map([...this.pets].filter(([key]) => names.has(key)).map(([key, issued]) => [key, { ...issued }]));
     let changed = next.size !== this.pets.size;
     const placements = new Map<string, string | undefined>(), recorded = new Map<string, string | undefined>();
+    const fresh = new Set(wanted.filter((pet) => pet.fresh).map(identityKey));
     for (const pet of wanted) {
       const key = identityKey(pet);
       placements.set(key, !placements.has(key) || placements.get(key) === pet.placement ? pet.placement : AMBIGUOUS_PLACEMENT);
@@ -99,7 +101,7 @@ export class PetTokenRegistry {
     const unique = [...new Map(wanted.map(pet => [identityKey(pet), pet])).values()];
     const entries = unique.map(({ house, pet }) => {
       const key = identityKey({ house, pet }), placement = placements.get(key), current = next.get(key);
-      const kept = current !== undefined && (current.placement === placement || current.placement === undefined && (placement === undefined || placement !== AMBIGUOUS_PLACEMENT && recorded.get(key) === placement));
+      const kept = current !== undefined && !fresh.has(key) && (current.placement === placement || current.placement === undefined && (placement === undefined || placement !== AMBIGUOUS_PLACEMENT && recorded.get(key) === placement));
       if (!kept) { next.set(key, { house, pet, token: mint(), ...(placement === undefined ? {} : { placement }) }); changed = true; }
       else if (current.placement !== placement) { current.placement = placement; changed = true; }
       const issued = next.get(key)!;

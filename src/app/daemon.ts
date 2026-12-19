@@ -114,6 +114,7 @@ import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
 import { VolumeRequests, volumeRequestTool } from "./volumes";
 import { protectedFolders } from "../infra/volume-folders";
 import { DenyFolding } from "./deny-folding";
+import { deletionView, Deletions, heldForDeletion, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps } from "./deletions";
 
 export interface DaemonDeps {
   paths: Paths;
@@ -188,6 +189,13 @@ export interface StatusReport {
   operations?: import("./lifecycle-progress").LifecycleOperation[];
   /** The runtime status probe did not complete; `unknown` states are diagnostic fallbacks. */
   petStatusUnavailable?: true;
+  /**
+   * VMs of this Household no longer in the config, stopped and kept until deleted (`house bot remove`) or put back,
+   * and what is left of those being deleted (with how that goes).
+   */
+  kept?: KeptVm[];
+  /** The records of what to delete hold entries Household cannot read (kept as they are), or cannot be read at all. */
+  deletionRecords?: { entries: number; broken: boolean };
   /** Present when these are the last successful statuses rather than a fresh runtime response. */
   petStatusAgeMs?: number;
   /** None until the start gets to it. */
@@ -218,16 +226,6 @@ export function houseSubject(house: House, pets: PlacedPet[]): SubjectSpec {
   }
   // An owner secret selects substitution targets, never grants network access.
   return { subject: { kind: "house", name: house.name }, policy: { kind: "allowlist", allow }, intercept };
-}
-
-/**
- * The VMs (`petContainer`) a reload deletes, with their Docker disks: the agents placed before (`previous`) that it no
- * longer places, and the VMs of this instance (`owned`) it does not place either (a stray: one the record of placements
- * lost, a crash in between, or one placed by a run before this one). Never one it places (`wanted`).
- */
-export function vmsToDelete(previous: readonly { house: string; pet: string }[], wanted: readonly { house: string; pet: string }[], owned: readonly string[]): string[] {
-  const kept = new Set(wanted.map(({ house, pet }) => petContainer(house, pet)));
-  return [...new Set([...previous.map(({ house, pet }) => petContainer(house, pet)), ...owned])].filter((name) => !kept.has(name));
 }
 
 /**
@@ -262,6 +260,36 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Logs a failure on its way up: whatever happens to the log line, the failure itself goes on unchanged. */
   const logFailure = (text: () => string) => { try { events.error(text()); } catch { /* the caller rethrows the failure itself */ } };
   const botError = botErrors(failures);
+  // What is to be deleted, kept across restarts: a reload removes these VMs and disks, and stops and keeps any other VM
+  // it no longer places.
+  const deletions = new Deletions(records);
+  const unreadableDeletions = deletions.unreadable();
+  if (unreadableDeletions.broken) events.error("the records of what to delete cannot be read: nothing is deleted, and no bot is removed, until they are looked at (house doctor)");
+  else if (unreadableDeletions.entries) events.error(`${unreadableDeletions.entries} record(s) of what to delete cannot be read: kept as they are, and nothing is deleted for them`);
+  /**
+   * A helper's own end asks to delete its VM: the one under its name now, if it was launched for this helper (or before
+   * placements were recorded); another's (a bot that took the name) is never asked.
+   */
+  const discardVm = (house: string, pet: string, reason: DeletionReason & DeletionRole, placement: string, parent: string) => {
+    const found = pets.vmOf(house, pet);
+    if (!found) return;
+    if (found.placement !== undefined && found.placement !== placement) {
+      events.error(`${reason} ${house}/${pet}: the VM under its name was launched for ${found.placement}, not for it; it is not deleted`);
+      return;
+    }
+    // Never a helper's own failure (a restart's included): its VM is stopped and kept instead, listed to delete.
+    try {
+      // Its own removal, or its bot's, waits for the owner's confirmation: it waits with it (stopped, kept, no token),
+      // and goes only once the owner confirms; no cleanup of its own overrides that.
+      if (deletions.waiting(house, pet)) return;
+      if (deletions.waiting(house, parent)) {
+        deletions.hold(house, pet, reason, reason, found.vm, parent, `its bot ${parent}'s removal waits for your confirmation: it goes with it`);
+        return;
+      }
+      deletions.request(house, pet, reason, reason, found.vm);
+    }
+    catch (error) { logFailure(() => `${reason} ${house}/${pet}: its VM's deletion could not be recorded, so it is kept: ${loggable(error)}`); }
+  };
   const sideworkers = new Sideworkers({
     otherAllocations: house => [...scouts.allocations(house), ...pets.resourceAllocations(house)],
     store: records, agents, place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
@@ -271,6 +299,15 @@ export async function startDaemon(deps: DaemonDeps) {
     rewrite: (worker, notice, text, link) => chat.rewrite(worker.house, notice, text, undefined, link),
     resetSession: async (house, name, agent) => { const adapter = agents.get(agent); if (adapter) await pets.resetSession(house, name, adapter); },
     configured: () => config.load(), reload: () => applyConfig(),
+    discard: (house, name, parent) => discardVm(house, name, "sideworker", placementOf({ role: "sideworker", parent }), parent),
+    discarding: (house, name) => deletions.has(house, name),
+    // Placed still (a bot gone from the YAML until the reload), a VM of this Household in the live inventory, or a
+    // deletion: the name is not free. An inventory that cannot be read: it is taken.
+    admit: (job) => enqueue(job),
+    reserved: async (house, name) => {
+      try { await pets.refreshResources(); } catch { return true; }
+      return placed.some((pet) => pet.house === house && pet.pet === name) || pets.vmOf(house, name) !== undefined || deletions.of(house, name).length > 0;
+    },
     ensurePlace: (house, pet) => chat.ensurePlace(house, pet),
     resolveDirectory: async (house, pet, cwd) => {
       const current = placed.find(item => item.house === house && item.pet === pet);
@@ -294,7 +331,11 @@ export async function startDaemon(deps: DaemonDeps) {
       const current = placed.find(item => item.house === house && item.pet === pet && item.enabled !== false);
       return current?.agent.isIdle ? current.agent.isIdle(pets.exec(house, pet)) : false;
     },
-    send: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
+    // To a bot placed now only: one not placed (gone, or being replaced by a reload) has no mailbox to take it.
+    send: (house, pet, text) => {
+      if (placed.some(item => item.house === house && item.pet === pet)) delivery.send(house, pet, { origin: "internal", text });
+      else events.info(`bot ${house}/${pet}: not placed now, so not told: ${text.slice(0, 120)}`);
+    },
     log: text => events.info(text),
     botErrors: botError,
   });
@@ -387,6 +428,8 @@ export async function startDaemon(deps: DaemonDeps) {
       return {...material,...(setupNetwork.length?{setupNetwork}:{}),capabilities:run.capabilities.map(capability=>capability.name),definition:run.scout,parent:run.parent,network:{kind:"allowlist",allow:[...network.allow,...(!network.limitedBy.length?[{host:"*",port:"*" as const,reach:"public" as const}]:[])]},instructions:run.definition.instructions};
     },
     launch: ()=>applyConfig(),
+    discard: run=>discardVm(run.house,run.id,"scout",placementOf({role:"scout",parent:run.parent}),run.parent),
+    discarding: run=>deletions.has(run.house,run.id),
     ready: async run=>{const p=placed.find(p=>p.house===run.house&&p.pet===run.id);return !!p&&(await p.agent.isReady(pets.exec(run.house,run.id),p.mode)).ready;},
     isIdle: async (house,id)=>{const p=placed.find(p=>p.house===house&&p.pet===id);return p?.agent.isIdle?p.agent.isIdle(pets.exec(house,id)):false;},
     remove: run=>{scoutSetup.delete(`${run.house}/${run.id}`);return scoutStorage.deleteRun(run.house,run.id);},
@@ -569,8 +612,10 @@ export async function startDaemon(deps: DaemonDeps) {
     const cached = !fresh && statusCache?.placed === placed ? statusCache : undefined;
     const shown = fresh ? statuses : cached?.statuses;
     const operations = pets.progress.pending;
+    const kept = keptVms();
+    const unreadable = deletions.unreadable();
     return {
-      state, subjects,
+      state, subjects, ...(kept.length ? { kept } : {}), ...(unreadable.broken || unreadable.entries ? { deletionRecords: unreadable } : {}),
       pets: shown ?? placed.map(({ house, pet, agent }) => ({ house, pet, agent: agent.name, container: petContainer(house, pet), state: "unknown" })),
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
@@ -580,8 +625,11 @@ export async function startDaemon(deps: DaemonDeps) {
   // Docker work runs one job at a time: overlapping CLI commands would otherwise race, e.g. both creating
   // the same network. A failed job leaves the previous state in place.
   let queue: Promise<unknown> = Promise.resolve();
+  /** Jobs queued or running now: a removal arriving meanwhile waits for them (`RemovalDeps.busy`). */
+  let queued = 0;
   const enqueue = <T>(job: () => Promise<T>): Promise<T> => {
-    const run = queue.then(job);
+    queued++;
+    const run = queue.then(job).finally(() => { queued--; });
     queue = run.catch(() => {});
     return run;
   };
@@ -591,6 +639,8 @@ export async function startDaemon(deps: DaemonDeps) {
   // Who each caller of the agent API is (`profileOfCaller`): the agents whose tokens the gateway holds, published with
   // them (`applyNetwork`). Empty until the first network is applied, as the gateway's tokens are.
   let directory = agentDirectory([], [], []);
+  /** Names whose old VM a deletion just removed: their next token is a new one (`WantedToken.fresh`), once published. */
+  const freshTokens = new Set<string>();
   const specsOf = (household: Household, wanted: PlacedPet[]) => [...household.houses.map((house) => {
     const spec = houseSubject(house, wanted);
     return { ...spec, grants: networkRequests.petGrants(house.name).filter(g=>!scouts.isScout({house:house.name,pet:g.pet})) };
@@ -609,10 +659,11 @@ export async function startDaemon(deps: DaemonDeps) {
         return { placement: found.length === 1 ? placementOf(profileOf(found[0]!)) : AMBIGUOUS_PLACEMENT, ...(recorded === undefined ? {} : { recorded }) };
       };
       const credentials = { ...staged.credentials, pets: [
-        ...staged.credentials.pets.map(each => ({ ...each, ...placement(each.house, each.pet) })),
+        ...staged.credentials.pets.map(each => ({ ...each, ...placement(each.house, each.pet), ...(freshTokens.has(`${each.house}/${each.pet}`) ? { fresh: true as const } : {}) })),
         ...own.map(({ subject }) => ({ house: subject.house, pet: subject.pet, credentials: [], placement: placementOf(PROFILES.utility) })),
       ] };
       const result = await network.reconcile([...specsOf(household, wanted), ...own], credentials, access);
+      for (const pet of wanted) freshTokens.delete(`${pet.house}/${pet.pet}`);
       // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
       // is in it, and only the token published for it now, issued for the placement it has there, gets its profile.
       directory = agentDirectory(wanted, own.map(({ subject }) => ({ house: subject.house, pet: subject.pet })), result.tokens);
@@ -812,9 +863,105 @@ export async function startDaemon(deps: DaemonDeps) {
     });
     return { household: clashes.length ? { ...configured, houses } : configured, clashes };
   };
-  const reload = (loaded?: Household) =>
+  /**
+   * This Household's VMs no reload places and none is to delete, as last listed: kept, stopped, for the owner. None
+   * before the first reload has placed anything (then every VM would look kept).
+   */
+  const keptVms = (): KeptVm[] => {
+    if (!appliedHousehold) return [];
+    const intents = deletions.all().filter((intent) => intent.phase !== "proposed" || intent.needsOwner !== undefined);
+    const named = (house: string, pet: string) => (each: { house: string; pet: string }) => each.house === house && each.pet === pet;
+    const listed = pets.kept(placed).map((vm): KeptVm => {
+      const intent = intents.find((each) => named(vm.house, vm.pet)(each) && each.vm === vm.vm);
+      return { ...vm, ...(intent ? { deletion: deletionView(intent) } : {}) };
+    });
+    const left = intents.filter((intent) => !listed.some((vm) => named(intent.house, intent.pet)(vm) && vm.vm === intent.vm)).map((intent): KeptVm => ({
+      house: intent.house, pet: intent.pet, state: placed.some((each) => each.house === intent.house && each.pet === intent.pet) ? "placed" : "gone",
+      ...(intent.vm ? { vm: intent.vm } : {}), deletion: deletionView(intent),
+    }));
+    return [...listed, ...left];
+  };
+  // Removals run on the reload queue, after a fresh listing of the VMs: no VM is created meanwhile, and none is missed.
+  const removal: Omit<RemovalDeps, "config"> = {
+    deletions, exclusive: (job) => enqueue(async () => { await pets.inventory(); return job(); }), kept: keptVms,
+    outcome: (id, pet) => outcomeOf(pet, deletions.all().find((intent) => intent.id === id), endedOutcomes.get(id)),
+    busy: () => queued > 0, vm: (house, pet) => pets.vmOf(house, pet),
+    // By the placement its VM was launched for; else by a worker's record or a run under the name; else a bot's.
+    roleOf: (house, pet) => {
+      const recorded = pets.vmOf(house, pet)?.placement?.split("/")[0];
+      if (recorded === "bot" || recorded === "sideworker" || recorded === "scout") return recorded;
+      return sideworkers.worker(house, pet) ? "sideworker" : scouts.run(house, pet) ? "scout" : "bot";
+    }, vms: (house) => pets.vmsOf(house), heldByHelper: (house, pet) => !!sideworkers.worker(house, pet) || scouts.holdsName(house, pet) };
+  /**
+   * Carries out the deletions in force, each on the VM it names, before anything is placed: each intent is done the
+   * moment its VM and disk are gone, so nothing later in the reload (nor a crash) can make another carry it out on a
+   * replacement. Resolves to the names this reload must not place (`heldForDeletion`).
+   */
+  /** What deletions ended as, by intent, for the removals that asked them (the latest ones only). */
+  const endedOutcomes = new Map<string, DeletionOutcome>();
+  const ended = (id: string, outcome: DeletionOutcome) => {
+    endedOutcomes.set(id, outcome);
+    for (const old of endedOutcomes.keys()) { if (endedOutcomes.size <= 500) break; endedOutcomes.delete(old); }
+  };
+  const runDeletions = async (before: ReadonlySet<string>): Promise<Set<string>> => {
+    const carriedOut: DeletionIntent[] = [];
+    // One snapshot of what to delete: its names' access is revoked, and exactly those intents are carried out. One
+    // asked while the revocation is published waits for the next reload (held back meanwhile: still in force).
+    const snapshot = deletions.active();
+    // Their access first: an agent placed now under a name to delete loses its token, published (gateway and
+    // directory), before its VM is touched. A failure stops here, deleting nothing.
+    const asked = new Set(snapshot.map((intent) => `${intent.house}/${intent.pet}`));
+    if (appliedHousehold && placed.some((pet) => asked.has(`${pet.house}/${pet.pet}`))) {
+      const kept = placed.filter((pet) => !asked.has(`${pet.house}/${pet.pet}`));
+      await applyNetwork(appliedHousehold, kept);
+      placed = kept;
+    }
+    for (const taken of snapshot) {
+      // As the records have it now (a phase moved on by an earlier pass is not redone); gone or set aside: nothing.
+      const intent = deletions.active().find((each) => each.id === taken.id);
+      if (!intent) continue;
+      const what = `bot ${intent.house}/${intent.pet}`;
+      try {
+        const result = await pets.deleteVm({ house: intent.house, pet: intent.pet, ...(intent.vm ? { vm: intent.vm } : {}), ...(intent.disk ? { disk: intent.disk } : {}), phase: intent.phase === "proposed" ? "asked" : intent.phase }, (phase, disk) => deletions.mark(intent.id, phase, disk));
+        if ("skipped" in result) {
+          ended(intent.id, { pet: intent.pet, vm: "skipped", disk: "kept", note: result.skipped });
+          deletions.skip(intent.id, result.skipped);
+          events.error(`${what}: not deleted, ${result.skipped}; nothing of it was removed`);
+          continue;
+        }
+        // Whatever is placed under its name next gets a new token: never the one the deleted VM had.
+        freshTokens.add(`${intent.house}/${intent.pet}`);
+        // The helper first, for good: a sideworker's record gone, a scout run ended, both written before the intent is
+        // done. A failure (or a crash) between leaves the intent in force: the name stays held, and the next reload
+        // retires it again, then clears the intent; never a live record left to bring the VM back.
+        if (roleOfIntent(intent) === "sideworker") sideworkers.vmDeleted(intent.house, intent.pet);
+        if (roleOfIntent(intent) === "scout") scouts.vmDeleted(intent.house, intent.pet);
+        ended(intent.id, { pet: intent.pet, vm: result.vm, disk: result.disk, ...(result.diskKept ? { note: `its disk ${result.diskKept} is kept: nothing proves whose it is` } : {}) });
+        if (result.diskKept) {
+          deletions.keepDisk(intent.id, result.diskKept);
+          events.error(`${what}: its VM was deleted; its Docker disk ${result.diskKept} is kept, as nothing proves whose it is any more`);
+        } else deletions.done(intent.id);
+        carriedOut.push(intent);
+        if (result.vm === "deleted" && result.disk === "deleted") events.info(`removed ${petContainer(intent.house, intent.pet)} and its Docker disk, as asked (its home volume stays)`);
+        else if (!result.diskKept) events.info(`${what}: its VM ${result.vm === "deleted" ? "was deleted" : "was gone already"}; its Docker disk ${result.disk === "deleted" ? "deleted" : "kept: not proven its"}`);
+      } catch (error) {
+        try { deletions.fail(intent.id, loggable(error)); } catch { /* it stays as it was, and is tried again all the same */ }
+        logFailure(() => `${what}: its VM and Docker disk could not be deleted yet (each reload tries again): ${loggable(error)}`);
+      }
+    }
+    // A helper deleted now is never placed again in this reload, whenever it was asked: a helper has no "put back".
+    const held = heldForDeletion(before, carriedOut, deletions.active());
+    for (const intent of carriedOut) if (roleOfIntent(intent) !== "bot") held.add(`${intent.house}/${intent.pet}`);
+    return held;
+  };
+  const reload = () =>
     enqueue(async () => {
-      const configured = loaded ?? (await config.load());
+      // The deletions in force before the config is read: one carried out now for a name this config places was asked
+      // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
+      const before = new Set(deletions.active().map((intent) => intent.id));
+      const configured = await config.load();
+      // Removals cut off between their intent and their config edit: in force if the edit landed, dropped if not.
+      for (const id of deletions.settle(configured, await config.digest())) before.add(id);
       for (const house of configured.houses) {
         // Helpers being removed do not count here: closing them is how an owner gets back under the budget, and each
         // close reloads; counting them would refuse that reload too.
@@ -830,10 +977,44 @@ export async function startDaemon(deps: DaemonDeps) {
       }
       const { household: allowed, clashes } = placeable(configured);
       for (const clash of clashes) events.error(clash);
-      const household = scouts.expanded(sideworkers.expanded(allowed));
+      const checked = scouts.expanded(sideworkers.expanded(allowed));
+      placePets(agents, checked, knownChannelKinds()); // before any docker work: an unknown agent or key changes nothing
+      assertOwners(checked.houses); // nor an owner id typed wrong
+      // Deletions before anything is placed: a name whose VM is still to be deleted is not placed (nor its sideworkers),
+      // with no token, directory entry or mailbox, until it is.
+      const held = await runDeletions(before);
+      // The helpers again, as the deletions left them: a run they ended (`Scouts.vmDeleted`), a record they removed, is
+      // not in it, so nothing deleted or ended now is placed. Checked again as before any VM work.
+      const candidate = scouts.expanded(sideworkers.expanded(allowed));
+      placePets(agents, candidate, knownChannelKinds()); // again: the deletions may have ended helpers, and nothing placed is unchecked
+      // Names whose removal waits for the owner's confirmation: their helpers (sideworkers, scout runs) are not placed
+      // meanwhile, held with them (`Deletions.hold`): stopped and kept, no token. (A bot put back under such a name is
+      // the owner's: it runs; the record waits for their Retry or Forget.)
+      const waiting = new Set(deletions.all().filter((intent) => intent.needsOwner !== undefined).map((intent) => `${intent.house}/${intent.pet}`));
+      const deletionWarnings: string[] = [];
+      const household = held.size === 0 && waiting.size === 0 ? candidate : { ...candidate, houses: candidate.houses.map((house) => {
+        const key = (name: string) => `${house.name}/${name}`;
+        const names = new Set<string>();
+        for (const pet of house.pets) {
+          const parent = pet.sideworker?.parent ?? pet.scout?.parent;
+          if (held.has(key(pet.name)) || (pet.sideworker && held.has(key(pet.sideworker.parent)))) {
+            names.add(pet.name);
+            if (deletions.has(house.name, pet.name)) deletionWarnings.push(`workspace ${house.name}: bot ${pet.name} is not started until its old VM is deleted (house doctor says how that goes)`);
+          } else if (parent !== undefined && (waiting.has(key(pet.name)) || waiting.has(key(parent)))) {
+            names.add(pet.name);
+            const vm = pets.vmOf(house.name, pet.name);
+            if (vm) {
+              try { const role = roleOf(pet) === "scout" ? "scout" : "sideworker"; deletions.hold(house.name, pet.name, role, role, vm.vm, parent, `its bot ${parent}'s removal waits for your confirmation: it goes with it`); }
+              catch (error) { logFailure(() => `${house.name}/${pet.name}: not placed, and not recorded as held: ${loggable(error)}`); }
+            }
+            deletionWarnings.push(`workspace ${house.name}: ${roleOf(pet)} ${pet.name} is held: ${waiting.has(key(parent)) ? `its bot ${parent}'s` : "its"} removal waits for your confirmation (house kept)`);
+          }
+        }
+        return withoutPets(house, names);
+      }) };
+      for (const warning of deletionWarnings) events.error(warning);
       const { houses } = household;
-      const wanted = placePets(agents, household, knownChannelKinds()); // before any docker work: an unknown agent or key changes nothing
-      assertOwners(houses); // nor an owner id typed wrong
+      const wanted = placePets(agents, household, knownChannelKinds());
       // Inboxes first: an inbox left, paused or removed checks and queues nothing more while the rest of the reload
       // (VMs, channels) takes its time, and what it queued for a bot is withdrawn now (and once more at the end). Only
       // inboxes already running in the same channel: a new one waits for its channel and bots, at the end.
@@ -860,25 +1041,26 @@ export async function startDaemon(deps: DaemonDeps) {
       crons?.setTimezone(timezone);
       appliedHousehold = household;
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
-      const previous = placed;
       placed = wanted;
       // Back to back: a channel's first message must find its pet's mailbox, and the mailboxes' notices the channel.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       delivery.setPets(wanted);
-      const warnings = [...clashes, ...houses.flatMap((house) =>
+      const warnings = [...clashes, ...deletionWarnings, ...houses.flatMap((house) =>
         house.channels.flatMap((channel) => {
           const problem = chat.problem(house.name, channelKey(channel));
           return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];
         }),
       )];
-      // What goes, as ever: whatever of this instance the reload no longer places (`vmsToDelete`).
-      // One read of the VMs: the deletions are planned by it, and reconcile goes by it.
+      // Nothing is deleted here (that was `runDeletions`'): a VM this reload does not place is stopped and kept. One read
+      // of the VMs, after the deletions, which reconcile goes by.
       const inventory = await pets.progress.run("reading VM inventory", () => pets.inventory());
-      const deleted = vmsToDelete(previous, wanted, inventory.map(({ name }) => name));
-      const { started, removed } = await pets.reconcile({ wanted, deleted, inventory }, announceStopped);
+      const { started, stopped, failed } = await pets.reconcile({ wanted, inventory }, announceStopped);
       for (const pet of started) delivery.restarted(pet.house, pet.pet); // before anything reaches the new session
-      for (const name of removed) events.info(`removed ${name}: no longer in the config (its home volume stays)`);
+      for (const { house, pet } of stopped) events.info(`bot ${house}/${pet}: stopped, not in the config; its VM and Docker disk are kept: delete it with \`house bot remove ${house} ${pet}\` or add it back`);
+      // Not the reload's failure: a kept VM has no gateway token, so it reaches nothing meanwhile; a pet not placed on
+      // a VM (its name taken, or its VM no longer the one read) is tried again on the next reload.
+      for (const { house, pet, what, error } of failed) logFailure(() => `bot ${house}/${pet}: ${what === "stop" ? "not in the config, and its VM could not be stopped" : "not started"}: ${loggable(error)}`);
       await pets.progress.run("checking existing agent dialogs", () => delivery.adopt(wanted.filter((pet) => pet.enabled !== false && !started.includes(pet))));
       const recovering = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && delivery.isSuspended(pet.house, pet.pet));
       const ready = [...await announceStarted(started), ...await pets.awaitReady(recovering)];
@@ -970,6 +1152,7 @@ export async function startDaemon(deps: DaemonDeps) {
         messengers,
         platforms: knownPlatforms(),
         apply: applyConfig,
+        removal,
         applySecrets,
         petStates: () => pets.status(placed),
         allowances: (key) => allowances.of(key),
@@ -1044,7 +1227,7 @@ export async function startDaemon(deps: DaemonDeps) {
   events.info("starting: host proxy and isolated bot VMs");
   try {
     // The first job, so a reload that comes in meanwhile waits for the agent API and the fresh gateway image.
-    const initial = await enqueue(async () => {
+    await enqueue(async () => {
       const loaded = await config.load();
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
       deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
@@ -1064,10 +1247,9 @@ export async function startDaemon(deps: DaemonDeps) {
       await network.reset((entry) => {
         routeProxyLog(entry, { fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each) });
       }, { guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers) });
-      return loaded;
     });
     await networkRequests.start();
-    await reload(initial);
+    await reload();
   } catch (error) {
     await monitoring?.stop();
     await networkRequests.stop();

@@ -55,3 +55,5 @@ Add a bot under **Workspace → Bots** with a [key](../keys/) and usually a [cha
 Its **Setup** script runs once per new VM, **On start** on every boot; failures show in **Logs**. Keep secrets out of both.
 
 **Restart** gives a fresh session; **Disable** stops the VM; **Remove** deletes the VM and Docker disk but keeps its home.
+
+Only **Remove** deletes, in the admin or with `house bot remove`; deleting a workspace removes all of its bots. A bot you take out of `household.yaml` by hand is only stopped: its VM and Docker disk stay, and the admin's workspace list, `house kept` and `house doctor` show it, until you delete it there or put it back under the same name. A deletion that fails is tried again until it is done, and a bot put back under that name waits for it, then starts on a new VM. When Household cannot tell that a VM is the one you asked to delete, it keeps it.

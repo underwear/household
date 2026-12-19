@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { subjectLine } from "../../src/cli/status";
+import { keptLines, subjectLine } from "../../src/cli/status";
 
 test("`house status` names each network subject, an agent by its role", () => {
   expect(subjectLine({ kind: "house", name: "work" })).toBe("house work");
@@ -12,4 +12,17 @@ test("a daemon older than the CLI reports scouts and sign-in VMs in the old shap
   expect(subjectLine({ kind: "household", name: "household-auth", pet: "u-1" })).toBe("agent (utility) household-auth");
   expect(subjectLine({ kind: "something-new", house: "work" })).toBe("something-new work");
   for (const line of [subjectLine({ kind: "scout", name: "work" }), subjectLine({ kind: "household", name: "household-auth" })]) expect(line).not.toContain("undefined");
+});
+
+test("`house status` lists the kept VMs, how their deletions go, and records of them it cannot read", () => {
+  expect(keptLines({})).toEqual([]);
+  expect(keptLines({
+    kept: [{ house: "work", pet: "chair", state: "stopped", vm: "id:c" }, { house: "work", pet: "desk", state: "gone", deletion: { state: "failed", note: "disk busy" } }],
+    deletionRecords: { entries: 2, broken: false },
+  })).toEqual([
+    "bot work/chair: stopped, not in the config: delete it with `house bot remove work chair` or add it back (its VM and Docker disk are kept until then)",
+    "bot work/desk: being deleted, the last try failed (disk busy); each reload tries again, `house kept retry work desk` now",
+    "2 record(s) of what to delete cannot be read: nothing is deleted for them",
+  ]);
+  expect(keptLines({ deletionRecords: { entries: 0, broken: true } })).toEqual(["the records of what to delete cannot be read: nothing is deleted (house doctor)"]);
 });

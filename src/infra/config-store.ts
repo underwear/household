@@ -28,6 +28,21 @@ import { configVersionOf, setConfigVersion, setIn } from "./yaml-doc";
 
 /** An edit named something the config does not have: a house, a pet, a channel. */
 export class NotFoundError extends HouseholdError {}
+
+/**
+ * What an edit writes, as digests (sha256, hex) of the whole config text: `before` it, and `after` (what it writes).
+ * The file's digest later (`ConfigStore.digest`) says whether that edit is what the file holds, the text it replaced,
+ * or neither (edited since).
+ */
+export interface ConfigEvidence { before: string; after: string }
+/** A digest of config text, as `ConfigEvidence` has them; the text of no file is "". */
+export const configDigest = (text: string) => createHash("sha256").update(text).digest("hex");
+/**
+ * An edit's hooks: `beforeWrite` with its evidence once it is checked, just before its text is written (throwing stops
+ * it); `afterWrite` once that text is written for good, still under the config's lock (throwing fails the call, though
+ * the edit is written: the caller tells the two apart).
+ */
+export interface EditOptions { beforeWrite?(evidence: ConfigEvidence): void; afterWrite?(): void }
 export class ScoutRevisionError extends HouseholdError {}
 
 /** A pet's settings as an edit gives them: a field left out stays as it is; null, "" or no aliases removes it. */
@@ -375,12 +390,19 @@ export class ConfigStore {
     });
   }
 
-  /** Removes the house with its pets from the config (their containers go on the next reload). */
-  async deleteHouse(name: string): Promise<Household> {
+  /** Removes the house with its pets from the config. Their VMs are deleted only when Household removes it (app/deletions.ts records that); after an edit alone they are stopped and kept. */
+  async deleteHouse(name: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       knownHouse(household, name);
       doc.deleteIn(["houses", name]);
-    });
+    }, false, options);
+  }
+
+  /** The digest of the config file's text now (`configDigest`; "" text when there is none). */
+  async digest(): Promise<string> {
+    const read = async () => configDigest(existsSync(this.path) ? await Bun.file(this.path).text() : "");
+    if (!existsSync(dirname(this.path))) return read();
+    return withFileLock(this.path, read);
   }
 
   /** Adds a key the pets may run on (`keys.<name>`, before the houses); its value is written as given (trimmed). */
@@ -518,7 +540,7 @@ export class ConfigStore {
    * Removes a pet from the house and from every channel it is placed in (and as its default). Refused when it is
    * the default of a channel that keeps two pets or more: which one is the default then is the owner's choice.
    */
-  async removePet(house: string, pet: string): Promise<Household> {
+  async removePet(house: string, pet: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       const { channels } = knownPet(household, house, pet);
       channels.forEach((channel, index) => {
@@ -537,7 +559,7 @@ export class ConfigStore {
       // Its routine trust goes with it: a bot made later under its name starts strict.
       (knownHouse(household, house).scouts ?? []).forEach((scout, index) => { if (scout.routine?.includes(pet)) removeItems(doc, ["houses", house, "scouts", index, "routine"], (item) => item === pet); });
       doc.deleteIn(["houses", house, "pets", pet]);
-    });
+    }, false, options);
   }
 
   /**
@@ -744,7 +766,7 @@ export class ConfigStore {
    * `change` may return the paths it wrote: a schema failure after it (the config was valid as read, under the same
    * lock) is then the edit's own (`ConfigInvalid` stage "edit"), and names them.
    */
-  private async edit(change: (doc: Document, household: Household) => void | PropertyKey[][], dryRun = false): Promise<Household> {
+  private async edit(change: (doc: Document, household: Household) => void | PropertyKey[][], dryRun = false, options: EditOptions = {}): Promise<Household> {
     await mkdir(dirname(this.path), { recursive: true });
     const fresh = !existsSync(this.path);
     return withFileLock(this.path, async () => {
@@ -767,7 +789,9 @@ export class ConfigStore {
       if (added.length > 0) throw new HouseholdError(added.join("\n"));
       if (dryRun) return written;
       const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
-      await writeWhole(this.path, doc.toString());
+      const text = doc.toString();
+      options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
+      await writeWhole(this.path, text);
       // A helper admitted against the old file while this one was written: the check above could not see it. Put the
       // old file back rather than leave the workspace over its budget.
       const late = this.overBudget(household, written);
@@ -775,6 +799,8 @@ export class ConfigStore {
         if (previousText !== undefined) await writeWhole(this.path, previousText);
         throw new HouseholdError(late);
       }
+      // Written for good (no rollback after this): the caller may record that it was.
+      options.afterWrite?.();
       return written;
     });
   }

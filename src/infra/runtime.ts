@@ -11,8 +11,6 @@ export interface ContainerRuntime {
   prepareImage(tag: string, contextDir: string, fetching?: () => void): Promise<{ ref: string; id: string }>;
   /** Starts detached, unprivileged; the container is removed when it exits. */
   runContainer(spec: ContainerSpec): Promise<void>;
-  /** No-op when the container does not exist. */
-  removeContainer(name: string): Promise<void>;
   isRunning(name: string): Promise<boolean>;
   /** All containers (running or not) matching a `key=value` label, in one call. */
   listContainers(label: string): Promise<ContainerInfo[]>;
@@ -82,7 +80,7 @@ export interface ImageBuilder {
 
 /** Pet lifecycle and command execution. */
 export type PetRuntime = Pick<ContainerRuntime,
-  "runContainer" | "removeContainer" | "isRunning" | "listContainers" | "exec" | "attach" | "container" | "pause" | "unpause" | "cancel"
+  "runContainer" | "isRunning" | "listContainers" | "exec" | "attach" | "container" | "pause" | "unpause" | "cancel"
 > & {
   /** Stage resource settings on the same VM; applies at its next boot. */
   configureResources?(name: string, resources: import("../core/resources").PetResources): Promise<void>;
@@ -97,8 +95,17 @@ export type PetRuntime = Pick<ContainerRuntime,
   configureLaunch?(name: string, launch: { env: Record<string, string>; labels: Record<string, string> }): Promise<void>;
   /** Sets labels on a VM, running or not, changing nothing else. */
   label?(name: string, labels: Record<string, string>): Promise<void>;
-  /** Removes a named disk no VM mounts any more; no-op when there is none. */
+  /**
+   * Removes a named disk no VM mounts any more, and resolves only once it is gone; no-op when a listing that worked
+   * says there is none. A failed read is a failure, never absence.
+   */
   removeDisk?(name: string): Promise<void>;
+  /**
+   * Removes the VM `name` only if it is there with every label `expected` has: "removed" once it is gone (checked),
+   * "absent" when there was none, "mismatch" when the one there is another (nothing is touched), "replaced" when it
+   * was removed but a VM without those labels has the name right after (another's, made in between).
+   */
+  removeContainerIf?(name: string, expected: Readonly<Record<string, string>>): Promise<"removed" | "absent" | "mismatch" | "replaced">;
   /** Detach a native resume pointer in a persistent home, only while its VM is stopped. */
   resetSession?(volume: string, file: string): Promise<void>;
   stopContainer?(name: string): Promise<void>;

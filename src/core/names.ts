@@ -23,5 +23,10 @@ export function assertName(what: string, name: string): void {
 export const petContainer = (house: string, pet: string) => `household.${house}.${pet}`;
 /** The pet's `$HOME`: its memory, kept when its container goes. */
 export const petVolume = (house: string, pet: string) => `${petContainer(house, pet)}.home`;
-/** The pet's Docker disk (images, containers, named volumes): kept when its VM is recreated, removed with the pet. */
+/**
+ * The pet's Docker disk (images, containers, named volumes) as VMs made before disks were named per instance mount it:
+ * kept when its VM is recreated. Disk names are global to the machine, so this one does not say whose it is.
+ */
 export const petDockerDisk = (house: string, pet: string) => `${petContainer(house, pet)}.docker`;
+/** The Docker disk of a VM a Household instance (`instance`, its id) creates now: its name says it is that instance's. */
+export const petScopedDisk = (house: string, pet: string, instance: string) => `${petContainer(house, pet)}.${instance}.docker`;

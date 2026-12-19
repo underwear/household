@@ -261,9 +261,20 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     await this.checked(["volume", "create", name, "--kind", "disk", "--size", size, "--quiet"]);
   }
 
+  /**
+   * Removes a disk, and says so only once it is gone. Absence is only what a listing that worked says: a failed read is
+   * a failure, never "no such disk" (a disk taken for gone would be mounted again, data and all, under its name).
+   */
   async removeDisk(name: string): Promise<void> {
     if (!VOLUME_NAME.test(name)) throw new Error("invalid microsandbox disk");
-    if ((await this.msb(["volume", "inspect", name])).ok) await this.checked(["volume", "remove", name, "--quiet"]);
+    if (!(await this.diskListed(name))) return;
+    await this.checked(["volume", "remove", name, "--quiet"]);
+    if (await this.diskListed(name)) throw new Error("microsandbox disk still there after its removal");
+  }
+
+  /** Whether msb's listing of volumes (names only) has `name`; throws when it cannot be read. */
+  private async diskListed(name: string): Promise<boolean> {
+    return (await this.checked(["volume", "list", "--quiet"])).split("\n").map((line) => line.trim()).includes(name);
   }
 
   private async startGuestServices(name: string): Promise<void> {
@@ -340,11 +351,27 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return LIVE_JOB.includes(info.state) ? "running" : OVER_JOB.includes(info.state) ? "exited" : "unknown";
   }
 
-  removeContainer(name: string): Promise<void> {
+  /**
+   * Residual risk, accepted: msb removes by name only, so the check and the removal are two calls. Every change this
+   * Household makes to its VMs goes through its one queue, so what remains is an outside actor removing our VM and
+   * another instance creating one of the same name between the inspect just before `msb remove` and that remove. The
+   * window is kept to those two back-to-back calls (nothing else in between), and a VM found under the name afterwards
+   * with other labels is reported (`replaced`), never taken for ours.
+   */
+  removeContainerIf(name: string, expected: Readonly<Record<string, string>>): Promise<"removed" | "absent" | "mismatch" | "replaced"> {
     return this.pass(name, "stopping", async () => {
-      if (await this.machine(name)) await this.checked(["remove", "--force", name]);
+      if (!(await this.machine(name))) return "absent";
+      // Inspected right before the remove, with nothing between the check and it.
+      const item = this.json(msbVm, await this.checked(["inspect", name, "--format", "json"]));
+      const labels = item.config?.labels ?? {};
+      if (Object.entries(expected).some(([key, value]) => labels[key] !== value)) return "mismatch";
+      await this.checked(["remove", "--force", name]);
       this.setupResults.delete(`${name}/setup`);
       this.setupResults.delete(`${name}/onStart`);
+      const after = await this.machine(name);
+      if (!after) return "removed";
+      if (Object.entries(expected).some(([key, value]) => after.labels[key] !== value)) return "replaced";
+      throw new Error("bot VM still there after its removal");
     });
   }
 

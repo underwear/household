@@ -703,3 +703,38 @@ test('a run holds its id until its cleanup and an approved thread deletion are d
  expect(events).toEqual([]);
  await f.scouts.stop();
 });
+
+test('a run change that cannot be written leaves memory as it was; the store decides what vmDeleted ends',async()=>{
+  const {scouts,state,config}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
+  expect(scouts.status(parent,id).status).toBe('running');
+  // Its end cannot be written: memory keeps it running, as the store does, and it is still placed.
+  const set=state.set.bind(state);state.set=((k:string,v:string)=>{if(k==='scouts.runs.v1')throw new Error('disk full');return set(k,v);}) as typeof state.set;
+  await expect(scouts.cancel(parent,id)).rejects.toThrow('disk full');
+  expect(scouts.status(parent,id).status).toBe('running');
+  expect(scouts.expanded(config).houses[0]!.pets.some(p=>p.name===id)).toBe(true);
+  expect(()=>scouts.vmDeleted('work',id)).toThrow('disk full');
+  state.set=set as typeof state.set;
+  expect((JSON.parse(state.get('scouts.runs.v1')!) as {id:string;status:string}[]).find(r=>r.id===id)!.status).toBe('running');
+  // Memory that lost it (another instance's, made before it): the store's live run is ended all the same.
+  const stored=JSON.parse(state.get('scouts.runs.v1')!) as {id:string;status:string}[];
+  state.set('scouts.runs.v1',JSON.stringify(stored.map(r=>r.id===id?{...r,status:'running'}:r)));
+  const other=Object.create(Scouts.prototype) as Scouts;Object.assign(other,{runs:[],deps:{store:{get:(k:string)=>state.get(k),set:(k:string,v:string)=>{state.set(k,v);}},log:()=>{}},now:()=>1,launches:new Map()});
+  other.vmDeleted('work',id);
+  expect((JSON.parse(state.get('scouts.runs.v1')!) as {id:string;status:string}[]).find(r=>r.id===id)!.status).toBe('cancelled');
+  await scouts.stop();
+});
+
+test('a run whose running state cannot be written is never launched, even when its cleanup cannot be written either',async()=>{
+  let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});
+  const {scouts,state,config}=fixture(true,{prepare:async r=>{await gate;return {definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}};}});
+  const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});
+  // From here every write of the runs fails: the running state, then the cleanup of the failed start.
+  const set=state.set.bind(state);state.set=((k:string,v:string)=>{if(k==='scouts.runs.v1')throw new Error('disk full');return set(k,v);}) as typeof state.set;
+  release();await settle();await settle();
+  expect(scouts.expanded(config).houses[0]!.pets.some(p=>p.name===id)).toBe(false);
+  expect(scouts.status(parent,id).status).not.toBe('running');
+  state.set=set as typeof state.set;
+  // A later reload (another expansion) does not start it either.
+  expect(scouts.expanded(config).houses[0]!.pets.some(p=>p.name===id)).toBe(false);
+  await scouts.stop();
+});

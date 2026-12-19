@@ -1,3 +1,4 @@
+import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { GoogleConnectors } from "../../src/app/google-connectors";
 import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
 import { HouseInboxes } from "../../src/app/house-inboxes";
@@ -91,6 +92,11 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
   const connectors = new GoogleConnectors(new SqliteStore(":memory:"), { id: "test", secret: "test" });
   const problems = new Map<string, string>();
+  /** The VMs kept since their bots left the config by hand, as the daemon would list them; the intents recorded. */
+  const kept: KeptVm[] = [];
+  const deletions = new Deletions(new SqliteStore(":memory:"));
+  /** The reload queue as removals see it: whether a job runs, and what they wait for. */
+  const removalQueue = { busy: false, hold: Promise.resolve() as Promise<unknown> };
   const server = serveWeb({
     port: 0,
     assets: ASSETS,
@@ -127,6 +133,9 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
         return [{ house: "work", pet: "sibling", agent: "claude-code-tmux", container: "household.work.sibling", state: "running" }];
       },
       channelProblem: (house, key) => problems.get(`${house}/${key}`),
+      removal: { deletions, kept: () => kept, vm: (house, pet) => { const found = kept.find((vm) => vm.house === house && vm.pet === pet); return found?.vm ? { vm: found.vm } : undefined; }, vms: (house) => kept.filter((vm) => vm.house === house).map((vm) => vm.pet), heldByHelper: () => false, roleOf: () => "bot",
+        exclusive: async (job) => { await removalQueue.hold; return job(); }, busy: () => removalQueue.busy,
+        outcome: (id, pet) => outcomeOf(pet, deletions.all().find((intent) => intent.id === id), undefined) },
       state: () => "running",
       version: "0.1.0",
       events: new EventLog(join(dir, "events.jsonl"), (line) => logged.push(line)),
@@ -157,7 +166,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   };
   const text = () => Bun.file(configFile).text();
   return {
-    auth, origin, name, call, signIn, text, applied, logged, cookie, configFile, store, telegram, slack, dir, added,
+    auth, origin, name, call, signIn, text, applied, logged, cookie, configFile, store, telegram, slack, dir, added, kept, deletions, removalQueue,
     problems, inboxPosts, inboxPets, houseInboxes,
     failApply: (error: Error) => (applyError = error),
     /** Reloads wait for `hold` (a bot starting, say). */
@@ -504,6 +513,71 @@ test("a pet that is the default of a channel keeping two pets or more is not rem
   // Not the default: it just leaves the channel.
   const removed = (await (await call("DELETE", "/api/houses/work/pets/desk")).json()) as WriteView;
   expect(removed.house!.channels[0]).toMatchObject({ pets: ["sibling", "chair"], default: "chair" });
+});
+
+test("removing a bot or a workspace asks for their VMs' deletion; a kept VM is deleted by its own route, the one listed, never through the config", async () => {
+  const { call, signIn, text, kept, deletions } = setup();
+  await signIn();
+  kept.push({ house: "work", pet: "old", state: "stopped", vm: "id:o" }, { house: "gone", pet: "older", state: "stopped", vm: "id:g" }, { house: "work", pet: "desk", state: "stopped", vm: "id:d" });
+  expect(await (await call("GET", "/api/kept-vms")).json()).toEqual(kept);
+  const before = await text();
+  // Kept: only its deletion is asked; the config does not change.
+  expect((await call("DELETE", "/api/houses/work/pets/old")).status).toBe(200);
+  expect(await text()).toBe(before);
+  expect((await call("DELETE", "/api/houses/gone")).status).toBe(200);
+  // The kept VM route: the one listed, by its identity; refused for a bot of the config or another VM.
+  const refusedBot = await call("DELETE", "/api/kept-vms/work/sibling?vm=id:s");
+  expect(refusedBot.status).toBe(409);
+  expect(((await refusedBot.json()) as { error: string }).error).toBe("'sibling' is a bot of workspace 'work' again: remove the bot instead");
+  expect((await call("DELETE", "/api/kept-vms/work/desk?vm=id:another")).status).toBe(409);
+  expect((await call("DELETE", "/api/kept-vms/work/desk")).status).toBe(400);
+  expect((await call("DELETE", "/api/kept-vms/work/desk?vm=id:d")).status).toBe(200);
+  expect(await text()).toBe(before);
+  // In the config: it leaves it (no VM of it is known here, so nothing is asked).
+  expect((await call("DELETE", "/api/houses/work/pets/sibling")).status).toBe(200);
+  expect(await text()).not.toContain("sibling:");
+  expect(deletions.active().map(({ house, pet, reason, vm }) => `${house}/${pet} (${reason}) ${vm}`)).toEqual(["work/old (bot) id:o", "gone/older (workspace) id:g", "work/desk (bot) id:d"]);
+  // Neither: refused, nothing asked.
+  expect((await call("DELETE", "/api/houses/work/pets/nobody")).status).toBe(404);
+  expect((await call("DELETE", "/api/houses/nowhere")).status).toBe(404);
+  expect(deletions.active()).toHaveLength(3);
+});
+
+test("a removal behind a reload under way answers that it waits (202), then runs; one not behind a reload answers what it did", async () => {
+  const { call, signIn, text, kept, deletions, removalQueue, applied } = setup();
+  await signIn();
+  kept.push({ house: "work", pet: "old", state: "stopped", vm: "id:o" });
+  let release!: () => void;
+  removalQueue.busy = true;
+  removalQueue.hold = new Promise<void>((resolve) => { release = resolve; });
+  const waiting = await call("DELETE", "/api/houses/work/pets/old");
+  expect(waiting.status).toBe(202);
+  expect(await waiting.json()).toEqual({ queued: true });
+  expect(deletions.active()).toEqual([]);
+  release();
+  await Bun.sleep(50);
+  expect(deletions.active()).toMatchObject([{ pet: "old", vm: "id:o" }]);
+  expect(applied.length).toBeGreaterThan(0);
+  // Not behind one: the answer says what became of it.
+  removalQueue.busy = false;
+  const before = await text();
+  kept.push({ house: "work", pet: "desk", state: "stopped", vm: "id:d" });
+  expect(await (await call("DELETE", "/api/houses/work/pets/desk")).json()).toMatchObject({ outcomes: [{ pet: "desk", vm: "pending", disk: "pending" }], deleting: ["desk"] });
+  expect(await text()).toBe(before);
+});
+
+test("a removal whose config edit landed but whose record of it could not be kept says so: removed, the deletion waits for the owner", async () => {
+  const { call, signIn, text, kept, deletions } = setup();
+  await signIn();
+  kept.push({ house: "work", pet: "sibling", state: "running", vm: "id:s" });
+  const written = deletions.written.bind(deletions);
+  deletions.written = () => { throw new Error("database is locked"); };
+  const answer = await call("DELETE", "/api/houses/work/pets/sibling");
+  deletions.written = written;
+  expect(answer.status).toBe(200);
+  expect(await answer.json()).toMatchObject({ unconfirmed: ["sibling"], outcomes: [{ pet: "sibling", vm: "needs-owner", disk: "kept" }] });
+  expect(await text()).not.toContain("sibling:");
+  expect(deletions.all()).toMatchObject([{ pet: "sibling", phase: "proposed", needsOwner: expect.stringContaining("was saved in household.yaml") }]);
 });
 
 test("a pet whose model was typed wrong in household.yaml is shown marked, and can be fixed from the page", async () => {

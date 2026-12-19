@@ -2,7 +2,7 @@ import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { notReady, startDaemon, vmsToDelete, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
+import { notReady, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
 import { openChannels } from "../../src/app/channels";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -18,6 +18,7 @@ import { FakeRuntime } from "./fake-runtime";
 import { channelKey } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 import { decide, openUntil, subjectHouse } from "../../src/core/egress";
+import { identityOf } from "../../src/app/pet-plane";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
@@ -110,13 +111,13 @@ test("status over the socket; config edits apply on reload; stop cleans up", asy
   expect(await status(paths.socket)).toBeUndefined();
 });
 
-test("a reload deletes what it no longer places: a bot gone from the config and a stray VM of this Household, never another's", async () => {
-  const { paths, config, runtime, lines, deps } = setup();
+test("a reload deletes only what it is asked to: a bot gone from the config by hand and a stray of this Household are stopped and kept, another's untouched", async () => {
+  const { paths, config, runtime, lines, deps, network } = setup();
   runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await config.addPet("work", "chair", { key: "claude" });
-  const daemon = await startDaemon(deps);
+  let daemon = await startDaemon(deps);
   try {
     await waitFor(() => runtime.containers.has("household.work.sibling") && runtime.containers.has("household.work.chair"));
     // A VM of this Household no placement knows (a crash in between), and another Household's.
@@ -125,18 +126,32 @@ test("a reload deletes what it no longer places: a bot gone from the config and 
     runtime.containers.set("household.home.theirs", { state: "running", labels: { "household.owner": "you", "household.house": "home", "household.pet": "theirs" } });
     runtime.disks.add("household.home.theirs.docker");
     await config.removePet("work", "chair");
+    runtime.calls = [];
     await callControl(paths.socket, "/reload");
-    expect([...runtime.containers.keys()].sort()).toEqual(["household.home.theirs", "household.work.sibling"]);
-    expect([...runtime.disks].sort()).toEqual(["household.home.theirs.docker", "household.work.sibling.docker"]);
-    expect(lines.filter((line) => line.includes("removed household.")).map((line) => line.replace(/^\S+ /, "")).sort()).toEqual([
-      "removed household.work.chair: no longer in the config (its home volume stays)",
-      "removed household.work.stray: no longer in the config (its home volume stays)",
+    const states = () => Object.fromEntries([...runtime.containers].map(([name, { state }]) => [name, state]));
+    expect(states()).toEqual({ "household.work.sibling": "running", "household.work.chair": "stopped", "household.work.stray": "stopped", "household.home.theirs": "running" });
+    expect([...runtime.disks].sort()).toEqual(["household.home.theirs.docker", "household.work.chair.test.docker", "household.work.sibling.test.docker", "household.work.stray.docker"]);
+    expect(runtime.calls.filter((call) => /^(rm|stop) /.test(call)).sort()).toEqual(["stop household.work.chair", "stop household.work.stray"]);
+    expect((await status(paths.socket))!.kept!.map(({ pet, state, deletion }) => ({ pet, state, deletion }))).toEqual([{ pet: "chair", state: "stopped", deletion: undefined }, { pet: "stray", state: "stopped", deletion: undefined }]);
+    expect(lines.filter((line) => line.includes("not in the config")).map((line) => line.replace(/^\S+ /, "")).sort()).toEqual([
+      "bot work/chair: stopped, not in the config; its VM and Docker disk are kept: delete it with `house bot remove work chair` or add it back",
+      "bot work/stray: stopped, not in the config; its VM and Docker disk are kept: delete it with `house bot remove work stray` or add it back",
     ]);
+    // A restart deletes none of them either: the first reload has no placements before it, and goes by intents alone.
+    await daemon.stop();
+    daemon = await startDaemon({ ...deps, network: network() });
+    expect(states()).toEqual({ "household.work.sibling": "running", "household.work.chair": "stopped", "household.work.stray": "stopped", "household.home.theirs": "running" });
+    expect([...runtime.disks]).toHaveLength(4);
+    // Put back, the bot runs on its kept VM again, its disk as it was.
+    await config.addPet("work", "chair", { key: "claude" });
+    await callControl(paths.socket, "/reload");
+    expect(runtime.containers.get("household.work.chair")?.state).toBe("running");
+    expect((await status(paths.socket))!.kept!.map(({ pet }) => pet)).toEqual(["stray"]);
   } finally { await daemon.stop(); }
 });
 
-test("a reload reads its VMs once, before it changes any, and deletes by that read: a stray there by then goes, as ever", async () => {
-  const { paths, config, runtime, lines, deps } = setup();
+test("a reload reads its VMs once, before it changes any: a stray there by then is stopped and kept, never deleted", async () => {
+  const { paths, config, runtime, deps } = setup();
   runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
@@ -165,22 +180,89 @@ test("a reload reads its VMs once, before it changes any, and deletes by that re
     watching = true;
     await callControl(paths.socket, "/reload");
     expect(strays).toHaveLength(1); // one read before the first change
-    // Every stray there before the reload changed anything is deleted, with its disk, as the bot gone from the config.
-    expect([...runtime.containers.keys()]).toEqual(["household.work.sibling"]);
-    expect([...runtime.disks]).toEqual(["household.work.sibling.docker"]);
-    expect(lines.filter((line) => line.includes("removed household.")).map((line) => line.replace(/^\S+ /, "").split(":")[0]).sort()).toEqual(["removed household.work.chair", ...strays.map((name) => `removed ${name}`)].sort());
+    expect([...runtime.containers.keys()].sort()).toEqual(["household.work.chair", "household.work.sibling", ...strays].sort());
+    expect([...runtime.containers].filter(([, { state }]) => state === "stopped").map(([name]) => name).sort()).toEqual(["household.work.chair", ...strays].sort());
+    expect([...runtime.disks]).toHaveLength(3);
   } finally { await daemon.stop(); }
 });
 
-test("what a reload deletes: the agents placed before it no longer places, and this Household's VMs it does not place", () => {
-  const placed = (...names: string[]) => names.map((pet) => ({ house: "work", pet }));
-  // Today's rule: everything of this instance the reload does not place, whether placed before or a stray.
-  expect(vmsToDelete(placed("sibling", "chair"), placed("sibling"), ["household.work.sibling", "household.work.chair", "household.work.stray"])).toEqual(["household.work.chair", "household.work.stray"]);
-  // A pet placed before whose VM is gone already is listed; reconcile removes only what it finds.
-  expect(vmsToDelete(placed("sibling", "chair"), placed("sibling"), ["household.work.sibling"])).toEqual(["household.work.chair"]);
-  // Nothing it places, even when it was placed before too.
-  expect(vmsToDelete(placed("sibling"), placed("sibling", "chair"), ["household.work.sibling", "household.work.chair"])).toEqual([]);
-  expect(vmsToDelete([], [], ["household.work.stray", "household.work.stray"])).toEqual(["household.work.stray"]);
+test("`house bot remove` (the API) deletes a bot's VM and disk, and those of one kept since it left the config by hand; its home stays", async () => {
+  const { paths, config, runtime, lines, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.addPet("work", "chair", { key: "claude" });
+  await config.addPet("work", "desk", { key: "claude" });
+  runtime.volumes.set("household.work.chair.home", { "notes.md": "kept" });
+  const daemon = await startDaemon(deps);
+  const api = (method: "DELETE" | "GET", path: string) => callControl<ApiAnswer>(paths.socket, "/api", { method, path });
+  try {
+    await waitFor(() => ["sibling", "chair", "desk"].every((pet) => runtime.containers.has(`household.work.${pet}`)));
+    // In the config: it leaves it, and its VM and disk go.
+    expect((await api("DELETE", "/api/houses/work/pets/chair"))!.status).toBe(200);
+    expect((await config.load()).houses[0]!.pets.map(({ name }) => name)).toEqual(["sibling", "desk"]);
+    expect(runtime.containers.has("household.work.chair")).toBe(false);
+    expect(runtime.disks.has("household.work.chair.test.docker")).toBe(false);
+    expect(runtime.volumes.get("household.work.chair.home")).toEqual({ "notes.md": "kept" });
+    expect(lines.some((line) => line.endsWith("removed household.work.chair and its Docker disk, as asked (its home volume stays)"))).toBe(true);
+    // Kept since it left the config by hand: the same.
+    await config.removePet("work", "desk");
+    await callControl(paths.socket, "/reload");
+    const desk = identityOf(runtime.containers.get("household.work.desk")!);
+    expect((await api("GET", "/api/kept-vms"))!.body).toEqual([{ house: "work", pet: "desk", state: "stopped", vm: desk }]);
+    expect((await api("DELETE", "/api/houses/work/pets/desk"))!.status).toBe(200);
+    expect(runtime.containers.has("household.work.desk")).toBe(false);
+    expect(runtime.disks.has("household.work.desk.test.docker")).toBe(false);
+    expect((await api("GET", "/api/kept-vms"))!.body).toEqual([]);
+    expect((await status(paths.socket))!.kept).toBeUndefined();
+    expect(JSON.parse(deps.records.get("deletions.v1")!)).toEqual([]);
+    // Neither: refused, and nothing changes.
+    expect(await api("DELETE", "/api/houses/work/pets/nobody")).toMatchObject({ status: 404, body: { error: "workspace 'work' has no bot 'nobody'" } });
+    expect([...runtime.containers.keys()]).toEqual(["household.work.sibling"]);
+  } finally { await daemon.stop(); }
+});
+
+test("a deletion survives failures and restarts, phase by phase: its VM, then the disk it proved its own; the bot stays listed and retryable meanwhile", async () => {
+  const { paths, config, runtime, lines, deps, network } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.addPet("work", "chair", { key: "claude" });
+  let daemon = await startDaemon(deps);
+  const intents = () => JSON.parse(deps.records.get("deletions.v1") ?? "[]") as { pet: string; phase: string; failure?: string }[];
+  const api = (method: "DELETE" | "GET", path: string) => callControl<ApiAnswer>(paths.socket, "/api", { method, path });
+  const remove = runtime.removeContainer.bind(runtime);
+  const removeDisk = runtime.removeDisk.bind(runtime);
+  try {
+    await waitFor(() => runtime.containers.has("household.work.sibling") && runtime.containers.has("household.work.chair"));
+    const chair = identityOf(runtime.containers.get("household.work.chair")!);
+    // The VM cannot be removed now: the bot is out of the config, its VM stopped meanwhile, the deletion stays asked.
+    runtime.removeContainer = async (name) => { if (name === "household.work.chair") throw new Error("runtime busy"); return remove(name); };
+    expect(await api("DELETE", "/api/houses/work/pets/chair")).toMatchObject({ status: 200, body: { deleting: ["chair"] } });
+    expect(runtime.containers.get("household.work.chair")?.state).toBe("stopped");
+    expect(intents()).toMatchObject([{ house: "work", pet: "chair", reason: "bot", vm: chair, phase: "removing", failure: "runtime busy" }]);
+    expect((await status(paths.socket))!.kept).toEqual([{ house: "work", pet: "chair", state: "stopped", vm: chair, deletion: { state: "failed", note: "runtime busy" } }]);
+    expect(lines.some((line) => line.includes("bot work/chair: its VM and Docker disk could not be deleted yet (each reload tries again): runtime busy"))).toBe(true);
+    // Removed again: no "unknown bot", it is tried again (and fails again).
+    expect(await api("DELETE", "/api/houses/work/pets/chair")).toMatchObject({ status: 200, body: { deleting: ["chair"] } });
+    expect(intents()).toHaveLength(1);
+    await daemon.stop();
+    // After a restart: its VM goes; its disk cannot yet, and the intent knows its VM is gone.
+    runtime.removeContainer = remove;
+    runtime.removeDisk = async (name) => { if (name === "household.work.chair.test.docker") throw new Error("disk busy"); return removeDisk(name); };
+    daemon = await startDaemon({ ...deps, network: network() });
+    expect(runtime.containers.has("household.work.chair")).toBe(false);
+    expect(runtime.disks.has("household.work.chair.test.docker")).toBe(true);
+    expect(intents()).toMatchObject([{ pet: "chair", phase: "vm-gone", failure: "disk busy" }]);
+    expect((await status(paths.socket))!.kept).toEqual([{ house: "work", pet: "chair", state: "gone", vm: chair, deletion: { state: "failed", note: "disk busy" } }]);
+    await daemon.stop();
+    // After another: its disk goes, and nothing is left to delete.
+    runtime.removeDisk = removeDisk;
+    daemon = await startDaemon({ ...deps, network: network() });
+    expect(runtime.disks.has("household.work.chair.test.docker")).toBe(false);
+    expect(intents()).toEqual([]);
+    expect([...runtime.containers.keys()]).toEqual(["household.work.sibling"]);
+  } finally { await daemon.stop(); }
 });
 
 test("web UI: `house dashboard`'s link signs a browser in; its writes reload like the CLI's; its session survives a restart", async () => {

@@ -1,3 +1,4 @@
+import { Deletions } from "../../src/app/deletions";
 import { expect, test } from "bun:test";
 import { appendFileSync, existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -232,6 +233,7 @@ function routes(petLog?: Parameters<typeof webRoutes>[0]["petLog"]) {
     checks: channelChecks("http://127.0.0.1:1"),
     messengers: messengerSetup("http://127.0.0.1:1"),
     apply: async () => {},
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     petStates: async () => [],
     channelProblem: () => undefined,
     state: () => "running",

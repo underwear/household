@@ -20,8 +20,9 @@ import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
-import { MORE_USAGE, runMore } from "./commands";
-import { subjectLine } from "./status";
+import { api, MORE_USAGE, removalLines, runMore } from "./commands";
+import type { WriteView } from "../app/web-views";
+import { keptLines, subjectLine } from "./status";
 import { connectCodex } from "../app/codex-login";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -41,7 +42,7 @@ const USAGE = `usage:
   house --version                Household's version (and the commit, from a git checkout)
   house onboard                  set up a workspace step by step: a key, a Telegram bot, a bot, scouts and sideworkers
   house start                    run the daemon in the foreground (stops on Ctrl-C or SIGTERM)
-  house status                   daemon state and network subjects
+  house status                   daemon state, network subjects, bots, kept VMs and deletions
   house dashboard [--no-open]    sign in to the web UI: prints a one-time link (60 s) and opens it in the browser
   house reload                   check the config, then apply it to the running daemon
   house update [<tag>]           install the newest release (or that one) where install.sh put Household; restart to run it
@@ -95,7 +96,8 @@ const USAGE = `usage:
                                  model, reasoning effort, mode or harness setting restarts it;
                                  CPUs (1 up to this host's, 2 by default) and memory in GiB (0.5 up to this host's, in
                                  0.125 steps, 1 by default) apply on its next restart
-  house bot rm <workspace> <bot>     remove a bot, also from its channels (its VM goes, its files stay on disk)
+  house bot rm|remove <workspace> <bot>  remove a bot, also from its channels: its VM and Docker disk go, its files stay
+                                 on disk; also deletes a VM kept since its bot was taken out of the config by hand
   house bot attach <workspace> <bot> open the bot's harness session (detach: Ctrl-b d)
   house bot send <workspace> <bot> <text>  queue a message for the bot (delivered when no dialog is open)
   house export [file]            back up the config (keys and tokens in it), the database and the bots' homes into one .tar.gz
@@ -267,6 +269,7 @@ async function status(paths: Paths): Promise<void> {
     console.log(`${subjectLine(subject)}  allow: ${allow}`);
   }
   for (const pet of report.pets) console.log(`bot ${pet.house}/${pet.pet}  ${pet.agent}  ${pet.container}  ${pet.state}`);
+  for (const line of keptLines(report)) console.log(line);
 }
 
 async function main(argv: string[]): Promise<void> {
@@ -493,10 +496,11 @@ async function main(argv: string[]): Promise<void> {
     }
     return notifyDaemon(paths);
   }
-  if (command === "pet" && args[0] === "rm" && args.length === 3) {
-    await config.removePet(args[1]!, args[2]!);
-    console.log(`bot '${args[2]}' removed from workspace '${args[1]}' and its channels; its files stay on disk`);
-    return notifyDaemon(paths);
+  // The daemon's: the bot leaves the config, and its VM and Docker disk are deleted (also one kept since it left by hand).
+  if (command === "pet" && (args[0] === "rm" || args[0] === "remove") && args.length === 3) {
+    const answer = await api<WriteView>(paths, "DELETE", `/api/houses/${encodeURIComponent(args[1]!)}/pets/${encodeURIComponent(args[2]!)}`);
+    for (const line of removalLines(`bot '${args[2]}' removed from workspace '${args[1]}' (its files stay on disk)`, args[1]!, answer)) console.log(line);
+    return;
   }
   if (command === "pet" && args[0] === "send" && args.length >= 4) {
     const [, house, pet, ...words] = args as [string, string, string, ...string[]];

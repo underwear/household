@@ -32,6 +32,8 @@ import type { EnvironmentView } from "../src/app/environment";
 import type { EnvironmentSetupResult } from "../src/infra/environment-setup";
 export type { EnvironmentView };
 import type { VolumesView, VolumeView, HomeView } from "../src/app/web-views";
+import type { KeptVm as KeptVmView } from "../src/app/deletions";
+export type { KeptVmView };
 import type { FolderInfo } from "../src/infra/volume-folders";
 import type { VolumeAccess } from "../src/core/volumes";
 export type { VolumesView, VolumeView, HomeView, FolderInfo, VolumeAccess };
@@ -205,6 +207,10 @@ export const api = {
   houses: () => call<WorkspaceView[]>("GET", "/api/houses"),
   createWorkspace: (name: string) => call<WriteView>("POST", "/api/houses", { name }),
   deleteWorkspace: (name: string) => call<WriteView>("DELETE", housePath(name)),
+  /** Bots' VMs kept, stopped, since the bots left household.yaml by hand, and those being deleted. */
+  keptVms: () => call<KeptVmView[]>("GET", "/api/kept-vms"),
+  /** Deletes the kept VM listed (`vm`), never a bot of the config; refused when it is not that VM any more. */
+  deleteKeptVm: (house: string, pet: string, vm: string, action: "delete" | "retry" | "forget" = "delete") => call<WriteView>("DELETE", `/api/kept-vms/${encodeURIComponent(house)}/${encodeURIComponent(pet)}?vm=${encodeURIComponent(vm)}&action=${action}`),
   // One host at a time, so a tab showing an old list cannot undo what another changed.
   allowHost: (name: string, host: string) => call<WriteView>("POST", `${housePath(name)}/allow`, { host }),
   allowHosts: (name: string, hosts: readonly string[]) => call<WriteView>("POST", `${housePath(name)}/allow/bulk`, { hosts }),

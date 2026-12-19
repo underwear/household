@@ -158,3 +158,16 @@ test("a staged publication changes nothing until it is committed, and a commit t
   expect(new PetTokenRegistry(file).tokenFor(a)).toBe(registry.tokenFor(a));
   expect(readFileSync(file, "utf8")).not.toContain(tokenB);
 });
+
+test("a name asked fresh (its old VM just deleted) gets a new token even with the same placement; the others keep theirs", () => {
+  const registry = new PetTokenRegistry(join(temp(), "pet-tokens.json"));
+  registry.entries([{ ...a, placement: "bot" }, { ...b, placement: "bot" }]);
+  const [oldA, oldB] = [registry.tokenFor(a), registry.tokenFor(b)];
+  registry.entries([{ ...a, placement: "bot", fresh: true }, { ...b, placement: "bot" }]);
+  expect(registry.tokenFor(a)).not.toBe(oldA);
+  expect(registry.tokenFor(b)).toBe(oldB);
+  // Asked fresh only once: the next publication keeps the new one.
+  const newA = registry.tokenFor(a);
+  registry.entries([{ ...a, placement: "bot" }]);
+  expect(registry.tokenFor(a)).toBe(newA);
+});

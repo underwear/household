@@ -3,8 +3,10 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { StatusReport } from "../../src/app/daemon";
-import { petDockerDisk } from "../../src/core/names";
+import { petScopedDisk } from "../../src/core/names";
 import { callControl } from "../../src/infra/control-socket";
+import { vmFindings } from "../../src/app/doctor";
+import { ConfigStore } from "../../src/infra/config-store";
 import { waitFor } from "../helpers";
 import { FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, householdFixture, type HouseholdFixture } from "./household-fixture";
 
@@ -19,7 +21,7 @@ async function owned(f: HouseholdFixture) {
   const google = await f.api("GET", `/api/houses/${FIXTURE.house}/connectors/google`);
   return {
     vm: f.runtime.containers.get(VM)?.state,
-    disk: f.runtime.disks.has(petDockerDisk(FIXTURE.house, FIXTURE.bot)),
+    disk: f.runtime.disks.has(petScopedDisk(FIXTURE.house, FIXTURE.bot, "test")),
     bindings: (google!.body as { connections: { id: string; pets: string[] }[] }).connections.map(({ id, pets }) => ({ id, pets })),
     lastPlace: f.read((store) => store.get(LAST_PLACE)),
     crons: f.read((store) => store.crons.view(FIXTURE.house, FIXTURE.bot).jobs.map(({ name, state }) => ({ name, state }))),
@@ -75,7 +77,6 @@ test.todo("with its harness back, the bot runs again with all of the above");
 test.todo("`house bot attach` opens a sideworker's session: today it reads the config, which has no sideworkers, and says unknown bot");
 // Other ways to lose a dependency.
 test.todo("a disabled bot keeps its connector bindings of every connector across a reload");
-test.todo("a bot removed from household.yaml by hand keeps its VM and Docker disk until its owner deletes it");
 test.todo("a channel of an unknown kind keeps the bot's last place across a restart");
 
 test("an MCP caller the daemon has not placed gets no tools, even through the relay with a valid token", async () => {
@@ -101,6 +102,43 @@ test("an MCP caller the daemon has not placed gets no tools, even through the re
     expect(await calls((body) => f.relay(ghost, body))).toEqual(none);
     // The bot's own token still gets the bot's tools through the same relay.
     expect((await f.relay(f.tokens.tokenFor({ house: FIXTURE.house, pet: FIXTURE.bot }), { method: "tools/list" })).result.tools.length).toBeGreaterThan(0);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("a bot removed from household.yaml by hand keeps its VM and Docker disk, stopped and listed, with no token, until its owner deletes it", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  let daemon = await f.start();
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    const old = f.tokens.tokenFor({ house: FIXTURE.house, pet: FIXTURE.bot });
+    const relay = async (token: string) => (await fetch(`${f.gateway.relayUrl}/mcp`, { method: "POST", headers: { "x-household-token": token, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })).status;
+    expect(await relay(old)).toBe(200);
+    // By hand: no daemon check sees it, a reload finds it gone.
+    f.runtime.calls = [];
+    await new ConfigStore(f.paths.configFile).removePet(FIXTURE.house, FIXTURE.bot);
+    await callControl(f.paths.socket, "/reload");
+    expect(f.runtime.containers.get(VM)?.state).toBe("stopped");
+    expect(f.runtime.disks.has(petScopedDisk(FIXTURE.house, FIXTURE.bot, "test"))).toBe(true);
+    expect(f.runtime.calls.filter((call) => call.startsWith(`rm ${VM}`) || call === `rm disk ${petScopedDisk(FIXTURE.house, FIXTURE.bot, "test")}`)).toEqual([]);
+    // Its token is gone from the gateway: its VM, started again by anyone, reaches nothing.
+    expect(f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot)).toBe(false);
+    expect(await relay(old)).toBe(403);
+    // `house doctor` lists it, with what to do.
+    const status = await callControl<StatusReport>(f.paths.socket, "/status");
+    expect(vmFindings(status!)).toEqual([{ ok: true, warning: true, text: `bot ${FIXTURE.house}/${FIXTURE.bot}: stopped, not in the config: delete it with \`house bot remove ${FIXTURE.house} ${FIXTURE.bot}\` or add it back (its VM and Docker disk are kept until then)` }]);
+    // A restart keeps it as it is.
+    await daemon.stop();
+    daemon = await f.start();
+    expect(f.runtime.containers.get(VM)?.state).toBe("stopped");
+    expect(f.runtime.disks.has(petScopedDisk(FIXTURE.house, FIXTURE.bot, "test"))).toBe(true);
+    // Its owner deletes it: VM and disk go.
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`))!.status).toBe(200);
+    expect(f.runtime.containers.has(VM)).toBe(false);
+    expect(f.runtime.disks.has(petScopedDisk(FIXTURE.house, FIXTURE.bot, "test"))).toBe(false);
+    expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.kept).toBeUndefined();
   } finally {
     await daemon.stop();
   }

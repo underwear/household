@@ -16,6 +16,8 @@ export interface PetCredentials extends PetIdentity {
    * the only proof that keeps a token from before placements. Read by the registry, never published.
    */
   recorded?: string;
+  /** Its token is to be issued anew whatever it had (a name whose old VM was just deleted). Never published. */
+  fresh?: true;
 }
 
 export interface GatewayPolicy {

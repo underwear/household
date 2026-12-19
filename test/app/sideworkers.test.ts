@@ -652,3 +652,76 @@ test("a worker never starts in its parent's working directory, where the parent'
   expect(await spawned(f, parent, { ...task, cwd: "/home/agent/workshop" })).toMatchObject({ cwd: "/home/agent/workshop" });
   f.store.close();
 });
+
+test("a name kept for a VM the owner keeps, or taken by a deletion not carried out yet, is no worker's", async () => {
+  const f = fixture({ reserved: (house, name) => house === "home" && name === "sw-kept" });
+  await expect(f.workers.spawn(parent, { ...task, name: "sw-kept" })).rejects.toThrow("taken by a VM or an agent");
+  expect(f.workers.list("home")).toEqual([]);
+  expect(f.reloads()).toBe(0);
+  await spawned(f, parent, task);
+});
+
+test("a close asks to delete the worker's VM only while its record is the worker's; one whose VM could not go then finishes once a reload deletes it", async () => {
+  let pending = true;
+  const asked: string[] = [];
+  const f = fixture({ discard: (house, name, parentName) => { asked.push(`${house}/${name} of ${parentName}`); }, discarding: () => pending });
+  await spawned(f, parent, task);
+  await expect(f.workers.closeForOwner("home", task.name)).rejects.toThrow("could not be removed yet");
+  expect(asked).toEqual(["home/sw-review of parent"]);
+  expect(f.workers.list("home")).toMatchObject([{ name: task.name, closing: true }]);
+  // A reload deleted it later: the close finishes by itself.
+  pending = false;
+  f.workers.vmDeleted("home", task.name);
+  expect(f.workers.list("home")).toEqual([]);
+  expect(f.logs).toContain("sideworker home/sw-review closed: its VM was deleted on a later reload");
+  // A restart finds a record closing: it asks again.
+  f.store.set("sideworkers.v1", JSON.stringify([{ house: "home", name: "sw-old", parent: "parent", cwd: "/x", createdAt: 1, cpus: 1, memoryMiB: 512, closing: true }]));
+  new Sideworkers(f.deps);
+  expect(asked).toEqual(["home/sw-review of parent", "home/sw-old of parent"]);
+});
+
+test("a name is checked again as the worker is published: one taken meanwhile (a VM, an agent still placed) is refused, nothing reserved", async () => {
+  let checks = 0;
+  const f = fixture({ reserved: async () => ++checks > 1 });
+  await expect(f.workers.spawn(parent, task)).rejects.toThrow("taken by a VM or an agent");
+  expect(checks).toBe(2);
+  expect(f.workers.list("home")).toEqual([]);
+  expect(f.workers.allocations("home")).toEqual([]);
+  expect(f.reloads()).toBe(0);
+});
+
+test("a live worker whose VM a confirmed removal deleted is closed for good: its record goes, its bot is told", async () => {
+  const f = fixture();
+  await spawned(f, parent, task);
+  f.workers.vmDeleted("home", task.name);
+  expect(f.workers.list("home")).toEqual([]);
+  expect(new Sideworkers(f.deps).list("home")).toEqual([]);
+  expect(f.workers.expanded(f.config).houses[0]!.pets.map(({ name }) => name)).toEqual(["parent", "other"]);
+  expect(f.sent.at(-1)).toEqual({ house: "home", pet: "parent", text: expect.stringContaining(`your sideworker ${task.name} was removed by your human: its VM was deleted`) });
+  expect(f.logs).toContain(`sideworker home/${task.name} closed: its VM was deleted (your human removed it)`);
+});
+
+test("the store decides what to retire: a record there that memory does not hold is retired all the same", async () => {
+  const f = fixture();
+  const blind = new Sideworkers(f.deps); // made before the worker: its memory has none
+  await spawned(f, parent, task);
+  blind.vmDeleted("home", task.name);
+  expect(JSON.parse(f.store.get("sideworkers.v1")!)).toEqual([]);
+});
+
+test("a record change that cannot be written leaves memory as it was", async () => {
+  const f = fixture();
+  await spawned(f, parent, task);
+  const set = f.store.set.bind(f.store);
+  f.store.set = (key: string, value: string) => { if (key === "sideworkers.v1") throw new Error("disk full"); set(key, value); };
+  // A prune (its bot gone from the config) that cannot be written: the worker stays, in memory and on disk.
+  const without = { ...f.config, houses: f.config.houses.map((house) => ({ ...house, pets: house.pets.filter((pet) => pet.name !== "parent") })) };
+  expect(() => f.workers.expanded(without)).toThrow("disk full");
+  expect(f.workers.list("home").map(({ name }) => name)).toEqual([task.name]);
+  // Nor a close.
+  await expect(f.workers.closeForOwner("home", task.name)).rejects.toThrow("disk full");
+  expect(f.workers.list("home")).toMatchObject([{ name: task.name }]);
+  expect(f.workers.list("home")[0]!.closing).toBeUndefined();
+  f.store.set = set;
+  expect(JSON.parse(f.store.get("sideworkers.v1")!).map(({ name }: { name: string }) => name)).toEqual([task.name]);
+});

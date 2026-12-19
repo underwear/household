@@ -175,7 +175,7 @@ export class HostNetworkPlane {
     }
     let policy: GatewayPolicy;
     try {
-      const staged = this.options.tokens.stage(keys.pets.map(({ house, pet, placement, recorded }) => ({ house, pet, ...(placement === undefined ? {} : { placement }), ...(recorded === undefined ? {} : { recorded }) })));
+      const staged = this.options.tokens.stage(keys.pets.map(({ house, pet, placement, recorded, fresh }) => ({ house, pet, ...(placement === undefined ? {} : { placement }), ...(recorded === undefined ? {} : { recorded }), ...(fresh ? { fresh } : {}) })));
       policy = {
         rules: structuredClone(subjects), tokens: staged.entries,
         keys: keys.pets.map(({ house, pet, credentials, placement }) => ({ house, pet, credentials: structuredClone(credentials), ...(placement === undefined ? {} : { placement }) })),

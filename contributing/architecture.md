@@ -107,9 +107,37 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   backups. A separate disk holds the VM's Docker data. Shared host folders are mounted at `/volumes/<name>`.
 - **Ownership.** VM names are `household.<house>.<pet>`, global to the machine; VMs are labelled with their
   instance, and an instance refuses to replace a VM that belongs to another.
-- **Deletion.** Reconcile removes a VM and its Docker disk only when its caller lists it as deleted; a VM neither
-  wanted nor listed is left alone. For now a reload lists whatever of its instance it no longer places
-  (`vmsToDelete` in `app/daemon.ts`).
+- **Deletion.** Only `PetPlane.deleteVm` deletes, and only what a persisted intent (`app/deletions.ts`, in the
+  records) identifies: the VM by its lineage label (`household.vm`, new per agent, kept across recreations of the same
+  agent's VM), read again right before it goes and removed only on that condition (`removeContainerIf`, checked gone
+  after; a runtime without it removes nothing). Residual risk, accepted: msb removes by name, so an outside actor
+  removing our VM and another instance creating one of the same name between the inspect and the remove (two
+  back-to-back calls) is not prevented; a VM of other labels found under the name right after is reported, and its
+  disk kept; another VM under the name, or another instance's, is skipped and kept. A disk is gone only when a listing
+  that worked says so; a failed read keeps the intent. Disks: a VM created now mounts a disk named for its instance
+  (`petScopedDisk`, recorded in `household.disk`); a VM made before keeps its legacy disk (so no existing VM changes
+  identity, launch or disk). A legacy disk is removed only in the pass that confirmed and removed the VM mounting it;
+  after a crash it is kept and shown. Each intent records the role of its VM (bot, sideworker, scout: its placement,
+  record or run), apart from what asked for it; what follows a deletion (a helper's record or run ending, a helper
+  never placed again) keys on that role. Phases `asked` → `removing` (written before the VM goes, with its disk) →
+  `vm-gone` → done let a crash resume. The owner's removals run on the reload queue after a fresh inventory read;
+  their intent is proposed inside the config edit with the digests of the text before and after it, marked once
+  Household wrote it, then confirmed. A proposal a crash left is settled by the file's digest: the edit's text and
+  Household's mark, in force; the text before, dropped; anything else, kept for the owner (Retry or Forget), deleting
+  nothing. The edit written but its mark not: kept for the owner, never dropped. A removal waiting for the owner holds
+  its helpers too (their own cleanup records them waiting, with their bot as `parent`): stopped, kept, no token, until
+  the owner's Retry (which confirms them with it) or Forget; a scout run of such a bot is not placed meanwhile, and
+  ends once its VM is deleted. Creating a VM removes nothing (a name taken meanwhile fails that pet); recreating
+  removes only the VM it replaces, on its labels; utilities are removed on their instance label (a runtime that cannot
+  remove on a condition removes nothing). Name-only `removeContainer` is not part of the runtime contract. A reload
+  takes one snapshot of the intents, revokes (publishes without) the tokens of exactly those names, runs exactly those
+  deletions, each done as soon as its VM and disk are gone, then re-expands the helpers (a run it ended, a record it
+  removed, is not placed) and places what is left (`heldForDeletion` holds back names still to delete, and every
+  helper deleted now); a name whose old VM was deleted gets a new token. Sideworker admission (its last checks and its
+  record) runs on the reload queue too. A removal answers what became of each VM and disk (`DeletionOutcome`), or,
+  behind a reload under way, that it waits (202). Reconcile never deletes: a VM of the instance no reload places is
+  stopped and kept (no token), listed by `/status`, doctor and `/api/kept-vms`. Records that cannot be read are kept
+  as they are; unreadable at all, every change is refused.
 - **Resources.** CPU and memory per bot, checked against the machine and the workspace's budget (`core/resources.ts`).
 
 ## Harnesses: the agent adapter contract

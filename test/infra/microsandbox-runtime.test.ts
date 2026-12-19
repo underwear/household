@@ -8,12 +8,17 @@ import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } f
 import { GUEST_TRUST_SETUP } from "../../src/infra/guest-trust";
 import { tempDir } from "../helpers";
 
+/** Removes a VM the test owns outright, by name (`removeContainerIf` with nothing to check). */
+const removeByName = (runtime: { removeContainerIf(name: string, expected: Readonly<Record<string, string>>): Promise<unknown> }, name: string) => runtime.removeContainerIf(name, {});
+
 function setup() {
   const calls: { command: string[]; options: Parameters<MicrosandboxRun>[1] }[] = [];
   const states = new Map<string, string>();
   const labels = new Map<string, Record<string, string>>();
   const jobStates = new Map<string, string>();
   const volumes = new Set<string>();
+  /** msb's listing of volumes (`volume list --quiet`): names, one a line; a test may make it fail. */
+  let listVolumes = (): { ok: boolean; stdout: string; stderr: string; code: number } => ({ ok: true, stdout: [...volumes].join("\n"), stderr: "", code: 0 });
   const job = `job_${"a".repeat(32)}`;
   let digest = "sha256:old";
   let version = "0.7.13";
@@ -49,6 +54,7 @@ function setup() {
     if (args[0] === "volume") {
       const [, action, name] = args as [string, string, string];
       if (action === "inspect") return { ok: volumes.has(name), stdout: "", stderr: "no such volume", code: volumes.has(name) ? 0 : 1 };
+      if (action === "list") return listVolumes();
       if (action === "create") volumes.add(name);
       if (action === "remove") volumes.delete(name);
     }
@@ -61,7 +67,7 @@ function setup() {
   };
   const homesDir = join(tempDir(), "homes");
   const runtime = new MicrosandboxRuntime({ builder, homesDir, proxyPort: 3128, relayPort: 8080, run });
-  return { runtime, homesDir, calls, states, run, labels, jobStates, volumes, job, builder, exports: () => exports, cancelled: () => cancelled, version: (value: string) => { version = value; }, setupStatus: (value: typeof setupStatus) => { setupStatus = value; }, failSetupTransport: () => { setupTransportFailed = true; }, guestDocker: (ready = true) => { guestDocker = true; guestReady = ready; } };
+  return { runtime, homesDir, calls, states, run, labels, jobStates, volumes, job, failVolumeList: (failing: boolean) => { listVolumes = failing ? () => ({ ok: false, stdout: "", stderr: "database is locked", code: 1 }) : () => ({ ok: true, stdout: [...volumes].join("\n"), stderr: "", code: 0 }); }, builder, exports: () => exports, cancelled: () => cancelled, version: (value: string) => { version = value; }, setupStatus: (value: typeof setupStatus) => { setupStatus = value; }, failSetupTransport: () => { setupTransportFailed = true; }, guestDocker: (ready = true) => { guestDocker = true; guestReady = ready; } };
 }
 
 test("VM creation is detached and default-deny, exposing only the two House ports with canonical uid-mapped mounts", async () => {
@@ -134,7 +140,7 @@ test("setup can be repaired and retried without restarting the VM or live agent"
   expect(env.calls.filter(({ command }) => command[1] === "create")).toHaveLength(1);
   expect(env.calls.filter(({ command }) => command.includes("--detach"))).toHaveLength(1);
   expect(env.calls.some(({ command }) => ["stop", "start", "remove"].includes(command[1]!))).toBe(false);
-  await env.runtime.removeContainer("pet");
+  await removeByName(env.runtime, "pet");
   expect(env.runtime.environmentSetupResult("pet")).toBeUndefined();
 });
 
@@ -211,8 +217,8 @@ test("inventory, owner labels, pause/resume and stop/start match persistent VM s
   expect(await env.runtime.isRunning("pet")).toBe(false);
   await env.runtime.startContainer("pet");
   expect(await env.runtime.isRunning("pet")).toBe(true);
-  await env.runtime.removeContainer("pet");
-  await env.runtime.removeContainer("missing");
+  await removeByName(env.runtime, "pet");
+  await removeByName(env.runtime, "missing");
   expect(env.calls.filter(({ command }) => command[1] === "remove")).toHaveLength(1);
 });
 
@@ -380,7 +386,7 @@ test("a Docker disk is created once, outlives the VM, and goes only when asked; 
   const env = setup();
   const disk = { type: "disk" as const, source: "household.work.sibling.docker", target: "/var/lib/docker", size: "10G" };
   await env.runtime.runContainer({ name: "pet", image: "image", mounts: [disk] });
-  await env.runtime.removeContainer("pet");
+  await removeByName(env.runtime, "pet");
   await env.runtime.runContainer({ name: "pet", image: "image", mounts: [disk] });
   expect(env.calls.filter(({ command }) => command[1] === "volume" && command[2] === "create")).toHaveLength(1);
   expect([...env.volumes]).toEqual(["household.work.sibling.docker"]);
@@ -569,4 +575,49 @@ test("an msb answer whose entries or resource label are of another shape fails a
   }
   item = vm({ env: [{ key: "HOME", value: "/home/agent" }], resources: { cpus: 2, memory_mib: 1024 } });
   expect(await runtime.container(name)).toEqual({ name, state: "stopped", labels: { "household.owner": "me" } });
+});
+
+test("a disk counts as gone only when a listing that worked says so, and once removed it is checked gone", async () => {
+  const env = setup();
+  env.volumes.add("household.work.sibling.w1.docker");
+  // The listing cannot be read: a failure, never "no such disk"; nothing is removed.
+  env.failVolumeList(true);
+  await expect(env.runtime.removeDisk("household.work.sibling.w1.docker")).rejects.toThrow("microsandbox volume failed");
+  expect(env.volumes.has("household.work.sibling.w1.docker")).toBe(true);
+  env.failVolumeList(false);
+  const removeCalls = () => env.calls.filter(({ command }) => command[1] === "volume" && command[2] === "remove").length;
+  await env.runtime.removeDisk("household.work.sibling.w1.docker");
+  expect(env.volumes.has("household.work.sibling.w1.docker")).toBe(false);
+  expect(removeCalls()).toBe(1);
+  // Listed absent: nothing to do.
+  await env.runtime.removeDisk("household.work.sibling.w1.docker");
+  expect(removeCalls()).toBe(1);
+});
+
+test("a VM is removed on a condition: only the one with the labels expected, and only said removed once it is gone", async () => {
+  const env = setup();
+  await env.runtime.runContainer({ name: "household.work.sibling", image: "image", labels: { "household.owner": "test-owner", "household.vm": "v1" } });
+  env.labels.set("household.work.sibling", { "household.owner": "test-owner", "household.vm": "v1" });
+  expect(await env.runtime.removeContainerIf("household.work.sibling", { "household.vm": "v2" })).toBe("mismatch");
+  expect(env.states.has("household.work.sibling")).toBe(true);
+  expect(await env.runtime.removeContainerIf("household.work.sibling", { "household.owner": "test-owner", "household.vm": "v1" })).toBe("removed");
+  expect(env.states.has("household.work.sibling")).toBe(false);
+  expect(await env.runtime.removeContainerIf("household.work.sibling", { "household.vm": "v1" })).toBe("absent");
+});
+
+test("a VM of other labels under the name right after the conditional removal is reported, never taken for ours", async () => {
+  const env = setup();
+  await env.runtime.runContainer({ name: "household.work.sibling", image: "image" });
+  env.labels.set("household.work.sibling", { "household.owner": "test-owner", "household.vm": "v1" });
+  // Between the remove and the check after it, another instance makes a VM of the same name.
+  const runtime = new MicrosandboxRuntime({ builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+    const result = await env.run(command, options);
+    if (command[1] === "remove") { env.states.set("household.work.sibling", "Running"); env.labels.set("household.work.sibling", { "household.owner": "someone-else" }); }
+    return result;
+  } });
+  expect(await runtime.removeContainerIf("household.work.sibling", { "household.owner": "test-owner", "household.vm": "v1" })).toBe("replaced");
+  // The check is the inspect right before the remove.
+  const commands = env.calls.map(({ command }) => command.slice(1).join(" "));
+  const removeAt = commands.indexOf("remove --force household.work.sibling");
+  expect(commands[removeAt - 1]).toBe("inspect household.work.sibling --format json");
 });
