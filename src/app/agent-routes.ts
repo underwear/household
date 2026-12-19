@@ -5,7 +5,7 @@ import { cronTools } from "./cron-tools";
 import type { Choices } from "../core/channel";
 import { renderHistory } from "../core/history";
 import { ENVIRONMENT_GET_TOOL, ENVIRONMENT_UPDATE_TOOL, ENVIRONMENT_SETUP_TOOL, HISTORY_TOOL, MCP_SERVER, NETWORK_LIST_TOOL, NETWORK_REQUEST_TOOL, REACT_TOOL, REPLY_TOOL } from "../core/instructions";
-import type { PetIdentity } from "../infra/agent-api";
+import type { PetIdentity, RelayedPet } from "../infra/agent-api";
 import { mcpHandler, type McpFailure, type McpTool } from "../infra/mcp-server";
 import { BUTTONS, type Chat } from "./chat";
 import type { Delivery } from "./delivery";
@@ -14,7 +14,7 @@ import { requestPort, type NetworkRequests } from "./network-requests";
 import type { PetEnvironment } from "./environment";
 import { ENVIRONMENT_SETUP_MAX_BYTES, environmentSetupProblem } from "../core/environment";
 import { HouseholdError } from "../core/errors";
-import { mayUseTool, PROFILES } from "../core/agent-profile";
+import { mayUseTool, type AgentProfile } from "../core/agent-profile";
 import type { FailureLog } from "./bot-errors";
 
 const isLabels = (value: unknown): value is string[] => Array.isArray(value) && value.every((label) => typeof label === "string");
@@ -158,10 +158,12 @@ export function toolFailureLog(failures: FailureLog) {
 
 /**
  * What the agent API answers, per path: hook events at /events, Household's MCP server (tools `reply`, `react`, `history`) at /mcp.
- * A caller `isHelper` names (a sideworker or a scout) gets no tool a helper's profile leaves out (`BOT_ONLY_TOOLS`);
- * `guard.allow` narrows any caller's further.
+ * What a caller may use is its profile's (`profileOfCaller`, the agents Household has placed, asked once per request
+ * with the placement and generation of the caller's token, when the request is dispatched: after its body is read, so
+ * a token revoked meanwhile counts as revoked), decided before each tool's own conditions, which can only narrow it: a
+ * caller with no profile gets no tool, listed or called by name. Tools get the caller's identity alone.
  */
-export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], isHelper: (identity: PetIdentity) => boolean = () => false, guard?: { allow(caller: PetIdentity, tool: string): boolean; redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void) {
+export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, profileOfCaller: (caller: RelayedPet) => AgentProfile | undefined, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void) {
   const tools = [replyTool(chat), reactTool(chat), historyTool(history), ...extraTools];
   if (chat.channelTools && chat.channelTool) {
     tools.push({
@@ -262,12 +264,29 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       catch { throw new HouseholdError("Your environment scripts could not be saved. Check their size and retry."); }
     },
   });
-  const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(tool => ({ ...tool, available: caller => (!isHelper(caller) || mayUseTool(PROFILES.sideworker, tool.name)) && (!tool.available || tool.available(caller)) && (!guard || guard.allow(caller, tool.name)), call: async (caller,args,signal)=>{const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);return result;} })), failed);
-  return async (pet: PetIdentity, request: Request): Promise<Response> => {
+  // Each request's caller, as the relay vouched for it, and the profile it was given: asked once, at the first tool
+  // check, which comes after the request's body has been read and parsed. A caller not in it has none.
+  const relayed = new WeakMap<PetIdentity, RelayedPet>();
+  const profiles = new WeakMap<PetIdentity, AgentProfile | null>();
+  const profileFor = (caller: PetIdentity): AgentProfile | undefined => {
+    if (!profiles.has(caller)) { const vouched = relayed.get(caller); profiles.set(caller, (vouched && profileOfCaller(vouched)) ?? null); }
+    return profiles.get(caller) ?? undefined;
+  };
+  const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(tool => ({ ...tool, available: caller => { const profile = profileFor(caller); return profile !== undefined && mayUseTool(profile, tool.name) && (!tool.available || tool.available(caller)); }, call: async (caller,args,signal)=>{const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);return result;} })), failed);
+  return async (pet: RelayedPet, request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
-    if (pathname === "/mcp") return mcp(pet, request);
+    if (pathname === "/mcp") {
+      const caller: PetIdentity = { house: pet.house, pet: pet.pet };
+      relayed.set(caller, pet);
+      return mcp(caller, request);
+    }
+    // Hook events report what the caller's own session did, into the mailbox Delivery holds under its name; they reach
+    // no tool. Delivery has mailboxes only for placed bots and helpers and answers any other name {} without acting,
+    // and a caller whose token is not the one published for that placement now (an old VM's, a revoked one, checked
+    // once the payload is read) gets the same answer here, so it never speaks for the agent placed under that name.
     if (pathname === "/events" && request.method === "POST") {
       const payload = await request.json().catch(() => undefined);
+      if (!profileOfCaller(pet)) return Response.json({});
       // The answer may wait for the person; the signal aborts when the agent stops waiting.
       return Response.json(await delivery.onPayload(pet.house, pet.pet, payload, request.signal));
     }

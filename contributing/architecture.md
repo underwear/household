@@ -240,10 +240,24 @@ Household serves one minimal MCP server (`infra/mcp-server.ts`: streamable HTTP,
 agent API. A tool is an `McpTool<PetIdentity>`: name, description, JSON Schema with `additionalProperties: false`,
 `call(caller, args, signal)`, and optional `available(caller)` to hide it from some callers. Tools come from the
 `app/*-tools.ts` modules and `app/agent-routes.ts`, and are assembled in `daemon.ts`. Which tools each kind of agent
-gets is its profile's (`core/agent-profile.ts`): a bot all of them, a sideworker all but `BOT_ONLY_TOOLS`, a scout only
-`SCOUT_TOOLS`. A new tool only a bot should have goes into `BOT_ONLY_TOOLS`. The profile also says, per role, whose
-network rules, connectors, memory and host folders an agent uses; check it with `profileOf(pet)` instead of testing
-`pet.sideworker` or `pet.scout`.
+gets is its profile's (`core/agent-profile.ts`): a bot all but `SCOUT_ONLY_TOOLS`, a sideworker all but those and
+`BOT_ONLY_TOOLS`, a scout only `SCOUT_TOOLS`, a sign-in VM none. A new tool only a bot should have goes into
+`BOT_ONLY_TOOLS`; a tool's own `available` says only what else it needs (a feature, a binding), never a role. The
+caller's profile comes from one place, the `AgentDirectory` of the agents Household placed, built in `applyNetwork`
+from the same list the gateway's tokens are published from; `agentRoutes` asks it once per request, before any tool's
+`available`, and a caller it does not know gets no tool, listed or called by name. A relay token is issued for one
+placement of a name (its role and a helper's parent, `placementOf`): the registry issues a new one when the name is
+placed otherwise (or twice at once: `AMBIGUOUS_PLACEMENT`) and drops it when the name is placed no more, and keeps a
+token from before placements only when the VM's `household.placement` label proves it. The relay passes the token's
+placement and generation (its published digest) on; the directory, built with the tokens as published, answers only
+a caller showing the token published for that placement now, checked when the request is dispatched (after its body),
+so an old VM a failed replacement left running, or a request accepted under a token revoked since, gets nothing. The
+registry takes a publication's tokens only once its secret files are written. Two agents are never placed under one
+name: a new bot may not take a running helper's (`addPet`), and one configured by hand under a helper's name is held
+back (the reload says so) until the helper's record is gone. A helper's parent is read from the placement
+(`memoryOwnerIn`, `connectorOwner`), never from the helper services' records. The profile also says, per role, whose network rules,
+connectors, memory and host folders an agent uses; check it with `profileOf(pet)` instead of testing `pet.sideworker`
+or `pet.scout`.
 
 Rules for every tool:
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import net from "node:net";
 import { HostNetworkPlane, type Meter } from "../../src/app/host-network-plane";
@@ -152,10 +152,60 @@ test("published host policies are snapshots; a failed credential publication clo
     env.keys.pets[0]!.credentials.length = 0;
     expect((await env.call()).status).toBe(200);
     const before = env.seen.length;
-    env.tokens.entries = () => { throw new Error("registry write failed"); };
+    env.tokens.stage = () => { throw new Error("registry write failed"); };
     await expect(env.reconcile()).rejects.toThrow("registry write failed");
     expect((await env.call()).status).toBe(403);
     expect(env.seen).toHaveLength(before);
+  } finally { await env.stop(); }
+});
+
+test("a publication that fails once the registry is prepared leaves the registry's tokens as the published policy has them", async () => {
+  const env = await setup();
+  try {
+    const before = env.plane.policy.tokens;
+    const sibling = { house: "work", pet: "sibling" }, chair = { house: "work", pet: "chair" };
+    // The next publication would drop chair and issue sibling's token anew for a placement; a secret file of it cannot
+    // be written (its temporary name is a folder), after the registry has prepared all that.
+    const blocked = join(env.options.gatewaySecretsDir, ".key.one.tmp");
+    mkdirSync(blocked);
+    const next = { pets: [{ ...env.keys.pets[0]!, placement: "bot" }], secrets: { "key.one": "first-secret" } };
+    await expect(env.reconcile([env.spec], next)).rejects.toThrow();
+    expect([env.tokens.tokenFor(sibling), env.tokens.tokenFor(chair)]).toEqual([env.sibling, env.chair]);
+    expect(env.plane.policy.tokens).toEqual(before);
+    expect(env.plane.policy.tokens.map((entry) => entry.placement)).toEqual([undefined, undefined]);
+    // Written once the folder is gone: now both happen.
+    rmSync(blocked, { recursive: true });
+    const published = await env.reconcile([env.spec], next);
+    expect(published.tokens).toEqual([{ ...sibling, placement: "bot", sha256: expect.any(String) }]);
+    expect(env.tokens.tokenFor(sibling)).not.toBe(env.sibling);
+    expect(env.tokens.tokenFor(chair)).not.toBe(env.chair);
+  } finally { await env.stop(); }
+});
+
+test("a publication that fails once swapped in (an open tunnel cannot be judged again, the registry cannot be written) rolls back, the registry untouched", async () => {
+  const env = await setup();
+  try {
+    const sibling = { house: "work", pet: "sibling" }, chair = { house: "work", pet: "chair" };
+    const stream = (await env.call(env.sibling, "/stream")).body!.getReader();
+    await stream.read(); // sibling's tunnel is open: the next publication judges it again
+    const before = env.plane.policy.tokens;
+    const next = { pets: [env.keys.pets[0]!], secrets: { "key.one": "first-secret" } }; // chair would lose its token
+    const plane = env.plane as unknown as { enforce?: () => void };
+    plane.enforce = () => { throw new Error("tunnel check failed"); };
+    await expect(env.reconcile([env.spec], next)).rejects.toThrow("tunnel check failed");
+    delete plane.enforce;
+    expect(env.plane.policy.tokens).toEqual(before);
+    expect([env.tokens.tokenFor(sibling), env.tokens.tokenFor(chair)]).toEqual([env.sibling, env.chair]);
+    const stage = env.tokens.stage.bind(env.tokens);
+    env.tokens.stage = (wanted) => ({ ...stage(wanted), commit: () => { throw new Error("registry write failed"); } });
+    await expect(env.reconcile([env.spec], next)).rejects.toThrow("registry write failed");
+    env.tokens.stage = stage;
+    expect(env.plane.policy.tokens).toEqual(before);
+    expect(env.tokens.tokenFor(chair)).toBe(env.chair);
+    // Nothing failing: chair's token goes, in the registry and the policy together.
+    await env.reconcile([env.spec], next);
+    expect(env.plane.policy.tokens.map((entry) => entry.pet)).toEqual(["sibling"]);
+    expect(env.tokens.tokenFor(chair)).not.toBe(env.chair);
   } finally { await env.stop(); }
 });
 
@@ -184,10 +234,10 @@ test("a TLS-host publication failure retries with the desired certificate, even 
   try {
     const extra = { host: "api.example.org", port: 443 };
     const desired = [{ ...env.spec, policy: { kind: "allowlist" as const, allow: [...env.spec.policy.allow, extra] }, intercept: [...env.spec.intercept, extra] }];
-    const entries = env.tokens.entries.bind(env.tokens);
-    env.tokens.entries = () => { throw new Error("publication failed"); };
+    const stage = env.tokens.stage.bind(env.tokens);
+    env.tokens.stage = () => { throw new Error("publication failed"); };
     await expect(env.reconcile(desired)).rejects.toThrow("publication failed");
-    env.tokens.entries = entries;
+    env.tokens.stage = stage;
     await env.reconcile(desired);
     // A valid TLS handshake reaches the interceptor's no-key guard. No request goes to the real domain.
     const response = await fetch("https://api.example.org/", { proxy: env.proxy(env.sibling), tls: { ca: env.ca }, keepalive: false });

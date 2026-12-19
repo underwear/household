@@ -77,6 +77,7 @@ test("missing pets are started: own image, labels, limits, home volume, CA, prox
     { house: "work", pet: "chair", ready: true },
   ]);
   expect(runtime.calls.filter((call) => call.startsWith("build"))).toEqual(["build household-agent-fake-agent"]);
+  expect(runtime.specs[0]!.labels!["household.placement"]).toBe(`bot@${runtime.specs[0]!.labels!["household.launch"]}`);
   expect(runtime.specs[0]).toEqual({
     name: "household.work.sibling",
     image: "household-agent-fake-agent",
@@ -96,6 +97,8 @@ test("missing pets are started: own image, labels, limits, home volume, CA, prox
     labels: {
       "household.owner": "me", "household.house": "work", "household.pet": "sibling",
       "household.identity": expect.stringMatching(/^[0-9a-f]{16}$/), "household.launch": expect.stringMatching(/^[0-9a-f]{16}$/), "household.env": expect.stringMatching(/^[0-9a-f]{16}$/),
+      // The placement it is launched for, with that launch: what proves a token from before placements on an upgrade.
+      "household.placement": expect.stringMatching(/^bot@[0-9a-f]{16}$/),
     },
     mounts: [
       { type: "volume", source: "household.work.sibling.home", target: "/home/fake" },
@@ -879,4 +882,18 @@ test("a log that cannot be written stops no VM and hides no instruction move", a
   expect((await plane.reconcile([pet])).started).toHaveLength(1);
   expect(runtime.specs).toHaveLength(1);
   expect(moved).toEqual(["work/CLAUDE.md"]);
+});
+
+test("a VM's recorded placement counts only with the launch it was written with, from the VMs as last listed", async () => {
+  const runtime = new FakeRuntime();
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT);
+  const vm = (pet: string, labels: Record<string, string>) => runtime.containers.set(`household.work.${pet}`, { state: "running", labels: { "household.owner": "me", "household.house": "work", "household.pet": pet, "household.launch": "aaaa", ...labels } });
+  vm("sibling", { "household.placement": "bot@aaaa" });
+  vm("sw-one", { "household.placement": "sideworker/sibling@aaaa" });
+  vm("stale", { "household.placement": "sideworker/sibling@bbbb" }); // relaunched since by a Household that left the label
+  vm("bare", {});
+  expect(plane.recordedPlacement("work", "sibling")).toBeUndefined(); // not listed yet
+  await plane.refreshResources();
+  expect(["sibling", "sw-one", "stale", "bare", "ghost"].map((pet) => plane.recordedPlacement("work", pet))).toEqual(["bot", "sideworker/sibling", undefined, undefined, undefined]);
+  expect(plane.recordedPlacement("home", "sibling")).toBeUndefined();
 });

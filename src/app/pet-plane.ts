@@ -1,4 +1,4 @@
-import { roleOf } from "../core/agent-profile";
+import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { AGENT_TOOL_ENV } from "../core/install-env";
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { petResources, type ResourceAllocation } from "../core/resources";
@@ -18,7 +18,15 @@ import { petContainer, petDockerDisk, petVolume } from "../core/names";
 
 export const agentImage = (agent: AgentAdapter) => `household-agent-${agent.name}`;
 
-const LABEL = { owner: "household.owner", house: "household.house", pet: "household.pet", identity: "household.identity", launch: "household.launch", env: "household.env", volumes: "household.volumes" };
+/**
+ * `placement`: the placement (`placementOf`) the VM was launched for, with the launch it was written with
+ * (`<placement>@<launch>`), so it proves nothing once another launch (an older Household's) has replaced that one.
+ */
+const LABEL = { owner: "household.owner", house: "household.house", pet: "household.pet", identity: "household.identity", launch: "household.launch", env: "household.env", volumes: "household.volumes", placement: "household.placement" };
+/** The placement label of a VM launched as `placed` with launch `launch`. */
+const placementLabel = (placed: PlacedPet, launch: string) => ({ [LABEL.placement]: `${placementOf(profileOf(placed))}@${launch}` });
+/** A VM spec's placement label, written wherever its launch label is. */
+const placementOfVm = (vm: { spec: { labels?: Record<string, string> } }) => vm.spec.labels?.[LABEL.placement] === undefined ? {} : { [LABEL.placement]: vm.spec.labels[LABEL.placement]! };
 /** Labels Household's own throwaway VMs (`runUtility`), by instance: never `LABEL.owner`, whose strays reconcile removes. */
 const UTILITY_LABEL = "household.utility";
 /** Runtime states of a pet that lives: a paused one (an export reading its home) is not recreated. */
@@ -130,6 +138,16 @@ export class PetPlane {
   private resident: ContainerInfo[] = [];
   /** Refresh before admission starts and after lifecycle changes; failures keep the previous reservation. */
   async refreshResources(): Promise<void> { this.resident = await this.runtime.listContainers(this.mine); }
+  /**
+   * The placement `house`/`pet`'s VM was last launched for, as its labels record it when the VMs were last listed
+   * (`refreshResources`, at the daemon's start): metadata Household writes and the VM cannot. Undefined when its VM has
+   * none, or one written with another launch than its current one.
+   */
+  recordedPlacement(house: string, pet: string): string | undefined {
+    const labels = this.resident.find(vm => vm.labels[LABEL.house] === house && vm.labels[LABEL.pet] === pet)?.labels;
+    const match = /^(.+)@([^@]+)$/.exec(labels?.[LABEL.placement] ?? "");
+    return match && match[2] === labels?.[LABEL.launch] ? match[1] : undefined;
+  }
   resourceAllocations(house: string): ResourceAllocation[] {
     return this.resident.filter(vm => vm.labels[LABEL.house] === house && vm.resources).map(vm => ({ name: vm.labels[LABEL.pet]!, kind: "pet", ...vm.resources!, resident: { ...vm.resources! }, state: "resident" }));
   }
@@ -268,7 +286,7 @@ export class PetPlane {
       // does not read as a change of its launch. Its env label is the environment it really runs with (its old launch
       // label hashed all of it): a secret saved before the upgrade still comes with its next start.
       if (change === "adopt" && current!.labels[LABEL.env] === undefined && this.runtime.label)
-        await this.progress.run("labelling VM", () => this.runtime.label!(name, { [LABEL.launch]: vm.launch, [LABEL.env]: current!.labels[LABEL.launch]! }), placed);
+        await this.progress.run("labelling VM", () => this.runtime.label!(name, { [LABEL.launch]: vm.launch, [LABEL.env]: current!.labels[LABEL.launch]!, ...placementOfVm(vm) }), placed);
       await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
       if (change === "adopt") { moved?.(); continue; }
       if (!this.runtime.startContainer) throw new Error("runtime does not support starting a bot VM");
@@ -290,7 +308,7 @@ export class PetPlane {
   private async applyLaunch(name: string, current: ContainerInfo, vm: PetVm): Promise<void> {
     if (current.labels[LABEL.launch] === vm.launch && current.labels[LABEL.env] === vm.env) return;
     if (!this.runtime.configureLaunch) throw new Error("runtime does not support changing a bot VM's launch configuration");
-    await this.runtime.configureLaunch(name, { env: vm.spec.env ?? {}, labels: { [LABEL.launch]: vm.launch, [LABEL.env]: vm.env } });
+    await this.runtime.configureLaunch(name, { env: vm.spec.env ?? {}, labels: { [LABEL.launch]: vm.launch, [LABEL.env]: vm.env, ...placementOfVm(vm) } });
   }
 
   /** Restarts the same owned VM, on its current launch configuration; never creates/removes it or discards its disks. */
@@ -552,7 +570,7 @@ export class PetPlane {
     const whole = hash(env);
     const { cpus, memoryMiB } = petResources(placed);
     const spec: ContainerSpec = {
-      name, image: image.ref, env, labels: { ...labels, [LABEL.identity]: identity, [LABEL.launch]: launch, [LABEL.env]: whole, ...(mountedVolumes(mounts) ? { [LABEL.volumes]: mountedVolumes(mounts) } : {}) }, mounts,
+      name, image: image.ref, env, labels: { ...labels, [LABEL.identity]: identity, [LABEL.launch]: launch, [LABEL.env]: whole, ...placementLabel(placed, launch), ...(mountedVolumes(mounts) ? { [LABEL.volumes]: mountedVolumes(mounts) } : {}) }, mounts,
       cpus, limits: { ...PET_LIMITS, memory: `${memoryMiB}M` },
       ...(placed.environment?.onStart === undefined ? {} : { environmentOnStart: placed.environment.onStart }),
       ...(placed.scout?.setup !== undefined ? { environmentSetup: placed.scout.setup } : placed.environment?.setup === undefined ? {} : { environmentSetup: placed.environment.setup }),

@@ -8,8 +8,8 @@ import { sideworkerTaskRef, Sideworkers, SIDEWORKER_IDLE_MS, sideworkerTools, ty
 import type { Household } from "../../src/core/household";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { PetMemory } from "../../src/app/memory";
-import { mcpHandler } from "../../src/infra/mcp-server";
 import { HouseholdError } from "../../src/core/errors";
+import { memoryOwnerIn, PROFILES } from "../../src/core/agent-profile";
 
 function fixture(overrides: Partial<SideworkerDeps> = {}) {
   const store = new SqliteStore(":memory:");
@@ -44,6 +44,35 @@ test("workers preserve parent launch settings, share channels without changing d
   expect(f.config.houses[0]!.pets).toHaveLength(2);
   expect(new Sideworkers(f.deps).list("home")).toEqual([{ ...worker, starting: undefined }]); // up: no longer starting
   expect(f.workers.expanded(f.config).houses[0]!.pets[2]!.memoryMiB).toBe(2048);
+  f.store.close();
+});
+
+test("spawning takes no bot's name; a bot configured under a worker's name meanwhile is placed by a reload once the worker's record is gone", async () => {
+  const f = fixture();
+  f.config.houses[0]!.pets.push({ name: "sw-taken" });
+  await expect(f.workers.spawn(parent, { ...task, name: "sw-taken" })).rejects.toThrow("in use");
+  f.config.houses[0]!.pets.pop();
+  await spawned(f, parent, task);
+  // A close with no bot under its name reloads once (to remove its VM).
+  let before = f.reloads();
+  await f.workers.close(parent, task.name);
+  expect(f.reloads() - before).toBe(1);
+  // One with a bot configured under its name meanwhile (by hand): once its record is gone, another reload places the bot.
+  await spawned(f, parent, task);
+  f.config.houses[0]!.pets.push({ name: task.name });
+  before = f.reloads();
+  await f.workers.close(parent, task.name);
+  expect(f.reloads() - before).toBe(2);
+  expect(f.workers.list("home")).toEqual([]);
+  // That reload fails: the daemon logs its error, redacted; here only that the bot waits, never the raw error.
+  f.config.houses[0]!.pets.pop();
+  await spawned(f, parent, task);
+  f.config.houses[0]!.pets.push({ name: task.name });
+  let calls = 0;
+  f.deps.reload = async () => { if (++calls === 2) throw new Error("reload failed at /Users/someone/private"); };
+  await f.workers.close(parent, task.name);
+  expect(f.logs.at(-1)).toBe(`bot home/${task.name}: not started after its name was freed (see the reload's error); the next reload starts it`);
+  expect(f.logs.join("\n")).not.toContain("/Users/someone");
   f.store.close();
 });
 
@@ -100,7 +129,9 @@ test("idle reminder repeats every thirty minutes, resets on activity, survives r
 
 test("worker memory is the parent's versioned memory; other pet and house remain isolated", async () => {
   const f = fixture(); await spawned(f, parent, task);
-  const memory = new PetMemory(f.store.memory, () => true, (house, pet) => f.workers.memoryOwner(house, pet));
+  // Whose memory each uses, as the daemon has it: from the placement (a sideworker's, its parent's).
+  const placedPets = f.workers.expanded(f.config).houses.flatMap(house => house.pets.map(pet => ({ ...pet, house: house.name, pet: pet.name })));
+  const memory = new PetMemory(f.store.memory, () => true, (house, pet) => memoryOwnerIn(placedPets, house, pet));
   memory.write("home", "parent", { key: "core", value: "shared", revision: 0 }, "pet");
   expect(memory.get("home", "sw-review", "core").value).toBe("shared");
   memory.write("home", "sw-review", { key: "core", value: "worker updated", revision: 1 }, "pet");
@@ -113,11 +144,14 @@ test("worker memory is the parent's versioned memory; other pet and house remain
 
 test("worker-only MCP visibility also prevents direct calls of hidden tools", async () => {
   const f = fixture(); await spawned(f, parent, task);
-  const handler = mcpHandler({ name: "test", version: "1" }, sideworkerTools(f.workers));
+  const { agentRoutes } = await import("../../src/app/agent-routes");
+  // As the daemon serves them: what a caller may use is its profile's, here a sideworker's for sw-review.
+  const handler = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) },
+    caller => caller.pet === "sw-review" ? PROFILES.sideworker : PROFILES.bot, undefined, undefined, undefined, undefined, sideworkerTools(f.workers));
   const rpc = async (pet: string, method: string, params?: unknown) => (await handler({ house: "home", pet }, new Request("http://test/mcp", { method: "POST", body: JSON.stringify({ id: 1, method, params }) }))).json() as any;
-  const listed = await rpc("sw-review", "tools/list");
-  expect(listed.result.tools.map((tool: any) => tool.name)).toEqual(["workspace_resources", "sideworkers"]);
-  expect((await rpc("parent", "tools/list")).result.tools).toHaveLength(5);
+  const names = async (pet: string) => (await rpc(pet, "tools/list")).result.tools.map((tool: any) => tool.name).filter((name: string) => !["reply", "react", "history"].includes(name));
+  expect(await names("sw-review")).toEqual(["workspace_resources", "sideworkers"]);
+  expect(await names("parent")).toHaveLength(5);
   expect((await rpc("sw-review", "tools/call", { name: "sideworker_spawn", arguments: task })).error.code).toBe(-32602);
   f.store.close();
 });
@@ -208,7 +242,7 @@ test("sideworker route hides and refuses all cron CRUD even when called by name"
   const { Crons } = await import("../../src/app/crons");
   const store = new SqliteStore(":memory:");
   const crons = new Crons(store.crons, { acceptScheduled: () => {} }, () => true, () => {});
-  const routes = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }, undefined, undefined, crons, undefined, [], caller => caller.pet === "sw-test");
+  const routes = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }, caller => caller.pet === "sw-test" ? PROFILES.sideworker : PROFILES.bot, undefined, undefined, crons);
   const rpc = async (pet: string, method: string, params?: unknown) => (await routes({ house: "home", pet }, new Request("http://test/mcp", { method: "POST", body: JSON.stringify({ id: 1, method, params }) }))).json() as any;
   const parentList = (await rpc("parent", "tools/list")).result.tools.map((tool: any) => tool.name);
   const workerList = (await rpc("sw-test", "tools/list")).result.tools.map((tool: any) => tool.name);

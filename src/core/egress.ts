@@ -14,8 +14,21 @@ export interface PetIdentity {
 
 /** Pet-visible capability, used only between a pet and Household's gateway. */
 export const PET_TOKEN_HEADER = "x-household-token";
+/**
+ * A pet as its token names it: who, the placement the token was issued for (the app's role and parent of the agent,
+ * opaque here) if it was issued for one, and which issue of its token it showed (`generation`: the token's published
+ * digest, never the token). The relay passes placement and generation on; the agent API's authorization compares them
+ * with the agent placed under that name now and the token published for it now, when it dispatches the request.
+ */
+export interface TokenHolder extends PetIdentity { placement?: string; generation?: string }
+
+/**
+ * The placement of a token issued while its name was wanted under two placements at once: no agent has it, so the
+ * token is issued anew once the name has one placement again.
+ */
+export const AMBIGUOUS_PLACEMENT = "ambiguous";
 /** Policy stores only a digest; the persistent registry owns the raw capability. */
-export interface PetTokenIdentity extends PetIdentity { sha256: string }
+export interface PetTokenIdentity extends PetIdentity { placement?: string; sha256: string }
 
 /** What a caller of the gateway shows: where it comes from, and its request's headers (lower-case names). */
 export interface Caller {
@@ -27,7 +40,7 @@ export interface Caller {
  * The one identity seam: which pet a caller is (today by source address; R1 by a House token in a header), or
  * undefined for none. The proxy asks it once per CONNECT, the relay once per request; nothing else looks.
  */
-export type Identify = (caller: Caller) => PetIdentity | undefined;
+export type Identify = (caller: Caller) => TokenHolder | undefined;
 
 /**
  * On requests to `target`, the gateway removes every header of `strip` (all the host's credential headers, the

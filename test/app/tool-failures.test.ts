@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { agentRoutes, toolFailureLog } from "../../src/app/agent-routes";
+import { PROFILES } from "../../src/core/agent-profile";
 import { failureLog } from "../../src/app/bot-errors";
 import { HouseMessages, houseMessageTools } from "../../src/app/house-messages";
 import { PetMemory } from "../../src/app/memory";
@@ -18,7 +19,7 @@ function routes(tools: McpTool<PetIdentity>[], secrets: string[] = [], scoutSecr
     { onPayload: async () => ({}) },
     { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) },
     { find: async () => ({ messages: [], more: false }) },
-    undefined, undefined, undefined, undefined, tools, undefined, undefined,
+    () => PROFILES.bot, undefined, undefined, undefined, undefined, tools, undefined,
     toolFailureLog(failureLog((text) => logged.push(text), (_house, pet) => pet === "sibling" ? [...secrets, ...scoutSecrets] : secrets)),
   );
   const call = async (name: string, args: object = {}) => {

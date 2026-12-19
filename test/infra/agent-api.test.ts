@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
-import { serveAgentApi, type PetIdentity } from "../../src/infra/agent-api";
+import { serveAgentApi, type RelayedPet } from "../../src/infra/agent-api";
 
-const received: { pet: PetIdentity; path: string; body: string }[] = [];
+const received: { pet: RelayedPet; path: string; body: string }[] = [];
 const api = serveAgentApi({
   port: 0,
   secret: "s3cret",
@@ -27,4 +27,10 @@ test("the handler gets the pet and the request, whatever the path, and its respo
   const response = await post("/mcp", { ...identity, "x-household-secret": "s3cret" }, "{}");
   expect(await response.json()).toEqual({ answer: 42 });
   expect(received).toEqual([{ pet: { house: "work", pet: "sibling" }, path: "/mcp", body: "{}" }]);
+});
+
+test("the placement the relay vouches for goes to the handler with the pet", async () => {
+  received.length = 0;
+  await post("/mcp", { ...identity, "x-household-secret": "s3cret", "x-household-placement": "scout/sibling" }, "{}");
+  expect(received.map(({ pet }) => pet)).toEqual([{ house: "work", pet: "sibling", placement: "scout/sibling" }]);
 });

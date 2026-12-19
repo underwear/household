@@ -1,4 +1,4 @@
-import type { Caller, CredentialRule, PetIdentity, PetTokenIdentity, SubjectRule } from "../core/egress";
+import type { Caller, CredentialRule, PetIdentity, PetTokenIdentity, SubjectRule, TokenHolder } from "../core/egress";
 import { hashPetToken, petTokenFrom } from "./pet-token-registry";
 
 export type { PetIdentity };
@@ -9,6 +9,13 @@ export type { PetIdentity };
 /** What the gateway fills in on a pet's requests: its rules (by pet, never by address). */
 export interface PetCredentials extends PetIdentity {
   credentials: CredentialRule[];
+  /** What its token is issued for (`TokenHolder.placement`); a pet with none gets a token the agent API grants nothing. */
+  placement?: string;
+  /**
+   * The placement its current VM was launched for, as the runtime records it (a label Household writes, the VM cannot):
+   * the only proof that keeps a token from before placements. Read by the registry, never published.
+   */
+  recorded?: string;
 }
 
 export interface GatewayPolicy {
@@ -26,13 +33,16 @@ export interface GatewayPolicy {
   hostAddresses?: string[];
 }
 
-/** Which pet is calling: the one whose token it shows (proxy credentials or the token header); else none. */
-export function identifyPet(policy: GatewayPolicy, caller: Caller): PetIdentity | undefined {
+/**
+ * Which pet is calling: the one whose token it shows (proxy credentials or the token header), with the placement the
+ * token was issued for and its generation (the published digest); else none.
+ */
+export function identifyPet(policy: GatewayPolicy, caller: Caller): TokenHolder | undefined {
   const credential = petTokenFrom(caller);
   if (!credential.token) return undefined;
   const hash = hashPetToken(credential.token);
   const identity = policy.tokens.find((entry) => entry.sha256 === hash);
-  return identity && { house: identity.house, pet: identity.pet };
+  return identity && { house: identity.house, pet: identity.pet, ...(identity.placement === undefined ? {} : { placement: identity.placement }), generation: identity.sha256 };
 }
 
 /** The credentials of a pet (none when it has no key). */

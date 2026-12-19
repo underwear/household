@@ -503,8 +503,8 @@ export class ScoutDrafts {
  * Who may draft capabilities and scouts: a bot of a workspace with scouts on. Never a scout or a sideworker: they work
  * on a task with what it was given, and propose no standing access.
  */
-export function mayDraft(houses: () => readonly House[] | undefined, isScout: (caller: PetIdentity) => boolean): (caller: PetIdentity) => boolean {
-  return caller => !isScout(caller) && !!houses()?.some(house => house.name === caller.house && houseFeatures(house).scouts && house.pets.some(pet => pet.name === caller.pet && roleOf(pet) === "bot"));
+export function mayDraft(houses: () => readonly House[] | undefined): (caller: PetIdentity) => boolean {
+  return caller => !!houses()?.some(house => house.name === caller.house && houseFeatures(house).scouts && house.pets.some(pet => pet.name === caller.pet && roleOf(pet) === "bot"));
 }
 
 /** A bot's tool to propose a scout. Applying it is the owner's, in the admin. */

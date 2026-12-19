@@ -116,6 +116,10 @@ export function startRelay(options: RelayOptions) {
         for (const header of [...headers.keys()]) if (header.startsWith("x-household-")) headers.delete(header);
         headers.set(AGENT_API_HEADERS.house, pet.house);
         headers.set(AGENT_API_HEADERS.pet, pet.pet);
+        // What its token was issued for, and which token it was: identified before the body arrived, so the agent API
+        // checks both again when it acts (a token revoked meanwhile, its name placed anew, gets nothing).
+        if (pet.placement !== undefined) headers.set(AGENT_API_HEADERS.placement, pet.placement);
+        if (pet.generation !== undefined) headers.set(AGENT_API_HEADERS.generation, pet.generation);
         headers.set(AGENT_API_HEADERS.secret, secret);
         const url = new URL(request.url);
         upstream = await fetch(`${agentApi}${url.pathname}${url.search}`, {

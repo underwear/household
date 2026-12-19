@@ -55,9 +55,18 @@ export interface ScoutDeps {
   rewrite?(run: ScoutRun, notice: PostedNotice, text: string, link: boolean): Promise<void>;
   /** A notice of Household's (HTML) in its pet's place, where its launch card would be: a routine run's start. Undefined when not posted. */
   announce?(run: ScoutRun, text: string): Promise<PostedNotice | undefined>;
-  /** The run's thread goes, with every message in it; resolves to how many went (0: it had none). Throws when the chat cannot. */
+  /**
+   * The run's thread goes, with every message in it; resolves to how many went (0: it had none), or undefined when it
+   * is not the run's any more (`ownsThread`, checked again where no placement can change until the removal is done).
+   * Throws when the chat cannot.
+   */
   canRemoveThread?(run: ScoutRun): boolean;
-  removeThread?(run: ScoutRun): Promise<number>;
+  removeThread?(run: ScoutRun): Promise<number | undefined>;
+  /**
+   * Whether the run's thread is still its own: no other agent has been placed under its name since it ran (the thread
+   * is found by that name). None: yes.
+   */
+  ownsThread?(run: ScoutRun): boolean;
   log(text: string): void; now?(): number;
 }
 /** A scout's tools: they are its profile's (core/agent-profile.ts). */
@@ -159,6 +168,11 @@ export class Scouts {
   private serial<T>(f: () => Promise<T>) { const p = this.queue.then(f); this.queue = p.catch(()=>{}); return p; }
   run(house: string, id: string) { return this.runs.find(r => r.house === house && r.id === id); }
   isScout(c: PetIdentity) { return !!this.run(c.house,c.pet); }
+  /**
+   * Whether a run still holds its id as a name: while it runs, while it is cleaned up, and while its thread is being
+   * deleted. A bot configured under it meanwhile is held back until then, so it never gets the run's thread.
+   */
+  holdsName(house: string, id: string) { const r=this.run(house,id); return !!r && (!terminal(r.status) || !!r.cleanupPending || this.deleting.has(id)); }
   private require(c: PetIdentity, id: string) { const r = this.run(c.house,id); if (!r || r.probe) throw new HouseholdError("Unknown scout run"); return r; }
   private parent(c: PetIdentity,id:string) { const r=this.require(c,id); if (r.parent!==c.pet) throw new HouseholdError("Only the calling bot may do this"); return r; }
   private self(c: PetIdentity) { const r=this.require(c,c.pet); if (terminal(r.status)) throw new HouseholdError("This scout has ended"); return r; }
@@ -522,6 +536,8 @@ export class Scouts {
     if(r.threadDeleted)throw new HouseholdError("Its thread is deleted already");
     if(!this.deps.removeThread || this.deps.canRemoveThread?.(r) === false) return {deleted:false,reason:"This channel does not support thread deletion; its history stays. Use scout_cancel to stop the VM."};
     if(this.deleting.has(r.id))throw new HouseholdError("Your human already has a card to delete this thread");
+    const another={deleted:false,reason:"Another agent has had its name since, and the thread with it: it was left as it is."};
+    if(this.deps.ownsThread?.(r)===false)return another;
     this.deleting.add(r.id);
     try{
       const name=this.name(r);
@@ -532,12 +548,22 @@ export class Scouts {
       // Stop/reconcile first so the running helper cannot recreate the topic after deletion.
       if(!terminal(r.status) || r.cleanupPending) await this.end(r,"cancelled");
       const removed=await this.deps.removeThread(r);
+      if(removed===undefined)return another;
       r.threadDeleted=true;this.save();
       this.deps.log(`scout ${r.house}/${r.id}: thread deleted at ${r.parent}'s request`);
       const a=r.announcement;
       if(a)await this.deps.rewrite?.(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>🗑 The thread of ${html(name)} was deleted.</b>`,false).catch(()=>{});
       return removed?{deleted:true}:{deleted:false,reason:"It had no thread left."};
-    }finally{this.deleting.delete(r.id);}
+    }finally{this.deleting.delete(r.id);if(terminal(r.status)&&!r.cleanupPending)await this.release(r);}
+  }
+  /**
+   * The run no longer holds its id (`holdsName`): a bot configured under it meanwhile (by hand) was held back until now,
+   * and a reload places it. Not while its thread is being deleted: that deletion releases it once done.
+   */
+  private async release(r:ScoutRun){
+    if(this.holdsName(r.house,r.id))return;
+    if(!(await this.deps.configured()).houses.find(h=>h.name===r.house)?.pets.some(p=>p.name===r.id))return;
+    await this.deps.launch().catch(()=>this.deps.log(`bot ${r.house}/${r.id}: not started after its name was freed; the next reload starts it`));
   }
   /** How a run is shown: its scout's emoji, title and the run's number ("🧭 General #3"). */
   private name(r:ScoutRun){const d=r.definition;return `${d.emoji??"🧭"} ${d.title??d.name}${r.number?` #${r.number}`:""}`;}
@@ -566,6 +592,7 @@ export class Scouts {
       r.cleanupPending=false;this.save();await notice().catch(()=>{});
       if(initial&&status!=="done"&&!r.probe&&!r.byOwner)this.deps.send(r.house,r.parent,`Household: scout ${r.id} ${status}.`);
       this.deps.log(`scout ${r.house}/${r.id} ${r.status}`);
+      await this.release(r);
     })();
     this.cleaning.set(r.id,clean);
     try{await clean;}finally{this.cleaning.delete(r.id);}
@@ -646,7 +673,7 @@ export class Scouts {
 function mergeFiles(a:ScoutFile[],b:ScoutFile[]){return [...new Map([...a,...b].map(f=>[f.id,f])).values()];}
 
 export function scoutTools(s:Scouts,enabled:(c:PetIdentity)=>boolean):McpTool<PetIdentity>[] {
-  const make=(name:string,description:string,properties:Record<string,unknown>,required:string[],call:(c:PetIdentity,a:Record<string,unknown>,signal?:AbortSignal)=>unknown,self=false):McpTool<PetIdentity>=>({name,description,inputSchema:{type:'object',additionalProperties:false,properties,required},available:c=>self?s.isScout(c):!s.isScout(c)&&enabled(c),call:async(c,a,signal)=>JSON.stringify(await call(c,a,signal))});
+  const make=(name:string,description:string,properties:Record<string,unknown>,required:string[],call:(c:PetIdentity,a:Record<string,unknown>,signal?:AbortSignal)=>unknown,self=false):McpTool<PetIdentity>=>({name,description,inputSchema:{type:'object',additionalProperties:false,properties,required},...(self?{}:{available:enabled}),call:async(c,a,signal)=>JSON.stringify(await call(c,a,signal))});
   const str={type:'string'},id={id:str};
   /** The run an argument names: one that is no string names none (as an unknown id). */
   const runId=(a:Record<string,unknown>)=>{if(typeof a.id!=="string")throw new HouseholdError("Unknown scout run");return a.id;};

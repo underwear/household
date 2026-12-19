@@ -2,6 +2,7 @@ import {test,expect} from 'bun:test';
 import {Scouts,scoutTools,type ScoutDeps} from '../../src/app/scouts';
 import {scoutDefinitionSchema} from '../../src/infra/config-schema';
 import type {Household} from '../../src/core/household';
+import {mayUseTool,PROFILES} from '../../src/core/agent-profile';
 const def=scoutDefinitionSchema.parse({name:'helper',description:'QA'});
 /** `run`: the owner presses Run on every launch card at once (its cards are kept in `launches`, not `cards`). */
 function fixture(run=true,extra:Partial<ScoutDeps>={}){
@@ -24,7 +25,8 @@ test('a run\'s one-time secrets reach the failure log\'s redactor, which takes t
 });
 test('scout text is moderated and secrets masked before Pass',async()=>{const {scouts,cards,sent}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{token:'MASK_THIS_VALUE'}});await settle();await scouts.parentSend({house:'work',pet:id},'Result MASK_THIS_VALUE');await settle();expect(sent.filter(s=>s.pet==='parent')).toHaveLength(0);expect(cards[0]!.text).toContain('[masked]');cards[0]!.resolve('yes');await settle();expect(sent.find(s=>s.pet==='parent')?.text).toContain('Result [masked]');await scouts.stop();});
 test('Drop never delivers, other pets cannot send or answer secrets, can cancel',async()=>{const {scouts,cards,sent}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();await scouts.parentSend({house:'work',pet:id},'DROP ME');cards[0]!.resolve('no');await settle();expect(sent.some(s=>s.pet==='parent'&&s.text.includes('DROP ME'))).toBe(false);await expect(scouts.send({house:'work',pet:'other'},id,'hi')).rejects.toThrow();await expect(scouts.askSecret({house:'work',pet:id},'bad key')).rejects.toThrow();await scouts.cancel({house:'work',pet:'other'},id);expect(scouts.status(parent,id).status).toBe('cancelled');await expect(scouts.cancel({house:'another',pet:'parent'},id)).rejects.toThrow();});
-test('scout tools have separate role and feature availability',()=>{const {scouts}=fixture();const tools=scoutTools(scouts,()=>false);expect(tools.find(t=>t.name==='scout_spawn')!.available!(parent)).toBe(false);expect(tools.find(t=>t.name==='parent_send')!.available!(parent)).toBe(false);});
+// Who may have a scout tool at all is the caller's profile's (`agentRoutes`); a tool's own condition is the feature's.
+test('scout tools have separate role and feature availability',()=>{const {scouts}=fixture();const tools=scoutTools(scouts,()=>false);expect(tools.find(t=>t.name==='scout_spawn')!.available!(parent)).toBe(false);expect(tools.find(t=>t.name==='parent_send')!.available).toBeUndefined();expect(mayUseTool(PROFILES.bot,'parent_send')).toBe(false);expect(mayUseTool(PROFILES.scout,'parent_send')).toBe(true);expect(mayUseTool(PROFILES.scout,'scout_spawn')).toBe(false);});
 
 test('finish only asks the human to close it: the outcome reaches the pet at once, the run ends on Close',async()=>{
  const {scouts,cards,sent}=fixture();
@@ -679,4 +681,25 @@ test('a routine run: its pet\'s message goes without a card, stripped, and its t
  const delivered=sent.filter(s=>s.pet===id).at(-1)!.text;
  expect(delivered.endsWith(`\n${shownText}`)).toBe(true);expect(tagFree(delivered)).toBe(true);
  await scouts.stop();
+});
+
+test('a run holds its id until its cleanup and an approved thread deletion are done; a bot configured under it is reloaded in only then, and only while the thread is its own', async()=>{
+ const events:string[]=[];let owns=true;
+ const f=threadFixture({launch:async()=>{events.push('reload');},removeThread:async run=>{events.push(`remove held=${f.scouts.holdsName('work',run.id)}`);return 1;},ownsThread:()=>owns});
+ const {id}=await f.scouts.spawn(parent,{scout:'helper',task:'Running task'});await settle();
+ expect(f.scouts.holdsName('work',id)).toBe(true);
+ f.config.houses[0]!.pets.push({name:id}); // a bot configured by hand under its id
+ events.length=0;
+ expect(await f.scouts.deleteThread(parent,id)).toEqual({deleted:true});
+ // The cleanup's reload, the removal while it still holds the id, and only then the reload that places the bot.
+ expect(events).toEqual(['reload','remove held=true','reload']);
+ expect(f.scouts.holdsName('work',id)).toBe(false);
+ // Another run whose id another agent has had since: nobody is asked, nothing removed.
+ const other=await f.scouts.spawn(parent,{scout:'helper',task:'Second'});await settle();
+ await f.scouts.cancel(parent,other.id);
+ owns=false;events.length=0;const asked=f.asked.length;
+ expect(await f.scouts.deleteThread(parent,other.id)).toMatchObject({deleted:false,reason:expect.stringContaining('Another agent')});
+ expect(f.asked.length).toBe(asked);
+ expect(events).toEqual([]);
+ await f.scouts.stop();
 });
