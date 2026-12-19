@@ -57,3 +57,11 @@ test("an error written without holding up the caller lands in the file with the 
   expect(lines(path)).toEqual(["third, past the size: the file rotates first"]);
   expect(printed).toHaveLength(3);
 });
+
+test("information written without holding up the caller is information: no problem line", async () => {
+  const path = join(tempDir(), "events.jsonl");
+  const log = new EventLog(path, () => {});
+  await log.infoAsync("a refusal, said as it came");
+  await log.errorAsync("a problem");
+  expect(readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line).level)).toEqual(["info", "error"]);
+});

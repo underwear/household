@@ -36,9 +36,18 @@ export class EventLog {
     this.append({ ts: new Date().toISOString(), type: "daemon", level: "error", message });
   }
 
+  /** As `info`, written without holding up the caller (`RotatingLog.appendAsync`). */
+  infoAsync(message: string): Promise<void> {
+    return this.daemonAsync("info", message);
+  }
+
   /** As `error`, written without holding up the caller (`RotatingLog.appendAsync`). */
-  async errorAsync(message: string): Promise<void> {
-    const event: HouseholdEvent = { ts: new Date().toISOString(), type: "daemon", level: "error", message };
+  errorAsync(message: string): Promise<void> {
+    return this.daemonAsync("error", message);
+  }
+
+  private async daemonAsync(level: "info" | "error", message: string): Promise<void> {
+    const event: HouseholdEvent = { ts: new Date().toISOString(), type: "daemon", level, message };
     this.print(formatEvent(event));
     await this.file.appendAsync(`${JSON.stringify(event)}\n`);
   }

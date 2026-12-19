@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { HouseholdError } from "../core/errors";
 
 export interface Paths {
   configFile: string;
@@ -14,9 +15,20 @@ export interface Paths {
   tlsDir: string;
 }
 
+/**
+ * A folder from the environment: the default when the variable is not set. Set but empty is refused, never taken as
+ * unset: a scratch run whose folder came out empty would otherwise work on the real Household.
+ */
+function dirFrom(env: Record<string, string | undefined>, name: string, fallback: string): string {
+  const value = env[name];
+  if (value === undefined) return fallback;
+  if (!value.trim()) throw new HouseholdError(`${name} is set but empty: set it to a folder, or unset it for the default`);
+  return value;
+}
+
 export function resolvePaths(env: Record<string, string | undefined> = process.env): Paths {
-  const configDir = env.HOUSEHOLD_CONFIG_DIR ?? join(homedir(), ".config", "household");
-  const stateDir = env.HOUSEHOLD_STATE_DIR ?? join(homedir(), ".local", "state", "household");
+  const configDir = dirFrom(env, "HOUSEHOLD_CONFIG_DIR", join(homedir(), ".config", "household"));
+  const stateDir = dirFrom(env, "HOUSEHOLD_STATE_DIR", join(homedir(), ".local", "state", "household"));
   return {
     configFile: join(configDir, "household.yaml"),
     stateDir,

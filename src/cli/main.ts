@@ -31,15 +31,17 @@ import { update } from "./update";
 import { consoleTerminal } from "./terminal";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
-import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, groupUsage, runScouts } from "./scouts";
+import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { formatHosts } from "../core/secrets";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { HISTORY_PROCESS_COMMAND, runHistoryProcess } from "../infra/history-process";
+import { commandUsage, commandWord, noSuchForm, optionError, spokenCommand, UsageError } from "./usage";
+import { escapeControls } from "../infra/event-log";
 
-const USAGE = `usage:
-  house --version                Household's version (and the commit, from a git checkout)
+/** Every command's entries: a line "  house <command> …" and the indented lines under it (`commandUsage`). */
+const COMMANDS = `  house --version                Household's version (and the commit, from a git checkout)
   house onboard                  set up a workspace step by step: a key, a Telegram bot, a bot, scouts and sideworkers
   house start                    run the daemon in the foreground (stops on Ctrl-C or SIGTERM)
   house status                   daemon state, network subjects, bots, kept VMs and deletions
@@ -108,9 +110,12 @@ ${VOLUME_USAGE}
 ${FEATURES_USAGE}
 ${CAPABILITY_USAGE}
 ${SCOUT_USAGE}
-${MIGRATE_USAGE}
+${MIGRATE_USAGE}`;
+
+const USAGE = `usage:
+${COMMANDS}
   --json on features, capability and scout commands: what the daemon answered, as JSON
-  house <features|capability|scout> --help: that group's commands only`;
+  house <command> --help (or house help <command>): that command's lines only`;
 
 async function notifyDaemon(paths: Paths): Promise<void> {
   const report = await callControl<ReloadReport>(paths.socket, "/reload");
@@ -180,6 +185,7 @@ async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
 
 /** A key's value: `--value`, or stdin (a command line ends up in the shell's history). */
 async function keyValue(given: string | undefined): Promise<string> {
+  if (given !== undefined && !given.trim()) throw new UsageError("--value is empty: give the value, or leave --value out to give it on stdin");
   const value = (given ?? (await readStdin())).trim();
   if (!value) throw new HouseholdError("no value given (--value, or on stdin); nothing saved");
   return value;
@@ -278,86 +284,101 @@ async function status(paths: Paths): Promise<void> {
   for (const line of keptLines(report)) console.log(line);
 }
 
+const OPTIONS = {
+  help: { type: "boolean", short: "h" },
+  version: { type: "boolean" },
+  title: { type: "string" },
+  emoji: { type: "string" },
+  aliases: { type: "string" },
+  agent: { type: "string" },
+  model: { type: "string" },
+  "reasoning-effort": { type: "string" },
+  mode: { type: "string" },
+  setting: { type: "string", multiple: true },
+  "allow-overage": { type: "string" },
+  kind: { type: "string" },
+  token: { type: "string" },
+  "app-token": { type: "string" },
+  "forward-general": { type: "string" },
+  key: { type: "string" },
+  provider: { type: "string" },
+  value: { type: "string" },
+  note: { type: "string" },
+  chat: { type: "string" },
+  pets: { type: "string" },
+  default: { type: "string" },
+  name: { type: "string" },
+  force: { type: "boolean" },
+  local: { type: "boolean" },
+  link: { type: "boolean" },
+  code: { type: "string" },
+  "no-open": { type: "boolean" },
+  cpus: { type: "string" },
+  memory: { type: "string" },
+  now: { type: "boolean" },
+  at: { type: "string" },
+  cron: { type: "string" },
+  text: { type: "string" },
+  grep: { type: "string" },
+  deleted: { type: "boolean" },
+  source: { type: "string" },
+  lines: { type: "string", short: "n" },
+  follow: { type: "boolean", short: "f" },
+  house: { type: "string" },
+  pet: { type: "string" },
+  problems: { type: "boolean" },
+  host: { type: "string" },
+  header: { type: "string" },
+  env: { type: "string" },
+  houses: { type: "string" },
+  json: { type: "boolean" },
+  description: { type: "string" },
+  install: { type: "string" },
+  network: { type: "string" },
+  "install-hosts": { type: "string" },
+  capabilities: { type: "string" },
+  routine: { type: "string" },
+  "keep-keys": { type: "boolean" },
+  reviewed: { type: "string" },
+  "drop-keys": { type: "boolean" },
+  instructions: { type: "string" },
+  repo: { type: "string" },
+  branch: { type: "string" },
+  max: { type: "string" },
+  task: { type: "string" },
+  place: { type: "string" },
+  placement: { type: "string" },
+  wait: { type: "boolean" },
+  via: { type: "string" },
+  path: { type: "string" },
+  access: { type: "string" },
+  yes: { type: "boolean", short: "y" },
+} as const;
+
 async function main(argv: string[]): Promise<void> {
   let parsed;
   try {
-    const options = {
-      help: { type: "boolean", short: "h" },
-      version: { type: "boolean" },
-      title: { type: "string" },
-      emoji: { type: "string" },
-      aliases: { type: "string" },
-      agent: { type: "string" },
-      model: { type: "string" },
-      "reasoning-effort": { type: "string" },
-      mode: { type: "string" },
-      setting: { type: "string", multiple: true },
-      "allow-overage": { type: "string" },
-      kind: { type: "string" },
-      token: { type: "string" },
-      "app-token": { type: "string" },
-      "forward-general": { type: "string" },
-      key: { type: "string" },
-      provider: { type: "string" },
-      value: { type: "string" },
-      note: { type: "string" },
-      chat: { type: "string" },
-      pets: { type: "string" },
-      default: { type: "string" },
-      name: { type: "string" },
-      force: { type: "boolean" },
-      local: { type: "boolean" },
-      link: { type: "boolean" },
-      code: { type: "string" },
-      "no-open": { type: "boolean" },
-      cpus: { type: "string" },
-      memory: { type: "string" },
-      now: { type: "boolean" },
-      at: { type: "string" },
-      cron: { type: "string" },
-      text: { type: "string" },
-      grep: { type: "string" },
-      deleted: { type: "boolean" },
-      source: { type: "string" },
-      lines: { type: "string", short: "n" },
-      follow: { type: "boolean", short: "f" },
-      house: { type: "string" },
-      pet: { type: "string" },
-      problems: { type: "boolean" },
-      host: { type: "string" },
-      header: { type: "string" },
-      env: { type: "string" },
-      houses: { type: "string" },
-      json: { type: "boolean" },
-      description: { type: "string" },
-      install: { type: "string" },
-      network: { type: "string" },
-      "install-hosts": { type: "string" },
-      capabilities: { type: "string" },
-      routine: { type: "string" },
-      "keep-keys": { type: "boolean" },
-      reviewed: { type: "string" },
-      "drop-keys": { type: "boolean" },
-      instructions: { type: "string" },
-      repo: { type: "string" },
-      branch: { type: "string" },
-      max: { type: "string" },
-      task: { type: "string" },
-      place: { type: "string" },
-      placement: { type: "string" },
-      wait: { type: "boolean" },
-      via: { type: "string" },
-      path: { type: "string" },
-      access: { type: "string" },
-      yes: { type: "boolean", short: "y" },
-    } as const;
-    parsed = parseArgs({ args: normalizeCliArgs(argv), allowPositionals: true, options });
+    parsed = parseArgs({ args: normalizeCliArgs(argv), allowPositionals: true, options: OPTIONS, tokens: true });
   } catch (error) {
-    throw new HouseholdError(`${(error as Error).message}\n${USAGE}`);
+    throw optionError(error, OPTIONS);
   }
-  if (parsed.values.help) return console.log(groupUsage(parsed.positionals[0]) ?? USAGE);
-  if (parsed.values.version) return console.log(`household ${formatVersion(await householdVersion())}`);
-  const { positionals, values } = parsed;
+  const { positionals, values, tokens } = parsed;
+  // `house`, `house help [<command>]`, `house <command> help` and `house [<command>] --help`: the usage asked for, on
+  // stdout; the usage of a command that is none is the unknown command's answer. `help` asks only right after `house`,
+  // or as the one word after a command, with nothing else given; past `--`, and among a command's operands, it is a
+  // word like any other (`house import -- help`, `house features help --json`).
+  const end = tokens.find((token) => token.kind === "option-terminator")?.index ?? Number.POSITIVE_INFINITY;
+  const at = tokens.flatMap((token) => (token.kind === "positional" ? [token.index] : []));
+  const helpWord = (index: number) => positionals[index] === "help" && at[index]! < end;
+  const helpFirst = helpWord(0) && at[0] === 0; // the first word after house, not one after an option
+  const helpAfter = positionals.length === 2 && helpWord(1) && Object.keys(values).length === 0 && commandUsage(COMMANDS, positionals[0]) !== undefined;
+  if (values.help || helpAfter || helpFirst || (positionals.length === 0 && !values.version)) {
+    const asked = helpFirst ? positionals[1] : positionals[0];
+    if (asked === undefined) return console.log(USAGE);
+    const own = commandUsage(COMMANDS, asked);
+    return own ? console.log(own) : unknownCommand(asked);
+  }
+  if (values.version) return console.log(`household ${formatVersion(await householdVersion())}`);
   const paths = resolvePaths();
   const config = new ConfigStore(paths.configFile, configCheck(knownAgents()));
   // This process's one refresher of the harness logins Household keeps (a Codex sign-in renews an expired one).
@@ -376,7 +397,7 @@ async function main(argv: string[]): Promise<void> {
     return notifyDaemon(paths);
   }
   // The old secret files: an agent's key and a bot's token moved into household.yaml.
-  if (command === "secret" && !["add", "set", "rm"].includes(args[0] ?? "")) throw new HouseholdError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token `house channel add --token`");
+  if (command === "secret" && args.length > 0 && !["add", "set", "rm"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token `house channel add --token`");
   if (command === "key" && args[0] === "add" && args.length === 2 && values.provider) {
     const houses = keyWorkspaces(values.houses);
     const after = await config.addKey(args[1]!, { provider: values.provider, value: await keyValue(values.value), note: values.note, houses });
@@ -385,7 +406,7 @@ async function main(argv: string[]): Promise<void> {
     return notifyDaemon(paths);
   }
   if (command === "key" && args[0] === "codex" && args.length === 2) {
-    if (values.local) throw new HouseholdError("Household no longer copies this machine's Codex login: `house key codex <name>` signs it in on its own");
+    if (values.local) throw new UsageError("Household no longer copies this machine's Codex login: `house key codex <name>` signs it in on its own");
     await connectCodex(paths, config, args[1]!, console.log, refresher, values.note);
     return notifyDaemon(paths);
   }
@@ -397,7 +418,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "key" && args[0] === "set" && args.length === 2 && values["allow-overage"] !== undefined) {
     const allowOverage = { on: true, off: false }[values["allow-overage"]];
-    if (allowOverage === undefined) throw new HouseholdError("--allow-overage on|off");
+    if (allowOverage === undefined) throw new UsageError("--allow-overage on|off");
     await config.updateKey(args[1]!, { allowOverage });
     console.log(`key '${args[1]}': ${allowOverage ? "its bots go on past its allowance, billed apart" : "its bots stop at its allowance until it resets"}`);
     return notifyDaemon(paths);
@@ -408,7 +429,7 @@ async function main(argv: string[]): Promise<void> {
     console.log(`key '${args[1]}' ${houses ? `is for ${houses.join(", ")} only` : "is for every workspace"}`);
     return notifyDaemon(paths);
   }
-  if (command === "secret" && values.houses !== undefined) throw new HouseholdError("Secrets belong to one workspace: use house secret add|set|rm <workspace> <name>, without --workspaces");
+  if (command === "secret" && values.houses !== undefined) throw new UsageError("Secrets belong to one workspace: use house secret add|set|rm <workspace> <name>, without --workspaces");
   if (command === "secret" && args[0] === "add" && args.length === 3 && values.host && values.env) {
     await config.addSecret(args[1]!, args[2]!, { value: await keyValue(values.value), hosts: listOf(values.host)!, env: values.env, header: values.header, note: values.note });
     console.log(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);
@@ -459,7 +480,7 @@ async function main(argv: string[]): Promise<void> {
     if (!findHouse(household, args[1]!)) throw new HouseholdError(`unknown workspace '${args[1]}'`); // before Telegram is asked
     // The web's checks: the token's shape, then Telegram (the bot, Threaded Mode), one bot per house by its id.
     if (kind === "http-endpoint") throw new HouseholdError("An HTTP endpoint (beta) is added in the admin: Channels → Add channel.");
-    if (kind === "slack-private" && !values["app-token"]) throw new HouseholdError("Slack requires --app-token (xapp-…). You can also configure it through Channels in the admin.");
+    if (kind === "slack-private" && !values["app-token"]) throw new UsageError("Slack requires --app-token (xapp-…). You can also configure it through Channels in the admin.");
     const given = { token: values.token ?? (await readStdin()), ...(kind === "slack-private" ? { appToken: values["app-token"]! } : {}) };
     const { own, also } = await checkFields(knownChannelKinds(), channelChecks(process.env.HOUSEHOLD_TELEGRAM_API), kind, given, { household, house: args[1]! });
     await config.addChannel(args[1]!, { kind, ...own, chat: chat.trim(), pets, default: first, name, note: values.note?.trim() || undefined }, also);
@@ -471,7 +492,7 @@ async function main(argv: string[]): Promise<void> {
     console.log(`channel ${channelName(knownChannelKinds(), removed)} (chat ${removed.chat}) removed from workspace '${args[1]}'`);
     return notifyDaemon(paths);
   }
-  if (command === "owner" && args[0] === "rm" && values.note !== undefined) throw new HouseholdError(`--note is for \`owner add\`\n${USAGE}`);
+  if (command === "owner" && args[0] === "rm" && values.note !== undefined) throw new UsageError("--note is for `owner add`");
   if (command === "owner" && (args[0] === "add" || args[0] === "rm") && args.length === 4) {
     const [change, house, platform, id] = args as [string, string, string, string];
     await (change === "add" ? config.addOwner(house, platform, id, values.note) : config.removeOwner(house, platform, id));
@@ -527,7 +548,29 @@ async function main(argv: string[]): Promise<void> {
   if (await runScouts(paths, command, args, values)) return;
   if (await runMigrate(paths, command, args, values)) return;
   if (await runMore(paths, command, args, values)) return;
-  throw new HouseholdError(USAGE);
+  // None of the above. A command alone shows its own usage (`house bot`); one that is none at all is said in a line.
+  const own = commandUsage(COMMANDS, givenCommand);
+  if (!own) return unknownCommand(givenCommand!);
+  // Alone means no options either: `house import --force` is an import without its archive.
+  if (givenArgs.length === 0 && Object.keys(values).length === 0) return console.log(own);
+  throw noSuchForm(commandWord(givenCommand!), givenArgs, COMMANDS);
+}
+
+/** A command that is none: one line saying so (exit 2), never the usage. */
+function unknownCommand(command: string): void {
+  console.error(`unknown command ${spokenCommand(command)} — run \`house --help\``);
+  process.exitCode = 2;
+}
+
+/** The `--help` a usage error points to: its command's own, when it has one. */
+function helpFor(argv: string[]): string {
+  let command: string | undefined;
+  try {
+    command = parseArgs({ args: normalizeCliArgs(argv), allowPositionals: true, strict: false, options: OPTIONS }).positionals[0];
+  } catch {
+    command = undefined;
+  }
+  return command && commandUsage(COMMANDS, command) ? `house ${commandWord(command)} --help` : "house --help";
 }
 
 /**
@@ -538,7 +581,7 @@ function keyWorkspaces(text: string | undefined): string[] | null | undefined {
   if (text === undefined) return undefined;
   if (text.trim() === "*") return null;
   const names = listOf(text);
-  if (!names) throw new HouseholdError("--workspaces takes workspace names (a,b), or '*' for every workspace");
+  if (!names) throw new UsageError("--workspaces takes workspace names (a,b), or '*' for every workspace");
   return names;
 }
 
@@ -555,7 +598,7 @@ function settingsOf(given: string[] | undefined): Record<string, string | null> 
   const settings: Record<string, string | null> = {};
   for (const entry of given) {
     const at = entry.indexOf("=");
-    if (at <= 0) throw new HouseholdError(`--setting takes key=value (got '${entry}')`);
+    if (at <= 0) throw new UsageError("--setting takes key=value");
     settings[entry.slice(0, at).trim()] = entry.slice(at + 1).trim() || null;
   }
   return settings;
@@ -564,7 +607,7 @@ function settingsOf(given: string[] | undefined): Record<string, string | null> 
 function resources(cpus: string | undefined, memory: string | undefined): { cpus?: number | null; memoryMiB?: number | null } {
   const number = (flag: string, text: string) => {
     const value = Number(text);
-    if (!text.trim() || !Number.isFinite(value)) throw new HouseholdError(`${flag} takes a number`);
+    if (!text.trim() || !Number.isFinite(value)) throw new UsageError(`${flag} takes a number`);
     return value;
   };
   return {
@@ -576,6 +619,12 @@ function resources(cpus: string | undefined, memory: string | undefined): { cpus
 // A compiled house is also its own history process (infra/history-runner.ts).
 if (Bun.argv[2] === HISTORY_PROCESS_COMMAND) runHistoryProcess(Bun.argv[3]!);
 else main(Bun.argv.slice(2)).catch((error) => {
+  // A command line that is none: what is wrong, and where its usage is (exit 2); anything else failed running (1).
+  if (error instanceof UsageError) {
+    // One line each, whatever a message carries.
+    console.error(`${escapeControls(error.message)}\nsee \`${helpFor(Bun.argv.slice(2))}\``);
+    process.exit(2);
+  }
   console.error(error instanceof HouseholdError || error instanceof OwnerError ? error.message : error);
   process.exit(1);
 });

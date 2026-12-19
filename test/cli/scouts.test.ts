@@ -46,7 +46,11 @@ test("features: one changes, the others and the preview settings stay", async ()
   await runScouts(paths, "features", ["work", "scouts=on"], {});
   expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: { scouts: true, preview: false, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } });
   expect(said.at(-1)).toBe("workspace 'work': scouts on, preview off, sideworkers on");
-  await expect(runScouts(paths, "features", ["work", "scouts=yes"], {})).rejects.toThrow("not a feature change: 'scouts=yes'");
+  await expect(runScouts(paths, "features", ["work", "scouts=yes"], {})).rejects.toThrow("a feature change is <feature>=on|off, the features: scouts, preview, sideworkers");
+  // What was typed is not said back: it may be anything.
+  const typed = "ghp_pasted0123456789=on";
+  const refused = await runScouts(paths, "features", ["work", typed], {}).catch((error: Error) => error);
+  expect((refused as Error).message).not.toContain("ghp_");
 });
 
 test("capability set keeps what is not given, its keys and owner; install from a file; test fails the command", async () => {
@@ -179,7 +183,7 @@ test("scout drafts: listed, shown against the scout as it is (keys, staleness, b
   ]);
   // Choices are decisions on what draft show showed: never without its fingerprint, and never fetched for them here.
   for (const flags of [{ routine: "sibling" }, { "keep-keys": true }, { "drop-keys": true }, { force: true }])
-    await expect(runScouts(paths, "scout", ["draft", "apply", "work", "d1"], flags)).rejects.toThrow("run house scout draft show work d1 first, then pass its fingerprint with --reviewed <fingerprint>");
+    await expect(runScouts(paths, "scout", ["draft", "apply", "work", "d1"], flags)).rejects.toThrow("run `house scout draft show <workspace> <id>` first, then pass its fingerprint with --reviewed <fingerprint>");
   const before = calls.length;
   said.length = 0;
   await runScouts(paths, "scout", ["draft", "apply", "work", "d1"], { routine: "sibling", "drop-keys": true, force: true, reviewed: "fp0" });
@@ -195,7 +199,8 @@ test("scout drafts: listed, shown against the scout as it is (keys, staleness, b
   expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/houses/work/scout-drafts/d1" });
   await runScouts(paths, "scout", ["ls", "work"], {});
   expect(said).toContain("\n1 draft(s) from bots wait for review: house scout drafts work");
-  await expect(runScouts(paths, "scout", ["draft", "approve", "work", "d1"], {})).rejects.toThrow("usage:");
+  await expect(runScouts(paths, "scout", ["draft", "approve", "work", "d1"], {})).rejects.toThrow("unknown command or missing arguments: house scout draft …");
+  await expect(runScouts(paths, "scout", ["draft", "apply", "work", "d-secret-id"], { force: true })).rejects.toThrow("run `house scout draft show <workspace> <id>` first");
 });
 
 test("scout run --wait: the owner's run, followed until it says it is done; exit 1 unless it succeeded", async () => {

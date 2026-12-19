@@ -1,21 +1,33 @@
 import { afterEach, expect, test } from "bun:test";
 import { HttpChannel, HttpListener, httpTokenCheck, type HttpEndpointOptions } from "../../src/channel-adapters/http";
 import { isHttpSlug } from "../../src/channel-adapters/http/kind";
+import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "../../src/channel-adapters/http/refusals";
+import { createHash } from "node:crypto";
+import { readLog } from "../../src/app/household-log";
+import { EventLog } from "../../src/infra/event-log";
 import type { Choices, InboundMessage, MessageRef, Place, SenderRef } from "../../src/core/channel";
-import { waitFor } from "../helpers";
+import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { tempDir, waitFor } from "../helpers";
 
 const TOKEN = "s3cret-token-of-the-endpoint";
+/** How the listener's options are given in a test: the defaults, with some changed. */
+const options = (changed: Partial<typeof REFUSAL_FOLDING & { flushMs: number; backlog: number; problems: number; sweepMs: number; drainMs: number }>) =>
+  ({ flushMs: 20, backlog: 1000, problems: 100, sweepMs: 60_000, drainMs: 2000, ...REFUSAL_FOLDING, ...changed });
+/** How an unknown path is said: its length and digest, never the path. */
+const unknownPath = (path: string) => `a path of ${path.length} characters (#${createHash("sha256").update(path).digest("hex").slice(0, 8)})`;
 const place: Place = { id: "pet:sibling@http-endpoint:homepod", kind: "pet-thread", title: "🤖 Sibling" };
 const stops: (() => unknown)[] = [];
 afterEach(async () => {
   for (const stop of stops.splice(0).reverse()) await stop();
 });
 
-/** A log into `lines`; what is written without holding up the caller (`errorAsync`) is marked `(async)`. */
+/** A log into `lines`; what is written without holding up the caller is marked with its level, `(info)` or `(error)`. */
 const logInto = (lines: string[]) => ({
   info: (line: string) => void lines.push(line),
   error: (line: string) => void lines.push(line),
-  errorAsync: async (line: string) => void lines.push(`(async) ${line}`),
+  infoAsync: async (line: string) => void lines.push(`(info) ${line}`),
+  errorAsync: async (line: string) => void lines.push(`(error) ${line}`),
 });
 
 /** An endpoint on a free port of this computer, started: what it passed on, and what it logged. */
@@ -46,7 +58,7 @@ function setup(options: Partial<HttpEndpointOptions> = {}, listener?: HttpListen
 }
 
 test("only a request with the token reaches the bot: Bearer in Authorization; anything else is a bare 401, logged without what it carried", async () => {
-  const { ask, received, lines, url } = setup({ waitSeconds: 0 });
+  const { ask, received, lines, url, listener } = setup({ waitSeconds: 0 });
   const refused: Record<string, string>[] = [
     {},
     { authorization: `Bearer ${TOKEN}x` },
@@ -63,16 +75,21 @@ test("only a request with the token reaches the bot: Bearer in Authorization; an
   // Never in the query string.
   expect((await fetch(`${url}?token=${TOKEN}`, { method: "POST", body: "hi" })).status).toBe(401);
   expect(received).toEqual([]);
-  await waitFor(() => lines.length === 6); // logged a moment later, off the requests' path
-  expect(lines.some((line) => line.includes(TOKEN))).toBe(false);
-  // Written without holding up the serving loop, a moment after the answers.
-  const missing = "(async) HTTP endpoint /homepod: a request from 127.0.0.1 without a token was refused";
-  const wrong = "(async) HTTP endpoint /homepod: a request from 127.0.0.1 with a wrong token was refused";
-  expect(lines).toEqual([missing, wrong, wrong, wrong, missing, missing]); // another header than the endpoint's carries none
+  await waitFor(() => lines.length === 2); // logged a moment later, off the requests' path
+  // Written without holding up the serving loop, a moment after the answers, as information: the first of each
+  // reason as it comes, the repeats counted.
+  const missing = "(info) HTTP endpoint /homepod: a request from 127.0.0.1 without a token was refused";
+  const wrong = "(info) HTTP endpoint /homepod: a request from 127.0.0.1 with a wrong token was refused";
+  expect(lines).toEqual([missing, wrong]); // another header than the endpoint's carries none
   const ok = await ask({ text: "hi" }, { authorization: `bearer  ${TOKEN}` });
   expect(ok.status).toBe(200);
   await waitFor(() => received.length === 1);
   expect(received[0]).toMatchObject({ kind: "text", text: "hi", place: place.id, from: { ref: "http.homepod", name: "HTTP caller" }, external: {} });
+  listener.close(); // the counts are said
+  await waitFor(() => lines.length === 4);
+  expect(lines[2]).toMatch(/^\(info\) HTTP endpoint \/homepod: 2 more requests from 127\.0\.0\.1 without a token were refused in \d+ s$/);
+  expect(lines[3]).toMatch(/^\(info\) HTTP endpoint \/homepod: 2 more requests from 127\.0\.0\.1 with a wrong token were refused in \d+ s$/);
+  expect(lines.some((line) => line.includes(TOKEN))).toBe(false);
 });
 
 test("another header carries the token alone; the method, the path and the body are checked", async () => {
@@ -248,8 +265,9 @@ test("a path that is no endpoint's is answered as a known one without its token:
   }
   // Each is logged, an unknown path too (a typo in a shortcut shows), never with what it carried.
   await waitFor(() => lines.length === 15);
-  expect(lines.filter((line) => line.startsWith("(async) HTTP endpoint /homepod: "))).toHaveLength(3);
-  expect(lines).toContain(`(async) HTTP endpoints on port ${listener.port}: a request from 127.0.0.1 to "/kitchen" was refused: no such endpoint`);
+  expect(lines.filter((line) => line.startsWith("(info) HTTP endpoint /homepod: "))).toHaveLength(3);
+  expect(lines).toContain(`(info) HTTP endpoints on port ${listener.port}: a request from 127.0.0.1 to ${unknownPath("/kitchen")} was refused: no such endpoint`);
+  expect(lines.some((line) => line.includes("kitchen") || line.includes("Not-A-Path"))).toBe(false);
   expect(lines.some((line) => line.includes(TOKEN))).toBe(false);
 });
 
@@ -282,7 +300,7 @@ test("an endpoint with its own header: an unknown path reads that header too, an
   const unknown = await fetch(`${url}-not`, { method: "POST", body: "hi", headers: { "x-household-token": "a-wrong-token-0123456789" } });
   expect([unknown.status, await unknown.text()]).toEqual([known.status, await known.text()]);
   await waitFor(() => lines.length === 2);
-  expect(lines[0]).toBe("(async) HTTP endpoint /homepod: a request from 127.0.0.1 with a wrong token was refused");
+  expect(lines[0]).toBe("(info) HTTP endpoint /homepod: a request from 127.0.0.1 with a wrong token was refused");
 });
 
 test("a request is answered only by the turn on its own message: a late turn of an earlier request does not take it", async () => {
@@ -347,31 +365,330 @@ test("a slow log: one write at a time, a bounded backlog, and one line for the r
   let most = 0;
   let open = () => {};
   const gate = new Promise<void>((resolve) => (open = resolve));
-  const log = {
-    info: () => {},
-    error: (line: string) => void written.push(`(sync) ${line}`),
-    errorAsync: async (line: string) => {
-      most = Math.max(most, ++inFlight);
-      await gate; // the disk is slow
-      written.push(line);
-      inFlight--;
-    },
+  const slowly = async (line: string) => {
+    most = Math.max(most, ++inFlight);
+    await gate; // the disk is slow
+    written.push(line);
+    inFlight--;
   };
-  const listener = new HttpListener("127.0.0.1", 0, log, Date.now, 10, { flushMs: 1, backlog: 3 });
+  const log = { info: () => {}, error: (line: string) => void written.push(`(sync) ${line}`), infoAsync: slowly, errorAsync: slowly };
+  // Each refusal in a window of its own: none folded, all for the backlog.
+  const listener = new HttpListener("127.0.0.1", 0, log, Date.now, 10, options({ flushMs: 1, backlog: 3, windowMs: 0, alarm: 1000, spread: 1000 }));
   stops.push(() => listener.close());
   const { url } = setup({ waitSeconds: 0 }, listener);
   for (let i = 0; i < 8; i++) expect((await fetch(`${url}-probe-${i}`, { method: "POST", body: "hi" })).status).toBe(401);
   expect(written).toEqual([]); // nothing written yet: all wait behind the first write
   open();
-  await waitFor(() => written.some((line) => line.includes("log backlog")));
-  const refusals = written.filter((line) => line.includes("no such endpoint"));
-  const left = Number(/: (\d+) refusals were not logged \(log backlog\)$/.exec(written.at(-1)!)?.[1]);
+  // Each line the full backlog left out is counted once, in a line said as soon as the write under way is done: one,
+  // or two when the first write began with the backlog already full and more came meanwhile.
+  const left = () => written.reduce((sum, line) => sum + Number(/: (\d+) refusals were not logged \(log backlog\)$/.exec(line)?.[1] ?? 0), 0);
+  const refusals = () => written.filter((line) => line.includes("no such endpoint"));
+  await waitFor(() => refusals().length + left() === 8);
+  const reports = written.filter((line) => line.includes("log backlog"));
   expect(most).toBe(1);
-  expect(refusals.length).toBeLessThanOrEqual(4); // the one being written, and the backlog of 3
-  expect(refusals.length + left).toBe(8);
-  expect(written.at(-1)).toBe(`HTTP endpoints on port ${listener.port}: ${left} refusals were not logged (log backlog)`);
+  expect(refusals().length).toBeLessThanOrEqual(4); // the one being written, and the backlog of 3
+  expect(reports.length).toBeLessThanOrEqual(2);
+  for (const report of reports) expect(report).toMatch(new RegExp(`^HTTP endpoints on port ${listener.port}: \\d+ refusals were not logged \\(log backlog\\)$`));
+  // Ahead of the backlog: the information that waited comes after the reports, it does not hold them up.
+  expect(written.findIndex((line) => line.includes("log backlog"))).toBeLessThanOrEqual(1);
+  expect(written.slice(written.findLastIndex((line) => line.includes("log backlog")) + 1)).toHaveLength(3);
   // The backlog is free again: the next refusal is logged as it comes.
   expect((await fetch(`${url}-later`, { method: "POST", body: "hi" })).status).toBe(401);
-  await waitFor(() => written.at(-1)!.includes('"/homepod-later"'));
+  await waitFor(() => written.at(-1)!.includes(unknownPath("/homepod-later")));
   expect(written.some((line) => line.startsWith("(sync)"))).toBe(false);
+});
+
+test("a stranger probing the endpoint: its refusals are information, folded; one problem line once it keeps on", async () => {
+  const events = join(tempDir(), "events.jsonl");
+  const listener = new HttpListener("127.0.0.1", 0, new EventLog(events, () => {}), () => 0);
+  stops.push(() => listener.close());
+  const { url } = setup({ waitSeconds: 0 }, listener);
+  const kinds: RequestInit[] = [{ headers: {} }, { headers: { authorization: "Bearer a-wrong-token-0123456789" } }];
+  const statuses: number[] = [];
+  for (let i = 0; i < 60; i++) {
+    const path = i % 3 === 2 ? `${url}-probe-${i}` : url;
+    statuses.push((await fetch(path, { method: "POST", body: "hi", ...kinds[i % 3 === 1 ? 1 : 0] })).status);
+  }
+  expect(statuses.slice(0, 10).every((code) => code === 401) && statuses.slice(10).every((code) => code === 429)).toBe(true);
+  const written = () => (existsSync(events) ? readFileSync(events, "utf8").match(/\n/g) ?? [] : []).length;
+  await waitFor(() => written() === 4); // the first of each reason, and the problem line
+  listener.close();
+  await waitFor(() => written() === 7); // and the counts, once the listener closes
+  const all = readLog(events, { limit: 100 }).lines;
+  const problems = readLog(events, { limit: 100, filter: { problems: true } }).lines;
+  expect(problems.map((line) => line.text)).toEqual([`HTTP endpoints on port ${listener.port}: 50 requests from 127.0.0.1 were refused within 10 min (no such endpoint, or no or a wrong token): someone may be probing for endpoints or guessing a token`]);
+  expect(all.filter((line) => line.level === "info")).toHaveLength(6);
+  const more = all.map((line) => Number(/: (\d+) more requests from 127\.0\.0\.1 /.exec(line.text)?.[1] ?? 0));
+  expect(more.reduce((sum, count) => sum + count, 0)).toBe(57); // 60, less the three said as they came
+  expect(all.map((line) => line.text)).toContain(`HTTP endpoints on port ${listener.port}: 19 more requests from 127.0.0.1 to paths that are no endpoint's were refused in 1 s`);
+});
+
+test("an address's window ends: its count is said, and the next refusal is said as it comes", async () => {
+  let clock = 0;
+  const lines: string[] = [];
+  const listener = new HttpListener("127.0.0.1", 0, logInto(lines), () => clock);
+  stops.push(() => listener.close());
+  const { ask } = setup({ waitSeconds: 0 }, listener);
+  for (let i = 0; i < 3; i++) expect((await ask({ text: "hi" }, {})).status).toBe(401);
+  clock += 90_000;
+  expect((await ask({ text: "hi" }, {})).status).toBe(401);
+  await waitFor(() => lines.length === 1);
+  clock += 10 * 60_000;
+  expect((await ask({ text: "hi" }, {})).status).toBe(401);
+  await waitFor(() => lines.length === 3);
+  expect(lines).toEqual([
+    "(info) HTTP endpoint /homepod: a request from 127.0.0.1 without a token was refused",
+    "(info) HTTP endpoint /homepod: 3 more requests from 127.0.0.1 without a token were refused in 2 min",
+    "(info) HTTP endpoint /homepod: a request from 127.0.0.1 without a token was refused",
+  ]);
+});
+
+/** A folding writing into `written`, its problem lines and the line for those set aside plain to read. */
+function folding(written: RefusalLine[], clock: () => number, changed: Partial<typeof REFUSAL_FOLDING>) {
+  const words = { alarm: (source: string, count: number) => `${count} from ${source}`, spread: (count: number) => `${count} from all`, others: (count: number, sources: number, span: string) => `${count} more from ${sources} others ${span}` };
+  return new RefusalFolding((line) => written.push(line), words, clock, { ...REFUSAL_FOLDING, ...changed });
+}
+const refusal = (source: string, reason: string) => ({ source, reason, text: `${source} ${reason}`, more: (count: number, span: string) => `${source} ${reason} ×${count} ${span}` });
+
+test("refusal folding: a source and a reason fold, one problem line per window, and sources set aside keep their counts", () => {
+  let clock = 0;
+  const written: RefusalLine[] = [];
+  const fold = folding(written, () => clock, { windowMs: 1000, addresses: 2, alarm: 3 });
+  for (let i = 0; i < 5; i++) fold.refused(refusal("a", i % 2 ? "wrong" : "missing"));
+  expect(written).toEqual([{ level: "info", text: "a missing" }, { level: "info", text: "a wrong" }, { level: "error", text: "3 from a" }]);
+  fold.refused(refusal("b", "missing"));
+  fold.refused(refusal("c", "missing")); // a third source: the least recent is set aside, its counts kept for one line
+  expect(written.slice(3)).toEqual([{ level: "info", text: "b missing" }, { level: "info", text: "c missing" }]);
+  clock = 1001; // past b's window (its three refusals are not within one: no alarm)
+  fold.refused(refusal("b", "missing")); // b's window is over: said again as it comes
+  fold.expire(); // and the line for those set aside, once its window is over
+  expect(written.slice(5)).toEqual([{ level: "info", text: "b missing" }, { level: "info", text: "3 more from 1 others in 1 s" }]);
+  fold.refused(refusal("b", "missing"));
+  fold.stop();
+  expect(written.slice(7)).toEqual([{ level: "info", text: "b missing ×1 in 1 s" }]);
+});
+
+test("refusal folding: an idle sweep says the counts of windows that are over, without another refusal", () => {
+  let clock = 0;
+  const written: RefusalLine[] = [];
+  const fold = folding(written, () => clock, { windowMs: 1000 });
+  for (let i = 0; i < 3; i++) fold.refused(refusal("a", "missing"));
+  fold.expire();
+  expect(written).toEqual([{ level: "info", text: "a missing" }]); // not over yet
+  clock = 1000;
+  fold.expire();
+  expect(written.slice(1)).toEqual([{ level: "info", text: "a missing ×2 in 1 s" }]);
+});
+
+test("refusal folding: the alarm counts the last window, not a fixed one: 49 before a window's edge and 49 after it alarm", () => {
+  let clock = 0;
+  const written: RefusalLine[] = [];
+  const errors = () => written.filter((line) => line.level === "error");
+  const fold = folding(written, () => clock, { windowMs: 10 * 60_000 });
+  fold.refused(refusal("a", "missing")); // its folding window: minutes 0 to 10
+  clock = 9.9 * 60_000;
+  for (let i = 0; i < 48; i++) fold.refused(refusal("a", "missing"));
+  clock = 10.1 * 60_000; // a new folding window: a fixed count would start again from 0
+  fold.refused(refusal("a", "missing"));
+  expect(errors()).toEqual([]);
+  fold.refused(refusal("a", "missing")); // 48 in the last minutes, and 2 now
+  expect(errors()).toEqual([{ level: "error", text: "50 from a" }]);
+  for (let i = 0; i < 60; i++) fold.refused(refusal("a", "missing"));
+  expect(errors()).toHaveLength(1); // one per window
+  clock = 30 * 60_000;
+  for (let i = 0; i < 49; i++) fold.refused(refusal("a", "missing"));
+  expect(errors()).toHaveLength(1); // 49 in the last window: quiet
+});
+
+test("refusal folding: the alarm counts the last window exactly, by the times of the last 50", () => {
+  const errors = (written: RefusalLine[]) => written.filter((line) => line.level === "error");
+  // 50 within 10 minutes, ends included, wherever minutes begin: 0.9 to 10.1 is 9.2 minutes, 0 to 10 exactly 10.
+  for (const [before, after, alarms] of [[4, 10, 1], [0, 10.5, 0], [0, 9.9, 1], [0.9, 10.1, 1], [0, 10, 1], [0, 10.001, 0]] as const) {
+    let clock = before * 60_000;
+    const written: RefusalLine[] = [];
+    const fold = folding(written, () => clock, { windowMs: 10 * 60_000 });
+    for (let i = 0; i < 49; i++) fold.refused(refusal("a", "missing"));
+    clock = after * 60_000;
+    fold.refused(refusal("a", "missing"));
+    expect({ before, after, alarms: errors(written).length }).toEqual({ before, after, alarms });
+  }
+  // Across all sources the same: 199 at minute 0.9 and one at minute 10.1 are 200.
+  let clock = 0.9 * 60_000;
+  const written: RefusalLine[] = [];
+  const fold = folding(written, () => clock, { windowMs: 10 * 60_000, spread: 200 });
+  for (let i = 0; i < 199; i++) fold.refused(refusal(`10.0.${i}.1`, "missing"));
+  clock = 10.1 * 60_000;
+  fold.refused(refusal("10.9.9.9", "missing"));
+  expect(errors(written)).toEqual([{ level: "error", text: "200 from all" }]);
+  // And not past 10 minutes.
+  let late = 0;
+  const quiet: RefusalLine[] = [];
+  const spread = folding(quiet, () => late, { windowMs: 10 * 60_000, spread: 200 });
+  for (let i = 0; i < 199; i++) spread.refused(refusal(`10.0.${i}.1`, "missing"));
+  late = 10.5 * 60_000;
+  spread.refused(refusal("10.9.9.9", "missing"));
+  expect(errors(quiet)).toEqual([]);
+});
+
+test("refusal folding: a sweep right at a window's end keeps the source: the 50th refusal then still alarms", () => {
+  let clock = 0;
+  const written: RefusalLine[] = [];
+  const fold = folding(written, () => clock, { windowMs: 10 * 60_000 });
+  for (let i = 0; i < 49; i++) fold.refused(refusal("a", "missing"));
+  clock = 10 * 60_000;
+  fold.expire(); // exactly a window after them: not forgotten yet
+  fold.refused(refusal("a", "missing"));
+  expect(written.filter((line) => line.level === "error")).toEqual([{ level: "error", text: "50 from a" }]);
+  // Strictly past the window, a sweep forgets it: 49 more and one are no 50 with the old ones.
+  const later: RefusalLine[] = [];
+  let at = 0;
+  const other = folding(later, () => at, { windowMs: 10 * 60_000 });
+  for (let i = 0; i < 49; i++) other.refused(refusal("a", "missing"));
+  at = 10 * 60_000 + 1;
+  other.expire();
+  other.refused(refusal("a", "missing"));
+  expect(later.filter((line) => line.level === "error")).toEqual([]);
+});
+
+test("refusal folding: probing spread over many sources, each quiet, is one problem line", () => {
+  let clock = 0;
+  const written: RefusalLine[] = [];
+  const fold = folding(written, () => clock, { windowMs: 10 * 60_000, addresses: 50, spread: 200 });
+  for (let i = 0; i < 400; i++) fold.refused(refusal(`10.0.${Math.floor(i / 4)}.${i % 4}`, "missing"));
+  expect(written.filter((line) => line.level === "error")).toEqual([{ level: "error", text: "200 from all" }]);
+  expect(written.filter((line) => line.level === "info")).toHaveLength(400); // each source's first: information
+  clock = 10 * 60_000;
+  for (let i = 0; i < 200; i++) fold.refused(refusal(`10.1.${Math.floor(i / 4)}.${i % 4}`, "missing"));
+  expect(written.filter((line) => line.level === "error")).toHaveLength(2); // a window later: again
+});
+
+test("an IPv6 address is counted by its /64, an IPv4-mapped one as IPv4", () => {
+  expect(sourceOf("2001:db8:1:2:aaaa:bbbb:cccc:dddd")).toBe("2001:db8:1:2::/64");
+  expect(sourceOf("2001:db8:1:2::1")).toBe("2001:db8:1:2::/64");
+  expect(sourceOf("2001:0DB8:0001:0002:0:0:0:9")).toBe("2001:db8:1:2::/64");
+  expect(sourceOf("::1")).toBe("0:0:0:0::/64");
+  expect(sourceOf("::ffff:192.0.2.7")).toBe("192.0.2.7");
+  expect(sourceOf("192.0.2.7")).toBe("192.0.2.7");
+  expect(sourceOf("unknown")).toBe("unknown");
+  const written: RefusalLine[] = [];
+  const fold = folding(written, () => 0, { alarm: 3 });
+  for (const address of ["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:ffff::9"]) fold.refused(refusal(sourceOf(address), "missing"));
+  expect(written).toEqual([{ level: "info", text: "2001:db8:1:2::/64 missing" }, { level: "error", text: "3 from 2001:db8:1:2::/64" }]);
+});
+
+test("a full backlog is a flood from however many addresses: a problem line, once per window; more within it are information", async () => {
+  let clock = 0;
+  const written: string[] = [];
+  let gate = Promise.withResolvers<void>();
+  const slowly = (level: string) => async (line: string) => {
+    await gate.promise; // the disk is slow
+    written.push(`(${level}) ${line}`);
+  };
+  const log = { info: () => {}, error: () => {}, infoAsync: slowly("info"), errorAsync: slowly("error") };
+  const listener = new HttpListener("127.0.0.1", 0, log, () => clock, 10, options({ flushMs: 1, backlog: 1, alarm: 1000 }));
+  stops.push(() => listener.close());
+  const { url } = setup({ waitSeconds: 0 }, listener);
+  const a = setup({ slug: "a", waitSeconds: 0 }, listener);
+  const b = setup({ slug: "b", waitSeconds: 0 }, listener);
+  const wrong = { authorization: "Bearer a-wrong-token-0123456789" };
+  // Three refusals of three reasons each round (none folded): one written, one waiting, the rest left out.
+  const round = async (requests: [string, Record<string, string>][]) => {
+    const before = written.length;
+    for (const [to, headers] of requests) expect((await fetch(to, { method: "POST", body: "hi", headers })).status).toBe(401);
+    await Bun.sleep(20);
+    gate.resolve();
+    await waitFor(() => written.slice(before).some((line) => line.includes("log backlog")));
+    gate = Promise.withResolvers<void>();
+    return written.slice(before).filter((line) => line.includes("log backlog"));
+  };
+  const backlog = (level: string) => new RegExp(`^\\(${level}\\) HTTP endpoints on port ${listener.port}: \\d+ refusals were not logged \\(log backlog\\)$`);
+  const first = await round([[`${url}-probe`, {}], [url, {}], [url, wrong]]);
+  expect(first).toHaveLength(1);
+  expect(first[0]).toMatch(backlog("error"));
+  clock += 5 * 60_000;
+  const second = await round([[a.url, {}], [a.url, wrong], [b.url, {}]]);
+  expect(second).toHaveLength(1);
+  expect(second[0]).toMatch(backlog("info")); // the same window: said, but no second problem
+  clock += 6 * 60_000;
+  const third = await round([[`${url}-probe`, {}], [url, {}], [url, wrong]]);
+  expect(third[0]).toMatch(backlog("error")); // a window later: a problem again
+  expect(written.filter((line) => line.startsWith("(error)") && !line.includes("log backlog"))).toEqual([]); // the refusals themselves stay information
+});
+
+test("a stalled log: problem lines wait apart, bounded, and are written ahead of the information and the backlog's line", async () => {
+  const written: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const slowly = (level: string) => async (line: string) => {
+    await gate.promise;
+    written.push(`(${level}) ${line}`);
+  };
+  const log = { info: () => {}, error: () => {}, infoAsync: slowly("info"), errorAsync: slowly("error") };
+  // Every refusal its own window, and each a problem: more problems than wait, more information too.
+  const listener = new HttpListener("127.0.0.1", 0, log, Date.now, 10, options({ flushMs: 1, backlog: 2, problems: 2, windowMs: 0, alarm: 1, spread: 1000 }));
+  stops.push(() => listener.close());
+  const { url } = setup({ waitSeconds: 0 }, listener);
+  for (let i = 0; i < 8; i++) expect((await fetch(`${url}-probe-${i}`, { method: "POST", body: "hi" })).status).toBe(401);
+  await Bun.sleep(20);
+  gate.resolve();
+  await waitFor(() => written.some((line) => line.includes("log backlog")) && written.filter((line) => line.startsWith("(info)") && !line.includes("log backlog")).length >= 2);
+  const report = written.findIndex((line) => line.includes("log backlog"));
+  const problems = written.filter((line) => line.startsWith("(error)") && !line.includes("log backlog"));
+  expect(problems.length).toBeLessThanOrEqual(3); // the one being written, and the two that wait
+  expect(written[report]).toMatch(/: \d+ refusals were not logged \(log backlog\), nor \d+ problem lines$/);
+  // Problems first, then the backlog's line, then the information that waited.
+  expect(written.slice(report + 1).every((line) => line.startsWith("(info)"))).toBe(true);
+  expect(written.slice(1, report).every((line) => line.startsWith("(error)"))).toBe(true);
+});
+
+test("closing waits for the log: the counts not said yet are written before the last endpoint's stop resolves; never past drainMs", async () => {
+  const written: string[] = [];
+  const slow = { info: () => {}, error: () => {}, infoAsync: async (line: string) => { await Bun.sleep(30); written.push(line); }, errorAsync: async (line: string) => void written.push(line) };
+  const listener = new HttpListener("127.0.0.1", 0, slow, Date.now, 10, options({ flushMs: 1 }));
+  const { ask, channel } = setup({ waitSeconds: 0 }, listener);
+  for (let i = 0; i < 3; i++) expect((await ask({ text: "hi" }, {})).status).toBe(401);
+  await channel.stop(); // the last endpoint: the listener closes, and its log is written first
+  expect(written).toEqual([
+    "HTTP endpoint /homepod: a request from 127.0.0.1 without a token was refused",
+    expect.stringMatching(/^HTTP endpoint \/homepod: 2 more requests from 127\.0\.0\.1 without a token were refused in \d+ s$/),
+  ]);
+  // A stuck log holds a shutdown up for drainMs at most.
+  const stuck = { info: () => {}, error: () => {}, infoAsync: () => new Promise<void>(() => {}), errorAsync: () => new Promise<void>(() => {}) };
+  const stalled = new HttpListener("127.0.0.1", 0, stuck, Date.now, 10, options({ flushMs: 1, drainMs: 50 }));
+  const other = setup({ waitSeconds: 0 }, stalled);
+  expect((await other.ask({ text: "hi" }, {})).status).toBe(401);
+  const started = Date.now();
+  await other.channel.stop();
+  expect(Date.now() - started).toBeLessThan(1000);
+});
+
+test("a request handled once the listener is closed is not counted: its counts are said already", async () => {
+  const lines: string[] = [];
+  const listener = new HttpListener("127.0.0.1", 0, logInto(lines), Date.now, 10, options({ flushMs: 1 }));
+  const { url } = setup({ waitSeconds: 0 }, listener);
+  await listener.close();
+  const take = (listener as unknown as { take(request: Request, server: { requestIP(): { address: string }; timeout(): void }): Promise<Response> }).take.bind(listener);
+  const response = await take(new Request(`${url}-late`, { method: "POST", body: "hi" }), { requestIP: () => ({ address: "192.0.2.1" }), timeout: () => {} });
+  expect(response.status).toBe(401);
+  await Bun.sleep(30);
+  expect(lines).toEqual([]);
+});
+
+test("an unknown path is logged by its length and a digest, never as sent: it may carry a token", async () => {
+  const { url, lines } = setup({ waitSeconds: 0 });
+  const secret = "sk-ant-oat01-pasted-into-a-path-0123456789";
+  expect((await fetch(`${url}-${secret}`, { method: "POST", body: "hi" })).status).toBe(401);
+  await waitFor(() => lines.length === 1);
+  expect(lines[0]).toBe(`(info) HTTP endpoints on port ${new URL(url).port}: a request from 127.0.0.1 to ${unknownPath(`/homepod-${secret}`)} was refused: no such endpoint`);
+  expect(lines[0]).not.toContain(secret);
+});
+
+test("an idle listener's sweep says the counts once their window is over, with no request and no close", async () => {
+  const lines: string[] = [];
+  const listener = new HttpListener("127.0.0.1", 0, logInto(lines), Date.now, 10, options({ flushMs: 1, windowMs: 100, sweepMs: 20 }));
+  stops.push(() => listener.close());
+  const { ask } = setup({ waitSeconds: 0 }, listener);
+  for (let i = 0; i < 3; i++) expect((await ask({ text: "hi" }, {})).status).toBe(401);
+  await waitFor(() => lines.length === 2);
+  expect(lines[1]).toMatch(/^\(info\) HTTP endpoint \/homepod: 2 more requests from 127\.0\.0\.1 without a token were refused in \d+ s$/);
+  expect(listener.closed).toBe(false);
 });

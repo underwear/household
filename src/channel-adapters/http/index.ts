@@ -3,6 +3,7 @@ import type { Server } from "bun";
 import type { Channel, Choices, InboundMessage, MessageRef, Place, PostRef, ReplyMode, SenderRef } from "../../core/channel";
 import { HTTP_WAIT_MAX_S, isHttpSlug } from "./kind";
 import { HouseholdError } from "../../core/errors";
+import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "./refusals";
 
 export { http, httpEndpoint, httpTokenCheck, isHttpSlug, isHttpToken, HTTP_TOKEN_MIN, HTTP_WAIT_MAX_S } from "./kind";
 
@@ -11,15 +12,19 @@ const BODY_MAX = 16 * 1024;
 /** Requests without the token an address may make in a window; after them it is refused until the window ends. */
 const FAILURES = { max: 10, windowMs: 10 * 60_000, addresses: 1000 };
 /**
- * Refusals are logged a moment after the first (`flushMs`), one write at a time; at most `backlog` wait to be
- * written, and those past it are counted, then said in one line once the rest are written.
+ * Refusals are logged a moment after the first (`flushMs`), one write at a time, problem lines first: at most
+ * `backlog` information lines and `problems` problem lines wait to be written, those past them are counted and said in
+ * one line, ahead of the information waiting. Windows over are looked for every `sweepMs`; a listener closing waits
+ * up to `drainMs` for what it still has to write. A source's repeats are folded (`RefusalFolding`, its options the
+ * rest).
  */
-const REFUSALS = { flushMs: 20, backlog: 1000 };
+const REFUSALS = { flushMs: 20, backlog: 1000, problems: 100, sweepMs: 60_000, drainMs: 2000, ...REFUSAL_FOLDING };
 
 interface Log {
   info(message: string): void;
   error(message: string): void;
-  /** As `error`, written without holding up the serving loop (refusals). */
+  /** As `info` and `error`, written without holding up the serving loop (refusals). */
+  infoAsync(message: string): Promise<void>;
   errorAsync(message: string): Promise<void>;
 }
 
@@ -49,6 +54,8 @@ interface Waiter {
 }
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
+/** A short fingerprint of a path, to tell paths apart in the log without writing them. */
+const pathDigest = (path: string) => `#${createHash("sha256").update(path).digest("hex").slice(0, 8)}`;
 
 /** An endpoint token's digest, hex: what tells two tokens apart (a reload's "is it the same endpoint"), not the token. */
 export const httpTokenDigest = (token: string): string => digest(token).toString("hex");
@@ -87,7 +94,8 @@ const status = (code: number, text?: string, headers: Record<string, string> = {
  * leaves. It turns away what is no endpoint's business before an endpoint sees it: a request without the token
  * (logged without what it carried), a path that is no endpoint's (answered the same, after the same work, so
  * endpoints are hard to find by probing), an address that keeps trying without one, and, with the token, another
- * method. Refusals are logged a moment later, together, off the request's path.
+ * method. Refusals are logged a moment later, together, off the request's path: as information, an address's repeats
+ * folded, and one problem line for an address that keeps on (`RefusalFolding`).
  */
 export class HttpListener {
   private readonly routes = new Map<string, HttpChannel>();
@@ -97,11 +105,19 @@ export class HttpListener {
   /** Every header the endpoints here take their tokens in, lower case, in a fixed order: each request reads them all. */
   private tokenHeaders: string[] = ["authorization"];
   private readonly server: Server<undefined>;
-  /** Refusals waiting to be logged, how many found the backlog full, and whether a write is under way. */
+  /** Lines waiting to be logged, problems apart, how many of each found their backlog full, and the write under way. */
   private refusals: string[] = [];
+  private problems: string[] = [];
   private unlogged = 0;
+  private unloggedProblems = 0;
+  /** When the backlog last left refusals out as a problem line: one such line per window, the rest information. */
+  private backlogProblemAt?: number;
   private flush?: ReturnType<typeof setTimeout>;
-  private writing = false;
+  private writer?: Promise<void>;
+  private readonly folding: RefusalFolding;
+  private readonly sweep: ReturnType<typeof setInterval>;
+  /** The port it listens on, kept: lines said once the server has stopped still name it. */
+  private readonly boundPort: number;
   closed = false;
 
   /** `idleSeconds`: how long a connection may sit silent before it is authorized (Bun's own default; tests shorten it). */
@@ -113,10 +129,20 @@ export class HttpListener {
       idleTimeout: idleSeconds,
       fetch: (request, server) => this.take(request, server),
     });
+    this.boundPort = this.server.port!;
+    const at = `HTTP endpoints on port ${this.boundPort}`;
+    const within = `within ${Math.round(refusalLog.windowMs / 60_000)} min`;
+    this.folding = new RefusalFolding((line) => this.refused(line), {
+      alarm: (source, count) => `${at}: ${count} requests from ${source} were refused ${within} (no such endpoint, or no or a wrong token): someone may be probing for endpoints or guessing a token`,
+      spread: (count) => `${at}: ${count} requests were refused ${within}, from however many addresses: someone may be probing for endpoints or guessing a token`,
+      others: (count, sources, span) => `${at}: ${count} more requests from ${sources} other addresses (too many to count one by one) were refused ${span}`,
+    }, now, refusalLog);
+    this.sweep = setInterval(() => this.folding.expire(), refusalLog.sweepMs);
+    this.sweep.unref?.();
   }
 
   get port(): number {
-    return this.server.port!;
+    return this.boundPort;
   }
 
   /** The endpoint answering at `slug`, if any. */
@@ -130,11 +156,11 @@ export class HttpListener {
     this.readHeaders();
   }
 
-  /** `channel` answers no more; the last one to leave closes the server. */
-  leave(slug: string, channel: HttpChannel): void {
+  /** `channel` answers no more; the last one to leave closes the server (and waits for its log, as `close`). */
+  async leave(slug: string, channel: HttpChannel): Promise<void> {
     if (this.routes.get(slug) === channel) this.routes.delete(slug);
     this.readHeaders();
-    if (this.routes.size === 0) this.close();
+    if (this.routes.size === 0) await this.close();
   }
 
   private readHeaders(): void {
@@ -142,16 +168,32 @@ export class HttpListener {
     this.tokenHeaders = names.length > 0 ? names : ["authorization"];
   }
 
-  /** No more requests: requests under way finish (their endpoints answer them), the port is free at once. */
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    void this.server.stop();
-    this.logRefusals();
+  /**
+   * No more requests: requests under way finish (their endpoints answer them), the port is free at once. The counts
+   * not said yet are said, and it resolves once everything is written, or after `drainMs` at most (a stuck log does
+   * not hold up a shutdown).
+   */
+  close(): Promise<void> {
+    if (!this.closed) {
+      this.closed = true;
+      void this.server.stop();
+      clearInterval(this.sweep);
+      this.folding.stop();
+      this.logRefusals();
+    }
+    const writer = this.writer;
+    if (!writer) return Promise.resolve();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, this.refusalLog.drainMs);
+      timer.unref?.();
+    });
+    return Promise.race([writer, late]).finally(() => clearTimeout(timer));
   }
 
   private async take(request: Request, server: Server<undefined>): Promise<Response> {
-    const address = server.requestIP(request)?.address ?? "unknown";
+    // Counted by its source: an IPv6 address by its /64.
+    const source = sourceOf(server.requestIP(request)?.address ?? "unknown");
     const slug = new URL(request.url).pathname.replace(/^\/+|\/+$/g, "");
     const channel = isHttpSlug(slug) ? this.routes.get(slug) : undefined;
     // A path that is no endpoint's is answered as a known one without its token, after the same work: probing
@@ -160,12 +202,12 @@ export class HttpListener {
     // what stops guessing; the throttle only answers them with less and keeps the log quiet.
     const token = this.check(request.headers, channel?.credential);
     if (!channel || token !== "right") {
-      if (this.throttled(address)) return status(429);
-      this.failed(address);
-      this.refused(channel
-        ? `HTTP endpoint /${slug}: a request from ${address} ${token === "missing" ? "without a token" : "with a wrong token"} was refused`
-        : `HTTP endpoints on port ${this.port}: a request from ${address} to ${JSON.stringify(`/${slug.slice(0, 60)}`)} was refused: no such endpoint`);
-      return status(401);
+      // A throttled request is refused too: it counts towards the address's problem line.
+      const throttled = this.throttled(source);
+      if (!throttled) this.failed(source);
+      // Once closed, nothing more is counted: its counts are said already.
+      if (!this.closed) this.refusedFor(source, slug, channel, token);
+      return status(throttled ? 429 : 401);
     }
     if (request.method !== "POST") return status(405, "Use POST", { allow: "POST" });
     // Bun closes a connection silent for its idle timeout, a request waiting for its bot too: one with the token
@@ -187,33 +229,73 @@ export class HttpListener {
     return right && credential ? "right" : at.given ? "wrong" : "missing";
   }
 
-  /** A refusal's line, logged with the others a moment later: writing it is no part of answering the request. */
-  private refused(line: string): void {
-    if (this.refusals.length < this.refusalLog.backlog) this.refusals.push(line);
-    else this.unlogged++;
-    if (!this.writing) this.flush ??= setTimeout(() => this.logRefusals(), this.refusalLog.flushMs);
+  /**
+   * A refusal for the folding. An unknown path is said by its length and a short digest, never as sent: it may carry
+   * what a caller meant as a token (a misplaced query, a path pasted whole).
+   */
+  private refusedFor(source: string, slug: string, channel: HttpChannel | undefined, token: TokenCheck): void {
+    if (channel) {
+      const carried = token === "missing" ? "without a token" : "with a wrong token";
+      this.folding.refused({ source, reason: `/${slug} ${token}`, text: `HTTP endpoint /${slug}: a request from ${source} ${carried} was refused`,
+        more: (count, span) => `HTTP endpoint /${slug}: ${count} more requests from ${source} ${carried} were refused ${span}` });
+      return;
+    }
+    const at = `HTTP endpoints on port ${this.boundPort}`;
+    const path = `/${slug}`;
+    this.folding.refused({ source, reason: "no such endpoint", text: `${at}: a request from ${source} to a path of ${path.length} characters (${pathDigest(path)}) was refused: no such endpoint`,
+      more: (count, span) => `${at}: ${count} more requests from ${source} to paths that are no endpoint's were refused ${span}` });
   }
 
   /**
-   * The refusals waiting, written one at a time without holding up the serving loop, those that come meanwhile too;
-   * once none waits, one line for those the full backlog left out.
+   * A line about refusals, logged with the others a moment later: writing it is no part of answering the request.
+   * Problem lines and information wait apart, each up to its bound; those past it are counted.
+   */
+  private refused(line: RefusalLine): void {
+    const [queue, bound] = line.level === "error" ? [this.problems, this.refusalLog.problems] : [this.refusals, this.refusalLog.backlog];
+    if (queue.length < bound) queue.push(line.text);
+    else if (line.level === "error") this.unloggedProblems++;
+    else this.unlogged++;
+    if (!this.writer) this.flush ??= setTimeout(() => this.logRefusals(), this.refusalLog.flushMs);
+  }
+
+  /**
+   * The lines waiting, written one at a time without holding up the serving loop, those that come meanwhile too:
+   * problems first, then the line for those a full backlog left out (`backlogLine`), then information.
    */
   private logRefusals(): void {
     clearTimeout(this.flush);
     this.flush = undefined;
-    if (this.writing) return;
-    this.writing = true;
-    void (async () => {
+    if (this.writer) return;
+    this.writer = (async () => {
       for (;;) {
-        const line = this.refusals.shift();
-        const left = line === undefined && this.unlogged > 0 ? this.unlogged : 0;
-        if (line === undefined && left === 0) break;
-        if (left > 0) this.unlogged = 0;
+        const next = this.nextLine();
+        if (!next) break;
         // A log that cannot be written is no request's business.
-        await this.log.errorAsync(line ?? `HTTP endpoints on port ${this.port}: ${left} refusals were not logged (log backlog)`).catch(() => {});
+        await (next.level === "error" ? this.log.errorAsync(next.text) : this.log.infoAsync(next.text)).catch(() => {});
       }
-      this.writing = false;
+      this.writer = undefined;
     })();
+  }
+
+  private nextLine(): RefusalLine | undefined {
+    const problem = this.problems.shift();
+    if (problem !== undefined) return { level: "error", text: problem };
+    if (this.unlogged > 0 || this.unloggedProblems > 0) return this.backlogLine();
+    const info = this.refusals.shift();
+    return info === undefined ? undefined : { level: "info", text: info };
+  }
+
+  /**
+   * The lines a full backlog left out: a flood, from however many addresses, so a problem line, once per window
+   * (`windowMs`); more within it are information.
+   */
+  private backlogLine(): RefusalLine {
+    const now = this.now();
+    const problem = this.backlogProblemAt === undefined || now - this.backlogProblemAt >= this.refusalLog.windowMs;
+    if (problem) this.backlogProblemAt = now;
+    const [left, problems] = [this.unlogged, this.unloggedProblems];
+    [this.unlogged, this.unloggedProblems] = [0, 0];
+    return { level: problem ? "error" : "info", text: `HTTP endpoints on port ${this.boundPort}: ${left} refusals were not logged (log backlog)${problems ? `, nor ${problems} problem lines` : ""}` };
   }
 
   private throttled(address: string): boolean {
@@ -288,11 +370,11 @@ export class HttpChannel implements Channel {
     this.handler = onMessage;
   }
 
-  /** A request still waiting is answered at once, with what it has. */
+  /** A request still waiting is answered at once, with what it has; the last endpoint waits for the listener's log. */
   async stop(): Promise<void> {
     this.handler = undefined;
     this.waiter?.finish();
-    this.listener.leave(this.options.slug, this);
+    await this.listener.leave(this.options.slug, this);
   }
 
   /** An authorized request: its text goes to the bot as the caller's message; the answer, once there is one. */

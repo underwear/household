@@ -62,7 +62,7 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
       house.channels.map((config) => ({ house, config, token: config.kind !== "http-endpoint" && isBotToken(config.token) ? config.token : undefined })),
     );
     const listening = new Set(wanted.filter(({ house, config }) => config.kind === "http-endpoint" && httpAllowed(house, config, reserved)).map(({ config }) => listenerKey(config)));
-    for (const [at, listener] of listeners) if (!listening.has(at)) listener.close();
+    for (const [at, listener] of listeners) if (!listening.has(at)) void listener.close();
     // A bot's house: the one holding it, while it still names it; else the first that does.
     const idOf = (token: string) => token.split(":")[0]!;
     for (const { house, token } of wanted) {
