@@ -304,7 +304,7 @@ test("statuses: received → delivered → answered at the end of the turn; a st
     await post({ kind: "turn-finished", text: "done" });
     expect(statuses()).toEqual([]);
     expect(store.byRef("work", "m1" as MessageRef)).toMatchObject({ pet: "sibling", status: "answered" });
-    expect(updates.at(-1)).toEqual({ kind: "turn-finished", house: "work", pet: "sibling" });
+    expect(updates.at(-1)).toEqual({ kind: "turn-finished", house: "work", pet: "sibling", text: "done" }); // its closing words
   } finally {
     delivery.stop();
   }
@@ -838,8 +838,8 @@ test("a prompt the agent takes is matched to the batch typed as it, also when it
     // Its steps are progress.
     await post({ kind: "tool-started", tool: "Bash", summary: "ls", turn: "t2", call: "c1" });
     expect(updates.at(-1)!.kind).toBe("progress");
-    await post({ kind: "turn-finished", text: "done", turn: "t2" });
-    expect(updates.at(-1)).toEqual({ kind: "turn-finished", house: "work", pet: "sibling", turn: "t2" });
+    await post({ kind: "turn-finished", text: " \n", turn: "t2" });
+    expect(updates.at(-1)).toEqual({ kind: "turn-finished", house: "work", pet: "sibling", turn: "t2" }); // no words: none
 
     // A CLI message's turn names it; a new session loses whatever turn was going on.
     send("from the cli");

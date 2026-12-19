@@ -96,6 +96,8 @@ export interface ChannelKindSpec {
   fields: ChannelKindField[];
   /** The kind can pass what people write in its inbox (Telegram: General) on to the default bot's own place: the `forwardGeneral` switch. */
   forwardsGeneral?: true;
+  /** Its channels only answer what they are asked (`Channel.oneWay`): a bot in one is told how its answer gets there. */
+  oneWay?: true;
 }
 
 /** The kinds of channel a build knows, by kind (the app's registry). */

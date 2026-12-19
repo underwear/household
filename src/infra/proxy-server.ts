@@ -19,6 +19,10 @@ export interface ConnectLogEntry {
   /** The address the tunnel went to, for a host that may reach public addresses only (the one checked). */
   address?: string;
   reason?: string;
+  /** A deny by the network policy (not an unknown caller, a revoked capability or the gateway's own fault). */
+  policy?: true;
+  /** The same deny came this many more times after the first was logged (at `since`), the last at `last`: one line. */
+  repeated?: { count: number; since: string; last: string };
 }
 
 /** What the gateway tells of a connection or an intercepted request: an entry of the Household event log. */
@@ -249,7 +253,7 @@ class Connection {
 
   /** Logs why, and tells the caller only `told`. */
   private deny(reason: string, told: string, fields: LogFields = {}): void {
-    this.log("DENY", { ...fields, reason });
+    this.log("DENY", { ...fields, reason, ...(told === TOLD.policy ? { policy: true as const } : {}) });
     this.reply("403 Forbidden", told);
   }
 
@@ -264,7 +268,7 @@ class Connection {
     setTimeout(() => this.client.destroy(), this.timeouts.lingerMs);
   }
 
-  private log(verdict: ConnectLogEntry["verdict"], fields: LogFields & { reason?: string; intercepted?: boolean; address?: string }): void {
+  private log(verdict: ConnectLogEntry["verdict"], fields: LogFields & { reason?: string; intercepted?: boolean; address?: string; policy?: true }): void {
     const { method = "", target = "", ...rest } = fields;
     this.options.log({ kind: "connect", ts: new Date().toISOString(), verdict, source: this.source, method, target, ...rest });
   }

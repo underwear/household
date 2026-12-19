@@ -1,3 +1,4 @@
+import type { ChannelKinds } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
 import { systemPrompt, type PromptRole } from "../core/prompts";
 import { join } from "node:path";
@@ -62,7 +63,7 @@ export interface PlacedPet {
  * not the agent's, are a config error, reported for all such pets at once, before any container is touched, so a
  * typo leaves everything running as it was.
  */
-export function placePets(agents: Agents, { houses, keys }: Pick<Household, "houses" | "keys">): PlacedPet[] {
+export function placePets(agents: Agents, { houses, keys }: Pick<Household, "houses" | "keys">, kinds: ChannelKinds = new Map()): PlacedPet[] {
   const unknown: string[] = [];
   const placed = houses.flatMap((house) =>
     house.pets.flatMap((pet) => {
@@ -75,7 +76,8 @@ export function placePets(agents: Agents, { houses, keys }: Pick<Household, "hou
         : pet.sideworker ? { kind: "sideworker", name: pet.name, parent: pet.sideworker.parent, house: house.name, cwd: pet.sideworker.cwd, ...(pet.sideworker.branch ? { branch: pet.sideworker.branch } : {}) }
         : { kind: "pet" };
       const volumes = volumesOf(house, pet).map(({ name, path, access }) => ({ name, path, access }));
-      return [{ instructions: systemPrompt({ role, features: houseFeatures(house), volumes, ...(role.kind === "pet" && pet.lifecycle ? { lifecycle: pet.lifecycle } : {}) }), house: house.name, pet: pet.name, ...(volumes.length ? { volumes } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}), ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.enabled === undefined ? {} : { enabled: pet.enabled }), ...(pet.cpus === undefined ? {} : { cpus: pet.cpus }), ...(pet.memoryMiB === undefined ? {} : { memoryMiB: pet.memoryMiB }), ...(pet.environment === undefined ? {} : { environment: pet.environment }), agent: found.agent, model: found.model, ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...mode, ...(found.settings === undefined ? {} : { settings: found.settings }), key: found.key.name, keyUse: placedKeyUse(found.use, found.agent, found.settings, !!pet.scout), secrets: pet.scout ? (pet.scout.gatewaySecrets ?? []).filter(selected => secrets.some(secret => secret.name === selected.name && !!secret.onlyForCapabilities?.some(capability => pet.scout!.capabilities?.includes(capability)))) : houseSecrets(secrets) }];
+      const oneWay = role.kind === "pet" && house.channels.some((channel) => channel.pets.includes(pet.name) && kinds.get(channel.kind)?.oneWay === true);
+      return [{ instructions: systemPrompt({ role, features: houseFeatures(house), volumes, ...(oneWay ? { oneWay } : {}), ...(role.kind === "pet" && pet.lifecycle ? { lifecycle: pet.lifecycle } : {}) }), house: house.name, pet: pet.name, ...(volumes.length ? { volumes } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}), ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.enabled === undefined ? {} : { enabled: pet.enabled }), ...(pet.cpus === undefined ? {} : { cpus: pet.cpus }), ...(pet.memoryMiB === undefined ? {} : { memoryMiB: pet.memoryMiB }), ...(pet.environment === undefined ? {} : { environment: pet.environment }), agent: found.agent, model: found.model, ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...mode, ...(found.settings === undefined ? {} : { settings: found.settings }), key: found.key.name, keyUse: placedKeyUse(found.use, found.agent, found.settings, !!pet.scout), secrets: pet.scout ? (pet.scout.gatewaySecrets ?? []).filter(selected => secrets.some(secret => secret.name === selected.name && !!secret.onlyForCapabilities?.some(capability => pet.scout!.capabilities?.includes(capability)))) : houseSecrets(secrets) }];
     }),
   );
   if (unknown.length > 0) throw new HouseholdError(unknown.join("\n"));

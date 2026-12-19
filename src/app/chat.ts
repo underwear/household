@@ -22,7 +22,7 @@ import type { Delivery, DeliveryUpdate } from "./delivery";
 import type { Conversation } from "./history";
 import { TokenBucket } from "./token-bucket";
 import { knownChannelKinds } from "./kinds";
-import { Live, LIVE_TIMING, type LiveTiming } from "./live";
+import { Live, LIVE_TIMING, type LiveSpot, type LiveTiming } from "./live";
 import { CLOCK, type Clock } from "../core/clock";
 
 export type { Opened, OpenChannels } from "./chat-channels";
@@ -519,7 +519,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const result = await tool.call({ place: spot.place, target: ref, signal }, args);
     if (result.post) {
       const record = this.posted(house, pet, spot.place, [result.post], { kind: "pet", name: pet }, result.text);
-      this.live.replied(live, { channel: open, place: spot.place });
+      this.live.replied(live, { channel: open, place: spot.place }, "pet");
       this.delivery.answered(house, pet);
       return { id: record.id, channel, place: this.channels.publicPlace(house, spot.place).id, text: result.text };
     }
@@ -586,8 +586,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!this.budget("replies", house, pet).take()) throw new HouseholdError(`too many replies (over ${repliesPerMinute} a minute): not sent, wait a little`);
     const live = this.live.turnOf(house, pet);
     if (attachment && !open.sendAttachment) throw new HouseholdError("this channel does not support sending files");
-    const posted = attachment ? [await open.sendAttachment!(where, attachment, signal)] : await open.post(where, text, choices, format);
-    this.live.replied(live, { channel: open, place: where });
+    const posted = attachment ? [await open.sendAttachment!(where, attachment, signal)] : await open.post(where, text, choices, format, live?.answers);
+    this.live.replied(live, { channel: open, place: where }, "pet");
     const record = this.posted(house, pet, where, posted, { kind: "pet", name: pet }, text, attachment ? undefined : { format, parts: posted.length, ...(choices ? { buttons: choices } : {}) });
     this.delivery.answered(house, pet);
     return { id: record.id, channel: this.records.channelId(house, spot.key), place: this.channels.publicPlace(house, where).id };
@@ -829,6 +829,15 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (update.kind === "turn-finished") {
       const context = this.turnPlaces.get(`${house}/${pet}`);
       if (!update.turn || context?.turn === update.turn) this.turnPlaces.delete(`${house}/${pet}`);
+      // A one-way channel's request waits for the bot's words: the turn that answers it, ending with words after it
+      // posted nothing anywhere, answers with those, as its reply, before it ends there. No request waits (a
+      // 0-second endpoint, one that timed out): nothing is posted.
+      const words = update.text;
+      const silent = words ? this.live.silent(house, pet, update.turn) : undefined;
+      if (words && silent?.spot.channel.oneWay && silent.spot.channel.awaits?.(silent.answers)) {
+        void this.closingWords(house, pet, silent.spot, words).finally(() => this.live.finish(house, pet, update.turn));
+        return;
+      }
       return this.live.finish(house, pet, update.turn);
     }
     if (update.kind === "turn-started") return this.turnStarted(house, pet, update.turn, update.messages);
@@ -860,7 +869,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
           ? `Household restarted while answering ${what}. No reply will come: write again.`
           : `${what} not sent: the agent seems to be in a dialog. ${this.terminalHint(house, pet, "`house pet attach`")}`;
       // Where the batch came from (never another channel); else where the pet was last written to.
-      void this.noticeTo(house, pet, first.place === undefined ? this.currentTarget(house, pet) : this.channels.spotOfMessage(house, pet, first.place), text);
+      void this.noticeTo(house, pet, first.place === undefined ? this.currentTarget(house, pet) : this.channels.spotOfMessage(house, pet, first.place), text, [first, ...more].flatMap((message) => message.ref ? [message.ref] : []));
       return;
     }
     const fromChat = messages.filter((message) => message.origin === "chat");
@@ -879,6 +888,15 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     }
     if (last) this.channels.rememberLast(house, pet, last);
     void this.passedOn(house, pet, fromChat);
+  }
+
+  /** The pet's closing words of a turn, posted as its reply where the turn answers; one refused is logged. */
+  private async closingWords(house: string, pet: string, spot: LiveSpot, text: string): Promise<void> {
+    try {
+      await this.publish(house, pet, text, undefined, undefined, undefined, undefined, "regular", this.channels.publicPlace(house, spot.place).id);
+    } catch (error) {
+      this.events.info(`bot ${house}/${pet}: its closing words were not posted as its answer (${(error as Error).message})`);
+    }
   }
 
   /**
@@ -905,7 +923,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     // no typing in the group for that.
     const quiet = messages.every(unaddressed);
     const spot = quiet ? undefined : at ? this.currentTarget(house, pet).spot : internalWork ? this.currentTarget(house, pet).spot : undefined;
-    this.live.start(house, pet, turn, spot?.channel ? { channel: spot.channel, place: { ...spot.place, ...petPlace(found, spot.place.id), kind: spot.place.kind } } : undefined);
+    this.live.start(house, pet, turn, spot?.channel ? { channel: spot.channel, place: { ...spot.place, ...petPlace(found, spot.place.id), kind: spot.place.kind } } : undefined, messages.flatMap((message) => message.ref ? [message.ref] : []));
   }
 
   /**
@@ -1050,9 +1068,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       const sender: ChatSender = { kind: "person", ref: message.from.ref, name: message.from.name };
       this.records.remember(house, { refs: [message.ref], place: place.id, pet: stopping.name, journals: [], sender, text: message.text, excerpt: message.text });
       const at = { channel, place };
-      if (trust !== "owner") return this.noticeIn(house, stopping.name, at, "Only the owner can stop it");
+      if (trust !== "owner") return this.noticeIn(house, stopping.name, at, "Only the owner can stop it", [message.ref]);
       this.seen(house, channel, message.ref);
-      if ((await this.stopPet(house, stopping.name)) === "idle") await this.noticeIn(house, stopping.name, at, `${petTitle(stopping)} is not doing anything right now`);
+      if ((await this.stopPet(house, stopping.name)) === "idle") await this.noticeIn(house, stopping.name, at, `${petTitle(stopping)} is not doing anything right now`, [message.ref]);
       return;
     }
     // A replay of a message already taken (the poller after a crash): forwarded once only.
@@ -1063,7 +1081,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       const unreadable = message.what === "rich_message" || message.what === "unknown content";
       return this.noticeIn(house, pet.name, own, unreadable
         ? "I couldn't read this message. Please resend it as plain text or a file."
-        : `${UNSUPPORTED_NAMES[message.what] ?? message.what} can't be passed on yet`);
+        : `${UNSUPPORTED_NAMES[message.what] ?? message.what} can't be passed on yet`, [message.ref]);
     }
     const { ref, edits, relayed, text, attachments } = message;
     // While a dialog of the pet waits, what its owner writes in the pet's place is the answer (a guest's is a message; files are never one).
@@ -1180,7 +1198,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   private async rejected(house: string, pet: string, spot: { channel: Channel; place: Place }, message: InboundMessage): Promise<void> {
     if (!this.delivery.reject(house, pet, { text: textOf(message), origin: "chat", ref: message.ref })) return;
     this.events.error(`workspace ${house}: a ${message.kind} from ${message.from.ref} was rejected by the security system: it carries a Household tag`);
-    await this.noticeIn(house, pet, spot, REJECTED);
+    await this.noticeIn(house, pet, spot, REJECTED, [message.ref]);
   }
 
   /**
@@ -1220,20 +1238,23 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * A notice from Household where the pet's words go (`target`); when that is a channel the pet cannot be reached
    * in now, only the log gets it, saying why. Never throws.
    */
-  private noticeTo(house: string, pet: string, target: Target, text: string): Promise<void> {
+  private noticeTo(house: string, pet: string, target: Target, text: string, about?: readonly MessageRef[]): Promise<void> {
     if (target.problem) {
       this.events.error(`bot ${house}/${pet}: notice dropped (${target.problem}): ${text}`);
       return Promise.resolve();
     }
-    return this.noticeIn(house, pet, target.spot, text);
+    return this.noticeIn(house, pet, target.spot, text, about);
   }
 
-  /** A notice from Household in a place, in pet's conversation; the log gets it when the chat cannot. Never throws. */
-  private async noticeIn(house: string, pet: string, spot: { channel?: Channel; place: Place } | undefined, text: string): Promise<void> {
+  /**
+   * A notice from Household in a place, in pet's conversation; the log gets it when the chat cannot. Never throws.
+   * `about`: the person's messages it is about (a one-way channel shows it only to the request of one of them).
+   */
+  private async noticeIn(house: string, pet: string, spot: { channel?: Channel; place: Place } | undefined, text: string, about?: readonly MessageRef[]): Promise<void> {
     if (!spot?.channel) return this.events.info(`bot ${house}/${pet}: notice (no chat): ${text}`);
     try {
       const live = this.live.turnOf(house, pet);
-      const refs = await spot.channel.notice(spot.place, text);
+      const refs = await spot.channel.notice(spot.place, text, undefined, undefined, about);
       this.live.replied(live, { channel: spot.channel, place: spot.place });
       this.posted(house, pet, spot.place, refs, { kind: "household" }, text);
     } catch (error) {

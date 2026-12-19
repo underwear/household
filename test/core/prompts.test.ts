@@ -95,3 +95,9 @@ test("a pet's prompt: how its own tasks arrive, that nobody waits for an answer,
   const sideworker = systemPrompt({ role: worker, features: none });
   expect(sideworker).not.toContain("household-task");
 });
+
+test("a bot in a one-way channel is told what its closing words do there", () => {
+  const line = "On a one-way channel (an HTTP endpoint), if you don't use your `reply` tool, your last message of the turn is sent to the caller as your answer.";
+  expect(systemPrompt({ role: pet, features: none, oneWay: true })).toContain(line);
+  expect(systemPrompt({ role: pet, features: none })).not.toContain(line);
+});

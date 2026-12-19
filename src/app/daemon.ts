@@ -110,6 +110,7 @@ import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
 import { VolumeRequests, volumeRequestTool } from "./volumes";
 import { protectedFolders } from "../infra/volume-folders";
+import { DenyFolding } from "./deny-folding";
 
 export interface DaemonDeps {
   paths: Paths;
@@ -602,7 +603,7 @@ export async function startDaemon(deps: DaemonDeps) {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
     const latest = await config.load();
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
-    const refreshed = placePets(agents, scouts.expanded(sideworkers.expanded(latest)));
+    const refreshed = placePets(agents, scouts.expanded(sideworkers.expanded(latest)), knownChannelKinds());
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
     await applyNetwork(household, wanted);
     appliedHousehold = household;
@@ -738,7 +739,7 @@ export async function startDaemon(deps: DaemonDeps) {
       }
       const household = scouts.expanded(sideworkers.expanded(configured));
       const { houses } = household;
-      const wanted = placePets(agents, household); // before any docker work: an unknown agent or key changes nothing
+      const wanted = placePets(agents, household, knownChannelKinds()); // before any docker work: an unknown agent or key changes nothing
       assertOwners(houses); // nor an owner id typed wrong
       // Inboxes first: an inbox left, paused or removed checks and queues nothing more while the rest of the reload
       // (VMs, channels) takes its time, and what it queued for a bot is withdrawn now (and once more at the end). Only
@@ -940,6 +941,8 @@ export async function startDaemon(deps: DaemonDeps) {
     },
   });
   let agentApi: ReturnType<typeof serveAgentApi> | undefined;
+  // A bot that keeps trying a host its policy does not allow: one line for the repeats, not one each.
+  const denies = new DenyFolding((entry) => events.append({ type: "proxy", ...entry }));
   events.info("starting: host proxy and isolated bot VMs");
   try {
     // The first job, so a reload that comes in meanwhile waits for the agent API and the fresh gateway image.
@@ -962,7 +965,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await startWeb(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
       await network.reset((entry) => {
         if(entry.subject?.kind==="scout"){scouts.networkFact(entry.subject.name,entry.pet!,entry.target,entry.kind==="connect"?entry.verdict:String(entry.status));events.append({type:"proxy",...entry,target:"[scout network activity]",reason:undefined});}
-        else events.append({ type: "proxy", ...entry });
+        else denies.log(entry);
       }, { guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers) });
       return loaded;
     });
@@ -977,6 +980,7 @@ export async function startDaemon(deps: DaemonDeps) {
     subscriptionKeys.stop();
     await claudeSignins.stop();
     await network.stop();
+    denies.stop();
     await chat.stop();
     onboarding.stopAll();
     await agentApi?.stop();
@@ -1057,6 +1061,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await agentApi?.stop();
       await web?.stop();
       await network.stop();
+      denies.stop();
       await closed;
       events.info("stopped");
     },

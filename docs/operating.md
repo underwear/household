@@ -100,7 +100,7 @@ house logs --bot <bot> --kind network       # its network requests, and why one 
 house bot logs <workspace> <bot> --source setup
 ```
 
-The admin shows them under **Logs** on a bot's page. Backups: [Back up and move](../backup/).
+The admin shows them under **Logs** on a bot's page. A bot that keeps trying a host its network policy does not allow gets one line for the first denial and, some minutes later, one that counts the repeats and how long they went on ("×129 more in 6 min"), not a line each. Backups: [Back up and move](../backup/).
 
 ## Troubleshooting
 

@@ -10,6 +10,7 @@ import { WebAuth } from "../../src/app/web-auth";
 import { webRoutes } from "../../src/app/web-routes";
 import { ConfigStore } from "../../src/infra/config-store";
 import { EventLog } from "../../src/infra/event-log";
+import { WEBSOCKET_REFUSED } from "../../src/infra/mitm-server";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
 
@@ -266,4 +267,10 @@ test("Claude Code's managed-settings 404 on every start is no problem; another 4
   const settings = logLine({ ...request, target: "api.anthropic.com:443/api/claude_code/settings", status: 404 } as never);
   expect(settings?.level).toBe("info");
   expect(logLine({ ...request, target: "api.anthropic.com:443/v1/messages", status: 404 } as never)?.level).toBe("warn");
+});
+
+test("the gateway's own 426 to a WebSocket is no problem (the client uses HTTPS instead); a host's own 426 still is", () => {
+  const refused = { ...request, method: "GET", target: "api.openai.com:443/v1/responses", status: 426, swapped: false, reason: WEBSOCKET_REFUSED };
+  expect(logLine(refused as never)).toMatchObject({ level: "info", text: `GET api.openai.com:443/v1/responses → 426 — ${WEBSOCKET_REFUSED}` });
+  expect(logLine({ ...request, status: 426 } as never)?.level).toBe("warn");
 });

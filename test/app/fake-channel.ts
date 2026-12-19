@@ -11,6 +11,10 @@ export class FakeChannel implements Channel {
   readonly inbox = "General";
   /** Set: it only answers what it is asked (an HTTP endpoint), as `Channel.oneWay`. */
   oneWay?: true;
+  /** Set: it shows typing, as `Channel.typing`. */
+  typing?: (place: Place, signal: AbortSignal, answers?: readonly MessageRef[]) => Promise<void>;
+  /** Set: whether a request waits for a turn on these messages, as `Channel.awaits`. */
+  awaits?: (answers: readonly MessageRef[]) => boolean;
   calls: string[] = [];
   stopped = false;
   /** When set, posts and notices fail with it. */
@@ -30,9 +34,13 @@ export class FakeChannel implements Channel {
     return [this.record(`post ${place.title}: ${text}${shown(choices)}`)];
   }
 
-  async notice(place: Place, text: string, choices?: Choices): Promise<PostRef[]> {
+  async notice(place: Place, text: string, choices?: Choices, _format?: "plain" | "html", about?: readonly MessageRef[]): Promise<PostRef[]> {
+    this.noticesAbout.push(about);
     return [this.record(`notice ${place.title}: ${text}${shown(choices)}`)];
   }
+
+  /** The messages each notice was about (`Channel.notice`'s `about`), in turn. */
+  noticesAbout: (readonly MessageRef[] | undefined)[] = [];
 
   /** Recorded as `choices <ref>: {choices}`, with ` — <note>` when there is one; a replacement also in `replaced`. */
   async setChoices(ref: PostRef, choices: Choices, note?: string, replacement?: { text: string; link?: LinkButton }): Promise<void> {

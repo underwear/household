@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { formatEvent } from "../../src/infra/event-log";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { EventLog, formatEvent } from "../../src/infra/event-log";
+import { tempDir } from "../helpers";
 
 test("untrusted proxy fields cannot inject terminal escapes or fake lines", () => {
   const line = formatEvent({
@@ -40,4 +43,17 @@ test("tool names are cut to one line too, and bidi or zero-width characters show
   expect(line).toContain("tool Bash 10:00:00 PET");
   expect(line).toContain("ls \\u{202e}gnp.exe\\u{200b}");
   expect(line.length).toBeLessThan(400);
+});
+
+test("an error written without holding up the caller lands in the file with the others, and rotation still counts it", async () => {
+  const path = join(tempDir(), "events.jsonl");
+  const printed: string[] = [];
+  const log = new EventLog(path, (line) => printed.push(line), { maxBytes: 300, keep: 1 });
+  log.error("first, written at once");
+  await log.errorAsync("second, written later");
+  await log.errorAsync("third, past the size: the file rotates first");
+  const lines = (file: string) => readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line).message);
+  expect([...lines(`${path}.1`), ...lines(path)]).toEqual(["first, written at once", "second, written later", "third, past the size: the file rotates first"]);
+  expect(lines(path)).toEqual(["third, past the size: the file rotates first"]);
+  expect(printed).toHaveLength(3);
 });
