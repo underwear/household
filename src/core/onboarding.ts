@@ -162,6 +162,12 @@ export interface FoundGroup {
   problems: string[];
 }
 
+/**
+ * Watches a new bot for its owner (the first to write in private) and, with `group`, its group, until `timeoutMs`
+ * (the messenger's own default when absent) or `signal`: whether it found what it watched for.
+ */
+export type WatchBot = (token: string, options: { group: boolean; signal: AbortSignal; timeoutMs?: number; onContact: (contact: Contact) => void; onGroup: (group: FoundGroup) => void }) => Promise<"done" | "timeout">;
+
 /** How a Slack member finds their member ID, for the owner's step. */
 export const SLACK_MEMBER_STEPS = ["In Slack, open your profile → **More** (⋯) → **Copy member ID**.", "Paste it here."];
 

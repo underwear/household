@@ -5,7 +5,7 @@ import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } f
 import { formatVersion, householdVersion } from "../app/version";
 import { DEFAULT_AGENT, hostLoginRefresher, keyKind, knownAgents, placePets, type LoginRefresher } from "../app/agents";
 import { configCheck, knownChannelKinds } from "../app/kinds";
-import { channelChecks, checkFields } from "../app/channel-fields";
+import { channelChecks, checkFields, messengerSetup } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
 import { releasedImageFor } from "../app/agent-images";
 import { exportHousehold } from "../app/export";
@@ -24,10 +24,8 @@ import { MORE_USAGE, runMore } from "./commands";
 import { connectCodex } from "../app/codex-login";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
-import { resolveSlackDm } from "../channel-adapters/slack/setup";
 import { update } from "./update";
 import { consoleTerminal } from "./terminal";
-import { checkGroup, getMe, watchSetup } from "../channel-adapters/telegram";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, groupUsage, runScouts } from "./scouts";
@@ -130,21 +128,21 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
 async function startOnboarding(paths: Paths, config: ConfigStore, refresher: LoginRefresher): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
   const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API;
+  const messengers = messengerSetup(telegramApi);
   await onboard({
     terminal: consoleTerminal(), config, capacity: hostCapacity(),
     async checkBot(token, household, house, kind, chat) {
       const checked = await checkFields(knownChannelKinds(), channelChecks(telegramApi), kind, { token }, { household, house, ...(chat ? { chat } : {}) });
-      const me = await getMe(checked.own.token ?? token, telegramApi);
-      return { ...checked, bot: `@${me.username}` };
+      return { ...checked, bot: await messengers.botName(checked.own.token ?? token) };
     },
-    botName: async (token) => `@${(await getMe(token, telegramApi, 3000)).username}`,
+    botName: (token) => messengers.botName(token, 3000),
     async checkSlack(tokens, member, household, house) {
       const checked = await checkFields(knownChannelKinds(), channelChecks(telegramApi), "slack-private", tokens, { household, house });
-      const found = await resolveSlackDm(checked.own.token!, member);
+      const found = await messengers.memberDm(checked.own.token!, member);
       return { ...checked, chat: found.chat, owner: found.owner };
     },
-    watch: (token, options) => watchSetup(token, { ...options, apiBase: telegramApi }),
-    checkGroup: (token, chat) => checkGroup(token, chat, telegramApi),
+    watch: messengers.watch,
+    checkGroup: messengers.checkGroup,
     codexLogin: (name) => connectCodex(paths, config, name, console.log, refresher),
     claudeSignin: (name, terminal) => signInClaude(terminal, paths, name),
     claudeHere: async () => Bun.which("claude") !== null,
@@ -167,7 +165,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, refresher: Log
 
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
-    paths, config, agents: knownAgents(), run: runCommand, telegramApi: process.env.HOUSEHOLD_TELEGRAM_API,
+    paths, config, agents: knownAgents(), run: runCommand, messengers: messengerSetup(process.env.HOUSEHOLD_TELEGRAM_API),
     released: (tag, contextDir) => releasedImageFor(tag, contextDir),
   });
   for (const { ok, text, warning } of findings) console.log(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);

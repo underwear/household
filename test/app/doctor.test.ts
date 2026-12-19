@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { knownAgents } from "../../src/app/agents";
+import { messengerSetup } from "../../src/app/channel-fields";
 import { doctor, type DoctorDeps } from "../../src/app/doctor";
 import { VERSION } from "../../src/app/version";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -16,7 +17,7 @@ afterAll(() => telegram.stop());
 async function setup(run: DoctorDeps["run"], released?: DoctorDeps["released"]) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   const config = new ConfigStore(paths.configFile);
-  const check = () => doctor({ paths, config, agents: knownAgents(), run, telegramApi: telegram.url, ...(released ? { released } : {}) });
+  const check = () => doctor({ paths, config, agents: knownAgents(), run, messengers: messengerSetup(telegram.url), ...(released ? { released } : {}) });
   return { paths, config, check };
 }
 
@@ -94,7 +95,7 @@ test("an invalid config fails its check and skips the bots it would name", async
 test("a Telegram that does not answer is unreachable, not a refusal", async () => {
   const { paths, config } = await setup(healthy);
   await house(config);
-  const nowhere = await doctor({ paths, config, agents: knownAgents(), run: healthy, telegramApi: "http://127.0.0.1:1" });
+  const nowhere = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup("http://127.0.0.1:1") });
   expect(nowhere.filter((finding) => finding.text.startsWith("bot"))).toEqual([
     { ok: false, text: "bot of house work, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: unreachable)" },
   ]);
@@ -115,6 +116,85 @@ test("a token that is no bot token is a failure, and is never sent to Telegram",
   expect(await check()).toContainEqual({ ok: false, text: "bot of house work, channel Telegram Bot DM (threaded): its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather); not sent to Telegram" });
   expect(telegram.calls.length).toBe(before);
 });
+
+/** A Bot API that answers getMe per token as `bots` says: threads on or off, refused, failing, or never. */
+function botsApi(bots: Record<string, { username: string; threads: boolean } | "refused" | "failing" | "silent">) {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, async fetch(request) {
+    const bot = bots[new URL(request.url).pathname.split("/")[1]!.slice(3)];
+    if (bot === "refused" || bot === undefined) return Response.json({ ok: false, error_code: 401, description: "Unauthorized" }, { status: 401 });
+    if (bot === "failing") return Response.json({ ok: false, error_code: 502, description: "Bad Gateway" }, { status: 502 });
+    if (bot === "silent") return new Promise<Response>(() => {});
+    return Response.json({ ok: true, result: { id: 1, is_bot: true, username: bot.username, has_topics_enabled: bot.threads } });
+  } });
+  return { url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+}
+
+/** A Slack Web API that knows the apps of `apps` (by bot token): their workspace, and whether the chat asked about is a DM. */
+function slackApi(apps: Record<string, { team: string; im: boolean }>) {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const app = apps[request.headers.get("authorization")?.replace("Bearer ", "") ?? ""];
+    if (!app) return Response.json({ ok: false, error: "invalid_auth" });
+    if (new URL(request.url).pathname.endsWith("/auth.test")) return Response.json({ ok: true, team_id: app.team, bot_id: "BBOT", user_id: "UBOT" });
+    return Response.json({ ok: true, channel: { is_im: app.im } });
+  } });
+  return { url: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true) };
+}
+
+test("each bot once, Telegram's before Slack's, in plain words: threads on and off, a group bot, a shared token, bad, refused, failing and silent tokens, Slack apps", async () => {
+  const tg = (id: number) => `${id}:token-of-a-doctor-test-bot-000000000`;
+  const xoxb = (name: string) => `xoxb-${name}-0000000000000000000000`;
+  const app = "xapp-1-A0000-0000000000000000000000";
+  const bots = botsApi({ [tg(1)]: { username: "on_bot", threads: true }, [tg(2)]: { username: "off_bot", threads: false }, [tg(3)]: { username: "group_bot", threads: false }, [tg(4)]: "refused", [tg(5)]: "failing", [tg(6)]: "silent" });
+  const slack = slackApi({ [xoxb("dm")]: { team: "TTEST", im: true }, [xoxb("room")]: { team: "TTEST", im: false }, [xoxb("elsewhere")]: { team: "TOTHER", im: true } });
+  try {
+    const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+    const config = new ConfigStore(paths.configFile);
+    await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-doctor-test" });
+    for (const name of ["work", "home"]) {
+      await config.createHouse(name);
+      await config.addPet(name, "sibling", { key: "claude" });
+      await config.addOwner(name, "telegram", "1");
+    }
+    await config.addChannel("work", { kind: "slack-private", token: "xoxb-short", appToken: app, chat: "TTEST:DBAD", name: "Malformed" });
+    await config.addChannel("work", { kind: "telegram-private", token: tg(1), chat: "1" });
+    await config.addChannel("work", { kind: "telegram-group", token: tg(1), chat: "-1001" });
+    await config.addChannel("work", { kind: "telegram-group", token: tg(3), chat: "-1003" });
+    await config.addChannel("work", { kind: "slack-private", token: xoxb("dm"), appToken: app, chat: "TTEST:DONE", name: "Inbox" });
+    await config.addChannel("work", { kind: "telegram-dm", token: "not-a-bot-token", chat: "1" });
+    await config.addChannel("home", { kind: "telegram-private", token: tg(2), chat: "1" });
+    await config.addChannel("home", { kind: "slack-private", token: xoxb("room"), appToken: app, chat: "TTEST:DTWO" });
+    await config.addChannel("home", { kind: "slack-private", token: xoxb("elsewhere"), appToken: app, chat: "TTEST:DTHREE" });
+    await config.addChannel("home", { kind: "telegram-plain-group", token: tg(4), chat: "-1004" });
+    await config.addChannel("home", { kind: "telegram-dm", token: tg(5), chat: "1" });
+    await config.addChannel("home", { kind: "telegram-private", token: tg(6), chat: "2" });
+    const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(bots.url, slack.url) });
+    // The whole report, so the bots' lines keep their place in it: after the keys, before the daemon.
+    expect(findings).toEqual([
+      { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
+      { ok: true, text: "microsandbox: 0.7.13, virtualization ready" },
+      { ok: true, text: "python3: file helpers ready (skills, instructions, inbox)" },
+      { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },
+      { ok: true, text: `config: valid, houses: work, home, pets: 2 (${paths.configFile})` },
+      { ok: true, warning: true, text: "channel Telegram Bot DM (threaded) of house home: its chat 2 is not among the owners, so its person is a guest there (`house owner add home telegram 2` if they are yours)" },
+      { ok: true, text: "key claude (subscription): pets work/sibling, home/sibling" },
+      { ok: true, text: "bot of house work, channel Telegram Bot DM (threaded): @on_bot, threads on" },
+      { ok: true, text: "bot of house work, channel Telegram Bot Group (topics): @group_bot, group bot" },
+      { ok: false, text: "bot of house work, channel Telegram Bot DM: its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather); not sent to Telegram" },
+      { ok: false, text: "bot of house home, channel Telegram Bot DM (threaded): @off_bot has threads off; turn on Threaded Mode in BotFather (Bot Settings → Threads Settings)" },
+      { ok: false, text: "bot of house home, channel Telegram Bot Group: Telegram did not accept the token (Telegram getMe failed (401): Unauthorized)" },
+      { ok: false, text: "bot of house home, channel Telegram Bot DM: Telegram unreachable (Telegram getMe failed (502): Bad Gateway)" },
+      { ok: false, text: "bot of house home, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: no answer in time)" },
+      { ok: false, text: "house work, Slack channel Malformed: needs bot and Socket Mode app tokens" },
+      { ok: true, text: "house work, Slack channel Inbox: bot and private conversation verified; Socket Mode connects at daemon start" },
+      { ok: false, text: "house home, Slack channel TTEST:DTWO: not a bot DM" },
+      { ok: false, text: "house home, Slack channel TTEST:DTHREE: bot or DM could not be verified; check token, workspace and scopes" },
+      { ok: true, text: "daemon: not running; start it with `house start`" },
+    ]);
+  } finally {
+    bots.stop();
+    slack.stop();
+  }
+}, 20_000);
 
 test("with every image released, Docker is not asked for; one built here needs it", async () => {
   const commands: string[] = [];

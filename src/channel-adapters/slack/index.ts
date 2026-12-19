@@ -9,6 +9,8 @@ import { blocks, cut, escapeSlack, pieces, plainHtml, quietMarkdown, slackComman
 import { HouseholdError } from "../../core/errors";
 export { SlackBot } from "./bot";
 export { slack, slackPrivate, slackTokenCheck, slackAppTokenCheck, isSlackBotToken, isSlackAppToken } from "./kind";
+export { SlackWebApi } from "./api";
+export { checkSlackTokens, resolveSlackDm } from "./setup";
 
 interface Shown { text: string; notice?: boolean; }
 const MAX_FILE = 20 * 1024 * 1024;

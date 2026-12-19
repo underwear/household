@@ -3,7 +3,7 @@ import { houseFeatures, previewSettings } from "../core/house-features";
 import { findHouse, type Household, type House } from "../core/household";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { assertName } from "../core/names";
-import { CHANNELS, DEFAULT_BOT, KEY_METHODS, SETUP_FEATURES, PROVIDERS, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type Provider } from "../core/onboarding";
+import { CHANNELS, DEFAULT_BOT, KEY_METHODS, SETUP_FEATURES, PROVIDERS, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type Provider, type WatchBot } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
 import type { AlsoChannel, ConfigStore } from "../infra/config-store";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
@@ -17,8 +17,8 @@ export interface OnboardDeps {
   checkSlack(tokens: { token: string; appToken: string }, member: string, household: Household, house: string): Promise<{ own: Record<string, string>; also: AlsoChannel[]; chat: string; owner: string }>;
   /** A configured bot's @username, when Telegram tells. */
   botName(token: string): Promise<string | undefined>;
-  /** Watches a new bot for its owner (the first to write in private) and, with `group`, its group, for a few minutes (or until `signal` aborts). */
-  watch(token: string, options: { group: boolean; signal: AbortSignal; onContact: (contact: Contact) => void; onGroup: (group: FoundGroup) => void }): Promise<"done" | "timeout">;
+  /** Watches a new bot for its owner and, with `group`, its group, for a few minutes (or until `signal` aborts). */
+  watch: WatchBot;
   /** What a group the bot is in still needs. */
   checkGroup(token: string, chat: string): Promise<FoundGroup>;
   /** Household's own ChatGPT sign-in, saved as key `name`. */

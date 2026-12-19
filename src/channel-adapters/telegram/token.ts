@@ -20,6 +20,25 @@ export const getMe = (token: string, apiBase?: string, timeoutMs = 10_000) => ne
 /** 401 and 404 are Telegram's answers to a token it does not know. */
 export const isRefusedToken = (error: unknown) => error instanceof TelegramError && (error.code === 401 || error.code === 404);
 
+/**
+ * A configured bot's token asked of Telegram (`getMe`), for `house doctor`: it must be valid and, with `threads`, the
+ * bot needs threads (Threaded Mode). The text never holds the token.
+ */
+export async function checkBotToken(token: string, apiBase: string | undefined, threads: boolean): Promise<{ ok: boolean; text: string }> {
+  if (!isBotToken(token)) return { ok: false, text: "its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather); not sent to Telegram" };
+  try {
+    const me = await getMe(token, apiBase);
+    if (threads && !me.has_topics_enabled) {
+      return { ok: false, text: `@${me.username} has threads off; turn on Threaded Mode in BotFather (Bot Settings → Threads Settings)` };
+    }
+    return { ok: true, text: `@${me.username}${threads ? ", threads on" : ", group bot"}` };
+  } catch (error) {
+    // A TelegramError never holds the token.
+    const what = isRefusedToken(error) ? "Telegram did not accept the token" : "Telegram unreachable";
+    return { ok: false, text: `${what} (${(error as Error).message})` };
+  }
+}
+
 /** How long a kept token's @username is good for, and how long to wait after Telegram could not tell (doubling, up to an hour). */
 const FRESH_MS = 10 * 60_000;
 const FIRST_BACKOFF_MS = 30_000;

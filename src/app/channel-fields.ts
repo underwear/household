@@ -1,22 +1,86 @@
 import { httpTokenCheck } from "../channel-adapters/http";
-import { slackTokenCheck, slackAppTokenCheck } from "../channel-adapters/slack";
-import { telegramBotToken } from "../channel-adapters/telegram";
-import type { ChannelConfig, ChannelKinds, FieldCheck } from "../core/channels";
+import { checkSlackTokens, resolveSlackDm, slackTokenCheck, slackAppTokenCheck, SlackWebApi } from "../channel-adapters/slack";
+import { checkBotToken, checkGroup, getMe, telegramBotToken, watchSetup } from "../channel-adapters/telegram";
+import { channelName, type ChannelConfig, type ChannelKinds, type FieldCheck } from "../core/channels";
 import { HouseholdError } from "../core/errors";
-import type { Household } from "../core/household";
+import type { House, Household } from "../core/household";
+import type { FoundGroup, WatchBot } from "../core/onboarding";
 import type { AlsoChannel } from "../infra/config-store";
+import { knownChannelKinds } from "./kinds";
 
 /** What checks each kind's fields that have a check: by kind, then by field key. */
 export type ChannelChecks = ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>;
 
 /**
  * The FieldChecks of the kinds' fields, from their adapter packages: one bot token check for every Telegram kind
- * (it asks the Bot API at `telegramApi`, the real one when absent). Make one per process: it remembers what it
- * learnt of the tokens it saw (a bot's @username).
+ * (it asks the Bot API at `telegramApi`, the real one when absent; Slack's Web API at `slackApi`, likewise). Make
+ * one per process: it remembers what it learnt of the tokens it saw (a bot's @username).
  */
-export function channelChecks(telegramApi?: string): ChannelChecks {
+export function channelChecks(telegramApi?: string, slackApi?: string): ChannelChecks {
   const botToken = telegramBotToken(telegramApi);
-  return new Map([["telegram-dm", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-private", new Map([["token", botToken]])], ["telegram-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-plain-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["slack-private", new Map([["token", slackTokenCheck()], ["appToken", slackAppTokenCheck]])], ["http-endpoint", new Map([["token", httpTokenCheck]])]]);
+  return new Map([["telegram-dm", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-private", new Map([["token", botToken]])], ["telegram-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-plain-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["slack-private", new Map([["token", slackTokenCheck(slackApi)], ["appToken", slackAppTokenCheck]])], ["http-endpoint", new Map([["token", httpTokenCheck]])]]);
+}
+
+/** One line of what the messengers say of the configured bots: whether the bot works, where it is, never a token. */
+export interface BotFinding {
+  ok: boolean;
+  text: string;
+}
+
+/**
+ * What setting up and checking a messenger's bot asks of the messenger, beyond the fields' checks: a new bot's
+ * first contact (owner and group), its name, a member's DM with it, and the configured bots' health.
+ */
+export interface MessengerSetup {
+  watch: WatchBot;
+  /** What a group the bot is in still needs. */
+  checkGroup: (token: string, chat: string) => Promise<FoundGroup>;
+  /** The bot's @username, as its messenger tells it (within `timeoutMs`, ten seconds when absent). */
+  botName: (token: string, timeoutMs?: number) => Promise<string>;
+  /** The DM of workspace member `member` with the bot: the channel's chat, its owner's id and a link to it. */
+  memberDm: (token: string, member: string) => Promise<{ chat: string; owner: string; url: string }>;
+  /** `house doctor`'s look at the bots of `houses`, each asked of its messenger: one line per bot, in order. */
+  checkBots: (houses: House[]) => Promise<BotFinding[]>;
+}
+
+/** The messengers' setup, from their adapter packages: the Bot API at `telegramApi` and Slack's Web API at `slackApi` (the real ones when absent). */
+export function messengerSetup(telegramApi?: string, slackApi?: string): MessengerSetup {
+  return {
+    watch: (token, options) => watchSetup(token, { ...options, apiBase: telegramApi }),
+    checkGroup: (token, chat) => checkGroup(token, chat, telegramApi),
+    botName: async (token, timeoutMs) => `@${(await getMe(token, telegramApi, timeoutMs)).username}`,
+    memberDm: (token, member) => resolveSlackDm(token, member, new SlackWebApi(token, slackApi)),
+    checkBots: async (houses) => [...await telegramBots(houses, telegramApi), ...await slackApps(houses, slackApi)],
+  };
+}
+
+/**
+ * Each Telegram bot once, where it is first configured (a bot may run several channels): its token with Telegram.
+ * It needs threads when it runs a threaded private chat.
+ */
+async function telegramBots(houses: House[], telegramApi: string | undefined): Promise<BotFinding[]> {
+  const bots = new Map<string, string>();
+  for (const house of houses) {
+    for (const channel of house.channels) if ((channel.kind === "telegram-private" || channel.kind === "telegram-dm" || channel.kind === "telegram-group" || channel.kind === "telegram-plain-group") && !bots.has(channel.token)) bots.set(channel.token, `house ${house.name}, channel ${channelName(knownChannelKinds(), channel)}`);
+  }
+  const findings: BotFinding[] = [];
+  for (const [token, where] of bots) {
+    const threads = houses.some(house => house.channels.some(channel => channel.kind === "telegram-private" && channel.token === token));
+    const { ok, text } = await checkBotToken(token, telegramApi, threads);
+    findings.push({ ok, text: `bot of ${where}: ${text}` });
+  }
+  return findings;
+}
+
+/** Each Slack DM channel: its app's two tokens, and the DM, with Slack. */
+async function slackApps(houses: House[], slackApi: string | undefined): Promise<BotFinding[]> {
+  const findings: BotFinding[] = [];
+  for (const house of houses) for (const channel of house.channels) {
+    if (channel.kind !== "slack-private") continue;
+    const { ok, text } = await checkSlackTokens(channel.token, channel.appToken, channel.chat, slackApi);
+    findings.push({ ok, text: `house ${house.name}, Slack channel ${channel.name ?? channel.chat}: ${text}` });
+  }
+  return findings;
 }
 
 const fieldOf = (channel: ChannelConfig, key: string) => (channel as unknown as Record<string, unknown>)[key];
