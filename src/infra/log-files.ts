@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, renameSync, writeSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { NO_LOG, type LogCursor } from "../core/log-cursor";
 
 /** A log kept to a size: past `maxBytes` the file becomes `<path>.1` (`.1` becomes `.2`, …), `keep` old files in all. */
@@ -27,6 +28,19 @@ export class RotatingLog {
     if (this.size > 0 && this.size + bytes.length > this.rotation.maxBytes) this.rotate();
     for (let written = 0; written < bytes.length; ) written += writeSync(this.fd!, bytes, written);
     this.size += bytes.length;
+  }
+
+  /**
+   * As `append`, but the write does not hold up the caller (a line off a server's request path). It goes to the
+   * file by its path, so a rotation meanwhile only puts it in the file before; lines written at once may land out
+   * of order.
+   */
+  appendAsync(text: string): Promise<void> {
+    const bytes = Buffer.from(text);
+    if (this.fd === undefined) this.open();
+    if (this.size > 0 && this.size + bytes.length > this.rotation.maxBytes) this.rotate();
+    this.size += bytes.length;
+    return appendFile(this.path, bytes);
   }
 
   close(): void {

@@ -1,4 +1,4 @@
-import { HttpChannel, HttpListener } from "../channel-adapters/http";
+import { HttpChannel, HttpListener, httpTokenDigest } from "../channel-adapters/http";
 import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken } from "../channel-adapters/slack";
 import { isBotToken, TelegramBot, TelegramChannel } from "../channel-adapters/telegram";
 import type { Channel } from "../core/channel";
@@ -135,8 +135,9 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
           }
           nextListeners.set(at, listener);
           routes.add(`${at}/${config.chat}`);
-          // Its path, address, header and token are what it is; what it answers changes in place.
-          const connection = JSON.stringify([at, config.chat, config.authHeader, config.token]);
+          // Its path, address, header and token are what it is (the token by its digest: no copy of it kept here);
+          // what it answers changes in place.
+          const connection = JSON.stringify([at, config.chat, config.authHeader, httpTokenDigest(config.token)]);
           const before = channels.get(name);
           const options = { replyText: config.replyText ?? "", waitSeconds: config.waitSeconds ?? 0 };
           const channel = before?.token === connection && before.channel instanceof HttpChannel && before.channel.listener === listener ? before.channel

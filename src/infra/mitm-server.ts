@@ -59,6 +59,9 @@ export interface InterceptorOptions {
   observe?: (pet: PetIdentity, target: Endpoint, headers: Headers) => void;
 }
 
+/** Why a request to upgrade its connection is refused, as logged (and told the client). */
+export const WEBSOCKET_REFUSED = "WebSocket refused: the gateway fills keys per request and does not relay WebSockets";
+
 // Hop-by-hop headers, plus accept-encoding: fetch negotiates compression itself and hands us decoded bodies,
 // which is also why content-encoding and content-length must not be copied back.
 const DROPPED_REQUEST_HEADERS = ["host", "connection", "proxy-connection", "proxy-authorization", "x-household-token", "keep-alive", "transfer-encoding", "accept-encoding"];
@@ -69,7 +72,8 @@ const DROPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfe
  * credentials in place of whatever credential headers it sent; fails closed: a request whose pet has none, whose
  * secret is missing, or that sent no credential header, is refused here. An owner's secret is filled in only
  * where its placeholder stands; the request goes to the tunnel's host whatever its Host header says.
- * Bodies stream back untouched (SSE included). It knows headers and secrets, not agents.
+ * Bodies stream back untouched (SSE included); a request to upgrade the connection (a WebSocket) is refused with
+ * 426, so the client uses plain HTTP. It knows headers and secrets, not agents.
  * Keep-alive works (requests on one connection one after another); pipelined HTTP/1.1 is not supported.
  */
 export function startInterceptor(options: InterceptorOptions): Interceptor {
@@ -106,6 +110,11 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
         log(status, reason);
         return new Response(`Household gateway: ${reason}\n`, { status, headers });
       };
+      // One request and its answer at a time: what is checked (the key, its allowance) and logged is per request,
+      // and an upgraded connection (a WebSocket) would carry any number of them past that. Replayed, the upgrade's
+      // 101 came back with nothing behind it, and the client retried before falling back to HTTP; told 426 at once
+      // (with the protocol to use, as a 426 must), it uses HTTPS through the gateway from the start.
+      if (request.headers.has("upgrade")) return refuse(WEBSOCKET_REFUSED, 426, { upgrade: "HTTP/1.1", connection: "Upgrade" });
       let upstream: Response;
       try {
         const found = options.credentials(session.pet, session.target);

@@ -106,6 +106,7 @@ test("bridge runs protocol in child, preserves dialogs, sends safely, interrupts
   const fake = join(root, "fake.mjs");
   await writeFile(fake, `import {createInterface} from 'node:readline';
 if(process.env.OPENAI_API_KEY || process.env.HOUSEHOLD_CODEX_TOKEN) process.exit(2);
+if(process.argv.includes('features.api_key_model_discovery=false')) process.exit(3); // a subscription's catalog is its account's
 const out=p=>process.stdout.write(JSON.stringify(p)+'\\n');
 createInterface({input:process.stdin}).on('line',line=>{const p=JSON.parse(line);const reply=result=>out({id:p.id,result});
 if(p.method==='initialize')reply({});
@@ -171,6 +172,8 @@ if(p.method==='turn/start'){seen.turn=p.params;writeFileSync(${JSON.stringify(ob
   expect(seen.thread).not.toHaveProperty("config");
   expect(seen.args.some((arg: string) => arg.startsWith("model_reasoning_effort="))).toBe(false);
   expect(seen.args).toContain('forced_login_method="api"');
+  expect(seen.args).toContain("features.api_key_model_discovery=false"); // its catalog is on chatgpt.com, which a key never reaches
+  expect(seen.args).toContain("features.apps=false");
   expect(seen.args).toContain('mcp_servers.household.default_tools_approval_mode="approve"');
   expect(seen.args).toContain("mcp_servers.household.tool_timeout_sec=330");
   for (const flag of ["features.memories=false", "memories.generate_memories=false", "memories.use_memories=false"]) expect(seen.args).toContain(flag);

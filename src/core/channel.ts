@@ -163,9 +163,10 @@ export interface Channel {
   stop(): Promise<void>;
   /**
    * The pet's own words, in its adapter's declared replyFormat, in its place, with choices to press under them (under the last part, if cut). Resolves
-   * to handles on what was posted: every part, in order (the last has the choices).
+   * to handles on what was posted: every part, in order (the last has the choices). `answers`: the messages of the
+   * pet's turn it is posted in (a one-way channel takes a post only into the request it answers).
    */
-  post(place: Place, text: string, choices?: Choices, format?: ReplyMode): Promise<PostRef[]>;
+  post(place: Place, text: string, choices?: Choices, format?: ReplyMode, answers?: readonly MessageRef[]): Promise<PostRef[]>;
   /** Replace one pet-authored text post in place. Choices are the complete remaining keyboard. */
   editPost?(place: Place, ref: PostRef, text: string, choices?: Choices, format?: ReplyMode): Promise<void>;
   /** Upload a pet's file to its own place, with native photo/voice presentation when requested. */
@@ -182,8 +183,11 @@ export interface Channel {
    * thread, General or any other topic), for a message that is no place's.
    */
   answer?(message: InboundMessage, text: string): Promise<PostRef[]>;
-  /** A notice from Household itself, in a place; it looks like nothing a pet can post. Choices as for `post`. */
-  notice(place: Place, text: string, choices?: Choices, format?: "plain" | "html"): Promise<PostRef[]>;
+  /**
+   * A notice from Household itself, in a place; it looks like nothing a pet can post. Choices as for `post`.
+   * `about`: the person's messages it is about, if any (a one-way channel shows it only to the request of one of them).
+   */
+  notice(place: Place, text: string, choices?: Choices, format?: "plain" | "html", about?: readonly MessageRef[]): Promise<PostRef[]>;
   /**
    * New choices on a notice (one of Household's cards), e.g. the marks of a multi-select so far, or the next step
    * of a card; `note` is a line under its text that asks them (left out, a note shown before goes). A `replacement`
@@ -206,16 +210,19 @@ export interface Channel {
   editStatus(ref: PostRef, view: StatusView): Promise<void>;
   /** The status post goes away. Throws when it could not (it then stays). */
   dropStatus(ref: PostRef): Promise<void>;
-  /** Refresh the native typing indicator, if supported. Abort when the turn ends. */
-  typing?(place: Place, signal: AbortSignal): Promise<void>;
+  /** Refresh the native typing indicator, if supported. Abort when the turn ends. `answers`: the messages of that turn. */
+  typing?(place: Place, signal: AbortSignal, answers?: readonly MessageRef[]): Promise<void>;
   /** This platform cannot delete user messages; managed secrets may stay in the chat, never in a pet. */
   readonly retainsIncomingSecrets?: true;
   /**
    * The channel only answers what it is asked (an HTTP request): nothing can be pressed or answered in it later, so
    * Household's cards and notices go to where the pet was last written to in a channel that can, and it never
-   * becomes that place itself.
+   * becomes that place itself. A turn that answers a request waiting there, posts nothing anywhere and ends with words
+   * posts those there, as its reply (`awaits`).
    */
   readonly oneWay?: true;
+  /** A one-way channel: whether a request waits for the turn answering one of `answers` (its typing began) now. */
+  awaits?(answers: readonly MessageRef[]): boolean;
   /** Remove a sensitive incoming message before it enters Household history. */
   removeMessage?(ref: MessageRef): Promise<void>;
   /** The person's message `ref` reached its pet. */

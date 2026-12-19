@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { AgentAdapter } from "../../src/core/agent";
 import { agentCheck, agentOf, knownAgents, placePets } from "../../src/app/agents";
 import type { Household } from "../../src/core/household";
+import { knownChannelKinds } from "../../src/app/kinds";
 import { ConfigStore } from "../../src/infra/config-store";
 import { tempDir } from "../helpers";
 
@@ -73,4 +74,14 @@ test("connector opt-in is validated as a pet setting", async () => {
   // Validation uses the same metadata that exposes the checkbox.
   expect(agentOf(agents, { ...pet, settings: { claudeAiConnectors: "true" } }, keys)).toMatchObject({ settings: { claudeAiConnectors: "true" } });
   expect(agentOf(agents, { ...pet, settings: { claudeAiConnectors: "yes" } }, keys)).toHaveProperty("problem");
+});
+
+test("a bot in a one-way channel (an HTTP endpoint) is told its closing words answer a request; others are not", () => {
+  const endpoint = { kind: "http-endpoint" as const, name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", port: 8790 };
+  const household: Household = { daemon: {}, keys, houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, pets: [pet, { ...pet, name: "other" }], people: { owners: [] }, channels: [{ ...endpoint, pets: ["pet"] }] }] };
+  const line = "On a one-way channel (an HTTP endpoint), if you don't use your `reply` tool, your last message of the turn is sent to the caller as your answer.";
+  const [inEndpoint, notIn] = placePets(agents, household, knownChannelKinds());
+  expect(inEndpoint!.instructions).toContain(line);
+  expect(notIn!.instructions).not.toContain(line);
+  expect(placePets(agents, household)[0]!.instructions).not.toContain(line); // no kinds known: none is one-way
 });

@@ -74,7 +74,7 @@ export async function doctor({ paths, config, agents, run, messengers, released 
   let household: Household | undefined;
   try {
     household = await config.load();
-    const pets = placePets(agents, household);
+    const pets = placePets(agents, household, knownChannelKinds());
     assertOwners(household.houses); // an owner the config names wrong is a config error
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
     findings.push({ ok: true, text: `config: valid, houses: ${houses}, pets: ${pets.length} (${paths.configFile})` });

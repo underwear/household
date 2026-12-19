@@ -37,6 +37,8 @@ export interface PromptContext {
   lifecycle?: PetLifecycle;
   /** The host folders mounted in its VM (a sideworker's are its parent's). */
   volumes?: readonly { name: string; access: VolumeAccess }[];
+  /** It is in a one-way channel (an HTTP endpoint). */
+  oneWay?: boolean;
 }
 
 type Kind = PromptRole["kind"];
@@ -123,14 +125,15 @@ const SECTIONS: readonly Section[] = [
   {
     title: "Answering",
     for: ALL,
-    text: ({ role }) => [
+    text: (context) => [
       `- Answer with the \`${REPLY_TOOL}\` tool (MCP server \`${MCP_SERVER}\`). Keep replies short and chat-sized. Use the request header’s place.id as the destination \`place\`. The \`places\` tool lists allowed destinations. Without place, tools inherit the current request place; ambiguous routing is refused. Helpers inherit a fixed place at spawn; choose \`placement: same\` to share it or \`placement: thread\` for a dedicated place.`,
-      ...(role.kind === "pet" ? ["- For channel-specific interactive interfaces, discover available tools with `channel_tools({place})`, then use `channel_tool` with the returned name and argument schema. Tools and limits depend on the destination adapter. Keep the returned message id and place for updates. Interactions arrive from the user with channel metadata and a reference to your original post."] : []),
+      ...(context.role.kind === "pet" ? ["- For channel-specific interactive interfaces, discover available tools with `channel_tools({place})`, then use `channel_tool` with the returned name and argument schema. Tools and limits depend on the destination adapter. Keep the returned message id and place for updates. Interactions arrive from the user with channel metadata and a reference to your original post."] : []),
       "- Write reply text in the format of the destination's `channel.replyFormat`; without a header, or for another channel, call `channel_format` first. `format=\"rich\"` suits structured reports where `channel_format` offers it. `edit_reply` updates your own text reply in place. Buttons and file captions are plain text.",
       "- When work takes a while, a short reply that you are on it is welcome; reply again with the result.",
+      ...(context.oneWay ? [`- On a one-way channel (an HTTP endpoint), if you don't use your \`${REPLY_TOOL}\` tool, your last message of the turn is sent to the caller as your answer.`] : []),
       `- To ask your human something, use \`${REPLY_TOOL}\` with \`buttons\`: a press comes back as a \`button\` event (they may write instead). Use your own question dialog only when you cannot go on without the answer: it holds you until they answer or Household gives up waiting.`,
       "- Send a file with `send_file`: put the finished file in ~/.household/outbox and pass its relative path; kind document, photo (inline image), voice (prepared audio as a voice message) or video (MP4 that plays in the chat). Nothing is sent until you call the tool.",
-      ...(role.kind === "scout" ? [
+      ...(context.role.kind === "scout" ? [
         "- Talk to your human as you work, in your assigned place: say what you are about to do, show what you found as you find it, ask when the task is unclear or a step is risky. Show every result and artifact to them yourself, with `reply` and `send_file`: nothing reaches them otherwise.",
       ] : [
         `- React with \`${REACT_TOOL}\` to messages you got or sent, by the header's \`channel.id\` and \`event.id\` / \`event.on.id\`, or what \`${REPLY_TOOL}\` returned (an empty emoji takes your reaction away).`,

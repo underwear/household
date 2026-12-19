@@ -36,6 +36,13 @@ export class EventLog {
     this.append({ ts: new Date().toISOString(), type: "daemon", level: "error", message });
   }
 
+  /** As `error`, written without holding up the caller (`RotatingLog.appendAsync`). */
+  async errorAsync(message: string): Promise<void> {
+    const event: HouseholdEvent = { ts: new Date().toISOString(), type: "daemon", level: "error", message };
+    this.print(formatEvent(event));
+    await this.file.appendAsync(`${JSON.stringify(event)}\n`);
+  }
+
   agent(house: string, pet: string, event: AgentEvent): void {
     this.append({ ts: new Date().toISOString(), type: "agent", house, pet, event });
   }
@@ -56,7 +63,16 @@ function describe(event: HouseholdEvent): string {
     return `HTTP  ${who} ${event.source} ${event.method} ${event.target} → ${event.status}${swapped}${why}`;
   }
   const intercepted = event.intercepted ? " (intercepted)" : "";
-  return `${event.verdict.padEnd(5)} ${who} ${event.source} ${event.method} ${event.target}${intercepted}${why}`;
+  return `${event.verdict.padEnd(5)} ${who} ${event.source} ${event.method} ${event.target}${intercepted}${repeats(event)}${why}`;
+}
+
+/** How many more times a deny came, folded into its line (`ConnectLogEntry.repeated`), and how long they went on. */
+export function repeats(event: { repeated?: { count: number; since: string; last?: string } }): string {
+  if (!event.repeated) return "";
+  const { count, since, last } = event.repeated;
+  const seconds = Math.round((Date.parse(last ?? since) - Date.parse(since)) / 1000);
+  const span = !Number.isFinite(seconds) ? "" : seconds < 60 ? ` in ${Math.max(seconds, 1)} s` : ` in ${Math.round(seconds / 60)} min`;
+  return ` ×${count} more${span}`;
 }
 
 /** Agent text on one line, cut short: the JSONL keeps it whole. */

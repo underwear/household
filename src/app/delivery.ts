@@ -24,8 +24,9 @@ import { botErrors as botErrorsOf, failureLog, type BotErrors } from "./bot-erro
  * when they were with the pet as Household restarted. `turn-started`: the agent took a prompt: the messages
  * Household typed that it is (none: the agent's own, e.g. a background task's news); a turn that was going on
  * and did not finish is over. `progress`: what it does in its turn. `turn-finished`: the pet is done with what it
- * had (whether it replied is its own business). `turn-lost`: a turn will not finish: the one named failed
- * (`failed`), or whatever was going on ended with the agent's session (`session`: it started anew, restarted).
+ * had (whether it replied is its own business), with its closing words if any. `turn-lost`: a turn will not
+ * finish: the one named failed (`failed`), or whatever was going on ended with the agent's session (`session`: it
+ * started anew, restarted).
  * `dialog`: a dialog of the agent's opened (its kind, the fingerprint of the call it asks about) — also one more
  * while another is open — or the pet has none open any more (no kind).
  */
@@ -36,7 +37,7 @@ export type DeliveryUpdate =
   | { kind: "progress"; house: string; pet: string; event: TurnProgress }
   | { kind: "notification"; house: string; pet: string; text: string }
   | { kind: "dialog"; house: string; pet: string; dialog?: DialogKind; input?: string; /** A screen-only dialog Household is reading off the screen to put to the person. */ screen?: true }
-  | { kind: "turn-finished"; house: string; pet: string; turn?: string }
+  | { kind: "turn-finished"; house: string; pet: string; turn?: string; /** The agent's closing words, when it ended with some. */ text?: string }
   | { kind: "turn-lost"; house: string; pet: string; why: "failed" | "session"; turn?: string };
 
 /** Events never dropped over a pet's event rate: what turns and dialogs hang on. */
@@ -519,7 +520,8 @@ export class Delivery {
     }
     if (event.kind === "turn-finished") {
       this.answered(house, pet);
-      this.report({ kind: "turn-finished", house, pet, ...turn });
+      const text = visible.kind === "turn-finished" ? visible.text.trim() : "";
+      this.report({ kind: "turn-finished", house, pet, ...turn, ...(text ? { text } : {}) });
     }
     if (event.kind === "prompt-accepted") {
       const messages = this.typedAs(box, event.text);

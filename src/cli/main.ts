@@ -362,7 +362,7 @@ async function main(argv: string[]): Promise<void> {
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
   if (command === "doctor" && args.length === 0) return checkUp(paths, config);
   if (command === "reload" && args.length === 0) {
-    placePets(knownAgents(), await config.load()); // the daemon would refuse it too, but less plainly
+    placePets(knownAgents(), await config.load(), knownChannelKinds()); // the daemon would refuse it too, but less plainly
     return notifyDaemon(paths);
   }
   // The old secret files: an agent's key and a bot's token moved into household.yaml.

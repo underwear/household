@@ -1,6 +1,7 @@
 import { formatCursor, parseCursor } from "../core/log-cursor";
-import { describeAgent, escapeControls, EVENT_LOG_ROTATION, type HouseholdEvent } from "../infra/event-log";
+import { describeAgent, escapeControls, EVENT_LOG_ROTATION, repeats, type HouseholdEvent } from "../infra/event-log";
 import { readBackward, readForward, type FileLine } from "../infra/log-files";
+import { WEBSOCKET_REFUSED } from "../infra/mitm-server";
 
 /** Where a line of the Household log comes from: the daemon itself, a pet's agent, or the egress proxy. */
 export type LogKind = "daemon" | "agent" | "network";
@@ -79,11 +80,14 @@ export function logLine(event: HouseholdEvent): LogEvent | undefined {
     const whose = { ...(event.subject ? { house: event.subject.name } : {}), ...(event.pet ? { pet: event.pet } : {}) };
     const why = event.reason ? ` — ${event.reason}` : "";
     if (event.kind === "request") {
-      const level = event.status >= 500 ? "error" : event.status >= 400 && !expectedMiss(event) ? "warn" : "info";
+      // The gateway's own 426 to a WebSocket tells the client to use HTTPS, which it then does: no problem. A host's
+      // own 426 is shown as any other.
+      const refusedWebSocket = event.status === 426 && event.reason === WEBSOCKET_REFUSED;
+      const level = event.status >= 500 ? "error" : event.status >= 400 && !refusedWebSocket && !expectedMiss(event) ? "warn" : "info";
       return { at: event.ts, kind: "network", level, ...whose, text: escapeControls(`${event.method} ${event.target} → ${event.status}${event.swapped ? " · key filled in" : ""}${why}`) };
     }
     const level = event.verdict === "ALLOW" ? "info" : event.verdict === "DENY" ? "warn" : "error";
-    return { at: event.ts, kind: "network", level, ...whose, text: escapeControls(`${event.verdict.toLowerCase()} ${event.target}${event.intercepted ? " (intercepted)" : ""}${why}`) };
+    return { at: event.ts, kind: "network", level, ...whose, text: escapeControls(`${event.verdict.toLowerCase()} ${event.target}${event.intercepted ? " (intercepted)" : ""}${repeats(event)}${why}`) };
   }
   return undefined;
 }

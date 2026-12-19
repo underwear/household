@@ -162,7 +162,7 @@ test("a denied host gets a fixed 403; the log says why", async () => {
   expect(response).toStartWith("HTTP/1.1 403 Forbidden\r\n");
   expect(response).toContain(`Content-Length: ${NOT_ALLOWED.length}\r\n`);
   expect(response).toEndWith(`\r\n\r\n${NOT_ALLOWED}`);
-  expect(logs).toMatchObject([{ verdict: "DENY", subject: work, target: "example.com:443", reason: "host example.com:443 is not allowed by Household for house 'work'" }]);
+  expect(logs).toMatchObject([{ verdict: "DENY", subject: work, target: "example.com:443", reason: "host example.com:443 is not allowed by Household for house 'work'", policy: true }]);
 });
 
 /** Rules of house work allowing exactly `allow` (allowlist entries, parsed), and its pets' `grants`. */
@@ -225,6 +225,7 @@ test("a pinned grant goes only to its own addresses: DNS is not asked again, so 
   expect(resolved).toEqual([]);
   expect(opened).toEqual([{ pet: "sibling", target: "flip.example.net:9", reach: { pinned: ["93.184.215.14"] } }]);
   expect(logs).toMatchObject([{ verdict: "DENY", reason: "the caller's capability was revoked" }]);
+  expect(logs[0]).not.toHaveProperty("policy"); // no policy's: never folded with others
 });
 
 test("a grant is its pet's only: a housemate is refused it", async () => {
@@ -298,6 +299,7 @@ test("a caller the identity seam does not know is denied at its CONNECT", async 
   expect(response).toContain('Proxy-Authenticate: Basic realm="Household"\r\n');
   expect(response).toEndWith("\r\n\r\nHousehold: not a known pet\n");
   expect(logs).toEqual([expect.objectContaining({ verdict: "DENY", source: "127.0.0.1", reason: "127.0.0.1 is not a known pet" })]);
+  expect(logs[0]).not.toHaveProperty("policy");
 });
 
 test("a CONNECT with no credentials yet is asked for them (407), not logged as refused: git sends them on the retry", async () => {

@@ -1,5 +1,5 @@
 import type { DialogKind, ToolAction, TurnProgress } from "../core/agent-events";
-import { RateLimited, StatusGone, type Channel, type Place, type PostRef, type StatusView } from "../core/channel";
+import { RateLimited, StatusGone, type Channel, type MessageRef, type Place, type PostRef, type StatusView } from "../core/channel";
 import { CLOCK, type Clock } from "../core/clock";
 import type { DialogQuestion } from "../core/dialog";
 
@@ -92,6 +92,8 @@ export class LiveTurn {
   readonly reviews = new Map<string, Extract<TurnProgress, { kind: "tool-review" }>>();
   /** Display segments change after outward messages; the logical turn and action count stay. */
   segmentActive = false;
+  /** The pet itself posted during it, anywhere (Household's notices and cards are not its). */
+  answered = false;
   retiring = false;
   readonly calls = new Set<string>();
   readonly retiredCalls = new Set<string>();
@@ -119,6 +121,8 @@ export class LiveTurn {
     turn: string | undefined,
     /** Undefined: a turn shown nowhere (on a CLI message). */
     public spot: LiveSpot | undefined,
+    /** The channel's refs of the messages it answers. */
+    readonly answers: readonly MessageRef[] = [],
   ) {
     if (turn !== undefined) this.turns.add(turn);
   }
@@ -163,11 +167,11 @@ export class Live {
    * The agent took a prompt of Household's messages: turn `turn`, answering in `spot` (none: shown nowhere). One
    * already going on goes on: this one starts once it is over, or with this one's first event.
    */
-  start(house: string, pet: string, turn: string | undefined, spot: LiveSpot | undefined): void {
+  start(house: string, pet: string, turn: string | undefined, spot: LiveSpot | undefined, answers: readonly MessageRef[] = []): void {
     if (this.stopped) return;
     const turns = this.turnsOf(house, pet);
     if (turn !== undefined && [turns.current, ...turns.queued].some((live) => live?.turns.has(turn))) return;
-    const live = new LiveTurn(house, pet, turn, spot);
+    const live = new LiveTurn(house, pet, turn, spot, answers);
     if (turns.current?.state === "working") turns.queued.push(live);
     else {
       turns.current = live;
@@ -207,9 +211,14 @@ export class Live {
     this.close(live, "done", undefined, false);
   }
 
-  /** A successfully posted message retires only the status of the captured turn in that same place. */
-  replied(live: LiveTurn | undefined, spot: LiveSpot): void {
-    if (!live || this.stopped || live !== this.turnOf(live.house, live.pet) || live.spot?.channel !== spot.channel || live.spot.place.id !== spot.place.id) return;
+  /**
+   * A successfully posted message retires only the status of the captured turn in that same place. One the pet
+   * wrote (`author: "pet"`, anywhere) also makes the turn answered; Household's notices and cards do not.
+   */
+  replied(live: LiveTurn | undefined, spot: LiveSpot, author: "pet" | "household" = "household"): void {
+    if (!live || this.stopped || live !== this.turnOf(live.house, live.pet)) return;
+    if (author === "pet") live.answered = true;
+    if (live.spot?.channel !== spot.channel || live.spot.place.id !== spot.place.id) return;
     live.segmentActive = false;
     for (const call of live.calls) live.retiredCalls.add(call);
     for (const review of live.reviews.keys()) live.retiredReviews.add(review);
@@ -293,6 +302,16 @@ export class Live {
     this.plan(live);
   }
 
+  /**
+   * Turn `turn` (none named: the one going on) as it ends, when it is the one going on and the pet posted nothing
+   * during it: where it answers, and the messages it answers. Undefined otherwise (a queued turn too). Changes nothing.
+   */
+  silent(house: string, pet: string, turn?: string): { spot: LiveSpot; answers: readonly MessageRef[] } | undefined {
+    const live = this.pets.get(key(house, pet))?.current;
+    if (!live?.spot || this.stopped || live.state !== "working" || live.answered || (turn !== undefined && !live.turns.has(turn))) return undefined;
+    return { spot: live.spot, answers: live.answers };
+  }
+
   /** Turn `turn` finished (none named: the one going on): its post goes; the next queued one starts. */
   finish(house: string, pet: string, turn?: string): void {
     const live = this.route(house, pet, turn);
@@ -353,7 +372,7 @@ export class Live {
       if (typing.controller.signal.aborted) return;
       let delay = 4_000;
       try {
-        await channel.typing!(place, typing.controller.signal);
+        await channel.typing!(place, typing.controller.signal, live.answers);
       } catch (error) {
         if (typing.controller.signal.aborted) return;
         this.log.error(`bot ${live.house}/${live.pet}: typing not sent: ${(error as Error).message}`);

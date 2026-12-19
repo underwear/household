@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { startInterceptor, type Interceptor } from "../../src/infra/mitm-server";
+import { startInterceptor, WEBSOCKET_REFUSED, type Interceptor } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -48,9 +48,10 @@ beforeAll(async () => {
     hostname: "127.0.0.1",
     port: 0,
     tls: tlsFiles,
-    fetch(request) {
+    fetch(request, server) {
       const url = new URL(request.url);
       seen.push({ path: url.pathname + url.search, headers: Object.fromEntries(request.headers) });
+      if (url.pathname === "/ws" && server.upgrade(request, { data: undefined })) return undefined; // a host that takes WebSockets
       if (url.pathname !== "/stream") return Response.json({ ok: true });
       const second = new Promise<void>((resolve) => (releaseSecondChunk = resolve));
       const body = new ReadableStream({
@@ -63,6 +64,7 @@ beforeAll(async () => {
       });
       return new Response(body, { headers: { "content-type": "text/event-stream" } });
     },
+    websocket: { message: (socket, message) => void socket.send(message) },
   });
   const readSecret = (name: string) => {
     if (secretError) throw secretError;
@@ -363,4 +365,21 @@ test("the meter's seams: a held request answers 429 with retry-after and never g
   expect((await call("/v1/messages", { authorization: "Bearer placeholder" })).status).toBe(200);
   expect(observed).toHaveLength(1);
   expect(observed[0]).toMatchObject({ pet: "sibling", target: `localhost:${upstream.port}`, headers: { "content-type": expect.stringContaining("application/json") } });
+});
+
+test("a request to upgrade the connection (a WebSocket) is told 426 at once and never goes out: the client uses HTTP", async () => {
+  at("sibling");
+  const before = seen.length;
+  const [answer] = await sameConnection([
+    "GET /ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer placeholder\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+  ]);
+  expect(answer).toStartWith("HTTP/1.1 426");
+  // RFC 9110: a 426 names the protocol to switch to. A client checks the status before any of them (tungstenite:
+  // anything but 101 is an HTTP error), and Codex takes 426 as "HTTPS for this session".
+  expect(answer).toMatch(/\r\nupgrade: HTTP\/1\.1\r\n/i);
+  expect(answer).toMatch(/\r\nconnection: upgrade\r\n/i);
+  expect(answer).toContain(`Household gateway: ${WEBSOCKET_REFUSED}`);
+  expect(seen).toHaveLength(before);
+  expect(logs.at(-1)).toMatchObject({ kind: "request", method: "GET", target: `localhost:${upstream.port}/ws`, status: 426, swapped: false });
 });

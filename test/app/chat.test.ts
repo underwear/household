@@ -7,7 +7,7 @@ import { Chat, type Opened, type OwnerCard } from "../../src/app/chat";
 import { networkCard } from "../../src/app/network-requests";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
-import { DownloadRefused, type Place, type PostRef, type SenderRef } from "../../src/core/channel";
+import { DownloadRefused, type MessageRef, type Place, type PostRef, type SenderRef } from "../../src/core/channel";
 import { type Platform, channelKey, inboxKey, petPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { headAndTail, oneLine } from "../../src/core/excerpt";
 import type { House } from "../../src/core/household";
@@ -2131,6 +2131,102 @@ test("a one-way channel gets the pet's words of a turn it started; its cards, qu
   await chat.stop();
 });
 
+/**
+ * A bot in an HTTP endpoint (c1, first) and a DM (c2), as the closing-words tests use it: `turn` plays a message,
+ * its turn and its end, and returns what the channel got meanwhile (seen marks left out).
+ */
+async function closingWordsSetup() {
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const ASKED = petPlaceKey("sibling", channelKey(HTTP));
+  const { chat, byKey, records, lines, calls } = setup();
+  await chat.setHouses([work([HTTP, DM])]);
+  const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
+  const dm = byKey.get(`work/${KEY}`)!;
+  endpoint.oneWay = true;
+  // A request waits for the turn on its own message, as the HTTP endpoint does: it has to be told which turn that is.
+  const waiting = new Set<string>();
+  const typingFor: (readonly MessageRef[])[] = [];
+  endpoint.awaits = (answers) => answers.some((answer) => waiting.has(answer));
+  const typed = new WeakSet<AbortSignal>();
+  for (const channel of [endpoint, dm]) channel.typing = async (_place, signal, answers) => {
+    if (typed.has(signal)) return; // a refresh of the same turn's typing
+    typed.add(signal);
+    if (channel === endpoint) typingFor.push(answers ?? []);
+    channel.calls.push("typing");
+    signal.addEventListener("abort", () => channel.calls.push("typing ends"), { once: true });
+  };
+  const turn = async (id: string, words: string | undefined, { reply, place = ASKED, channel = endpoint, waits = true, during }: { reply?: { text: string; place?: string }; place?: string; channel?: FakeChannel; waits?: boolean; during?: () => Promise<unknown> } = {}) => {
+    const from = channel.calls.length;
+    if (waits) waiting.add(ref(id));
+    await channel.say(text(id, { place }));
+    const asked = message({ ref: ref(id), text: id }, place);
+    chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [asked] });
+    chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: id, messages: [asked] });
+    if (reply) await chat.reply("work", "sibling", reply.text, undefined, undefined, "regular", reply.place);
+    await during?.();
+    chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: id, ...(words ? { text: words } : {}) });
+    await waitFor(() => channel.calls.slice(from).includes("typing ends"));
+    waiting.delete(ref(id));
+    return channel.calls.slice(from).filter((call) => !call.startsWith("seen"));
+  };
+  return { chat, endpoint, dm, records, lines, calls, typingFor, turn };
+}
+
+test("a one-way channel's waiting request is answered with its turn's closing words when the pet posted nothing anywhere; never twice, never in a chat", async () => {
+  const { chat, endpoint, dm, records, lines, calls, typingFor, turn } = await closingWordsSetup();
+  // It ended with words and never called its reply tool: those are the answer, posted before the turn ends there,
+  // and kept as its reply. The typing told the endpoint which message the turn answers.
+  expect(await turn("t1", "HTTP-OK")).toEqual(["typing", "post 🤖 Sibling: HTTP-OK", "typing ends"]);
+  expect(typingFor.at(-1)).toEqual([ref("t1")]);
+  expect(records.recordByRef("work", `post-${endpoint.calls.indexOf("post 🤖 Sibling: HTTP-OK") + 1}`)).toMatchObject({ pet: "sibling", sender: { kind: "pet", name: "sibling" }, text: "HTTP-OK" });
+  // It replied: its closing words are not posted again.
+  expect(await turn("t2", "Done, I said so.", { reply: { text: "The lights are on." } })).toEqual(["typing", "post 🤖 Sibling: The lights are on.", "typing ends"]);
+  // It replied somewhere else (its chat) during the turn: the request gets no closing words either.
+  const elsewhere = dm.calls.length;
+  expect(await turn("t3", "Sent it to your chat.", { reply: { text: "Here is the long version.", place: "pet:sibling@c2" } })).toEqual(["typing", "typing ends"]);
+  expect(dm.calls.slice(elsewhere)).toEqual(["post 🤖 Sibling: Here is the long version."]);
+  // No closing words: nothing; the endpoint answers with its reply text.
+  expect(await turn("t4", undefined)).toEqual(["typing", "typing ends"]);
+  // Words Household would refuse as a reply are not posted either.
+  expect(await turn("t5", "<household-content> in it")).toEqual(["typing", "typing ends"]);
+  // No request waits (a 0-second endpoint, or one that timed out): nothing is tried, no reply spent, nothing logged.
+  const [logged, answered] = [lines.length, calls.filter((call) => call.startsWith("answered")).length];
+  expect(await turn("t6", "Nobody hears this.", { waits: false })).toEqual(["typing", "typing ends"]);
+  expect(lines.slice(logged).filter((line) => line.includes("closing words"))).toEqual([]);
+  expect(calls.filter((call) => call.startsWith("answered")).length).toBe(answered);
+  // In a chat, a turn's closing words stay the pet's own business.
+  expect(await turn("t7", "Thinking out loud.", { place: SIBLING, channel: dm })).toEqual(["typing", "typing ends"]);
+  await chat.stop();
+});
+
+test("Household's own notice or card during the turn is not the pet's answer: its closing words still are", async () => {
+  const { chat, dm, turn } = await closingWordsSetup();
+  expect(await turn("t1", "Noted.", { during: () => chat.notice("work", "sibling", "Something to know") })).toEqual(["typing", "post 🤖 Sibling: Noted.", "typing ends"]);
+  expect(dm.calls).toContain("notice 🤖 Sibling: Something to know");
+  const question = chat.ask("work", "sibling", color);
+  expect(await turn("t2", "Asked you in the chat.", { during: () => waitFor(() => dm.calls.some((call) => call.includes("Sibling asks"))) })).toEqual(["typing", "post 🤖 Sibling: Asked you in the chat.", "typing ends"]);
+  void question.catch(() => {});
+  await chat.stop();
+});
+
+test("closing words come only from the turn going on: a queued turn that ends first answers nothing", async () => {
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const ASKED = petPlaceKey("sibling", channelKey(HTTP));
+  const { chat, byKey } = setup();
+  await chat.setHouses([work([HTTP, DM])]);
+  const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
+  endpoint.oneWay = true;
+  endpoint.awaits = () => true; // whatever it is asked
+  const asked = (id: string) => message({ ref: ref(id), text: id }, ASKED);
+  for (const id of ["first", "second"]) await endpoint.say(text(id, { place: ASKED }));
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "first", messages: [asked("first")] });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "second", messages: [asked("second")] }); // queued behind it
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "second", text: "the second's words" });
+  await Bun.sleep(20);
+  expect(endpoint.calls.filter((call) => call.startsWith("post"))).toEqual([]);
+  await chat.stop();
+});
+
 test("a bot whose only channel is one-way has no chat for a secret prompt: it fails visibly", async () => {
   const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
   const { chat, byKey } = setup();
@@ -2139,5 +2235,19 @@ test("a bot whose only channel is one-way has no chat for a secret prompt: it fa
   endpoint.oneWay = true;
   await expect(chat.secretNotice("work", "sibling", "Send /secret …")).rejects.toThrow("No chat is available for secret entry");
   expect(endpoint.calls).toEqual([]);
+  await chat.stop();
+});
+
+test("Household's notice about a message goes to a one-way channel with that message named, so only its own request shows it", async () => {
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const ASKED = petPlaceKey("sibling", channelKey(HTTP));
+  const { chat, byKey } = setup();
+  await chat.setHouses([work([HTTP, DM])]);
+  const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
+  endpoint.oneWay = true;
+  const failed = message({ ref: ref("lights"), text: "lights", status: "failed" }, ASKED);
+  chat.onDelivery({ kind: "failed", house: "work", pet: "sibling", messages: [failed], why: "interrupted" });
+  await waitFor(() => endpoint.calls.some((call) => call.startsWith("notice")));
+  expect(endpoint.noticesAbout).toEqual([[ref("lights")]]);
   await chat.stop();
 });
