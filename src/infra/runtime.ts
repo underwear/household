@@ -151,6 +151,11 @@ export type PetRuntime = Pick<ContainerRuntime,
   storageMoved?(): string | undefined;
   /** Which incarnation VM `name` is, read cheaply (no runtime call): changes when it is made again; null when none. */
   vmFolderId?(name: string): Promise<string | null>;
+  /**
+   * Which boot VM `name` is in, or last was, as the runtime records it on the host (a file read, no runtime call):
+   * changes at every start of the VM. Null when there is none or it cannot be read and checked.
+   */
+  runtimeBootId?(name: string): Promise<string | null>;
 };
 
 /** Home storage is independent of the machine that runs a pet. */

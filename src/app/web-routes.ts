@@ -1,4 +1,5 @@
-import { profileOf, roleOf } from "../core/agent-profile";
+import { placementOf, profileOf, roleOf } from "../core/agent-profile";
+import { currentRoom, ownerSamples } from "../core/metrics";
 import { googleOAuthCookieName } from "./google-connector-routes";
 import type { HouseInboxes } from "./house-inboxes";
 import { houseInboxSchema, inboxSubscriberSchema } from "../core/house-inboxes";
@@ -78,6 +79,8 @@ export interface WebRoutesDeps {
   houseInboxes?: HouseInboxes;
   memory?: PetMemory;
   monitoring?: Pick<Monitoring, "history"> & Partial<Pick<Monitoring, "latest">>;
+  /** Which boot a pet's VM is in now, as the host records it (`PetPlane.bootOf`); null, or none given, when not known. */
+  currentBoot?(house: string, pet: string): Promise<string | null>;
   config: ConfigStore;
   agents: Agents;
   /** The kinds of channel this build knows, with their fields. */
@@ -229,6 +232,7 @@ class NotApplied extends Error {}
 export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const { auth, config, events } = deps;
   const host = deps.host ?? hostCapacity();
+  const bootNow = async (house: string, pet: string) => await deps.currentBoot?.(house, pet).catch(() => null) ?? null;
   const loadEffective = async () => {
     const household = await config.load();
     return deps.sideworkers?.expanded(household) ?? household;
@@ -874,8 +878,15 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["GET", at("/metrics"), async ({ params: [house] }) => {
       const configured = findHouse(await loadEffective(), house!);
       if (!configured) return failure(404, "house not found");
-      // A disabled bot's too: no guest figures, but its home and kept disks as they are on the host.
-      return json(Object.fromEntries(configured.pets.map(pet => [pet.name, deps.monitoring?.latest?.(house!, pet.name) ?? null])));
+      // A disabled bot's too: no guest figures, but its home and kept disks as they are on the host. Only a sample of
+      // the agent placed under the name now (or one from before samples were bound, none newer): never one of another
+      // that had it before (a closed sideworker's).
+      // Its room left in the home only of its VM's current boot (`currentRoom`).
+      return json(Object.fromEntries(await Promise.all(configured.pets.map(async pet => {
+        const sample = deps.monitoring?.latest?.(house!, pet.name) ?? null;
+        const own = sample && ownerSamples([sample], placementOf(profileOf(pet)))[0];
+        return [pet.name, own ? currentRoom(own, await bootNow(house!, pet.name)) : null];
+      }))));
     }],
     ["GET", at("/pets/([^/]+)/metrics"), async ({ request, params: [house, pet] }) => {
       const configured = findHouse(await loadEffective(), house!)?.pets.find(item => item.name === pet);
@@ -883,7 +894,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const range = new URL(request.url).searchParams.get("range") ?? "1h";
       if (range !== "1h" && range !== "24h" && range !== "7d") return failure(400, "range must be 1h, 24h or 7d");
       if (!deps.monitoring) return failure(503, "monitoring unavailable");
-      return json(deps.monitoring.history(house!, pet!, range));
+      // Its history is its own: samples of another agent that had the name before are left out of its charts; those
+      // from before samples were bound stay.
+      // The last one is what the admin shows as now: its room only of the VM's current boot. The charts keep the rest as taken.
+      const view = deps.monitoring.history(house!, pet!, range), samples = ownerSamples(view.samples, placementOf(profileOf(configured)));
+      if (samples.length) samples[samples.length - 1] = currentRoom(samples.at(-1)!, await bootNow(house!, pet!));
+      return json({ ...view, samples });
     }],
     ["GET", at("/pets/([^/]+)/previews"), async ({ params: [house, pet] }) => {
       if (!findHouse(await loadEffective(), house!)?.pets.some(p => p.name === pet)) return failure(404, "pet not found");

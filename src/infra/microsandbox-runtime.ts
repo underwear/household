@@ -1,7 +1,7 @@
 import type { EnvironmentPhase } from "../core/environment";
 import { GUEST_SKILLS_SETUP } from "./guest-skills";
 import { GUEST_TRUST_SETUP } from "./guest-trust";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -498,6 +498,26 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     const folder = dirs ? await ownFolder(dirs.sandboxes, name) : undefined;
     const info = folder ? await lstat(folder, { bigint: true }).catch(() => undefined) : undefined;
     return info ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : null;
+  }
+
+  /**
+   * Which boot a VM is in (or last was): msb 0.7.13 writes `runtime/runtime-boot-id` in the VM's folder, anew at every
+   * start (`boot_` and 32 hex digits). Read only as a file of that folder (no link out of it), small, of exactly that
+   * form; null otherwise. No msb.
+   */
+  async runtimeBootId(name: string): Promise<string | null> {
+    if (!VOLUME_NAME.test(name)) throw new Error("invalid microsandbox name");
+    const dirs = this.storageDirs();
+    const sandbox = dirs ? await ownFolder(dirs.sandboxes, name) : undefined;
+    const file = sandbox ? await containedFile(join(sandbox, "runtime", "runtime-boot-id"), sandbox) : undefined;
+    if (!file) return null;
+    try {
+      const handle = await open(file, "r");
+      try {
+        const buffer = Buffer.alloc(64), { bytesRead } = await handle.read(buffer, 0, 64, 0);
+        return /^(boot_[0-9a-f]{32})\n?$/.exec(buffer.subarray(0, bytesRead).toString("utf8"))?.[1] ?? null;
+      } finally { await handle.close(); }
+    } catch { return null; }
   }
 
   async resetSession(volume: string, file: string): Promise<void> {

@@ -2,11 +2,13 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ApiCall } from "../../src/app/daemon";
-import { runMore, storageRows } from "../../src/cli/commands";
-import { metricGap, type MetricSample } from "../../src/core/metrics";
+import { runMore } from "../../src/cli/commands";
+import { metricGap, storageRows, type MetricSample } from "../../src/core/metrics";
 import { serveControl } from "../../src/infra/control-socket";
 import type { Paths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
+import { householdFixture } from "../app/household-fixture";
+import { MetricsStore } from "../../src/infra/metrics-store";
 
 const stops: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -136,3 +138,56 @@ test("house bot show: the home by its host size, age and estimated room, never a
   // From a runtime that cannot read the host: the disks as the VM sees them, and the room alone.
   expect(storageRows({ ...sample, storage: undefined }, now)).toEqual([["home", "room for about 3.00 GiB more until its next restart (estimate)"], ["disks", "system 1.00 GiB of 4.00 GiB  Docker 2.00 GiB of 20.00 GiB"]]);
 });
+
+test("house bot show, over the daemon's API, shows only the bot's own figures: never a sample of the agent that had its name before", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  try {
+    const store = new MetricsStore(join(f.paths.stateDir, "metrics.db"));
+    const at = Date.now() + 30_000; // newer than any sample the daemon takes meanwhile
+    const sample = (placement: string, bytes: number): MetricSample => ({ ...metricGap(at, "stopped"), storage: { home: { bytes, partial: false, at }, system: null, docker: null, free: null }, placement, vm: null });
+    // The last sample under `sibling` is a closed sideworker's: the bot's rows say nothing of it.
+    store.put("work", "sibling", sample("sideworker/other", 7 * 1024 ** 3));
+    await runMore(f.paths, "pet", ["show", "work", "sibling"], {});
+    expect(said.find((line) => line.startsWith("now"))).toBe("now         no sample");
+    expect(said.some((line) => line.startsWith("home") || line.includes("7.00 GiB"))).toBe(false);
+    // Its own sample is shown.
+    said.length = 0;
+    store.put("work", "sibling", { ...sample("bot", 3 * 1024 ** 3), at: at + 1 });
+    await runMore(f.paths, "pet", ["show", "work", "sibling"], {});
+    expect(said.find((line) => line.startsWith("home"))).toStartWith("home        3.00 GiB on the host (measured ");
+    store.close();
+  } finally {
+    log.mockRestore();
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("house bot show says the room left in the home only of the VM's current boot; after a restart, that it is not measured yet", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  let boot: string | null = "boot_a";
+  Object.assign(f.runtime, { runtimeBootId: async () => boot });
+  const daemon = await f.start();
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  try {
+    const store = new MetricsStore(join(f.paths.stateDir, "metrics.db"));
+    const at = Date.now() + 30_000;
+    store.put("work", "sibling", { ...metricGap(at, "unavailable"), status: "ok", home: { left: 3 * 1024 ** 3 }, boot: "boot_a", placement: "bot", vm: null,
+      storage: { home: { bytes: 1024 ** 3, partial: false, at }, system: null, docker: null, free: null } });
+    const home = async () => { said.length = 0; await runMore(f.paths, "pet", ["show", "work", "sibling"], {}); return said.find((line) => line.startsWith("home")); };
+    expect(await home()).toEndWith("room for about 3.00 GiB more until its next restart (estimate)");
+    boot = "boot_b"; // restarted: a fresh allowance
+    expect(await home()).toEndWith("), room not measured since the last start");
+    boot = null; // cannot be told: not called a restart
+    expect(await home()).toEndWith("), current room unknown (can't verify the VM's start)");
+    store.close();
+  } finally {
+    log.mockRestore();
+    await daemon.stop();
+  }
+}, 20_000);

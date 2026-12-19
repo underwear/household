@@ -19,7 +19,8 @@ import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, householdFixture, type Househol
  * WhatsApp): its bot, its sideworker, a scout run, a pet it has not placed, and a sign-in VM's identity. Whole
  * descriptors, as JSON.stringify(…, null, 1) writes them.
  *
- * The bot's, the sideworker's and the scout's are what they were at df16dc1, before the agent profile. The unplaced
+ * The bot's, the sideworker's and the scout's are what they were at df16dc1, before the agent profile, with
+ * `disk_status` added since (DS1) for the bot and the sideworker, never the scout. The unplaced
  * caller's and the sign-in VM's are empty since the directory of placed agents decides (B2): before, any caller no
  * helper service knew was answered as a bot, and both got the bot's 39 tools that need no binding or feature of
  * their own. A sign-in VM runs Claude Code's `auth login` and `auth status` only, with no MCP server, so it needs none.
@@ -54,12 +55,20 @@ test("each kind of caller gets exactly its tools, descriptors and all; an unplac
     const names = (kind: string) => (live[kind] as Tools).map((tool) => tool.name);
     expect(BOT_ONLY_TOOLS.filter((name) => !names("bot").includes(name))).toEqual([]);
     expect(SCOUT_ONLY_TOOLS.filter((name) => !names("scout").includes(name) || names("bot").includes(name))).toEqual([]);
+    // A bot and a sideworker read their own storage figures; a scout's disposable run does not.
+    expect([names("bot"), names("sideworker"), names("scout")].map((list) => list.includes("disk_status"))).toEqual([true, true, false]);
     // A hidden tool is refused when called by name, too: the sideworker's bot-only ones, the scout's others, and any
     // of an unplaced caller or a sign-in VM.
     for (const name of ["cron_list", "cron_create", "channel_tool", "environment_update", "parent_send"]) {
       expect((await f.mcp(FIXTURE.worker, { method: "tools/call", params: { name, arguments: {} } })).error?.code).toBe(unknownTool);
     }
-    expect((await f.mcp(scout, { method: "tools/call", params: { name: "history", arguments: {} } })).error?.code).toBe(unknownTool);
+    for (const name of ["history", "disk_status"]) expect((await f.mcp(scout, { method: "tools/call", params: { name, arguments: {} } })).error?.code).toBe(unknownTool);
+    // Right after the start nothing is measured yet: the bot and the sideworker are told so, as a tool error.
+    for (const pet of [FIXTURE.bot, FIXTURE.worker]) {
+      const answer = (await f.mcp(pet, { method: "tools/call", params: { name: "disk_status", arguments: {} } })).result as { isError?: boolean; content: { text: string }[] };
+      expect(answer.isError).toBe(true);
+      expect(answer.content[0]!.text).toStartWith("No storage figures for you yet");
+    }
     for (const [pet, house] of [callers.unplaced, callers.utility]) {
       for (const name of ["reply", "history", "memory_get", "cron_list"]) {
         expect((await f.mcp(pet, { method: "tools/call", params: { name, arguments: { text: "hi" } } }, house)).error?.code).toBe(unknownTool);

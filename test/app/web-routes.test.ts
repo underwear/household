@@ -1,4 +1,5 @@
 import { metricGap } from "../../src/core/metrics";
+import { diskStatusTool } from "../../src/app/storage-tools";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { GoogleConnectors } from "../../src/app/google-connectors";
 import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
@@ -72,7 +73,7 @@ const CONFIG =
   `# my household\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work: # the rich house\n    network:\n      allow: [github.com] # keep me\n    pets:\n      sibling:\n        key: claude\n` +
   `    people: {owners: {telegram: [100200300]}}\n    channels:\n      - {kind: telegram-private, name: DM, token: "${BOT}", chat: 100200300, pets: [sibling]}\n`;
 
-function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], crons?: Crons, memory?: PetMemory, monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding) {
+function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], crons?: Crons, memory?: PetMemory, monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding, currentBoot?: WebRoutesDeps["currentBoot"]) {
   const dir = tempDir();
   const telegram = fakeTelegram(BOT, BOT_NEW, OTHER_BOT);
   servers.push({ stop: async () => telegram.stop() });
@@ -107,6 +108,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       houseInboxes,
       sideworkers,
       monitoring,
+      currentBoot,
       crons,
       memory,
       instructions: new PetInstructions(join(dir, "homes")),
@@ -1018,7 +1020,7 @@ test("a new pet joins the channels it is added with in the same write: each keep
 
 test("house metrics summary requires authentication and reads configured pets, a disabled one's host storage too", async () => {
   const calls: string[][] = [];
-  const stopped = { ...metricGap(1, "stopped"), storage: { home: { bytes: 5, partial: false, at: 1 }, system: null, docker: null, free: null } };
+  const stopped = { ...metricGap(1, "stopped"), storage: { home: { bytes: 5, partial: false, at: 1 }, system: null, docker: null, free: null }, placement: "bot" };
   const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, {
     history: () => ({from: 0, to: 0, interval: 60000, samples: []}),
     latest(house, pet) { calls.push([house, pet]); return calls.length > 1 ? stopped : null; },
@@ -1032,6 +1034,72 @@ test("house metrics summary requires authentication and reads configured pets, a
   await call("PATCH", "/api/houses/work/pets/sibling", {enabled:false});
   // Disabled, its home and kept disks are still on the host: `house bot show` and the admin show them.
   expect(await (await call("GET", path)).json()).toEqual({ sibling: stopped });
+});
+
+test("a bot's figures in the admin are only its own: a sample of the agent that had its name before is not shown as its", async () => {
+  const sample = (at: number, placement?: string) => ({ ...metricGap(at, "stopped"), storage: { home: { bytes: at, partial: false, at }, system: null, docker: null, free: null }, ...(placement ? { placement } : {}) });
+  let latest = sample(3, "sideworker/other");
+  const history = [sample(1, "sideworker/other"), sample(2), sample(3, "bot"), sample(4, "bot")];
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, {
+    history: () => ({ from: 0, to: 4, interval: 60_000, samples: history }),
+    latest: () => latest,
+  });
+  await signIn();
+  // `sibling` is a bot now; the last sample under its name was a closed sideworker's: none is shown.
+  expect(await (await call("GET", "/api/houses/work/metrics")).json()).toEqual({ sibling: null });
+  latest = sample(5, "bot");
+  expect(await (await call("GET", "/api/houses/work/metrics")).json()).toEqual({ sibling: latest });
+  // Its charts leave out the other agent's samples, and an unbound one newer than the first bound sample of the name.
+  const view = await (await call("GET", "/api/houses/work/pets/sibling/metrics?range=1h")).json() as { samples: { at: number }[] };
+  expect(view.samples.map((each) => each.at)).toEqual([3, 4]);
+});
+
+test("an upgrade keeps a bot's charts: unbound samples from before stay in the admin, never in the bot's own disk_status", async () => {
+  const sample = (at: number, placement?: string) => ({ ...metricGap(at, "stopped"), storage: { home: { bytes: at, partial: false, at }, system: null, docker: null, free: null }, ...(placement ? { placement, vm: "vm-1" } : {}) });
+  const legacy = [sample(1), sample(2)];
+  let samples = legacy;
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, {
+    history: () => ({ from: 0, to: 4, interval: 60_000, samples }),
+    latest: () => samples.at(-1)!,
+  });
+  await signIn();
+  const shown = async () => ((await (await call("GET", "/api/houses/work/pets/sibling/metrics?range=7d")).json()) as { samples: { at: number }[] }).samples.map((each) => each.at);
+  // Before the first bound sample: the unbound ones are the bot's, in its charts and as its latest.
+  expect(await shown()).toEqual([1, 2]);
+  expect(((await (await call("GET", "/api/houses/work/metrics")).json()) as Record<string, { at: number }>).sibling!.at).toBe(2);
+  // Then bound ones: both kept in the admin.
+  samples = [...legacy, sample(3, "bot"), sample(4, "bot")];
+  expect(await shown()).toEqual([1, 2, 3, 4]);
+  // The bot itself never gets an unbound sample: its last, unbound, is no figure for disk_status.
+  const tool = diskStatusTool({ last: () => legacy.at(-1)!, placed: async () => ({ placement: "bot", vm: "vm-1" }), boot: async () => null, now: () => 3 });
+  await expect(tool.call({ house: "work", pet: "sibling" }, {})).rejects.toThrow("No storage figures for you yet");
+  const bound = diskStatusTool({ last: () => samples.at(-1)!, placed: async () => ({ placement: "bot", vm: "vm-1" }), boot: async () => null, now: () => 5 });
+  expect(await bound.call({ house: "work", pet: "sibling" }, {})).toContain("home (~): 4 B on the host");
+});
+
+test("the admin's room left in a bot's home is only of its VM's current boot; its charts keep earlier samples as taken", async () => {
+  const GiB = 1024 ** 3;
+  const sample = (at: number, boot: string) => ({ ...metricGap(at, "unavailable"), status: "ok" as const, home: { left: at * GiB }, boot, placement: "bot", storage: { home: { bytes: 5, partial: false, at }, system: null, docker: null, free: null } });
+  const samples = [sample(1, "boot_a"), sample(2, "boot_a")];
+  let boot: string | null = "boot_a";
+  const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, { history: () => ({ from: 0, to: 2, interval: 60_000, samples }), latest: () => samples.at(-1)! }, undefined, undefined, async () => boot);
+  await signIn();
+  type Shown = { home: { left: number } | null; roomStale?: string };
+  const now = async () => ((await (await call("GET", "/api/houses/work/metrics")).json()) as Record<string, Shown>).sibling!;
+  const charts = async () => ((await (await call("GET", "/api/houses/work/pets/sibling/metrics?range=1h")).json()) as { samples: Shown[] }).samples;
+  // Of the current boot: shown as measured.
+  expect(await now()).toMatchObject({ home: { left: 2 * GiB } });
+  expect((await now()).roomStale).toBeUndefined();
+  // Restarted since (a new boot on record), or a boot that cannot be read: no room now, said which; the charts' earlier samples unchanged.
+  for (const [each, why] of [["boot_b", "restarted"], [null, "unverified"]] as const) {
+    boot = each;
+    expect(await now()).toMatchObject({ home: null, roomStale: why });
+    expect(await charts() as unknown[]).toEqual([samples[0]!, { ...samples[1]!, home: null, roomStale: why }]);
+  }
+  // A sample with no boot on record cannot be verified either, whatever the VM's boot.
+  boot = "boot_a";
+  samples[1] = { ...samples[1]!, boot: undefined as unknown as string };
+  expect(await now()).toMatchObject({ home: null, roomStale: "unverified" });
 });
 
 test("a grant approved from chat shows as such in the allowlist and is removed like any entry", async () => {

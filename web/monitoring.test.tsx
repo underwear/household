@@ -57,6 +57,20 @@ test("a home's room is never more than its volume has free; a partial, missing o
   expect(unmeasured).toContain('<strong class="monitor-value">—</strong>');
   expect(unmeasured).toContain("not measured yet");
   expect(unmeasured).not.toContain("room for");
+  // A room of an earlier boot (the API leaves it out): said so, never as the room now.
+  const stale = tile(renderToStaticMarkup(<StorageTiles current={{ ...current, home: null, roomStale: "restarted" }} since="" />), "Home")!;
+  expect(stale).toContain("room not measured since the last start");
+  expect(stale).not.toContain("room for");
+  // Its start cannot be verified: said so, not as a restart.
+  const unverified = tile(renderToStaticMarkup(<StorageTiles current={{ ...current, home: null, roomStale: "unverified" }} since="" />), "Home")!;
+  expect(unverified).toContain("current room unknown (can&#x27;t verify the VM&#x27;s start)");
+  expect(unverified).not.toContain("since the last start");
+  // From a runtime that cannot read the host (guest figures only): the tile stays, to say why there is no room.
+  for (const [why, text] of [["restarted", "room not measured since the last start"], ["unverified", "current room unknown (can&#x27;t verify the VM&#x27;s start)"]] as const) {
+    const guestOnly = tile(renderToStaticMarkup(<StorageTiles current={{ ...current, storage: undefined, home: null, roomStale: why }} since="" />), "Home");
+    expect(guestOnly).toBeDefined();
+    expect(guestOnly).toContain(text);
+  }
   const tooLarge = tile(renderToStaticMarkup(<StorageTiles now={current.at} current={{ ...current, storage: { ...current.storage!, homeTooLarge: current.at - 600_000 } }} since="" />), "Home")!;
   expect(tooLarge).toContain("12.00 GiB"); // the last size, with its real age
   expect(tooLarge).toContain("(2 h ago)");

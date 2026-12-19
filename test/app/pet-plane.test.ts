@@ -887,17 +887,78 @@ test("instruction migration errors never prevent adopting or disabling a pet", a
   expect(runtime.containers.get("household.work.sibling")!.state).toBe("stopped");
 });
 
+test("monitoring counts a VM as the placement's only when it was launched for it, and checks it is still that one without msb", async () => {
+  const runtime = new FakeRuntime();
+  let labels: Record<string, string> = { "household.owner": "me", "household.placement": "sideworker/other@l1", "household.launch": "l1" };
+  let folder = "1:1:1", boot: string | null = "boot_1";
+  let machines = 0;
+  const plane = new PetPlane(Object.assign(runtime, { machine: async (name: string) => { machines++; return { name, state: "running", labels }; }, vmFolderId: async () => folder, runtimeBootId: async () => boot }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
+  // A reconcile has placed the bot, but the VM under its name is still the closed sideworker's: no VM of the bot's.
+  const [taken] = await plane.monitoringStates(pets.slice(0, 1));
+  expect([taken!.placement, taken!.vm, taken!.disk]).toEqual(["bot", undefined, undefined]);
+  expect(await plane.vmNow(taken!)).toBeNull();
+  // A label written with another launch than the VM's says nothing either.
+  labels = { ...labels, "household.placement": "bot@l0" };
+  expect((await plane.monitoringStates(pets.slice(0, 1)))[0]!.vm).toBeUndefined();
+  // The bot's own VM: still that one, in its boot, read without the runtime's CLI.
+  labels = { ...labels, "household.placement": "bot@l1" };
+  const [own] = await plane.monitoringStates(pets.slice(0, 1));
+  expect([own!.vm, own!.disk]).toEqual(["1:1:1", "household.work.sibling.docker"]);
+  const looked = machines;
+  expect(await plane.vmNow(own!)).toEqual({ vm: "1:1:1", placement: "bot", boot: "boot_1" });
+  expect(await plane.bootOf("work", "sibling")).toBe("boot_1");
+  expect(machines).toBe(looked);
+  // Restarted: a new boot. Made again: a new folder. A boot not on record: nothing can be told.
+  boot = "boot_2";
+  expect((await plane.vmNow(own!))?.boot).toBe("boot_2");
+  boot = null;
+  expect(await plane.vmNow(own!)).toBeNull();
+  boot = "boot_2"; folder = "1:1:2";
+  expect(await plane.vmNow(own!)).toBeNull();
+  folder = "1:1:1";
+  // Relaunched (labels changed) since it was looked up, even on the same folder: not the VM looked up.
+  runtime.containers.set("household.work.sibling", { state: "stopped", labels });
+  const relaunch = (plane as unknown as { runtime: { configureLaunch(name: string, launch: object): Promise<void> } }).runtime;
+  let settle = () => {};
+  Object.assign(runtime, { configureLaunch: () => new Promise<void>((resolve) => { settle = resolve; }) });
+  const done = relaunch.configureLaunch("household.work.sibling", { env: {}, labels: {} });
+  settle(); await done;
+  expect(await plane.vmNow(own!)).toBeNull();
+  expect(machines).toBe(looked);
+  // A relabel that hangs mid-probe: msb may already have committed it, so while it is pending no lookup and no check
+  // around a probe counts the VM as the placement's, and once it settles the probe's lookup is out of date.
+  const [fresh] = await plane.monitoringStates(pets.slice(0, 1));
+  expect(await plane.vmNow(fresh!)).toEqual({ vm: "1:1:1", placement: "bot", boot: "boot_2" }); // the probe starts
+  const hanging = relaunch.configureLaunch("household.work.sibling", { env: {}, labels: {} });
+  expect(await plane.vmNow(fresh!)).toBeNull(); // the probe ends while it is in flight: no figures
+  const [during] = await plane.monitoringStates(pets.slice(0, 1));
+  expect([during!.vm, during!.changes]).toEqual([undefined, undefined]); // a tick's lookup meanwhile has no VM of its
+  expect(await plane.vmNow(during!)).toBeNull();
+  settle(); await hanging;
+  expect(await plane.vmNow(fresh!)).toBeNull(); // settled since the probe started: still no figures
+  const [after] = await plane.monitoringStates(pets.slice(0, 1));
+  expect(await plane.vmNow(after!)).toEqual({ vm: "1:1:1", placement: "bot", boot: "boot_2" });
+  // A call that throws at once settles too.
+  Object.assign(runtime, { configureLaunch: () => { throw new Error("msb refused"); } });
+  await expect(relaunch.configureLaunch("household.work.sibling", { env: {}, labels: {} })).rejects.toThrow("msb refused");
+  const [again] = await plane.monitoringStates(pets.slice(0, 1));
+  expect(again!.changes).toBeDefined();
+});
+
 test("monitoring uses physical VM state even with a dead agent, skips disabled and rejects foreign machines", async () => {
   const runtime = new FakeRuntime();
   let reads = 0;
   const plane = new PetPlane(Object.assign(runtime, { machine: async (name: string) => {
-    reads++; return { name, state: "running", labels: { "household.owner": name.endsWith("sibling") ? "me" : "other" } };
+    reads++; return { name, state: "running", labels: { "household.owner": name.endsWith("sibling") ? "me" : "other", "household.placement": "bot@l1", "household.launch": "l1" } };
   }, vmFolderId: async (name: string) => `1:${name.length}:7` }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
   const states = await plane.monitoringStates(pets);
   expect(states.map(p => p.state)).toEqual(["running", "unavailable"]);
   // Where its storage is: its home in the VM and on the host; the Docker disk and which incarnation, only of a VM of this instance.
   expect(states[0]).toMatchObject({ home: pets[0]!.agent.home, volume: "household.work.sibling.home", disk: "household.work.sibling.docker" });
   expect(states[0]!.vm).toBe("1:22:7");
+  // Its samples are bound to its placement and its VM as `disk_status` reads them now.
+  expect(states.map(p => p.placement)).toEqual(["bot", "bot"]);
+  expect(await plane.vmIncarnation("work", "sibling")).toBe("1:22:7");
   expect(states[1]!.disk).toBeUndefined();
   expect(states[1]!.vm).toBeUndefined();
   expect(reads).toBe(2);
@@ -922,7 +983,7 @@ test("a disabled bot's kept VM is looked up only when its folder changes, for wh
   const runtime = new FakeRuntime();
   let reads = 0, folder: string | null = "1:1:1";
   const plane = new PetPlane(Object.assign(runtime, {
-    machine: async (name: string) => { reads++; return { name, state: "stopped", labels: { "household.owner": "me", "household.disk": "household.work.sibling.me.docker" } }; },
+    machine: async (name: string) => { reads++; return { name, state: "stopped", labels: { "household.owner": "me", "household.disk": "household.work.sibling.me.docker", "household.placement": "bot@l1", "household.launch": "l1" } }; },
     vmFolderId: async () => folder,
   }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
   const disabled = [{ ...pets[0]!, enabled: false }];
@@ -939,6 +1000,28 @@ test("a disabled bot's kept VM is looked up only when its folder changes, for wh
   expect(reads).toBe(2);
 });
 
+
+test("a disabled bot's cached VM is of the folder and the epoch of changes it was looked up in: a relabel since is a miss", async () => {
+  const runtime = new FakeRuntime();
+  let reads = 0, placement = "bot@l1";
+  const plane = new PetPlane(Object.assign(runtime, {
+    machine: async (name: string) => { reads++; return { name, state: "stopped", labels: { "household.owner": "me", "household.placement": placement, "household.launch": "l1" } }; },
+    vmFolderId: async () => "1:1:1",
+    configureLaunch: async () => {},
+  }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
+  const disabled = [{ ...pets[0]!, enabled: false }];
+  expect((await plane.monitoringStates(disabled))[0]!.vm).toBe("1:1:1");
+  await plane.monitoringStates(disabled);
+  expect(reads).toBe(1);
+  // Relabelled on the same folder (it now records another placement), the call settled: the cache is not taken.
+  placement = "sideworker/other@l1";
+  await (plane as unknown as { runtime: { configureLaunch(name: string, launch: object): Promise<void> } }).runtime.configureLaunch("household.work.sibling", { env: {}, labels: {} });
+  const [after] = await plane.monitoringStates(disabled);
+  expect(reads).toBe(2);
+  expect([after!.vm, after!.disk]).toEqual([undefined, undefined]); // not the bot's VM any more
+  await plane.monitoringStates(disabled);
+  expect(reads).toBe(2); // cached again, under the new epoch
+});
 
 test("resource changes stage on the existing VM without changing its identity or restarting it", async () => {
   const runtime = new FakeRuntime();
@@ -1249,7 +1332,7 @@ test("a VM made again while its storage was read gives no figures rather than it
   const runtime = new FakeRuntime();
   let folder = "1:1:1";
   const plane = new PetPlane(Object.assign(runtime, {
-    machine: async (name: string) => ({ name, state: "running", labels: { "household.owner": "me" } }),
+    machine: async (name: string) => ({ name, state: "running", labels: { "household.owner": "me", "household.placement": "bot@l1", "household.launch": "l1" } }),
     vmFolderId: async () => folder,
     diskUse: async () => { folder = "1:9:9"; return { system: { bytes: 1, size: 4 }, docker: null }; },
   }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
@@ -1265,7 +1348,7 @@ test("a disabled bot's VM lookup that fails is tried again on later ticks, ever 
   const runtime = new FakeRuntime();
   let reads = 0, failing = true;
   const plane = new PetPlane(Object.assign(runtime, {
-    machine: async (name: string) => { reads++; if (failing) throw new Error("msb busy"); return { name, state: "stopped", labels: { "household.owner": "me" } }; },
+    machine: async (name: string) => { reads++; if (failing) throw new Error("msb busy"); return { name, state: "stopped", labels: { "household.owner": "me", "household.placement": "bot@l1", "household.launch": "l1" } }; },
     vmFolderId: async () => "1:1:1",
   }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
   const disabled = [{ ...pets[0]!, enabled: false }];

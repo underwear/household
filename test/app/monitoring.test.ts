@@ -25,8 +25,8 @@ test("collector scopes history, skips stopped guests, records failures as gaps, 
   const store = new MetricsStore(path);
   let now = 1_000_000, probes = 0, failed = false;
   const monitoring = new Monitoring(store, async () => [
-    { house: "work", pet: "a", agent: "fixture", container: "a", state: "running" },
-    { house: "work", pet: "b", agent: "fixture", container: "b", state: "disabled" },
+    { house: "work", pet: "a", agent: "fixture", container: "a", placement: "bot", state: "running" },
+    { house: "work", pet: "b", agent: "fixture", container: "b", placement: "bot", state: "disabled" },
   ], async () => { probes++; return { ok: !failed, output: JSON.stringify(snapshot(100 * probes, 50 * probes)) }; }, () => now);
   await monitoring.tick(); now += 60_000; await monitoring.tick();
   expect(probes).toBe(2);
@@ -54,7 +54,7 @@ test("concurrent ticks coalesce and stop waits for the read-only probe before cl
   let finish!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; });
   let probes = 0;
-  const monitor = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")), async () => [{ house: "work", pet: "a", agent: "fixture", container: "a", state: "running" }], async () => {
+  const monitor = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")), async () => [{ house: "work", pet: "a", agent: "fixture", container: "a", placement: "bot", state: "running" }], async () => {
     probes++; await gate; return { ok: true, output: JSON.stringify(snapshot()) };
   });
   const first = monitor.tick();
@@ -80,7 +80,7 @@ function reader() {
   };
   return { storage, walks, counts, setVm: (value: typeof vmFigures) => { vmFigures = value; } };
 }
-const pet = (name: string, state = "running") => ({ house: "work", pet: name, agent: "fixture", container: `household.work.${name}`, state, home: "/home/agent", volume: `household.work.${name}.home`, disk: `household.work.${name}.docker`, vm: `id:${name}` });
+const pet = (name: string, state = "running") => ({ house: "work", pet: name, agent: "fixture", container: `household.work.${name}`, placement: "bot", state, home: "/home/agent", volume: `household.work.${name}.home`, disk: `household.work.${name}.docker`, vm: `id:${name}` });
 
 test("host figures ride with every sample, a stopped or failing bot's too; the probe is told the home and its mount tag", async () => {
   let now = 1_000_000, failing = false;
@@ -137,6 +137,74 @@ test("home walks never hold up a tick: one at a time, each home at most every 30
   await monitoring.stop();
 });
 
+test("each sample is bound to the placement and VM it was taken of; a name placed anew starts with its home unmeasured", async () => {
+  let now = 1_000_000;
+  const host = reader();
+  let states = [pet("a"), { ...pet("b", "stopped"), vm: undefined, disk: undefined }];
+  const monitoring = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")), async () => states,
+    async () => ({ ok: true, output: JSON.stringify(snapshot()) }), () => now, host.storage);
+  await monitoring.tick();
+  expect([monitoring.latest("work", "a"), monitoring.latest("work", "b")].map(sample => [sample?.placement, sample?.vm])).toEqual([["bot", "id:a"], ["bot", null]]);
+  host.walks.shift()!.finish({ bytes: 3 * GiB, partial: false }); await monitoring.idle();
+  now += 60_000; await monitoring.tick();
+  expect(monitoring.latest("work", "a")?.storage?.home?.bytes).toBe(3 * GiB);
+  // A sideworker now has the name `a` (its VM made anew): its samples are its own, its home not the bot's size.
+  states = [{ ...pet("a"), placement: "sideworker/b", vm: "id:a2" }, states[1]!];
+  now += 60_000; await monitoring.tick();
+  const taken = monitoring.latest("work", "a");
+  expect([taken?.placement, taken?.vm, taken?.storage?.home]).toEqual(["sideworker/b", "id:a2", null]);
+  expect(monitoring.last("work", "a")).toEqual(taken);
+  for (const walk of host.walks.splice(0)) walk.finish(null);
+  await monitoring.stop();
+});
+
+test("a probe's figures are published only of a VM that was the placement's, the same one in the same boot, before and after it", async () => {
+  const host = reader();
+  type Whose = { vm: string; placement: string; boot: string } | null;
+  let whose: Whose = { vm: "id:a", placement: "bot", boot: "boot_1" };
+  let during: Whose | undefined;
+  let asked = 0;
+  host.storage.identity = async () => { asked++; return whose; };
+  let probes = 0;
+  const monitoring = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")), async () => [pet("a")], async () => {
+    probes++;
+    if (during !== undefined) whose = during; // what happens to the VM while the probe runs
+    return { ok: true, output: JSON.stringify({ ...snapshot(), home: { left: 9000 } }) };
+  }, () => 1_000_000, host.storage);
+  await monitoring.tick();
+  const own = monitoring.latest("work", "a")!;
+  // Stamped with the boot the host records, not the guest's word.
+  expect([own.status, own.boot, own.home, own.vm, own.storage?.system]).toEqual(["ok", "boot_1", { left: 9000 }, "id:a", { bytes: 100, size: 4 * GiB }]);
+  expect(asked).toBe(2); // before and after the probe
+  const dropped = () => {
+    const sample = monitoring.last("work", "a")!;
+    expect([sample.status, sample.cpu, sample.disks, sample.home, sample.boot, sample.vm, sample.placement]).toEqual(["unavailable", null, null, null, undefined, null, "bot"]);
+    expect([sample.storage?.system, sample.storage?.docker, sample.storage?.root]).toEqual([null, null, null]);
+  };
+  // The VM is replaced during the probe (or relabelled, or made again: `vmNow` says null): nothing of the probe is published.
+  during = null;
+  await monitoring.tick();
+  dropped();
+  // Restarted during the probe: its figures are of a boot that is over, not published either.
+  whose = { vm: "id:a", placement: "bot", boot: "boot_1" };
+  during = { vm: "id:a", placement: "bot", boot: "boot_2" };
+  await monitoring.tick();
+  dropped();
+  // Not the placement's VM before the probe: it is not even probed.
+  whose = null;
+  during = undefined;
+  const before = probes;
+  await monitoring.tick();
+  expect(probes).toBe(before);
+  dropped();
+  // The next probe in the new boot is published, with it.
+  whose = { vm: "id:a", placement: "bot", boot: "boot_2" };
+  await monitoring.tick();
+  expect(monitoring.latest("work", "a")!.boot).toBe("boot_2");
+  for (const walk of host.walks.splice(0)) walk.finish(null);
+  await monitoring.stop();
+});
+
 test("a home too large to walk in time says so with when it was tried, keeps its last size and waits hours to retry", async () => {
   let now = 1_000_000;
   const host = reader();
@@ -161,7 +229,7 @@ test("a home too large to walk in time says so with when it was tried, keeps its
 
 test("without a host storage reader a sample says nothing of the host, and a bot without a home probe gets none", async () => {
   const commands: string[][] = [];
-  const monitoring = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")), async () => [{ house: "work", pet: "a", agent: "fixture", container: "a", state: "running" }],
+  const monitoring = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")), async () => [{ house: "work", pet: "a", agent: "fixture", container: "a", placement: "bot", state: "running" }],
     async (_house, _pet, command) => { commands.push(command); return { ok: true, output: JSON.stringify(snapshot()) }; });
   await monitoring.tick();
   expect(commands[0]).toHaveLength(3);
@@ -175,7 +243,7 @@ test("stopping gives up a home walk in progress instead of waiting for it", asyn
   let walking!: () => void;
   const started = new Promise<void>(resolve => { walking = resolve; });
   const monitoring = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")),
-    async () => [{ house: "work", pet: "a", agent: "fixture", container: "a", state: "running", volume: "a.home" }],
+    async () => [{ house: "work", pet: "a", agent: "fixture", container: "a", placement: "bot", state: "running", volume: "a.home" }],
     async () => ({ ok: true, output: JSON.stringify(snapshot()) }), Date.now,
     { vm: async () => null, homeFree: async () => null, free: async () => null,
       home: (_volume, signal) => new Promise((_resolve, reject) => { walking(); signal.addEventListener("abort", () => reject(new Error("cancelled"))); }) });
@@ -205,7 +273,7 @@ test("the host's word on what holds a bot's root wins over the guest's hint, and
   expect(systemBacking({ root: null, storage })).toBe("disk"); // its root's disk image on the host
   expect(systemBacking({ root: null, storage: { ...storage, system: null } })).toBeNull();
   const monitoring = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")),
-    async () => [{ house: "work", pet: "a", agent: "fixture", container: "a", state: "stopped", volume: "a.home", disk: "a.docker", vm: "1:1:1", root: "memory" as const }],
+    async () => [{ house: "work", pet: "a", agent: "fixture", container: "a", placement: "bot", state: "stopped", volume: "a.home", disk: "a.docker", vm: "1:1:1", root: "memory" as const }],
     async () => ({ ok: true, output: "" }), Date.now,
     { vm: async () => ({ system: null, docker: null, homeTag: null }), homeFree: async () => null, home: async () => null, free: async () => null });
   await monitoring.tick();

@@ -142,6 +142,10 @@ export interface MonitoredPet extends PetStatus {
   vm?: string;
   /** What holds its VM's root, by the configuration it runs with (`ContainerInfo.root`). */
   root?: "disk" | "memory";
+  /** The placement of the agent under its name now (`placementOf`): its samples are bound to it. */
+  placement: string;
+  /** The epoch of its VM's changes when it was looked up, none in flight (`PetPlane.vmNow` checks it is so still). */
+  changes?: number;
 }
 
 /** Whether a (re)started pet got ready. */
@@ -172,13 +176,45 @@ export function changedKeys(before: Record<string, string>, after: Record<string
   return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((key) => before[key] !== after[key]).sort();
 }
 
+/**
+ * What a VM's name has had done to it: `epoch` moves whenever a call that makes a VM or changes its labels (its
+ * placement and launch among them) starts or settles, and `inFlight` counts those not settled yet. A check that
+ * finds none in flight and the same epoch before and after something knows no such change overlapped it, even one
+ * msb had already committed while its call was still pending.
+ */
+export interface VmChanges { epoch: number; inFlight: number }
+
+/** The runtime, keeping `changes` for every call that makes a VM or changes its labels. Household alone writes them, all through here. */
+function counted(runtime: ExecutionRuntime, changes: Map<string, VmChanges>): ExecutionRuntime {
+  const moved = (name: string, by: number) => {
+    const now = changes.get(name) ?? { epoch: 0, inFlight: 0 };
+    changes.set(name, { epoch: now.epoch + 1, inFlight: now.inFlight + by });
+  };
+  const around = (name: string, call: () => Promise<void>) => {
+    moved(name, 1);
+    let result: Promise<void>;
+    try { result = call(); } catch (error) { result = Promise.reject(error); }
+    return result.finally(() => moved(name, -1));
+  };
+  return new Proxy(runtime, {
+    get(target, key, receiver) {
+      const value: unknown = Reflect.get(target, key, receiver);
+      if (typeof value !== "function") return value;
+      const method = (value as (...args: unknown[]) => Promise<void>).bind(target);
+      if (key === "runContainer") return (spec: ContainerSpec) => around(spec.name, () => method(spec));
+      if (key === "configureLaunch" || key === "label") return (name: string, ...rest: unknown[]) => around(name, () => method(name, ...rest));
+      return method;
+    },
+  });
+}
+
 /** An agent's image being prepared or ready, and who waits to hear that it is being downloaded. */
 interface ImageEntry { promise: Promise<{ ref: string; id: string }>; fetching: boolean; listeners: Set<() => void> }
 
 type ExecutionRuntime = PetRuntime & Pick<ContainerRuntime, "prepareImage">;
 
 /** What the runtime answers from the host's own files, without its CLI: allowed whatever its storage did. */
-const HOST_ONLY = new Set(["spawnStream", "mountedShares", "msbReach", "msbOverlap", "msbIsolation", "trackShares", "executable", "msbEnv", "storageIdentities", "storageMoved", "storageAtStart", "vmFolderId", "diskUse", "homeMountTag", "homeUse", "homeFree", "hostFree", "cancel", "configureEnvironmentSetup", "environmentSetupResult"]);
+const HOST_ONLY = new Set(["spawnStream", "mountedShares", "msbReach", "msbOverlap", "msbIsolation", "trackShares", "executable", "msbEnv", "storageIdentities", "storageMoved", "storageAtStart", "vmFolderId", "runtimeBootId", "diskUse", "homeMountTag", "homeUse", "homeFree", "hostFree", "cancel", "configureEnvironmentSetup", "environmentSetupResult"]);
 /**
  * The runtime behind a total fence: while its storage has moved since the start (`storageMoved`), every call that would
  * run its CLI (listing, inspecting, exec, any change) is refused before it reaches the runtime, with why.
@@ -216,6 +252,11 @@ export const identityOf = (info: Pick<ContainerInfo, "labels">): string => `id:$
 const diskOf = (info: Pick<ContainerInfo, "labels">, house: string, pet: string): string => info.labels[LABEL.disk] ?? petDockerDisk(house, pet);
 /** The placement a VM was launched for, as its label records it (any launch). */
 const placementOfLabels = (labels: Record<string, string>) => /^(.+)@[^@]+$/.exec(labels[LABEL.placement] ?? "")?.[1];
+/** The placement a VM runs for now: its label's, written with its current launch; undefined otherwise. */
+const launchedPlacement = (labels: Record<string, string> | undefined) => {
+  const match = /^(.+)@([^@]+)$/.exec(labels?.[LABEL.placement] ?? "");
+  return match && match[2] === labels?.[LABEL.launch] ? match[1] : undefined;
+};
 
 /**
  * A deletion as the pet plane carries it out: of the VM `vm` names (none: it covers nothing), at `phase` (see
@@ -263,9 +304,7 @@ export class PetPlane {
    * none, or one written with another launch than its current one.
    */
   recordedPlacement(house: string, pet: string): string | undefined {
-    const labels = this.resident.find(vm => vm.labels[LABEL.house] === house && vm.labels[LABEL.pet] === pet)?.labels;
-    const match = /^(.+)@([^@]+)$/.exec(labels?.[LABEL.placement] ?? "");
-    return match && match[2] === labels?.[LABEL.launch] ? match[1] : undefined;
+    return launchedPlacement(this.resident.find(vm => vm.labels[LABEL.house] === house && vm.labels[LABEL.pet] === pet)?.labels);
   }
   resourceAllocations(house: string): ResourceAllocation[] {
     return this.resident.filter(vm => vm.labels[LABEL.house] === house && vm.resources).map(vm => ({ name: vm.labels[LABEL.pet]!, kind: "pet", ...vm.resources!, resident: { ...vm.resources! }, state: "resident" }));
@@ -303,7 +342,18 @@ export class PetPlane {
    * A disabled bot's VM as last looked up, by the folder identity it had then: looked up again when that changes, or,
    * while lookups fail, after `wait` more calls.
    */
-  private readonly disabledVms = new Map<string, { folder: string; info: ContainerInfo | undefined; failures: number; wait: number }>();
+  /**
+   * A disabled bot's VM as last looked up, by name: for the folder and the epoch of its changes (`VmChanges`) it was
+   * looked up in, so an entry is kept only while neither moved (a VM made again, or relabelled since, is looked up anew).
+   */
+  private readonly disabledVms = new Map<string, { folder: string; epoch: number | undefined; info: ContainerInfo | undefined; failures: number; wait: number }>();
+  /** By VM name: the calls that make a VM or change its labels, in flight and done (`counted`). */
+  private readonly vmChanges = new Map<string, VmChanges>();
+  /** The epoch of a VM name's changes when none is in flight; undefined while one is. */
+  private settled(container: string): number | undefined {
+    const changes = this.vmChanges.get(container);
+    return !changes ? 0 : changes.inFlight > 0 ? undefined : changes.epoch;
+  }
 
   /** Label selecting the pets of this Household instance. */
   private readonly mine: string;
@@ -338,7 +388,7 @@ export class PetPlane {
     private readonly instructions?: PetInstructions,
   ) {
     this.mine = `${LABEL.owner}=${owner}`;
-    this.runtime = fenced(runtime);
+    this.runtime = counted(fenced(runtime), this.vmChanges);
     // What bots can reach of the shared folders: those mounted, or about to be, in the VMs placed here.
     runtime.trackShares?.(() => this.reachableShares());
   }
@@ -798,6 +848,7 @@ export class PetPlane {
     for (const placed of pets) {
       const container = petContainer(placed.house, placed.pet);
       let state = "disabled", info: ContainerInfo | undefined;
+      const changes = this.settled(container);
       const before = await folderId(container);
       if (placed.enabled !== false) {
         try {
@@ -806,7 +857,7 @@ export class PetPlane {
         } catch { state = "unavailable"; }
       } else if (before) {
         const seen = this.disabledVms.get(container);
-        const same = seen?.folder === before;
+        const same = seen?.folder === before && changes !== undefined && seen.epoch === changes;
         if (same && seen.info) info = seen.info;
         else if (same && seen.wait > 0) seen.wait--;
         else {
@@ -814,17 +865,44 @@ export class PetPlane {
           // A lookup that failed (or found no VM for a folder that is there) is tried again, ever less often: after 1
           // tick, then 3, 7, 15, at most every 31.
           const failures = info ? 0 : (same ? seen.failures : 0) + 1;
-          this.disabledVms.set(container, { folder: before, info, failures, wait: info ? 0 : Math.min(2 ** failures, DISABLED_LOOKUP_BACKOFF) - 1 });
+          this.disabledVms.set(container, { folder: before, epoch: changes, info, failures, wait: info ? 0 : Math.min(2 ** failures, DISABLED_LOOKUP_BACKOFF) - 1 });
         }
       }
-      // Its disks and incarnation only for a VM of this instance that stayed the same while it was looked up.
-      const ours = !!info && ownerOf(info) === this.owner && !!before && before === await folderId(container);
-      result.push({ house: placed.house, pet: placed.pet, agent: placed.agent.name, container, state, home: effectivePetHome(placed, placed.agent.home),
+      // Its disks and incarnation only for a VM of this instance, launched for this placement (not a predecessor's under
+      // the name, during a reconcile), that stayed the same while it was looked up.
+      const placement = placementOf(profileOf(placed));
+      const ours = !!info && ownerOf(info) === this.owner && launchedPlacement(info.labels) === placement && !!before && before === await folderId(container) && changes !== undefined && changes === this.settled(container);
+      result.push({ house: placed.house, pet: placed.pet, agent: placed.agent.name, container, state, home: effectivePetHome(placed, placed.agent.home), placement, ...(ours ? { changes } : {}),
         ...(placed.scout ? {} : { volume: petVolume(placed.house, placed.pet) }), ...(ours ? { disk: diskOf(info!, placed.house, placed.pet), vm: before!, ...(info!.root ? { root: info!.root } : {}) } : {}) });
     }
     const present = new Set(result.map((pet) => pet.container));
     for (const container of this.disabledVms.keys()) if (!present.has(container)) this.disabledVms.delete(container);
     return result;
+  }
+
+  /** Which incarnation the VM of `pet` of `house` is now (`ContainerRuntime.vmFolderId`); null when none or not known. */
+  async vmIncarnation(house: string, pet: string): Promise<string | null> {
+    return await this.runtime.vmFolderId?.(petContainer(house, pet)).catch(() => null) ?? null;
+  }
+
+  /**
+   * Whether the VM monitoring looked up for `pet` (`monitoringStates`: of this instance, launched for its placement,
+   * `pet.vm`) is still that one, and which boot it is in, without the runtime's CLI: its folder is the same one, no VM was
+   * made under its name and none of its labels changed since (`counted`), and its boot is on record on the host. Null
+   * otherwise, and where any of that cannot be told. Monitoring asks it before and after a probe.
+   */
+  async vmNow(pet: MonitoredPet): Promise<{ vm: string; placement: string; boot: string } | null> {
+    const runtime = this.runtime, changes = () => this.settled(pet.container);
+    if (!pet.vm || pet.changes === undefined || !runtime.vmFolderId || !runtime.runtimeBootId || changes() !== pet.changes) return null;
+    const same = async () => await runtime.vmFolderId!(pet.container).catch(() => null) === pet.vm && changes() === pet.changes;
+    if (!(await same())) return null;
+    const boot = await runtime.runtimeBootId(pet.container).catch(() => null);
+    return boot && await same() ? { vm: pet.vm, placement: pet.placement, boot } : null;
+  }
+
+  /** Which boot the VM of `pet` of `house` is in, as the runtime records it on the host; null when it cannot be told. */
+  async bootOf(house: string, pet: string): Promise<string | null> {
+    return await this.runtime.runtimeBootId?.(petContainer(house, pet)).catch(() => null) ?? null;
   }
 
   /**
