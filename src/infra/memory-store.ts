@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { MemoryError, memoryKey, memoryWrite, memoryDelete, memoryQuery, parseMemory, type MemoryEntry, type MemoryPage, type MemorySummary } from "../core/memory";
 
 /** Current entries retain tombstones; revisions never repeat, including after delete/recreate. */
@@ -14,7 +14,7 @@ export class MemoryStore {
     const terms = q.query?.match(/[\p{L}\p{N}_]+/gu) ?? [];
     if (q.query && !terms.length) return { entries: [] };
     const match = terms.map(t => `"${t}"*`).join(" AND ");
-    const rows = this.db.query<MemorySummary, any[]>(`SELECT key,revision,updated,actor,value IS NULL AS deleted,substr(coalesce(value,''),1,180) AS excerpt FROM pet_memory
+    const rows = this.db.query<MemorySummary, SQLQueryBindings[]>(`SELECT key,revision,updated,actor,value IS NULL AS deleted,substr(coalesce(value,''),1,180) AS excerpt FROM pet_memory
       WHERE house=? AND pet=? AND (? OR value IS NOT NULL) AND (?='' OR key=? OR substr(key,1,length(?)+1)=? || '.') AND key>?
       ${match ? "AND id IN (SELECT rowid FROM pet_memory_search WHERE pet_memory_search MATCH ?)" : ""}
       ORDER BY key LIMIT ?`).all(house,pet,q.deleted ? 1:0,q.prefix??"",q.prefix??"",q.prefix??"",q.prefix??"",q.after??"",...(match?[match]:[]),q.limit+1);

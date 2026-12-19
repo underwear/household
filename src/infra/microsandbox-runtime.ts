@@ -4,6 +4,7 @@ import { GUEST_TRUST_SETUP } from "./guest-trust";
 import { lstat, mkdir, mkdtemp, realpath, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { z } from "zod";
 import type { ContainerInfo, ContainerSpec, ImageBuilder, PetRuntime } from "./runtime";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript, type EnvironmentSetupResult } from "./environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "./guest-services";
@@ -23,6 +24,25 @@ const PASSING_STATUS: Record<string, string> = { Starting: "starting", Draining:
 /** Main job states: the agent's process is live, or it is over. */
 const LIVE_JOB = ["running", "created", "starting", "queued", "pending"];
 const OVER_JOB = ["completed", "failed", "cancelled", "exited", "killed", "timed_out", "stopped"];
+/**
+ * What Household reads of msb's JSON answers (`--format json`), each field as loose as the code that reads it: what
+ * that code checks itself stays `unknown` here. Anything else in an answer is ignored.
+ */
+const msbImage = z.object({ config: z.object({ digest: z.string().optional() }).nullish() });
+const msbVm = z.object({
+  name: z.unknown().optional(),
+  status: z.unknown().optional(),
+  config: z.object({
+    labels: z.record(z.string(), z.string()).nullish(),
+    resources: z.object({ cpus: z.number(), memory_mib: z.number() }).nullish(),
+    runtime: z.object({ entrypoint: z.unknown().optional(), cmd: z.unknown().optional() }).nullish(),
+    env: z.array(z.object({ key: z.string() })).nullish(),
+  }).nullish(),
+});
+/** Household's own label of a VM's boot-time resources (`ACTIVE_RESOURCES_LABEL`). */
+const activeResources = z.object({ cpus: z.number(), memoryMiB: z.number() });
+const msbJob = z.object({ id: z.unknown().optional(), state: z.unknown().optional() });
+const msbInventory = z.array(z.object({ name: z.string() }));
 type RunOptions = { stdin?: string; timeoutMs?: number; signal?: AbortSignal; inherit?: boolean };
 type RunResult = { ok: boolean; stdout: string; stderr: string; code?: number };
 export type MicrosandboxRun = (command: string[], options: RunOptions) => Promise<RunResult>;
@@ -126,7 +146,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   private async pull(ref: string, fetching?: () => void): Promise<string> {
     const digest = async () => {
       const cached = await this.msb(["image", "inspect", ref, "--format", "json"]);
-      return cached.ok ? this.json(cached.stdout).config?.digest as string | undefined : undefined;
+      return cached.ok ? this.json(msbImage, cached.stdout).config?.digest : undefined;
     };
     const have = await digest();
     if (have) return have;
@@ -147,13 +167,13 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     await this.ready();
     const id = (await this.options.builder.buildImage(tag, contextDir)).trim();
     const cached = await this.msb(["image", "inspect", tag, "--format", "json"]);
-    if (cached.ok && this.json(cached.stdout).config?.digest === id) return id;
+    if (cached.ok && this.json(msbImage, cached.stdout).config?.digest === id) return id;
     const dir = await mkdtemp(join(tmpdir(), "household-msb-image-"));
     try {
       const archive = join(dir, "image.tar");
       await this.options.builder.exportImage(tag, archive);
       await this.checked(["load", "--input", archive, "--tag", tag, "--quiet"], { timeoutMs: 30 * 60_000 });
-      const imported = this.json(await this.checked(["image", "inspect", tag, "--format", "json"]));
+      const imported = this.json(msbImage, await this.checked(["image", "inspect", tag, "--format", "json"]));
       if (imported.config?.digest !== id) throw new Error("microsandbox imported a different image than the builder produced");
       return id;
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -214,16 +234,16 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
 
   /** msb create/start boots an idle VM; launch the effective image command as a durable managed job. */
   private async launchMain(name: string): Promise<void> {
-    const item = this.json(await this.checked(["inspect", name, "--format", "json"]));
-    const config = item.config?.runtime;
-    if (!Array.isArray(config?.entrypoint ?? []) || !Array.isArray(config?.cmd ?? [])) throw new Error("invalid microsandbox image command");
-    const command = [...(config?.entrypoint ?? []), ...(config?.cmd ?? [])];
-    if (!command.length || command.some((part) => typeof part !== "string")) throw new Error("microsandbox image has no executable entrypoint");
+    const item = this.json(msbVm, await this.checked(["inspect", name, "--format", "json"]));
+    const entrypoint = item.config?.runtime?.entrypoint ?? [], cmd = item.config?.runtime?.cmd ?? [];
+    if (!Array.isArray(entrypoint) || !Array.isArray(cmd)) throw new Error("invalid microsandbox image command");
+    const command: unknown[] = [...entrypoint, ...cmd];
+    if (!command.length || !command.every((part): part is string => typeof part === "string")) throw new Error("microsandbox image has no executable entrypoint");
     // Do this before launching either agent and before its readiness deadline starts. msb preserves the
     // image's uid/workdir/env, so setup has precisely the pet's existing rights and proxied networking.
     await this.checked(["exec", "--stream", "--no-tty", name, "--", "sh", "-c", GUEST_TRUST_SETUP]);
     if (!this.withoutServices.has(name)) await this.startGuestServices(name);
-    if ((item.config?.env ?? []).some?.((item: {key?: string}) => item.key === "HOUSEHOLD_SKILLS_DIRECTORY")) {
+    if ((item.config?.env ?? []).some((each) => each.key === "HOUSEHOLD_SKILLS_DIRECTORY")) {
       await this.checked(["exec", "--stream", "--no-tty", name, "--", "python3", "-"], { stdin: GUEST_SKILLS_SETUP });
     }
     await this.runEnvironmentPhase(name, "setup", true);
@@ -315,7 +335,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     if (!JOB_ID.test(job)) throw new Error("invalid microsandbox main job identifier");
     const result = await this.msb(["inspect", name, "--job", job, "--format", "json"], { timeoutMs: 5000 });
     if (!result.ok) throw new Error("microsandbox main job inspection failed");
-    const info = this.json(result.stdout);
+    const info = this.json(msbJob, result.stdout);
     if (info.id !== job || typeof info.state !== "string") throw new Error("invalid microsandbox main job response");
     return LIVE_JOB.includes(info.state) ? "running" : OVER_JOB.includes(info.state) ? "exited" : "unknown";
   }
@@ -333,7 +353,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   }
 
   private async start(name: string): Promise<void> {
-    const item = this.json(await this.checked(["inspect", name, "--format", "json"]));
+    const item = this.json(msbVm, await this.checked(["inspect", name, "--format", "json"]));
     if (item.status === "Paused") return;
     if (item.status === "Running") {
       const job = await this.mainJob(name, item.config?.labels ?? {});
@@ -352,7 +372,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     }
   }
   async configureLaunch(name: string, { env, labels }: { env: Record<string, string>; labels: Record<string, string> }): Promise<void> {
-    const item = this.json(await this.checked(["inspect", name, "--format", "json"]));
+    const item = this.json(msbVm, await this.checked(["inspect", name, "--format", "json"]));
     if (item.status === "Running" || item.status === "Paused") throw new Error("stop the bot VM before changing its launch configuration");
     const before = String(item.config?.labels?.[ENV_KEYS_LABEL] ?? "").split(",").filter(Boolean);
     const args = ["modify", name];
@@ -369,7 +389,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   }
 
   async configureResources(name: string, resources: import("../core/resources").PetResources): Promise<void> {
-    const item = this.json(await this.checked(["inspect", name, "--format", "json"]));
+    const item = this.json(msbVm, await this.checked(["inspect", name, "--format", "json"]));
     const current = item.config?.resources;
     if (!current) throw new Error("microsandbox resource configuration unavailable");
     // Preserve the boot's maxima before staging a resize, including VMs created before this label existed.
@@ -385,8 +405,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   async isRunning(name: string): Promise<boolean> { return (await this.container(name))?.state === "running"; }
 
   async listContainers(label: string): Promise<ContainerInfo[]> {
-    const listed = this.json(await this.checked(["list", "--label", label, "--format", "json"]));
-    if (!Array.isArray(listed)) throw new Error("invalid microsandbox inventory");
+    const listed = this.json(msbInventory, await this.checked(["list", "--label", label, "--format", "json"]), "invalid microsandbox inventory");
     return Promise.all(listed.map((row) => this.inspect(row.name)));
   }
 
@@ -396,16 +415,15 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   machine(name: string): Promise<ContainerInfo | undefined> { return this.find(name, false); }
 
   private async find(name: string, workload: boolean): Promise<ContainerInfo | undefined> {
-    const listed = this.json(await this.checked(["list", "--format", "json"]));
-    if (!Array.isArray(listed)) throw new Error("invalid microsandbox inventory");
+    const listed = this.json(msbInventory, await this.checked(["list", "--format", "json"]), "invalid microsandbox inventory");
     return listed.some((row) => row.name === name) ? this.inspect(name, workload) : undefined;
   }
 
   private async inspect(name: string, workload = true): Promise<ContainerInfo> {
-    const item = this.json(await this.checked(["inspect", name, "--format", "json"]));
+    const item = this.json(msbVm, await this.checked(["inspect", name, "--format", "json"]));
     if (item.name !== name || typeof item.status !== "string" || !item.config?.labels) throw new Error("invalid microsandbox inspection");
     const active = item.config.labels[ACTIVE_RESOURCES_LABEL];
-    const resources = active ? JSON.parse(active) : item.config.resources && { cpus: item.config.resources.cpus, memoryMiB: item.config.resources.memory_mib };
+    const resources = active ? this.json(activeResources, active) : item.config.resources && { cpus: item.config.resources.cpus, memoryMiB: item.config.resources.memory_mib };
     return { name, state: await this.stateOf(name, item.status, item.config.labels, workload), labels: item.config.labels,
       ...(["Running", "Paused", "Starting", "Draining"].includes(item.status) && resources ? { resources } : {}) };
 
@@ -439,7 +457,12 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     if ((await this.container(name))?.state === "paused") await this.checked(["resume", name]);
   }
 
-  private json(text: string): any {
-    try { return JSON.parse(text); } catch { throw new Error("invalid microsandbox response"); }
+  /** An msb JSON answer, of the shape `schema` reads; any other fails as `problem`. */
+  private json<T>(schema: z.ZodType<T>, text: string, problem = "invalid microsandbox response"): T {
+    let value: unknown;
+    try { value = JSON.parse(text); } catch { throw new Error("invalid microsandbox response"); }
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) throw new Error(problem);
+    return parsed.data;
   }
 }

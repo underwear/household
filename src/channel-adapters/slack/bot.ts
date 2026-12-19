@@ -7,7 +7,7 @@ import type { SlackPayload } from "./events";
 export interface SlackState { get(key: string): string | undefined; set(key: string, value: string): void; }
 export interface SlackChat { take(body: SlackPayload): Promise<void>; }
 export interface SocketClient {
-  on(event: string, listener: (...args: any[]) => void): unknown;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
   start(): Promise<unknown>;
   disconnect(): Promise<unknown>;
 }
@@ -17,6 +17,17 @@ export interface SlackBotOptions {
   claimIdentity?(identity: string, bot: SlackBot): void;
   releaseIdentity?(bot: SlackBot): void;
   api?: SlackApi; socket?: () => SocketClient;
+}
+
+/**
+ * A Socket Mode `slack_event` as the SDK hands it over (it types its events loosely): Slack's payload, an object
+ * whose fields `take` reads as optional, and the acknowledgement. Undefined for anything else.
+ */
+function slackEvent(event: unknown): { body: SlackPayload; ack: () => Promise<unknown> } | undefined {
+  if (typeof event !== "object" || event === null || !("body" in event) || !("ack" in event)) return undefined;
+  const { body, ack } = event;
+  if (typeof body !== "object" || body === null || Array.isArray(body) || typeof ack !== "function") return undefined;
+  return { body, ack: async () => ack() };
 }
 
 /** One socket per installed bot; no user token, public listener, or credentials inside a pet. */
@@ -60,7 +71,9 @@ export class SlackBot {
       clientOptions: { timeout: 15_000, retryConfig: { retries: 0 } },
     });
     this.socket = socket;
-    socket.on("slack_event", ({ body, ack }: { body: SlackPayload; ack: () => Promise<void> }) => {
+    socket.on("slack_event", (event: unknown) => {
+      const { body, ack } = slackEvent(event) ?? {};
+      if (!body || !ack) { this.options.log.error("Slack event of an unknown shape ignored; no content logged"); return; }
       // Slack requires a fast acknowledgement. Core owns durable delivery after take().
       void ack().catch(() => this.options.log.error("Slack acknowledgement failed"));
       void this.take(body).catch(() => this.options.log.error("Slack event delivery failed; no message content logged"));

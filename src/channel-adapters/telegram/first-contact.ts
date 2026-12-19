@@ -1,18 +1,5 @@
+import type { Contact, FoundGroup } from "../../core/onboarding";
 import { BotApi, TelegramError } from "./bot-api";
-
-/** Who wrote to a bot in a private chat. */
-export interface Contact {
-  id: string;
-  name: string;
-  username?: string;
-}
-
-/** A group the bot is in, and what keeps it from being a channel with a topic per bot (none: it is ready). */
-export interface FoundGroup {
-  id: string;
-  title: string;
-  problems: string[];
-}
 
 type Chat = { id: number; type: string; title?: string };
 interface Update {

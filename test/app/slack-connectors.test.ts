@@ -110,6 +110,18 @@ test("Slack enrollment validates user identity and allowed scopes without exposi
   await expect(s.connect()).rejects.toThrow("user token");
 });
 
+test("a Slack account answer of another shape fails the connection plainly and saves nothing", async () => {
+  const s = setup();
+  for (const auth of [{ ok: true, team_id: 123, user_id: "U123" }, { ok: true, team_id: "T123", user_id: ["U123"] }, { ok: true, team_id: "T123", user_id: "U123", team: { name: "Personal" } }]) {
+    s.auth(auth);
+    await expect(s.connect()).rejects.toThrow("Slack connection failed");
+  }
+  expect(s.service.list("home").connections).toEqual([]);
+  // Fields Slack may leave out keep their own messages.
+  s.auth({ ok: true, user_id: "U123" });
+  await expect(s.connect()).rejects.toThrow("user token");
+});
+
 test("Slack grants are house-scoped even for the same Slack identity and known connection id", async () => {
   const s = setup(), id = await s.connect(), other = await s.connect("other");
   expect(other).not.toBe(id);

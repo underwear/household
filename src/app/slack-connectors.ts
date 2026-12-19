@@ -22,6 +22,22 @@ const KEY = "house.connectors.slack.v1";
 interface Connection extends SlackConnectionView { house: string; token: string; refreshToken?: string; expiresAt?: number; clientId?: string }
 interface Pending { writePolicy: ConnectorWritePolicy; allowWrite: boolean; house: string; pets: string[]; binding: string; redirect: string; verifier: string; expires: number; consumed?: boolean }
 const nonce = () => randomBytes(32).toString("base64url");
+/**
+ * What Household reads of Slack's answers when a connection is made: auth.test's (whose token it is) and the OAuth
+ * sign-in's (oauth.v2.access: the user's token). Each field Slack may leave out is checked where it is used.
+ */
+const slackIdentitySchema = z.object({ team_id: z.string().optional(), user_id: z.string().optional(), bot_id: z.string().nullish(), team: z.string().optional(), user: z.string().optional() });
+type SlackIdentity = z.infer<typeof slackIdentitySchema>;
+const slackSigninSchema = z.object({
+  team: z.object({ id: z.string().optional() }).nullish(),
+  authed_user: z.object({ id: z.string().optional(), access_token: z.string().optional(), token_type: z.string().optional(), refresh_token: z.string().nullish(), expires_in: z.unknown().optional() }).nullish(),
+});
+/** One of those answers, parsed: an answer of another shape fails the connection plainly. */
+function slackAnswer<T>(schema: z.ZodType<T>, data: unknown): T {
+  const parsed = schema.safeParse(data);
+  if (!parsed.success) throw new HouseholdError("Slack connection failed: Slack's answer was not in the expected form; try again");
+  return parsed.data;
+}
 const oauthInput = z.strictObject({ writePolicy: connectorWritePolicySchema.optional(), allowWrite: z.boolean().default(false), pets: z.array(z.string().min(1).max(64)).max(100) });
 /** Household's Slack app, or the one `HOUSEHOLD_SLACK_CLIENT_ID` names (a source build's own). */
 export const slackClientId = (env: Record<string, string | undefined> = process.env) => env.HOUSEHOLD_SLACK_CLIENT_ID ?? "12549799067478.12553676041489";
@@ -99,13 +115,14 @@ export class SlackConnectors {
       const code = url.searchParams.get("code");
       if (!code || code.length > 4096) throw new HouseholdError("Missing Slack authorization code");
       this.pets(p.house, p.pets);
-      const { data } = await slackOAuth(this.fetcher, { client_id: this.clientId, code, code_verifier: p.verifier, redirect_uri: p.redirect });
-      const user = data.authed_user;
-      if (!user || typeof user.access_token !== "string" || !user.access_token || user.token_type !== "user") throw new HouseholdError("Slack did not grant user access");
-      const { data: identity, scopes } = await slackRead(this.fetcher, user.access_token, "auth.test");
+      const { data: signin } = await slackOAuth(this.fetcher, { client_id: this.clientId, code, code_verifier: p.verifier, redirect_uri: p.redirect });
+      const data = slackAnswer(slackSigninSchema, signin), user = data.authed_user;
+      if (!user || !user.access_token || user.token_type !== "user") throw new HouseholdError("Slack did not grant user access");
+      const { data: answer, scopes } = await slackRead(this.fetcher, user.access_token, "auth.test");
+      const identity = slackAnswer(slackIdentitySchema, answer);
       if (identity.user_id !== user.id || identity.team_id !== data.team?.id || identity.bot_id) throw new HouseholdError("Slack authorization identity mismatch");
       if (this.pending.get(state) !== p) throw new HouseholdError("Slack connection was cancelled; start again");
-      this.save(p.house, p.pets, user.access_token, identity, scopes, { refreshToken: typeof user.refresh_token === "string" ? user.refresh_token : undefined, expiresAt: this.expiry(user.expires_in), clientId: this.clientId }, p.allowWrite, p.writePolicy);
+      this.save(p.house, p.pets, user.access_token, identity, scopes, { refreshToken: user.refresh_token ?? undefined, expiresAt: this.expiry(user.expires_in), clientId: this.clientId }, p.allowWrite, p.writePolicy);
       return p.house;
     } catch (error) {
       if (error instanceof HouseholdError) throw error;
@@ -117,13 +134,14 @@ export class SlackConnectors {
     if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) throw new HouseholdError("Invalid Slack token lifetime");
     return this.now() + seconds * 1000;
   }
-  private save(house: string, pets: string[], token: string, data: any, scopes: string[], rotation: Pick<Connection, "refreshToken" | "expiresAt" | "clientId"> = {}, allowWrite = false, writePolicy = connectorWritePolicy(undefined, allowWrite)) {
+  private save(house: string, pets: string[], token: string, data: SlackIdentity, scopes: string[], rotation: Pick<Connection, "refreshToken" | "expiresAt" | "clientId"> = {}, allowWrite = false, writePolicy = connectorWritePolicy(undefined, allowWrite)) {
     this.pets(house, pets);
-    if (!/^T[A-Z0-9]+$/.test(data.team_id ?? "") || !/^[UW][A-Z0-9]+$/.test(data.user_id ?? "") || data.bot_id) throw new HouseholdError("Use a user token, not a Slack bot token");
+    const teamId = data.team_id ?? "", userId = data.user_id ?? "";
+    if (!/^T[A-Z0-9]+$/.test(teamId) || !/^[UW][A-Z0-9]+$/.test(userId) || data.bot_id) throw new HouseholdError("Use a user token, not a Slack bot token");
     if (!scopes.length || scopes.some(s => !([...SLACK_READ_SCOPES, ...SLACK_WRITE_SCOPES, "identify"] as string[]).includes(s))) throw new HouseholdError("Use a dedicated token with only the documented Slack connector scopes");
-    const items = this.read(), old = items.find(c => c.house === house && c.teamId === data.team_id && c.userId === data.user_id);
+    const items = this.read(), old = items.find(c => c.house === house && c.teamId === teamId && c.userId === userId);
     if (old) this.abort(old.id);
-    const c: Connection = { id: randomUUID(), house, token, writePolicy, allowWrite: allowWrite && SLACK_WRITE_SCOPES.some(scope => scopes.includes(scope)), teamId: data.team_id, team: typeof data.team === "string" ? data.team : data.team_id, userId: data.user_id, user: typeof data.user === "string" ? data.user : data.user_id, scopes, pets, connectedAt: new Date(this.now()).toISOString(), needsReconnect: false, ...rotation };
+    const c: Connection = { id: randomUUID(), house, token, writePolicy, allowWrite: allowWrite && SLACK_WRITE_SCOPES.some(scope => scopes.includes(scope)), teamId, team: data.team ?? teamId, userId, user: data.user ?? userId, scopes, pets, connectedAt: new Date(this.now()).toISOString(), needsReconnect: false, ...rotation };
     this.write([...items.filter(i => i !== old), c]); return this.view(c);
   }
   async connect(house: string, input: unknown) {
@@ -133,7 +151,7 @@ export class SlackConnectors {
     try {
       const { data, scopes } = await slackRead(this.fetcher, parsed.data.token, "auth.test");
       if (generation !== this.generation) throw new HouseholdError("Workspace changed during connection; try again");
-      return this.save(house, pets, parsed.data.token, data, scopes, {}, connectorWritePolicy(parsed.data.writePolicy, parsed.data.allowWrite) !== "disabled", connectorWritePolicy(parsed.data.writePolicy, parsed.data.allowWrite));
+      return this.save(house, pets, parsed.data.token, slackAnswer(slackIdentitySchema, data), scopes, {}, connectorWritePolicy(parsed.data.writePolicy, parsed.data.allowWrite) !== "disabled", connectorWritePolicy(parsed.data.writePolicy, parsed.data.allowWrite));
     } catch (error) {
       if (error instanceof HouseholdError) throw error;
       throw new HouseholdError(error instanceof SlackReadError ? error.message : "Slack connection failed; check the user token and try again");

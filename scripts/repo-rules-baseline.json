@@ -8,20 +8,16 @@
       "src/app/claude-signins.ts": 1,
       "src/app/codex-auth-backup.ts": 1,
       "src/app/codex-login.ts": 3,
-      "src/app/daemon.ts": 2,
+      "src/app/daemon.ts": 1,
       "src/app/doctor.ts": 3,
-      "src/app/keys.ts": 2,
-      "src/app/onboarding.ts": 1,
-      "src/app/subscription-keys.ts": 3,
       "src/app/web-routes.ts": 1,
-      "src/cli/main.ts": 2,
-      "src/cli/onboard.ts": 1
+      "src/cli/main.ts": 2
     },
     "web-no-server-values": {},
     "vendor-names": {
       "src/app/claude-signins.ts": 24,
       "src/app/codex-auth-backup.ts": 6,
-      "src/app/codex-login.ts": 19,
+      "src/app/codex-login.ts": 17,
       "src/app/connector-writes.ts": 11,
       "src/app/daemon.ts": 71,
       "src/app/doctor.ts": 17,
@@ -31,7 +27,6 @@
       "src/app/import.ts": 2,
       "src/app/onboarding.ts": 1,
       "src/app/pet-plane.ts": 1,
-      "src/app/subscription-keys.ts": 12,
       "src/app/web-routes.ts": 66,
       "src/app/web-views.ts": 2,
       "src/cli/claude-signin.ts": 15,
@@ -61,7 +56,6 @@
       "web/components/workspace-inboxes.tsx": 5
     },
     "module-mutable-state": {
-      "src/agent-adapters/codex-app-server/host-auth.ts": 1,
       "web/api.ts": 1
     },
     "no-commonjs-loaders": {}

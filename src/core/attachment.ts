@@ -48,7 +48,7 @@ const safe = (text: string, max: number) =>
  * (its last part only, its characters cut to the safe ones), so no name can climb out of the inbox or hide as a
  * dot file; the kind stands in for a name there is none of. The extension is the name's own, or the MIME type's.
  */
-export function inboxFileName(message: string, attachment: Attachment): string {
+export function inboxFileName(message: string, attachment: Pick<Attachment, "kind" | "name" | "mime">): string {
   const given = (attachment.name ?? "").split(/[/\\]/).pop()!;
   const dot = given.lastIndexOf(".");
   const own = dot > 0 ? given.slice(dot + 1).toLowerCase() : "";

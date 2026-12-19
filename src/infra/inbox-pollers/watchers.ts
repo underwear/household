@@ -59,9 +59,11 @@ export async function pollHealth(source: Source<"health">, cursor: string | unde
   }] : [] };
 }
 
-const list = (value: unknown): any[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
-const textOf = (value: any): string => typeof value === "string" || typeof value === "number" ? String(value) : value && typeof value === "object" ? Object.entries(value).filter(([k]) => !k.startsWith("@_")).map(([, v]) => list(v).map(textOf).join(" ")).join(" ") : "";
-const plain = (value: any) => textOf(value).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+const list = (value: unknown): unknown[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
+/** A field of a parsed XML element (its child elements, `@_` attributes); a text node has none. */
+const field = (node: unknown, key: string): unknown => typeof node === "object" && node !== null ? (node as Record<string, unknown>)[key] : undefined;
+const textOf = (value: unknown): string => typeof value === "string" || typeof value === "number" ? String(value) : value && typeof value === "object" ? Object.entries(value).filter(([k]) => !k.startsWith("@_")).map(([, v]) => list(v).map(textOf).join(" ")).join(" ") : "";
+const plain = (value: unknown) => textOf(value).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
 /** A feed cursor's version: 2 marks every entry of the feed seen on its first check. */
 const CURSOR_VERSION = 2;
 
@@ -84,17 +86,18 @@ export async function pollFeed(source: Source<"rss">, cursor: string | undefined
   // Entries not seen yet, in feed order, with when they were published (NaN when the feed does not say).
   const fresh: { item: InboxItem; at: number; order: number }[] = [];
   for (const [order, entry] of entries.entries()) {
-    const title = plain(entry.title).slice(0, 300) || "Feed entry";
-    const body = plain(entry.summary ?? entry.description ?? entry.encoded ?? entry.content).slice(0, 16000);
-    const rawLink = atom ? list(entry.link).find(l => !l["@_rel"] || l["@_rel"] === "alternate")?.["@_href"] : textOf(entry.link);
+    const of = (key: string) => field(entry, key);
+    const title = plain(of("title")).slice(0, 300) || "Feed entry";
+    const body = plain(of("summary") ?? of("description") ?? of("encoded") ?? of("content")).slice(0, 16000);
+    const rawLink = atom ? field(list(of("link")).find(l => !field(l, "@_rel") || field(l, "@_rel") === "alternate"), "@_href") : textOf(of("link"));
     let url: string | undefined;
-    try { const u = new URL(rawLink, source.url); if (rawLink && ["http:", "https:"].includes(u.protocol) && !u.username && !u.password) { u.hash = ""; if (u.href.length <= 2048) url = u.href; } } catch {}
-    const id = digest(textOf(entry.id ?? entry.guid) || url || [title, body, textOf(entry.published ?? entry.pubDate)]);
+    try { const u = new URL(String(rawLink), source.url); if (rawLink && ["http:", "https:"].includes(u.protocol) && !u.username && !u.password) { u.hash = ""; if (u.href.length <= 2048) url = u.href; } } catch {}
+    const id = digest(textOf(of("id") ?? of("guid")) || url || [title, body, textOf(of("published") ?? of("pubDate"))]);
     ids.push(id);
-    const at = Date.parse(textOf(entry.published ?? entry.pubDate ?? entry.updated));
+    const at = Date.parse(textOf(of("published") ?? of("pubDate") ?? of("updated")));
     if (Number.isFinite(at)) newest = Math.max(newest, at);
     if (seen.has(id)) continue;
-    fresh.push({ order, at, item: { id, title, text: body, metadata: { feedUrl: inboxLink(source) ?? "", entryId: textOf(entry.id ?? entry.guid).slice(0,512), author: plain(entry.author ?? entry.creator).slice(0,500), categories: list(entry.category).slice(0,20).map(c => (typeof c === "object" && c ? c["@_term"] ?? plain(c) : plain(c)).slice(0,100)), format: atom ? "atom" : "rss" }, ...(url ? { url } : {}), ...(Number.isFinite(at) ? { occurredAt: new Date(at).toISOString() } : {}) } });
+    fresh.push({ order, at, item: { id, title, text: body, metadata: { feedUrl: inboxLink(source) ?? "", entryId: textOf(of("id") ?? of("guid")).slice(0,512), author: plain(of("author") ?? of("creator")).slice(0,500), categories: list(of("category")).slice(0,20).map(c => String(field(c, "@_term") ?? plain(c)).slice(0,100)), format: atom ? "atom" : "rss" }, ...(url ? { url } : {}), ...(Number.isFinite(at) ? { occurredAt: new Date(at).toISOString() } : {}) } });
   }
   // The first check takes the feed as it is: everything in it is seen from now on, and only its newest entries come
   // (`latest`: up to 50) or none (`new`). After that, entries new since the last check come oldest first, at most 50

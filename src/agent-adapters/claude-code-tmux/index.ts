@@ -1,7 +1,7 @@
 import type { AgentAdapter, Exec, KeyUse, SendResult, SubmissionWait } from "../../core/agent";
 import type { Provider } from "../../core/keys";
 import { HOME } from "./actions";
-import { parseSigninMarker, SIGNIN_SCOPES } from "./signin";
+import { parseSigninMarker, SIGNIN_PREFIX, SIGNIN_SCOPES } from "./signin";
 import { readAnthropicAllowance } from "./allowance";
 import { answerFor, askOf } from "./dialogs";
 import { translateHook } from "./translate";
@@ -360,6 +360,7 @@ export const claudeCodeTmux: AgentAdapter = {
   settings: SETTINGS,
   allowance: { target: ANTHROPIC, read: readAnthropicAllowance },
   providers: ["anthropic"],
+  subscription: { prefix: SIGNIN_PREFIX, account: parseSigninMarker, label: "Claude sign-in", withoutToken: "empty" },
   useKey,
   credentialHeaders: [{ target: ANTHROPIC, headers: ["authorization", "x-api-key"] }, { target: MCP_PROXY, headers: ["authorization", "x-api-key"] }],
   async isReady(exec, mode) {

@@ -1,9 +1,10 @@
 import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { codexAuthEnvironment, readLocalCodexAuth, refreshLocalCodexAuth, type LocalCodexAuth } from "../agent-adapters/codex-app-server/host-auth";
+import { codexAuthEnvironment, readLocalCodexAuth, type LocalCodexAuth } from "../agent-adapters/codex-app-server/host-auth";
 import { hostCodex } from "../agent-adapters/codex-app-server/host-codex";
 import { parseSubscriptionMarker, SUBSCRIPTION_PREFIX } from "../agent-adapters/codex-app-server/auth";
 import { assertAuthDestination, dedicatedAuthRoot } from "./codex-auth-backup";
+import type { LoginRefresher } from "./agents";
 import { HouseholdError } from "../core/errors";
 import { assertName } from "../core/names";
 import type { ConfigStore } from "../infra/config-store";
@@ -30,10 +31,10 @@ async function dedicatedHome(paths: Paths, config: ConfigStore, name: string) {
 }
 
 /** The login in `home`, refreshed by Household's Codex when it has expired; undefined when it cannot be. */
-async function usableLogin(home: string): Promise<LocalCodexAuth | undefined> {
+async function usableLogin(home: string, refresher: LoginRefresher): Promise<LocalCodexAuth | undefined> {
   try { return await readLocalCodexAuth(undefined, { home }); } catch {
     try {
-      await refreshLocalCodexAuth(home);
+      await refresher.refresh(home);
       return await readLocalCodexAuth(undefined, { home });
     } catch { return undefined; }
   }
@@ -49,11 +50,13 @@ async function saveSubscription(config: ConfigStore, name: string, file: string,
 /**
  * A subscription belongs to Household's config, independently of any host Codex installation: Household's own Codex
  * signs in (a device code, so from any browser, a phone too) into its own auth store. `say` shows a line to the person
- * at the terminal; Codex's own sign-in prompts go to the terminal directly.
+ * at the terminal; Codex's own sign-in prompts go to the terminal directly. `refresher` renews an expired login kept
+ * from before: the process's one (`hostLoginRefresher`). The daemon's is another process's: a refresh here can meet
+ * one there, as it always could.
  */
-export async function connectCodex(paths: Paths, config: ConfigStore, name: string, say: (line: string) => void, note?: string): Promise<void> {
+export async function connectCodex(paths: Paths, config: ConfigStore, name: string, say: (line: string) => void, refresher: LoginRefresher, note?: string): Promise<void> {
   const { existing, home, file, present } = await dedicatedHome(paths, config, name);
-  let auth = present ? await usableLogin(home) : undefined; // a failed or expired login is replaced by a new one
+  let auth = present ? await usableLogin(home, refresher) : undefined; // a failed or expired login is replaced by a new one
   if (!auth) {
     say(`Sign in to ChatGPT for Household subscription '${name}'; this login is stored with Household and included in its backups.`);
     let child;

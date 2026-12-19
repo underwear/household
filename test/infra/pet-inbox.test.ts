@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PetInboxFiles } from "../../src/infra/pet-inbox";
-import { inboxFileName, type FileRef } from "../../src/core/attachment";
+import { inboxFileName } from "../../src/core/attachment";
 import { tempDir } from "../helpers";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -25,7 +25,7 @@ const stamp = (date: Date) => `${date.getFullYear()}${String(date.getMonth() + 1
 
 test("valid multibyte attachment names fit the inbox's byte limit and keep their contents", async () => {
   const { home, files } = setup();
-  const name = inboxFileName("m999", { kind: "document", file: "f" as FileRef, name: `${"𝒜".repeat(60)}.txt` });
+  const name = inboxFileName("m999", { kind: "document", name: `${"𝒜".repeat(60)}.txt` });
   expect(Buffer.byteLength(name)).toBeLessThanOrEqual(200);
   expect(name).toMatch(/^m999-𝒜+\.txt$/u);
   const path = await files.save(VOLUME, "2026-11-06", name, bytes("UNICODE-472"));

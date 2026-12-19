@@ -1,8 +1,12 @@
 import { houseFeatures } from "../core/house-features";
 import { systemPrompt, type PromptRole } from "../core/prompts";
+import { join } from "node:path";
 import { codexAppServer } from "../agent-adapters/codex-app-server";
+import { CodexRefresher, startCodexRefresh } from "../agent-adapters/codex-app-server/host-auth";
 import { claudeCodeTmux } from "../agent-adapters/claude-code-tmux";
-import { DEFAULT_HARNESS, placedKeyUse, type AgentAdapter, type KeyUse } from "../core/agent";
+import { DEFAULT_HARNESS, placedKeyUse, subscriptionMarker, type AgentAdapter, type KeyUse, type SubscriptionMarker } from "../core/agent";
+import { dedicatedAuthRoot } from "./codex-auth-backup";
+import type { Keeper } from "./subscription-keys";
 import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
 import type { House, Household, Pet } from "../core/household";
@@ -166,6 +170,43 @@ export function keyKind(agents: Agents, key: AgentKey): string | undefined {
     if (!("problem" in use)) return use.kind;
   }
   return undefined;
+}
+
+/**
+ * The agent whose subscription marker `key`'s value is (it starts with the marker's prefix), the marker and the
+ * account it names (undefined when malformed); undefined for a value that is a credential.
+ */
+export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value">): { agent: AgentAdapter; marker: SubscriptionMarker; account: string | undefined } | undefined {
+  for (const agent of agents.values()) {
+    const marker = subscriptionMarker(agent, key.value);
+    if (marker) return { agent, marker, account: marker.account(key.value) };
+  }
+  return undefined;
+}
+
+/** Whether `key` names a sign-in of `agent`'s (by its marker), as opposed to another harness's or a credential. */
+export const isMarkerOf = (agents: Agents, agent: AgentAdapter | undefined, key: Pick<AgentKey, "value">): boolean =>
+  agent !== undefined && subscriptionOf(agents, key)?.agent === agent;
+
+/** What renews a harness's login files that Household keeps on the host. */
+export interface LoginRefresher { refresh(home: string): Promise<void> }
+
+/**
+ * The process's refresher of those files: build one and pass it to everything that refreshes them, so two refreshes
+ * of a file never overlap (each rotates its refresh token). Another process's refreshes are not seen.
+ */
+export const hostLoginRefresher = (): LoginRefresher => new CodexRefresher();
+
+/**
+ * The keepers of the sign-ins harnesses renew on the host from their own login files (Household's dedicated
+ * copies, beside the config), by harness: all of them on `refresher`.
+ */
+export function hostKeepers(configFile: string, refresher: LoginRefresher): ReadonlyMap<string, Keeper> {
+  const keeper: Keeper = (options) => startCodexRefresh(
+    { ...options, keys: options.keys.map((key) => ({ ...key, home: join(dedicatedAuthRoot(configFile), key.name) })) },
+    { refresh: (home) => refresher.refresh(home) },
+  );
+  return new Map([[codexAppServer.name, keeper]]);
 }
 
 /** Each run has its own exact subject; the house allowlist never grants a scout access. */

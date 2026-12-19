@@ -1,10 +1,9 @@
-import type { Contact, FoundGroup } from "../channel-adapters/telegram";
 import { HouseholdError } from "../core/errors";
 import { houseFeatures, previewSettings } from "../core/house-features";
 import { findHouse, type Household, type House } from "../core/household";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { assertName } from "../core/names";
-import { CHANNELS, DEFAULT_BOT, KEY_METHODS, SETUP_FEATURES, PROVIDERS, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, suggestedBudget, type ChannelOption, type KeyMethod, type Provider } from "../core/onboarding";
+import { CHANNELS, DEFAULT_BOT, KEY_METHODS, SETUP_FEATURES, PROVIDERS, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type Provider } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
 import type { AlsoChannel, ConfigStore } from "../infra/config-store";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";

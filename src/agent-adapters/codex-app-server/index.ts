@@ -1,6 +1,6 @@
 import type { AgentAdapter, Exec, KeyUse } from "../../core/agent";
 import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./models";
-import { createPlaceholderJwt, parseSubscriptionMarker } from "./auth";
+import { createPlaceholderJwt, parseSubscriptionMarker, SUBSCRIPTION_PREFIX } from "./auth";
 import { answerFor, askOf } from "./dialogs";
 import { translatePacket } from "./translate";
 import { CODEX_MODES } from "./modes";
@@ -41,6 +41,7 @@ export const codexAppServer: AgentAdapter = {
   defaultModel: "gpt-6.1-terra",
   modes: CODEX_MODES,
   providers: ["openai"],
+  subscription: { prefix: SUBSCRIPTION_PREFIX, account: parseSubscriptionMarker, label: "ChatGPT subscription", withoutToken: "refuse" },
   useKey(provider, value): KeyUse | { problem: string } {
     if (provider !== "openai") return { problem: "codex-app-server requires an OpenAI key or ChatGPT subscription reference" };
     if (value.startsWith("sk-") && value.length > 10) return { kind: "API key", env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: OPENAI_API, header: "authorization", prefix: "Bearer " }] };

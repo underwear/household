@@ -83,10 +83,10 @@ import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, toolFailureLog } from "./agent-routes";
-import { knownAgents, placePets, type Agents, type PlacedPet } from "./agents";
+import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placePets, type Agents, type PlacedPet } from "./agents";
 import { openChannels } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
-import { SubscriptionKeys } from "./subscription-keys";
+import { SubscriptionKeys, type Keeper } from "./subscription-keys";
 import { assertOwners, configCheck, knownChannelKinds, knownPlatforms } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery } from "./delivery";
@@ -106,7 +106,6 @@ import { Onboarding } from "./onboarding";
 import { startDeviceLogin } from "./codex-login";
 import { codexSigninInfo, dedicatedAuthRoot } from "./codex-auth-backup";
 import { ClaudeSignins, claudeAuthRoot, SIGNIN_HOSTS, SigninState, SigninStore, signinReminder, startClaudeRefresh, UTILITY_SUBJECT, type SigninPhase, type SigninVm } from "./claude-signins";
-import { SIGNIN_PREFIX } from "../agent-adapters/claude-code-tmux/signin";
 import { checkGroup, watchSetup } from "../channel-adapters/telegram/first-contact";
 import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
@@ -402,11 +401,13 @@ export async function startDaemon(deps: DaemonDeps) {
   // Claude sign-ins: made and renewed by Claude Code in throwaway VMs that reach only Claude's sign-in hosts.
   const signinStore = new SigninStore(claudeAuthRoot(paths.configFile));
   const signinState = new SigninState();
+  // The harness Household's own sign-ins run on: its sign-in VMs, and the keys its marker names.
+  const signinAgent = agents.get("claude-code-tmux");
   const utilities = new Map<string, SubjectSpec & { subject: { kind: "household"; name: string; pet: string } }>();
   const launchSigninVm = async (mode: "signin" | "renew", progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
     if (!appliedHousehold) throw new HouseholdError("Household is still starting: try again in a moment");
     if (appliedHousehold.houses.some((house) => house.name === UTILITY_SUBJECT)) throw new HouseholdError(`a workspace is named '${UTILITY_SUBJECT}', which Household keeps for its own sign-in VMs: rename it to sign in to Claude`);
-    const adapter = agents.get("claude-code-tmux");
+    const adapter = signinAgent;
     if (!adapter) throw new HouseholdError("this Household has no Claude Code harness");
     const pet = `u-${randomBytes(5).toString("hex")}`;
     utilities.set(pet, { subject: { kind: "household", name: UTILITY_SUBJECT, pet }, policy: { kind: "allowlist", allow: SIGNIN_HOSTS }, intercept: [] });
@@ -422,8 +423,10 @@ export async function startDaemon(deps: DaemonDeps) {
       throw error;
     }
   };
-  const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, paths.configFile, (text) => events.error(text), undefined,
-    (options) => startClaudeRefresh(options, { store: signinStore, state: signinState, launch: () => launchSigninVm("renew") }));
+  // Each harness's sign-ins go to their own keeper: the sign-in harness's are renewed in its VMs, the others' on the host.
+  const signinKeeper: Keeper = (options) => startClaudeRefresh(options, { store: signinStore, state: signinState, launch: () => launchSigninVm("renew") });
+  const keepers = new Map([...(signinAgent ? [[signinAgent.name, signinKeeper] as const] : []), ...hostKeepers(paths.configFile, hostLoginRefresher())]);
+  const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers);
   const claudeSignins = new ClaudeSignins({
     store: signinStore,
     state: signinState,
@@ -431,7 +434,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // A sign-in may replace only a sign-in: never quietly another kind of key (and its bots' harness with it).
     refuse: async (name) => {
       const existing = (await config.load()).keys.find((key) => key.name === name);
-      return existing && !existing.value.startsWith(SIGNIN_PREFIX) ? `key '${name}' exists and is not a Claude sign-in: choose another name` : undefined;
+      return existing && !isMarkerOf(agents, signinAgent, existing) ? `key '${name}' exists and is not a Claude sign-in: choose another name` : undefined;
     },
     saveKey: async (name, value, account) => {
       const note = `Claude sign-in: ${[account.email, account.orgName].filter(Boolean).join(" · ")}`;
@@ -1003,7 +1006,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const remindSignins = async () => {
     const household = appliedHousehold;
     if (!household) return;
-    for (const key of household.keys.filter(({ value }) => value.startsWith(SIGNIN_PREFIX))) {
+    for (const key of household.keys.filter((key) => isMarkerOf(agents, signinAgent, key))) {
       const info = signinStore.infoNow(key.name);
       const said = `claude-signin.reminded.v1.${key.name}`;
       const reminder = info && signinReminder(key.name, info, Date.now(), records.get(said));

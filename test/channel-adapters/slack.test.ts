@@ -16,6 +16,7 @@ const ref = (ts: string) => `slack.TTEST.DTEST.${ts}` as MessageRef;
 const stops: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const stop of stops.splice(0)) await stop(); });
 function setup(state = new Map<string, string>()) {
+  const errors: string[] = [];
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   let serial = 0;
   let fail: { method: string; error: Error } | undefined;
@@ -34,12 +35,12 @@ function setup(state = new Map<string, string>()) {
   const received: InboundMessage[] = [];
   const listeners = new Map<string, (...args: any[]) => void>();
   let starts = 0, disconnects = 0;
-  const bot = new SlackBot({ token: "xoxb-fake-local-test-only-000000", appToken: "xapp-fake-local-test-only-000000", state, log: { info() {}, error() {} }, api, socket: () => ({ on: (event, listener) => listeners.set(event, listener), start: async () => { starts++; }, disconnect: async () => { disconnects++; } }) });
+  const bot = new SlackBot({ token: "xoxb-fake-local-test-only-000000", appToken: "xapp-fake-local-test-only-000000", state, log: { info() {}, error(message) { errors.push(message); } }, api, socket: () => ({ on: (event, listener) => listeners.set(event, listener), start: async () => { starts++; }, disconnect: async () => { disconnects++; } }) });
   const channel = new SlackChannel(bot, "TTEST:DTEST");
   channel.start(async message => { received.push(message); });
   stops.push(() => channel.stop());
   const incoming = (id: string, event: object, extra: object = {}) => bot.take({ team_id: "TTEST", event_id: id, event: { type: "message", user: "UOWNER", channel: "DTEST", ts: "1700000001.000001", text: "Hello", ...event }, ...extra });
-  return { bot, channel, state, calls, received, listeners, incoming, fail: (method: string, error: Error) => { fail = { method, error }; }, counts: () => ({ starts, disconnects }) };
+  return { bot, channel, state, calls, errors, received, listeners, incoming, fail: (method: string, error: Error) => { fail = { method, error }; }, counts: () => ({ starts, disconnects }) };
 }
 
 test("Slack is a private registered channel; identities are workspace scoped", () => {
@@ -193,6 +194,20 @@ test("fast socket acknowledgement; failing handler does not poison the queue", a
   expect(failed).toBe(true);
   await s.bot.take(body); // Failure was not marked delivered.
   expect(JSON.parse(s.state.get("slack.TTEST.BBOT.seen")!)).toEqual(["Ev1"]);
+});
+
+test("a socket event of another shape is ignored and said in the log, never thrown at the SDK", async () => {
+  const s = setup();
+  let acked = 0;
+  for (const event of [undefined, null, "event", { ack: async () => { acked++; } }, { body: {}, ack: "yes" }, { body: null, ack: async () => { acked++; } }, { body: [], ack: async () => { acked++; } }]) {
+    expect(() => s.listeners.get("slack_event")!(event)).not.toThrow();
+  }
+  expect(acked).toBe(0);
+  expect(s.errors).toEqual(Array(7).fill("Slack event of an unknown shape ignored; no content logged"));
+  // An acknowledgement that throws at once is logged like one that fails later.
+  s.listeners.get("slack_event")!({ body: { team_id: "TOTHER" }, ack: () => { throw new Error("socket closed"); } });
+  await Bun.sleep(10);
+  expect(s.errors.at(-1)).toBe("Slack acknowledgement failed");
 });
 
 test("plain rendering, Block Kit limits, Unicode and disabled mass mentions", () => {

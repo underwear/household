@@ -544,3 +544,29 @@ test("resident maxima survive staged shrink and a new runtime instance; stopped 
   await adopted.stopContainer(item.name);
   expect((await adopted.machine(item.name))!.resources).toBeUndefined();
 });
+
+test("an msb answer whose entries or resource label are of another shape fails as an invalid response, never a TypeError", async () => {
+  const { ACTIVE_RESOURCES_LABEL } = await import("../../src/infra/microsandbox-runtime");
+  const name = "household.work.pet";
+  let item: object = {};
+  const backend: MicrosandboxRun = async command => {
+    const args = command.slice(1);
+    if (args[0] === "--version") return { ok: true, stdout: "msb 0.7.13", stderr: "" };
+    if (args[0] === "list") return { ok: true, stdout: JSON.stringify([{ name }]), stderr: "" };
+    if (args[0] === "inspect") return { ok: true, stdout: JSON.stringify(item), stderr: "" };
+    return { ok: true, stdout: "", stderr: "" };
+  };
+  const runtime = new MicrosandboxRuntime({ homesDir: tempDir(), proxyPort: 3128, relayPort: 8080, builder: { buildImage: async () => "", exportImage: async () => {}, cancel() {} }, run: backend });
+  const vm = (config: object) => ({ name, status: "Stopped", config: { labels: { "household.owner": "me" }, ...config } });
+  for (const config of [{ env: [null] }, { env: [{ value: "no key" }] }, { env: "HOUSEHOLD_SKILLS_DIRECTORY" }]) {
+    item = vm(config);
+    await expect(runtime.container(name)).rejects.toThrow("invalid microsandbox response");
+    await expect(runtime.startContainer(name)).rejects.toThrow("invalid microsandbox response");
+  }
+  for (const label of ["not json", JSON.stringify({ cpus: "6", memoryMiB: 6144 }), "null"]) {
+    item = { name, status: "Running", config: { labels: { "household.owner": "me", [ACTIVE_RESOURCES_LABEL]: label } } };
+    await expect(runtime.listContainers("household.owner")).rejects.toThrow("invalid microsandbox response");
+  }
+  item = vm({ env: [{ key: "HOME", value: "/home/agent" }], resources: { cpus: 2, memory_mib: 1024 } });
+  expect(await runtime.container(name)).toEqual({ name, state: "stopped", labels: { "household.owner": "me" } });
+});

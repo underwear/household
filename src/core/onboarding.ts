@@ -148,6 +148,20 @@ export const CHANNELS: ChannelOption[] = [
   },
 ];
 
+/** Who wrote to a new bot in a private chat while it was set up: its owner, found by the messenger's watch. */
+export interface Contact {
+  id: string;
+  name: string;
+  username?: string;
+}
+
+/** A group the new bot is in, and what keeps it from being a channel with a topic per bot (none: it is ready). */
+export interface FoundGroup {
+  id: string;
+  title: string;
+  problems: string[];
+}
+
 /** How a Slack member finds their member ID, for the owner's step. */
 export const SLACK_MEMBER_STEPS = ["In Slack, open your profile → **More** (⋯) → **Copy member ID**.", "Paste it here."];
 
