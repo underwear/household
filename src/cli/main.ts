@@ -11,6 +11,7 @@ import { releasedImageFor } from "../app/agent-images";
 import { exportHousehold } from "../app/export";
 import { importHousehold } from "../app/import";
 import { backupRuntime } from "../app/backup-runtime";
+import { askDaemonMicrosandbox, microvmRuntime } from "../app/runtime-services";
 import { attachPet } from "../app/attach";
 import { HouseholdError, OwnerError } from "../core/errors";
 import { channelName, defaultPet } from "../core/channels";
@@ -22,7 +23,7 @@ import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
 import { api, MORE_USAGE, removalLines, runMore } from "./commands";
 import type { WriteView } from "../app/web-views";
-import { keptLines, subjectLine } from "./status";
+import { keptLines, subjectLine, storageLines } from "./status";
 import { connectCodex } from "../app/codex-login";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -35,7 +36,6 @@ import { MIGRATE_USAGE, runMigrate } from "./migrate";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { formatHosts } from "../core/secrets";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
-import { msbCommand } from "../infra/release";
 import { HISTORY_PROCESS_COMMAND, runHistoryProcess } from "../infra/history-process";
 
 const USAGE = `usage:
@@ -155,8 +155,11 @@ async function startOnboarding(paths: Paths, config: ConfigStore, refresher: Log
     },
     async missing() {
       const problems: string[] = [];
-      const msb = await runCommand([msbCommand(), "--version"]);
-      if (msb.stdout.trim() !== `msb ${MICROSANDBOX_VERSION}`) problems.push(`microsandbox ${MICROSANDBOX_VERSION} is not installed: bots cannot start until it is (https://microsandbox.dev)`);
+      // msb run as Household runs it (`MicrosandboxRuntime.invoke`): a refusal (no executable outside the shares,
+      // folders bots can reach not known, isolation) stops setup with its reason.
+      const msb = await microvmRuntime(paths).invoke(["--version"]).catch((error: Error) => error);
+      if (msb instanceof Error) problems.push(msb.message);
+      else if (msb.stdout.trim() !== `msb ${MICROSANDBOX_VERSION}`) problems.push(`microsandbox ${MICROSANDBOX_VERSION} is not installed: bots cannot start until it is (https://microsandbox.dev)`);
       for (const tool of ["python3", "openssl"]) if (!(await runCommand([tool, "--version"])).ok && !(await runCommand([tool, "version"])).ok) problems.push(`${tool} is not installed: Household needs it to run`);
       return problems;
     },
@@ -207,7 +210,9 @@ async function readStdin(): Promise<string> {
  * call running: a paused pet is unpaused, the staging dir (secrets in plain form) removed.
  */
 async function interruptible<T>(paths: Paths, run: (runtime: ReturnType<typeof backupRuntime>, signal: AbortSignal) => Promise<T>): Promise<T> {
-  const runtime = backupRuntime(paths);
+  // With a daemon running, its validated msb storage; refused while it is fenced or cannot say.
+  const daemon = await askDaemonMicrosandbox(paths);
+  const runtime = backupRuntime(paths, daemon.running ? { pinned: daemon.pin } : {});
   const stop = new AbortController();
   const interrupt = () => {
     if (stop.signal.aborted) return; // cleaning up already
@@ -261,6 +266,7 @@ async function status(paths: Paths): Promise<void> {
   }
   console.log(`daemon: ${report.state}`);
   for (const operation of report.operations ?? []) console.log(`waiting: ${operation.house && operation.pet ? `${operation.house}/${operation.pet}: ` : ""}${operation.phase} (${Math.floor(operation.elapsedMs / 1000)}s)`);
+  for (const line of storageLines(report)) console.log(line);
   if (report.petStatusUnavailable) console.log("bot statuses: unavailable; could not read runtime status");
   if (report.petStatusAgeMs !== undefined) console.log(`bot statuses: cached (${Math.floor(report.petStatusAgeMs / 1000)}s old); could not refresh runtime status`);
   if (report.web) console.log("url" in report.web ? `web UI: ${report.web.url} (sign in: house dashboard)` : `web UI off: ${report.web.off}`);

@@ -1303,8 +1303,10 @@ test("a scout's temporary grant is its own rule's, pinned to the addresses check
     const channel = channels.get("work")!;
     const before = channel.calls.length;
     const pending = callMcp(paths, scout, { method: "tools/call", params: { name: "network_request", arguments: { domain: "data.example.org", reason: "The meter's readings are published there" } } });
-    await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach data.example.org</b>")), 5000);
-    await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
+    const card = () => channel.calls.findIndex((line, index) => index >= before && line.includes("wants to reach data.example.org</b>"));
+    await waitFor(() => card() >= 0, 5000);
+    // The card's own post: others (the run's notices) may come after it, so never "the latest post".
+    await channel.press(`post-${card() + 1}`, 0, "Allow 15 min");
     expect(JSON.parse((await pending).result.content[0].text)).toMatchObject({ status: "temporary", expiresAt: 900_000 });
     // As published: on the scout's own rule (`specsOf`), pinned to the addresses checked once its owner allowed it;
     // never on its workspace's rule, so never its housemates'.

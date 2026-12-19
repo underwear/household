@@ -1,3 +1,4 @@
+import { metricGap } from "../../src/core/metrics";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { GoogleConnectors } from "../../src/app/google-connectors";
 import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
@@ -1015,11 +1016,12 @@ test("a new pet joins the channels it is added with in the same write: each keep
 });
 
 
-test("house metrics summary requires authentication and only reads configured enabled pets", async () => {
+test("house metrics summary requires authentication and reads configured pets, a disabled one's host storage too", async () => {
   const calls: string[][] = [];
+  const stopped = { ...metricGap(1, "stopped"), storage: { home: { bytes: 5, partial: false, at: 1 }, system: null, docker: null, free: null } };
   const { call, signIn } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, {
     history: () => ({from: 0, to: 0, interval: 60000, samples: []}),
-    latest(house, pet) { calls.push([house, pet]); return null; },
+    latest(house, pet) { calls.push([house, pet]); return calls.length > 1 ? stopped : null; },
   });
   const path = "/api/houses/work/metrics";
   expect((await call("GET", path)).status).toBe(401);
@@ -1028,9 +1030,8 @@ test("house metrics summary requires authentication and only reads configured en
   expect(calls).toEqual([["work", "sibling"]]);
   expect((await call("GET", "/api/houses/other/metrics")).status).toBe(404);
   await call("PATCH", "/api/houses/work/pets/sibling", {enabled:false});
-  calls.length = 0;
-  expect(await (await call("GET", path)).json()).toEqual({ sibling: null });
-  expect(calls).toEqual([]);
+  // Disabled, its home and kept disks are still on the host: `house bot show` and the admin show them.
+  expect(await (await call("GET", path)).json()).toEqual({ sibling: stopped });
 });
 
 test("a grant approved from chat shows as such in the allowlist and is removed like any entry", async () => {

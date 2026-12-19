@@ -1,14 +1,20 @@
 import type { EnvironmentPhase } from "../core/environment";
 import { GUEST_SKILLS_SETUP } from "./guest-skills";
 import { GUEST_TRUST_SETUP } from "./guest-trust";
-import { lstat, mkdir, mkdtemp, realpath, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import type { ContainerInfo, ContainerSpec, ImageBuilder, PetRuntime } from "./runtime";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript, type EnvironmentSetupResult } from "./environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "./guest-services";
-import { msbCommand } from "./release";
+import { containedFile, folderSize, freeAt, imageUse, type FolderSize, type MsbDirs } from "./host-storage";
+import { MicrosandboxStorageWatch, touchPin, type FolderIdentities, type MicrosandboxSnapshot } from "./microsandbox-paths";
+import type { MsbReach } from "./microsandbox-isolation";
+import { HouseholdError } from "../core/errors";
+import type { DiskUse, HostFree } from "../core/metrics";
 import { collectCommand } from "./process";
 
 export const MICROSANDBOX_VERSION = "0.7.13";
@@ -29,6 +35,16 @@ const OVER_JOB = ["completed", "failed", "cancelled", "exited", "killed", "timed
  * that code checks itself stays `unknown` here. Anything else in an answer is ignored.
  */
 const msbImage = z.object({ config: z.object({ digest: z.string().optional() }).nullish() });
+/**
+ * A VM's root filesystem source (`image`, msb 0.7.13's `RootfsSource`, packages/microsandbox-types/rust/lib/domain.rs
+ * L72-L171): an OCI image with the backing of its writable upper (`root_disk`: none for msb's managed ext4 upper), a
+ * disk image, or a host folder.
+ */
+const msbRootfs = z.object({
+  Oci: z.object({ root_disk: z.object({ kind: z.string() }).nullish() }).nullish(),
+  DiskImage: z.unknown().optional(),
+  Bind: z.unknown().optional(),
+}).nullish().catch(null);
 const msbVm = z.object({
   name: z.unknown().optional(),
   status: z.unknown().optional(),
@@ -37,13 +53,61 @@ const msbVm = z.object({
     resources: z.object({ cpus: z.number(), memory_mib: z.number() }).nullish(),
     runtime: z.object({ entrypoint: z.unknown().optional(), cmd: z.unknown().optional() }).nullish(),
     env: z.array(z.object({ key: z.string() })).nullish(),
+    image: msbRootfs,
   }).nullish(),
+  /** The configuration the VM runs with now (`config` may hold one staged for its next start). */
+  active_config: z.object({ image: msbRootfs }).nullish().catch(null),
 });
+
+/**
+ * What holds what a VM writes to its root, by the configuration it runs with: a disk (msb's managed upper, a disk-image
+ * upper, a flat root, a disk-image root), or its memory (a tmpfs upper); null when it says neither (a host folder).
+ */
+export function rootBackingOf(image: z.infer<typeof msbRootfs>): "disk" | "memory" | null {
+  if (image?.Oci) {
+    const kind = image.Oci.root_disk?.kind ?? "managed";
+    return kind === "tmpfs" ? "memory" : ["managed", "disk-image", "flat"].includes(kind) ? "disk" : null;
+  }
+  return image?.DiskImage !== undefined ? "disk" : null;
+}
 /** Household's own label of a VM's boot-time resources (`ACTIVE_RESOURCES_LABEL`). */
 const activeResources = z.object({ cpus: z.number(), memoryMiB: z.number() });
+/** msb's record of a VM's root disk (`sandboxes/<name>/root-disk.json`): the image files of its writable layers. */
+const msbRootDisk = z.object({ layers: z.array(z.object({ path: z.string() })) });
+/** msb's record of a VM's host mounts (`sandboxes/<name>/external-mounts.json`): `tag:host path:options` each. */
+const msbMounts = z.object({ mounts: z.array(z.string()) });
+/** An option in msb's mount record (crates/runtime/lib/runner/vm.rs `parse_mount_spec`). */
+const MOUNT_OPTION = /^(ro|rw|noexec|nosuid|nodev|follow-root-symlinks|stat-virt=[a-z]+|host-perms=[a-z]+|uid=\d+|gid=\d+|quota=\d+)$/;
+/**
+ * One of msb's mount records, read as msb reads it when it mounts (`parse_mount_spec`): `<tag>:<host path>[:<options>]`,
+ * the tag up to the first `:`, the options after the last (`split_mount_host_options`), the host path between (a `:` in
+ * it included: Household's records always carry options). Undefined when msb would not read it as a mount of an
+ * absolute host path with known options.
+ */
+export function msbMountRecord(entry: string): MountedShare | undefined {
+  const tagEnd = entry.indexOf(":");
+  if (tagEnd <= 0) return undefined;
+  const rest = entry.slice(tagEnd + 1), optionsAt = rest.lastIndexOf(":");
+  const path = optionsAt < 0 ? rest : rest.slice(0, optionsAt);
+  const options = optionsAt < 0 ? [] : rest.slice(optionsAt + 1).split(",").map((option) => option.trim()).filter(Boolean);
+  if (!isAbsolute(path) || path.includes(",") || !options.every((option) => MOUNT_OPTION.test(option))) return undefined;
+  return { path, readOnly: options.includes("ro") };
+}
+const validHome = (volume: string) => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/.test(volume);
+/**
+ * `root/name` resolved, only when it is a folder of that name directly in `root` (resolved too), not a link to another:
+ * a VM's or a volume's own folder.
+ */
+async function ownFolder(root: string, name: string): Promise<string | undefined> {
+  try {
+    const parent = await realpath(root), folder = join(parent, name);
+    return (await lstat(folder)).isDirectory() && await realpath(folder) === folder ? folder : undefined;
+  } catch { return undefined; }
+}
 const msbJob = z.object({ id: z.unknown().optional(), state: z.unknown().optional() });
 const msbInventory = z.array(z.object({ name: z.string() }));
-type RunOptions = { stdin?: string; timeoutMs?: number; signal?: AbortSignal; inherit?: boolean };
+/** `env`: added to the daemon's own environment for that process (`MicrosandboxStorageWatch.msbEnv`). */
+type RunOptions = { stdin?: string; timeoutMs?: number; signal?: AbortSignal; inherit?: boolean; env?: Readonly<Record<string, string>> };
 type RunResult = { ok: boolean; stdout: string; stderr: string; code?: number };
 export type MicrosandboxRun = (command: string[], options: RunOptions) => Promise<RunResult>;
 
@@ -54,6 +118,7 @@ const run: MicrosandboxRun = async (command, options) => {
       stdin: options.inherit ? "inherit" : options.stdin === undefined ? "ignore" : new Blob([options.stdin]),
       stdout: options.inherit ? "inherit" : "pipe", stderr: options.inherit ? "inherit" : "pipe",
       signal: options.signal, killSignal: "SIGKILL",
+      ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
     });
     return await collectCommand(child, options);
   } catch { return { ok: false, stdout: "", stderr: "" }; }
@@ -71,9 +136,27 @@ export interface MicrosandboxOptions {
   released?: (tag: string, contextDir: string) => Promise<string | undefined>;
   /** The wait before a pull's second try, doubled before its third. */
   pullRetryMs?: number;
+  /** Where msb keeps its VMs' folders and its volumes (as resolved at the start, `storage`, unless a test says). */
+  msbDirs?: MsbDirs;
+  /** msb's config as validated at the start, what pins its processes, and the fence (`runtime-services` makes it). */
+  storage?: MicrosandboxStorageWatch;
+  /**
+   * The msb executable every process is started from, resolved once (`resolveMsbExecutable`); null: none acceptable,
+   * so no msb runs. Never searched for on PATH here.
+   */
+  msb: string | null;
+  /** Why `msb` is null, when it is for another reason than none found (`NO_MSB`). */
+  msbRefusal?: string;
+  /** The isolation predicate (`msbIsolation`) with the folders bots can reach now: before each launch, and on demand. */
+  isolation?: { beforeLaunch(): string | undefined; check(extra?: readonly string[]): string | undefined;
+    overlap(folders: readonly string[]): string | undefined; reach(): MsbReach; track(shares: () => { shares: readonly string[]; unknown?: string }): void };
 }
 
 const PULL_ATTEMPTS = 3;
+/** A host folder mounted in a VM, and whether only for reading. */
+export interface MountedShare { path: string; readOnly: boolean }
+/** Why no msb runs when none was found outside the folders shared with bots. */
+export const NO_MSB = "no msb executable outside the folders shared with bots: Household runs no msb command; install microsandbox where no share reaches and restart Household";
 
 /** Detached per-pet microVMs. No guest has direct internet, LAN, or arbitrary host-port access. */
 export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
@@ -98,7 +181,46 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     for (const port of [options.proxyPort, options.relayPort]) if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid Workspace service port");
     if (!Number.isInteger(options.cpus ?? 2) || (options.cpus ?? 2) < 1) throw new Error("invalid microsandbox CPU limit");
     this.run = options.run ?? run;
+    this.storage = options.storage ?? new MicrosandboxStorageWatch();
   }
+
+  /** What pins an msb process to the storage validated at the start (none without a pin). */
+  private pinned(): { env?: Readonly<Record<string, string>> } {
+    if (!this.storage.msbEnv) return {};
+    // In use: a daemon starting meanwhile keeps it. Cannot mark it: no msb runs on it (fail closed).
+    try { touchPin(this.storage.msbEnv.MSB_CONFIG_PATH); } catch (error) {
+      throw new HouseholdError(`microsandbox's pinned config ${this.storage.msbEnv.MSB_CONFIG_PATH} cannot be marked in use (${(error as Error).message}): Household runs no msb command; restart Household`);
+    }
+    return { env: { ...this.storage.msbEnv } };
+  }
+  /** The environment every msb process gets (`MicrosandboxStorageWatch.msbEnv`): for msb run by others (previews). */
+  msbEnv(): Readonly<Record<string, string>> { return this.storage.msbEnv ? { ...this.storage.msbEnv } : {}; }
+
+  /** Why msb is not kept from the bots now, also counting `extra` folders (one about to be shared); none when it is. */
+  msbIsolation(extra: readonly string[] = []): string | undefined { return this.options.isolation?.check(extra); }
+  /** Why these folders alone would reach msb's files; none when they would not (`MsbIsolationGuard.overlap`). */
+  msbOverlap(folders: readonly string[]): string | undefined { return this.options.isolation?.overlap(folders); }
+  /** The folders bots can reach now and the isolation verdict (`MsbIsolationGuard.reach`). */
+  msbReach(): MsbReach { return this.options.isolation?.reach() ?? { roots: [] }; }
+  /** Where the shared folders mounted in placed VMs come from: what the isolation check counts as reachable. */
+  trackShares(shares: () => { shares: readonly string[]; unknown?: string }): void { this.options.isolation?.track(shares); }
+
+  /** The msb executable processes are started from: resolved once, never searched again (`MicrosandboxOptions.msb`). */
+  executable(): string {
+    if (this.options.msb === null) throw new HouseholdError(this.options.msbRefusal ?? NO_MSB);
+    return this.options.msb;
+  }
+
+  /** msb's storage as resolved when this runtime (the daemon) started, and what it resolves to now. */
+  private readonly storage: MicrosandboxStorageWatch;
+  storageAtStart(): MicrosandboxSnapshot | null {
+    const snapshot = this.storage.snapshot();
+    return snapshot && this.options.msb ? { ...snapshot, executable: this.options.msb } : snapshot;
+  }
+  /** The snapshot's essential folders and their identities: a command borrowing the pin holds them to these. */
+  storageIdentities(): FolderIdentities | null { return this.storage.identities(); }
+  /** Why no VM may change now (`MicrosandboxStorageWatch.moved`); none when msb's storage is where it was. */
+  storageMoved(): string | undefined { return this.storage.moved(); }
 
   cancel(): void {
     this.running.abort();
@@ -106,9 +228,92 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     this.options.builder.cancel();
   }
 
+  /**
+   * No msb command of any kind runs while msb's storage has moved since the start (or there is no start-time baseline):
+   * a listing could set up or reconcile the new catalog, an exec runs in the guest, a change lands in storage the
+   * running VMs are not in. Every msb call goes through here first.
+   */
+  private fence(): void {
+    const moved = this.storage.moved();
+    if (moved) throw new HouseholdError(moved);
+  }
+
+  /**
+   * Starts one msb process: the fence (storage, pin) checked right here, after every await of the caller, and the spawn
+   * started in the same synchronous step, so nothing can change between the check and the spawn but the residual race
+   * of an operator's edit (contributing/architecture.md).
+   */
+  private launch(args: string[], options: RunOptions): Promise<RunResult> {
+    const executable = this.launchable();
+    return this.run([executable, ...args], { ...options, signal: this.running.signal, ...this.pinned() });
+  }
+
+  /**
+   * What every msb process passes, checked synchronously right before it starts: the fence (storage, pin), the isolation
+   * predicate (`msbIsolation`) with the folders bots can reach now, and an executable; returns that executable.
+   */
+  private launchable(): string {
+    this.fence();
+    const violation = this.options.isolation?.beforeLaunch();
+    if (violation) throw new HouseholdError(violation);
+    return this.executable();
+  }
+
+  /** One msb command run to its end through every check (`launch`), its version not required (doctor, setup). */
+  invoke(args: string[], timeoutMs = 60_000): Promise<RunResult> {
+    try { return this.launch(args, { timeoutMs }); } catch (error) { return Promise.reject(error); }
+  }
+
+  /**
+   * One msb process kept open for a stream (a preview's connection), through the same checks as every launch, started in
+   * the same synchronous step: its stdin and stdout piped, stderr dropped.
+   */
+  spawnStream(args: string[]): ChildProcessWithoutNullStreams {
+    const executable = this.launchable();
+    const env = this.pinned().env;
+    return spawn(executable, args, { stdio: ["pipe", "pipe", "ignore"], ...(env ? { env: { ...process.env, ...env } } : {}) }) as unknown as ChildProcessWithoutNullStreams;
+  }
+
+  /**
+   * The host folders mounted in VMs, as msb recorded them (`sandboxes/<name>/external-mounts.json`), read-only ones too
+   * (a bot reading msb's files is a breach as much as writing them), each with its access: of the VMs `names` (known
+   * live), or of every Household VM there is (`household.*`; liveness not known). Host files only, no msb. `unknown`
+   * when such a VM's folder or record cannot be read, or a record is not understood: then what bots reach is not known.
+   * Only a VM whose folder is confirmed gone (ENOENT) is skipped.
+   */
+  mountedShares(names?: readonly string[]): { shares: MountedShare[]; unknown?: string } {
+    const dirs = this.storageDirs();
+    if (!dirs) return { shares: [], unknown: "where msb keeps its VMs is not known" };
+    let all: string[];
+    try { all = names ? [...names] : readdirSync(dirs.sandboxes).filter((name) => name.startsWith("household.")); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { shares: [] };
+      return { shares: [], unknown: `msb's VMs cannot be listed (${(error as Error).message})` };
+    }
+    const shares: MountedShare[] = [];
+    for (const name of all) {
+      if (!VOLUME_NAME.test(name)) continue;
+      const folder = join(dirs.sandboxes, name);
+      try { lstatSync(folder); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; // gone
+        return { shares, unknown: `the folder of VM ${name} cannot be read (${(error as Error).message.split("\n")[0]})` };
+      }
+      let record;
+      try { record = msbMounts.parse(JSON.parse(readFileSync(join(folder, "external-mounts.json"), "utf8"))); } catch (error) {
+        return { shares, unknown: `the mounts of VM ${name} cannot be read (${(error as Error).message.split("\n")[0]})` };
+      }
+      for (const mount of record.mounts) {
+        const share = msbMountRecord(mount);
+        if (!share) return { shares, unknown: `a mount of VM ${name} is not understood (${JSON.stringify(mount)})` };
+        shares.push(share);
+      }
+    }
+    return { shares };
+  }
+
   private async ready(): Promise<void> {
+    this.fence();
     if (!this.version) this.version = (async () => {
-      const result = await this.run([msbCommand(), "--version"], { timeoutMs: 5000, signal: this.running.signal });
+      const result = await this.launch(["--version"], { timeoutMs: 5000 });
       if (!result.ok || result.stdout.trim() !== `msb ${MICROSANDBOX_VERSION}`) throw new Error(`Household requires microsandbox ${MICROSANDBOX_VERSION}`);
     })().catch((error) => { this.version = undefined; throw error; });
     return this.version;
@@ -116,7 +321,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
 
   private async msb(args: string[], options: RunOptions = {}): Promise<RunResult> {
     await this.ready();
-    return this.run([msbCommand(), ...args], { timeoutMs: 60_000, ...options, signal: this.running.signal });
+    return this.launch(args, { timeoutMs: 60_000, ...options });
   }
 
   private async checked(args: string[], options: RunOptions = {}): Promise<string> {
@@ -191,6 +396,108 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     await mkdir(path, { recursive: true, mode: 0o700 });
     if (await realpath(path) !== path) throw new Error("Household home must be a plain host directory");
     return path;
+  }
+
+  /**
+   * Where msb keeps VMs and volumes: as resolved at the start, where the VMs this runtime runs are; null where msb's
+   * config could not be read then (msb does not run then).
+   */
+  private storageDirs(): MsbDirs | null {
+    return this.options.msbDirs ?? this.storage.atStart;
+  }
+
+  /**
+   * What a VM's disks take on the host and how big they are, read from msb's files without entering the VM (a few
+   * `stat`s): the image files of its root's writable layers (as its root-disk record lists them) and its Docker disk's.
+   * Every file counted is resolved and must stay inside the VM's or the volume's own folder.
+   */
+  async diskUse(name: string, disk: string): Promise<{ system: DiskUse | null; docker: DiskUse | null }> {
+    if (!VOLUME_NAME.test(name) || !VOLUME_NAME.test(disk)) throw new Error("invalid microsandbox name");
+    const dirs = this.storageDirs();
+    if (!dirs) return { system: null, docker: null };
+    const images = async (folder: string | undefined, paths: (folder: string) => Promise<string[]>): Promise<DiskUse | null> => {
+      if (!folder) return null;
+      let total = null as DiskUse | null;
+      for (const path of await paths(folder).catch(() => [])) {
+        const file = await containedFile(path, folder);
+        const use = file ? await imageUse(file) : null;
+        if (use) total = { bytes: (total?.bytes ?? 0) + use.bytes, size: Math.max(total?.size ?? 0, use.size ?? 0) || null };
+      }
+      return total;
+    };
+    const system = await images(await ownFolder(dirs.sandboxes, name), async (sandbox) => {
+      const record = await containedFile(join(sandbox, "root-disk.json"), sandbox);
+      return record ? msbRootDisk.parse(JSON.parse(await readFile(record, "utf8"))).layers.map((layer) => layer.path).filter((path) => isAbsolute(path)) : [];
+    });
+    // What the folder takes on the host is all its files; the disk's size is its active image's: `disk.raw`, the one
+    // image msb keeps for a named disk volume (msb 0.7.13 creates it so; a lock file sits beside it).
+    const volume = await ownFolder(dirs.volumes, disk);
+    const files = volume ? await images(volume, async (folder) => (await readdir(folder)).map((file) => join(folder, file))) : null;
+    const active = volume ? await containedFile(join(volume, "disk.raw"), volume).then((file) => file ? imageUse(file) : null) : null;
+    return { system, docker: files && { bytes: files.bytes, size: active?.size ?? null } };
+  }
+
+  /**
+   * The virtio-fs tag msb mounted a VM's home with, from its record of the VM's host mounts: the probe checks that the
+   * mount at the home is that one before it reads the home's allowance there. Null when it is not on record.
+   */
+  async homeMountTag(name: string, volume: string): Promise<string | null> {
+    if (!VOLUME_NAME.test(name) || !validHome(volume)) throw new Error("invalid microsandbox name");
+    const dirs = this.storageDirs();
+    const sandbox = dirs ? await ownFolder(dirs.sandboxes, name) : undefined;
+    const record = sandbox ? await containedFile(join(sandbox, "external-mounts.json"), sandbox) : undefined;
+    const home = await realpath(this.options.homesDir).then((root) => realpath(join(root, volume))).catch(() => undefined);
+    if (!record || !home) return null;
+    try {
+      for (const mount of msbMounts.parse(JSON.parse(await readFile(record, "utf8"))).mounts) {
+        const colon = mount.indexOf(":"), tag = mount.slice(0, colon);
+        if (colon > 0 && mount.slice(colon + 1).split(":")[0] === home && /^[A-Za-z0-9_.-]{1,64}$/.test(tag)) return tag;
+      }
+    } catch { /* an unreadable record says nothing */ }
+    return null;
+  }
+
+  /** A home folder's size on the host (`folderSize`: a walk, slow on a big home); null when there is none yet. */
+  async homeUse(volume: string, signal?: AbortSignal): Promise<FolderSize> {
+    if (!validHome(volume)) throw new Error("invalid Household home name");
+    const root = await realpath(this.options.homesDir).catch(() => undefined);
+    return root ? folderSize(join(root, volume), { signal: signal ? AbortSignal.any([signal, this.running.signal]) : this.running.signal }) : null;
+  }
+
+  /** Free space on the volume that holds a home; null when it is not there. */
+  async homeFree(volume: string): Promise<number | null> {
+    if (!validHome(volume)) throw new Error("invalid Household home name");
+    const root = await realpath(this.options.homesDir).catch(() => undefined);
+    return root ? (await freeAt(join(root, volume)))?.free ?? null : null;
+  }
+
+  /**
+   * Free space on the host: one figure per volume, for what it holds of the homes, the VMs' folders (their system
+   * disks) and msb's volumes (the Docker disks).
+   */
+  async hostFree(): Promise<HostFree> {
+    const dirs = this.storageDirs();
+    const places = await Promise.all(([["homes", this.options.homesDir], ["system", dirs?.sandboxes], ["docker", dirs?.volumes]] as const)
+      .map(async ([place, dir]) => ({ place, at: dir ? await freeAt(dir) : null })));
+    const volumes = new Map<number, HostFree[number]>();
+    for (const { place, at } of places) {
+      if (!at) continue;
+      const known = volumes.get(at.device);
+      if (known) known.holds.push(place); else volumes.set(at.device, { free: at.free, holds: [place] });
+    }
+    return [...volumes.values()];
+  }
+
+  /**
+   * Which of its incarnations a VM's folder is (its device, inode and birth time): a VM removed and made again under
+   * the same name gets a new one. Null when it has none. A few `stat`s, no msb.
+   */
+  async vmFolderId(name: string): Promise<string | null> {
+    if (!VOLUME_NAME.test(name)) throw new Error("invalid microsandbox name");
+    const dirs = this.storageDirs();
+    const folder = dirs ? await ownFolder(dirs.sandboxes, name) : undefined;
+    const info = folder ? await lstat(folder, { bigint: true }).catch(() => undefined) : undefined;
+    return info ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : null;
   }
 
   async resetSession(volume: string, file: string): Promise<void> {
@@ -451,7 +758,8 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     if (item.name !== name || typeof item.status !== "string" || !item.config?.labels) throw new Error("invalid microsandbox inspection");
     const active = item.config.labels[ACTIVE_RESOURCES_LABEL];
     const resources = active ? this.json(activeResources, active) : item.config.resources && { cpus: item.config.resources.cpus, memoryMiB: item.config.resources.memory_mib };
-    return { name, state: await this.stateOf(name, item.status, item.config.labels, workload), labels: item.config.labels,
+    const root = rootBackingOf(item.active_config?.image ?? item.config.image);
+    return { name, state: await this.stateOf(name, item.status, item.config.labels, workload), labels: item.config.labels, ...(root ? { root } : {}),
       ...(["Running", "Paused", "Starting", "Draining"].includes(item.status) && resources ? { resources } : {}) };
 
   }

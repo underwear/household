@@ -1,14 +1,14 @@
-import { profileOf } from "../core/agent-profile";
+import { profileOf, roleOf } from "../core/agent-profile";
 import { CLOCK, type Clock } from "../core/clock";
 import { cardText, html } from "../core/card";
 import { HouseholdError } from "../core/errors";
-import { petDisplay, type House } from "../core/household";
+import { petDisplay, withoutPets, type House, type Household } from "../core/household";
 import { carriesHouseholdTag } from "../core/tags";
-import { botsTouched, describeFiles, nestingProblem, VOLUME_ACCESS, volumeNameSchema, volumeTarget, type Volume, type VolumeAccess } from "../core/volumes";
+import { botsTouched, describeFiles, nestingProblem, VOLUME_ACCESS, volumeNameSchema, volumesOf, volumeTarget, type Volume, type VolumeAccess } from "../core/volumes";
 import { VOLUME_REQUEST_TOOL } from "../core/instructions";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
-import { ensureFolder, inspectFolder, type FolderInfo } from "../infra/volume-folders";
+import { ensureFolder, inspectFolder, overlapOf, volumeOverlap, type FolderInfo, type ProtectedFolder } from "../infra/volume-folders";
 import type { OwnerCard } from "./chat";
 import { botErrors, failureLog, type BotErrors } from "./bot-errors";
 
@@ -23,7 +23,9 @@ export interface VolumeRequestOptions {
   /** The house as the config has it now: an approval is checked against it before it is written. */
   current(name: string): Promise<House | undefined>;
   /** Host folders no bot may get (infra/volume-folders.ts `protectedFolders`). */
-  protectedDirs: readonly string[];
+  protectedDirs: () => readonly string[];
+  /** The isolation predicate at share time (`PetPlane.msbIsolation` with the folder to share); none: not checked. */
+  msbShareCheck?: (share: string) => string | undefined;
   /** Writes the volume (`undefined`: removes it), refused when it is no longer `expected`. */
   write(house: string, name: string, volume: Volume | undefined, expected: Volume | null): Promise<void>;
   /** The running VMs (the bots and their sideworkers) a change to these bots' mounts restarts. */
@@ -101,7 +103,7 @@ export class VolumeRequests {
     let folder: FolderInfo | undefined;
     const path = args.path === undefined ? existing?.path : args.path as string;
     if (path !== undefined && action !== "delete") {
-      try { folder = await inspectFolder(path, this.options.protectedDirs); }
+      try { folder = await inspectFolder(path, this.options.protectedDirs(), this.options.msbShareCheck); }
       catch (error) { return refuse(error instanceof HouseholdError ? error.message : "That folder cannot be shared."); }
       if (args.path === undefined && folder.path !== existing!.path) return refuse(`Volume ${name}'s folder is no longer the one that was shared (a part of its path is a link now): your human can share it again.`);
     }
@@ -188,7 +190,7 @@ export class VolumeRequests {
     if (JSON.stringify(current.volumes?.find(volume => volume.name === name) ?? null) !== JSON.stringify(snapshot)) throw new HouseholdError("the volume changed while waiting for approval");
     if (after?.bots.some(bot => !current.pets.some(p => p.name === bot))) throw new HouseholdError("one of its bots is gone");
     // Checked again: the folder may have changed in the minutes the card waited (a part of its path made a link).
-    const fresh = after && (await inspectFolder(after.path, this.options.protectedDirs)).path;
+    const fresh = after && (await inspectFolder(after.path, this.options.protectedDirs(), this.options.msbShareCheck)).path;
     if (after && fresh !== after.path) throw new HouseholdError("the folder is no longer the one that was shown");
     // Made only for a new folder: an unplugged disk's mount point is not filled with an empty one.
     if (after && after.path !== snapshot?.path) await ensureFolder(after.path);
@@ -243,4 +245,33 @@ export function volumeRequestTool(requests: VolumeRequests): McpTool<PetIdentity
       return JSON.stringify(await requests.request(house, pet, { action: args.action, name: args.name, path: args.path, access: args.access, bots: args.bots, reason: args.reason }));
     },
   };
+}
+
+/**
+ * The household without the bots (their sideworkers too) a volume of which overlaps a protected folder (Household's or
+ * microsandbox's own: msb's storage moved into or over a shared folder, say), and a warning for each: they are not
+ * started, and a running one is stopped, until the folder is no longer shared or no longer overlaps.
+ */
+export async function withoutOverlappingVolumes(household: Household, folders: readonly ProtectedFolder[], msbOverlap: (path: string) => string | undefined = () => undefined): Promise<{ household: Household; warnings: string[] }> {
+  const warnings: string[] = [];
+  const houses = await Promise.all(household.houses.map(async (house) => {
+    const overlaps = new Map<string, (pet: House["pets"][number]) => string>();
+    for (const volume of house.volumes ?? []) {
+      // Household's own folders (`protectedFolderList`), or msb's files (`msbIsolation`, this share alone).
+      const folder = await overlapOf(volume.path, folders);
+      const msb = folder ? undefined : msbOverlap(volume.path);
+      if (folder) overlaps.set(volume.name, (pet) => volumeOverlap(house.name, roleOf(pet), pet.name, volume, folder));
+      else if (msb) overlaps.set(volume.name, (pet) => `workspace ${house.name}: ${roleOf(pet)} ${pet.name} is not started: its volume ${volume.name} (${volume.path}) reaches microsandbox's files (${msb}); stop sharing that folder`);
+    }
+    if (!overlaps.size) return house;
+    const names = new Set<string>();
+    for (const pet of house.pets) {
+      const volume = volumesOf(house, pet).find((each) => overlaps.has(each.name));
+      if (!volume) continue;
+      names.add(pet.name);
+      warnings.push(overlaps.get(volume.name)!(pet));
+    }
+    return withoutPets(house, names);
+  }));
+  return { household: { ...household, houses }, warnings };
 }

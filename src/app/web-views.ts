@@ -226,7 +226,8 @@ export interface VolumeView {
   /** Whether the folder can be mounted now: not when it is gone (an unplugged disk) or no longer the plain folder that was shared. */
   present: boolean;
   /** Why it is not mounted: `missing`, or `unsafe` (its path is a link now, or leads into Household's own data); null when it can be. */
-  problem: "missing" | "unsafe" | null;
+  /** `protected`: it overlaps Household's or microsandbox's own folders (msb's storage moved there, say): its bots are not started. */
+  problem: "missing" | "unsafe" | "protected" | null;
 }
 
 /** A bot's home: Household's own, shown so the owner sees what is where; never edited here. */

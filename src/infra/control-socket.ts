@@ -65,3 +65,24 @@ export async function callControl<T>(socketPath: string, route: string, body?: u
   if (!response.ok) throw new HouseholdError(`daemon: ${answer.error}`);
   return answer.result;
 }
+
+/**
+ * Asks a daemon that may not be there, telling absence from failure: `answered: false` only on proof that none runs
+ * (no socket file, or a connection refused); any other failure, an error answer or one without `result` throws.
+ */
+export async function probeControl(socketPath: string, route: string): Promise<{ answered: false } | { answered: true; result: unknown }> {
+  let response: Response;
+  try {
+    response = await fetch(`http://household${route}`, { unix: socketPath, method: "POST" });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ECONNREFUSED") return { answered: false };
+    throw error;
+  }
+  let answer: unknown;
+  try { answer = await response.json(); } catch { throw new Error("its answer is not JSON"); }
+  const body = typeof answer === "object" && answer !== null ? answer as { result?: unknown; error?: unknown } : undefined;
+  if (!response.ok) throw new Error(`it answered ${response.status}${typeof body?.error === "string" ? `: ${body.error}` : ""}`);
+  if (!body || !("result" in body)) throw new Error("its answer has no result");
+  return { answered: true, result: body.result };
+}

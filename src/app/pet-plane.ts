@@ -3,6 +3,8 @@ import { AGENT_TOOL_ENV } from "../core/install-env";
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { petResources, type ResourceAllocation } from "../core/resources";
 import type { EnvironmentPhase } from "../core/environment";
+import type { DiskUse, HostFree } from "../core/metrics";
+import type { FolderSize } from "../infra/host-storage";
 import type { PetInstructions } from "../infra/pet-instructions";
 import type { EventLog } from "../infra/event-log";
 import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSONAL_SKILLS } from "../infra/house-skills";
@@ -11,8 +13,10 @@ import { createHash, randomBytes } from "node:crypto";
 import type { AgentAdapter, Exec } from "../core/agent";
 import type { ContainerInfo, ContainerRuntime, ContainerSpec, Mount, PetRuntime } from "../infra/runtime";
 import type { PlacedPet } from "./agents";
-import { VOLUMES_ROOT, volumeTarget } from "../core/volumes";
-import { mountable } from "../infra/volume-folders";
+import { VOLUMES_ROOT, volumeTarget, type Volume } from "../core/volumes";
+import { HouseholdError } from "../core/errors";
+import { NO_MSB } from "../infra/microsandbox-runtime";
+import { mountable, overlapOf, protectedPaths, volumeOverlap, type ProtectedFolder } from "../infra/volume-folders";
 import { LifecycleProgress } from "./lifecycle-progress";
 import { petContainer, petDockerDisk, petScopedDisk, petVolume } from "../core/names";
 
@@ -83,6 +87,37 @@ const PET_LIMITS = { pids: 512, memory: "2g" };
 /** Room for the pet's Docker images, containers and named volumes. */
 const DOCKER_DISK_SIZE = "10G";
 
+/**
+ * Where a bot can write on the host through one of its mounts: an area of Household's (every home, every house's shared
+ * skills, every scout run), or a shared folder (`volume`, which may be another bot's to write even when read-only here).
+ */
+export type WritableArea = { area: "homes" | "houseSkills" | "scoutRuns" } | { area: "volume"; path: string };
+/** One mount a VM gets: `writable` where the bot can write through it; `volume` for a shared folder (checked at mount). */
+export interface PlannedMount { mount: Mount; writable?: WritableArea; volume?: Pick<Volume, "name" | "path" | "access"> }
+
+/**
+ * Every mount a pet's VM gets, in order: the one builder of VM mounts (`PetPlane`'s VM spec takes its mounts from it,
+ * and `botWritableHostPaths` the folders bots can write to), so the two cannot drift. A new mount says whether, and
+ * where, the bot can write through it.
+ */
+export function petMountPlan(placed: Pick<PlacedPet, "house" | "pet" | "scout" | "sideworker" | "volumes">, agentHome: string, skillsPath: string | undefined, disk: string, sources: { builtinSkills: string; caCert: string }): PlannedMount[] {
+  const { house, pet } = placed;
+  return [
+    ...(skillsPath ? [
+      { mount: { type: "bind" as const, source: skillsPath, target: GUEST_SKILLS }, writable: { area: placed.scout ? "scoutRuns" as const : "houseSkills" as const } },
+      { mount: { type: "bind" as const, source: sources.builtinSkills, target: GUEST_BUILTIN_SKILLS, readOnly: true } },
+    ] : []),
+    ...(placed.scout ? [
+      { mount: { type: "bind" as const, source: placed.scout.homePath, target: agentHome }, writable: { area: "scoutRuns" as const } },
+      { mount: { type: "bind" as const, source: `${placed.scout.homePath}/../secrets`, target: "/run/household/secrets", readOnly: true } },
+    ] : [{ mount: { type: "volume" as const, source: petVolume(house, pet), target: effectivePetHome(placed, agentHome) }, writable: { area: "homes" as const } }]),
+    ...(placed.sideworker ? [{ mount: { type: "volume" as const, source: petVolume(house, placed.sideworker.parent), target: placed.sideworker.parentHome ?? agentHome }, writable: { area: "homes" as const } }] : []),
+    ...(placed.volumes ?? []).map((volume) => ({ mount: { type: "bind" as const, source: volume.path, target: volumeTarget(volume.name), readOnly: volume.access === "read" }, volume, writable: { area: "volume" as const, path: volume.path } })),
+    { mount: { type: "bind" as const, source: sources.caCert, target: PET_CA_CERT, readOnly: true } },
+    { mount: { type: "disk" as const, source: disk, target: "/var/lib/docker", size: DOCKER_DISK_SIZE } },
+  ];
+}
+
 export interface PetStatus {
   house: string;
   pet: string;
@@ -90,6 +125,23 @@ export interface PetStatus {
   container: string;
   /** Runtime state, or `missing`. */
   state: string;
+}
+
+/** At most this many monitoring calls between two lookups of a disabled bot's VM that keep failing. */
+const DISABLED_LOOKUP_BACKOFF = 32;
+
+/** A pet as monitoring sees it: its state, and where its storage is. */
+export interface MonitoredPet extends PetStatus {
+  /** Its home in its VM: the guest probe reports the room left there. */
+  home?: string;
+  /** Its home volume on the host; none for a scout (its home is its run's own folder). */
+  volume?: string;
+  /** The Docker disk its VM mounts; known for a VM of this instance only. */
+  disk?: string;
+  /** Which incarnation its VM is (its folder's identity), for one of this instance: host figures are read of it only. */
+  vm?: string;
+  /** What holds its VM's root, by the configuration it runs with (`ContainerInfo.root`). */
+  root?: "disk" | "memory";
 }
 
 /** Whether a (re)started pet got ready. */
@@ -124,6 +176,27 @@ export function changedKeys(before: Record<string, string>, after: Record<string
 interface ImageEntry { promise: Promise<{ ref: string; id: string }>; fetching: boolean; listeners: Set<() => void> }
 
 type ExecutionRuntime = PetRuntime & Pick<ContainerRuntime, "prepareImage">;
+
+/** What the runtime answers from the host's own files, without its CLI: allowed whatever its storage did. */
+const HOST_ONLY = new Set(["spawnStream", "mountedShares", "msbReach", "msbOverlap", "msbIsolation", "trackShares", "executable", "msbEnv", "storageIdentities", "storageMoved", "storageAtStart", "vmFolderId", "diskUse", "homeMountTag", "homeUse", "homeFree", "hostFree", "cancel", "configureEnvironmentSetup", "environmentSetupResult"]);
+/**
+ * The runtime behind a total fence: while its storage has moved since the start (`storageMoved`), every call that would
+ * run its CLI (listing, inspecting, exec, any change) is refused before it reaches the runtime, with why.
+ */
+function fenced(runtime: ExecutionRuntime): ExecutionRuntime {
+  return new Proxy(runtime, {
+    get(target, key, receiver) {
+      const value: unknown = Reflect.get(target, key, receiver);
+      if (typeof value !== "function") return value;
+      const method = value as (...args: unknown[]) => unknown;
+      if (typeof key !== "string" || HOST_ONLY.has(key)) return method.bind(target);
+      return (...args: unknown[]) => {
+        const moved = target.storageMoved?.();
+        return moved ? Promise.reject(new HouseholdError(moved)) : method.apply(target, args);
+      };
+    },
+  });
+}
 
 /**
  * `lineage`: written when this Household creates a VM, and carried over when it recreates the same agent's VM (same
@@ -168,8 +241,22 @@ export class PetPlane {
   private readonly images = new Map<string, ImageEntry>();
   private waiting = true;
   private resident: ContainerInfo[] = [];
+  /** Whether `resident` has been read since this plane began (until then, every VM there is counts as live). */
+  private residentRead = false;
   /** Refresh before admission starts and after lifecycle changes; failures keep the previous reservation. */
-  async refreshResources(): Promise<void> { this.resident = await this.runtime.listContainers(this.mine); }
+  async refreshResources(): Promise<void> { this.resident = await this.runtime.listContainers(this.mine); this.residentRead = true; }
+
+  /**
+   * The folders bots can reach through VMs now: those mounted (read-only too) in every live VM of this instance, as the
+   * runtime recorded them (after a restart of Household too, while its VMs ran on), and those of VMs being placed or
+   * relaunched. Until the first inventory, every Household VM there is counts. A VM's go only once its final stop or
+   * removal is confirmed. `unknown` when a live VM's mounts cannot be read.
+   */
+  private reachableShares(): { shares: string[]; unknown?: string } {
+    const live = this.residentRead ? this.resident.filter((info) => info.state !== "stopped").map((info) => info.name) : undefined;
+    const mounted = this.runtime.mountedShares?.(live) ?? { shares: [] };
+    return { shares: [...new Set([...[...this.placedShares.values()].flat(), ...mounted.shares.map((share) => share.path)])], ...(mounted.unknown ? { unknown: mounted.unknown } : {}) };
+  }
   /**
    * The placement `house`/`pet`'s VM was last launched for, as its labels record it when the VMs were last listed
    * (`refreshResources`, at the daemon's start): metadata Household writes and the VM cannot. Undefined when its VM has
@@ -210,6 +297,13 @@ export class PetPlane {
   }
 
   private readonly terminalReads = new Map<string, Promise<{ text: string } | undefined>>();
+  /** The shared folders each VM placed here mounts (or is about to): what of the shares bots can reach. */
+  private readonly placedShares = new Map<string, string[]>();
+  /**
+   * A disabled bot's VM as last looked up, by the folder identity it had then: looked up again when that changes, or,
+   * while lookups fail, after `wait` more calls.
+   */
+  private readonly disabledVms = new Map<string, { folder: string; info: ContainerInfo | undefined; failures: number; wait: number }>();
 
   /** Label selecting the pets of this Household instance. */
   private readonly mine: string;
@@ -244,11 +338,17 @@ export class PetPlane {
     private readonly instructions?: PetInstructions,
   ) {
     this.mine = `${LABEL.owner}=${owner}`;
+    this.runtime = fenced(runtime);
+    // What bots can reach of the shared folders: those mounted, or about to be, in the VMs placed here.
+    runtime.trackShares?.(() => this.reachableShares());
   }
 
-  /** Host folders no volume may reach (infra/volume-folders.ts `protectedFolders`), checked again at every mount. */
-  private protectedDirs: readonly string[] = [];
-  protectFolders(dirs: readonly string[]) { this.protectedDirs = dirs; }
+  /**
+   * Host folders no volume may reach (infra/volume-folders.ts `protectedFolderList`), worked out again at every mount:
+   * msb's config can move its storage at any time.
+   */
+  private protectedDirs: () => readonly ProtectedFolder[] = () => [];
+  protectFolders(dirs: () => readonly ProtectedFolder[]) { this.protectedDirs = dirs; }
 
   private beforeStop: (house: string, pet: string) => Promise<void> = async () => {};
   onBeforeStop(callback: (house: string, pet: string) => Promise<void>) { this.beforeStop = callback; }
@@ -277,8 +377,12 @@ export class PetPlane {
    * (a mark that cannot be written included), leaving what it has not reached.
    */
   async deleteVm(deletion: VmDeletion, mark: (phase: "removing" | "vm-gone", disk?: string) => void): Promise<VmDeletionResult> {
-    try { return await this.deleteOne(deletion, mark); }
-    finally { await this.progress.run("refreshing VM inventory", () => this.refreshResources()).catch(() => {}); }
+    try {
+      const result = await this.deleteOne(deletion, mark);
+      // Its VM gone: its shared folders are no longer within any bot's reach through it.
+      if ("done" in result && result.vm !== undefined) this.placedShares.delete(petContainer(deletion.house, deletion.pet));
+      return result;
+    } finally { await this.progress.run("refreshing VM inventory", () => this.refreshResources()).catch(() => {}); }
   }
 
   private async deleteOne({ house, pet, vm, phase, disk: recordedDisk }: VmDeletion, mark: (phase: "removing" | "vm-gone", disk?: string) => void): Promise<VmDeletionResult> {
@@ -389,7 +493,7 @@ export class PetPlane {
       const house = info.labels[LABEL.house], pet = info.labels[LABEL.pet];
       const subject = house && pet ? { house, pet } : undefined;
       try {
-        await this.progress.run("stopping VM no longer in the config", () => this.stop(name), subject);
+        await this.progress.run("stopping VM no longer in the config", () => this.stop(name, true), subject);
         if (subject) stopped.push(subject);
       } catch (error) { if (subject) failed.push({ ...subject, what: "stop", error }); }
     }
@@ -400,7 +504,7 @@ export class PetPlane {
       if (placed.enabled === false) {
         if (current?.state === "paused") throw new Error("bot VM is paused; finish its backup before disabling");
         if (current && current.state !== "stopped") {
-          await this.progress.run("stopping disabled VM", () => this.stop(name), placed);
+          await this.progress.run("stopping disabled VM", () => this.stop(name, true), placed);
           await this.progress.run("sending stopped notice", () => onStopped({ house: placed.house, pet: placed.pet }), placed);
         }
         if (current && placed.agent.sessionFile) {
@@ -411,7 +515,13 @@ export class PetPlane {
         continue; // Retain the VM and disks; do not build or start disabled pets.
       }
       const moved = await this.progress.run("preparing instructions", () => this.prepareInstructions(placed), placed);
-      const vm = await this.progress.run("preparing image and mounts", () => this.vm(placed, current), placed);
+      let vm: PetVm;
+      try { vm = await this.progress.run("preparing image and mounts", () => this.vm(placed, current), placed); } catch (error) {
+        // Refused at placement (its mounts would reach msb's files, or overlap Household's own): this bot alone.
+        if (!(error instanceof HouseholdError)) throw error;
+        failed.push({ house: placed.house, pet: placed.pet, what: "place", error });
+        continue;
+      }
       this.runtime.configureEnvironmentSetup?.(name, placed.scout?.setup ?? placed.environment?.setup, placed.environment?.onStart);
       // A VM that is not running gets its folders as they can be mounted now: a stored mount of a folder gone since (an
       // unplugged disk) would keep it from starting, and one that came back is mounted. A running one is left as it is.
@@ -441,7 +551,7 @@ export class PetPlane {
       }
       if (change === "relaunch") {
         if (current!.state !== "stopped") {
-          await this.progress.run("stopping VM", () => this.stop(name), placed);
+          await this.progress.run("stopping VM", () => this.stop(name, false), placed);
           await this.progress.run("sending stopped notice", () => onStopped({ house: placed.house, pet: placed.pet }), placed);
         }
         await this.progress.run("updating launch configuration", () => this.applyLaunch(name, current!, vm), placed);
@@ -449,7 +559,7 @@ export class PetPlane {
       // A VM that starts anyway starts with its whole environment: a secret's variable waiting since it was saved comes
       // now. One whose agent has exited still runs: it is stopped first, as a launch configuration changes only then.
       if (change === "start" && (current!.labels[LABEL.launch] !== vm.launch || current!.labels[LABEL.env] !== vm.env)) {
-        if (current!.state !== "stopped") await this.progress.run("stopping VM", () => this.stop(name), placed);
+        if (current!.state !== "stopped") await this.progress.run("stopping VM", () => this.stop(name, false), placed);
         await this.progress.run("updating launch configuration", () => this.applyLaunch(name, current!, vm), placed);
       }
       // A VM an earlier Household launched, kept as it is: its labels as this one writes them, so a secret saved later
@@ -467,11 +577,17 @@ export class PetPlane {
     return { started, stopped, failed };
   }
 
-  private async stop(name: string): Promise<void> {
+  /**
+   * Stops VM `name`. `final`: it stays stopped, so once that is confirmed its shares are out of reach (placed again, they
+   * count again). One stopped to be relaunched keeps them counted through its start (or a failed one).
+   */
+  private async stop(name: string, final: boolean): Promise<void> {
     if (!this.runtime.stopContainer) throw new Error("runtime does not support stopping a bot VM");
     const identity = /^household\.([^.]+)\.([^.]+)$/.exec(name);
     if (identity) await this.beforeStop(identity[1]!, identity[2]!);
     await this.runtime.stopContainer(name);
+    if (final) this.placedShares.delete(name);
+    this.resident = this.resident.map((info) => (info.name === name ? { ...info, state: "stopped" } : info));
   }
 
   /** Gives a stopped VM its new launch configuration, if it changed; it applies when the VM starts. */
@@ -672,21 +788,96 @@ export class PetPlane {
     return this.runtime.environmentSetupResult?.(petContainer(house, pet), phase);
   }
 
-  /** Telemetry observes the VM even if its agent process has died. Never polls disabled/foreign VMs. */
-  async monitoringStates(pets: PlacedPet[]): Promise<PetStatus[]> {
-    const result: PetStatus[] = [];
+  /**
+   * Telemetry observes the VM even if its agent process has died. Never polls disabled/foreign VMs: a disabled bot's
+   * VM is looked up only when its folder changed (made again, or gone), for what its kept disks take on the host.
+   */
+  async monitoringStates(pets: PlacedPet[]): Promise<MonitoredPet[]> {
+    const result: MonitoredPet[] = [];
+    const folderId = (container: string) => this.runtime.vmFolderId?.(container).catch(() => null) ?? Promise.resolve(null);
     for (const placed of pets) {
       const container = petContainer(placed.house, placed.pet);
-      let state = "disabled";
+      let state = "disabled", info: ContainerInfo | undefined;
+      const before = await folderId(container);
       if (placed.enabled !== false) {
         try {
-          const info = this.runtime.machine ? await this.runtime.machine(container) : await this.runtime.container(container);
+          info = this.runtime.machine ? await this.runtime.machine(container) : await this.runtime.container(container);
           state = !info ? "missing" : ownerOf(info) === this.owner ? info.state : "unavailable";
         } catch { state = "unavailable"; }
+      } else if (before) {
+        const seen = this.disabledVms.get(container);
+        const same = seen?.folder === before;
+        if (same && seen.info) info = seen.info;
+        else if (same && seen.wait > 0) seen.wait--;
+        else {
+          info = await (this.runtime.machine ? this.runtime.machine(container) : this.runtime.container(container)).catch(() => undefined);
+          // A lookup that failed (or found no VM for a folder that is there) is tried again, ever less often: after 1
+          // tick, then 3, 7, 15, at most every 31.
+          const failures = info ? 0 : (same ? seen.failures : 0) + 1;
+          this.disabledVms.set(container, { folder: before, info, failures, wait: info ? 0 : Math.min(2 ** failures, DISABLED_LOOKUP_BACKOFF) - 1 });
+        }
       }
-      result.push({ house: placed.house, pet: placed.pet, agent: placed.agent.name, container, state });
+      // Its disks and incarnation only for a VM of this instance that stayed the same while it was looked up.
+      const ours = !!info && ownerOf(info) === this.owner && !!before && before === await folderId(container);
+      result.push({ house: placed.house, pet: placed.pet, agent: placed.agent.name, container, state, home: effectivePetHome(placed, placed.agent.home),
+        ...(placed.scout ? {} : { volume: petVolume(placed.house, placed.pet) }), ...(ours ? { disk: diskOf(info!, placed.house, placed.pet), vm: before!, ...(info!.root ? { root: info!.root } : {}) } : {}) });
     }
+    const present = new Set(result.map((pet) => pet.container));
+    for (const container of this.disabledVms.keys()) if (!present.has(container)) this.disabledVms.delete(container);
     return result;
+  }
+
+  /**
+   * A VM's storage on the host, read without entering it and without msb (a few `stat`s): its disks and the tag its
+   * home is mounted with. Only of the incarnation monitoring saw (`pet.vm`, its folder's identity), checked before and
+   * after the reads: a VM made again in between gives nothing rather than its successor's figures. Null too where the
+   * runtime cannot tell.
+   */
+  async vmStorage(pet: MonitoredPet): Promise<{ system: DiskUse | null; docker: DiskUse | null; homeTag: string | null } | null> {
+    const runtime = this.runtime;
+    if (!pet.vm || !pet.disk || !runtime.diskUse || !runtime.vmFolderId) return null;
+    const same = async () => await runtime.vmFolderId!(pet.container).catch(() => null) === pet.vm;
+    if (!(await same())) return null;
+    const disks = await runtime.diskUse(pet.container, pet.disk);
+    const homeTag = pet.volume && runtime.homeMountTag ? await runtime.homeMountTag(pet.container, pet.volume) : null;
+    return await same() ? { ...disks, homeTag } : null;
+  }
+
+  /** A home volume's size on the host (a slow walk); null where it is not there or the runtime cannot tell. */
+  async homeUse(volume: string, signal?: AbortSignal): Promise<FolderSize> {
+    return await this.runtime.homeUse?.(volume, signal) ?? null;
+  }
+
+  /** Free space on the volume holding a home; null where the runtime cannot tell. */
+  async homeFree(volume: string): Promise<number | null> {
+    return await this.runtime.homeFree?.(volume) ?? null;
+  }
+
+  /** The runtime's storage at its start (protected as long as Household runs); null where it has none to tell. */
+  storageAtStart() { return this.runtime.storageAtStart?.() ?? null; }
+  /** The environment an msb process started outside the runtime (a preview's) needs: pinned to the start's storage. */
+  msbEnv(): Readonly<Record<string, string>> { return this.runtime.msbEnv?.() ?? {}; }
+  /** Why msb is not kept from the bots, `extra` folders (one about to be shared) counted too; none when it is. */
+  msbIsolation(extra: readonly string[] = []): string | undefined { return this.runtime.msbIsolation?.(extra); }
+  /** One msb process for a stream (a preview's), through every check a launch passes (the runtime's own). */
+  msbStream(args: string[]) {
+    if (!this.runtime.spawnStream) throw new HouseholdError(NO_MSB);
+    return this.runtime.spawnStream(args);
+  }
+  /** Why these folders alone would reach msb's files (a share whose bots are withheld for it); none when they would not. */
+  msbOverlap(folders: readonly string[]): string | undefined { return this.runtime.msbOverlap?.(folders); }
+  /** The isolation predicate's view now (reachable folders, verdict), for `/status`; none where the runtime has none. */
+  msbReach() { return this.runtime.msbReach?.(); }
+  /** The msb every process is started from (resolved once); none when the runtime has no such notion. */
+  msbExecutable(): string | undefined { try { return this.runtime.executable?.(); } catch { return undefined; } }
+  /** The runtime's storage folders as it started and their identities (`MicrosandboxStorageWatch.identities`). */
+  storageIdentities() { return this.runtime.storageIdentities?.() ?? null; }
+  /** Why no VM may be made or changed now (microsandbox's storage moved since the start); none when nothing stops it. */
+  storageMoved(): string | undefined { return this.runtime.storageMoved?.(); }
+
+  /** Free space on the host where the homes and the VMs' disks are; null where the runtime cannot tell. */
+  async hostFree(): Promise<HostFree | null> {
+    return await this.runtime.hostFree?.() ?? null;
   }
 
   /** One inventory normally; a concurrent VM change must not take down the read-only status view. */
@@ -749,14 +940,19 @@ export class PetPlane {
     const labels = { [LABEL.owner]: this.owner, [LABEL.house]: house, [LABEL.pet]: pet };
     // The disk its VM mounts now, kept by a recreation; a new VM gets one named for this instance (`diskOf`).
     const disk = current && ownerOf(current) === this.owner ? diskOf(current, house, pet) : petScopedDisk(house, pet, this.owner);
-    const mounts: Mount[] = [
-      ...(skillsPath ? [{ type: "bind" as const, source: skillsPath, target: GUEST_SKILLS }, { type: "bind" as const, source: BUILTIN_SKILLS, target: GUEST_BUILTIN_SKILLS, readOnly: true }] : []),
-      ...(placed.scout ? [{ type: "bind" as const, source: placed.scout.homePath, target: agent.home }, { type: "bind" as const, source: `${placed.scout.homePath}/../secrets`, target: "/run/household/secrets", readOnly: true }] : [{ type: "volume" as const, source: petVolume(house, pet), target: effectivePetHome(placed, agent.home) }]),
-      ...(placed.sideworker ? [{ type: "volume" as const, source: petVolume(house, placed.sideworker.parent), target: placed.sideworker.parentHome ?? agent.home }] : []),
-      ...await this.volumeMounts(placed),
-      { type: "bind", source: this.caCert, target: PET_CA_CERT, readOnly: true },
-      { type: "disk", source: disk, target: "/var/lib/docker", size: DOCKER_DISK_SIZE },
-    ];
+    // Placement: msb's files kept from every folder bots can reach, this bot's own shares counted (`msbIsolation`), and
+    // those recorded at once (no await between) as reachable, so no launch meanwhile misses them.
+    const plan = petMountPlan(placed, agent.home, skillsPath, disk, { builtinSkills: BUILTIN_SKILLS, caCert: this.caCert });
+    const own = plan.flatMap((planned) => (planned.volume ? [planned.volume.path] : []));
+    const isolation = this.runtime.msbIsolation?.(own);
+    if (isolation) throw new HouseholdError(isolation);
+    this.placedShares.set(name, own);
+    const folders = this.protectedDirs();
+    const mounts: Mount[] = [];
+    for (const planned of plan) {
+      if (!planned.volume) { mounts.push(planned.mount); continue; }
+      if (await this.volumeMountable(placed, planned.volume, folders)) mounts.push(planned.mount);
+    }
     // Resource allocations are staged on the same VM, outside its identity.
     // Its volumes as configured, not as mounted now: a folder that goes missing or comes back recreates no VM.
     const configured = { mounts: mounts.filter(mount => !mount.target.startsWith(`${VOLUMES_ROOT}/`)), volumes: placed.volumes ?? [] };
@@ -779,16 +975,15 @@ export class PetPlane {
   /**
    * The bot's volumes whose folders may be mounted now: one that is gone (an unplugged disk, a folder deleted on the
    * host) or is no longer the folder that was shared (a part of its path swapped for a link) is left out, so the bot
-   * still starts; it is mounted again once it is back and the bot's VM is recreated.
+   * still starts; it is mounted again once it is back and the bot's VM is recreated. One that overlaps Household's or
+   * microsandbox's own folders (msb's storage moved into or over it) stops the start: the bot is not started at all.
    */
-  private async volumeMounts(placed: PlacedPet): Promise<Mount[]> {
-    const mounts: Mount[] = [];
-    for (const volume of placed.volumes ?? []) {
-      const state = await mountable(volume.path, this.protectedDirs);
-      if (state === "ok") mounts.push({ type: "bind", source: volume.path, target: volumeTarget(volume.name), readOnly: volume.access === "read" });
-      else this.note("error", `bot ${placed.house}/${placed.pet}: volume ${volume.name} not mounted: ${state === "missing" ? `${volume.path} is not there` : `${volume.path} is no longer the plain folder that was shared (a link, or Household's own)`}`);
-    }
-    return mounts;
+  private async volumeMountable(placed: PlacedPet, volume: Pick<Volume, "name" | "path" | "access">, folders: readonly ProtectedFolder[]): Promise<boolean> {
+    const overlap = await overlapOf(volume.path, folders);
+    if (overlap) throw new HouseholdError(volumeOverlap(placed.house, roleOf(placed), placed.pet, volume, overlap));
+    const state = await mountable(volume.path, protectedPaths(folders));
+    if (state !== "ok") this.note("error", `bot ${placed.house}/${placed.pet}: volume ${volume.name} not mounted: ${state === "missing" ? `${volume.path} is not there` : `${volume.path} is no longer the plain folder that was shared (a link, or Household's own)`}`);
+    return state === "ok";
   }
 
   private async waitReady({ house, pet, agent, mode }: PlacedPet): Promise<Omit<PetStart, "house" | "pet">> {

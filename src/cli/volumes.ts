@@ -8,6 +8,7 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { ensureFolder, inspectFolder, protectedFolders, type FolderInfo } from "../infra/volume-folders";
 import type { ApiAnswer, ApiCall } from "../app/daemon";
+import { standaloneMsbIsolation } from "../app/runtime-services";
 
 export const VOLUME_USAGE = `  house volume ls <workspace>    its shared folders (where, how, for which bots) and its bots' homes
   house volume add <workspace> <name> --path <folder> [--access read|write] [--bots a,b] [--note <text>] [--yes]
@@ -62,13 +63,13 @@ export async function runVolumes(paths: Paths, config: ConfigStore, notify: () =
     const view = await call<VolumesView>(paths, "GET", `/api/houses/${enc(house!)}/volumes`);
     const volumes = view?.volumes ?? (findHouse(await config.load(), house!) ?? (() => { throw new HouseholdError(`unknown workspace '${house}'`); })()).volumes?.map((v) => ({ ...v, target: `/volumes/${v.name}`, present: true, note: v.note ?? null })) ?? [];
     if (volumes.length === 0) say("no shared folders");
-    for (const v of volumes) say(`volume ${v.name}  ${v.path} → ${v.target}  ${v.access === "write" ? "read-write" : "read-only"}  bots: ${v.bots.join(", ") || "-"}${v.present ? "" : "problem" in v && v.problem === "unsafe" ? "  ! not mounted: no longer the folder that was shared" : "  ! folder missing: not mounted"}${v.note ? `  (${v.note})` : ""}`);
+    for (const v of volumes) say(`volume ${v.name}  ${v.path} → ${v.target}  ${v.access === "write" ? "read-write" : "read-only"}  bots: ${v.bots.join(", ") || "-"}${v.present ? "" : "problem" in v && v.problem === "protected" ? "  ! its bots are not started: it overlaps Household's or microsandbox's own data" : "problem" in v && v.problem === "unsafe" ? "  ! not mounted: no longer the folder that was shared" : "  ! folder missing: not mounted"}${v.note ? `  (${v.note})` : ""}`);
     for (const home of view?.homes ?? []) say(`home ${home.bot}${home.parent ? ` (sideworker of ${home.parent})` : ""}  ${home.hostPath} → ${home.guestPath}${home.sharedWith.length ? `  also in: ${home.sharedWith.map((s) => `${s.bot} at ${s.at}`).join(", ")}` : ""}`);
     return true;
   }
   if (verb === "add" && args.length === 3) {
     if (!values.path) throw new HouseholdError(`--path is required\n${VOLUME_USAGE}`);
-    const folder = await inspectFolder(values.path, protectedFolders(paths));
+    const folder = await inspectFolder(values.path, protectedFolders(paths), (share) => standaloneMsbIsolation(paths).check([share]));
     const fields = { path: folder.path, access: accessOf(values.access) ?? "read", bots: botsOf(values.pets) ?? [], ...(values.note ? { note: values.note } : {}) };
     const nested = nestingIn((await config.load()).houses, house!, name!, folder.path, fields.access);
     if (nested) throw new HouseholdError(nested);
@@ -87,7 +88,7 @@ export async function runVolumes(paths: Paths, config: ConfigStore, notify: () =
     let path = current.path;
     const access = accessOf(values.access) ?? current.access;
     if (values.path !== undefined || (access === "write" && current.access === "read")) {
-      const folder = await inspectFolder(values.path ?? current.path, protectedFolders(paths));
+      const folder = await inspectFolder(values.path ?? current.path, protectedFolders(paths), (share) => standaloneMsbIsolation(paths).check([share]));
       if (values.path === undefined && folder.path !== current.path) throw new HouseholdError(`the folder of '${name}' is no longer the one that was shared (a part of its path is a link now): give --path again`);
       if (folder.path !== current.path || access !== current.access) await confirmFolder(folder, values.yes);
       path = folder.path;

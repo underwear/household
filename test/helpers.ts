@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "../src/core/clock";
+import { MicrosandboxStorageWatch } from "../src/infra/microsandbox-paths";
 
 // Tests must not see the environment of the machine running them: inside a Household bot's VM, its proxy
 // would capture the tests' local HTTPS servers and its HOUSEHOLD_* launch settings would reach the bridges
@@ -78,4 +79,9 @@ export function tarArchive(files: { name: string; content: string }[]): Uint8Arr
   }
   blocks.push(Buffer.alloc(1024));
   return new Uint8Array(Buffer.concat(blocks));
+}
+
+/** msb's storage where nothing is (a runtime test's): no managed file, no user config; it never moves. */
+export function fixedStorage() {
+  return new MicrosandboxStorageWatch({ env: { MSB_HOME: join(root, "msb-fixed") }, options: { managedFile: null } });
 }

@@ -12,6 +12,9 @@ import { runCommand } from "./process";
  * Host-private material for scouts: each capability's skills, and each run's home, skills and task secrets. A run's
  * files are never written back: a run starts from nothing and is deleted when it ends.
  */
+/** Where scout runs keep their homes, skills and task secrets: one folder per run, bot-writable inside. */
+export const scoutRunsRoot = (stateDir: string) => join(stateDir, "scout-runs");
+
 export class ScoutStorage {
   constructor(readonly stateDir: string) { mkdirSync(stateDir,{recursive:true,mode:0o700}); this.stateDir = realpathSync(stateDir); }
   /** A capability's skills, edited in the admin and copied into every run that has the capability. */
@@ -21,7 +24,7 @@ export class ScoutStorage {
     return { ensure: () => files.ensure(capability), list: () => files.list(capability), read: (path: string) => files.read(capability, path), write: (path: string, content: string, revision: string | null) => files.write(capability, path, content, revision), delete: (path: string, revision: string) => files.delete(capability, path, revision) };
   }
   async removeCapability(house: string, capability: string) { assertName("house", house); assertName("capability", capability); await rm(join(this.stateDir,"capability-skills",house,capability),{recursive:true,force:true}); }
-  runPath(house: string, id: string) { assertName("house",house); assertPetName(id); return join(this.stateDir,"scout-runs",house,id); }
+  runPath(house: string, id: string) { assertName("house",house); assertPetName(id); return join(scoutRunsRoot(this.stateDir),house,id); }
   async deleteRun(house: string, id: string) { await rm(this.runPath(house,id), {recursive:true,force:true}); }
   /** A later grant changes a root-owned host file, never follows guest-created links. */
   async giveSecret(house: string, id: string, key: string, value: string) {

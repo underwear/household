@@ -19,8 +19,13 @@ export const releaseShare = () => join(releaseBin(), "..", "share");
 /** Where install.sh puts Household: `releases/<tag>`, `current` (a link to one), `bin/house` (`HOUSEHOLD_HOME`). */
 export const householdHome = (env: Record<string, string | undefined> = process.env) => env.HOUSEHOLD_HOME || join(homedir(), ".household");
 
-/** The microsandbox CLI: a compiled house's own (its release's `msb/`), when it is there; else `msb` on PATH. */
-export function msbCommand(env: Record<string, string | undefined> = process.env): string {
+/**
+ * What names the microsandbox CLI: `HOUSEHOLD_MSB`, a compiled house's own (its release's `msb/`), when it is there;
+ * else the bare name `msb`. Only `resolveMsbExecutable` (infra/microsandbox-paths.ts) reads it: everything that runs
+ * or locates msb goes through that resolver, which never takes one from a folder shared with a bot
+ * (test/infra/msb-launch.test.ts holds the code to that).
+ */
+export function msbCandidate(env: Record<string, string | undefined> = process.env): string {
   if (env.HOUSEHOLD_MSB) return env.HOUSEHOLD_MSB;
   const own = join(releaseBin(), "..", "msb", "msb");
   return COMPILED && existsSync(own) ? own : "msb";

@@ -7,7 +7,7 @@ import { DEFAULT_WORKSPACE_RESOURCES, workspaceBudget, workspaceResourcesSchema,
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isMap, isNode, isScalar, isSeq, Pair, parseDocument, Scalar, type Document } from "yaml";
@@ -132,6 +132,17 @@ export class ConfigStore {
     private readonly path: string,
     private readonly check: (household: Household) => string[] = () => [],
   ) {}
+
+  /**
+   * The config, read at once without the lock: an edit is written whole (a temp file renamed over it), so this never
+   * sees half of one. For a check that cannot await (right before a process starts).
+   */
+  loadSync(): Household {
+    const doc = parseDocument(existsSync(this.path) ? readFileSync(this.path, "utf8") : "");
+    if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}`);
+    if (configVersionOf(doc) > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household`);
+    return parseHousehold(plainOf(doc, this.path), this.path);
+  }
 
   /** The config, read under the lock: never an edit half done. */
   async load(): Promise<Household> {

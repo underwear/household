@@ -9,7 +9,7 @@ import type { WriteView } from "../app/web-views";
 import type { CronJob, CronRun } from "../core/cron";
 import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../core/memory";
-import type { MetricSample } from "../core/metrics";
+import { ago, formatBytes, homeRoom, homeRoomText, hostFreeText, systemBacking, type MetricSample } from "../core/metrics";
 import { petResources } from "../core/resources";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
@@ -154,6 +154,36 @@ async function showHouse(paths: Paths, house: string): Promise<void> {
 const down = (sample: MetricSample) =>
   [sample.services?.docker === "down" ? "  Docker down" : "", sample.services?.proxy === "down" ? "  Docker proxy down" : ""].join("");
 
+/**
+ * A bot's storage, as the admin shows it, also while its VM is stopped: its home by its size on the host (it has no
+ * size of its own), when that was measured, and msb's estimate of the room left until its VM's next start; its
+ * fixed-size disks, used of their size and what they take on the host; the host's free space.
+ */
+export function storageRows(sample: MetricSample, now = Date.now()): [string, string][] {
+  const bytes = formatBytes, storage = sample.storage, home = storage?.home ?? null, tooLarge = storage?.homeTooLarge ?? null;
+  const room = homeRoom(sample), free = storage?.free;
+  const when = (at: number) => `${new Date(at).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}, ${ago(at, now)}`;
+  const disk = (name: "system" | "docker", title: string) => {
+    const guest = sample.disks?.[name], host = storage?.[name];
+    if (guest) return `${title} ${bytes(guest.used)} of ${bytes(guest.total)}${host ? ` (${bytes(host.bytes)} on the host)` : ""}`;
+    return host ? `${title} ${bytes(host.bytes)} on the host${host.size === null ? "" : ` (a ${bytes(host.size)} disk)`}` : "";
+  };
+  const backing = systemBacking(sample);
+  const rows: [string, string][] = [];
+  const homeText = [
+    home ? `${home.partial ? "at least " : ""}${bytes(home.bytes)} on the host (measured ${when(home.at)})` : storage && tooLarge === null ? "size not measured yet" : "",
+    tooLarge === null ? "" : `too large to measure in 60 s (tried ${ago(tooLarge, now)})`,
+    room === null ? "" : `room for ${homeRoomText(room)}`,
+  ].filter(Boolean).join(", ");
+  if (homeText) rows.push(["home", homeText]);
+  const system = backing === "memory" ? (sample.disks?.system ? `system (in memory) ${bytes(sample.disks.system.used)} of ${bytes(sample.disks.system.total)}` : "")
+    : disk("system", backing === "disk" ? "system disk" : "system");
+  const disks = [system, disk("docker", "Docker")].filter(Boolean).join("  ");
+  if (disks) rows.push(["disks", disks]);
+  if (free?.length) rows.push(["host free", hostFreeText(free)]);
+  return rows;
+}
+
 async function showPet(paths: Paths, house: string, name: string): Promise<void> {
   const [view, metrics] = await Promise.all([api<HouseView>(paths, "GET", housePath(house)), api<Record<string, MetricSample | null>>(paths, "GET", `${housePath(house)}/metrics`)]);
   const pet = view.pets.find((each) => each.name === name);
@@ -166,7 +196,8 @@ async function showPet(paths: Paths, house: string, name: string): Promise<void>
     ["harness", `${pet.agent}  model ${pet.model}  effort ${pet.reasoningEffort ?? "default"}${pet.mode ? `  mode ${pet.mode}` : ""}${Object.entries(pet.settings).map(([key, value]) => `  ${key} ${value}`).join("")}`],
     ["key", pet.key ?? "-"],
     ["allocation", `${allocation(pet)} RAM (changes apply on the next restart)`],
-    ["now", now?.status === "ok" ? `CPU ${now.cpu?.toFixed(1) ?? "?"}%  RAM ${now.memory ? gib(now.memory.used) : "?"}  disk ${now.disks?.system ? `${gib(now.disks.system.used)} of ${gib(now.disks.system.total)}` : "?"}${down(now)}` : "no sample"],
+    ["now", now?.status === "ok" ? `CPU ${now.cpu?.toFixed(1) ?? "?"}%  RAM ${now.memory ? gib(now.memory.used) : "?"}${down(now)}` : now?.reason ?? "no sample"],
+    ...(now ? storageRows(now) : []),
     ["channels", channels.join(", ") || "-"],
   ];
   for (const [label, value] of rows) console.log(`${label.padEnd(11)} ${value}`);

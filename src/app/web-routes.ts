@@ -128,7 +128,9 @@ export interface WebRoutesDeps {
   /** Where the bots' homes are on this computer (shown on the Volumes pages). */
   homesDir?: string;
   /** Host folders no volume may be (infra/volume-folders.ts `protectedFolders`). */
-  protectedDirs?: readonly string[];
+  protectedDirs?: () => readonly string[];
+  /** The isolation predicate at share time (`PetPlane.msbIsolation` with the folder to share); none: not checked. */
+  msbShareCheck?: (share: string) => string | undefined;
 }
 
 /** The web routes, and the same API without a browser session for the daemon's own control socket (the CLI). */
@@ -612,7 +614,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const homeOf = (pet: (typeof house.pets)[number]) => effectivePetHome(pet, deps.agents.get(pet.agent ?? DEFAULT_AGENT)?.home ?? "/home/agent");
       const view: VolumesView = {
         volumes: await Promise.all((house.volumes ?? []).map(async volume => {
-          const state = await mountable(volume.path, deps.protectedDirs ?? []);
+          const state = await mountable(volume.path, deps.protectedDirs?.() ?? []);
           return { ...volume, note: volume.note ?? null, target: volumeTarget(volume.name), present: state === "ok", problem: state === "ok" ? null : state };
         })),
         homes: house.pets.filter(pet => roleOf(pet) !== "scout").map(pet => ({
@@ -629,11 +631,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", at("/volumes/check"), async ({ request, params: [name] }) => {
       const { path } = await bodyOf(request, z.strictObject({ path: z.string().min(1).max(1024) }));
       if (!findHouse(await config.load(), name!)) throw new NotFoundError("workspace not found");
-      return json(await inspectFolder(path, deps.protectedDirs ?? []));
+      return json(await inspectFolder(path, deps.protectedDirs?.() ?? [], deps.msbShareCheck));
     }],
     ["POST", at("/volumes"), async ({ request, params: [house] }) => {
       const { name, ...fields } = await bodyOf(request, volumeFieldsSchema.extend({ name: volumeNameSchema }));
-      const folder = await inspectFolder(fields.path, deps.protectedDirs ?? []);
+      const folder = await inspectFolder(fields.path, deps.protectedDirs?.() ?? [], deps.msbShareCheck);
       const household = await config.load();
       if (!findHouse(household, house!)) throw new NotFoundError("workspace not found");
       const nested = nestingIn(household.houses, house!, name, folder.path, fields.access);
@@ -645,7 +647,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const fields = await bodyOf(request, volumeFieldsSchema);
       const current = findHouse(await config.load(), house!)?.volumes?.find((volume: Volume) => volume.name === name);
       if (!current) throw new NotFoundError("volume not found");
-      const path = fields.path === current.path ? current.path : (await inspectFolder(fields.path, deps.protectedDirs ?? [])).path;
+      const path = fields.path === current.path ? current.path : (await inspectFolder(fields.path, deps.protectedDirs?.() ?? [], deps.msbShareCheck)).path;
       // Made only for a new folder: an unplugged disk's mount point is not filled with an empty one.
       const nested = nestingIn((await config.load()).houses, house!, name!, path, fields.access);
       if (nested) throw new HouseholdError(nested);
@@ -872,7 +874,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["GET", at("/metrics"), async ({ params: [house] }) => {
       const configured = findHouse(await loadEffective(), house!);
       if (!configured) return failure(404, "house not found");
-      return json(Object.fromEntries(configured.pets.map(pet => [pet.name, pet.enabled === false ? null : deps.monitoring?.latest?.(house!, pet.name) ?? null])));
+      // A disabled bot's too: no guest figures, but its home and kept disks as they are on the host.
+      return json(Object.fromEntries(configured.pets.map(pet => [pet.name, deps.monitoring?.latest?.(house!, pet.name) ?? null])));
     }],
     ["GET", at("/pets/([^/]+)/metrics"), async ({ request, params: [house, pet] }) => {
       const configured = findHouse(await loadEffective(), house!)?.pets.find(item => item.name === pet);

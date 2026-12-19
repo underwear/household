@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { MicrosandboxRuntime, type MicrosandboxRun } from "../../src/infra/microsandbox-runtime";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript } from "../../src/infra/environment-setup";
-import { tempDir } from "../helpers";
+import { tempDir, fixedStorage } from "../helpers";
 
 // Do not execute saved shell source on the host. Guest execution is covered by the isolated VM smoke.
 function fixture(status = "complete", ok = true) {
@@ -13,7 +13,7 @@ function fixture(status = "complete", ok = true) {
       : { ok, stdout: status, stderr: "private guest output" };
   };
   const builder = { buildImage: async () => "image", exportImage: async () => {}, cancel() {} };
-  const runtime = new MicrosandboxRuntime({ builder, homesDir: tempDir(), proxyPort: 3128, relayPort: 8080, run });
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder, homesDir: tempDir(), proxyPort: 3128, relayPort: 8080, run });
   return { runtime, calls };
 }
 
@@ -55,7 +55,7 @@ test("a newer saved version requested during a run waits and then executes that 
   let entered!: () => void;
   const gate = new Promise<void>((done) => { release = done; });
   const started = new Promise<void>((done) => { entered = done; });
-  const runtime = new MicrosandboxRuntime({
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb",
     builder: { buildImage: async () => "image", exportImage: async () => {}, cancel() {} },
     homesDir: tempDir(), proxyPort: 3128, relayPort: 8080,
     run: async (command, options) => {
