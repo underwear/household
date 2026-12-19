@@ -1,3 +1,4 @@
+import { roleOf } from "../core/agent-profile";
 import { houseInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
 import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
@@ -132,7 +133,7 @@ export class ConfigStore {
       if (!create && !exists) throw new NotFoundError("Inbox not found");
       const channel = h.channels.find(c => c.chat === inbox.channel);
       if (!channel) throw new HouseholdError("Choose a channel in this workspace");
-      if (inbox.pets.some(name => !h.pets.some(p => p.name === name && !p.scout && !p.sideworker) || !channel.pets.includes(name))) throw new HouseholdError("Subscribers must be bots placed in the selected channel");
+      if (inbox.pets.some(name => !h.pets.some(p => p.name === name && roleOf(p) === "bot") || !channel.pets.includes(name))) throw new HouseholdError("Subscribers must be bots placed in the selected channel");
       setIn(doc, ["houses", house, "inboxes"], doc.createNode(exists ? current.map(i => i.name === inbox.name ? inbox : i) : [...current, inbox]));
     });
   }
@@ -149,7 +150,7 @@ export class ConfigStore {
       const next = { ...inbox, pets, quiet: (inbox.quiet ?? []).filter(p => p !== pet).concat(subscribed && quiet ? [pet] : []) };
       if (subscribed && !inbox.pets.includes(pet)) {
         const channel = h.channels.find(c => c.chat === inbox.channel);
-        if (!h.pets.some(p => p.name === pet && !p.scout && !p.sideworker) || !channel?.pets.includes(pet)) throw new HouseholdError("Place the bot in the inbox's channel first");
+        if (!h.pets.some(p => p.name === pet && roleOf(p) === "bot") || !channel?.pets.includes(pet)) throw new HouseholdError("Place the bot in the inbox's channel first");
       }
       const parsed = houseInboxSchema.safeParse(next);
       if (!parsed.success) throw new HouseholdError(parsed.error.issues[0]?.message ?? "Invalid inbox");

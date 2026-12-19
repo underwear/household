@@ -1,3 +1,4 @@
+import { roleOf } from "./agent-profile";
 import type { HouseInbox } from "./house-inboxes";
 import type { CapabilityDefinition, ScoutAgent, ScoutDefinition, ScoutLimits } from "./scouts";
 import type { HouseFeatures, PreviewSettings } from "./house-features";
@@ -122,7 +123,7 @@ export const petTitle = (pet: Pet) => pet.title ?? pet.name.charAt(0).toUpperCas
 export const petDisplay = (pet: Pet) => `${pet.emoji ?? DEFAULT_PET_EMOJI} ${petTitle(pet)}`;
 
 /** The pet's place in a channel, titled as people see the pet, under Household's id for it. */
-export const petPlace = (pet: Pet, id: string): Place => ({ id, kind: "pet-thread", title: petDisplay(pet), ...(pet.sideworker || pet.scout ? { forceAttribution: true } : {}) });
+export const petPlace = (pet: Pet, id: string): Place => ({ id, kind: "pet-thread", title: petDisplay(pet), ...(roleOf(pet) !== "bot" ? { forceAttribution: true } : {}) });
 
 /**
  * How far Household trusts a sender, from the config alone: one of the house's owners, as a channel of the house
@@ -158,4 +159,4 @@ export const petInstructionsPath = (agent: { workspaceInstructionsFile?: string 
   agent.workspaceInstructionsFile === undefined ? undefined : `${PET_WORKSPACE}/${agent.workspaceInstructionsFile}`;
 
 /** A worker has private harness state while the parent home stays at its original path. */
-export const effectivePetHome = (pet: { sideworker?: unknown }, agentHome: string) => pet.sideworker ? "/home/worker" : agentHome;
+export const effectivePetHome = (pet: { sideworker?: unknown }, agentHome: string) => roleOf(pet) === "sideworker" ? "/home/worker" : agentHome;

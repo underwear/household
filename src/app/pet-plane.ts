@@ -1,3 +1,4 @@
+import { roleOf } from "../core/agent-profile";
 import { AGENT_TOOL_ENV } from "../core/install-env";
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { petResources, type ResourceAllocation } from "../core/resources";
@@ -344,7 +345,7 @@ export class PetPlane {
    */
   private async prepareInstructions(placed: PlacedPet): Promise<(() => void) | undefined> {
     const target = petInstructionsPath(placed.agent);
-    if (placed.scout || placed.sideworker || !this.instructions || !target) return;
+    if (roleOf(placed) !== "bot" || !this.instructions || !target) return;
     const overrides = (placed.agent.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`);
     const others = [...knownAgents().values()].flatMap(agent => [...(agent.formerInstructionsFiles ?? []), petInstructionsPath(agent)].filter(path => path !== undefined));
     try {
@@ -525,7 +526,7 @@ export class PetPlane {
       ...AGENT_TOOL_ENV,
       ...agent.env({ additionalDirectories: (placed.volumes ?? []).map(volume => volumeTarget(volume.name)), ...(placed.scout ? { home: agent.home, workspace: "/work", scout: true } : {}), ...(placed.sideworker ? { home: effectivePetHome(placed, agent.home), workspace: placed.sideworker.cwd } : {}), caCertPath: PET_CA_CERT, eventsUrl: `${relay}/events`, mcpUrl: `${relay}/mcp`, instructions: placed.instructions ?? "", model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(mode === undefined ? {} : { mode }), ...(settings === undefined ? {} : { settings }) }),
       ...keyUse.env,
-      ...(skillsPath ? skillLinks(agent.skillsDirectory!, !placed.sideworker && !placed.scout) : {}),
+      ...(skillsPath ? skillLinks(agent.skillsDirectory!, roleOf(placed) === "bot") : {}),
       HTTPS_PROXY: proxy,
       https_proxy: proxy,
       NO_PROXY: host,

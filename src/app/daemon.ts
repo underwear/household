@@ -23,7 +23,8 @@ import type { LiveNotice } from "./chat";
 import { askRedactedDialog, redactAgentEvent } from "./scout-redaction";
 import { ScoutSecretRequests } from "./scout-secrets";
 import { workspaceBudget } from "../core/resources";
-import { SCOUT_TOOLS, Scouts, scoutTools } from "./scouts";
+import { Scouts, scoutTools } from "./scouts";
+import { mayUseTool, PROFILES, profileOf, roleOf } from "../core/agent-profile";
 import { ScoutStorage } from "../infra/scout-storage";
 import { ScoutArtifacts } from "../infra/scout-artifacts";
 import { Capabilities, capabilityTools } from "./capabilities";
@@ -71,7 +72,7 @@ import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
-import { serveAgentApi } from "../infra/agent-api";
+import { serveAgentApi, type PetIdentity } from "../infra/agent-api";
 import { serveControl } from "../infra/control-socket";
 import { EventLog } from "../infra/event-log";
 import { HistoryRunner } from "../infra/history-runner";
@@ -206,7 +207,7 @@ export interface ReloadReport extends StatusReport {
 export function houseSubject(house: House, pets: PlacedPet[]): SubjectSpec {
   const intercept: Endpoint[] = [];
   const allow = [...house.network.allow];
-  for (const pet of pets.filter((each) => each.house === house.name && !each.scout)) {
+  for (const pet of pets.filter((each) => each.house === house.name && profileOf(each).network === "workspace")) {
     for (const { target } of pet.keyUse.wire) {
       if (!intercept.some((host) => sameEndpoint(host, target))) intercept.push(target);
       if (!allow.some((entry) => sameEndpoint(entry, target))) allow.push(target);
@@ -310,7 +311,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records);
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
-    return configured?.pets.filter(pet=>!pet.scout).map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
+    return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
   }, delivery, (house, from, to, text) => chat.peerMessage(house, from, to, text));
   const scoutStorage = new ScoutStorage(paths.stateDir);
   const scoutArtifacts = new ScoutArtifacts(paths.stateDir, scoutStorage, (run,text)=>scouts.redact(run.house,run.id,text));
@@ -484,7 +485,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const whatsappRoutes = whatsappConnectors ? whatsappConnectorRoutes(whatsappConnectors) : async () => undefined;
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, undefined, undefined, deps.inboxEvents);
   const crons = deps.crons ? new Crons(deps.crons, delivery,
-    (house, pet) => placed.some((item) => item.house === house && item.pet === pet && !item.sideworker && !item.scout),
+    (house, pet) => placed.some((item) => item.house === house && item.pet === pet && profileOf(item).crons),
     (message) => events.info(message), undefined,
     (house, pet) => placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet)) : undefined;
   let subjects: StatusReport["subjects"] = [];
@@ -573,7 +574,7 @@ export async function startDaemon(deps: DaemonDeps) {
     store: records,
     policy: (house, pet) => {
       const configured = appliedHousehold?.houses.find(({ name }) => name === house);
-      const scout=placed.find(p=>p.house===house&&p.pet===pet&&p.scout);
+      const scout=placed.find(p=>p.house===house&&p.pet===pet&&roleOf(p)==="scout");
       if(scout)return scoutSubjects([scout],settingUp)[0]?.policy;
       return configured?.pets.some(({ name }) => name === pet) ? houseSubject(configured, placed).policy : undefined;
     },
@@ -643,7 +644,7 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     affected: async (house, bots) => {
       const states = await pets.status(placed);
-      return placed.filter(p => p.house === house && (bots.includes(p.pet) || (!!p.sideworker && bots.includes(p.sideworker.parent))) && states.some(s => s.house === house && s.pet === p.pet && s.state === "running")).map(p => p.pet);
+      return placed.filter(p => p.house === house && (bots.includes(p.pet) || (profileOf(p).volumes === "parent" && bots.includes(profileOf(p).parent!))) && states.some(s => s.house === house && s.pet === p.pet && s.state === "running")).map(p => p.pet);
     },
     prepareRestart: (house, pet, notice) => delivery.prepareRestart(house, pet, undefined, "restart", notice),
     choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal),
@@ -670,7 +671,7 @@ export async function startDaemon(deps: DaemonDeps) {
     events.error(text);
     const targets = operation.house && operation.pet ? [{ house: operation.house, pet: operation.pet }]
       : (appliedHousehold?.houses ?? []).flatMap(house => {
-        const pet = house.pets.find(pet => pet.enabled !== false && !pet.scout && !pet.sideworker);
+        const pet = house.pets.find(pet => pet.enabled !== false && roleOf(pet) === "bot");
         return pet ? [{ house: house.name, pet: pet.name }] : [];
       });
     for (const { house, pet } of targets) void chat.notice(house, pet, text).catch(() => {});
@@ -861,7 +862,7 @@ export async function startDaemon(deps: DaemonDeps) {
         // An agent lists its skills when its session starts: one made since is announced, so it is not missed.
         skillAdded: (house, pet, name) => {
           for (const each of placed.filter((item) => item.house === house && item.enabled !== false && (pet === undefined ? true : item.pet === pet))) {
-            const where = pet === undefined ? `the house's shared skill ${name}, at /opt/household/skills/${name}/SKILL.md` : each.sideworker ? `the project skill ${name} in your working directory` : `your personal skill ${name}, at ~/${PERSONAL_SKILLS}/${name}/SKILL.md`;
+            const where = pet === undefined ? `the house's shared skill ${name}, at /opt/household/skills/${name}/SKILL.md` : roleOf(each) === "sideworker" ? `the project skill ${name} in your working directory` : `your personal skill ${name}, at ~/${PERSONAL_SKILLS}/${name}/SKILL.md`;
             delivery.send(house, each.pet, { origin: "internal", text: `Household: your human added ${where}. Your list of skills may show it only from your next session: read its SKILL.md when it applies. This is a notice, not a task.` });
           }
         },
@@ -941,6 +942,9 @@ export async function startDaemon(deps: DaemonDeps) {
     },
   });
   let agentApi: ReturnType<typeof serveAgentApi> | undefined;
+  // An MCP caller's role, as the services that start helpers know it: its tools are its role's (`PROFILES`). Any other
+  // caller counts as a bot, a sign-in VM's too: no utility profile is read here.
+  const roleOfCaller = (caller: PetIdentity): ReturnType<typeof roleOf> => scouts.isScout(caller) ? "scout" : sideworkers.worker(caller.house, caller.pet) ? "sideworker" : "bot";
   // A bot that keeps trying a host its policy does not allow: one line for the repeats, not one each.
   const denies = new DenyFolding((entry) => events.append({ type: "proxy", ...entry }));
   events.info("starting: host proxy and isolated bot VMs");
@@ -950,11 +954,11 @@ export async function startDaemon(deps: DaemonDeps) {
       const loaded = await config.load();
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
       deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
-      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && !p.scout && !p.sideworker))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&!p.scout&&!p.sideworker))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&!p.scout&&!p.sideworker))), ...previewTools(previews), { ...secretRequestTool(secretRequests), available: c => !scouts.isScout(c) }, { ...volumeRequestTool(volumeRequests), available: c => !scouts.isScout(c) && !sideworkers.worker(c.house, c.pet) }, ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesDirectory(paths)), chat, events, (house,pet)=>{
+      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesDirectory(paths)), chat, events, (house,pet)=>{
         // A scout's home is in its run's storage, not among the pets' homes.
         const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
         return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
-      })], caller => !!sideworkers.worker(caller.house, caller.pet) || scouts.isScout(caller), {allow:(c,name)=>!scouts.isScout(c)||SCOUT_TOOLS.includes(name),redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
+      })], caller => roleOfCaller(caller) !== "bot", {allow:(c,name)=>mayUseTool(PROFILES[roleOfCaller(c)],name),redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
         toolFailureLog(failures)) });
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
       deps.reservedPorts?.add(agentApi.port);
@@ -991,7 +995,7 @@ export async function startDaemon(deps: DaemonDeps) {
   // Scheduled restarts run with the scheduler (production), never in a daemon without one.
   const lifecycles = deps.crons ? new Lifecycles({
     pets: () => (appliedHousehold?.houses ?? []).flatMap((house) => house.pets
-      .filter((pet) => pet.lifecycle?.enabled && pet.enabled !== false && !pet.sideworker && !pet.scout)
+      .filter((pet) => pet.lifecycle?.enabled && pet.enabled !== false && profileOf(pet).lifecycle)
       .map((pet) => ({ house: house.name, pet: pet.name, lifecycle: pet.lifecycle! }))),
     timezone: () => timezone,
     restart: (house, pet, notice) => environment.restartEnvironment(house, pet, "notify", notice),
@@ -1017,7 +1021,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const reminder = info && signinReminder(key.name, info, Date.now(), records.get(said));
       if (!reminder) continue;
       const tellers = new Map<string, string>();
-      for (const pet of placed) if (pet.key === key.name && !pet.scout && !tellers.has(pet.house)) tellers.set(pet.house, pet.pet);
+      for (const pet of placed) if (pet.key === key.name && roleOf(pet) !== "scout" && !tellers.has(pet.house)) tellers.set(pet.house, pet.pet);
       for (const [house, pet] of tellers) await chat.notice(house, pet, reminder.text).catch(() => {});
       events.info(`Claude sign-in '${key.name}': ${info.endsAt !== undefined && info.endsAt <= Date.now() ? "ended" : "ends soon"}; reminded`);
       records.set(said, reminder.day);

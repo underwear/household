@@ -1,3 +1,4 @@
+import { roleOf } from "./agent-profile";
 import { z } from "zod";
 import { HouseholdError } from "./errors";
 
@@ -67,7 +68,7 @@ const sumResources = (items: PetResources[]): PetResources => items.reduce((sum,
 /** Reservations survive sleep and pause; only deleting/resizing a configured pet releases them. */
 export function workspaceBudget(house: { resources?: PetResources; pets: { name: string; cpus?: number | null; memoryMiB?: number | null; sideworker?: unknown; scout?: unknown }[] }, helpers: ResourceAllocation[] = []): WorkspaceBudget {
   const allocations = new Map<string, ResourceAllocation>();
-  for (const pet of house.pets.filter(p => !p.sideworker && !p.scout)) allocations.set(pet.name, { name: pet.name, kind: "pet", ...petResources(pet) });
+  for (const pet of house.pets.filter(p => roleOf(p) === "bot")) allocations.set(pet.name, { name: pet.name, kind: "pet", ...petResources(pet) });
   for (const item of helpers) {
     const before = allocations.get(item.name);
     allocations.set(item.name, before ? { ...before, ...item, kind: before.kind === "pet" && item.kind !== "pet" ? item.kind : before.kind,

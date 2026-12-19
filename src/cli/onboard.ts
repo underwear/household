@@ -1,3 +1,4 @@
+import { roleOf } from "../core/agent-profile";
 import { HouseholdError } from "../core/errors";
 import { houseFeatures, previewSettings } from "../core/house-features";
 import { findHouse, type Household, type House } from "../core/household";
@@ -416,7 +417,7 @@ async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption, ou
 async function botOf(deps: OnboardDeps, house: string, provider: Provider, key: string, chat: string | undefined, outcome: Outcome): Promise<string> {
   const { config } = deps;
   const found = findHouse(await config.load(), house)!;
-  const own = found.pets.filter((pet) => !pet.scout && !pet.sideworker);
+  const own = found.pets.filter((pet) => roleOf(pet) === "bot");
   if (own.length) {
     outcome.kept.push(`bots ${own.map((pet) => pet.name).join(", ")}`);
     return own[0]!.name;

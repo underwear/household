@@ -1,3 +1,4 @@
+import { roleOf } from "../core/agent-profile";
 import type { ChannelKinds } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
 import { systemPrompt, type PromptRole } from "../core/prompts";
@@ -213,7 +214,7 @@ export function hostKeepers(configFile: string, refresher: LoginRefresher): Read
 
 /** Each run has its own exact subject; the house allowlist never grants a scout access. */
 export function scoutSubjects(pets: PlacedPet[], settingUp: (house: string, pet: string) => boolean = () => false): import("./gateway").SubjectSpec[] {
-  return pets.filter(pet => pet.scout).map(pet => {
+  return pets.filter(pet => roleOf(pet) === "scout").map(pet => {
     const intercept = [...pet.keyUse.wire.map(wire => wire.target), ...(pet.secrets ?? []).flatMap(secret => secret.hosts)];
     // Its install hosts only until its install scripts have run: its agent never reaches them.
     const setup = settingUp(pet.house, pet.pet) ? pet.scout!.setupNetwork ?? [] : [];

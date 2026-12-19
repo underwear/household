@@ -1,3 +1,4 @@
+import { PROFILES, roleOf } from "./agent-profile";
 import { z } from "zod";
 import { NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "./names";
 
@@ -49,8 +50,9 @@ export function volumePathProblem(path: string): string | undefined {
 
 /** The volumes a bot of `house` gets: its own, or its parent's for a sideworker; none for a scout. */
 export function volumesOf(house: { volumes?: Volume[] }, pet: { name: string; sideworker?: { parent: string }; scout?: unknown }): Volume[] {
-  if (pet.scout) return [];
-  const owner = pet.sideworker?.parent ?? pet.name;
+  const { volumes } = PROFILES[roleOf(pet)];
+  if (volumes === "none") return [];
+  const owner = volumes === "parent" ? pet.sideworker!.parent : pet.name;
   return (house.volumes ?? []).filter((volume) => volume.bots.includes(owner));
 }
 

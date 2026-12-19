@@ -1,3 +1,4 @@
+import { connectorOwner, profileOf } from "../core/agent-profile";
 import { createHash, randomUUID } from "node:crypto";
 import QRCode from "qrcode";
 import { connectorCallers, type ConnectorWritePolicy } from "../core/connector-write-policy";
@@ -63,7 +64,7 @@ export class WhatsAppConnectors {
   private house(name: string) { const h = this.houses.find(h => h.name === name); if (!h) throw new HouseholdError("Workspace not found"); return h; }
   private pets(house: string, names: string[]) {
     const configured = this.house(house).pets;
-    if (names.some(name => !configured.some(p => p.name === name && !p.scout && !p.sideworker))) throw new HouseholdError("Select configured bots from this workspace");
+    if (names.some(name => !configured.some(p => p.name === name && profileOf(p).connectors === "own"))) throw new HouseholdError("Select configured bots from this workspace");
     return [...new Set(names)];
   }
 
@@ -75,7 +76,7 @@ export class WhatsAppConnectors {
     // A workspace removed takes its accounts along: unlinked from the phone, keys and kept chats deleted.
     for (const c of saved) if (!kept.includes(c)) { this.abort(c.id); void this.forget(c); }
     for (const c of kept) {
-      const pets = c.pets.filter(name => houses.find(h => h.name === c.house)?.pets.some(p => p.name === name && !p.scout && !p.sideworker));
+      const pets = c.pets.filter(name => houses.find(h => h.name === c.house)?.pets.some(p => p.name === name && profileOf(p).connectors === "own"));
       if (pets.length !== c.pets.length) this.abort(c.id);
       c.pets = pets;
       const after = connectorCallers(houses, c.house, c.pets);
@@ -246,8 +247,7 @@ export class WhatsAppConnectors {
 
   private parent(caller: PetIdentity) {
     const house = this.houses.find(h => h.name === caller.house), pet = house?.pets.find(p => p.name === caller.pet);
-    if (!pet || pet.scout || pet.enabled === false) return;
-    return (pet.sideworker ? house?.pets.find(p => p.name === pet.sideworker!.parent && !p.sideworker && !p.scout && p.enabled !== false) : pet)?.name;
+    return pet ? connectorOwner(pet, house!.pets) : undefined;
   }
   available(caller: PetIdentity) { return this.parent(caller) !== undefined; }
   accounts(caller: PetIdentity) {

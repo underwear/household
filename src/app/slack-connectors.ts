@@ -1,3 +1,4 @@
+import { connectorOwner, profileOf } from "../core/agent-profile";
 import { connectorCallers, connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorWrites } from "./connector-writes";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -66,11 +67,11 @@ export class SlackConnectors {
     this.houses = structuredClone(houses);
     const saved = this.read();
     // The bots that can use a connection now: granted, still there, enabled, neither a sideworker nor a scout.
-    const usable = (all: House[], c: Connection) => c.pets.filter(p => all.find(h => h.name === c.house)?.pets.some(pet => pet.name === p && pet.enabled !== false && !pet.sideworker && !pet.scout)).join(",");
+    const usable = (all: House[], c: Connection) => c.pets.filter(p => all.find(h => h.name === c.house)?.pets.some(pet => pet.name === p && pet.enabled !== false && profileOf(pet).connectors === "own")).join(",");
     const kept = saved.filter(c => houses.some(h => h.name === c.house));
     for (const c of saved) if (!kept.includes(c)) this.abort(c.id);
     for (const c of kept) {
-      const pets = c.pets.filter(p => houses.find(h => h.name === c.house)?.pets.some(pet => pet.name === p && !pet.sideworker && !pet.scout));
+      const pets = c.pets.filter(p => houses.find(h => h.name === c.house)?.pets.some(pet => pet.name === p && profileOf(pet).connectors === "own"));
       if (usable(before, c) !== usable(houses, c)) this.abort(c.id);
       c.pets = pets;
     }
@@ -88,7 +89,7 @@ export class SlackConnectors {
   }
   private pets(house: string, names: string[]) {
     const pets = this.house(house).pets;
-    if (names.some(name => !pets.some(p => p.name === name && !p.scout && !p.sideworker))) throw new HouseholdError("Select configured bots from this workspace");
+    if (names.some(name => !pets.some(p => p.name === name && profileOf(p).connectors === "own"))) throw new HouseholdError("Select configured bots from this workspace");
     return [...new Set(names)];
   }
   list(house: string) { this.house(house); return { oauthReady: !!this.clientId, connections: this.read().filter(c => c.house === house).map(c => this.view(c)) }; }
@@ -179,8 +180,7 @@ export class SlackConnectors {
   }
   private parent(caller: PetIdentity): string | undefined {
     const house = this.houses.find(h => h.name === caller.house), pet = house?.pets.find(p => p.name === caller.pet);
-    if (!pet || pet.scout || pet.enabled === false) return;
-    return (pet.sideworker ? house?.pets.find(p => p.name === pet.sideworker!.parent && !p.sideworker && !p.scout && p.enabled !== false) : pet)?.name;
+    return pet ? connectorOwner(pet, house!.pets) : undefined;
   }
   available(caller: PetIdentity) { return this.parent(caller) !== undefined; }
   accounts(caller: PetIdentity) {

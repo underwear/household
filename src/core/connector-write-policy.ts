@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { connectorOwner } from "./agent-profile";
 
 export const connectorWritePolicySchema = z.enum(["disabled", "approval", "auto"]);
 export type ConnectorWritePolicy = z.infer<typeof connectorWritePolicySchema>;
@@ -18,5 +19,5 @@ export const connectorAccessWords = (policy: ConnectorWritePolicy) => policy ===
 /** Names of currently eligible callers, including sideworkers inheriting a grant. */
 export function connectorCallers(houses: import("./household").House[], house: string, grants: string[]) {
   const pets = houses.find(h => h.name === house)?.pets ?? [];
-  return pets.filter(p => !p.scout && p.enabled !== false && grants.includes(p.sideworker?.parent ?? p.name) && (!p.sideworker || pets.some(parent => parent.name === p.sideworker!.parent && parent.enabled !== false && !parent.sideworker && !parent.scout))).map(p => p.name);
+  return pets.filter(p => { const owner = connectorOwner(p, pets); return owner !== undefined && grants.includes(owner); }).map(p => p.name);
 }

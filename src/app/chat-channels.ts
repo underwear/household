@@ -1,3 +1,4 @@
+import { profileOf } from "../core/agent-profile";
 import type { Channel, InboundMessage, Place, SenderRef } from "../core/channel";
 import { PLAIN_REPLY_FORMAT, audienceOf, defaultPet, channelKey, channelName, channelsOf, inboxKey, topicPlaceKey, parsePlaceKey, petPlaceKey, platformOf, type ChannelConfig } from "../core/channels";
 import { HouseholdError } from "../core/errors";
@@ -202,7 +203,7 @@ export class ChatChannels {
     const configured = this.house(house);
     const bot = configured?.pets.find(p => p.name === pet);
     const channel = configured?.channels.find(c => channelKey(c) === key);
-    return !!bot && !bot.scout && !bot.sideworker && !!channel && channel.pets.includes(pet) && defaultPet(channel) === pet;
+    return !!bot && profileOf(bot).listedInChannel && !!channel && channel.pets.includes(pet) && defaultPet(channel) === pet;
   }
 
   chosenPlace(house: string, pet: string, id: string): Spot {
@@ -221,7 +222,7 @@ export class ChatChannels {
     if (actual === own.place.id) return own;
     if (!at.pet) return { ...own, place: this.inbox(key, own.channel) };
     const other = this.house(house)?.pets.find(p => p.name === at.pet);
-    if (other && (other.sideworker?.parent === pet || other.scout?.parent === pet)) {
+    if (other && profileOf(other).parent === pet) {
       const destination = this.spotsOf(house, other.name).spots.find(spot => spot.key === key);
       if (destination) return destination;
     }

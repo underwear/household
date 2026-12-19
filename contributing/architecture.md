@@ -239,7 +239,11 @@ cannot imitate.
 Household serves one minimal MCP server (`infra/mcp-server.ts`: streamable HTTP, JSON answers, no sessions) on the
 agent API. A tool is an `McpTool<PetIdentity>`: name, description, JSON Schema with `additionalProperties: false`,
 `call(caller, args, signal)`, and optional `available(caller)` to hide it from some callers. Tools come from the
-`app/*-tools.ts` modules and `app/agent-routes.ts`, and are assembled in `daemon.ts`. Scouts get only `SCOUT_TOOLS`.
+`app/*-tools.ts` modules and `app/agent-routes.ts`, and are assembled in `daemon.ts`. Which tools each kind of agent
+gets is its profile's (`core/agent-profile.ts`): a bot all of them, a sideworker all but `BOT_ONLY_TOOLS`, a scout only
+`SCOUT_TOOLS`. A new tool only a bot should have goes into `BOT_ONLY_TOOLS`. The profile also says, per role, whose
+network rules, connectors, memory and host folders an agent uses; check it with `profileOf(pet)` instead of testing
+`pet.sideworker` or `pet.scout`.
 
 Rules for every tool:
 

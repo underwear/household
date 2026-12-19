@@ -1,3 +1,4 @@
+import { roleOf } from "../core/agent-profile";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { cardText, html } from "../core/card";
@@ -503,7 +504,7 @@ export class ScoutDrafts {
  * on a task with what it was given, and propose no standing access.
  */
 export function mayDraft(houses: () => readonly House[] | undefined, isScout: (caller: PetIdentity) => boolean): (caller: PetIdentity) => boolean {
-  return caller => !isScout(caller) && !!houses()?.some(house => house.name === caller.house && houseFeatures(house).scouts && house.pets.some(pet => pet.name === caller.pet && !pet.scout && !pet.sideworker));
+  return caller => !isScout(caller) && !!houses()?.some(house => house.name === caller.house && houseFeatures(house).scouts && house.pets.some(pet => pet.name === caller.pet && roleOf(pet) === "bot"));
 }
 
 /** A bot's tool to propose a scout. Applying it is the owner's, in the admin. */

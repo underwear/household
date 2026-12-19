@@ -1,3 +1,4 @@
+import { connectorOwner, profileOf } from "../core/agent-profile";
 import { connectorCallers } from "../core/connector-write-policy";
 import type { ConnectorWrites } from "./connector-writes";
 import { createHash, randomUUID } from "node:crypto";
@@ -73,13 +74,13 @@ export class MailConnectors {
   private house(name: string) { const h = this.houses.find(h => h.name === name); if (!h || this.stopped) throw new HouseholdError("Workspace unavailable"); return h; }
   private pets(house: string, names: string[]) {
     const configured = this.house(house).pets;
-    if (names.some(name => !configured.some(p => p.name === name && !p.scout && !p.sideworker && p.enabled !== false))) throw new HouseholdError("Select enabled bots from this workspace");
+    if (names.some(name => !configured.some(p => p.name === name && profileOf(p).connectors === "own" && p.enabled !== false))) throw new HouseholdError("Select enabled bots from this workspace");
     return [...new Set(names)];
   }
   private parent(caller: PetIdentity) {
     const h = this.houses.find(h => h.name === caller.house), p = h?.pets.find(p => p.name === caller.pet);
-    if (!p || p.scout || p.enabled === false || this.stopped) return;
-    return (p.sideworker ? h?.pets.find(parent => parent.name === p.sideworker!.parent && !parent.scout && !parent.sideworker && parent.enabled !== false) : p)?.name;
+    if (!p || this.stopped) return;
+    return connectorOwner(p, h!.pets);
   }
   available(caller: PetIdentity) { return !!this.parent(caller); }
   accounts(caller: PetIdentity) {
@@ -113,7 +114,7 @@ export class MailConnectors {
     const all = this.connections(), kept = all.filter(c => houses.some(h => h.name === c.house));
     for (const c of all) if (!kept.includes(c)) this.abort(c.id);
     for (const c of kept) {
-      const pets = c.pets.filter(name => houses.find(h => h.name === c.house)?.pets.some(p => p.name === name && !p.scout && !p.sideworker && p.enabled !== false));
+      const pets = c.pets.filter(name => houses.find(h => h.name === c.house)?.pets.some(p => p.name === name && profileOf(p).connectors === "own" && p.enabled !== false));
       if (pets.length !== c.pets.length) { this.abort(c.id); c.pets = pets; c.revision = randomUUID(); }
     }
     for (const c of kept) {
