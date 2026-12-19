@@ -11,7 +11,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
-import { channelChecks } from "../../src/app/channel-fields";
+import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { http, httpEndpoint } from "../../src/channel-adapters/http";
 import { slack, slackPrivate } from "../../src/channel-adapters/slack";
@@ -26,7 +26,6 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { serveWeb, type WebAssets } from "../../src/infra/web-server";
 import { fakeTelegram } from "../fake-telegram";
 import { Onboarding } from "../../src/app/onboarding";
-import { checkGroup, watchSetup } from "../../src/channel-adapters/telegram/first-contact";
 import { tempDir } from "../helpers";
 
 const encode = (text: string) => new TextEncoder().encode(text);
@@ -45,6 +44,24 @@ const BOT = `4242:${"A".repeat(35)}`;
 const BOT_NEW = `4242:${"B".repeat(35)}`;
 const OTHER_BOT = `4343:${"C".repeat(35)}`;
 const UNKNOWN_BOT = `4444:${"D".repeat(35)}`;
+/** The tokens of the Slack app the fake Web API knows. */
+const SLACK_BOT = `xoxb-${"1".repeat(24)}`;
+const SLACK_APP = `xapp-1-${"2".repeat(24)}`;
+
+/** A Slack Web API with one workspace app (SLACK_BOT, in TTEST): the DM `conversations.open` gives each member is in `dms`; every method asked is in `calls`. */
+function fakeSlack() {
+  const dms = new Map([["U123", "DONE"]]);
+  const calls: string[] = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const method = new URL(request.url).pathname.split("/").pop()!;
+    calls.push(method);
+    if (request.headers.get("authorization") !== `Bearer ${SLACK_BOT}`) return Response.json({ ok: false, error: "invalid_auth" });
+    if (method === "auth.test") return Response.json({ ok: true, team_id: "TTEST", bot_id: "BBOT", user_id: "UBOT", user: "household" });
+    const user = new URLSearchParams(await request.text()).get("users") ?? "";
+    return Response.json({ ok: true, channel: { id: dms.get(user), user, is_im: true } });
+  } });
+  return { url: `http://127.0.0.1:${server.port}/`, dms, calls, stop: async () => server.stop(true) };
+}
 const KEY = "sk-ant-oat01-web-routes-test-key";
 /** The machine the routes and the config check weigh pets against: 8 CPUs, 16 GiB. */
 const HOST = { cpus: 8, memoryMiB: 16384 };
@@ -57,6 +74,8 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   const dir = tempDir();
   const telegram = fakeTelegram(BOT, BOT_NEW, OTHER_BOT);
   servers.push({ stop: async () => telegram.stop() });
+  const slack = fakeSlack();
+  servers.push(slack);
   const configFile = join(dir, "household.yaml");
   writeFileSync(configFile, config);
   const auth = new WebAuth(new SqliteStore(":memory:"));
@@ -95,7 +114,8 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       agents: knownAgents(),
       channelKinds: knownChannelKinds(),
       platforms: knownPlatforms(),
-      checks: channelChecks(telegram.url),
+      checks: channelChecks(telegram.url, slack.url),
+      messengers: messengerSetup(telegram.url, slack.url),
       apply: async () => {
         applied.push("reload");
         await applyHold;
@@ -137,7 +157,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   };
   const text = () => Bun.file(configFile).text();
   return {
-    auth, origin, name, call, signIn, text, applied, logged, cookie, configFile, store, telegram, dir, added,
+    auth, origin, name, call, signIn, text, applied, logged, cookie, configFile, store, telegram, slack, dir, added,
     problems, inboxPosts, inboxPets, houseInboxes,
     failApply: (error: Error) => (applyError = error),
     /** Reloads wait for `hold` (a bot starting, say). */
@@ -1083,6 +1103,25 @@ test("Slack onboarding requires a session and rejects invalid credentials withou
   expect(await text()).toBe(before);
 });
 
+test("a Slack DM channel is saved to the DM Slack gives when it is saved: one that changed since it was found is refused", async () => {
+  const { call, signIn, store, slack } = setup();
+  await signIn();
+  const found = await call("POST", "/api/houses/work/slack/resolve", { token: SLACK_BOT, appToken: SLACK_APP, member: "U123" });
+  expect(await found.json()).toEqual({ chat: "TTEST:DONE", owner: "TTEST:U123", url: "https://app.slack.com/client/TTEST/DONE" });
+  const channel = { kind: "slack-private", chat: "TTEST:DONE", token: SLACK_BOT, appToken: SLACK_APP, slackMember: "U123" };
+  slack.dms.set("U123", "DTWO"); // the member's DM with the app is another one now
+  const stale = await call("POST", "/api/houses/work/channels", channel);
+  expect(stale.status).toBe(400);
+  expect(await stale.text()).toContain("Slack destination changed. Go back and find your DM again.");
+  expect((await store.load()).houses[0]!.channels.some((each) => each.kind === "slack-private")).toBe(false);
+  slack.dms.set("U123", "DONE");
+  expect((await call("POST", "/api/houses/work/channels", channel)).status).toBe(201);
+  const work = (await store.load()).houses[0]!;
+  expect(work.channels.find((each) => each.kind === "slack-private")).toMatchObject({ chat: "TTEST:DONE", token: SLACK_BOT, appToken: SLACK_APP });
+  expect(work.people.owners).toContainEqual({ platform: "slack", id: "TTEST:U123" });
+  expect(slack.calls.filter((method) => method === "conversations.open")).toHaveLength(3); // found once, then again at each save
+});
+
 test("inbox API creates, tests, polls, deduplicates, changes frequency and removes a host source", async () => {
   const events: { id: string; title: string; text: string }[] = [];
   const source = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ version: 1, items: events }) });
@@ -1158,8 +1197,8 @@ test("workspace resources API reports reservations and validates edits against p
 
 /** The setup's Telegram waits, read from the fake Bot API; sign-ins as `deviceLogin` gives them. */
 const onboardingOf = (deviceLogin?: ConstructorParameters<typeof Onboarding>[0]["deviceLogin"]) => (store: ConfigStore, telegramApi: string) => new Onboarding({
-  watch: (token, options) => watchSetup(token, { ...options, apiBase: telegramApi }),
-  checkGroup: (token, chat) => checkGroup(token, chat, telegramApi),
+  watch: messengerSetup(telegramApi).watch,
+  checkGroup: messengerSetup(telegramApi).checkGroup,
   apply: async () => { await store.load(); },
   ...(deviceLogin ? { deviceLogin } : {}),
 });

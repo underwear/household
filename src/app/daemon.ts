@@ -85,7 +85,7 @@ import { AgentModels } from "./agent-models";
 import { agentRoutes, toolFailureLog } from "./agent-routes";
 import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placePets, type Agents, type PlacedPet } from "./agents";
 import { openChannels } from "./channels";
-import { channelChecks, type ChannelChecks } from "./channel-fields";
+import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
 import { assertOwners, configCheck, knownChannelKinds, knownPlatforms } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
@@ -106,7 +106,6 @@ import { Onboarding } from "./onboarding";
 import { startDeviceLogin } from "./codex-login";
 import { codexSigninInfo, dedicatedAuthRoot } from "./codex-auth-backup";
 import { ClaudeSignins, claudeAuthRoot, SIGNIN_HOSTS, SigninState, SigninStore, signinReminder, startClaudeRefresh, UTILITY_SUBJECT, type SigninPhase, type SigninVm } from "./claude-signins";
-import { checkGroup, watchSetup } from "../channel-adapters/telegram/first-contact";
 import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
 import { VolumeRequests, volumeRequestTool } from "./volumes";
@@ -801,10 +800,11 @@ export async function startDaemon(deps: DaemonDeps) {
       throw error;
     }
   };
+  const messengers = messengerSetup(deps.telegramApi);
   const onboarding = new Onboarding({
     deviceLogin: (name) => startDeviceLogin(paths, config, name),
-    watch: (token, options) => watchSetup(token, { ...options, apiBase: deps.telegramApi }),
-    checkGroup: (token, chat) => checkGroup(token, chat, deps.telegramApi),
+    watch: messengers.watch,
+    checkGroup: messengers.checkGroup,
     apply: applyConfig,
   });
   const auth = new WebAuth(deps.sessions);
@@ -868,6 +868,7 @@ export async function startDaemon(deps: DaemonDeps) {
         agents,
         channelKinds: knownChannelKinds(),
         checks: deps.channelChecks,
+        messengers,
         platforms: knownPlatforms(),
         apply: applyConfig,
         applySecrets,

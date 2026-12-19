@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import type { Contact, FoundGroup } from "../core/onboarding";
+import type { Contact, FoundGroup, WatchBot } from "../core/onboarding";
 import { NotFoundError } from "../infra/config-store";
 import type { DeviceLogin } from "./codex-login";
 
@@ -12,8 +12,8 @@ const LISTEN_MS = 10 * 60_000;
 export interface OnboardingDeps {
   /** Household's own ChatGPT sign-in for key `name`, by a device code. */
   deviceLogin?: (name: string) => Promise<DeviceLogin>;
-  /** Watches a new bot for its owner (the first to write in private) and, with `group`, its group (telegram/first-contact.ts). */
-  watch: (token: string, options: { group: boolean; signal: AbortSignal; timeoutMs: number; onContact: (contact: Contact) => void; onGroup: (group: FoundGroup) => void }) => Promise<"done" | "timeout">;
+  /** Watches a new bot for its owner and, with `group`, its group (`messengerSetup`). */
+  watch: WatchBot;
   /** What a group the bot is in still needs. */
   checkGroup: (token: string, chat: string) => Promise<FoundGroup>;
   /** The config changed (a key was saved): the daemon's reload. */

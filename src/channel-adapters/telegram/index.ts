@@ -16,7 +16,7 @@ import { sanitizeDescription } from "../../core/redact";
 
 export { TelegramBot, type TelegramBotOptions, type TelegramState } from "./bot";
 export { isTelegramId, telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "./kind";
-export { getMe, isBotToken, isRefusedToken, telegramBotToken, type BotInfo } from "./token";
+export { checkBotToken, getMe, isBotToken, isRefusedToken, telegramBotToken, type BotInfo } from "./token";
 export { checkGroup, groupProblems, watchSetup } from "./first-contact";
 
 /** Notices start so, in bold: a pet's reply cannot impersonate this prefix, even through formatting. */

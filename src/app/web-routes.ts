@@ -1,7 +1,6 @@
 import { googleOAuthCookieName } from "./google-connector-routes";
 import type { HouseInboxes } from "./house-inboxes";
 import { houseInboxSchema, inboxSubscriberSchema } from "../core/house-inboxes";
-import { resolveSlackDm } from "../channel-adapters/slack/setup";
 import type { Previews } from "./previews";
 import { houseFeatures, previewSettings, houseFeatureSettingsSchema } from "../core/house-features";
 import { sideworkerProfileProblems } from "./agents";
@@ -33,7 +32,7 @@ import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
 import { agentHosts, agentOf, DEFAULT_AGENT, type Agents } from "./agents";
-import { checkFields, fieldsShown, type ChannelChecks } from "./channel-fields";
+import { checkFields, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
 import { keyViews, secretViews } from "./keys";
 import { ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
 import type { PetStatus } from "./pet-plane";
@@ -83,6 +82,8 @@ export interface WebRoutesDeps {
   channelKinds: ChannelKinds;
   /** What checks their fields a form gives (a bot token: its shape, with Telegram) and says what a value is. */
   checks: ChannelChecks;
+  /** Finds a workspace member's DM with a bot, for a channel to it. */
+  messengers: Pick<MessengerSetup, "memberDm">;
   /** Their platforms (what an owner's id is). */
   platforms: Platforms;
   /** The daemon's reload (the same as `house reload`). */
@@ -433,7 +434,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     } else if (body.channel && "slack" in body.channel) {
       const { token, appToken, member } = body.channel.slack;
       const { own, also } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house });
-      const found = await resolveSlackDm(own.token!, member);
+      const found = await deps.messengers.memberDm(own.token!, member);
       channel = { fields: { kind: "slack-private", ...own, chat: found.chat }, also, owner: { platform: "slack", id: found.owner } };
     }
     let keyAdded = false;
@@ -543,7 +544,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", /^\/api\/onboarding\/slack$/, async ({ request }) => {
       const { house, token, appToken, member } = await bodyOf(request, slackBody);
       const { own } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household: await config.load(), house });
-      return json(await resolveSlackDm(own.token!, member));
+      return json(await deps.messengers.memberDm(own.token!, member));
     }],
     ["POST", /^\/api\/onboarding\/setup$/, async ({ request }) => json(...await setUp(await bodyOf(request, setupBody)))],
     ["PUT", at("/features"), async ({ request, params: [house] }) => {
@@ -756,7 +757,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const household = await config.load();
       if (!findHouse(household, name!)) throw new NotFoundError(`unknown workspace '${name}'`);
       await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house: name! });
-      return json(await resolveSlackDm(token.trim(), member));
+      return json(await deps.messengers.memberDm(token.trim(), member));
     }],
     ["POST", at("/channels"), async ({ request, params: [name] }) => {
       const { kind, chat, slackMember, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, newChannelBody);
@@ -769,7 +770,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const endpoint = kind === "http-endpoint";
       if (endpoint && !houseFeatures(house).httpChannels) throw new HouseholdError("HTTP channels are off in this workspace: turn on the beta under Settings → Features.");
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name! });
-      const destination = slackMember === undefined ? undefined : await resolveSlackDm(kept.token!, slackMember);
+      const destination = slackMember === undefined ? undefined : await deps.messengers.memberDm(kept.token!, slackMember);
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       // An endpoint's caller is its owner: whoever holds its token (removing that owner makes the caller a guest).

@@ -195,7 +195,7 @@ A kind of channel is described by a `ChannelKindSpec` and its messenger by a `Pl
 web form and the config check are drawn from these descriptions.
 
 Registered in `CHANNEL_KINDS` and `PLATFORMS` (`core/channels.ts`), `KINDS` and `PLATFORM_SPECS` (`app/kinds.ts`), opened per config by `openChannels` (`app/channels.ts`),
-field checks (a bot token asked of its service) in `app/channel-fields.ts`, config shape in `infra/config-schema.ts`.
+field checks (a bot token asked of its service) and `messengerSetup` (a new bot's first contact, a member's DM, `house doctor`'s look at the configured bots) in `app/channel-fields.ts`, config shape in `infra/config-schema.ts`.
 Today: Telegram (several kinds), Slack, and an HTTP endpoint.
 
 The flow of a message:

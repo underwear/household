@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, placePets } from "../../src/app/agents";
-import { channelChecks } from "../../src/app/channel-fields";
+import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
 import { petKeys } from "../../src/app/keys";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { WebAuth } from "../../src/app/web-auth";
@@ -87,7 +87,7 @@ test("the web API lists, adds, changes and removes secrets; secret hosts do not 
   const { config } = store();
   const handler = webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
-    checks: channelChecks("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
+    checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
   });
   const call = async (method: string, path: string, body?: unknown) => {
