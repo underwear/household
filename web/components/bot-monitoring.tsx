@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChevronRight, Cpu, HardDrive, MemoryStick, type LucideIcon } from "lucide-react";
-import { ago, formatBytes, homeRoom, homeRoomText, hostFreeText, systemBacking, type MetricSample, type MetricsView } from "../../src/core/metrics";
+import { ago, formatBytes, homeRoom, homeRoomText, hostFreeText, ROOM_STALE, systemBacking, type MetricSample, type MetricsView } from "../../src/core/metrics";
 import { api } from "../api";
 import { Section } from "./layout";
 
@@ -176,10 +176,10 @@ export function StorageTiles({ current, view, since, now = Date.now() }: { curre
   const storage = current?.storage, home = storage?.home ?? null, tooLarge = storage?.homeTooLarge ?? null;
   const room = current ? homeRoom(current) : null;
   const measured = !storage ? "" : home ? `on the host, measured ${when(home.at, now)}` : tooLarge === null ? "on the host, not measured yet" : "on the host";
-  const detail = [measured, tooLarge === null ? "" : `too large to measure in 60 s (tried ${ago(tooLarge, now)})`, room === null ? "" : `room for ${homeRoomText(room)}`];
+  const detail = [measured, tooLarge === null ? "" : `too large to measure in 60 s (tried ${ago(tooLarge, now)})`, room !== null ? `room for ${homeRoomText(room)}` : current?.roomStale ? ROOM_STALE[current.roomStale] : ""];
   return (
     <>
-      {(!current || storage || current.home) && (
+      {(!current || storage || current.home || current.roomStale) && (
         <MetricChart
           title="Home"
           icon={HardDrive}

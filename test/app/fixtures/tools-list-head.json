@@ -1356,6 +1356,15 @@
    }
   },
   {
+   "name": "disk_status",
+   "description": "How much storage you really have, as Household measures it on the host: your home's size and when it was measured, the estimated room left in it until your VM's next restart, your system and Docker disks used of their size, and the host's free space. Read-only. Use it instead of df for your home: df there shows a per-boot allowance, not a disk. See skill household-storage.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   }
+  },
+  {
    "name": "channel_tools",
    "description": "Discover adapter-specific tools and their argument schemas for a destination (e.g. Telegram widgets). Omitted place uses the current request destination.",
    "inputSchema": {
@@ -2571,6 +2580,15 @@
       "description": "Legacy Household channel id; prefer place. Omitted destination inherits the current request place"
      }
     }
+   }
+  },
+  {
+   "name": "disk_status",
+   "description": "How much storage you really have, as Household measures it on the host: your home's size and when it was measured, the estimated room left in it until your VM's next restart, your system and Docker disks used of their size, and the host's free space. Read-only. Use it instead of df for your home: df there shows a per-boot allowance, not a disk. See skill household-storage.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
    }
   },
   {

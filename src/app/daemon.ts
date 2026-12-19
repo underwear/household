@@ -54,6 +54,7 @@ import { AttachmentFetcher, sweepInboxes } from "./attachments";
 import { homesDirectory } from "./runtime-services";
 import { householdTimezone } from "../core/timezone";
 import { inboxTools } from "./inbox-tools";
+import { diskStatusTool } from "./storage-tools";
 import type { InboxEventStore } from "../infra/inbox-event-store";
 import { PetMemory } from "./memory";
 import type { MemoryStore } from "../infra/memory-store";
@@ -1163,6 +1164,7 @@ export async function startDaemon(deps: DaemonDeps) {
             screen:async(house,id)=>{const current=placed.find(p=>p.house===house&&p.pet===id);return current?pets.terminalSnapshot(current):undefined;}}}),
         auth,
         monitoring,
+        currentBoot: (house, pet) => pets.bootOf(house, pet),
         sideworkers,
         previews,
         crons,
@@ -1268,14 +1270,20 @@ export async function startDaemon(deps: DaemonDeps) {
         // A scout's home is in its run's storage, not among the pets' homes.
         const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
         return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
-      })], {redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
+      }), diskStatusTool({ last: (house, pet) => monitoring?.last(house, pet), now: Date.now, boot: (house, pet) => pets.bootOf(house, pet), placed: async (house, pet) => {
+        // Who is placed under the name now, in which VM; a sideworker works in its parent's home, mounted where Household placed it.
+        const agent = placed.find(p => p.house === house && p.pet === pet);
+        if (!agent) return undefined;
+        const worker = agent.sideworker;
+        return { placement: placementOf(profileOf(agent)), vm: await pets.vmIncarnation(house, pet), ...(worker ? { parent: { pet: worker.parent, home: worker.parentHome ?? agent.agent.home } } : {}) };
+      } })], {redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
         toolFailureLog(failures)) });
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
       deps.reservedPorts?.add(agentApi.port);
       try {
         monitoring = new Monitoring(new MetricsStore(join(paths.stateDir, "metrics.db")), () => pets.monitoringStates(placed),
           (house, pet, command) => pets.exec(house, pet)(command), Date.now,
-          { vm: (pet) => pets.vmStorage(pet), homeFree: (volume) => pets.homeFree(volume), home: (volume, signal) => pets.homeUse(volume, signal), free: () => pets.hostFree(), fenced: () => pets.storageMoved() });
+          { vm: (pet) => pets.vmStorage(pet), homeFree: (volume) => pets.homeFree(volume), home: (volume, signal) => pets.homeUse(volume, signal), free: () => pets.hostFree(), fenced: () => pets.storageMoved(), identity: (pet) => pets.vmNow(pet) });
       } catch { events.error("Monitoring unavailable: could not open metrics database"); }
       await startWeb(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
       await network.reset((entry) => {

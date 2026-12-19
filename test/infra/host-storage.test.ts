@@ -98,6 +98,32 @@ function msbState() {
   return { root, sandboxes, volumes, sandbox, volume, home, elsewhere, runtime, msbCalls: () => msbCalls };
 }
 
+test("which boot a VM is in comes from msb's record in its folder, checked, without msb", async () => {
+  const env = msbState();
+  const runtime = join(env.sandbox, "runtime"), file = join(runtime, "runtime-boot-id");
+  const boot = `boot_${"0123456789abcdef".repeat(2)}`;
+  expect(await env.runtime.runtimeBootId("household.work.owl")).toBeNull(); // none on record
+  mkdirSync(runtime);
+  writeFileSync(file, `${boot}\n`);
+  expect(await env.runtime.runtimeBootId("household.work.owl")).toBe(boot);
+  writeFileSync(file, `boot_${"A".repeat(32)}`); // not msb's form
+  expect(await env.runtime.runtimeBootId("household.work.owl")).toBeNull();
+  writeFileSync(file, `${boot}\n${"x".repeat(100)}`); // more than the id
+  expect(await env.runtime.runtimeBootId("household.work.owl")).toBeNull();
+  // A link is not the record, nor is a file reached through a linked folder.
+  const outside = join(env.root, "boot-id");
+  writeFileSync(outside, boot);
+  rmSync(file); symlinkSync(outside, file);
+  expect(await env.runtime.runtimeBootId("household.work.owl")).toBeNull();
+  const other = join(env.root, "other-runtime");
+  mkdirSync(other); writeFileSync(join(other, "runtime-boot-id"), boot);
+  rmSync(runtime, { recursive: true }); symlinkSync(other, runtime); // the runtime folder itself a link out
+  expect(await env.runtime.runtimeBootId("household.work.owl")).toBeNull();
+  expect(await env.runtime.runtimeBootId("household.work.gone")).toBeNull();
+  await expect(env.runtime.runtimeBootId("../escape")).rejects.toThrow();
+  expect(env.msbCalls()).toBe(0);
+});
+
 test("msb's files tell what a VM's root layer and Docker disk take on the host and their real sizes, without msb or the VM", async () => {
   const env = msbState();
   const use = await env.runtime.diskUse("household.work.owl", "household.work.owl.docker");
