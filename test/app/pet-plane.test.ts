@@ -50,7 +50,7 @@ test("a live agent does not hide an unfinished VM launch or the bot blocking the
   let finish!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; });
   runtime.runContainer = async spec => { await create(spec); await gate; };
-  const reconcile = plane.reconcile(pets);
+  const reconcile = plane.reconcile({ wanted: pets, deleted: [] });
   try {
     await waitFor(() => runtime.specs.length === 1);
     expect((await plane.status(pets))[0]!.state).toBe("running");
@@ -64,13 +64,13 @@ test("a live agent does not hide an unfinished VM launch or the bot blocking the
 test("a failed VM launch clears its progress instead of leaving a stale starting phase", async () => {
   const { runtime, plane } = setup();
   runtime.runContainer = async () => { throw new Error("launch failed"); };
-  await expect(plane.reconcile(pets)).rejects.toThrow("launch failed");
+  await expect(plane.reconcile({ wanted: pets, deleted: [] })).rejects.toThrow("launch failed");
   expect(plane.progress.pending).toEqual([]);
 });
 
 test("missing pets are started: own image, labels, limits, home volume, CA, proxy, relay", async () => {
   const { runtime, plane } = setup();
-  const result = await plane.reconcile(pets);
+  const result = await plane.reconcile({ wanted: pets, deleted: [] });
   expect(result).toEqual({ started: pets, removed: [] });
   expect(await plane.awaitReady(result.started)).toEqual([
     { house: "work", pet: "sibling", ready: true },
@@ -112,49 +112,49 @@ test("missing pets are started: own image, labels, limits, home volume, CA, prox
 
 test("names cannot collide across houses", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile([
+  await plane.reconcile({ wanted: [
     { house: "work-x", pet: "y", agent, model: "small", key: "k", keyUse },
     { house: "work", pet: "x-y", agent, model: "small", key: "k", keyUse },
-  ]);
+  ], deleted: [] });
   expect(runtime.specs.map((spec) => spec.name)).toEqual(["household.work-x.y", "household.work.x-y"]);
 });
 
 test("a running pet with the same VM is adopted, an exited one started; a changed identity is a new VM on the same disks", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   runtime.calls = [];
-  expect(await plane.reconcile(pets)).toMatchObject({ started: [], removed: [] });
+  expect(await plane.reconcile({ wanted: pets, deleted: [] })).toMatchObject({ started: [], removed: [] });
   expect(runtime.calls).toEqual([]); // the image is built once per daemon run
 
   // A paused pet (an export reading its home) is alive: adopted, not recreated.
   runtime.containers.get("household.work.sibling")!.state = "paused";
-  expect(await plane.reconcile(pets)).toMatchObject({ started: [], removed: [] });
+  expect(await plane.reconcile({ wanted: pets, deleted: [] })).toMatchObject({ started: [], removed: [] });
   expect(runtime.calls).toEqual([]);
 
   // A dead agent's VM is started again; another identity (a foreign label here) is a new VM.
   runtime.containers.get("household.work.chair")!.state = "exited";
   runtime.containers.get("household.work.sibling")!.labels["household.identity"] = "someone-elses";
   runtime.calls = [];
-  const { started } = await plane.reconcile(pets);
+  const { started } = await plane.reconcile({ wanted: pets, deleted: [] });
   expect(started.map((s) => s.pet)).toEqual(["sibling", "chair"]);
   expect(runtime.calls).toEqual(["rm household.work.sibling", "run household.work.sibling", "start household.work.chair"]);
 
   // New image content changes the identity, so a fresh daemon recreates even running pets, on the same Docker disks.
   runtime.imageVersion = 2;
   const fresh = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT);
-  expect((await fresh.reconcile(pets)).started).toHaveLength(2);
+  expect((await fresh.reconcile({ wanted: pets, deleted: [] })).started).toHaveLength(2);
   expect([...runtime.disks]).toEqual(["household.work.sibling.docker", "household.work.chair.docker"]);
   expect(runtime.calls.some((call) => call.startsWith("rm disk"))).toBe(false);
 });
 
 test("a changed launch configuration restarts the same VM with it: model, mode, key kind, instructions", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const stopped: string[] = [];
   const onStopped = async ({ pet }: { pet: string }) => { stopped.push(pet); };
   const relaunched = async (wanted: PlacedPet[]) => {
     runtime.calls = [];
-    const { started } = await plane.reconcile(wanted, onStopped);
+    const { started } = await plane.reconcile({ wanted: wanted, deleted: [] }, onStopped);
     return started.map((pet) => pet.pet);
   };
   const why: string[] = [];
@@ -187,7 +187,7 @@ test("a changed launch configuration restarts the same VM with it: model, mode, 
 
 test("a secret's variable restarts nothing: it works at once through the gateway and comes with the VM's next start", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const chair = runtime.containers.get("household.work.chair")!;
   const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
   const withSecret = { ...pets[1]!, secrets: [secret] } as PlacedPet;
@@ -195,21 +195,21 @@ test("a secret's variable restarts nothing: it works at once through the gateway
   const why: string[] = [];
   plane.onRelaunch((_, pet) => why.push(pet));
   runtime.calls = [];
-  expect((await plane.reconcile([pets[0]!, withSecret])).started).toEqual([]);
+  expect((await plane.reconcile({ wanted: [pets[0]!, withSecret], deleted: [] })).started).toEqual([]);
   expect(runtime.calls.filter((call) => /^(stop|start|launch|run|rm) /.test(call))).toEqual([]);
   expect(why).toEqual([]);
   expect(chair.env!.MAPS_KEY).toBeUndefined();
   // A change that does restart it (its model) brings the variable along.
   runtime.calls = [];
-  await plane.reconcile([pets[0]!, { ...withSecret, model: "big" }]);
+  await plane.reconcile({ wanted: [pets[0]!, { ...withSecret, model: "big" }], deleted: [] });
   expect(chair.env).toMatchObject({ MAPS_KEY: "household-secret-maps", MODEL: "big" });
   // Another secret, then the VM stops for its own reasons: it starts with the variable, never relaunched for it.
   const other = { ...secret, name: "weather", env: "WEATHER_KEY", placeholder: "household-secret-weather" };
-  await plane.reconcile([pets[0]!, { ...withSecret, model: "big", secrets: [secret, other] }]);
+  await plane.reconcile({ wanted: [pets[0]!, { ...withSecret, model: "big", secrets: [secret, other] }], deleted: [] });
   expect(chair.env!.WEATHER_KEY).toBeUndefined();
   chair.state = "stopped";
   runtime.calls = [];
-  await plane.reconcile([pets[0]!, { ...withSecret, model: "big", secrets: [secret, other] }]);
+  await plane.reconcile({ wanted: [pets[0]!, { ...withSecret, model: "big", secrets: [secret, other] }], deleted: [] });
   expect(runtime.calls).toEqual(["launch household.work.chair", "start household.work.chair"]);
   expect(chair.env).toMatchObject({ WEATHER_KEY: "household-secret-weather" });
   expect(why).toEqual(["chair"]); // only the model change said so
@@ -217,25 +217,25 @@ test("a secret's variable restarts nothing: it works at once through the gateway
 
 test("a VM an earlier Household launched gets this one's labels while it runs, so a secret saved later restarts it no more", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const chair = runtime.containers.get("household.work.chair")!;
   // As an earlier Household left it: its launch label the hash of its whole environment, no env label.
   chair.labels["household.launch"] = chair.labels["household.env"]!;
   delete chair.labels["household.env"];
   runtime.calls = [];
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   expect(runtime.calls.filter((call) => /^(stop|start|launch) /.test(call))).toEqual([]);
   expect(runtime.calls).toContain("label household.work.chair");
   expect(chair.labels["household.env"]).toBeDefined();
   const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
   runtime.calls = [];
-  expect((await plane.reconcile([pets[0]!, { ...pets[1]!, secrets: [secret] } as PlacedPet])).started).toEqual([]);
+  expect((await plane.reconcile({ wanted: [pets[0]!, { ...pets[1]!, secrets: [secret] } as PlacedPet], deleted: [] })).started).toEqual([]);
   expect(runtime.calls.filter((call) => /^(stop|start|launch) /.test(call))).toEqual([]);
 });
 
 test("a secret saved before the upgrade, its VM not restarted since: relabelled as it runs, it gets the variable at its next start", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const chair = runtime.containers.get("household.work.chair")!;
   // An earlier Household launched it with no secret; one was saved since, the VM not restarted.
   chair.labels["household.launch"] = chair.labels["household.env"]!;
@@ -243,25 +243,25 @@ test("a secret saved before the upgrade, its VM not restarted since: relabelled 
   const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
   const withSecret = { ...pets[1]!, secrets: [secret] } as PlacedPet;
   runtime.calls = [];
-  await plane.reconcile([pets[0]!, withSecret]);
+  await plane.reconcile({ wanted: [pets[0]!, withSecret], deleted: [] });
   expect(runtime.calls.filter((call) => /^(stop|start|launch) /.test(call))).toEqual([]); // kept running
   chair.state = "stopped";
   runtime.calls = [];
-  await plane.reconcile([pets[0]!, withSecret]);
+  await plane.reconcile({ wanted: [pets[0]!, withSecret], deleted: [] });
   expect(runtime.calls).toContain("launch household.work.chair");
   expect(chair.env!.MAPS_KEY).toBe("household-secret-maps");
 });
 
 test("a VM whose agent exited, with a secret's variable waiting, is stopped, given it and started: the reload goes on", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const chair = runtime.containers.get("household.work.chair")!;
   const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
   const withSecret = { ...pets[1]!, secrets: [secret] } as PlacedPet;
-  await plane.reconcile([pets[0]!, withSecret]);
+  await plane.reconcile({ wanted: [pets[0]!, withSecret], deleted: [] });
   chair.state = "exited";
   runtime.calls = [];
-  const { started } = await plane.reconcile([pets[0]!, withSecret]);
+  const { started } = await plane.reconcile({ wanted: [pets[0]!, withSecret], deleted: [] });
   expect(started.map((pet) => pet.pet)).toEqual(["chair"]);
   expect(runtime.calls.filter((call) => /^(stop|start|launch) /.test(call))).toEqual(["stop household.work.chair", "launch household.work.chair", "start household.work.chair"]);
   expect(chair.env!.MAPS_KEY).toBe("household-secret-maps");
@@ -295,36 +295,59 @@ test("what a change does: identity before launch configuration, a stopped VM nev
 test("the instructions are launch configuration, the gateway's ports identity", async () => {
   const runtime = new FakeRuntime();
   const plane = (proxyPort: number) => new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, { ...TRANSPORT, proxyPort });
-  await plane(3128).reconcile([pets[0]!]);
+  await plane(3128).reconcile({ wanted: [pets[0]!], deleted: [] });
   const { "household.identity": identity, "household.launch": launch } = runtime.specs[0]!.labels!;
   const instructed = { ...agent, env: (options: Parameters<AgentAdapter["env"]>[0]) => ({ ...agent.env(options), INSTRUCTIONS: `${options.instructions}\nOne more sentence.` }) };
-  const plan = await plane(3128).reconcile([{ ...pets[0]!, agent: instructed }]);
+  const plan = await plane(3128).reconcile({ wanted: [{ ...pets[0]!, agent: instructed }], deleted: [] });
   expect(plan.started).toHaveLength(1);
   expect(runtime.specs).toHaveLength(1);
   const sibling = runtime.containers.get("household.work.sibling")!;
   expect(sibling.labels["household.identity"]).toBe(identity!);
   expect(sibling.labels["household.launch"]).not.toBe(launch);
   // The VM's network rules open the gateway's ports at creation: other ports, a new VM.
-  await plane(4128).reconcile([{ ...pets[0]!, agent: instructed }]);
+  await plane(4128).reconcile({ wanted: [{ ...pets[0]!, agent: instructed }], deleted: [] });
   expect(runtime.specs).toHaveLength(2);
 });
 
-test("containers of pets gone from the config are removed with their Docker disks, other instances' pets are not", async () => {
+test("containers to delete are removed with their Docker disks, other instances' pets are not", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   runtime.containers.set("household.home.other", { state: "running", labels: { "household.owner": "you" } });
   runtime.disks.add("household.home.other.docker");
   runtime.calls = [];
-  expect((await plane.reconcile([pets[0]!])).removed).toEqual(["household.work.chair"]);
+  // Another Household's VM is never removed, even named; a name with no VM changes nothing.
+  expect((await plane.reconcile({ wanted: [pets[0]!], deleted: ["household.work.chair", "household.home.other", "household.work.gone"] })).removed).toEqual(["household.work.chair"]);
   expect(runtime.calls).toEqual(["rm household.work.chair", "rm disk household.work.chair.docker"]);
   expect(runtime.containers.has("household.home.other")).toBe(true);
   expect([...runtime.disks]).toEqual(["household.work.sibling.docker", "household.home.other.docker"]);
 });
 
+test("only what is to be deleted goes: a VM no longer wanted but not listed is left as it is, running, with its disk", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile({ wanted: pets, deleted: [] });
+  runtime.calls = [];
+  expect(await plane.reconcile({ wanted: [pets[0]!], deleted: [] })).toEqual({ started: [], removed: [] });
+  expect(runtime.calls).toEqual([]);
+  expect(runtime.containers.get("household.work.chair")?.state).toBe("running");
+  expect([...runtime.disks]).toEqual(["household.work.sibling.docker", "household.work.chair.docker"]);
+  // Listed later, it goes then.
+  expect((await plane.reconcile({ wanted: [pets[0]!], deleted: ["household.work.chair"] })).removed).toEqual(["household.work.chair"]);
+  expect(runtime.containers.has("household.work.chair")).toBe(false);
+});
+
+test("a name both wanted and to be deleted is refused before anything changes", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile({ wanted: pets, deleted: [] });
+  runtime.calls = [];
+  await expect(plane.reconcile({ wanted: pets, deleted: ["household.work.chair"] })).rejects.toThrow("household.work.chair is both wanted and to be deleted");
+  expect(runtime.calls).toEqual([]);
+  expect([...runtime.containers.keys()]).toEqual(["household.work.sibling", "household.work.chair"]);
+});
+
 test("a pet that never gets ready is reported with what the check saw", async () => {
   const { runtime, plane } = setup();
   runtime.output = () => "Do you trust this folder?";
-  const { started } = await plane.reconcile([pets[0]!]);
+  const { started } = await plane.reconcile({ wanted: [pets[0]!], deleted: [] });
   expect(await plane.awaitReady(started)).toEqual([
     { house: "work", pet: "sibling", ready: false, output: "Do you trust this folder?" },
   ]);
@@ -335,7 +358,7 @@ test("an agent whose process exits is reported at once, with the reason it left 
   let checks = 0;
   // The first check finds nothing; by the next the agent has written why it stopped (the codex bridge's failure file).
   runtime.output = () => checks++ === 0 ? "" : "Codex startup failed while resuming the saved conversation";
-  const { started } = await plane.reconcile([pets[0]!]);
+  const { started } = await plane.reconcile({ wanted: [pets[0]!], deleted: [] });
   runtime.containers.get("household.work.sibling")!.state = "exited";
   const before = Date.now();
   expect(await plane.awaitReady(started)).toEqual([
@@ -346,7 +369,7 @@ test("an agent whose process exits is reported at once, with the reason it left 
 
 test("a ready pet in another permission mode than its own is reported with the agent's warning", async () => {
   const { plane } = setup();
-  const { started } = await plane.reconcile([{ ...pets[0]!, mode: "careful" }]);
+  const { started } = await plane.reconcile({ wanted: [{ ...pets[0]!, mode: "careful" }], deleted: [] });
   expect(await plane.awaitReady(started)).toEqual([{ house: "work", pet: "sibling", ready: true, warning: "runs in another mode than careful" }]);
 });
 
@@ -363,7 +386,7 @@ test("stopWaiting cuts a readiness wait short", async () => {
 
 test("status comes from one container listing", async () => {
   const { plane } = setup();
-  await plane.reconcile([pets[0]!]);
+  await plane.reconcile({ wanted: [pets[0]!], deleted: [] });
   expect(await plane.status(pets)).toEqual([
     { house: "work", pet: "sibling", agent: "fake-agent", container: "household.work.sibling", state: "running" },
     { house: "work", pet: "chair", agent: "fake-agent", container: "household.work.chair", state: "missing" },
@@ -372,7 +395,7 @@ test("status comes from one container listing", async () => {
 
 test("status survives a VM disappearing during inventory without hiding other pets or weakening reconcile", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const container = runtime.container.bind(runtime);
   runtime.listContainers = async () => { throw new Error("microsandbox main job inspection failed"); };
   runtime.container = async (name) => {
@@ -384,7 +407,7 @@ test("status survives a VM disappearing during inventory without hiding other pe
   runtime.container = async (name) => name.endsWith(".sibling") ? undefined : container(name);
   expect((await plane.status(pets)).map(({ state }) => state)).toEqual(["missing", "running"]);
   const before = runtime.calls.length;
-  await expect(plane.reconcile(pets)).rejects.toThrow("microsandbox main job inspection failed");
+  await expect(plane.reconcile({ wanted: pets, deleted: [] })).rejects.toThrow("microsandbox main job inspection failed");
   expect(runtime.calls).toHaveLength(before);
 });
 
@@ -392,7 +415,7 @@ test("status survives a VM disappearing during inventory without hiding other pe
 test("microVM transport uses per-pet capabilities and host services without Docker networks", async () => {
   const runtime = new FakeRuntime();
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT);
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   expect(runtime.specs[0]!.env).toMatchObject({
     HTTPS_PROXY: "http://household:token-sibling@host.microsandbox.internal:3128",
     NO_PROXY: "host.microsandbox.internal", HOUSEHOLD_PET_TOKEN: "token-sibling",
@@ -405,7 +428,7 @@ test("microVM transport uses per-pet capabilities and host services without Dock
 test("a foreign same-name pet is refused before any lifecycle mutations", async () => {
   const { runtime, plane } = setup();
   runtime.containers.set("household.work.sibling", { state: "running", labels: { "household.owner": "another-household" } });
-  await expect(plane.reconcile(pets)).rejects.toThrow("another Household");
+  await expect(plane.reconcile({ wanted: pets, deleted: [] })).rejects.toThrow("another Household");
   expect(runtime.calls).toEqual([]);
   expect(runtime.containers.get("household.work.sibling")!.labels["household.owner"]).toBe("another-household");
 });
@@ -413,15 +436,15 @@ test("a foreign same-name pet is refused before any lifecycle mutations", async 
 
 test("reasoning effort reaches the launch and changing or clearing it relaunches only that pet", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const chair = runtime.containers.get("household.work.chair")!;
   expect(chair.env!.EFFORT).toBeUndefined();
   const selected = [pets[0]!, { ...pets[1]!, reasoningEffort: "high" }];
-  expect((await plane.reconcile(selected)).started.map(({ pet }) => pet)).toEqual(["chair"]);
+  expect((await plane.reconcile({ wanted: selected, deleted: [] })).started.map(({ pet }) => pet)).toEqual(["chair"]);
   expect(chair.env!.EFFORT).toBe("high");
-  expect((await plane.reconcile(selected)).started).toEqual([]);
-  expect((await plane.reconcile([pets[0]!, { ...pets[1]!, reasoningEffort: "low" }])).started.map(({ pet }) => pet)).toEqual(["chair"]);
-  expect((await plane.reconcile(pets)).started.map(({ pet }) => pet)).toEqual(["chair"]);
+  expect((await plane.reconcile({ wanted: selected, deleted: [] })).started).toEqual([]);
+  expect((await plane.reconcile({ wanted: [pets[0]!, { ...pets[1]!, reasoningEffort: "low" }], deleted: [] })).started.map(({ pet }) => pet)).toEqual(["chair"]);
+  expect((await plane.reconcile({ wanted: pets, deleted: [] })).started.map(({ pet }) => pet)).toEqual(["chair"]);
   expect(chair.env!.EFFORT).toBeUndefined();
   expect(runtime.containers.get("household.work.chair")).toBe(chair);
 });
@@ -435,7 +458,7 @@ test("environment setup rerun checks the current VM's ownership and running stat
   });
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
   await expect(plane.runEnvironmentSetup("work", "sibling")).rejects.toThrow("unavailable");
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const count = runtime.calls.length;
   expect(await plane.runEnvironmentSetup("work", "sibling")).toEqual(result);
   expect(calls).toEqual(["household.work.sibling"]);
@@ -463,23 +486,23 @@ test("saved environment edits and clears refresh adopted VM setup without recrea
   });
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
   const first = [{ ...pets[0]!, environment: { setup: "first" } }];
-  await plane.reconcile(first);
+  await plane.reconcile({ wanted: first, deleted: [] });
   expect(runtime.specs[0]!.environmentSetup).toBe("first");
   const lifecycleCalls = [...runtime.calls];
   const latest = [{ ...pets[0]!, environment: { setup: "saved latest" } }];
-  expect((await plane.reconcile(latest)).started).toHaveLength(0);
+  expect((await plane.reconcile({ wanted: latest, deleted: [] })).started).toHaveLength(0);
   expect(runtime.calls).toEqual(lifecycleCalls);
   expect(configured.at(-1)).toEqual(["household.work.sibling", "saved latest"]);
   await plane.runEnvironmentSetup("work", "sibling", "saved latest");
   expect(executed.at(-1)).toEqual(["household.work.sibling", "saved latest"]);
-  expect((await plane.reconcile([pets[0]!])).started).toHaveLength(0);
+  expect((await plane.reconcile({ wanted: [pets[0]!], deleted: [] })).started).toHaveLength(0);
   expect(configured.at(-1)).toEqual(["household.work.sibling", undefined]);
   expect(runtime.calls).toEqual(lifecycleCalls);
 });
 
 test("explicit restart stops/starts the same owned VM and uses latest setup", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const calls: string[] = [];
   Object.assign(runtime, {
     configureEnvironmentSetup: (name: string, setup?: string) => calls.push(`setup ${name} ${setup}`),
@@ -505,7 +528,7 @@ test("terminal capture uses only the adapter's fixed pane and bounds output", as
   const { claudeCodeTmux } = await import("../../src/agent-adapters/claude-code-tmux");
   const { runtime, plane } = setup();
   const placed = { ...pets[0]!, agent: claudeCodeTmux };
-  await plane.reconcile([placed]);
+  await plane.reconcile({ wanted: [placed], deleted: [] });
   runtime.output = () => "x".repeat(80_000) + "<script>plain text</script>\n";
   const snapshot = await plane.terminalSnapshot(placed);
   expect(snapshot?.text.endsWith("<script>plain text</script>\n")).toBe(true);
@@ -522,7 +545,7 @@ test("terminal refuses unsupported, missing, stopped, paused and foreign VMs wit
   const { runtime, plane } = setup();
   const placed = { ...pets[0]!, agent: { ...agent, terminalSnapshot: ["capture", "fixed"] } };
   expect(await plane.terminalSnapshot(placed)).toBeUndefined();
-  await plane.reconcile([placed]);
+  await plane.reconcile({ wanted: [placed], deleted: [] });
   expect(await plane.terminalSnapshot(pets[0]!)).toBeUndefined();
   const vm = runtime.containers.get("household.work.sibling")!;
   for (const state of ["exited", "paused"]) {
@@ -538,7 +561,7 @@ test("terminal refuses unsupported, missing, stopped, paused and foreign VMs wit
 test("terminal coalesces in-flight reads and hides failed guest captures", async () => {
   const { runtime, plane } = setup();
   const placed = { ...pets[0]!, agent: { ...agent, terminalSnapshot: ["capture", "fixed"] } };
-  await plane.reconcile([placed]);
+  await plane.reconcile({ wanted: [placed], deleted: [] });
   let finish!: (value: { ok: boolean; output: string }) => void;
   let calls = 0;
   runtime.exec = async () => { calls++; return new Promise((resolve) => { finish = resolve; }); };
@@ -558,7 +581,7 @@ test("pets in a house share one writable skills mount; other houses get a differ
   const runtime = new FakeRuntime(); const skills = new HouseSkills(tempDir());
   const plane = new PetPlane(runtime, "/ca.crt", "me", 50, TRANSPORT, skills);
   const skilled = {...agent,skillsDirectory:".claude/skills"};
-  await plane.reconcile([...pets.map(p => ({...p,agent:skilled})), {...pets[0]!,house:"other",agent:skilled}]);
+  await plane.reconcile({ wanted: [...pets.map(p => ({...p,agent:skilled})), {...pets[0]!,house:"other",agent:skilled}], deleted: [] });
   const mounts = runtime.specs.map(spec => spec.mounts!.find(m => m.target === "/opt/household/skills")!);
   expect(mounts[0]!.source).toBe(mounts[1]!.source);
   expect(mounts[0]!.source).not.toBe(mounts[2]!.source);
@@ -571,7 +594,7 @@ test("pets in a house share one writable skills mount; other houses get a differ
 
 test("explicit restart brings the VM's launch configuration up to date while it is stopped", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   runtime.calls = [];
   await plane.restart({ ...pets[0]!, model: "big" });
   expect(runtime.calls).toEqual(["stop household.work.sibling", "launch household.work.sibling", "start household.work.sibling"]);
@@ -583,7 +606,7 @@ test("explicit restart brings the VM's launch configuration up to date while it 
 
 test("explicit restart detaches native session only after VM stops, including already stopped VMs", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const calls: string[] = [];
   Object.assign(runtime, {
     stopContainer: async () => { calls.push("stop"); },
@@ -605,7 +628,7 @@ test("explicit restart detaches native session only after VM stops, including al
 
 test("disable stops the existing VM; enable starts it without replacing disks", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const original = runtime.containers.get("household.work.sibling")!;
   Object.assign(runtime, {
     stopContainer: async (name: string) => { runtime.calls.push(`stop ${name}`); runtime.containers.get(name)!.state = "stopped"; },
@@ -613,15 +636,15 @@ test("disable stops the existing VM; enable starts it without replacing disks", 
   });
   runtime.calls = [];
   const disabled = [{ ...pets[0]!, enabled: false }, pets[1]!];
-  const result = await plane.reconcile(disabled);
+  const result = await plane.reconcile({ wanted: disabled, deleted: [] });
   expect(runtime.calls).toEqual(["stop household.work.sibling"]);
   expect(result.started).toHaveLength(0);
   expect(result.removed).toHaveLength(0);
   expect((await plane.status(disabled))[0]!.state).toBe("disabled");
   runtime.calls = [];
-  await plane.reconcile(disabled);
+  await plane.reconcile({ wanted: disabled, deleted: [] });
   expect(runtime.calls).toEqual([]);
-  const enabled = await plane.reconcile(pets);
+  const enabled = await plane.reconcile({ wanted: pets, deleted: [] });
   expect(enabled.started).toEqual([pets[0]!]);
   expect(runtime.calls).toEqual(["start household.work.sibling"]);
   expect(runtime.containers.get("household.work.sibling")).toBe(original);
@@ -630,29 +653,29 @@ test("disable stops the existing VM; enable starts it without replacing disks", 
 
 test("a disabled pet with no VM is not built or started", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile([{ ...pets[0]!, enabled: false }]);
+  await plane.reconcile({ wanted: [{ ...pets[0]!, enabled: false }], deleted: [] });
   expect(runtime.calls).toEqual([]);
   expect(runtime.containers.size).toBe(0);
 });
 
 test("disable also stops an exited main job's still-resident VM", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   runtime.containers.get("household.work.sibling")!.state = "exited";
   let stopped = false;
   Object.assign(runtime, { stopContainer: async (name: string) => { stopped = true; runtime.containers.get(name)!.state = "stopped"; } });
-  await plane.reconcile([{ ...pets[0]!, enabled: false }, pets[1]!]);
+  await plane.reconcile({ wanted: [{ ...pets[0]!, enabled: false }, pets[1]!], deleted: [] });
   expect(stopped).toBe(true);
 });
 
 test("a stopped VM whose identity changed is recreated, and the other pets are reconciled all the same", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   runtime.containers.get("household.work.sibling")!.state = "stopped";
   runtime.calls = [];
   runtime.imageVersion = 2;
   const fresh = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT);
-  const { started } = await fresh.reconcile(pets);
+  const { started } = await fresh.reconcile({ wanted: pets, deleted: [] });
   expect(started.map(({ pet }) => pet)).toEqual(["sibling", "chair"]);
   expect(runtime.calls).toEqual(expect.arrayContaining(["rm household.work.sibling", "run household.work.sibling", "rm household.work.chair", "run household.work.chair"]));
   expect(runtime.containers.get("household.work.sibling")!.state).toBe("running");
@@ -661,23 +684,23 @@ test("a stopped VM whose identity changed is recreated, and the other pets are r
 test("disable resets the native session after stop, while enable only starts the existing VM", async () => {
   const { runtime, plane } = setup();
   const pet = { ...pets[0]!, agent: { ...agent, sessionFile: ".thread" } };
-  await plane.reconcile([pet]);
+  await plane.reconcile({ wanted: [pet], deleted: [] });
   const calls: string[] = [];
   Object.assign(runtime, {
     stopContainer: async (name: string) => { calls.push("stop"); runtime.containers.get(name)!.state = "stopped"; },
     resetSession: async () => { calls.push("reset"); },
     startContainer: async (name: string) => { calls.push("start"); runtime.containers.get(name)!.state = "running"; },
   });
-  await plane.reconcile([{ ...pet, enabled: false }]);
+  await plane.reconcile({ wanted: [{ ...pet, enabled: false }], deleted: [] });
   expect(calls).toEqual(["stop", "reset"]);
-  await plane.reconcile([pet]);
+  await plane.reconcile({ wanted: [pet], deleted: [] });
   expect(calls).toEqual(["stop", "reset", "start"]);
 });
 
 
 test("instruction migration errors never prevent adopting or disabling a pet", async () => {
   const { runtime, plane } = setup();
-  await plane.reconcile(pets);
+  await plane.reconcile({ wanted: pets, deleted: [] });
   const instructions = new PetInstructions(tempDir());
   let attempts = 0;
   instructions.read = async () => { attempts++; throw new Error("native instructions need migration"); };
@@ -686,7 +709,7 @@ test("instruction migration errors never prevent adopting or disabling a pet", a
   next.onLog({ info: (text) => logged.push(`info ${text}`), error: (text) => logged.push(`error ${text}`) });
   const configured = pets.map(p => ({...p, agent:{...p.agent,workspaceInstructionsFile:"AGENTS.md"}}));
   runtime.calls = [];
-  expect((await next.reconcile(configured)).started).toEqual([]);
+  expect((await next.reconcile({ wanted: configured, deleted: [] })).started).toEqual([]);
   expect(attempts).toBe(2);
   expect(logged).toEqual([
     "error bot work/sibling: instructions unavailable: native instructions need migration",
@@ -694,7 +717,7 @@ test("instruction migration errors never prevent adopting or disabling a pet", a
   ]);
   expect(runtime.calls.some(c=>c.startsWith("run "))).toBe(false);
   Object.assign(runtime, { stopContainer: async (name: string) => { runtime.containers.get(name)!.state = "stopped"; } });
-  await next.reconcile(configured.map(p=>({...p,enabled:false})));
+  await next.reconcile({ wanted: configured.map(p=>({...p,enabled:false})), deleted: [] });
   expect(attempts).toBe(2);
   expect(runtime.containers.get("household.work.sibling")!.state).toBe("stopped");
 });
@@ -715,9 +738,9 @@ test("resource changes stage on the existing VM without changing its identity or
   const runtime = new FakeRuntime();
   const changes: unknown[] = [];
   const plane = new PetPlane(Object.assign(runtime, { configureResources: async (name: string, values: unknown) => { changes.push({name, values}); } }), "/state/tls/ca.crt", "me", 60_000, TRANSPORT);
-  await plane.reconcile([pets[0]!]);
+  await plane.reconcile({ wanted: [pets[0]!], deleted: [] });
   const original = runtime.specs[0]!;
-  const result = await plane.reconcile([{...pets[0]!, cpus: 4, memoryMiB: 4096}]);
+  const result = await plane.reconcile({ wanted: [{...pets[0]!, cpus: 4, memoryMiB: 4096}], deleted: [] });
   expect(result.started).toEqual([]);
   expect(result.removed).toEqual([]);
   expect(runtime.specs).toHaveLength(1);
@@ -728,7 +751,7 @@ test("sideworkers mount private harness home and parent's shared home, with sepa
   const { runtime, plane } = setup();
   const workerAgent: AgentAdapter = { ...agent, env: context => ({ ...agent.env(context), HOME: context.home!, WORKSPACE: context.workspace!, INSTRUCTIONS: context.instructions }) };
   const worker: PlacedPet = { ...pets[0]!, pet: "sw-review", agent: workerAgent, sideworker: { parent: "sibling", cwd: "/home/fake/projects/repo" }, cpus: 1, memoryMiB: 512, instructions: "You are sideworker sw-review, dispatched by pet sibling" };
-  await plane.reconcile([pets[0]!, worker]);
+  await plane.reconcile({ wanted: [pets[0]!, worker], deleted: [] });
   const spec = runtime.specs[1]!;
   expect(spec.env).toMatchObject({ HOME: "/home/worker", WORKSPACE: "/home/fake/projects/repo", HOUSEHOLD_PET_TOKEN: "token-sw-review" });
   expect(spec.env!.INSTRUCTIONS).toBe("You are sideworker sw-review, dispatched by pet sibling"); // its prompt, as placed
@@ -746,7 +769,7 @@ test("a scout with install hosts tells the plane when its setup has run; one wit
   const done:string[]=[];
   plane.scoutSetupDone=async(house,pet)=>{done.push(`${house}/${pet}`);};
   const scout=(pet:string,setupNetwork?:{host:string;port:number}[])=>({...pets[0]!,pet,scout:{definition:"helper",parent:"sibling",homePath:`/private/${pet}/home`,instructions:"",setup:"apt-get update",network:{kind:"allowlist" as const,allow:[]},...(setupNetwork?{setupNetwork}:{})}});
-  await plane.reconcile([scout("sc-a",[{host:"deb.debian.org",port:443}]),scout("sc-b")]);
+  await plane.reconcile({ wanted: [scout("sc-a",[{host:"deb.debian.org",port:443}]),scout("sc-b")], deleted: [] });
   const [a,b]=[runtime.specs.find(spec=>spec.name.endsWith("sc-a"))!,runtime.specs.find(spec=>spec.name.endsWith("sc-b"))!];
   expect(b.afterSetup).toBeUndefined();
   expect(a.afterSetup).toBeDefined();
@@ -756,7 +779,7 @@ test("a scout with install hosts tells the plane when its setup has run; one wit
 test("scout runs mount only their private material and use scout instructions", async () => {
   const {runtime,plane}=setup();
   const scoutAgent={...agent,env:({home,workspace,instructions,scout}:Parameters<AgentAdapter["env"]>[0])=>({HOME:home!,CWD:workspace!,INSTRUCTIONS:instructions,SCOUT:String(scout)})};
-  await plane.reconcile([{...pets[0]!,pet:"sc-a",agent:scoutAgent,scout:{definition:"helper",parent:"sibling",homePath:"/private/run/home",skillsPath:"/private/run/skills",instructions:"Owner's",env:{TASK_SECRET:"private"},setup:"echo scout",network:{kind:"allowlist",allow:[]}},instructions:"SCOUT ONLY"}]);
+  await plane.reconcile({ wanted: [{...pets[0]!,pet:"sc-a",agent:scoutAgent,scout:{definition:"helper",parent:"sibling",homePath:"/private/run/home",skillsPath:"/private/run/skills",instructions:"Owner's",env:{TASK_SECRET:"private"},setup:"echo scout",network:{kind:"allowlist",allow:[]}},instructions:"SCOUT ONLY"}], deleted: [] });
   const spec=runtime.specs[0]!;
   expect(spec.env?.INSTRUCTIONS).toBe("SCOUT ONLY");
   expect(spec.env?.SCOUT).toBe("true");
@@ -779,8 +802,8 @@ test("staged reductions remain reserved across daemon adoption until the VM rest
   const managed = Object.assign(runtime, { configureResources: async (_name: string, value: typeof active) => { staged = value; } });
   const plane = new PetPlane(managed, "/ca", "me", 50, TRANSPORT);
   const large = { ...pets[0]!, ...active }, small = { ...pets[0]!, cpus: 2, memoryMiB: 1024 };
-  await plane.reconcile([large]);
-  await plane.reconcile([small]);
+  await plane.reconcile({ wanted: [large], deleted: [] });
+  await plane.reconcile({ wanted: [small], deleted: [] });
   const house = { resources: { cpus: 8, memoryMiB: 8192 }, pets: [{ name: small.pet, cpus: 2, memoryMiB: 1024 }] };
   expect(workspaceBudget(house, plane.resourceAllocations("work")).available.cpus).toBe(2);
   const adopted = new PetPlane(managed, "/ca", "me", 50, TRANSPORT);
@@ -798,12 +821,12 @@ test("volumes: mounted at /volumes/<name>; a folder gone or back recreates nothi
   await mkdir(folder);
   const { runtime, plane } = setup();
   const pet: PlacedPet = { ...pets[0]!, volumes: [{ name: "photos", path: folder, access: "read" }] };
-  await plane.reconcile([pet]);
+  await plane.reconcile({ wanted: [pet], deleted: [] });
   expect(runtime.specs[0]!.mounts).toContainEqual({ type: "bind", source: folder, target: "/volumes/photos", readOnly: true });
   expect(runtime.specs[0]!.labels!["household.volumes"]).toBe("photos:ro");
   await rm(folder, { recursive: true });
   runtime.specs.length = 0;
-  await plane.reconcile([pet]);
+  await plane.reconcile({ wanted: [pet], deleted: [] });
   expect(runtime.specs).toEqual([]); // an unplugged disk restarts no bot
   await plane.restart(pet);
   expect(runtime.specs[0]!.mounts!.some((mount) => mount.target === "/volumes/photos")).toBe(false); // a new VM without it
@@ -823,12 +846,12 @@ test("volumes: a stopped VM whose folder is gone is made anew without it, so it 
   const pet: PlacedPet = { ...pets[0]!, volumes: [{ name: "nas", path: folder, access: "write" }] };
   const logged: string[] = [];
   plane.onLog({ info: (text) => logged.push(`info ${text}`), error: (text) => logged.push(`error ${text}`) });
-  await plane.reconcile([pet]);
+  await plane.reconcile({ wanted: [pet], deleted: [] });
   expect(logged).toEqual([]);
   await runtime.stopContainer("household.work.sibling");
   await rm(folder, { recursive: true });
   runtime.specs.length = 0;
-  await plane.reconcile([pet]);
+  await plane.reconcile({ wanted: [pet], deleted: [] });
   expect(runtime.specs).toHaveLength(1);
   expect(runtime.specs[0]!.mounts!.some((mount) => mount.target === "/volumes/nas")).toBe(false);
   expect(logged).toEqual([`error bot work/sibling: volume nas not mounted: ${folder} is not there`]); // the owner reads why in `house logs`
@@ -839,7 +862,7 @@ test("native additional directories name only configured guest shares; absent sh
   const folder = await (await import("node:fs/promises")).realpath(tempDir());
   const contexts: import("../../src/core/agent").PetContext[] = [];
   const adapter = { ...agent, env: (context: import("../../src/core/agent").PetContext) => { contexts.push(context); return agent.env(context); } };
-  await plane.reconcile([{ ...pets[0]!, agent: adapter, volumes: [{ name: "server", path: folder, access: "read" }, { name: "missing", path: `${folder}/missing`, access: "write" }] }]);
+  await plane.reconcile({ wanted: [{ ...pets[0]!, agent: adapter, volumes: [{ name: "server", path: folder, access: "read" }, { name: "missing", path: `${folder}/missing`, access: "write" }] }], deleted: [] });
   expect(contexts[0]!.additionalDirectories).toEqual(["/volumes/server", "/volumes/missing"]);
   expect(runtime.specs[0]!.mounts).toContainEqual({ type: "bind", source: folder, target: "/volumes/server", readOnly: true });
   expect(JSON.stringify(contexts[0]!.additionalDirectories)).not.toContain(folder);
@@ -857,12 +880,12 @@ test("a pet's instruction link moves into its working directory once, and the pe
   // Told once its VM is started, not before: a session the new VM replaces would take the notice with it.
   plane.instructionsMoved = (...args) => { moved.push([...args, runtime.calls.some(call => call.startsWith("run "))]); };
   const configured = [{ ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" } }];
-  await plane.reconcile(configured);
+  await plane.reconcile({ wanted: configured, deleted: [] });
   expect(moved).toEqual([["work", "sibling", "work/CLAUDE.md", [".claude/CLAUDE.md"], true]]);
   expect(logged).toEqual(["info bot work/sibling: instructions now linked at ~/work/CLAUDE.md; retired ~/.claude/CLAUDE.md"]);
   expect(readlinkSync(join(home, "work/CLAUDE.md"))).toBe("../.household/AGENTS.md");
   expect(existsSync(join(home, ".claude/CLAUDE.md"))).toBe(false);
-  await plane.reconcile(configured);
+  await plane.reconcile({ wanted: configured, deleted: [] });
   expect(moved).toHaveLength(1);
 });
 
@@ -879,7 +902,7 @@ test("a log that cannot be written stops no VM and hides no instruction move", a
   const folder = join(await realpath(tempDir()), "gone");
   await mkdir(folder); await rm(folder, { recursive: true }); // a volume whose folder is not there: logged, left out
   const pet = { ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" }, volumes: [{ name: "gone", path: folder, access: "read" as const }] };
-  expect((await plane.reconcile([pet])).started).toHaveLength(1);
+  expect((await plane.reconcile({ wanted: [pet], deleted: [] })).started).toHaveLength(1);
   expect(runtime.specs).toHaveLength(1);
   expect(moved).toEqual(["work/CLAUDE.md"]);
 });

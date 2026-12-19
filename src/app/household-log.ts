@@ -1,3 +1,4 @@
+import type { Subject } from "../core/egress";
 import { formatCursor, parseCursor } from "../core/log-cursor";
 import { describeAgent, escapeControls, EVENT_LOG_ROTATION, repeats, type HouseholdEvent } from "../infra/event-log";
 import { readBackward, readForward, type FileLine } from "../infra/log-files";
@@ -65,6 +66,14 @@ const EXPECTED_MISSES = [{ status: 404, method: "GET", target: /^api\.anthropic\
 const expectedMiss = (event: { status: number; method: string; target: string }) =>
   EXPECTED_MISSES.some((miss) => miss.status === event.status && miss.method === event.method && miss.target.test(event.target));
 
+/**
+ * The house of a logged subject. A line written before agent subjects (`scout` and `household` kinds) names its
+ * house as `name`, as a house's own does: events.jsonl keeps them.
+ */
+function houseOf(subject: Subject): string {
+  return "house" in subject ? subject.house : (subject as { name: string }).name;
+}
+
 /** An event as a log line; undefined for a record that is no event. */
 export function logLine(event: HouseholdEvent): LogEvent | undefined {
   if (event.type === "daemon") {
@@ -77,7 +86,7 @@ export function logLine(event: HouseholdEvent): LogEvent | undefined {
     return { at: event.ts, kind: "agent", level: failed ? "warn" : "info", house: event.house, pet: event.pet, text: escapeControls(describeAgent(event.event)) };
   }
   if (event.type === "proxy") {
-    const whose = { ...(event.subject ? { house: event.subject.name } : {}), ...(event.pet ? { pet: event.pet } : {}) };
+    const whose = { ...(event.subject ? { house: houseOf(event.subject) } : {}), ...(event.pet ? { pet: event.pet } : {}) };
     const why = event.reason ? ` — ${event.reason}` : "";
     if (event.kind === "request") {
       // The gateway's own 426 to a WebSocket tells the client to use HTTPS, which it then does: no problem. A host's

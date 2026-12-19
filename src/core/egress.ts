@@ -1,10 +1,14 @@
 import { covers, entryReach, formatEndpoint, isIpLiteral, pinnedReach, reachOf, sameEndpoint, within, type AllowEntry, type Endpoint, type NetworkPolicy, type Reach } from "./network-policy";
 import { isLocalName, isPublicAddress } from "./private-address";
+import type { AgentRole } from "./agent-profile";
 
-/** Who owns a source subnet. Only houses exist now; scouts will add a kind. */
-export type Subject = { kind: "house"; name: string } | { kind: "scout"; name: string; pet: string }
-  /** A throwaway VM of Household's own (a Claude sign-in's): no house, no bot, its own narrow allowlist. */
-  | { kind: "household"; name: string; pet: string };
+/**
+ * Whose rule the gateway judges a caller by: a house's (its bots and sideworkers follow their workspace's policy), or
+ * one agent's own (`AgentProfile.network: "own"`): a scout run's, or a throwaway VM's of Household's own (`utility`: a
+ * Claude sign-in's, no house and no bot, under the name Household keeps for them). The role keeps the two apart.
+ */
+export type Subject = { kind: "house"; name: string } | AgentSubject;
+export type AgentSubject = { kind: "agent"; house: string; pet: string; role: AgentRole };
 
 /** Who is calling: a pet of a house. */
 export interface PetIdentity {
@@ -86,13 +90,22 @@ export type Decision =
   | { verdict: "allow"; subject: Subject; intercept: boolean; reach: Reach }
   | { verdict: "deny"; subject?: Subject; reason: string };
 
+/** How the log names an agent subject, by its role: a utility as Household's own, as it always has. */
+const AGENT_SUBJECT_WORD: { readonly [R in AgentRole]: string } = { bot: "bot", sideworker: "sideworker", scout: "scout", utility: "household" };
+
+/** A subject as the log and the gateway's refusals name it: `house 'work'`, `scout 'work'`, `household 'household-auth'`. */
 export function describeSubject(subject: Subject): string {
-  return `${subject.kind} '${subject.name}'`;
+  return subject.kind === "house" ? `house '${subject.name}'` : `${AGENT_SUBJECT_WORD[subject.role]} '${subject.house}'`;
 }
 
-/** The rule of the calling pet's house. */
+/** The house a subject's callers come from (a utility's: the name Household keeps for its own VMs). */
+export function subjectHouse(subject: Subject): string {
+  return subject.kind === "house" ? subject.name : subject.house;
+}
+
+/** The rule of the calling agent: its own, when it has one (a scout run, a utility); else its house's. */
 export function ruleOf(rules: SubjectRule[], pet: PetIdentity): SubjectRule | undefined {
-  return rules.find(({ subject }) => (subject.kind === "scout" || subject.kind === "household") && subject.name === pet.house && subject.pet === pet.pet)
+  return rules.find(({ subject }) => subject.kind === "agent" && subject.house === pet.house && subject.pet === pet.pet)
     ?? rules.find(({ subject }) => subject.kind === "house" && subject.name === pet.house);
 }
 

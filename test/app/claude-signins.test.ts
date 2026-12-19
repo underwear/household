@@ -121,7 +121,7 @@ test("a sign-in without a token yet still places its bots, with an empty secret 
 test("Household's own sign-in VM is a subject of its own: its narrow allowlist, never a workspace's", () => {
   const rules = [
     { subject: { kind: "house" as const, name: "household-auth" }, policy: { kind: "allowlist" as const, allow: [{ host: "example.com", port: 443 }] }, intercept: [] },
-    { subject: { kind: "household" as const, name: "household-auth", pet: "u-1" }, policy: { kind: "allowlist" as const, allow: [{ host: "platform.claude.com", port: 443 }] }, intercept: [] },
+    { subject: { kind: "agent" as const, house: "household-auth", pet: "u-1", role: "utility" as const }, policy: { kind: "allowlist" as const, allow: [{ host: "platform.claude.com", port: 443 }] }, intercept: [] },
   ];
   expect(decide(rules, { house: "household-auth", pet: "u-1" }, { host: "platform.claude.com", port: 443 })).toMatchObject({ verdict: "allow", intercept: false });
   expect(decide(rules, { house: "household-auth", pet: "u-1" }, { host: "example.com", port: 443 })).toMatchObject({ verdict: "deny" });

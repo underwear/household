@@ -63,7 +63,7 @@ test("only a bot's policy denies fold: unknown callers, revocations, gateway fau
     deny({ policy: undefined, pet: undefined, subject: undefined, reason: "10.0.0.9 is not a known pet" }),
     deny({ policy: undefined, reason: "the caller's capability was revoked" }),
     deny({ policy: undefined, reason: "credential interception is not available on this gateway" }),
-    deny({ subject: { kind: "scout", name: "run-1", pet: "owl" }, target: "[scout network activity]", reason: undefined }),
+    deny({ subject: { kind: "agent", house: "run-1", pet: "owl", role: "scout" }, target: "[scout network activity]", reason: undefined }),
   ];
   for (const entry of each) for (let i = 0; i < 3; i++) folding.log(entry);
   expect(written).toHaveLength(12);
