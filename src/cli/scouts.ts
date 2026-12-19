@@ -3,6 +3,7 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import type { PetLogView } from "../app/pet-logs";
 import { api, follow, lineCount, textFrom } from "./commands";
+import { noSuchForm, UsageError } from "./usage";
 
 /*
  * Features, capabilities and scouts: what the admin's Scouts pages do, through the daemon's own API (the control
@@ -166,13 +167,13 @@ function network(text: string | undefined): { any: boolean; allow: string[] } | 
   if (text === undefined) return undefined;
   if (text.trim() === "any") return { any: true, allow: [] };
   const allow = list(text)!;
-  if (allow.length === 0) throw new HouseholdError("--network: any, or the hosts it may reach (h1,h2)");
+  if (allow.length === 0) throw new UsageError("--network: any, or the hosts it may reach (h1,h2)");
   return { any: false, allow };
 }
 
 function number(flag: string, text: string): number {
   const value = Number(text);
-  if (!text.trim() || !Number.isFinite(value)) throw new HouseholdError(`${flag} takes a number`);
+  if (!text.trim() || !Number.isFinite(value)) throw new UsageError(`${flag} takes a number`);
   return value;
 }
 
@@ -201,7 +202,7 @@ function agentOf(values: ScoutValues, current: ScoutAgent | undefined): ScoutAge
     if (value === "") delete merged[field];
     else merged[field] = value;
   }
-  if (!merged.agent || !merged.key) throw new HouseholdError("a harness needs --harness and --key (the key it runs on)");
+  if (!merged.agent || !merged.key) throw new UsageError("a harness needs --harness and --key (the key it runs on)");
   return Object.fromEntries(Object.entries(merged).filter(([, value]) => value !== undefined)) as unknown as ScoutAgent;
 }
 
@@ -227,19 +228,7 @@ function out(values: ScoutValues, data: unknown, human: () => void): true {
   return true;
 }
 
-function usage(text: string, problem?: string): never {
-  throw new HouseholdError(`${problem ? `${problem}\n` : ""}usage:\n${text}`);
-}
-
-/** The usage of a command group (`house scout --help`); undefined for the others. */
-export function groupUsage(command: string | undefined): string | undefined {
-  if (command === "features") return `usage:\n${FEATURES_USAGE}`;
-  if (command === "capability" || command === "capabilities") return `usage:\n${CAPABILITY_USAGE}`;
-  if (command === "scout" || command === "scouts") return `usage:\n${SCOUT_USAGE}`;
-  return undefined;
-}
-
-/** Runs one of these commands; false when `command` is none of them. */
+/** Runs one of these commands; false when `command` is none of them, or is one of them alone (its usage is shown). */
 export async function runScouts(paths: Paths, command: string | undefined, args: string[], values: ScoutValues): Promise<boolean> {
   if (command === "features") return features(paths, args, values);
   if (command === "capability" || command === "capabilities") return capability(paths, args, values);
@@ -249,13 +238,13 @@ export async function runScouts(paths: Paths, command: string | undefined, args:
 
 async function features(paths: Paths, args: string[], values: ScoutValues): Promise<boolean> {
   const [name, ...changes] = args;
-  if (!name) usage(FEATURES_USAGE);
+  if (!name) return false;
   const view = await api<{ features: Record<string, boolean>; preview: unknown }>(paths, "GET", house(name));
   if (changes.length === 0) return out(values, view.features, () => Object.entries(view.features).forEach(([feature, on]) => console.log(`${feature.padEnd(12)} ${on ? "on" : "off"}`)));
   const wanted = { ...view.features };
   for (const change of changes) {
     const [feature, state] = change.split("=");
-    if (!feature || !(feature in wanted) || (state !== "on" && state !== "off")) usage(FEATURES_USAGE, `not a feature change: '${change}' (${Object.keys(wanted).join(", ")}=on|off)`);
+    if (!feature || !(feature in wanted) || (state !== "on" && state !== "off")) throw new UsageError(`a feature change is <feature>=on|off, the features: ${Object.keys(wanted).join(", ")}`);
     wanted[feature] = state === "on";
   }
   await api(paths, "PUT", `${house(name)}/features`, { features: wanted, preview: view.preview });
@@ -264,7 +253,8 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
 
 async function capability(paths: Paths, args: string[], values: ScoutValues): Promise<boolean> {
   const [verb, h, name, ...rest] = args;
-  if (!verb || !h) usage(CAPABILITY_USAGE);
+  if (!verb) return false;
+  if (!h) throw noSuchForm("capability", args, CAPABILITY_USAGE);
   const at = (capability: string) => `${house(h)}/capabilities/${enc(capability)}`;
   const say = (text: string) => console.log(text);
 
@@ -321,8 +311,9 @@ async function capability(paths: Paths, args: string[], values: ScoutValues): Pr
       await api(paths, "DELETE", `${path}/${enc(secret)}`);
       return out(values, { ok: true }, () => say(`key ${secret} removed from capability '${capabilityName}' (its secret is deleted)`));
     }
-    if (values.via !== "gateway" && values.via !== "vm") usage(CAPABILITY_USAGE, "--via gateway|vm");
-    if (!values.host || !values.env) usage(CAPABILITY_USAGE, "a key needs --host and --env");
+    if (values.via !== "gateway" && values.via !== "vm") throw new UsageError("--via gateway|vm");
+    if (!values.host || !values.env) throw new UsageError("a key needs --host and --env");
+    if (values.value !== undefined && !values.value.trim()) throw new UsageError("--value is empty: give the key's value, or leave --value out to give it on stdin");
     const value = (values.value ?? (await textFrom(undefined))).trim();
     if (!value) throw new HouseholdError("no value given (--value, or on stdin); nothing saved");
     await api(paths, "POST", path, { secret, value, hosts: list(values.host), via: values.via, env: values.env, ...(values.header ? { header: values.header } : {}) });
@@ -345,7 +336,7 @@ async function capability(paths: Paths, args: string[], values: ScoutValues): Pr
     else await api(paths, "DELETE", at, { path, revision: current!.revision });
     return out(values, { ok: true }, () => say(`skill file ${path} of capability '${capabilityName}' ${action === "put" ? "saved" : "deleted"}`));
   }
-  if (!name) usage(CAPABILITY_USAGE, `unknown command or missing arguments: house capability ${args.join(" ")}`);
+  if (!name) throw noSuchForm("capability", args, CAPABILITY_USAGE);
 
   if (verb === "show" && rest.length === 0) {
     const view = await api<{ capability: CapabilityView; history: RevisionView[]; drafts: DraftView[] }>(paths, "GET", at(name));
@@ -396,7 +387,7 @@ async function capability(paths: Paths, args: string[], values: ScoutValues): Pr
   }
   if (verb === "restore" && rest.length === 1) {
     const rev = Number(rest[0]!.replace(/^r/, ""));
-    if (!Number.isInteger(rev) || rev < 1) usage(CAPABILITY_USAGE, "restore takes a revision number");
+    if (!Number.isInteger(rev) || rev < 1) throw new UsageError("restore takes a revision number");
     const saved = await api(paths, "POST", `${at(name)}/restore`, { rev });
     return out(values, saved, () => say(`capability '${name}' restored to r${rev} (as a new revision)`));
   }
@@ -411,12 +402,13 @@ async function capability(paths: Paths, args: string[], values: ScoutValues): Pr
       for (const entry of entries) say(entry.kind === "directory" ? `${entry.path}/` : `${entry.path}  ${entry.size} B`);
     });
   }
-  usage(CAPABILITY_USAGE, `unknown command or missing arguments: house capability ${args.join(" ")}`);
+  throw noSuchForm("capability", args, CAPABILITY_USAGE);
 }
 
 async function scout(paths: Paths, args: string[], values: ScoutValues): Promise<boolean> {
   const [verb, h, name, ...rest] = args;
-  if (!verb || !h) usage(SCOUT_USAGE);
+  if (!verb) return false;
+  if (!h) throw noSuchForm("scout", args, SCOUT_USAGE);
   const at = (scoutName: string) => `${house(h)}/scouts/${enc(scoutName)}`;
   const run = (id: string) => `${house(h)}/scout-runs/${enc(id)}`;
   const say = (text: string) => console.log(text);
@@ -445,7 +437,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       changed.limits = true;
     }
     const nextAgent = agentOf(values, agent ?? undefined);
-    if (nextAgent === null) usage(SCOUT_USAGE, "the workspace's scouts need a harness: --harness <a> --key <k>");
+    if (nextAgent === null) throw new UsageError("the workspace's scouts need a harness: --harness <a> --key <k>");
     let shownAgent = agent;
     if (nextAgent) {
       shownAgent = await api<ScoutAgent>(paths, "PUT", `${house(h)}/scout-agent`, nextAgent);
@@ -516,12 +508,12 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     }
     if (action === "apply") {
       const routine = list(values.routine);
-      if (values["keep-keys"] && values["drop-keys"]) usage(SCOUT_USAGE, "--keep-keys or --drop-keys, not both");
+      if (values["keep-keys"] && values["drop-keys"]) throw new UsageError("--keep-keys or --drop-keys, not both");
       const keys = values["keep-keys"] ? "keep" : values["drop-keys"] ? "drop" : undefined;
       // A choice is made on what `draft show` showed: its fingerprint comes along (--reviewed), and the daemon refuses the
       // apply when what it rests on moved since. Without choices, what is applied is what is read and printed here.
       const show = `house scout draft show ${houseName} ${id}`;
-      if ((routine?.length || keys || values.force) && !values.reviewed) usage(SCOUT_USAGE, `--routine, --keep-keys, --drop-keys and --force are decisions on what you reviewed: run ${show} first, then pass its fingerprint with --reviewed <fingerprint>`);
+      if ((routine?.length || keys || values.force) && !values.reviewed) throw new UsageError("--routine, --keep-keys, --drop-keys and --force are decisions on what you reviewed: run `house scout draft show <workspace> <id>` first, then pass its fingerprint with --reviewed <fingerprint>");
       let reviewed = values.reviewed;
       if (!reviewed) {
         const d = await api<ScoutDraftView>(paths, "GET", path);
@@ -548,13 +540,13 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
   // house instructions set <house> <name> [<file>]: reads as verb "instructions", h "set".
   if (verb === "instructions" && h === "set" && name && rest.length <= 2) {
     const [houseName, scoutName, file] = [name, rest[0], rest[1]];
-    if (!scoutName) usage(SCOUT_USAGE);
+    if (!scoutName) throw noSuchForm("scout", args, SCOUT_USAGE);
     const path = `${house(houseName)}/scouts/${enc(scoutName)}/instructions`;
     const { revision } = await api<{ revision: string }>(paths, "GET", path);
     await api(paths, "PUT", path, { content: await textFrom(file), revision });
     return out(values, { ok: true }, () => say(`instructions of scout '${scoutName}' saved; runs under way keep the ones they started with`));
   }
-  if (!name) usage(SCOUT_USAGE, `unknown command or missing arguments: house scout ${args.join(" ")}`);
+  if (!name) throw noSuchForm("scout", args, SCOUT_USAGE);
 
   if (verb === "show" && rest.length === 0) {
     const view = await api<{ scout: ScoutView; runs: RunView[]; defaults: { agent: ScoutAgent | null; limits: Limits } }>(paths, "GET", at(name));
@@ -594,12 +586,12 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     if (agent !== undefined) fields.agent = agent;
     if (resources !== undefined) fields.resources = resources;
     if (verb === "add") {
-      if (!values.description) usage(SCOUT_USAGE, "a scout needs --description: when a bot should call it");
+      if (!values.description) throw new UsageError("a scout needs --description: when a bot should call it");
       const body = Object.fromEntries(Object.entries({ name, ...fields }).filter(([, value]) => value !== null));
       const saved = await api(paths, "POST", `${house(h)}/scouts`, body);
       return out(values, saved, () => say(`scout '${name}' added to workspace '${h}'; bots see it with their next message`));
     }
-    if (Object.keys(fields).length === 0) usage(SCOUT_USAGE, "nothing to change");
+    if (Object.keys(fields).length === 0) throw new UsageError("nothing to change");
     const saved = await api(paths, "PATCH", at(name), fields);
     return out(values, saved, () => say(`scout '${name}' changed; runs under way keep what they started with`));
   }
@@ -619,7 +611,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
   }
   if (verb === "run" && rest.length === 0) {
     const task = values.task ?? (await textFrom(undefined));
-    if (!task.trim()) usage(SCOUT_USAGE, "a run needs a task: --task, or on stdin");
+    if (!task.trim()) throw new UsageError("a run needs a task: --task, or on stdin");
     const started = await api<{ id: string; status: string }>(paths, "POST", `${at(name)}/runs`, { task, ...(values.pet ? { pet: values.pet } : {}), ...(values.place ? { place: values.place } : {}), ...(values.placement ? { placement: values.placement } : {}) });
     if (!values.json) {
       say(`scout '${name}' started: run ${started.id}`);
@@ -659,9 +651,10 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       process.stdout.write(view.text);
       return view;
     };
+    const lines = lineCount(values.lines, 100); // a wrong -n is said before anything is asked
     let first: PetLogView;
     try {
-      first = await read(`lines=${lineCount(values.lines, 100)}`);
+      first = await read(`lines=${lines}`);
     } catch (error) {
       // Its VM is gone: what the daemon kept of a failed setup is all there is.
       const r = await api<RunDetail>(paths, "GET", run(name)).catch(() => undefined);
@@ -694,7 +687,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     await api(paths, "DELETE", run(name));
     return out(values, { ok: true }, () => say(`run ${name} stopped; its VM is deleted`));
   }
-  usage(SCOUT_USAGE, `unknown command or missing arguments: house scout ${args.join(" ")}`);
+  throw noSuchForm("scout", args, SCOUT_USAGE);
 }
 
 /** What a plain `draft apply` applies, printed before it does: the network (new hosts marked), every key, what changed since. */

@@ -13,6 +13,7 @@ import { storageRows, type MetricSample } from "../core/metrics";
 import { petResources } from "../core/resources";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
+import { UsageError } from "./usage";
 
 /*
  * The commands that do what the web UI does, through the daemon's own API (the control socket's `/api`): the same
@@ -117,7 +118,7 @@ export async function textFrom(file: string | undefined): Promise<string> {
 
 export function lineCount(given: string | undefined, fallback: number): number {
   if (given === undefined) return fallback;
-  if (!/^\d+$/.test(given)) throw new HouseholdError("-n takes a number of lines");
+  if (!/^\d+$/.test(given)) throw new UsageError("-n takes a number of lines");
   return Number(given);
 }
 
@@ -177,7 +178,7 @@ async function showPet(paths: Paths, house: string, name: string): Promise<void>
 const PHASES = { setup: "setup", "on-start": "onStart" } as const;
 function phaseOf(given: string | undefined): "setup" | "onStart" {
   const phase = PHASES[given as keyof typeof PHASES];
-  if (!phase) throw new HouseholdError("which script: setup or on-start");
+  if (!phase) throw new UsageError("which script: setup or on-start");
   return phase;
 }
 
@@ -213,7 +214,7 @@ async function memoryEntry(paths: Paths, house: string, pet: string, key: string
 
 async function showLog(paths: Paths, values: MoreValues): Promise<void> {
   const kinds = values.kind?.split(",").map((kind) => (kind.trim() === "harness" ? "agent" : kind.trim())).filter(Boolean);
-  if (kinds?.some((kind) => !LOG_KINDS.includes(kind as LogKind))) throw new HouseholdError(`--kind: ${LOG_KINDS.join(", ")}`);
+  if (kinds?.some((kind) => !LOG_KINDS.includes(kind as LogKind))) throw new UsageError(`--kind: ${LOG_KINDS.join(", ")}`);
   const filter: LogFilter = { house: values.house, pet: values.pet, kinds: kinds as LogKind[] | undefined, problems: values.problems, query: values.grep };
   const print = (page: LogPage) => {
     if (page.skipped) console.log(`… ${page.skipped} more lines left out`);
@@ -228,7 +229,7 @@ async function showLog(paths: Paths, values: MoreValues): Promise<void> {
 
 async function showPetLog(paths: Paths, house: string, pet: string, values: MoreValues): Promise<void> {
   const source = values.source === "on-start" ? "onStart" : (values.source ?? "setup");
-  if (!isPetLogSource(source)) throw new HouseholdError("--source: setup, on-start, docker or kernel");
+  if (!isPetLogSource(source)) throw new UsageError("--source: setup, on-start, docker or kernel");
   // The text as read, byte for byte: a follow-up read can go on in the middle of a line.
   const read = async (query: string) => {
     const view = await api<PetLogView>(paths, "GET", `${petPath(house, pet)}/logs?source=${source}&${query}`);
@@ -295,7 +296,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   if (command === "channel" && a === "set" && args.length === 3) {
     const pets = values.pets?.split(",").map((pet) => pet.trim()).filter(Boolean);
     const forward = values["forward-general"];
-    if (forward !== undefined && forward !== "on" && forward !== "off") throw new HouseholdError("--forward-general takes on or off");
+    if (forward !== undefined && forward !== "on" && forward !== "off") throw new UsageError("--forward-general takes on or off");
     const fields = { pets, default: values.default, name: values.name, note: values.note, token: values.token, appToken: values["app-token"], forwardGeneral: forward === undefined ? undefined : forward === "on" };
     await api(paths, "PATCH", `${housePath(b!)}/channels/${enc(c!)}`, Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)));
     say(`workspace '${b}': channel of chat ${c} changed`);
@@ -381,7 +382,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   }
   if (verb === "tasks" && rest.length === 0) return showTasks(paths, house, pet).then(() => true);
   if (verb === "tasks" && sub === "add" && subRest.length === 0) {
-    if (!values.name || (!values.at && !values.cron)) throw new HouseholdError("a task needs --name and --at or --cron");
+    if (!values.name || (!values.at && !values.cron)) throw new UsageError("a task needs --name and --at or --cron");
     const job = await api<CronJob>(paths, "POST", `${subAt}/crons`, { name: values.name, body: values.text ?? (await textFrom(undefined)), ...(values.at ? { at: values.at } : {}), ...(values.cron ? { cron: values.cron } : {}) });
     say(`task ${job.id} scheduled: ${job.cron ? `cron ${job.cron}` : `at ${job.localAt ?? job.at}`}`);
     return true;

@@ -6,6 +6,7 @@ import { describeFiles, nestingIn, VOLUME_ACCESS, type VolumeAccess } from "../c
 import type { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
+import { UsageError } from "./usage";
 import { ensureFolder, inspectFolder, protectedFolders, type FolderInfo } from "../infra/volume-folders";
 import type { ApiAnswer, ApiCall } from "../app/daemon";
 import { standaloneMsbIsolation } from "../app/runtime-services";
@@ -38,7 +39,7 @@ async function call<T>(paths: Paths, method: ApiCall["method"], path: string, bo
 
 const accessOf = (text: string | undefined): VolumeAccess | undefined => {
   if (text === undefined) return undefined;
-  if (!VOLUME_ACCESS.includes(text as VolumeAccess)) throw new HouseholdError("--access read|write");
+  if (!VOLUME_ACCESS.includes(text as VolumeAccess)) throw new UsageError("--access read|write");
   return text as VolumeAccess;
 };
 const botsOf = (text: string | undefined) => text === undefined ? undefined : text.split(",").map((bot) => bot.trim()).filter(Boolean);
@@ -68,7 +69,7 @@ export async function runVolumes(paths: Paths, config: ConfigStore, notify: () =
     return true;
   }
   if (verb === "add" && args.length === 3) {
-    if (!values.path) throw new HouseholdError(`--path is required\n${VOLUME_USAGE}`);
+    if (!values.path) throw new UsageError("--path is required");
     const folder = await inspectFolder(values.path, protectedFolders(paths), (share) => standaloneMsbIsolation(paths).check([share]));
     const fields = { path: folder.path, access: accessOf(values.access) ?? "read", bots: botsOf(values.pets) ?? [], ...(values.note ? { note: values.note } : {}) };
     const nested = nestingIn((await config.load()).houses, house!, name!, folder.path, fields.access);

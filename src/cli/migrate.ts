@@ -9,6 +9,7 @@ import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { SqliteStore } from "../infra/sqlite-store";
+import { noSuchForm } from "./usage";
 
 export const MIGRATE_USAGE = `  house migrate                  where the config and the database stand against this Household, and what is to run
                                  (the daemon runs it when it starts, after copying both aside)
@@ -71,5 +72,5 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     console.log("a backup from before an update needs the Household it was taken with: check out that version before you start");
     return true;
   }
-  throw new HouseholdError(`unknown command or missing arguments: house migrate ${args.join(" ")}\nusage:\n${MIGRATE_USAGE}`);
+  throw noSuchForm("migrate", args, MIGRATE_USAGE);
 }
