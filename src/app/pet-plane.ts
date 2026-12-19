@@ -27,7 +27,7 @@ const LABEL = { owner: "household.owner", house: "household.house", pet: "househ
 const placementLabel = (placed: PlacedPet, launch: string) => ({ [LABEL.placement]: `${placementOf(profileOf(placed))}@${launch}` });
 /** A VM spec's placement label, written wherever its launch label is. */
 const placementOfVm = (vm: { spec: { labels?: Record<string, string> } }) => vm.spec.labels?.[LABEL.placement] === undefined ? {} : { [LABEL.placement]: vm.spec.labels[LABEL.placement]! };
-/** Labels Household's own throwaway VMs (`runUtility`), by instance: never `LABEL.owner`, whose strays reconcile removes. */
+/** Labels Household's own throwaway VMs (`runUtility`), by instance: never `LABEL.owner`, whose strays a reload deletes (`inventory`). */
 const UTILITY_LABEL = "household.utility";
 /** Runtime states of a pet that lives: a paused one (an export reading its home) is not recreated. */
 const ALIVE = new Set(["running", "paused"]);
@@ -203,19 +203,38 @@ export class PetPlane {
   onRelaunch(callback: (house: string, pet: string, why: Relaunch) => void) { this.relaunching = callback; }
 
   /**
-   * Starts what is missing without waiting for it (see `awaitReady`); `onStopped` hears of each running VM it
-   * stops or replaces. Resolves to the started pets and the removed VMs.
+   * The VMs of this instance's pets as the runtime lists them now (and as the resources count them from now on): the
+   * one read a reload plans its deletions by and hands to `reconcile`, so both see the same VMs.
    */
-  async reconcile(pets: PlacedPet[], onStopped: (pet: { house: string; pet: string }) => Promise<void> = async () => {}) {
-    await this.progress.run("reading VM inventory", () => this.refreshResources());
-    try { return await this.reconcileVms(pets, onStopped); }
+  async inventory(): Promise<readonly ContainerInfo[]> {
+    await this.refreshResources();
+    return [...this.resident];
+  }
+
+  /**
+   * Places `wanted` and removes the VMs `deleted` names (`petContainer`), with their Docker disks; their homes stay.
+   * Only those: a VM of this instance that is neither is left as it is, and one of another Household is never removed.
+   * A name both wanted and deleted is refused before anything changes. It goes by `inventory`, the VMs `inventory()`
+   * listed just before in the same job (it lists them itself when not given), and by no other read of them. Starts what
+   * is missing without waiting for it (see `awaitReady`); `onStopped` hears of each running VM it stops or replaces.
+   * Resolves to the started pets and the removed VMs.
+   */
+  async reconcile(plan: { wanted: PlacedPet[]; deleted: readonly string[]; inventory?: readonly ContainerInfo[] }, onStopped: (pet: { house: string; pet: string }) => Promise<void> = async () => {}) {
+    const wanted = new Set(plan.wanted.map(({ house, pet }) => petContainer(house, pet)));
+    const both = [...new Set(plan.deleted)].filter((name) => wanted.has(name));
+    if (both.length > 0) throw new Error(`bot runtime ${both.join(", ")} is both wanted and to be deleted; refusing to change anything`);
+    const inventory = plan.inventory ?? await this.progress.run("reading VM inventory", () => this.inventory());
+    try { return await this.reconcileVms(plan.wanted, new Set(plan.deleted), inventory, onStopped); }
     finally { await this.progress.run("refreshing VM inventory", () => this.refreshResources()); }
   }
+
   private async reconcileVms(
     pets: PlacedPet[],
-    onStopped: (pet: { house: string; pet: string }) => Promise<void> = async () => {},
+    deleted: ReadonlySet<string>,
+    inventory: readonly ContainerInfo[],
+    onStopped: (pet: { house: string; pet: string }) => Promise<void>,
   ): Promise<{ started: PlacedPet[]; removed: string[] }> {
-    const existing = new Map((await this.progress.run("reading VM configuration", () => this.runtime.listContainers(this.mine))).map((info) => [info.name, info]));
+    const existing = new Map(inventory.map((info) => [info.name, info]));
     const wanted = new Set(pets.map(({ house, pet }) => petContainer(house, pet)));
     for (const name of wanted) {
       const present = existing.get(name) ?? await this.progress.run("checking VM ownership", () => this.runtime.container(name), pets.find(pet => petContainer(pet.house, pet.pet) === name));
@@ -223,7 +242,7 @@ export class PetPlane {
     }
     const removed: string[] = [];
     for (const [name, info] of existing) {
-      if (wanted.has(name)) continue;
+      if (!deleted.has(name)) continue;
       const house = info.labels[LABEL.house], pet = info.labels[LABEL.pet];
       const subject = house && pet ? { house, pet } : undefined;
       if (house && pet) await this.progress.run("closing bot services", () => this.beforeStop(house, pet), subject);
@@ -405,7 +424,7 @@ export class PetPlane {
 
   /**
    * A throwaway VM of `agent`'s image for Household's own work (a Claude sign-in or its renewal): it reaches the
-   * gateway as `identity` (a `household` subject the caller registered), its entrypoint is told `env`, and it is no
+   * gateway as `identity` (a `utility` agent subject the caller registered), its entrypoint is told `env`, and it is no
    * pet: no home, no CA (nothing it calls is intercepted), no Docker; `close` removes it. Leftovers of a crash go
    * with `removeUtilities`.
    */

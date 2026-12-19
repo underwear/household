@@ -35,6 +35,17 @@ test("each kind of event reads as a line: where from, how bad, whose, what; cont
   expect(formatLogLine(logLine(deny as never)!)).toContain("network  work/owl            WARN  deny evil.example:443");
 });
 
+test("a network line of an agent with a rule of its own is its house's, and so is one written before agent subjects", () => {
+  const scout = { ...deny, subject: { kind: "agent", house: "work", pet: "sc-1", role: "scout" }, pet: "sc-1", target: "[scout network activity]", reason: undefined };
+  const utility = { ...deny, subject: { kind: "agent", house: "household-auth", pet: "u-1", role: "utility" }, pet: "u-1" };
+  expect(logLine(scout as never)).toMatchObject({ kind: "network", house: "work", pet: "sc-1", text: "deny [scout network activity]" });
+  expect(logLine(utility as never)).toMatchObject({ house: "household-auth", pet: "u-1" });
+  // events.jsonl keeps lines of the kinds before: `scout` and `household`, their house as `name`.
+  expect(logLine({ ...scout, subject: { kind: "scout", name: "work", pet: "sc-1" } } as never)).toMatchObject({ house: "work", pet: "sc-1" });
+  expect(logLine({ ...utility, subject: { kind: "household", name: "household-auth", pet: "u-1" } } as never)).toMatchObject({ house: "household-auth", pet: "u-1" });
+  expect(readLog(logFile(scout, { ...scout, subject: { kind: "scout", name: "work", pet: "sc-1" } }), { limit: 10, filter: { house: "work" } }).lines).toHaveLength(2);
+});
+
 test("the log reads its last lines that fit, then only what was appended since its cursor", () => {
   const path = logFile(daemon("house work created"), agent, deny, request);
   const first = readLog(path, { limit: 2 });

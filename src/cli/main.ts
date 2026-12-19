@@ -21,6 +21,7 @@ import { callControl } from "../infra/control-socket";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
 import { MORE_USAGE, runMore } from "./commands";
+import { subjectLine } from "./status";
 import { connectCodex } from "../app/codex-login";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -263,7 +264,7 @@ async function status(paths: Paths): Promise<void> {
   if (report.web) console.log("url" in report.web ? `web UI: ${report.web.url} (sign in: house dashboard)` : `web UI off: ${report.web.off}`);
   for (const { subject, policy } of report.subjects) {
     const allow = policy.allow.map(formatEndpoint).join(", ") || "-";
-    console.log(`${subject.kind} ${subject.name}  allow: ${allow}`);
+    console.log(`${subjectLine(subject)}  allow: ${allow}`);
   }
   for (const pet of report.pets) console.log(`bot ${pet.house}/${pet.pet}  ${pet.agent}  ${pet.container}  ${pet.state}`);
 }

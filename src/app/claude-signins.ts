@@ -6,7 +6,9 @@ import {
   checkCode, credentialsFile, finishLogin, parseCredentials, parseSigninMarker, renew, SIGNIN_PREFIX, startLogin,
   type ClaudeAccount, type ClaudeCredentials, type VmExec,
 } from "../agent-adapters/claude-code-tmux/signin";
+import type { AgentSubject } from "../core/egress";
 import { HouseholdError } from "../core/errors";
+import type { SubjectSpec } from "./gateway";
 
 /*
  * Household's Claude sign-ins (`claude-signin:` keys): made by Claude Code in a throwaway VM, kept here, renewed by
@@ -18,7 +20,7 @@ import { HouseholdError } from "../core/errors";
 export const CLAUDE_AUTH_DIR = "claude-auth";
 export const claudeAuthRoot = (configFile: string) => join(dirname(configFile), CLAUDE_AUTH_DIR);
 
-/** The gateway subject Household's own sign-in VMs are (`household` kind): a name no workspace may take. */
+/** The house Household's own sign-in VMs are under, as the gateway knows them (`utilitySubject`): a name no workspace may take. */
 export const UTILITY_SUBJECT = "household-auth";
 
 /**
@@ -26,6 +28,14 @@ export const UTILITY_SUBJECT = "household-auth";
  * token endpoint, api.anthropic.com's profile), nothing else. Tunnelled, never intercepted: Household reads nothing.
  */
 export const SIGNIN_HOSTS = ["platform.claude.com", "api.anthropic.com", "claude.ai", "claude.com"].map((host) => ({ host, port: 443 }));
+
+/**
+ * Sign-in VM `pet`'s network subject: its own (`utility`), under the name Household keeps for them, reaching Claude's
+ * sign-in hosts alone; never a workspace's, nor a scout's.
+ */
+export function utilitySubject(pet: string): SubjectSpec & { subject: AgentSubject } {
+  return { subject: { kind: "agent", house: UTILITY_SUBJECT, pet, role: "utility" }, policy: { kind: "allowlist", allow: SIGNIN_HOSTS }, intercept: [] };
+}
 
 /** A VM of the claude harness's image, booted for one sign-in or renewal and removed after. */
 export interface SigninVm { exec: VmExec; close(): Promise<void> }

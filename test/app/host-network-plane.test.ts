@@ -412,3 +412,63 @@ test("the allowance meter given at reset is asked before every keyed request and
     expect(env.log()).toContain("still used up");
   } finally { await env.stop(); }
 });
+
+test("the gateway judges a bot and a sideworker by their house's rule, a scout and a sign-in VM each by its own", async () => {
+  const env = await setup();
+  const servers = [0, 1, 2].map(() => net.createServer((socket) => socket.pipe(socket)));
+  try {
+    const [house, scout, utility] = await Promise.all(servers.map(async (server) => {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      return (server.address() as net.AddressInfo).port;
+    }));
+    const only = (port: number) => ({ kind: "allowlist" as const, allow: [{ host: "localhost", port }] });
+    const specs: SubjectSpec[] = [
+      { subject: { kind: "house", name: "work" }, policy: only(house!), intercept: [] },
+      { subject: { kind: "agent", house: "work", pet: "sc-1", role: "scout" }, policy: only(scout!), intercept: [] },
+      { subject: { kind: "agent", house: "household-auth", pet: "u-1", role: "utility" }, policy: only(utility!), intercept: [] },
+    ];
+    const callers = { sibling: { house: "work", pet: "sibling" }, helper: { house: "work", pet: "helper" }, "sc-1": { house: "work", pet: "sc-1" }, "u-1": { house: "household-auth", pet: "u-1" } };
+    const tokens = Object.fromEntries(Object.entries(callers).map(([name, identity]) => [name, env.tokens.tokenFor(identity)]));
+    await env.reconcile(specs, { pets: Object.values(callers).map((identity) => ({ ...identity, credentials: [] })), secrets: {} });
+    const reached = async (name: string) => {
+      const answers = await Promise.all([house, scout, utility].map((port) => connectAnswer(env.plane.proxyPort, tokens[name]!, `localhost:${port}`)));
+      return answers.map((answer) => answer.startsWith("HTTP/1.1 200") ? "allow" : answer.startsWith("HTTP/1.1 403") ? "deny" : answer);
+    };
+    expect(await reached("sibling")).toEqual(["allow", "deny", "deny"]);
+    expect(await reached("helper")).toEqual(["allow", "deny", "deny"]);
+    expect(await reached("sc-1")).toEqual(["deny", "allow", "deny"]);
+    expect(await reached("u-1")).toEqual(["deny", "deny", "allow"]);
+    await waitFor(() => env.log().includes("scout 'work'") && env.log().includes("household 'household-auth'"));
+    expect(JSON.parse(env.log()).filter((entry: ProxyLogEntry) => entry.pet === "sc-1").map((entry: ProxyLogEntry) => entry.subject)).toContainEqual({ kind: "agent", house: "work", pet: "sc-1", role: "scout" });
+  } finally {
+    await env.stop();
+    await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+  }
+});
+
+test("a scout's grant on its own rule opens its tunnel, never a housemate's, and its expiry closes the tunnel", async () => {
+  const env = await setup();
+  const server = net.createServer((socket) => socket.pipe(socket));
+  const tunnels: Awaited<ReturnType<typeof rawTunnel>>[] = [];
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    const scout = { house: "work", pet: "sc-1" };
+    const token = env.tokens.tokenFor(scout);
+    const expiresAt = Date.now() + 500;
+    // An exact entry with no reach of its own, as in the grant tests above: the per-agent mechanism alone.
+    const own: SubjectSpec = { subject: { kind: "agent", ...scout, role: "scout" }, policy: { kind: "allowlist", allow: [] }, grants: [{ pet: "sc-1", entry: { host: "localhost", port, expiresAt } }], intercept: [] };
+    const house: SubjectSpec = { ...env.spec, policy: { kind: "allowlist", allow: [] }, intercept: [] };
+    await env.reconcile([house, own], { ...env.keys, pets: [...env.keys.pets, { ...scout, credentials: [] }] });
+    tunnels.push(await rawTunnel(env.plane.proxyPort, token, port));
+    await tunnels[0]!.echo("the scout's grant");
+    expect(await connectAnswer(env.plane.proxyPort, env.sibling, `localhost:${port}`)).toEndWith("\r\n\r\nHousehold: not allowed by the network policy\n");
+    await waitFor(() => tunnels[0]!.closed, 5000);
+    expect(Date.now()).toBeGreaterThanOrEqual(expiresAt);
+    expect(await connectAnswer(env.plane.proxyPort, token, `localhost:${port}`)).toStartWith("HTTP/1.1 403");
+  } finally {
+    for (const tunnel of tunnels) tunnel.socket.destroy();
+    await env.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

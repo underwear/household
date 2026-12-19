@@ -1,4 +1,4 @@
-import { roleOf } from "../core/agent-profile";
+import { profileOf } from "../core/agent-profile";
 import type { ChannelKinds } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
 import { systemPrompt, type PromptRole } from "../core/prompts";
@@ -13,6 +13,7 @@ import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
 import type { House, Household, Pet } from "../core/household";
 import { keyFor, type AgentKey } from "../core/keys";
+import type { AgentSubject } from "../core/egress";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import { houseSecrets, type PlacedSecret } from "../core/secrets";
 import { volumesOf, type Volume } from "../core/volumes";
@@ -212,12 +213,20 @@ export function hostKeepers(configFile: string, refresher: LoginRefresher): Read
   return new Map([[codexAppServer.name, keeper]]);
 }
 
-/** Each run has its own exact subject; the house allowlist never grants a scout access. */
-export function scoutSubjects(pets: PlacedPet[], settingUp: (house: string, pet: string) => boolean = () => false): import("./gateway").SubjectSpec[] {
-  return pets.filter(pet => roleOf(pet) === "scout").map(pet => {
+/**
+ * The pets whose traffic follows a policy of their own (`AgentProfile.network: "own"`), each with its own exact
+ * subject: the house allowlist never grants them anything. Among pets only a scout run has one; Household's own
+ * throwaway VMs (`utility`) are no pets, and the daemon gives them theirs.
+ */
+export function agentSubjects(pets: PlacedPet[], settingUp: (house: string, pet: string) => boolean = () => false): (import("./gateway").SubjectSpec & { subject: AgentSubject })[] {
+  return pets.flatMap(pet => {
+    const { network, role } = profileOf(pet);
+    if (network !== "own") return [];
     const intercept = [...pet.keyUse.wire.map(wire => wire.target), ...(pet.secrets ?? []).flatMap(secret => secret.hosts)];
-    // Its install hosts only until its install scripts have run: its agent never reaches them.
-    const setup = settingUp(pet.house, pet.pet) ? pet.scout!.setupNetwork ?? [] : [];
-    return { subject: { kind: "scout" as const, name: pet.house, pet: pet.pet }, policy: { kind: "allowlist" as const, allow: [...pet.scout!.network.allow, ...setup, ...pet.keyUse.wire.map(wire => wire.target)] }, intercept };
+    // Its own policy is its run's (without one, only its key's hosts: never its house's). Its install hosts only until
+    // its install scripts have run: its agent never reaches them.
+    const own = pet.scout?.network.allow ?? [];
+    const setup = pet.scout && settingUp(pet.house, pet.pet) ? pet.scout.setupNetwork ?? [] : [];
+    return [{ subject: { kind: "agent" as const, house: pet.house, pet: pet.pet, role }, policy: { kind: "allowlist" as const, allow: [...own, ...setup, ...pet.keyUse.wire.map(wire => wire.target)] }, intercept }];
   });
 }

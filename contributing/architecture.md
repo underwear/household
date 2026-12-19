@@ -107,6 +107,9 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   backups. A separate disk holds the VM's Docker data. Shared host folders are mounted at `/volumes/<name>`.
 - **Ownership.** VM names are `household.<house>.<pet>`, global to the machine; VMs are labelled with their
   instance, and an instance refuses to replace a VM that belongs to another.
+- **Deletion.** Reconcile removes a VM and its Docker disk only when its caller lists it as deleted; a VM neither
+  wanted nor listed is left alone. For now a reload lists whatever of its instance it no longer places
+  (`vmsToDelete` in `app/daemon.ts`).
 - **Resources.** CPU and memory per bot, checked against the machine and the workspace's budget (`core/resources.ts`).
 
 ## Harnesses: the agent adapter contract

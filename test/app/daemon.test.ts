@@ -2,7 +2,7 @@ import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { notReady, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
+import { notReady, startDaemon, vmsToDelete, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
 import { openChannels } from "../../src/app/channels";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -17,6 +17,7 @@ import type { HostNetworkPlane } from "../../src/app/host-network-plane";
 import { FakeRuntime } from "./fake-runtime";
 import { channelKey } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
+import { decide, openUntil, subjectHouse } from "../../src/core/egress";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
@@ -96,7 +97,7 @@ test("status over the socket; config edits apply on reload; stop cleans up", asy
     expect(await status(paths.socket)).toMatchObject({ state: "running", subjects: [{ subject: { kind: "house", name: "work" } }] });
     await config.createHouse("home");
     const reloaded = await callControl<StatusReport>(paths.socket, "/reload");
-    expect(reloaded!.subjects.map((s) => s.subject.name)).toEqual(["work", "home"]);
+    expect(reloaded!.subjects.map((s) => subjectHouse(s.subject))).toEqual(["work", "home"]);
 
     const callsBefore = [...runtime.calls];
     const second = { ...deps, network: network() };
@@ -107,6 +108,79 @@ test("status over the socket; config edits apply on reload; stop cleans up", asy
   }
   expect(existsSync(paths.socket)).toBe(false);
   expect(await status(paths.socket)).toBeUndefined();
+});
+
+test("a reload deletes what it no longer places: a bot gone from the config and a stray VM of this Household, never another's", async () => {
+  const { paths, config, runtime, lines, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.addPet("work", "chair", { key: "claude" });
+  const daemon = await startDaemon(deps);
+  try {
+    await waitFor(() => runtime.containers.has("household.work.sibling") && runtime.containers.has("household.work.chair"));
+    // A VM of this Household no placement knows (a crash in between), and another Household's.
+    runtime.containers.set("household.work.stray", { state: "running", labels: { "household.owner": "test", "household.house": "work", "household.pet": "stray" } });
+    runtime.disks.add("household.work.stray.docker");
+    runtime.containers.set("household.home.theirs", { state: "running", labels: { "household.owner": "you", "household.house": "home", "household.pet": "theirs" } });
+    runtime.disks.add("household.home.theirs.docker");
+    await config.removePet("work", "chair");
+    await callControl(paths.socket, "/reload");
+    expect([...runtime.containers.keys()].sort()).toEqual(["household.home.theirs", "household.work.sibling"]);
+    expect([...runtime.disks].sort()).toEqual(["household.home.theirs.docker", "household.work.sibling.docker"]);
+    expect(lines.filter((line) => line.includes("removed household.")).map((line) => line.replace(/^\S+ /, "")).sort()).toEqual([
+      "removed household.work.chair: no longer in the config (its home volume stays)",
+      "removed household.work.stray: no longer in the config (its home volume stays)",
+    ]);
+  } finally { await daemon.stop(); }
+});
+
+test("a reload reads its VMs once, before it changes any, and deletes by that read: a stray there by then goes, as ever", async () => {
+  const { paths, config, runtime, lines, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.addPet("work", "chair", { key: "claude" });
+  const daemon = await startDaemon(deps);
+  try {
+    await waitFor(() => runtime.containers.has("household.work.sibling") && runtime.containers.has("household.work.chair"));
+    // Each read of this Household's VMs before the reload changes one finds a stray that has just appeared.
+    let watching = false, acted = false;
+    const strays: string[] = [];
+    const list = runtime.listContainers.bind(runtime);
+    runtime.listContainers = async (label) => {
+      if (watching && !acted && label === "household.owner=test") {
+        const name = `household.work.stray-${strays.length + 1}`;
+        strays.push(name);
+        runtime.containers.set(name, { state: "running", labels: { "household.owner": "test", "household.house": "work", "household.pet": name.split(".")[2]! } });
+        runtime.disks.add(`${name}.docker`);
+      }
+      return list(label);
+    };
+    for (const method of ["removeContainer", "runContainer", "stopContainer", "startContainer"] as const) {
+      const original = (runtime[method] as (...args: never[]) => Promise<void>).bind(runtime);
+      (runtime as unknown as Record<string, unknown>)[method] = async (...args: never[]) => { if (watching) acted = true; return original(...args); };
+    }
+    await config.removePet("work", "chair");
+    watching = true;
+    await callControl(paths.socket, "/reload");
+    expect(strays).toHaveLength(1); // one read before the first change
+    // Every stray there before the reload changed anything is deleted, with its disk, as the bot gone from the config.
+    expect([...runtime.containers.keys()]).toEqual(["household.work.sibling"]);
+    expect([...runtime.disks]).toEqual(["household.work.sibling.docker"]);
+    expect(lines.filter((line) => line.includes("removed household.")).map((line) => line.replace(/^\S+ /, "").split(":")[0]).sort()).toEqual(["removed household.work.chair", ...strays.map((name) => `removed ${name}`)].sort());
+  } finally { await daemon.stop(); }
+});
+
+test("what a reload deletes: the agents placed before it no longer places, and this Household's VMs it does not place", () => {
+  const placed = (...names: string[]) => names.map((pet) => ({ house: "work", pet }));
+  // Today's rule: everything of this instance the reload does not place, whether placed before or a stray.
+  expect(vmsToDelete(placed("sibling", "chair"), placed("sibling"), ["household.work.sibling", "household.work.chair", "household.work.stray"])).toEqual(["household.work.chair", "household.work.stray"]);
+  // A pet placed before whose VM is gone already is listed; reconcile removes only what it finds.
+  expect(vmsToDelete(placed("sibling", "chair"), placed("sibling"), ["household.work.sibling"])).toEqual(["household.work.chair"]);
+  // Nothing it places, even when it was placed before too.
+  expect(vmsToDelete(placed("sibling"), placed("sibling", "chair"), ["household.work.sibling", "household.work.chair"])).toEqual([]);
+  expect(vmsToDelete([], [], ["household.work.stray", "household.work.stray"])).toEqual(["household.work.stray"]);
 });
 
 test("web UI: `house dashboard`'s link signs a browser in; its writes reload like the CLI's; its session survives a restart", async () => {
@@ -134,7 +208,7 @@ test("web UI: `house dashboard`'s link signs a browser in; its writes reload lik
 
     const created = await fetch(`${origin}/api/houses`, { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ name: "lab" }) });
     expect(created.status).toBe(201);
-    expect((await status(paths.socket))!.subjects.map((s) => s.subject.name)).toEqual(["work", "lab"]);
+    expect((await status(paths.socket))!.subjects.map((s) => subjectHouse(s.subject))).toEqual(["work", "lab"]);
 
     await connect(config, "lab", "telegram-lab", "5"); // with the CLI, say: the next write's reload sees it
     const allowed = await fetch(`${origin}/api/houses/lab/allow`, { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ host: "example.com" }) });
@@ -190,7 +264,7 @@ test("a broken config fails the reload and keeps the previous subjects", async (
   try {
     await Bun.write(paths.configFile, "houses:\n  work: {}\n");
     await expect(callControl(paths.socket, "/reload")).rejects.toThrow("daemon: invalid config");
-    expect((await status(paths.socket))!.subjects.map((s) => s.subject.name)).toEqual(["work"]);
+    expect((await status(paths.socket))!.subjects.map((s) => subjectHouse(s.subject))).toEqual(["work"]);
     expect(lines.some((line) => line.includes("ERROR reload failed"))).toBe(true);
   } finally {
     await daemon.stop();
@@ -264,7 +338,7 @@ test("while starting, status answers and reloads wait for the startup to finish"
   await config.createHouse("home");
   const reload = callControl<StatusReport>(paths.socket, "/reload");
   finishBuild();
-  expect((await reload)!.subjects.map((s) => s.subject.name)).toEqual(["work", "home"]);
+  expect((await reload)!.subjects.map((s) => subjectHouse(s.subject))).toEqual(["work", "home"]);
   const daemon = await starting;
   expect((await status(paths.socket))!.operations).toBeUndefined();
   await daemon.stop();
@@ -802,7 +876,7 @@ test("a bot serves one house, whatever its token", async () => {
   const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, telegramApi }) });
   try {
     expect(lines.some((line) => line.includes("ERROR workspace home, channel Telegram Bot DM (threaded): its bot is house work's, and a bot serves one house; no chat there"))).toBe(true);
-    expect((await status(paths.socket))!.subjects.map((s) => s.subject.name)).toEqual(["work", "home"]);
+    expect((await status(paths.socket))!.subjects.map((s) => subjectHouse(s.subject))).toEqual(["work", "home"]);
   } finally {
     await daemon.stop();
   }
@@ -1109,7 +1183,7 @@ test("a scout limited to its own hosts reaches its install hosts while its insta
   await config.addCapability("work", { name: "meter", description: "The meter's site", install: "", network: { any: false, allow: [{ host: "meter.example.com", port: 443 }] }, keys: [] });
   await config.putScout("work", { name: "meter", description: "Reads the meter", instructions: "", capabilities: ["browser", "meter"] }, undefined);
   // What the gateway lets the scout reach, as published.
-  const reach = () => policyOf(paths).rules.filter((rule) => rule.subject.kind === "scout").map((rule) => rule.policy.allow.map((entry) => `${entry.host}:${entry.port}`));
+  const reach = () => policyOf(paths).rules.filter((rule) => rule.subject.kind === "agent" && rule.subject.role === "scout").map((rule) => rule.policy.allow.map((entry) => `${entry.host}:${entry.port}`));
   let during: string[][] = [];
   runtime.duringSetup = (spec) => { if (spec.afterSetup) during = reach(); };
   const daemon = await startDaemon(deps);
@@ -1119,7 +1193,7 @@ test("a scout limited to its own hosts reaches its install hosts while its insta
     await waitFor(() => during.length > 0 && reach().length > 0 && !reach()[0]!.includes("deb.nodesource.com:443"));
     // While it installs: its own host, and where the browser's install downloads from (public addresses only).
     expect(during[0]).toEqual(expect.arrayContaining(["meter.example.com:443", "deb.debian.org:80", "deb.nodesource.com:443", "registry.npmjs.org:443", "cdn.playwright.dev:443"]));
-    expect(policyOf(paths).rules.find((rule) => rule.subject.kind === "scout")).toBeDefined();
+    expect(policyOf(paths).rules.find((rule) => rule.subject.kind === "agent" && rule.subject.role === "scout")).toBeDefined();
     // Once its install scripts have run, before its agent starts: its own host alone (and its harness's).
     expect(reach()[0]).toContain("meter.example.com:443");
     expect(reach()[0]!.filter((host) => /debian|nodesource|npmjs|playwright|docker/.test(host))).toEqual([]);
@@ -1127,6 +1201,54 @@ test("a scout limited to its own hosts reaches its install hosts while its insta
     await daemon.stop();
   }
 });
+
+test("a scout's temporary grant is its own rule's, pinned to the addresses checked once allowed; its tunnels may stay open until it runs out", async () => {
+  const { paths, config, runtime, deps, channels } = setup();
+  const clock = fakeClock();
+  runtime.output = () => "❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await connect(config, "work"); // a run's thread opens in its bot's channel
+  await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.setScoutAgent("work", { agent: "claude-code-tmux", key: "claude" });
+  await config.addCapability("work", { name: "meter", description: "The meter's site", install: "", network: { any: false, allow: [{ host: "meter.example.com", port: 443 }] }, keys: [] });
+  await config.putScout("work", { name: "meter", description: "Reads the meter", instructions: "", capabilities: ["meter"] }, undefined);
+  const daemon = await startDaemon({ ...deps, networkClock: clock, networkResolve: async () => ["140.82.112.6"] });
+  try {
+    const started = await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/scouts/meter/runs", body: { task: "Read the meter" } });
+    const scout = (started!.body as { id: string }).id;
+    await waitFor(() => policyOf(paths).tokens.some((entry) => entry.pet === scout) && runtime.containers.has(`household.work.${scout}`), 5000);
+    const channel = channels.get("work")!;
+    const before = channel.calls.length;
+    const pending = callMcp(paths, scout, { method: "tools/call", params: { name: "network_request", arguments: { domain: "data.example.org", reason: "The meter's readings are published there" } } });
+    await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach data.example.org</b>")), 5000);
+    await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
+    expect(JSON.parse((await pending).result.content[0].text)).toMatchObject({ status: "temporary", expiresAt: 900_000 });
+    // As published: on the scout's own rule (`specsOf`), pinned to the addresses checked once its owner allowed it;
+    // never on its workspace's rule, so never its housemates'.
+    const rules = () => policyOf(paths).rules;
+    const own = () => rules().find(({ subject }) => subject.kind === "agent" && subject.role === "scout" && subject.pet === scout)!;
+    const grant = { pet: scout, entry: { host: "data.example.org", port: 443, expiresAt: 900_000, reach: { pinned: ["140.82.112.6"] } } };
+    expect(own().grants).toEqual([grant]);
+    expect(rules().find(({ subject }) => subject.kind === "house")!.grants ?? []).toEqual([]);
+    const target = { host: "data.example.org", port: 443 };
+    const opened = { pinned: ["140.82.112.6"] };
+    expect(decide(rules(), { house: "work", pet: scout }, target, clock.now())).toMatchObject({ verdict: "allow", subject: own().subject, reach: opened });
+    expect(decide(rules(), { house: "work", pet: "sibling" }, target, clock.now()).verdict).toBe("deny");
+    // A tunnel it opened to that address may stay open until the grant runs out, and no longer.
+    expect(openUntil(rules(), { house: "work", pet: scout }, target, opened, clock.now())).toBe(900_000);
+    expect(openUntil(rules(), { house: "work", pet: scout }, target, opened, 899_999)).toBe(900_000);
+    expect(openUntil(rules(), { house: "work", pet: scout }, target, opened, 900_000)).toBeUndefined();
+    expect(openUntil(rules(), { house: "work", pet: scout }, target, { pinned: ["140.82.112.7"] }, clock.now())).toBeUndefined();
+    // Run out, it is gone from the published rule.
+    clock.tick(900_000);
+    await waitFor(() => (own().grants ?? []).length === 0, 5000);
+    expect(decide(rules(), { house: "work", pet: scout }, target, clock.now()).verdict).toBe("deny");
+    expect(openUntil(rules(), { house: "work", pet: scout }, target, opened, clock.now())).toBeUndefined();
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
 
 test("secret add/rotate/remove hot-applies gateway rules without restarting a pet or granting network", async () => {
   const { paths, config, runtime, deps } = setup();

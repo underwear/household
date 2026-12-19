@@ -25,7 +25,7 @@ import { ScoutSecretRequests } from "./scout-secrets";
 import { workspaceBudget } from "../core/resources";
 import { Scouts, scoutTools } from "./scouts";
 import { agentDirectory, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf } from "../core/agent-profile";
-import { AMBIGUOUS_PLACEMENT } from "../core/egress";
+import { AMBIGUOUS_PLACEMENT, subjectHouse, type AgentSubject } from "../core/egress";
 import { ScoutStorage } from "../infra/scout-storage";
 import { ScoutArtifacts } from "../infra/scout-artifacts";
 import { Capabilities, capabilityTools } from "./capabilities";
@@ -33,7 +33,7 @@ import { mayDraft, ScoutDrafts, scoutDraftTools } from "./scout-drafts";
 import { CapabilityTests } from "./capability-test";
 import { scoutsBlock, scoutInstallHosts, scoutNetwork } from "../core/scouts";
 import { scoutRoutes } from "./scout-routes";
-import { scoutSubjects } from "./agents";
+import { agentSubjects } from "./agents";
 import { houseFeatures } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { Previews, previewTools } from "./previews";
@@ -75,7 +75,8 @@ import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
 import { serveAgentApi } from "../infra/agent-api";
 import { serveControl } from "../infra/control-socket";
-import { EventLog } from "../infra/event-log";
+import { EventLog, type HouseholdEvent } from "../infra/event-log";
+import type { ProxyLogEntry } from "../infra/proxy-server";
 import { HistoryRunner } from "../infra/history-runner";
 import type { HistorySearch } from "../infra/history-store";
 import type { Paths } from "../infra/paths";
@@ -107,7 +108,7 @@ import { webRoutes, type ApiHandler } from "./web-routes";
 import { Onboarding } from "./onboarding";
 import { startDeviceLogin } from "./codex-login";
 import { codexSigninInfo, dedicatedAuthRoot } from "./codex-auth-backup";
-import { ClaudeSignins, claudeAuthRoot, SIGNIN_HOSTS, SigninState, SigninStore, signinReminder, startClaudeRefresh, UTILITY_SUBJECT, type SigninPhase, type SigninVm } from "./claude-signins";
+import { ClaudeSignins, claudeAuthRoot, SigninState, SigninStore, signinReminder, startClaudeRefresh, UTILITY_SUBJECT, utilitySubject, type SigninPhase, type SigninVm } from "./claude-signins";
 import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
 import { VolumeRequests, volumeRequestTool } from "./volumes";
@@ -217,6 +218,28 @@ export function houseSubject(house: House, pets: PlacedPet[]): SubjectSpec {
   }
   // An owner secret selects substitution targets, never grants network access.
   return { subject: { kind: "house", name: house.name }, policy: { kind: "allowlist", allow }, intercept };
+}
+
+/**
+ * The VMs (`petContainer`) a reload deletes, with their Docker disks: the agents placed before (`previous`) that it no
+ * longer places, and the VMs of this instance (`owned`) it does not place either (a stray: one the record of placements
+ * lost, a crash in between, or one placed by a run before this one). Never one it places (`wanted`).
+ */
+export function vmsToDelete(previous: readonly { house: string; pet: string }[], wanted: readonly { house: string; pet: string }[], owned: readonly string[]): string[] {
+  const kept = new Set(wanted.map(({ house, pet }) => petContainer(house, pet)));
+  return [...new Set([...previous.map(({ house, pet }) => petContainer(house, pet)), ...owned])].filter((name) => !kept.has(name));
+}
+
+/**
+ * Where an entry of the gateway's log goes. A scout's traffic is told to its run (`fact`) alone: the event log gets only
+ * that it went out, never where (its host, the address it went to) or why. Anyone else's goes to the log through the
+ * folding of repeated denies (`fold`).
+ */
+export function routeProxyLog(entry: ProxyLogEntry, to: { fact: (house: string, pet: string, target: string, outcome: string) => void; append: (event: HouseholdEvent) => void; fold: (entry: ProxyLogEntry) => void }): void {
+  if (entry.subject?.kind !== "agent" || entry.subject.role !== "scout") return to.fold(entry);
+  to.fact(entry.subject.house, entry.pet!, entry.target, entry.kind === "connect" ? entry.verdict : String(entry.status));
+  const where = { target: "[scout network activity]", reason: undefined };
+  to.append(entry.kind === "connect" ? { type: "proxy", ...entry, ...where, address: undefined } : { type: "proxy", ...entry, ...where });
 }
 
 export async function startDaemon(deps: DaemonDeps) {
@@ -339,7 +362,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const scoutStorage = new ScoutStorage(paths.stateDir);
   const scoutArtifacts = new ScoutArtifacts(paths.stateDir, scoutStorage, (run,text)=>scouts.redact(run.house,run.id,text));
   const scoutPostedFiles = new Set<string>();
-  // Scout runs whose install scripts have not run yet: their install hosts are open (`scoutSubjects`). Only a run
+  // Scout runs whose install scripts have not run yet: their install hosts are open (`agentSubjects`). Only a run
   // prepared now enters it; one this daemon did not start (it restarted meanwhile) has had its setup.
   const scoutSetup = new Set<string>();
   const settingUp = (house: string, pet: string) => scoutSetup.has(`${house}/${pet}`);
@@ -432,14 +455,14 @@ export async function startDaemon(deps: DaemonDeps) {
   const signinState = new SigninState();
   // The harness Household's own sign-ins run on: its sign-in VMs, and the keys its marker names.
   const signinAgent = agents.get("claude-code-tmux");
-  const utilities = new Map<string, SubjectSpec & { subject: { kind: "household"; name: string; pet: string } }>();
+  const utilities = new Map<string, SubjectSpec & { subject: AgentSubject }>();
   const launchSigninVm = async (mode: "signin" | "renew", progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
     if (!appliedHousehold) throw new HouseholdError("Household is still starting: try again in a moment");
     if (appliedHousehold.houses.some((house) => house.name === UTILITY_SUBJECT)) throw new HouseholdError(`a workspace is named '${UTILITY_SUBJECT}', which Household keeps for its own sign-in VMs: rename it to sign in to Claude`);
     const adapter = signinAgent;
     if (!adapter) throw new HouseholdError("this Household has no Claude Code harness");
     const pet = `u-${randomBytes(5).toString("hex")}`;
-    utilities.set(pet, { subject: { kind: "household", name: UTILITY_SUBJECT, pet }, policy: { kind: "allowlist", allow: SIGNIN_HOSTS }, intercept: [] });
+    utilities.set(pet, utilitySubject(pet));
     const network = () => enqueue(() => appliedHousehold ? applyNetwork(appliedHousehold, placed) : Promise.resolve());
     const release = async () => { utilities.delete(pet); await network().catch(() => {}); };
     try {
@@ -571,7 +594,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const specsOf = (household: Household, wanted: PlacedPet[]) => [...household.houses.map((house) => {
     const spec = houseSubject(house, wanted);
     return { ...spec, grants: networkRequests.petGrants(house.name).filter(g=>!scouts.isScout({house:house.name,pet:g.pet})) };
-  }), ...scoutSubjects(wanted,settingUp).map(spec=>({...spec,grants:networkRequests.petGrants(spec.subject.name).filter(g=>spec.subject.kind=== "scout" && g.pet===spec.subject.pet)}))];
+  }), ...agentSubjects(wanted, settingUp).map((spec) => ({ ...spec, grants: networkRequests.petGrants(spec.subject.house).filter((g) => g.pet === spec.subject.pet) }))];
   const applyNetwork = async (household: Household, wanted: PlacedPet[]) => {
     const staged = await subscriptionKeys.prepare(wanted, household.keys, household.houses);
     try {
@@ -587,12 +610,12 @@ export async function startDaemon(deps: DaemonDeps) {
       };
       const credentials = { ...staged.credentials, pets: [
         ...staged.credentials.pets.map(each => ({ ...each, ...placement(each.house, each.pet) })),
-        ...own.map(({ subject }) => ({ house: subject.name, pet: subject.pet, credentials: [], placement: placementOf(PROFILES.utility) })),
+        ...own.map(({ subject }) => ({ house: subject.house, pet: subject.pet, credentials: [], placement: placementOf(PROFILES.utility) })),
       ] };
       const result = await network.reconcile([...specsOf(household, wanted), ...own], credentials, access);
       // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
       // is in it, and only the token published for it now, issued for the placement it has there, gets its profile.
-      directory = agentDirectory(wanted, own.map(({ subject }) => ({ house: subject.name, pet: subject.pet })), result.tokens);
+      directory = agentDirectory(wanted, own.map(({ subject }) => ({ house: subject.house, pet: subject.pet })), result.tokens);
       notePlacements(wanted);
       subjects = result.subjects;
       staged.commit();
@@ -620,8 +643,8 @@ export async function startDaemon(deps: DaemonDeps) {
     store: records,
     policy: (house, pet) => {
       const configured = appliedHousehold?.houses.find(({ name }) => name === house);
-      const scout=placed.find(p=>p.house===house&&p.pet===pet&&roleOf(p)==="scout");
-      if(scout)return scoutSubjects([scout],settingUp)[0]?.policy;
+      const own = placed.find((p) => p.house === house && p.pet === pet && profileOf(p).network === "own");
+      if (own) return agentSubjects([own], settingUp)[0]?.policy;
       return configured?.pets.some(({ name }) => name === pet) ? houseSubject(configured, placed).policy : undefined;
     },
     petTitle: (house, pet) => petDisplay(appliedHousehold?.houses.find(({ name }) => name === house)?.pets.find(({ name }) => name === pet) ?? { name: pet }),
@@ -836,7 +859,8 @@ export async function startDaemon(deps: DaemonDeps) {
       timezone = householdTimezone(household.timezone);
       crons?.setTimezone(timezone);
       appliedHousehold = household;
-      events.info(`reconciled: ${subjects.map((s) => s.subject.name).join(", ") || "no workspaces"}`);
+      events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
+      const previous = placed;
       placed = wanted;
       // Back to back: a channel's first message must find its pet's mailbox, and the mailboxes' notices the channel.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
@@ -848,7 +872,11 @@ export async function startDaemon(deps: DaemonDeps) {
           return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];
         }),
       )];
-      const { started, removed } = await pets.reconcile(wanted, announceStopped);
+      // What goes, as ever: whatever of this instance the reload no longer places (`vmsToDelete`).
+      // One read of the VMs: the deletions are planned by it, and reconcile goes by it.
+      const inventory = await pets.progress.run("reading VM inventory", () => pets.inventory());
+      const deleted = vmsToDelete(previous, wanted, inventory.map(({ name }) => name));
+      const { started, removed } = await pets.reconcile({ wanted, deleted, inventory }, announceStopped);
       for (const pet of started) delivery.restarted(pet.house, pet.pet); // before anything reaches the new session
       for (const name of removed) events.info(`removed ${name}: no longer in the config (its home volume stays)`);
       await pets.progress.run("checking existing agent dialogs", () => delivery.adopt(wanted.filter((pet) => pet.enabled !== false && !started.includes(pet))));
@@ -1034,8 +1062,7 @@ export async function startDaemon(deps: DaemonDeps) {
       } catch { events.error("Monitoring unavailable: could not open metrics database"); }
       await startWeb(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
       await network.reset((entry) => {
-        if(entry.subject?.kind==="scout"){scouts.networkFact(entry.subject.name,entry.pet!,entry.target,entry.kind==="connect"?entry.verdict:String(entry.status));events.append({type:"proxy",...entry,target:"[scout network activity]",reason:undefined});}
-        else denies.log(entry);
+        routeProxyLog(entry, { fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each) });
       }, { guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers) });
       return loaded;
     });

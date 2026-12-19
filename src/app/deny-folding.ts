@@ -33,7 +33,7 @@ export class DenyFolding {
   }
 
   log(entry: ProxyLogEntry): void {
-    if (entry.kind !== "connect" || entry.verdict !== "DENY" || !entry.policy || !entry.pet || entry.subject?.kind === "scout") return this.write(entry);
+    if (entry.kind !== "connect" || entry.verdict !== "DENY" || !entry.policy || !entry.pet || (entry.subject?.kind === "agent" && entry.subject.role === "scout")) return this.write(entry);
     const key = JSON.stringify([entry.subject ?? null, entry.pet, entry.method, entry.target, entry.reason ?? null]);
     const open = this.open.get(key);
     if (open && this.now() - open.since < this.options.windowMs) {

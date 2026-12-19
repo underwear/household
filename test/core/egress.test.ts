@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { decide, openUntil, petPolicy, type SubjectRule } from "../../src/core/egress";
+import { decide, describeSubject, openUntil, petPolicy, ruleOf, subjectHouse, type SubjectRule } from "../../src/core/egress";
 import { parseAllowEntry, parseTarget } from "../../src/core/network-policy";
 
 const work = { kind: "house", name: "work" } as const;
@@ -157,5 +157,39 @@ describe("interception never grants or widens network access", () => {
     expect(openUntil(granted, pet, target, pinned, 0)).toBe(1000);
     expect(openUntil(granted, pet, target, pinned, 1000)).toBeUndefined();
     expect(openUntil(granted, pet, target, "any", 0)).toBeUndefined();
+  });
+});
+
+describe("agent subjects", () => {
+  const scout = { kind: "agent", house: "work", pet: "sc-1", role: "scout" } as const;
+  const utility = { kind: "agent", house: "household-auth", pet: "u-1", role: "utility" } as const;
+  const own: SubjectRule[] = [
+    ...rules,
+    { subject: scout, policy: allow("omega.example.com"), intercept: [] },
+    { subject: utility, policy: allow("platform.claude.com"), intercept: [] },
+  ];
+  const at = (house: string, pet: string, target: string) => decide(own, { house, pet }, parseTarget(target)!);
+
+  test("an agent's own rule judges it, never its house's; its housemates keep the house's", () => {
+    expect(ruleOf(own, { house: "work", pet: "sc-1" })?.subject).toEqual(scout);
+    expect(ruleOf(own, { house: "work", pet: "sibling" })?.subject).toEqual(work);
+    expect(ruleOf(own, { house: "household-auth", pet: "u-1" })?.subject).toEqual(utility);
+    // Another utility VM has no rule of its own, and its house has none: nothing.
+    expect(ruleOf(own, { house: "household-auth", pet: "u-2" })).toBeUndefined();
+    expect(at("work", "sc-1", "github.com:443")).toEqual({ verdict: "deny", subject: scout, reason: "host github.com:443 is not allowed by Household for scout 'work'" });
+    expect(at("work", "sc-1", "omega.example.com:443")).toEqual({ verdict: "allow", subject: scout, intercept: false, reach: "any" });
+    expect(at("work", "sibling", "github.com:443")).toMatchObject({ verdict: "allow", subject: work });
+    expect(at("work", "sibling", "omega.example.com:443").verdict).toBe("deny");
+    expect(at("household-auth", "u-1", "api.anthropic.com:443")).toEqual({ verdict: "deny", subject: utility, reason: "host api.anthropic.com:443 is not allowed by Household for household 'household-auth'" });
+    expect(at("household-auth", "u-2", "platform.claude.com:443")).toEqual({ verdict: "deny", reason: "the caller's house has no network policy" });
+  });
+
+  test("an agent's rule is its own pet's: one of another house under the same name is not", () => {
+    expect(ruleOf(own, { house: "home", pet: "sc-1" })?.subject).toEqual(home);
+  });
+
+  test("the log names subjects as it always has: a scout and a utility by their house", () => {
+    expect([work, scout, utility].map(describeSubject)).toEqual(["house 'work'", "scout 'work'", "household 'household-auth'"]);
+    expect([work, scout, utility].map(subjectHouse)).toEqual(["work", "work", "household-auth"]);
   });
 });
