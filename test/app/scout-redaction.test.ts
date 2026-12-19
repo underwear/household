@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { askRedactedDialog, redactAgentEvent } from "../../src/app/scout-redaction";
+import { PROFILES } from "../../src/core/agent-profile";
 import { answerFor } from "../../src/agent-adapters/claude-code-tmux/dialogs";
 import type { DialogQuestion } from "../../src/core/dialog";
 const redact = (text: string) => text.replaceAll("secret-a", "[masked]").replaceAll("secret-b", "[masked]");
@@ -36,8 +37,7 @@ test("agent route redacts reply text but never channel IDs or native dialog payl
   let native: unknown; let replyArgs: unknown;
   const route = agentRoutes({ onPayload: async (_h, _p, payload) => { native = payload; return {}; } }, {
     reply: async (...args) => { replyArgs = args; return { id: "m1", channel: "c1" }; }, react: async () => ({ id: "m1", reaction: null }),
-  }, { find: async () => ({ messages: [], more: false }) } as never, undefined, undefined, undefined, undefined, [], () => false, {
-    allow: () => true,
+  }, { find: async () => ({ messages: [], more: false }) } as never, () => PROFILES.bot, undefined, undefined, undefined, undefined, [], {
     redact: (_caller, payload) => JSON.parse(JSON.stringify(payload).replaceAll("c1", "[masked]")),
   });
   const caller = { house: "work", pet: "scout-1" };

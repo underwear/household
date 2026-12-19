@@ -161,7 +161,6 @@ export class Sideworkers {
     if (!worker || worker.closing || this.spawning.has(`${house}/${name}`)) return undefined;
     return `Household: your VM was restarted (a Household update, a restart or a changed launch). Your agent session may be a new one, without your earlier conversation. Your home, your working directory ${worker.cwd} with its uncommitted changes, and your Docker data are as they were; running processes are not. Your task came from your parent ${worker.parent}: decide yourself whether to pick it up where it stopped, and tell your parent or your human if it matters. This is a notice, not a new task.`;
   }
-  memoryOwner(house: string, pet: string) { return this.worker(house, pet)?.parent ?? pet; }
   private save() {
     this.deps.store.set(STATE_KEY, JSON.stringify(this.records));
     this.deps.store.set(`${STATE_KEY}.used-names`, JSON.stringify([...this.usedNames]));
@@ -172,7 +171,10 @@ export class Sideworkers {
     this.queue = result.catch(() => {});
     return result;
   }
-  /** A removed parent removes its workers; a paused parent pauses them, preserving their conversations. */
+  /**
+   * A removed parent removes its workers; a paused parent pauses them, preserving their conversations. A bot configured
+   * by hand under a worker's name is held back by the daemon until the worker's record is gone (`released`).
+   */
   expanded(configured: Household): Household {
     const valid = this.records.filter(worker => configured.houses.some(house => house.name === worker.house && house.pets.some(pet => pet.name === worker.parent)));
     if (valid.length !== this.records.length) { this.records = valid; this.save(); }
@@ -193,6 +195,15 @@ export class Sideworkers {
         ...(channel.default || channel.pets.length !== 1 ? {} : { default: channel.pets[0] }),
       })) };
     }) };
+  }
+  /**
+   * A worker's record is gone: a bot configured under its name (by hand, while it ran) was held back until now, and a
+   * reload places it. A failed reload has logged its own error, redacted; this says only that the bot waits for the next.
+   */
+  private async released(house: string, name: string): Promise<void> {
+    try {
+      if ((await this.deps.configured()).houses.find(each => each.name === house)?.pets.some(pet => pet.name === name)) await this.deps.reload();
+    } catch { this.deps.log(`bot ${house}/${name}: not started after its name was freed (see the reload's error); the next reload starts it`); }
   }
   private launch(config: Household, house: string, pet: Pet): { launch: SideworkerLaunch; home: string } {
     const found = agentOf(this.deps.agents, pet, config.keys, house);
@@ -336,6 +347,7 @@ export class Sideworkers {
           await this.deps.reload();
           await closed?.().catch(() => {});
           this.records = this.records.filter(item => item !== record); this.save();
+          await this.released(house, name);
         } catch { pending = true; }
         this.deps.log(`sideworker ${house}/${name} did not start: ${reason}${pending ? " (cleanup pending)" : ""}`);
         if (record.announcement) await this.deps.rewrite?.(structuredClone(record), record.announcement, sideworkerFailed(record, reason)).catch(() => {});
@@ -372,6 +384,7 @@ export class Sideworkers {
       await this.deps.reload();
       this.records = this.records.filter(item => item !== worker); this.save();
       this.deps.log(`sideworker ${house}/${name} closed`);
+      await this.released(house, name);
       const notice = this.closedNotices.get(noticeKey); this.closedNotices.delete(noticeKey);
       try { await notice?.(); } catch { this.deps.log(`sideworker ${house}/${name}: final notice could not be posted`); }
       if (worker.announcement) await this.deps.rewrite?.(structuredClone(worker), worker.announcement, sideworkerFinished(worker), link).catch(() => this.deps.log(`sideworker ${house}/${name}: its spawn notice was not updated`));
@@ -415,17 +428,14 @@ export function sideworkerTools(workers: Sideworkers): McpTool<PetIdentity>[] {
     { name: "workspace_resources", description: "Inspect this workspace's CPU/RAM budget, permanent pet reservations, active/pending helper allocations and free capacity. These are VM maxima, not measured utilization. Choose cpus and memoryMiB for scout_spawn or sideworker_spawn within available capacity; close helpers when finished. No count limit.", inputSchema: { type: "object", properties: {}, additionalProperties: false }, async call(caller) { return JSON.stringify(await workers.resources(caller)); } },
     { name: "sideworker_spawn", description: "Start a sideworker in a separate VM with shared project files. Choose a workspace-approved profile from sideworker_profiles for its harness/key/model/mode, or omit profile to inherit your own settings. Settings are captured at spawn. It has its own clean session; place selects its destination, placement chooses a dedicated thread or an existing shared place. It inherits your Household memory, and no scheduled tasks. Its cwd must resolve to an existing directory inside your shared home and outside your working directory ~/work (your own instructions and skills are there); fresh rootfs and private harness home are separate. In a git repository it gets its own worktree by default (repository/.worktrees/<name>, branch sideworker/<name> from your HEAD, or that worktree/branch as left when the name was used before; your uncommitted changes are not in it): merge its branch when it is done. Pass worktree: false to share your live directory instead; then never let both of you bind-mount the same data directory into containers. It returns at once with status starting: its VM comes up in the background, and Household tells you when it is up and has the task (or why it did not start). A name used before may be used again: a fresh session, the same worktree and branch. You manage it with house_send and sideworker_close. Size its VM yourself: call workspace_resources first and choose cpus and memoryMiB for the job, within the shared available budget (required).",
       inputSchema: { type: "object", additionalProperties: false, required: ["cwd", "task", "cpus", "memoryMiB"], properties: { cpus: { type: "integer", minimum: 1, maximum: 1024, description: "vCPUs for its VM" }, memoryMiB: { type: "integer", minimum: 512, multipleOf: 128, description: "Memory for its VM, MiB" }, place: { type: "string", description: "Parent place.id from header or places; defaults to the current request place" }, placement: { type: "string", enum: ["same", "thread"], description: "thread (default): dedicated place; same: share the selected place" }, profile: { type: "string", description: "Optional workspace profile name from sideworker_profiles; omitted inherits your harness/key/model/mode" }, cwd: { type: "string" }, task: { type: "string", maxLength: 32000 }, name: { type: "string", description: "Optional sw-prefixed lowercase name, e.g. sw-tests" }, worktree: { type: "boolean", description: "In a git repository: its own worktree (default true) or your shared live directory (false)" } } },
-      available: caller => !workers.worker(caller.house, caller.pet),
       async call(caller, args) { return JSON.stringify({ ...publicWorker(await workers.spawn(caller, args as Parameters<Sideworkers["spawn"]>[1])), status: "starting", note: "Its VM is starting in the background (often a few minutes). Household tells you in an internal notice when it is up and has the task, or why it did not start; your human sees its progress in a card. Do not spawn it again meanwhile." }); } },
     { name: "sideworker_profiles", description: "List workspace-approved sideworker profiles and your inherited defaults: adapter, model, effort, permission mode and credential reference name only. Pass a profile name to sideworker_spawn, or omit profile to use inherited settings.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
-      available: caller => !workers.worker(caller.house, caller.pet),
       async call(caller) { return JSON.stringify(await workers.profiles(caller)); } },
     { name: "sideworkers", description: "List the workspace's active or closing sideworkers, their parent bots, working directories and observed idle times.", inputSchema: { type: "object", additionalProperties: false, properties: {} },
       async call(caller) { return JSON.stringify(workers.list(caller.house).map(publicWorker)); } },
     { name: "sideworker_close", description: "Stop and remove one of your sideworker VMs. Shared project files, its worktree and branch remain; the worker's private home is retained for inspection. Ends its session immediately; its chat thread stays with its history.",
       inputSchema: { type: "object", additionalProperties: false, required: ["name"], properties: { name: { type: "string" } } },
-      available: caller => !workers.worker(caller.house, caller.pet),
       async call(caller, args) { if (typeof args.name !== "string") throw new HouseholdError("name must be a string"); await workers.close(caller, args.name); return JSON.stringify({ closed: args.name }); } },
   ];
 }

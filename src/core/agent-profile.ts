@@ -3,13 +3,15 @@
  * scout are helpers a bot starts, each in its own VM; a utility is a throwaway VM of Household's own (a Claude
  * sign-in). A pet carries its role in its helper fields (`Pet.sideworker`, `Pet.scout`); utilities are no pets.
  *
+ * Which agent a caller of Household's MCP server is, and so what it may do, comes from one place: the `AgentDirectory`
+ * of the agents Household has placed (`profileOfCaller`). A caller it does not know gets nothing, and neither does one
+ * whose relay token was issued for another placement (`placementOf`) of the same name.
+ *
  * Next:
- * - B2: one `profileOfCaller(caller)` from one source (the placed agents) for every MCP check, failing closed for a
- *   caller it does not know; until then the MCP server takes roles from the scout and sideworker services, and an
- *   unknown caller (a sign-in VM's too) is answered as a bot is.
  * - Workspace connectors: `connectors: "workspace"`, with a connection's status kept apart from the profile.
  * - B15: parent and disk ownership on agent records, an explicit authority for secrets, scout and utility egress
- *   told apart, and fields for the checks still written as `roleOf(pet) === "bot"`.
+ *   told apart, and fields for the checks still written as `roleOf(pet) === "bot"` (the tools' own conditions among
+ *   them, and the instructions and network grants that still ask the scout and sideworker services).
  */
 export type AgentRole = "bot" | "sideworker" | "scout" | "utility";
 
@@ -51,6 +53,9 @@ export interface AgentProfile {
  */
 export const SCOUT_TOOLS: readonly string[] = ["reply", "edit_reply", "react", "channel_format", "places", "send_file", "network_request", "network_list", "parent_send", "secret_ask", "scout_finish"];
 
+/** The tools only a scout has: what it says to its calling pet and its human about its own run. */
+export const SCOUT_ONLY_TOOLS: readonly string[] = ["parent_send", "secret_ask", "scout_finish"];
+
 /**
  * The tools only a bot has: a helper does not set up the channel's widgets, schedule tasks, change the saved
  * environment, start helpers of its own, ask for host folders, follow inboxes, or work with scouts and their drafts.
@@ -68,11 +73,11 @@ export const BOT_ONLY_TOOLS: readonly string[] = [
 
 /** Each role's profile, without the parent of a helper (`profileOf` adds it). */
 export const PROFILES: { readonly [R in AgentRole]: Readonly<AgentProfile> & { role: R } } = {
-  bot: { role: "bot", tools: { kind: "all" }, network: "workspace", connectors: "own", memory: "own", volumes: "own", crons: true, lifecycle: true, listedInChannel: true, attachHint: true },
-  sideworker: { role: "sideworker", tools: { kind: "except", names: BOT_ONLY_TOOLS }, network: "workspace", connectors: "parent", memory: "parent", volumes: "parent", crons: false, lifecycle: false, listedInChannel: false, attachHint: true },
+  bot: { role: "bot", tools: { kind: "except", names: SCOUT_ONLY_TOOLS }, network: "workspace", connectors: "own", memory: "own", volumes: "own", crons: true, lifecycle: true, listedInChannel: true, attachHint: true },
+  sideworker: { role: "sideworker", tools: { kind: "except", names: [...BOT_ONLY_TOOLS, ...SCOUT_ONLY_TOOLS] }, network: "workspace", connectors: "parent", memory: "parent", volumes: "parent", crons: false, lifecycle: false, listedInChannel: false, attachHint: true },
   scout: { role: "scout", tools: { kind: "allowlist", names: SCOUT_TOOLS }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false },
-  // None of Household's tools. Not consulted yet: the MCP server does not know a sign-in VM (`household-auth`, `u-…`)
-  // and answers it as a bot, as any caller no helper service knows; B2 closes that.
+  // None of Household's tools. A sign-in VM (`household-auth`, `u-…`) never starts an agent session: it runs only Claude
+  // Code's `auth login` and `auth status` commands, which load no MCP server.
   utility: { role: "utility", tools: { kind: "none" }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false },
 };
 
@@ -100,6 +105,16 @@ export function mayUseTool(profile: Pick<AgentProfile, "tools">, name: string): 
 }
 
 /**
+ * Whose memory `pet` of `house` uses, as `placed` has it: its parent's when it is placed as a helper that shares its
+ * parent's, its own otherwise (a pet not among them too). From the placement, never from a helper service's records.
+ */
+export function memoryOwnerIn(placed: readonly PlacedAgent[], house: string, pet: string): string {
+  const current = placed.find((item) => item.house === house && item.pet === pet);
+  const profile = current && profileOf(current);
+  return profile?.memory === "parent" && profile.parent !== undefined ? profile.parent : pet;
+}
+
+/**
  * The bot whose connector connections `pet` acts on: itself, when it may be bound itself; for one that uses its
  * parent's, that parent, while it is an enabled bot of `pets`. None for a disabled pet or one without connectors.
  */
@@ -109,4 +124,74 @@ export function connectorOwner(pet: { name: string; enabled?: boolean; scout?: {
   if (profile.connectors === "own") return pet.name;
   if (profile.connectors === "none") return undefined;
   return pets.find(parent => parent.name === profile.parent && parent.enabled !== false && profileOf(parent).connectors === "own")?.name;
+}
+
+/**
+ * The placement a relay token is issued for: an agent's role, and a helper's parent. The gateway's token registry
+ * issues a new token when the placement of a name changes (a sideworker's name taken by a bot, say), and drops it when
+ * the name is placed no more, so an old VM's token never serves the agent placed after it. Never `AMBIGUOUS_PLACEMENT`
+ * (`core/egress.ts`), which no role is.
+ */
+export function placementOf(profile: Pick<AgentProfile, "role" | "parent">): string {
+  return profile.parent === undefined ? profile.role : `${profile.role}/${profile.parent}`;
+}
+
+/** An agent Household has placed, as the directory reads it: who it is, and a pet's helper fields. */
+export interface PlacedAgent {
+  house: string;
+  pet: string;
+  scout?: { parent: string };
+  sideworker?: { parent: string };
+}
+
+/** A token the gateway publishes: whose, the placement it was issued for, and its digest (its generation). */
+export interface PublishedToken {
+  house: string;
+  pet: string;
+  placement?: string;
+  sha256: string;
+}
+
+/** A caller as the relay vouches for it: who, the placement its token was issued for, and which token it showed. */
+export interface CallerIdentity {
+  house: string;
+  pet: string;
+  placement?: string;
+  generation?: string;
+}
+
+/**
+ * The agents Household has placed, by the identity the relay authenticates them as (`house`, `pet`): its pets (bots,
+ * and the sideworkers and scouts placed with them), and its own throwaway VMs (`utility`).
+ */
+export interface AgentDirectory {
+  /**
+   * What `caller` may do: its placed agent's profile, when it came with the token published for that agent now
+   * (`generation`), issued for that placement (`placement`, `placementOf`). Undefined, so nothing, for a caller
+   * Household has not placed, one placed twice, one whose token was issued for another placement or for none, and one
+   * whose token is not the one published for its name now (revoked, even if its name was placed alike again since).
+   */
+  profileOfCaller(caller: CallerIdentity): AgentProfile | undefined;
+}
+
+/**
+ * A directory of `pets` and `utilities`, with the `tokens` the gateway published for them at the same step. An
+ * identity listed more than once (a bot configured by hand under a running helper's name, a utility's name taken) is
+ * ambiguous, and gets no profile; so does one without a published token.
+ */
+export function agentDirectory(pets: readonly PlacedAgent[], utilities: readonly { house: string; pet: string }[], tokens: readonly PublishedToken[]): AgentDirectory {
+  const key = ({ house, pet }: { house: string; pet: string }) => JSON.stringify([house, pet]);
+  const profiles = new Map<string, AgentProfile | undefined>();
+  const place = (identity: { house: string; pet: string }, profile: AgentProfile) => profiles.set(key(identity), profiles.has(key(identity)) ? undefined : profile);
+  for (const pet of pets) place(pet, profileOf(pet));
+  for (const utility of utilities) place(utility, PROFILES.utility);
+  const published = new Map(tokens.map((token) => [key(token), token]));
+  return {
+    profileOfCaller: (caller) => {
+      const profile = profiles.get(key(caller)), token = published.get(key(caller));
+      if (profile === undefined || token === undefined) return undefined;
+      const placement = placementOf(profile);
+      return token.placement === placement && caller.placement === placement && caller.generation === token.sha256 ? profile : undefined;
+    },
+  };
 }

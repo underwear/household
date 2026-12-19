@@ -110,6 +110,7 @@ export interface ChannelFields {
  * the web UI still shows the house and can fix it (the daemon's reload refuses it).
  */
 export class ConfigStore {
+  /** What runs in a workspace besides its configured pets (the daemon's helpers, with their names), for checks. */
   resourceAllocations?: (house: string) => ResourceAllocation[];
 
   constructor(
@@ -465,6 +466,11 @@ export class ConfigStore {
   async addPet(house: string, pet: string, fields: PetFields = {}, chats: string[] = []): Promise<Household> {
     return this.edit((doc, household) => {
       assertCanAddPet(household, house, pet);
+      // A sideworker's or scout's name while it runs or is being removed: a bot under it would take over its VM's
+      // name, home and chat thread.
+      if (this.resourceAllocations?.(house).some((helper) => helper.name === pet && helper.kind !== "pet")) {
+        throw new HouseholdError(`'${pet}' is the name of a sideworker or scout running in workspace '${house}': choose another name, or close it first`);
+      }
       setIn(doc, ["houses", house, "pets", pet], doc.createNode({}));
       const { enabled, cpus, memoryMiB, environment, lifecycle, agent, model, reasoningEffort, mode, settings, key, title, emoji, aliases } = petFields(fields);
       setFields(doc, ["houses", house, "pets", pet], { enabled, cpus, memoryMiB, agent, model, reasoningEffort, mode, key, title, emoji, aliases });

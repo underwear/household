@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { Server, Socket } from "node:net";
 import { join } from "node:path";
-import { openUntil, type Identify, type PetIdentity } from "../core/egress";
+import { openUntil, type Identify, type PetIdentity, type PetTokenIdentity } from "../core/egress";
 import type { Endpoint, Reach } from "../core/network-policy";
 import { ensureCertificates } from "../infra/certificates";
 import { startInterceptor, type Interceptor, type InterceptorOptions } from "../infra/mitm-server";
@@ -19,7 +19,7 @@ export interface HostNetworkPlaneOptions {
   tlsDir: string;
   gatewaySecretsDir: string;
   /** Shared with pet creation: raw tokens stay outside the policy; only their hashes are published. */
-  tokens: Pick<PetTokenRegistry, "entries">;
+  tokens: Pick<PetTokenRegistry, "stage">;
   host?: string;
   /** This instance's own ports (`gatewayPorts`), the ones its pets' VMs may reach; 0 (tests): any free one. */
   proxyPort: number;
@@ -145,7 +145,11 @@ export class HostNetworkPlane {
   }
 
   /** No Docker work, file policy handoff or signal: the new table becomes visible as one pointer swap. */
-  async reconcile(specs: SubjectSpec[], keys: PetKeys, access: AgentApiAccess): Promise<{ subjects: HostSubjectStatus[] }> {
+  /**
+   * The rules, keys and tokens as published, and the tokens as the registry now has them (`tokens`: what the agent
+   * API's authorization compares callers with). A publication that fails leaves the registry's tokens as they were.
+   */
+  async reconcile(specs: SubjectSpec[], keys: PetKeys, access: AgentApiAccess): Promise<{ subjects: HostSubjectStatus[]; tokens: PetTokenIdentity[] }> {
     if (!this.proxy || !this.relay || this.stopped) throw new Error("reset the host network plane before reconciling it");
     const subjects = structuredClone(specs);
     const hosts = [...new Set(subjects.flatMap(({ intercept }) => intercept.map(({ host }) => host)))];
@@ -169,10 +173,13 @@ export class HostNetworkPlane {
       });
       interceptor = created;
     }
+    let policy: GatewayPolicy;
     try {
-      const policy: GatewayPolicy = {
-        rules: structuredClone(subjects), tokens: this.options.tokens.entries(keys.pets.map(({ house, pet }) => ({ house, pet }))),
-        keys: structuredClone(keys.pets), agentApi: access.url,
+      const staged = this.options.tokens.stage(keys.pets.map(({ house, pet, placement, recorded }) => ({ house, pet, ...(placement === undefined ? {} : { placement }), ...(recorded === undefined ? {} : { recorded }) })));
+      policy = {
+        rules: structuredClone(subjects), tokens: staged.entries,
+        keys: keys.pets.map(({ house, pet, credentials, placement }) => ({ house, pet, credentials: structuredClone(credentials), ...(placement === undefined ? {} : { placement }) })),
+        agentApi: access.url,
       };
       const values = { ...keys.secrets, [AGENT_API_SECRET]: access.secret };
       // No await between writing the live secret files and publishing rules: requests cannot see half a table.
@@ -184,6 +191,9 @@ export class HostNetworkPlane {
         if (!allowed.has(tunnel.hash)) socket.destroy();
         else this.enforce(socket, tunnel);
       }
+      // The registry takes the new tokens last, once nothing else can fail: any failure before (the files, the
+      // publication, the open tunnels) is rolled back below with the registry as the policy it goes back to has it.
+      staged.commit();
     } catch (error) {
       created?.stop();
       // A partial credential-file write must never leave the previous rules using a different key.
@@ -191,7 +201,7 @@ export class HostNetworkPlane {
       throw error;
     }
     if (before.interceptor && before.interceptor !== interceptor) this.retire(before.interceptor);
-    return { subjects };
+    return { subjects, tokens: structuredClone(policy.tokens) };
   }
 
   /** Deny new work before closing listeners and tunnels. Credential files persist for the daemon's refresher. */

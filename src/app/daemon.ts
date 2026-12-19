@@ -24,7 +24,8 @@ import { askRedactedDialog, redactAgentEvent } from "./scout-redaction";
 import { ScoutSecretRequests } from "./scout-secrets";
 import { workspaceBudget } from "../core/resources";
 import { Scouts, scoutTools } from "./scouts";
-import { mayUseTool, PROFILES, profileOf, roleOf } from "../core/agent-profile";
+import { agentDirectory, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf } from "../core/agent-profile";
+import { AMBIGUOUS_PLACEMENT } from "../core/egress";
 import { ScoutStorage } from "../infra/scout-storage";
 import { ScoutArtifacts } from "../infra/scout-artifacts";
 import { Capabilities, capabilityTools } from "./capabilities";
@@ -67,12 +68,12 @@ import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
 import { householdSecrets, redactSecrets } from "../core/redact";
 import { botErrors, describeError, failureLog } from "./bot-errors";
-import { petDisplay, type House, type Household } from "../core/household";
+import { petDisplay, withoutPets, type House, type Household } from "../core/household";
 import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
-import { serveAgentApi, type PetIdentity } from "../infra/agent-api";
+import { serveAgentApi } from "../infra/agent-api";
 import { serveControl } from "../infra/control-socket";
 import { EventLog } from "../infra/event-log";
 import { HistoryRunner } from "../infra/history-runner";
@@ -274,7 +275,29 @@ export async function startDaemon(deps: DaemonDeps) {
     log: text => events.info(text),
     botErrors: botError,
   });
-  const memory = deps.memory ? new PetMemory(deps.memory, (house, pet) => placed.some(item => item.house === house && item.pet === pet), (house, pet) => sideworkers.memoryOwner(house, pet)) : undefined;
+  /**
+   * Whose memory a placed agent uses: its parent's for one placed as a helper that shares it, its own otherwise. From
+   * its placement, never from the helper services' records: a bot is never handed a helper's parent's memory.
+   */
+  const memoryOwner = (house: string, pet: string): string => memoryOwnerIn(placed, house, pet);
+  /**
+   * The placement each name last had (`placementOf`), kept across restarts: whose the things found by that name alone
+   * are (a chat thread), once its agent is gone. Written as the gateway's tokens are published.
+   */
+  const lastPlacement = (house: string, pet: string): string | undefined => records.get(`agents.last-placement.${JSON.stringify([house, pet])}`) || undefined;
+  /** A scout run's thread, found by its id, is its own while no other agent has been placed under that id since. */
+  const threadOwned = (run: { house: string; id: string; parent: string }) => {
+    const last = lastPlacement(run.house, run.id);
+    return last === undefined || last === placementOf({ role: "scout", parent: run.parent });
+  };
+  const notePlacements = (wanted: readonly PlacedPet[]) => {
+    for (const pet of wanted) {
+      if (wanted.filter(each => each.house === pet.house && each.pet === pet.pet).length !== 1) continue;
+      const placement = placementOf(profileOf(pet));
+      if (lastPlacement(pet.house, pet.pet) !== placement) records.set(`agents.last-placement.${JSON.stringify([pet.house, pet.pet])}`, placement);
+    }
+  };
+  const memory = deps.memory ? new PetMemory(deps.memory, (house, pet) => placed.some(item => item.house === house && item.pet === pet), memoryOwner) : undefined;
   const inboxes = new PetInboxFiles(homesDirectory(paths));
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
   const delivery = new Delivery(
@@ -360,11 +383,16 @@ export async function startDaemon(deps: DaemonDeps) {
       const origin=run.channel??parsePlaceKey(run.announcement?.place)?.channel;
       return !!origin && chat.canRemovePlaces(run.house,run.parent,origin);
     },
-    removeThread: run=>{
+    // Its thread is found by its id: still its own only while no other agent has been placed under that id since.
+    ownsThread: run=>threadOwned(run),
+    // On the reload queue: no reload can place another agent under its id between the last ownership check and the
+    // removal (one already under way finishes first, and then the check refuses).
+    removeThread: run=>enqueue(async()=>{
       const origin=run.channel??parsePlaceKey(run.announcement?.place)?.channel;
       if(!origin) throw new Error("The scout’s original channel is unknown; its thread was not deleted");
+      if(!threadOwned(run))return undefined;
       return chat.removePlaces(run.house,run.parent,run.id,origin);
-    },
+    }),
     secret: async (run,key,value)=>{await scoutStorage.giveSecret(run.house,run.id,key,value);},
     collect: async (run,files)=>{const result=await scoutArtifacts.collect(run,files);for(const file of await scoutArtifacts.ownerFiles(run,result.map(f=>f.id))){const key=`${run.id}/${file.id}`;if(scoutPostedFiles.has(key))continue;await chat.sendAttachment(run.house,run.id,{kind:"document",name:file.name,bytes:file.bytes});scoutPostedFiles.add(key);}return result;},
     file: (run,name)=>scoutArtifacts.file(run,name),
@@ -393,7 +421,7 @@ export async function startDaemon(deps: DaemonDeps) {
     send: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
     title: (house, pet) => { const found = appliedHousehold?.houses.find(h => h.name === house)?.pets.find(p => p.name === pet); return found ? petDisplay(found) : pet; },
   });
-  const drafting = mayDraft(() => appliedHousehold?.houses, c => scouts.isScout(c));
+  const drafting = mayDraft(() => appliedHousehold?.houses);
   const capabilityTests = new CapabilityTests({store:records,launch:async(house,capability)=>{const r=await scouts.launchProbe(house,capability);return {
     result: async()=>{const setup=pets.environmentSetupResult(house,r.id);const log=await pets.exec(house,r.id,30_000)(["bash","-lc","tail -n 200 ~/environment/setup.log 2>/dev/null"]).catch(()=>undefined);return {ok:setup?.status!=="failed",output:log?.output??""};},
     close:()=>scouts.end(r,"cancelled"),
@@ -537,6 +565,9 @@ export async function startDaemon(deps: DaemonDeps) {
   // Pets reach the agent API only through the gateway relay, which presents this run's secret.
   const secret = randomBytes(32).toString("hex");
   let access: AgentApiAccess;
+  // Who each caller of the agent API is (`profileOfCaller`): the agents whose tokens the gateway holds, published with
+  // them (`applyNetwork`). Empty until the first network is applied, as the gateway's tokens are.
+  let directory = agentDirectory([], [], []);
   const specsOf = (household: Household, wanted: PlacedPet[]) => [...household.houses.map((house) => {
     const spec = houseSubject(house, wanted);
     return { ...spec, grants: networkRequests.petGrants(house.name).filter(g=>!scouts.isScout({house:house.name,pet:g.pet})) };
@@ -546,8 +577,23 @@ export async function startDaemon(deps: DaemonDeps) {
     try {
       // Household's own throwaway VMs: their narrow allowlists, and a token each (no credentials to fill in).
       const own = [...utilities.values()];
-      const credentials = { ...staged.credentials, pets: [...staged.credentials.pets, ...own.map(({ subject }) => ({ house: subject.name, pet: subject.pet, credentials: [] }))] };
+      // Each token is issued for its agent's placement (role and parent), as the directory below has it: a name placed
+      // otherwise now gets a new token; one placed twice gets one no agent has. A token from before placements is kept
+      // only when its VM's labels record the same placement (`recorded`).
+      const placement = (house: string, pet: string) => {
+        const found = wanted.filter(each => each.house === house && each.pet === pet);
+        const recorded = pets.recordedPlacement(house, pet);
+        return { placement: found.length === 1 ? placementOf(profileOf(found[0]!)) : AMBIGUOUS_PLACEMENT, ...(recorded === undefined ? {} : { recorded }) };
+      };
+      const credentials = { ...staged.credentials, pets: [
+        ...staged.credentials.pets.map(each => ({ ...each, ...placement(each.house, each.pet) })),
+        ...own.map(({ subject }) => ({ house: subject.name, pet: subject.pet, credentials: [], placement: placementOf(PROFILES.utility) })),
+      ] };
       const result = await network.reconcile([...specsOf(household, wanted), ...own], credentials, access);
+      // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
+      // is in it, and only the token published for it now, issued for the placement it has there, gets its profile.
+      directory = agentDirectory(wanted, own.map(({ subject }) => ({ house: subject.name, pet: subject.pet })), result.tokens);
+      notePlacements(wanted);
       subjects = result.subjects;
       staged.commit();
       allowances.follow(wanted, household.keys, household.timezone);
@@ -604,7 +650,7 @@ export async function startDaemon(deps: DaemonDeps) {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
     const latest = await config.load();
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
-    const refreshed = placePets(agents, scouts.expanded(sideworkers.expanded(latest)), knownChannelKinds());
+    const refreshed = placePets(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), knownChannelKinds());
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
     await applyNetwork(household, wanted);
     appliedHousehold = household;
@@ -722,6 +768,27 @@ export async function startDaemon(deps: DaemonDeps) {
       if (withdrawn) events.info(`bot ${house.name}/${pet.name}: ${withdrawn} queued inbox event(s) withdrawn: no longer for it`);
     }
   };
+  /**
+   * The config as Household may place it: a bot whose name a sideworker's or scout run's record still holds (a bot
+   * configured by hand meanwhile; Household's own edits refuse it) is held back, not placed, with no token, directory
+   * entry or mailbox, until that record is gone, and said in the reload's warnings. Never two agents under one name, and
+   * never a helper's parent's memory, connectors or thread for the bot.
+   */
+  const placeable = (configured: Household): { household: Household; clashes: string[] } => {
+    const clashes: string[] = [];
+    const houses = configured.houses.map((house) => {
+      const held = new Set<string>();
+      for (const pet of house.pets) {
+        const worker = sideworkers.worker(house.name, pet.name);
+        const run = worker ? undefined : scouts.holdsName(house.name, pet.name) ? scouts.run(house.name, pet.name) : undefined;
+        if (!worker && !run) continue;
+        held.add(pet.name);
+        clashes.push(`workspace ${house.name}: bot ${pet.name} clashes with running ${worker ? `sideworker ${worker.name} of ${worker.parent}` : `scout ${run!.id} of ${run!.parent}`}; close it first (the bot is not started until then)`);
+      }
+      return withoutPets(house, held);
+    });
+    return { household: clashes.length ? { ...configured, houses } : configured, clashes };
+  };
   const reload = (loaded?: Household) =>
     enqueue(async () => {
       const configured = loaded ?? (await config.load());
@@ -738,7 +805,9 @@ export async function startDaemon(deps: DaemonDeps) {
           if (excess > Math.max(0, oldExcess) || excess > 0 && house.pets.some(p => p.enabled !== false && previous?.pets.some(old => old.name === p.name && old.enabled === false))) throw new HouseholdError(`Workspace '${house.name}' resource budget exceeded (${key}); close helpers or increase capacity before reloading.`);
         }
       }
-      const household = scouts.expanded(sideworkers.expanded(configured));
+      const { household: allowed, clashes } = placeable(configured);
+      for (const clash of clashes) events.error(clash);
+      const household = scouts.expanded(sideworkers.expanded(allowed));
       const { houses } = household;
       const wanted = placePets(agents, household, knownChannelKinds()); // before any docker work: an unknown agent or key changes nothing
       assertOwners(houses); // nor an owner id typed wrong
@@ -773,12 +842,12 @@ export async function startDaemon(deps: DaemonDeps) {
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       delivery.setPets(wanted);
-      const warnings = houses.flatMap((house) =>
+      const warnings = [...clashes, ...houses.flatMap((house) =>
         house.channels.flatMap((channel) => {
           const problem = chat.problem(house.name, channelKey(channel));
           return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];
         }),
-      );
+      )];
       const { started, removed } = await pets.reconcile(wanted, announceStopped);
       for (const pet of started) delivery.restarted(pet.house, pet.pet); // before anything reaches the new session
       for (const name of removed) events.info(`removed ${name}: no longer in the config (its home volume stays)`);
@@ -832,7 +901,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await config.updatePet(house, pet, { enabled: false });
     await applyConfig();
     events.info(`bot ${house}/${pet}: disabled`);
-  }, (house, pet) => sideworkers.memoryOwner(house, pet));
+  }, memoryOwner);
 
   /** The web UI, or why it is off: never a reason for the daemon (and the pets) not to run. */
   /** The web API as the CLI calls it over the control socket; set when the web routes are. */
@@ -942,9 +1011,6 @@ export async function startDaemon(deps: DaemonDeps) {
     },
   });
   let agentApi: ReturnType<typeof serveAgentApi> | undefined;
-  // An MCP caller's role, as the services that start helpers know it: its tools are its role's (`PROFILES`). Any other
-  // caller counts as a bot, a sign-in VM's too: no utility profile is read here.
-  const roleOfCaller = (caller: PetIdentity): ReturnType<typeof roleOf> => scouts.isScout(caller) ? "scout" : sideworkers.worker(caller.house, caller.pet) ? "sideworker" : "bot";
   // A bot that keeps trying a host its policy does not allow: one line for the repeats, not one each.
   const denies = new DenyFolding((entry) => events.append({ type: "proxy", ...entry }));
   events.info("starting: host proxy and isolated bot VMs");
@@ -954,11 +1020,11 @@ export async function startDaemon(deps: DaemonDeps) {
       const loaded = await config.load();
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
       deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
-      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesDirectory(paths)), chat, events, (house,pet)=>{
+      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, caller => directory.profileOfCaller(caller), {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesDirectory(paths)), chat, events, (house,pet)=>{
         // A scout's home is in its run's storage, not among the pets' homes.
         const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
         return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
-      })], caller => roleOfCaller(caller) !== "bot", {allow:(c,name)=>mayUseTool(PROFILES[roleOfCaller(c)],name),redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
+      })], {redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
         toolFailureLog(failures)) });
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
       deps.reservedPorts?.add(agentApi.port);

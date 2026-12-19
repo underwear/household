@@ -423,8 +423,8 @@ test("pets come up; the house gets the hosts its pets' keys go to; each pet's ke
     expect(readFileSync(`${paths.gatewaySecretsDir}/key.claude`, "utf8")).toBe(KEY);
     const policy = JSON.stringify(policyOf(paths));
     expect(JSON.parse(policy).keys).toEqual([
-      { house: "work", pet: "sibling", credentials: [{ target: anthropic, header: "authorization", prefix: "Bearer ", secret: "key.claude", strip: ["authorization", "x-api-key"] }] },
-      { house: "work", pet: "chair", credentials: [{ target: anthropic, header: "x-api-key", prefix: "", secret: "key.api", strip: ["x-api-key", "authorization"] }] },
+      { house: "work", pet: "sibling", credentials: [{ target: anthropic, header: "authorization", prefix: "Bearer ", secret: "key.claude", strip: ["authorization", "x-api-key"] }], placement: "bot" },
+      { house: "work", pet: "chair", credentials: [{ target: anthropic, header: "x-api-key", prefix: "", secret: "key.api", strip: ["x-api-key", "authorization"] }], placement: "bot" },
     ]);
     expect(policy).not.toContain(KEY);
     // The pet holds the placeholder of its key's kind, never a value.
@@ -473,11 +473,17 @@ test("an unknown agent fails the reload before any container changes", async () 
 const RULE = "─".repeat(40);
 const READY = `${RULE}\n❯\u00a0\n${RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`;
 
+/** The identity headers the gateway relay sets for `pet` of work: with its token's placement and generation, if it has a token. */
+function relayed(paths: ReturnType<typeof resolvePaths>, pet: string) {
+  const secret = readFileSync(`${paths.gatewaySecretsDir}/household-agent-api`, "utf8");
+  const token = policyOf(paths).tokens.find((entry) => entry.house === "work" && entry.pet === pet);
+  return { "x-household-secret": secret, "x-household-house": "work", "x-household-pet": pet, ...(token?.placement === undefined ? {} : { "x-household-placement": token.placement }), ...(token ? { "x-household-generation": token.sha256 } : {}) };
+}
+
 /** Posts a hook payload to the agent API the way the gateway relay would. */
 async function postEvent(paths: ReturnType<typeof resolvePaths>, pet: string, payload: object) {
-  const secret = readFileSync(`${paths.gatewaySecretsDir}/household-agent-api`, "utf8");
   const url = `${policyOf(paths).agentApi}/events`;
-  const headers = { "x-household-secret": secret, "x-household-house": "work", "x-household-pet": pet };
+  const headers = relayed(paths, pet);
   return fetch(url, { method: "POST", headers, body: JSON.stringify(payload) });
 }
 
@@ -556,11 +562,10 @@ test("after a restart, a pet left with a dialog on screen holds its messages unt
 
 /** Calls the agent API's MCP server the way the gateway relay would. */
 async function callMcp(paths: ReturnType<typeof resolvePaths>, pet: string, body: object) {
-  const secret = readFileSync(`${paths.gatewaySecretsDir}/household-agent-api`, "utf8");
   const url = `${policyOf(paths).agentApi}/mcp`;
-  const headers = { "x-household-secret": secret, "x-household-house": "work", "x-household-pet": pet, "content-type": "application/json" };
+  const headers = { ...relayed(paths, pet), "content-type": "application/json" };
   const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }) });
-  return (await response.json()) as { result: any };
+  return (await response.json()) as { result: any; error?: { code: number; message: string } };
 }
 
 test("a turn on the person's message gets its live message in the pet's thread; hooks are answered at once, the channel hanging or not", async () => {
@@ -655,8 +660,9 @@ test("the person's message reaches the pet's session; its reply through MCP reac
     for (const message of ["500", 500]) {
       expect((await react({ channel: "c1", message, emoji: "👍" })).result).toEqual({ content: [{ type: "text", text: `500 ${raw}` }], isError: true });
     }
+    // A pet Household has not placed has no tools: its call is refused before any tool runs.
     const ghost = await callMcp(paths, "ghost", { method: "tools/call", params: { name: "reply", arguments: { text: "x" } } });
-    expect(ghost.result).toEqual({ content: [{ type: "text", text: "unknown bot work/ghost" }], isError: true });
+    expect(ghost.error).toEqual({ code: -32602, message: "unknown tool reply" });
   } finally {
     await daemon.stop();
   }

@@ -141,6 +141,23 @@ export function assertCanCreateHouse(household: Household, name: string): void {
   if (findHouse(household, name)) throw new HouseholdError(`workspace '${name}' already exists`);
 }
 
+/**
+ * `house` without its pets `names`, and without them in its channels (a channel's default among them dropped), inboxes,
+ * volumes and scouts' routine lists: as if they were not configured. For pets Household holds back for now.
+ */
+export function withoutPets(house: House, names: ReadonlySet<string>): House {
+  if (!house.pets.some((pet) => names.has(pet.name))) return house;
+  const kept = (list: readonly string[]) => list.filter((name) => !names.has(name));
+  return {
+    ...house,
+    pets: house.pets.filter((pet) => !names.has(pet.name)),
+    channels: house.channels.map(({ default: first, ...channel }) => ({ ...channel, pets: kept(channel.pets), ...(first === undefined || names.has(first) ? {} : { default: first }) })),
+    ...(house.inboxes ? { inboxes: house.inboxes.map((inbox) => ({ ...inbox, pets: kept(inbox.pets), quiet: kept(inbox.quiet) })) } : {}),
+    ...(house.volumes ? { volumes: house.volumes.map((volume) => ({ ...volume, bots: kept(volume.bots) })) } : {}),
+    ...(house.scouts ? { scouts: house.scouts.map((scout) => scout.routine ? { ...scout, routine: kept(scout.routine) } : scout) } : {}),
+  };
+}
+
 export function assertCanAddPet(household: Household, houseName: string, pet: string): void {
   assertPetName(pet);
   const house = findHouse(household, houseName);

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { agentRoutes } from "../../src/app/agent-routes";
+import { PROFILES } from "../../src/core/agent-profile";
 
 test("network MCP tools list current allowances, require a reason, reject extra arguments and forward cancellation", async () => {
   const requests: unknown[][] = [];
@@ -7,6 +8,7 @@ test("network MCP tools list current allowances, require a reason, reject extra 
     { onPayload: async () => ({}) },
     { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) },
     { find: async () => ({ messages: [], more: false }) },
+    () => PROFILES.bot,
     {
       list: (house, pet) => { requests.push([house, pet]); return { allowed: [{ host: "github.com", port: 443 }], temporary: [] }; },
       request: async (house, pet, domain, reason, port, signal) => {

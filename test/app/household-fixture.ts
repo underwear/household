@@ -102,6 +102,10 @@ export async function householdFixture() {
   let gateway: HostNetworkPlane | undefined;
   const fixture = {
     paths, config, runtime, agents, lines, channels, queued,
+    /** The pets' capabilities (raw tokens), as the daemon's gateway has their digests. */
+    get tokens() { return services.tokens; },
+    /** Reads the token registry's file again before the next `start()`, as a new daemon process does. */
+    reopenTokens: () => services.reopenTokens(),
     /** The gateway of the running daemon: what it was last told (its policy). */
     get gateway() { return gateway!; },
     /** The fixture's Telegram chat, once the daemon has opened it. */
@@ -118,11 +122,25 @@ export async function householdFixture() {
       try { return look(store); } finally { store.close(); }
     },
     api: (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) }),
-    /** Calls the agent API's MCP server as `pet` of `house`, the way the gateway relay would. */
-    mcp: async (pet: string, body: object, house: string = FIXTURE.house) => {
+    /**
+     * Calls the agent API's MCP server as `pet` of `house`, the way the gateway relay would: with the placement and
+     * generation of the token published for it (none for a name without a token), or `placement` when given.
+     */
+    mcp: async (pet: string, body: object, house: string = FIXTURE.house, placement?: string) => {
       const secret = readFileSync(`${paths.gatewaySecretsDir}/household-agent-api`, "utf8");
-      const headers = { "x-household-secret": secret, "x-household-house": house, "x-household-pet": pet, "content-type": "application/json" };
+      const token = gateway!.policy.tokens.find((entry) => entry.house === house && entry.pet === pet);
+      const shown = placement ?? token?.placement;
+      const headers = { "x-household-secret": secret, "x-household-house": house, "x-household-pet": pet, ...(shown === undefined ? {} : { "x-household-placement": shown }), ...(token ? { "x-household-generation": token.sha256 } : {}), "content-type": "application/json" };
       const response = await fetch(`${gateway!.policy.agentApi}/mcp`, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }) });
+      return (await response.json()) as { result: any; error?: { code: number; message: string } };
+    },
+    /**
+     * Calls the MCP server through the gateway's relay, as a VM does: with a pet token (`x-household-token`) and
+     * whatever identity headers it likes, which the relay drops for the identity its token is.
+     */
+    relay: async (token: string, body: object, headers: Record<string, string> = {}) => {
+      const response = await fetch(`${gateway!.relayUrl}/mcp`, { method: "POST", headers: { ...headers, "x-household-token": token, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }) });
+      if (!response.ok) throw new Error(`relay answered ${response.status}: ${await response.text()}`);
       return (await response.json()) as { result: any; error?: { code: number; message: string } };
     },
   };

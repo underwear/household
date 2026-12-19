@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { agentRoutes } from "../../src/app/agent-routes";
+import { PROFILES } from "../../src/core/agent-profile";
 
 function setup(run: (house: string, pet: string) => Promise<{ status: "complete" | "failed" | "skipped"; logPath: string; statusPath: string }>) {
   const routes = agentRoutes(
     { onPayload: async () => ({}) },
     { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) },
     { find: async () => ({ messages: [], more: false }) },
-    undefined, { runEnvironmentSetup: run },
+    () => PROFILES.bot, undefined, { runEnvironmentSetup: run },
   );
   return async (args: object) => {
     const response = await routes({ house: "work", pet: "sibling" }, new Request("http://house/mcp", {

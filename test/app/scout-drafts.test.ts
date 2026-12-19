@@ -630,12 +630,12 @@ test("scout_draft: for a workspace's own bots, never scouts or sideworkers; bots
   const f = await fixture();
   const houses = [{ name: "work", features: { scouts: true }, network: { kind: "allowlist" as const, allow: [] }, people: { owners: [] }, channels: [],
     pets: [{ name: "sibling" }, { name: "helper", sideworker: { parent: "sibling" } }, { name: "scout-1", scout: {} }] }] as never;
-  const allowed = mayDraft(() => houses, c => c.pet.startsWith("scout-"));
+  const allowed = mayDraft(() => houses);
   expect(allowed(sibling)).toBe(true);
   expect(allowed({ house: "work", pet: "helper" })).toBe(false);
   expect(allowed({ house: "work", pet: "scout-1" })).toBe(false);
   expect(allowed({ house: "home", pet: "sibling" })).toBe(false);
-  expect(mayDraft(() => [{ ...(houses as never as object[])[0], features: { scouts: false } }] as never, () => false)(sibling)).toBe(false);
+  expect(mayDraft(() => [{ ...(houses as never as object[])[0], features: { scouts: false } }] as never)(sibling)).toBe(false);
   const tools = scoutDraftTools(f.drafts, allowed);
   expect(tools.map(tool => tool.name)).toEqual(["scout_draft"]);
   expect(JSON.parse(await tools[0]!.call(sibling, meter()))).toMatchObject({ status: "waiting_owner", scout: "meter" });

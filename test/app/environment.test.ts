@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { petEnvironment } from "../../src/app/environment";
 import { agentRoutes } from "../../src/app/agent-routes";
+import { PROFILES } from "../../src/core/agent-profile";
 import { ConfigStore } from "../../src/infra/config-store";
 import { tempDir } from "../helpers";
 
@@ -16,7 +17,7 @@ function fixture() {
     environmentSetupResult: (_h, _p, phase) => phase === "onStart" ? undefined : result,
     runEnvironmentSetup: async (...args) => { calls.push(args); return result; },
   }, (job) => job(), () => true);
-  const routes = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }, undefined, environment);
+  const routes = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }, () => PROFILES.bot, undefined, environment);
   const call = async (name: string, args: unknown = {}) => {
     const response = await routes({ house: "work", pet: "sibling" }, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ id: 1, method: "tools/call", params: { name, arguments: args } }) }));
     return (await response.json()).result;

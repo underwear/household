@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { PET_TOKEN_HEADER, type Caller, type PetIdentity, type PetTokenIdentity } from "../core/egress";
+import { AMBIGUOUS_PLACEMENT, PET_TOKEN_HEADER, type Caller, type PetIdentity, type PetTokenIdentity } from "../core/egress";
 import { HouseholdError } from "../core/errors";
 import { NAME_PATTERN, PET_NAME_PATTERN } from "../core/names";
 
@@ -31,9 +31,23 @@ export function petTokenFrom(caller: Caller): { present: boolean; token?: string
   return token === undefined ? { present: false } : { present: true, token };
 }
 
+/** A token as the registry keeps it: whose, the raw value, and the placement it was issued for (none: from before placements). */
+interface Issued { house: string; pet: string; token: string; placement?: string }
+
+/**
+ * An identity the gateway is to publish, with the placement its token is to be issued for and, when its runtime
+ * records one, the placement its VM was launched for (`recorded`: metadata Household wrote and the VM cannot change).
+ */
+export interface WantedToken extends PetIdentity { placement?: string; recorded?: string }
+
+/** The registry as a publication would leave it: what to publish, and `commit` to make it the registry's. */
+export interface StagedTokens { entries: PetTokenIdentity[]; commit(): void }
+
+const mint = (): string => randomBytes(32).toString("base64url");
+
 /** Single daemon writer. Only this host file contains raw capabilities; policy carries their digests. */
 export class PetTokenRegistry {
-  private readonly pets = new Map<string, { house: string; pet: string; token: string }>();
+  private pets = new Map<string, Issued>();
   constructor(private readonly path: string) {
     if (!existsSync(path)) return;
     try {
@@ -43,7 +57,8 @@ export class PetTokenRegistry {
       const seen = new Set<string>();
       for (const entry of data.pets) {
         if (!entry || !validPet(entry) || typeof entry.token !== "string" || !TOKEN.test(entry.token) || this.pets.has(identityKey(entry)) || seen.has(entry.token)) throw new Error();
-        this.pets.set(identityKey(entry), { house: entry.house, pet: entry.pet, token: entry.token }); seen.add(entry.token);
+        if (entry.placement !== undefined && typeof entry.placement !== "string") throw new Error();
+        this.pets.set(identityKey(entry), { house: entry.house, pet: entry.pet, token: entry.token, ...(entry.placement === undefined ? {} : { placement: entry.placement }) }); seen.add(entry.token);
       }
       chmodSync(path, 0o600);
     } catch { throw new HouseholdError("bot capability registry is invalid; its credentials were not loaded"); }
@@ -54,27 +69,57 @@ export class PetTokenRegistry {
     const key = identityKey(identity);
     const current = this.pets.get(key);
     if (current) return current.token;
-    const token = randomBytes(32).toString("base64url");
-    this.pets.set(key, { house: identity.house, pet: identity.pet, token }); this.save(); return token;
+    const token = mint();
+    const next = new Map(this.pets).set(key, { house: identity.house, pet: identity.pet, token });
+    this.save(next); this.pets = next; return token;
   }
 
-  /** Publish exactly the wanted identities; removed pets lose their capability permanently. */
-  entries(wanted: PetIdentity[]): PetTokenIdentity[] {
+  /**
+   * The registry as publishing exactly `wanted` would leave it, not applied until `commit` (which writes it first, and
+   * changes nothing when that fails). Removed pets lose their capability permanently. Each token is issued for one
+   * placement:
+   * - a name now placed otherwise than its token was issued for gets a new token, so the old one (in an old VM a
+   *   failed replacement left running) names nothing;
+   * - a name wanted under two placements at once gets a new one issued for `AMBIGUOUS_PLACEMENT`, which no agent has,
+   *   and another once it has one placement again;
+   * - a token from before placements is kept only when its VM's recorded placement is the one wanted, and issued anew
+   *   otherwise.
+   */
+  stage(wanted: WantedToken[]): StagedTokens {
     if (!wanted.every(validPet)) throw new HouseholdError("invalid bot identity for capability registry");
     const names = new Set(wanted.map(identityKey));
-    let changed = false;
-    for (const key of this.pets.keys()) if (!names.has(key)) { this.pets.delete(key); changed = true; }
+    const next = new Map([...this.pets].filter(([key]) => names.has(key)).map(([key, issued]) => [key, { ...issued }]));
+    let changed = next.size !== this.pets.size;
+    const placements = new Map<string, string | undefined>(), recorded = new Map<string, string | undefined>();
+    for (const pet of wanted) {
+      const key = identityKey(pet);
+      placements.set(key, !placements.has(key) || placements.get(key) === pet.placement ? pet.placement : AMBIGUOUS_PLACEMENT);
+      recorded.set(key, !recorded.has(key) || recorded.get(key) === pet.recorded ? pet.recorded : undefined);
+    }
     const unique = [...new Map(wanted.map(pet => [identityKey(pet), pet])).values()];
-    const result = unique.map(identity => ({ house: identity.house, pet: identity.pet, sha256: hashPetToken(this.tokenFor(identity)) }));
-    if (changed) this.save();
-    return result;
+    const entries = unique.map(({ house, pet }) => {
+      const key = identityKey({ house, pet }), placement = placements.get(key), current = next.get(key);
+      const kept = current !== undefined && (current.placement === placement || current.placement === undefined && (placement === undefined || placement !== AMBIGUOUS_PLACEMENT && recorded.get(key) === placement));
+      if (!kept) { next.set(key, { house, pet, token: mint(), ...(placement === undefined ? {} : { placement }) }); changed = true; }
+      else if (current.placement !== placement) { current.placement = placement; changed = true; }
+      const issued = next.get(key)!;
+      return { house, pet, sha256: hashPetToken(issued.token), ...(issued.placement === undefined ? {} : { placement: issued.placement }) };
+    });
+    return { entries, commit: () => { if (!changed) return; this.save(next); this.pets = next; } };
   }
 
-  private save(): void {
+  /** Publish exactly the wanted identities at once (`stage`, then `commit`). */
+  entries(wanted: WantedToken[]): PetTokenIdentity[] {
+    const staged = this.stage(wanted);
+    staged.commit();
+    return staged.entries;
+  }
+
+  private save(pets: Map<string, Issued>): void {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     if (lstatSync(this.path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new HouseholdError("bot capability registry must be a plain file");
     const tmp = `${this.path}.${randomBytes(8).toString("hex")}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ version: 1, pets: [...this.pets.values()] }) + "\n", { mode: 0o600, flag: "wx" });
+    writeFileSync(tmp, JSON.stringify({ version: 1, pets: [...pets.values()] }) + "\n", { mode: 0o600, flag: "wx" });
     renameSync(tmp, this.path);
   }
 }

@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { PET_TOKEN_HEADER, type Caller } from "../../src/core/egress";
+import { AMBIGUOUS_PLACEMENT, PET_TOKEN_HEADER, type Caller } from "../../src/core/egress";
 import { hashPetToken, PetTokenRegistry, petTokenFrom } from "../../src/infra/pet-token-registry";
 import { identifyPet, type GatewayPolicy } from "../../src/infra/gateway-policy";
 
@@ -30,8 +30,8 @@ test("same-source callers are distinguished by token; absence, invalid, removed 
   const registry = new PetTokenRegistry(join(temp(), "tokens"));
   const first = registry.tokenFor(a), second = registry.tokenFor(b);
   const policy: GatewayPolicy = { rules: [], tokens: registry.entries([a, b]) };
-  expect(identifyPet(policy, caller({ [PET_TOKEN_HEADER]: first }))).toEqual(a);
-  expect(identifyPet(policy, caller({ "proxy-authorization": basic(second) }))).toEqual(b);
+  expect(identifyPet(policy, caller({ [PET_TOKEN_HEADER]: first }))).toEqual({ ...a, generation: hashPetToken(first) });
+  expect(identifyPet(policy, caller({ "proxy-authorization": basic(second) }))).toEqual({ ...b, generation: hashPetToken(second) });
   const invalid: Record<string, string>[] = [{}, { [PET_TOKEN_HEADER]: "" }, { [PET_TOKEN_HEADER]: "x".repeat(43) }, { [PET_TOKEN_HEADER]: first, "proxy-authorization": basic(second) }, { "proxy-authorization": "Basic !!!!" }];
   for (const headers of invalid) expect(identifyPet(policy, caller(headers))).toBeUndefined();
   policy.tokens = registry.entries([a]);
@@ -66,6 +66,95 @@ test("pet capabilities persist for underscore names without broadening house ide
   const token = registry.tokenFor(pet);
   expect(new PetTokenRegistry(file).tokenFor(pet)).toBe(token);
   const policy: GatewayPolicy = { rules: [], tokens: registry.entries([pet]) };
-  expect(identifyPet(policy, caller({ [PET_TOKEN_HEADER]: token }))).toEqual(pet);
+  expect(identifyPet(policy, caller({ [PET_TOKEN_HEADER]: token }))).toEqual({ ...pet, generation: hashPetToken(token) });
   expect(() => registry.tokenFor({ house: "my_house", pet: "valid" })).toThrow("invalid bot identity");
+});
+
+test("a token is issued for one placement: a name placed otherwise gets a new one, and the old one names nothing", () => {
+  const file = join(temp(), "tokens"), registry = new PetTokenRegistry(file);
+  const worker = { ...a, placement: "sideworker/bob" };
+  const [first] = registry.entries([worker]);
+  const old = registry.tokenFor(a);
+  expect(first).toEqual({ ...a, placement: "sideworker/bob", sha256: hashPetToken(old) });
+  // The same placement keeps its token, across a restart too.
+  expect(new PetTokenRegistry(file).entries([worker])).toEqual([first!]);
+  // A bot now has the name: a new token, issued for it; the old one is in no policy.
+  const policy: GatewayPolicy = { rules: [], tokens: registry.entries([{ ...a, placement: "bot" }]) };
+  const fresh = registry.tokenFor(a);
+  expect(fresh).not.toBe(old);
+  expect(policy.tokens).toEqual([{ ...a, placement: "bot", sha256: hashPetToken(fresh) }]);
+  expect(identifyPet(policy, caller({ [PET_TOKEN_HEADER]: old }))).toBeUndefined();
+  expect(identifyPet(policy, caller({ [PET_TOKEN_HEADER]: fresh }))).toEqual({ ...a, placement: "bot", generation: hashPetToken(fresh) });
+  expect(new PetTokenRegistry(file).tokenFor(a)).toBe(fresh);
+  // Another parent is another placement.
+  registry.entries([worker]);
+  const moved = registry.tokenFor(a);
+  registry.entries([{ ...a, placement: "sideworker/carol" }]);
+  expect(registry.tokenFor(a)).not.toBe(moved);
+});
+
+test("a name wanted under two placements at once gets a token no agent has, and a new one once it has one placement again", () => {
+  const registry = new PetTokenRegistry(join(temp(), "tokens"));
+  const worker = { ...a, placement: "sideworker/bob" }, bot = { ...a, placement: "bot" };
+  registry.entries([worker]);
+  const helper = registry.tokenFor(a);
+  // Both at once: a new token, issued for the ambiguous placement.
+  expect(registry.entries([bot, worker])).toEqual([{ ...a, placement: AMBIGUOUS_PLACEMENT, sha256: hashPetToken(registry.tokenFor(a)) }]);
+  const ambiguous = registry.tokenFor(a);
+  expect(ambiguous).not.toBe(helper);
+  expect(registry.entries([worker, bot])[0]!.placement).toBe(AMBIGUOUS_PLACEMENT);
+  expect(registry.tokenFor(a)).toBe(ambiguous); // still ambiguous: no new token each time
+  // The bot alone: yet another token, issued for it; the one from while it was ambiguous names nothing.
+  const [resolved] = registry.entries([bot]);
+  expect(registry.tokenFor(a)).not.toBe(ambiguous);
+  expect(resolved).toEqual({ ...a, placement: "bot", sha256: hashPetToken(registry.tokenFor(a)) });
+});
+
+test("upgrade: a token from before placements is kept only when its VM's labels record the same placement", () => {
+  const legacy = (placementOfToken?: string) => {
+    const file = join(temp(), "tokens");
+    writeFileSync(file, JSON.stringify({ version: 1, pets: [{ ...a, token: "t".repeat(43), ...(placementOfToken ? { placement: placementOfToken } : {}) }] }));
+    return { file, registry: new PetTokenRegistry(file) };
+  };
+  // Proven: kept, and from now on issued for that placement.
+  const proven = legacy();
+  expect(proven.registry.entries([{ ...a, placement: "bot", recorded: "bot" }])).toEqual([{ ...a, placement: "bot", sha256: hashPetToken("t".repeat(43)) }]);
+  expect(JSON.parse(readFileSync(proven.file, "utf8")).pets).toEqual([{ ...a, token: "t".repeat(43), placement: "bot" }]);
+  // Not proven (no label, another placement on it, or an ambiguous name): issued anew.
+  for (const wanted of [[{ ...a, placement: "bot" }], [{ ...a, placement: "bot", recorded: "sideworker/bob" }], [{ ...a, placement: "bot", recorded: "bot" }, { ...a, placement: "sideworker/bob", recorded: "bot" }]]) {
+    const unproven = legacy();
+    unproven.registry.entries(wanted);
+    expect(unproven.registry.tokenFor(a)).not.toBe("t".repeat(43));
+  }
+  // A recorded placement never keeps a token issued for another one.
+  const issued = legacy("sideworker/bob");
+  issued.registry.entries([{ ...a, placement: "bot", recorded: "bot" }]);
+  expect(issued.registry.tokenFor(a)).not.toBe("t".repeat(43));
+  // A token minted ahead of its first publication proves nothing either.
+  const registry = new PetTokenRegistry(join(temp(), "tokens"));
+  const ahead = registry.tokenFor(b);
+  registry.entries([{ ...b, placement: "utility" }]);
+  expect(registry.tokenFor(b)).not.toBe(ahead);
+  writeFileSync(issued.file, JSON.stringify({ version: 1, pets: [{ ...a, token: "t".repeat(43), placement: 7 }] }));
+  expect(() => new PetTokenRegistry(issued.file)).toThrow("registry is invalid");
+});
+
+test("a staged publication changes nothing until it is committed, and a commit that cannot be written changes nothing", () => {
+  const root = temp(), file = join(root, "tokens"), registry = new PetTokenRegistry(file);
+  registry.entries([{ ...a, placement: "bot" }, { ...b, placement: "bot" }]);
+  const before = readFileSync(file, "utf8"), tokenA = registry.tokenFor(a), tokenB = registry.tokenFor(b);
+  // Would remove b and issue a anew: dropped uncommitted, neither happened.
+  const staged = registry.stage([{ ...a, placement: "sideworker/bob" }]);
+  expect(staged.entries[0]!.sha256).not.toBe(hashPetToken(tokenA));
+  expect([registry.tokenFor(a), registry.tokenFor(b), readFileSync(file, "utf8")]).toEqual([tokenA, tokenB, before]);
+  // The file cannot be written: the commit fails, and the registry stays as it was.
+  rmSync(file); mkdirSync(file);
+  expect(() => staged.commit()).toThrow();
+  expect([registry.tokenFor(a), registry.tokenFor(b)]).toEqual([tokenA, tokenB]);
+  rmSync(file, { recursive: true }); writeFileSync(file, before);
+  // Committed: both happened, in the file too.
+  staged.commit();
+  expect(registry.tokenFor(a)).not.toBe(tokenA);
+  expect(new PetTokenRegistry(file).tokenFor(a)).toBe(registry.tokenFor(a));
+  expect(readFileSync(file, "utf8")).not.toContain(tokenB);
 });

@@ -51,7 +51,7 @@ afterAll(() => {
 
 const work = { kind: "house", name: "work" } as const;
 /** Who the identity seam says is calling. */
-let who: { house: string; pet: string } | undefined = { house: "work", pet: "sibling" };
+let who: { house: string; pet: string; placement?: string } | undefined = { house: "work", pet: "sibling" };
 const known = (): GatewayPolicy => ({
   rules: [{ subject: work, policy: { kind: "allowlist", allow: [] }, intercept: [] }],
   tokens: [],
@@ -80,6 +80,16 @@ test("identity comes from the gateway's seam; spoofed identity and secret header
       }),
     },
   ]);
+});
+
+test("the placement the caller's token was issued for goes on as the seam says, never as the caller says", async () => {
+  policy = known();
+  seen.length = 0;
+  who = { house: "work", pet: "sibling", placement: "sideworker/chair" };
+  await call("/mcp", { method: "POST", headers: { "x-household-placement": "bot" }, body: "{}" });
+  who = { house: "work", pet: "sibling" };
+  await call("/mcp", { method: "POST", headers: { "x-household-placement": "bot" }, body: "{}" });
+  expect(seen.map(({ headers }) => headers["x-household-placement"])).toEqual(["sideworker/chair", undefined]);
 });
 
 test("an unidentified caller is refused; without the agent API's secret nothing goes through", async () => {
