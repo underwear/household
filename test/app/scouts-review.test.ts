@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { Scouts } from "../../src/app/scouts";
+import { ScoutSecretRequests } from "../../src/app/scout-secrets";
 import type { ScoutDeps } from "../../src/app/scouts";
 import type { ScoutRun } from "../../src/core/scouts";
+import type { PostRef } from "../../src/core/channel";
 import { scoutDefinitionSchema } from "../../src/infra/config-schema";
 const definition = { ...scoutDefinitionSchema.parse({ name: "expert", description: "Test" }), agent: "codex-app-server", key: "codex", resources: { cpus: 1, memoryMiB: 1024 } };
 function fixture() {
@@ -190,13 +192,13 @@ test("a stale Deny or an escalation that expired from before the uncertainty doe
   f.deps.secret = async (_r, _k, value) => { f.delivered.push(value); failWrites = true; };
   const pin = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status;
   await f.scouts.askSecret(self, "pin");
-  const { seen } = f.scouts.escalation(caller, self.pet, "pin");
+  f.scouts.escalation(caller, self.pet, "pin");
   const owner = f.scouts.ownerSecret(self, "pin", "5678"); await settle();
   await f.scouts.giveSecret(caller, self.pet, "pin", "1234"); await settle();
   cards[1]!("yes"); await settle(); await settle(); failWrites = false;
   expect(pin()).toBe("delivering");
   // The escalation's time runs out and the owner's old card says Deny: neither refuses the uncertain request.
-  f.scouts.secretUnanswered(self, "pin", seen);
+  f.scouts.secretUnanswered(self, "pin");
   cards[0]!("no"); await settle();
   expect(pin()).toBe("delivering");
   expect(cards).toHaveLength(3);
@@ -205,4 +207,124 @@ test("a stale Deny or an escalation that expired from before the uncertainty doe
   expect(await owner).toEqual({ status: "refused" });
   expect(pin()).toBe("refused");
   expect(f.delivered).toEqual(["1234"]);
+});
+test("an escalation opened after a delivery became uncertain, then expired, leaves the request waiting; silence is not a Deny", async () => {
+  const f = fixture();
+  const cards: ((answer: "yes" | "no" | undefined) => void)[] = [], logs: string[] = [];
+  f.deps.choose = async (_caller, _card, signal) => new Promise(resolve => { cards.push(resolve); signal.addEventListener("abort", () => resolve(undefined)); });
+  f.deps.log = (line) => { logs.push(line); };
+  let failWrites = false;
+  const set = f.deps.store.set.bind(f.deps.store);
+  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  f.deps.secret = async (_r, _k, value) => { f.delivered.push(value); failWrites = true; };
+  const pin = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status;
+  await f.scouts.askSecret(self, "pin");
+  await f.scouts.giveSecret(caller, self.pet, "pin", "1234");
+  cards[0]!("yes"); await settle(); await settle(); failWrites = false;
+  expect(pin()).toBe("delivering");
+  // Escalated only now, and it expires: the request stays delivering, still to be decided; nothing is refused.
+  expect(f.scouts.escalation(caller, self.pet, "pin").key).toBe("pin");
+  f.scouts.secretUnanswered(self, "pin");
+  expect(pin()).toBe("delivering");
+  expect(f.sent.at(-1)).toContain("still waits for a decision: your human did not answer in time");
+  expect(f.sent.some((text) => text.includes("not supplied") || text.includes("refused"))).toBe(false);
+  expect(logs.at(-1)).toContain("no answer in time; its uncertain delivery still waits for a decision");
+  // The owner typed a value, but the escalation expires with its card open: the same, not a Deny.
+  const expiry = new AbortController();
+  const owner = f.scouts.ownerSecret(self, "pin", "5678", expiry.signal); await settle();
+  expiry.abort();
+  expect(await owner).toEqual({ status: "undecided" });
+  expect(pin()).toBe("delivering");
+  expect(f.scouts.escalation(caller, self.pet, "pin").key).toBe("pin");
+  // A fresh Allow delivers it.
+  f.deps.secret = async (_r, _k, value) => { f.delivered.push(value); };
+  await f.scouts.giveSecret(caller, self.pet, "pin", "1234");
+  cards.at(-1)!("yes"); await settle(); await settle();
+  expect(f.delivered).toEqual(["1234", "1234"]);
+  expect(pin()).toBe("given");
+});
+test("a pending request: an explicit Deny refuses it as the human's; an expired card refuses it as not answered in time", async () => {
+  const f = fixture();
+  const cards: ((answer: "yes" | "no" | undefined) => void)[] = [], logs: string[] = [];
+  f.deps.choose = async (_caller, _card, signal) => new Promise(resolve => { cards.push(resolve); signal.addEventListener("abort", () => resolve(undefined)); });
+  f.deps.log = (line) => { logs.push(line); };
+  const status = (key: string) => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === key)!.status;
+  await f.scouts.askSecret(self, "pin");
+  const denied = f.scouts.ownerSecret(self, "pin", "5678"); await settle();
+  cards[0]!("no");
+  expect(await denied).toEqual({ status: "refused" });
+  expect(status("pin")).toBe("refused");
+  expect(f.sent.at(-1)).toBe("Household: secret pin was refused by your human. Go on without it, or finish as blocked.");
+  expect(logs.at(-1)).toContain("secret pin refused by its human");
+  await f.scouts.askSecret(self, "otp");
+  const expiry = new AbortController();
+  const expired = f.scouts.ownerSecret(self, "otp", "1111", expiry.signal); await settle();
+  expiry.abort();
+  expect(await expired).toEqual({ status: "expired" });
+  expect(status("otp")).toBe("refused");
+  expect(f.sent.at(-1)).toBe("Household: secret otp was not supplied by your human in time. Go on without it, or finish as blocked.");
+  expect(logs.at(-1)).toContain("secret otp: no answer in time; not given");
+  expect(f.delivered).toEqual([]);
+});
+test("an escalation that expires when its refusal cannot be written: the timer throws nothing, the request stays pending, and it is logged", async () => {
+  const f = fixture();
+  const logs: string[] = [], rejections: unknown[] = [];
+  f.deps.log = (line) => { logs.push(line); };
+  const onRejection = (reason: unknown) => { rejections.push(reason); };
+  process.on("unhandledRejection", onRejection);
+  const pin = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status;
+  await f.scouts.askSecret(self, "pin");
+  const requests = new ScoutSecretRequests(f.scouts, async () => {});
+  // The escalation's own timer, as it is set: run by hand instead of after ten minutes.
+  const timers: (() => void)[] = [], realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((callback: () => void, ms?: number) => { if (ms === 600_000) timers.push(callback); return realSetTimeout(() => {}, 0); }) as typeof setTimeout;
+  try { expect(await requests.escalate(caller, self.pet, "pin")).toEqual({ status: "waiting_owner" }); }
+  finally { globalThis.setTimeout = realSetTimeout; }
+  expect(timers).toHaveLength(1);
+  let failWrites = true;
+  const set = f.deps.store.set.bind(f.deps.store);
+  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  expect(() => timers[0]!()).not.toThrow();
+  await settle();
+  process.off("unhandledRejection", onRejection);
+  expect(rejections).toEqual([]);
+  expect(pin()).toBe("pending");
+  expect(logs.at(-1)).toContain("secret pin: your human did not answer in time, but its refusal could not be recorded; it still waits for a decision");
+  expect(f.sent.at(-1)).toContain("still waits for a decision: your human did not answer in time, but Household could not record a refusal");
+  // An explicit Deny whose refusal cannot be written leaves it pending too.
+  const cards: ((answer: "yes" | "no" | undefined) => void)[] = [];
+  f.deps.choose = async (_caller, _card, signal) => new Promise(resolve => { cards.push(resolve); signal.addEventListener("abort", () => resolve(undefined)); });
+  const denied = f.scouts.ownerSecret(self, "pin", "5678"); await settle();
+  cards[0]!("no");
+  expect(await denied).toEqual({ status: "undecided" });
+  expect(pin()).toBe("pending");
+  // Writable again: it is still to be decided, and is escalated anew.
+  failWrites = false;
+  expect(f.scouts.escalation(caller, self.pet, "pin").key).toBe("pin");
+  requests.stop();
+});
+test("background card updates whose failure cannot be logged either: never an unhandled rejection", async () => {
+  const f = fixture();
+  const rejections: unknown[] = [];
+  let shows = 0, rewrites = 0;
+  const onRejection = (reason: unknown) => { rejections.push(reason); };
+  process.on("unhandledRejection", onRejection);
+  try {
+    // Every line falls back to stderr (see quietly.test.ts).
+    f.deps.log = () => { throw new Error("event log unwritable"); };
+    // Its card cannot be shown (show() fails), and the event log cannot say so.
+    f.deps.status = () => { shows++; throw new Error("channel down"); };
+    await f.scouts.finish(self, "success"); await settle(); await settle();
+    expect(shows).toBe(1);
+    // The card goes up, but the launch card in its pet's place cannot be rewritten, nor that logged.
+    f.deps.status = async () => { shows++; return "card-1"; };
+    f.deps.rewrite = async () => { rewrites++; throw new Error("channel down"); };
+    f.scouts.run("work", self.pet)!.announcement = { place: "telegram:1", ref: "1" as PostRef, text: "Launch" };
+    f.scouts.opened(); await settle(); await settle();
+    expect(shows).toBe(2); expect(rewrites).toBe(1);
+  } finally {
+    await settle();
+    process.off("unhandledRejection", onRejection);
+  }
+  expect(rejections).toEqual([]);
 });
