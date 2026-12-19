@@ -116,7 +116,8 @@ def imap_poll(source, cursor, initial):
             if chunks:
                 raw = b"".join(chunks)
                 item = message(raw[:MAX_MESSAGE], validity + ":" + str(uid), len(raw) >= MAX_MESSAGE)
-                item["metadata"].update({"uid": uid, "uidValidity": validity, "mailbox": source.get("mailbox", "INBOX")})
+                # Not its folder: that is the inbox's connection, not the message (bots never get it).
+                item["metadata"].update({"uid": uid, "uidValidity": validity})
                 items.append(item)
             last = uid
         return {"items": items, "cursor": json.dumps({"validity": validity, "uid": last})}

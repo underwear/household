@@ -738,3 +738,19 @@ test('a run whose running state cannot be written is never launched, even when i
   expect(scouts.expanded(config).houses[0]!.pets.some(p=>p.name===id)).toBe(false);
   await scouts.stop();
 });
+
+test('what a run masks is what its VM was made with, from the same read: a rotation after it cannot unmask the old value',async()=>{
+  // The config's key, as the VM is prepared from it; rotated right after (a second read would now see the new one).
+  let current='VM_KEY_BEFORE_ROTATION';
+  const {scouts}=fixture(true,{prepare:async(r,_values,inVm)=>{inVm?.([current]);current='VM_KEY_AFTER_ROTATION';return {definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}};}});
+  const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
+  expect(scouts.redact('work',id,'printed VM_KEY_BEFORE_ROTATION')).toBe('printed [masked]');
+  expect(scouts.secretValues('work',id)).toContain('VM_KEY_BEFORE_ROTATION');
+  await scouts.stop();
+});
+
+test('a run masks its values at any length: a 1- and a 2-character secret too',async()=>{
+  const {scouts}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{pin:'7',code:'Q9'}});await settle();
+  expect(scouts.redact('work',id,'pin=7 code=Q9')).toBe('pin=[masked] code=[masked]');
+  await scouts.stop();
+});

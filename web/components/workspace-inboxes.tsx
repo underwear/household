@@ -8,7 +8,8 @@ import { Link } from "./link";
 import { relative } from "./bot-crons";
 import { written } from "./section";
 import { workspacePath, botPath } from "../router";
-import { defaultInboxTitle, inboxTarget } from "../../src/core/house-inboxes";
+import { defaultInboxTitle } from "../../src/core/house-inboxes";
+import { credentialWords } from "../../src/core/credentials";
 
 type Kind = WorkspaceInbox["source"]["kind"];
 
@@ -102,7 +103,7 @@ function deliveryWords(inbox: WorkspaceInbox, house: WorkspaceView): string {
  */
 export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; notify: (message: string, warning?: boolean) => void }) {
   const { items, error, now, refresh } = useWorkspaceInboxes(house.name);
-  const [editing, setEditing] = useState<WorkspaceInbox | "new">();
+  const [editing, setEditing] = useState<InboxView | "new">();
   const [busy, setBusy] = useState<string>();
   const [allEvents, setAllEvents] = useState(false);
   const dialog = useDialog();
@@ -168,7 +169,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                     >
                       Check now
                     </button>}
-                    <button className="text-btn plain" disabled={working} onClick={() => setEditing(inbox)}>
+                    <button className="text-btn plain" disabled={working} onClick={() => setEditing(view)}>
                       Edit
                     </button>
                     <button className="text-btn plain" disabled={working} onClick={() => void action(inbox.name, () => written(api.updateInbox(house.name, { ...inbox, enabled: !inbox.enabled })))}>
@@ -200,7 +201,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                   <span className="cell-lines">
                     <span className="strong ellipsis">{inbox.title}</span>
                     <span className="faint">
-                      {sourceOf(inbox.source.kind).label}{inboxTarget(inbox.source) ? <> · <span className="mono">{inboxTarget(inbox.source)}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
+                      {sourceOf(inbox.source.kind).label}{view.target ? <> · <span className="mono">{view.target}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
                     </span>
                     <span className="channel-company">
                       {inbox.pets.length === 0 ? (
@@ -277,9 +278,10 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
       )}
       {editing && (
         <InboxEditor
-          key={editing === "new" ? "new" : editing.name}
+          key={editing === "new" ? "new" : editing.inbox.name}
           house={house}
-          inbox={editing === "new" ? undefined : editing}
+          view={editing === "new" ? undefined : editing}
+          taken={(items ?? []).map(({ inbox }) => inbox.title)}
           onClose={() => setEditing(undefined)}
           save={async (inbox) => {
             const warning = await written(editing === "new" ? api.addInbox(house.name, inbox) : api.updateInbox(house.name, inbox));
@@ -387,7 +389,7 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
                       <span className={`dot ${state.tone}`} title={state.label} />
                     </span>
                     <span className="faint">
-                      {sourceOf(inbox.source.kind).label}{inboxTarget(inbox.source) ? <> · <span className="mono">{inboxTarget(inbox.source)}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
+                      {sourceOf(inbox.source.kind).label}{view.target ? <> · <span className="mono">{view.target}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
                     </span>
                     {note && <span className="hint">{note}</span>}
                     <Link href={workspacePath(house.name, "inboxes")} className="text-link hint">Edit or remove</Link>
@@ -409,13 +411,20 @@ const STEPS = ["Source", "Connection", "Delivery"] as const;
 
 /**
  * An inbox's form, in three steps: what it watches, how to reach it (tested before going on), and where its events
- * go and who gets them. Editing starts at the last step; Back reaches the connection.
+ * go and who gets them. Editing starts at the last step; Back reaches the connection. Its credentials are
+ * write-only: an edit starts with them empty, and one left empty keeps the saved one (the server's rules say where).
  */
-function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; inbox?: WorkspaceInbox; onClose: () => void; save: (inbox: WorkspaceInbox) => Promise<void> }) {
+function InboxEditor({ house, view, taken = [], onClose, save }: { house: WorkspaceView; view?: InboxView; taken?: readonly string[]; onClose: () => void; save: (inbox: WorkspaceInbox) => Promise<void> }) {
+  const inbox = view?.inbox;
   const [step, setStep] = useState(inbox ? 2 : 0);
   const [kind, setKind] = useState<Kind>(inbox?.source.kind ?? "imap");
   const source = inbox?.source;
-  const [botToken, setBotToken] = useState(source?.kind === "telegram-bot" ? source.token : "");
+  /** The hint of a credential field: on an edit with one saved there (and the same kind), that empty keeps it. */
+  const keeps = (at: string, hint?: string) => {
+    const saved = kind === source?.kind ? view?.credentials[at] : undefined;
+    return saved ? `Leave empty to keep the current one (${credentialWords(saved)}).` : hint;
+  };
+  const [botToken, setBotToken] = useState("");
   const [title, setTitle] = useState(inbox?.title ?? "");
   const [url, setUrl] = useState(source && "url" in source ? source.url : "");
   const [host, setHost] = useState(source && "host" in source ? source.host : "");
@@ -423,7 +432,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
   const [security, setSecurity] = useState<"tls" | "starttls">(source && "security" in source ? source.security ?? "tls" : "tls");
   const [tlsCertificate, setTlsCertificate] = useState(source && "tlsCertificate" in source ? source.tlsCertificate ?? "" : "");
   const [username, setUsername] = useState(source && "username" in source ? source.username : "");
-  const [password, setPassword] = useState(source && "password" in source ? source.password : "");
+  const [password, setPassword] = useState("");
   const [mailbox, setMailbox] = useState(source?.kind === "imap" ? source.mailbox : "INBOX");
   const [monitor, setMonitor] = useState(source?.kind === "datadog" ? source.monitor : "");
   const [delivery, setDelivery] = useState<WorkspaceInbox["delivery"]>(inbox?.delivery ?? "announce");
@@ -432,7 +441,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
   const [timeout, setTimeout] = useState(String(source?.kind === "health" ? source.timeoutMs / 1000 : 10));
   const [failures, setFailures] = useState(String(source?.kind === "health" ? source.failures : 3));
   const [expectedStatus, setExpectedStatus] = useState(String(source?.kind === "health" ? source.expectedStatus : 200));
-  const [headers, setHeaders] = useState<[string, string][]>(source && "headers" in source ? Object.entries(source.headers) : []);
+  const [headers, setHeaders] = useState<[string, string][]>(source && "headers" in source ? Object.keys(source.headers).map((name) => [name, ""]) : []);
   const [channel, setChannel] = useState(inbox?.channel ?? house.channels[0]?.chat ?? "");
   const [pets, setBots] = useState(inbox?.pets ?? []);
   const [quiet, setQuiet] = useState(inbox?.quiet ?? []);
@@ -447,10 +456,10 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
   const defaultPort = kind === "imap" ? (security === "starttls" ? 143 : 993) : (security === "starttls" ? 110 : 995);
   const mailTls = { security, ...(tlsCertificate.trim() ? { tlsCertificate: tlsCertificate.trim() } : {}) };
   const requestHeaders = () => Object.fromEntries(headers.filter(([key]) => key.trim()).map(([key, value]) => [key.trim(), value]));
-  // Named after what it watches when the owner gives no name: two health checks must not read alike.
+  // Named by its kind and a number when the owner gives no name (`RSS feed 1`): bots see the name, never the address.
   const fields = (): WorkspaceInbox => {
     const value = draft();
-    const named = title.trim() || defaultInboxTitle(sourceOf(kind).label, value.source);
+    const named = title.trim() || defaultInboxTitle(kind, taken);
     return { ...value, title: named, name: inbox?.name ?? (named.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 35).replace(/^[^a-z]+/, "") || "inbox") + "-" + suffix };
   };
   const draft = (): WorkspaceInbox => ({
@@ -484,7 +493,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
     <Dialog
       onClose={onClose}
       spec={{
-        title: inbox ? `Edit “${inbox.title}”${inboxTarget(inbox.source) ? ` · ${inboxTarget(inbox.source)}` : ""}` : "Add inbox",
+        title: inbox ? `Edit “${inbox.title}”${view?.target ? ` · ${view.target}` : ""}` : "Add inbox",
         wide: true,
         step: `inbox-${step}`,
         confirmLabel: step === 0 ? "Next" : step === 1 ? "Test and continue" : inbox ? "Save" : "Add inbox",
@@ -548,7 +557,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
                     value={botToken}
                     onChange={setBotToken}
                     placeholder="123456789:…"
-                    hint="A dedicated bot from BotFather, not a channel's bot: polling takes its updates, so nothing else may read them. A bot with a webhook is refused. Testing reads nothing."
+                    hint={keeps("token", "A dedicated bot from BotFather, not a channel's bot: polling takes its updates, so nothing else may read them. A bot with a webhook is refused. Testing reads nothing.")}
                   />
                 ) : mail ? (
                   <>
@@ -568,7 +577,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
                     />
                     <FormGrid>
                       <TextField label="Username" mono value={username} onChange={setUsername} placeholder="you@example.com" />
-                      <TextField label="Password or app password" type="password" value={password} onChange={setPassword} />
+                      <TextField label="Password or app password" type="password" value={password} onChange={setPassword} hint={keeps("password")} />
                     </FormGrid>
                     {kind === "imap" && <TextField label="Folder" mono value={mailbox} onChange={setMailbox} placeholder="INBOX" />}
                     <Field id="inbox-certificate" label="Trusted certificate (optional)" hint="For Proton Bridge: Settings → Advanced settings → Export TLS certificates. Paste the exported certificate here, never the private key. Leave empty for a publicly trusted mail server.">
@@ -577,7 +586,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
                   </>
                 ) : (
                   <>
-                    <TextField label={urlLabel} mono type="url" value={url} onChange={setUrl} placeholder={kind === "grafana" ? "https://grafana.example.com" : kind === "datadog" ? "https://api.datadoghq.eu" : "https://example.com/inbox"} hint={urlHint} />
+                    <TextField label={urlLabel} mono type="url" value={url} onChange={setUrl} placeholder={kind === "grafana" ? "https://grafana.example.com" : kind === "datadog" ? "https://api.datadoghq.eu" : "https://example.com/inbox"} hint={view?.urlHidden && kind === source?.kind ? `Credentials in the URL hidden (shown as …): leave them as they are to keep them, or enter the whole URL again. ${urlHint}` : urlHint} />
                     {kind === "datadog" && <TextField label="Monitor ID" mono value={monitor} onChange={setMonitor} inputMode="numeric" placeholder="123456" />}
                     {kind === "health" && (
                       <div className="form-grid inbox-health">
@@ -612,7 +621,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
                       {headers.map(([key, value], i) => (
                         <div className="inbox-header-row" key={i}>
                           <TextField label={`Header ${i + 1} name`} hideLabel mono value={key} onChange={(v) => setHeaders(headers.map((h, n) => (n === i ? [v, h[1]] : h)))} placeholder="Authorization" />
-                          <TextField label={`Header ${i + 1} value`} hideLabel mono type="password" value={value} onChange={(v) => setHeaders(headers.map((h, n) => (n === i ? [h[0], v] : h)))} placeholder="Bearer …" />
+                          <TextField label={`Header ${i + 1} value`} hideLabel mono type="password" value={value} onChange={(v) => setHeaders(headers.map((h, n) => (n === i ? [h[0], v] : h)))} placeholder={kind === source?.kind && view?.credentials[`header ${key}`] ? "Leave empty to keep the saved value" : "Bearer …"} />
                           <button className="icon-btn small" type="button" aria-label={`Remove header ${i + 1}`} onClick={() => setHeaders(headers.filter((_, n) => n !== i))}>
                             <X size={14} strokeWidth={1.75} aria-hidden />
                           </button>
@@ -636,7 +645,7 @@ function InboxEditor({ house, inbox, onClose, save }: { house: WorkspaceView; in
                   </p>
                 )}
                 <FormGrid>
-                  <TextField label="Name" value={title} onChange={setTitle} placeholder={defaultInboxTitle(sourceOf(kind).label, draft().source)} />
+                  <TextField label="Name" value={title} onChange={setTitle} placeholder={defaultInboxTitle(kind, taken)} hint="Bots see this name and the kind of source, never its address." />
                   <SelectField
                     label="Check"
                     value={frequency}

@@ -5,9 +5,18 @@ import { ScoutStorage } from "../../src/infra/scout-storage";
 import { scoutRoutes } from "../../src/app/scout-routes";
 import { Capabilities } from "../../src/app/capabilities";
 import { CapabilityTests } from "../../src/app/capability-test";
+import { householdSecrets } from "../../src/core/redact";
+import { dropUnmaskedTestLogs, STATE_MIGRATIONS } from "../../src/app/migrations";
 import type { ScoutRun } from "../../src/core/scouts";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
+import { webRoutes } from "../../src/app/web-routes";
+import { WebAuth } from "../../src/app/web-auth";
+import { knownAgents } from "../../src/app/agents";
+import { knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
+import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
+import { Deletions } from "../../src/app/deletions";
+import { EventLog } from "../../src/infra/event-log";
 
 async function fixture() {
   const root = tempDir(), config = new ConfigStore(join(root, "config.yaml"));
@@ -16,12 +25,14 @@ async function fixture() {
   const runs: ScoutRun[] = [];
   const capabilities = new Capabilities(config, store, async () => {});
   let launched = 0;
-  const tests = new CapabilityTests({ store, launch: async () => { launched++; return { result: async () => ({ ok: true, output: "installed" }), close: async () => {} }; } });
-  const routes = scoutRoutes({ config, storage: new ScoutStorage(root), capabilities, tests, scouts: { list: h => runs.filter(r => r.house === h), cancel: async (c, id) => { const r = runs.find(r => r.house === c.house && r.id === id)!; r.status = "cancelled"; return { status: r.status }; } }, apply: async () => {}, applySecrets: async () => {} });
+  /** What the test VM's install log says (a script may echo its key). */
+  let output = "installed";
+  const tests = new CapabilityTests({ store, secrets: () => householdSecrets(config.loadSync()), launch: async () => { launched++; return { result: async () => ({ ok: true, output }), close: async () => {} }; } });
+  const routes = scoutRoutes({ config, storage: new ScoutStorage(root), capabilities, tests, scouts: { list: h => runs.filter(r => r.house === h), cancel: async (c, id) => { const r = runs.find(r => r.house === c.house && r.id === id)!; r.status = "cancelled"; return { status: r.status }; }, redact: (_h, _r, text) => text }, apply: async () => {}, applySecrets: async () => {} });
   const call = async (method: string, suffix: string, data?: unknown) => routes(new Request(`http://local/api/houses/work/${suffix}`, { method, ...(data === undefined ? {} : { body: JSON.stringify(data), headers: { "content-type": "application/json" } }) }));
   const json = async (method: string, suffix: string, data?: unknown) => (await call(method, suffix, data))!.json();
   const create = () => call("POST", "scouts", { name: "breaker", description: "Incident response" });
-  return { config, runs, call, json, create, capabilities, launched: () => launched };
+  return { config, runs, call, json, create, capabilities, store, launched: () => launched, said: (text: string) => { output = text; } };
 }
 
 test("scouts: definitions, defaults and limits; a scout's network is its capabilities'", async () => {
@@ -144,6 +155,28 @@ test("Test install runs a VM for the capability and keeps only its outcome", asy
   expect((await f.json("GET", "capabilities/media")).capability.lastTest.ok).toBe(true);
 });
 
+test("Test install: a key that went into the VM is masked, in every form, in the output returned and kept; one kept before keeps its outcome only", async () => {
+  const f = await fixture();
+  await f.call("POST", "capabilities", { name: "heroku", install: "echo $HEROKU_API_KEY", network: { any: false, allow: ["api.heroku.com"] } });
+  expect((await f.call("POST", "capabilities/heroku/keys", { secret: "heroku-prod", value: "hrku-echoed-key-0123", hosts: ["api.heroku.com"], via: "vm", env: "HEROKU_API_KEY" }))!.status).toBe(201);
+  // As echoed, URL-encoded and in base64: every form masked (`redactValues`).
+  f.said(`installing\nhrku-echoed-key-0123\n${encodeURIComponent("hrku-echoed-key-0123")} ${btoa("hrku-echoed-key-0123")}\ndone`);
+  const result = await f.json("POST", "capabilities/heroku/test");
+  expect(result.output).toBe("installing\n[masked]\n[masked] [masked]\ndone");
+  expect(f.store.get("capabilities.tests.v2.work.heroku")).not.toContain("hrku-echoed");
+  expect((await f.json("GET", "capabilities/heroku")).capability.lastTest.output).toBe("installing\n[masked]\n[masked] [masked]\ndone");
+});
+
+test("the state migration removes every test log kept before outputs were masked, and only those", async () => {
+  const f = await fixture();
+  for (const key of ["capabilities.tests.v1.work.heroku", "capabilities.tests.v1.home.media"]) f.store.set(key, JSON.stringify({ at: 1, ok: true, seconds: 2, output: "old hrku-rotated-away-9999" }));
+  f.store.set("capabilities.tests.v2.work.heroku", JSON.stringify({ at: 2, ok: true, seconds: 1, output: "masked" }));
+  dropUnmaskedTestLogs({ records: f.store, config: f.config, key: new Uint8Array(32) });
+  expect(f.store.keysWithPrefix("capabilities.tests.v1.")).toEqual([]);
+  expect(f.store.keysWithPrefix("capabilities.tests.")).toEqual(["capabilities.tests.v2.work.heroku"]);
+  expect(STATE_MIGRATIONS.find((each) => each.run === dropUnmaskedTestLogs)?.id).toBe(11);
+});
+
 test("a blueprint's own capability: created from the blueprint, hidden from the shared list, deleted with it", async () => {
   const f = await fixture(); await f.create();
   expect((await f.call("POST", "scouts/breaker/own"))!.status).toBe(201);
@@ -195,7 +228,8 @@ test("scout runs: the owner starts one, reads it, its VM's logs and screen while
   const runs: ScoutRun[] = [run];
   const spawned: unknown[] = [];
   const routes = scoutRoutes({ config, storage: new ScoutStorage(root), capabilities: new Capabilities(config, store, async () => {}), apply: async () => {}, applySecrets: async () => {},
-    scouts: { list: () => runs, cancel: async () => ({ status: "cancelled" }), ownerSpawn: async (house, scout, input) => { spawned.push([house, scout, input]); return { id: "scout-2", status: "waiting_approval" }; } },
+    // The run's values: what went into its VM, masked in all of it that comes out.
+    scouts: { list: () => runs, cancel: async () => ({ status: "cancelled" }), redact: (_h, _r, text) => text.split("scout-1").join("[masked]"), ownerSpawn: async (house, scout, input) => { spawned.push([house, scout, input]); return { id: "scout-2", status: "waiting_approval" }; } },
     vm: { log: async (_h, id, source, read) => ({ source, text: `${id} ${source} ${read.lines}`, cursor: "c", missing: false }), screen: async () => ({ text: "$ _" }) } });
   const call = async (method: string, suffix: string, data?: unknown) => (await routes(new Request(`http://local/api/houses/work/${suffix}`, { method, ...(data === undefined ? {} : { body: JSON.stringify(data), headers: { "content-type": "application/json" } }) })))!;
   await call("POST", "scouts", { name: "breaker", description: "Incident response" });
@@ -210,7 +244,7 @@ test("scout runs: the owner starts one, reads it, its VM's logs and screen while
   expect(await (await call("GET", "scout-runs")).json()).toEqual([expect.objectContaining({ id: "scout-1", routine: true })]);
   delete run.routine;
   expect(await (await call("GET", "scout-runs/scout-1")).json()).toMatchObject({ id: "scout-1", tools: { Bash: 2 }, files: [], networkRequests: [] });
-  expect(await (await call("GET", "scout-runs/scout-1/logs?source=docker&lines=5")).json()).toMatchObject({ text: "scout-1 docker 5" });
+  expect(await (await call("GET", "scout-runs/scout-1/logs?source=docker&lines=5")).json()).toMatchObject({ text: "[masked] docker 5" });
   expect((await call("GET", "scout-runs/scout-1/logs?source=nope")).status).toBe(400);
   expect(await (await call("GET", "scout-runs/scout-1/screen")).json()).toEqual({ text: "$ _" });
   expect((await call("GET", "scout-runs/missing")).status).toBe(404);
@@ -263,4 +297,42 @@ test("routine through the admin: bots of the workspace only, exact hosts only, s
   expect((await f.call("PATCH", "scouts/breaker", { routine: null }))!.status).toBe(200); // cleared: strict again
   expect((await f.config.load()).houses[0]!.scouts![0]!.routine).toBeUndefined();
   expect((await f.json("GET", "scouts/breaker")).scout.routineBlocker).toBeNull();
+});
+
+test("a scout route's unexpected failure answers a ref, never its text; the text, masked, is logged under the ref", async () => {
+  const root = tempDir(), config = new ConfigStore(join(root, "config.yaml"));
+  await config.createHouse("work");
+  const store = new SqliteStore(join(root, "state.db"));
+  const SECRET = "ghp_scout-route-failure-0123456789abcd";
+  const run = { id: "scout-1", house: "work", scout: "breaker", parent: "sibling", task: "Look", report: "owner", status: "running", createdAt: 0, steps: 0, actions: [], secretRequests: [], files: [], capabilities: [], definition: {} } as unknown as ScoutRun;
+  const scouts = scoutRoutes({ config, storage: new ScoutStorage(root), capabilities: new Capabilities(config, store, async () => {}), apply: async () => {}, applySecrets: async () => {},
+    scouts: { list: () => [run], redact: (_h, _r, text) => text, cancel: async () => { throw new Error(`runtime said token=${SECRET}`); } } });
+  const logged: string[] = [];
+  const api = webRoutes({
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
+    checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), (line) => logged.push(line)),
+    scoutRoutes: scouts, secretValues: () => [SECRET],
+  });
+  const response = await api.local(new Request("http://household/api/houses/work/scout-runs/scout-1", { method: "DELETE" }));
+  expect(response.status).toBe(500);
+  const { error } = await response.json() as { error: string };
+  expect(error).toMatch(/^internal error \(ref [0-9a-f]{8}\): see Household's log$/);
+  const ref = /ref ([0-9a-f]{8})/.exec(error)![1]!;
+  const line = logged.find((each) => each.includes(`(ref ${ref})`))!;
+  expect(line).toContain("runtime said token=");
+  expect(line).not.toContain(SECRET);
+  // A Household error keeps its text.
+  expect(await (await api.local(new Request("http://household/api/houses/work/scout-runs/nope", { method: "DELETE" }))).json()).toEqual({ error: "Unknown scout run" });
+});
+
+test("Test install masks a 1- and a 2-character secret too, in the output returned and kept", async () => {
+  const f = await fixture();
+  await f.call("POST", "capabilities", { name: "short", install: "true", network: { any: false, allow: ["api.example.com"] } });
+  expect((await f.call("POST", "capabilities/short/keys", { secret: "pin", value: "7", hosts: ["api.example.com"], via: "vm", env: "PIN" }))!.status).toBe(201);
+  expect((await f.call("POST", "capabilities/short/keys", { secret: "code", value: "Q9", hosts: ["api.example.com"], via: "vm", env: "CODE" }))!.status).toBe(201);
+  f.said("pin=7 code=Q9");
+  expect((await f.json("POST", "capabilities/short/test")).output).toBe("pin=[masked] code=[masked]");
+  expect(f.store.get("capabilities.tests.v2.work.short")).not.toMatch(/Q9|=7/);
 });

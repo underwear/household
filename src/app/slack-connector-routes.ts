@@ -3,6 +3,7 @@ import { connectorAccessSchema } from "../core/connector-write-policy";
 import { HouseholdError } from "../core/errors";
 import type { SlackConnectors } from "./slack-connectors";
 import { cookieValue, sessionCookieName } from "./web-auth";
+import { tabled, type RouteEntry } from "./route-table";
 
 /** A request's JSON body; malformed JSON is the caller's mistake (a 400), not a server error. */
 async function body(request: Request): Promise<unknown> {
@@ -10,8 +11,18 @@ async function body(request: Request): Promise<unknown> {
 }
 
 /** webRoutes authenticates the dashboard owner before calling this handler. */
+/** Every request this router answers (`tabled`: nothing else reaches it); a credential-scan test enumerates it. */
+export const SLACK_CONNECTOR_ROUTES: readonly RouteEntry[] = [
+  { method: "GET", pattern: /^\/api\/houses\/[^/]+\/connectors\/slack$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/slack\/authorize$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/slack\/complete$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/slack\/connect$/ },
+  { method: "PATCH", pattern: /^\/api\/houses\/[^/]+\/connectors\/slack\/(?!(?:connect|authorize|complete)$)[^/]+$/ },
+  { method: "DELETE", pattern: /^\/api\/houses\/[^/]+\/connectors\/slack\/(?!(?:connect|authorize|complete)$)[^/]+$/ },
+];
+
 export function slackConnectorRoutes(connectors: SlackConnectors) {
-  return async (request: Request): Promise<Response | undefined> => {
+  return tabled(SLACK_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url);
     const binding = cookieValue(request.headers.get("cookie"), sessionCookieName(url.port)) ?? "control-socket";
     const match = /^\/api\/houses\/([^/]+)\/connectors\/slack(?:\/(connect|authorize|complete|[^/]+))?$/.exec(url.pathname);
@@ -38,5 +49,5 @@ export function slackConnectorRoutes(connectors: SlackConnectors) {
     }
     if (action && !["connect", "authorize", "complete"].includes(action) && request.method === "DELETE") { connectors.disconnect(house, decodeURIComponent(action)); return Response.json({ ok: true }); }
     return new Response(null, { status: 405 });
-  };
+  });
 }

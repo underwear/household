@@ -15,6 +15,9 @@ import { EventLog } from "../../src/infra/event-log";
 import { searchHistory } from "../../src/infra/history-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
+import { HIDDEN, inboxSuppression } from "../../src/app/inbox-masking";
+import { inboxDigest } from "../../src/core/inbox-digest";
+import type { Message } from "../../src/core/message";
 import { FakeChannel, OWNER, ref, text } from "./fake-channel";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
@@ -41,9 +44,11 @@ async function setup(limits = { ...HISTORY_LIMITS, burst: 100 }) {
   const path = join(tempDir(), "household.db");
   const records = new SqliteStore(path);
   const headers = new Map<string, Header>();
+  const drafts = new Map<string, MessageDraft>();
   const delivery = {
     send: (_house: string, _pet: string, draft: MessageDraft) => {
       headers.set(String(draft.ref), draft.header!);
+      drafts.set(String(draft.ref), draft);
       return { activity: "idle" as const, queued: 1 };
     },
     answered: () => {},
@@ -72,7 +77,7 @@ async function setup(limits = { ...HISTORY_LIMITS, burst: 100 }) {
     return ((await response.json()) as { result: { content: { text: string }[]; isError?: true } }).result;
   };
   const find = async (args: object, pet = "sibling") => JSON.parse((await tool(args, pet)).content[0]!.text);
-  return { chat, work: opened.get("work")!, home: opened.get("home")!, headers, tool, find, history, records, house };
+  return { chat, work: opened.get("work")!, home: opened.get("home")!, headers, drafts, tool, find, history, records, house, db };
 }
 
 test("history: the pet's own journal in a channel, newest first, under the header's ids; not notices, other pets, other houses, rejected", async () => {
@@ -213,4 +218,36 @@ test("widget event history preserves automation provenance instead of upgrading 
   expect(result.messages).toHaveLength(1);
   expect(result.messages[0]).toMatchObject({ from: { trust: "automation" }, relayed: true, channel: { meta: { interaction: { source: "adapter", on: sent.id } } } });
   await chat.stop();
+});
+
+test("an inbox's post and delivery, as Chat makes them, are suppressed whole by the upgrade: history, the queued copy and its digest keep nothing of them", async () => {
+  const { chat, drafts, find, records, headers } = await setup();
+  const word = "secretword";
+  const inbox = { name: "feed", title: `Releases · example.com/${word}`, enabled: true, initial: "new" as const, delivery: "announce" as const, intervalSeconds: 60, channel: "1", pets: ["sibling"], quiet: [], source: { kind: "rss" as const, url: `https://example.com/${word}/releases.atom`, headers: {} } };
+  const item = { id: "e1", title: `v1 at example.com/${word}`, text: `notes on ${word}`, url: `https://example.com/${word}/v1`, occurredAt: "2026-01-02T00:00:00.000Z", metadata: { tag: word } };
+  // Kept while the URL was public, by the real producers: the channel post (its chat record) and the bot's delivery.
+  await chat.postInbox("work", inbox, item);
+  chat.deliverInbox("work", inbox, "sibling", item, "2026-01-03T00:00:00.000Z");
+  const draft = drafts.get("house-inbox:feed:e1:sibling")!;
+  records.add("work", "sibling", draft); // as Delivery keeps what it is sent
+  const [found] = (await find({ channel: DM, query: word })).messages;
+  // From its inbox, a guest, relayed: as the live delivery's header says, never Household.
+  expect(found.from).toEqual({ ...headers.get("house-inbox:feed:e1:sibling")!.from });
+  expect(found.relayed).toBe(true);
+  expect(found.channel.meta).toMatchObject({ inbox: "feed", source: "rss", inboxTitle: inbox.title, eventTitle: item.title });
+  expect(JSON.stringify([records.unfinished("work", "sibling"), inboxDigest(records.unfinished("work", "sibling") as [Message])])).toContain(word);
+  // Kept before this version: the upgrade's state migration suppresses it.
+  records.transaction(() => records.suppressInbox("work", "feed", inboxSuppression(inbox.title)));
+  expect((await find({ channel: DM, query: word })).messages).toEqual([]);
+  const [shown] = (await find({ channel: DM })).messages;
+  expect(JSON.stringify(shown)).not.toContain(word);
+  expect(shown.from).toMatchObject({ id: found.from.id, name: HIDDEN, trust: "guest" });
+  expect(shown.channel.meta).toMatchObject({ inbox: "feed", source: "rss", inboxTitle: HIDDEN, eventTitle: HIDDEN, occurredAt: "2026-01-02T00:00:00.000Z" });
+  const [queued] = records.unfinished("work", "sibling") as [Message];
+  expect(JSON.stringify(queued)).not.toContain(word);
+  expect(inboxDigest([queued])).not.toContain(word);
+  // What identifies and orders it stays: its ref, the inbox's id, its source's kind, its times.
+  expect(queued.ref).toBe(draft.ref!);
+  expect(queued.header!.channel.meta).toMatchObject({ inbox: "feed", source: "rss", inboxTitle: HIDDEN, eventTitle: HIDDEN, receivedAt: "2026-01-03T00:00:00.000Z", occurredAt: "2026-01-02T00:00:00.000Z" });
+  expect(queued.header!.from.name).toBe(HIDDEN);
 });

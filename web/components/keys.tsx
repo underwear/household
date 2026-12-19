@@ -1,18 +1,18 @@
 import { useState } from "react";
 import { api, type KeyFields, type KeyView, type MeView } from "../api";
 import { describeAllowance, resetTime, spentWindow, type Allowance } from "../../src/core/allowance";
+import { credentialWords } from "../../src/core/credentials";
+import { KEY_MOVED } from "../../src/core/secrets";
 import { Dialog, useDialog } from "./dialog";
 import { CheckList, SelectField, TextField } from "./fields";
 import { Cell, List, ListRow, Section } from "./layout";
 import { RowActions, written } from "./section";
 import { SigninLine, signinAccount } from "./claude-signin";
 import { AddKeyDialog } from "./add-key";
+import { CredentialLine, credentialDates } from "./credential";
 
-/** A key Household signed in itself (Claude's or ChatGPT's): signed in again, never revealed (it holds no token). */
+/** A key Household signed in itself (Claude's or ChatGPT's): signed in again (it holds no token to paste). */
 const signedIn = (key: KeyView) => key.signin !== null || key.kind === "sign-in" || (key.accountConnectors && key.provider === "openai");
-
-/** A key as the list shows it: its first ten characters (enough to tell sk-ant-oat01 from sk-ant-api03), then two dots; the whole value only on Reveal. */
-export const masked = (value: string) => `${value.slice(0, 10)}••`;
 
 export interface KeysSectionProps {
   keys: KeyView[];
@@ -27,8 +27,9 @@ export interface KeysSectionProps {
 }
 
 /**
- * Household settings · Keys: the harness-provider keys the bots run on, each with its provider, what kind it is, its value
- * (shown: the owner's own screen), its note and the bots on it; add, edit, remove (not while a bot runs on it).
+ * Household settings · Keys: the harness-provider keys the bots run on, each with its provider, what kind it is, what
+ * tells its value apart (never the value: write-only, Edit replaces it), its note and the bots on it; add, edit,
+ * remove (not while a bot runs on it).
  */
 export function KeysSection({ keys, houses, providers, noteMax, refresh, notify }: KeysSectionProps) {
   const dialog = useDialog();
@@ -52,13 +53,6 @@ export function KeysSection({ keys, houses, providers, noteMax, refresh, notify 
       danger: true,
       onConfirm: () => save(api.removeKey(key.name), `Key ${key.name} removed`),
     });
-  const reveal = (key: KeyView) =>
-    dialog.open({
-      title: `Key ${key.name}`,
-      body: <span className="id key-value">{key.value}</span>,
-      confirmLabel: "Done",
-      onConfirm: async () => {},
-    });
   return (
     <Section
       title="Keys"
@@ -75,13 +69,9 @@ export function KeysSection({ keys, houses, providers, noteMax, refresh, notify 
             key={key.name}
             actions={
               <>
-                {signedIn(key) ? (
+                {signedIn(key) && (
                   <button className="text-btn plain" onClick={() => setAdding(key)}>
                     Sign in again
-                  </button>
-                ) : (
-                  <button className="text-btn plain" onClick={() => reveal(key)}>
-                    Reveal
                   </button>
                 )}
                 <RowActions onEdit={() => setEditing(key)} onRemove={() => remove(key)} />
@@ -105,7 +95,10 @@ export function KeysSection({ keys, houses, providers, noteMax, refresh, notify 
               ) : signedIn(key) ? (
                 <span className="error">Not signed in on this Household (restored from a backup?): sign in again.</span>
               ) : (
-                <span className="id">{masked(key.value)}</span>
+                <>
+                  <CredentialLine credential={key.credential} />
+                  {credentialDates(key.createdAt, key.updatedAt) && <span className="hint">{credentialDates(key.createdAt, key.updatedAt)}</span>}
+                </>
               )}
               {key.provider === "anthropic" && !key.accountConnectors && key.kind !== null && <span className="hint">No claude.ai connectors on this kind of key.</span>}
               <UsedIn pets={key.pets} />
@@ -185,21 +178,26 @@ interface KeyDialogProps {
   save: (name: string, fields: KeyFields) => Promise<void>;
 }
 
-/** A key's form: its name (new keys only), provider, value (in full) and note; the config's errors show in it. */
+/**
+ * A key's form: its name (new keys only), provider, value and note; the config's errors show in it. The value is
+ * write-only: an edit starts empty, a new one typed in replaces it, and left empty the key keeps its own.
+ */
 export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, save }: KeyDialogProps) {
   const [name, setName] = useState(keyView?.name ?? "");
   const [provider, setProvider] = useState<string>(keyView?.provider ?? providers[0] ?? "");
-  const [value, setValue] = useState(keyView?.value ?? "");
+  const [value, setValue] = useState("");
   const [note, setNote] = useState(keyView?.note ?? "");
   const [only, setOnly] = useState<string[]>(keyView?.houses ?? []);
   const [allowOverage, setAllowOverage] = useState(keyView?.allowOverage ?? false);
+  // A kept value stays with its provider: another provider takes the value again (the server refuses it too).
+  const moved = keyView !== undefined && provider !== keyView.provider && !value.trim() ? `${KEY_MOVED}.` : undefined;
   return (
     <Dialog
       onClose={onClose}
       spec={{
         title: keyView ? `Edit key ${keyView.name}` : "Add key",
         confirmLabel: keyView ? "Save" : "Add key",
-        onConfirm: () => save(name.trim(), { provider, value: value.trim(), note: note.trim() || null, houses: only.length ? only : null, allowOverage }),
+        onConfirm: async () => { if (moved) throw new Error(moved); await save(name.trim(), { provider, ...(keyView && !value.trim() ? {} : { value: value.trim() }), note: note.trim() || null, houses: only.length ? only : null, allowOverage }); },
         children: (
           <>
             {!keyView && <TextField label="Name" mono value={name} onChange={setName} placeholder="claude" />}
@@ -208,9 +206,9 @@ export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, s
             ) : (
               <>
                 <SelectField label="Provider" value={provider} onChange={setProvider} options={providers.map((each) => ({ value: each, label: each }))} />
-                <TextField label="Value" mono value={value} onChange={setValue}
-                  placeholder={provider === "anthropic" ? "sk-ant-oat01-… or sk-ant-api03-…" : provider === "openai" ? "sk-…" : "Key or token"}
-                  hint={<KeyHelp provider={provider} />}
+                <TextField label={keyView ? "New value" : "Value"} mono type="password" value={value} onChange={setValue} error={moved}
+                  placeholder={keyView ? `Saved: ${credentialWords(keyView.credential)}` : provider === "anthropic" ? "sk-ant-oat01-… or sk-ant-api03-…" : provider === "openai" ? "sk-…" : "Key or token"}
+                  hint={keyView ? "Leave empty to keep the current one for the same provider; another provider takes the value again. Household never shows a saved value: keep your own copy." : <KeyHelp provider={provider} />}
                 />
               </>
             )}

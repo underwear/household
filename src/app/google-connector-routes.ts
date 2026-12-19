@@ -2,13 +2,23 @@ import { connectorAccessSchema } from "../core/connector-write-policy";
 import { HouseholdError } from "../core/errors";
 import type { GoogleConnectors } from "./google-connectors";
 import { cookieValue, sessionCookieName } from "./web-auth";
+import { tabled, type RouteEntry } from "./route-table";
 
 export const googleOAuthCookieName = (port: string) => `household_google_oauth_${port}`;
 export const googleOAuthCookie = (port: string, session: string, clear = false) => `${googleOAuthCookieName(port)}=${clear ? "" : session}; HttpOnly; SameSite=Lax; Path=/api/connectors/google/callback; Max-Age=${clear ? 0 : 600}`;
 
 /** Called only after webRoutes' owner-session authentication (or through its private control socket). */
+/** Every request this router answers (`tabled`: nothing else reaches it); a credential-scan test enumerates it. */
+export const GOOGLE_CONNECTOR_ROUTES: readonly RouteEntry[] = [
+  { method: "GET", pattern: /^\/api\/connectors\/google\/callback$/ },
+  { method: "GET", pattern: /^\/api\/houses\/[^/]+\/connectors\/google$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/google\/connect$/ },
+  { method: "PATCH", pattern: /^\/api\/houses\/[^/]+\/connectors\/google\/(?!connect$)[^/]+$/ },
+  { method: "DELETE", pattern: /^\/api\/houses\/[^/]+\/connectors\/google\/(?!connect$)[^/]+$/ },
+];
+
 export function googleConnectorRoutes(connectors: GoogleConnectors) {
-  return async (request: Request): Promise<Response | undefined> => {
+  return tabled(GOOGLE_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url);
     const binding = cookieValue(request.headers.get("cookie"), sessionCookieName(url.port)) ?? (url.pathname === "/api/connectors/google/callback" ? cookieValue(request.headers.get("cookie"), googleOAuthCookieName(url.port)) : undefined) ?? "control-socket";
     if (url.pathname === "/api/connectors/google/callback") {
@@ -38,5 +48,5 @@ export function googleConnectorRoutes(connectors: GoogleConnectors) {
     }
     if (action && action !== "connect" && request.method === "DELETE") { connectors.disconnect(house, decodeURIComponent(action)); return Response.json({ ok: true }); }
     return new Response(null, { status: 405 });
-  };
+  });
 }

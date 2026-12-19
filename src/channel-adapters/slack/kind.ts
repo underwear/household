@@ -17,8 +17,8 @@ export const slackPrivate: ChannelKindSpec = {
   description: "Talk to the default bot directly in Messages. Other placed bots and temporary helpers use separate threads.",
   chat: { key: "chat", label: "Workspace:DM", placeholder: "T0123456789:D0123456789", mono: true, hint: "The admin connects your bot DM automatically from your Slack member ID." },
   fields: [
-    { key: "token", label: "Bot token", placeholder: "xoxb-…", mono: true, wide: true, hint: "OAuth & Permissions → Bot User OAuth Token. Kept on the host." },
-    { key: "appToken", label: "Socket Mode app token", placeholder: "xapp-…", mono: true, wide: true, hint: "Basic Information → App-Level Tokens, with connections:write. No public server needed." },
+    { key: "token", label: "Bot token", placeholder: "xoxb-…", mono: true, wide: true, secret: true, issued: true, hint: "OAuth & Permissions → Bot User OAuth Token. Kept on the host." },
+    { key: "appToken", label: "Socket Mode app token", placeholder: "xapp-…", mono: true, wide: true, secret: true, issued: true, hint: "Basic Information → App-Level Tokens, with connections:write. No public server needed." },
   ],
   replyFormat: { name: "slack-mrkdwn", instructions: "Use Slack mrkdwn: *bold*, _italic_, ~strike~, `code`, triple-backtick code blocks, <https://example.com|label> links, and > quotes. Escape literal &, < and > as &amp;, &lt; and &gt;. Use short paragraphs and lists, not Markdown tables. Do not use @here/@channel mentions. Buttons and file captions are plain text." },
 };

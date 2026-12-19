@@ -1,9 +1,20 @@
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
 import type { MailConnectors } from "./mail-connectors";
+import { tabled, type RouteEntry } from "./route-table";
+
+/** Every request this router answers (`tabled`: nothing else reaches it); a credential-scan test enumerates it. */
+export const MAIL_CONNECTOR_ROUTES: readonly RouteEntry[] = [
+  { method: "GET", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/test$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/sends\/[^/]+$/ },
+  { method: "PUT", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/(?!(?:sends|test)$)[^/]+$/ },
+  { method: "DELETE", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/(?!(?:sends|test)$)[^/]+$/ },
+];
 
 export function mailConnectorRoutes(connectors: MailConnectors) {
-  return async (request: Request): Promise<Response | undefined> => {
+  return tabled(MAIL_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const match = /^\/api\/houses\/([^/]+)\/connectors\/mail(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(new URL(request.url).pathname);
     if (!match) return;
     const house = decodeURIComponent(match[1]!), action = match[2], target = match[3];
@@ -26,5 +37,5 @@ export function mailConnectorRoutes(connectors: MailConnectors) {
       if (request.method === "DELETE") { connectors.disconnect(house, decodeURIComponent(action)); return json({ ok: true }); }
     }
     return new Response(null, { status: 405 });
-  };
+  });
 }

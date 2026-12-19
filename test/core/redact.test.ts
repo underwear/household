@@ -66,6 +66,11 @@ test("a configured value that is part of a URL's shape (its scheme, a query deli
   for (const value of ["https", "/v1?", "://", "?token="]) expect(redactSecrets("GET https://api.example/v1?token=abc123", [value])).not.toContain("abc123");
 });
 
+test("redactValues masks once, from the text as given: a marker it puts in is never looked into; one the text had is text like any other", () => {
+  expect(redactValues("x abc x", ["abc", "a"], "[redacted]", 1)).toBe("x [redacted] x");
+  expect(redactValues("[redacted] e", ["e"], "[redacted]", 1)).toBe("[r[redacted]dact[redacted]d] [redacted]");
+});
+
 test("redactValues takes out known values and their encoded forms only", () => {
   expect(redactValues(`x ${encodeURIComponent("a b/c")} ${btoa("a b/c")} https://h/?q=1`, ["a b/c"])).toBe("x [redacted] [redacted] https://h/?q=1");
 });

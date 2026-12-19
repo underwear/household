@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { backUpBeforeMigrating, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, type Migration } from "../../src/app/migrations";
+import { backUpBeforeMigrating, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
+import { INBOX_RENAMES_KEY } from "../../src/app/house-inboxes";
+import { HIDDEN } from "../../src/app/inbox-masking";
+import { inboxSuppression } from "../../src/app/inbox-masking";
+
+const KEY = new Uint8Array(32).fill(5);
 import { CONFIG_MIGRATIONS, CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ConfigStore } from "../../src/infra/config-store";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
@@ -28,14 +34,14 @@ test("a config from before versions runs every config migration once, then says 
   expect(await config.version()).toBe(0);
   const store = new SqliteStore(paths.database);
   const logged: string[] = [];
-  const ran = await migrateHousehold({ config, records: store, log: (text) => logged.push(text) });
-  expect(ran.map((each) => each.id)).toEqual(CONFIG_MIGRATIONS.map((each) => each.id));
+  const ran = await migrateHousehold({ config, records: store, key: KEY, log: (text) => logged.push(text) });
+  expect(ran.map((each) => each.id)).toEqual(MIGRATIONS.map((each) => each.id));
   const text = readFileSync(paths.configFile, "utf8");
   expect(text).toStartWith(`version: ${CONFIG_VERSION}\n`);
   expect(text).not.toContain("defaultScout");
   expect(text).not.toContain("timeoutMinutes");
   expect(logged[0]).toBe("migration 1 (config): a house's default scout becomes the General scout");
-  expect(await migrateHousehold({ config, records: store })).toEqual([]); // once only
+  expect(await migrateHousehold({ config, records: store, key: KEY })).toEqual([]); // once only
   store.close();
 });
 
@@ -44,7 +50,8 @@ test("state migrations run in the sequence with the config's, each recorded; a f
   const store = new SqliteStore(paths.database);
   // The config's side as ConfigStore does it, past the real migrations' versions.
   let version = 0;
-  const config = { version: async () => version, applyMigration: async (each: { id: number; change: (doc: never) => void }) => { if (version >= each.id) return false; each.change(undefined as never); version = each.id; return true; } };
+  const config = { version: async () => version, applyMigration: async (each: { id: number; change: (doc: never) => void }) => { if (version >= each.id) return false; each.change(undefined as never); version = each.id; return true; },
+    document: async () => { throw new Error("not read here"); }, renameInbox: async () => {}, load: async () => { throw new Error("not read here"); } };
   const order: string[] = [];
   let fail = true;
   const migrations: Migration[] = [
@@ -53,11 +60,11 @@ test("state migrations run in the sequence with the config's, each recorded; a f
     { id: 3, store: "state", name: "s3", run: () => { order.push("s3"); if (fail) throw new Error("boom"); } },
     { id: 4, store: "config", name: "c4", change: () => void order.push("c4") },
   ];
-  await expect(migrateHousehold({ config, records: store, migrations })).rejects.toThrow("boom");
+  await expect(migrateHousehold({ config, records: store, key: KEY, migrations })).rejects.toThrow("boom");
   expect(order).toEqual(["c1", "s2", "s3"]);
   expect(appliedMigrations(store).map((each) => each.id)).toEqual([2]);
   fail = false;
-  expect((await migrateHousehold({ config, records: store, migrations })).map((each) => each.id)).toEqual([3, 4]);
+  expect((await migrateHousehold({ config, records: store, key: KEY, migrations })).map((each) => each.id)).toEqual([3, 4]);
   expect(order).toEqual(["c1", "s2", "s3", "s3", "c4"]);
   expect(version).toBe(4);
   store.close();
@@ -86,12 +93,12 @@ test("before migrating, the config and the database are copied aside; nothing is
   const { dir, report } = backUpBeforeMigrating(paths, { now: new Date("2026-11-08T10:00:00Z") });
   expect(report.config).toEqual({ version: 0, latest: CONFIG_VERSION });
   expect(report.database).toEqual({ schema: SCHEMA_VERSION, latest: SCHEMA_VERSION });
-  expect(report.pending.map((each) => each.id)).toEqual(CONFIG_MIGRATIONS.map((each) => each.id));
+  expect(report.pending.map((each) => each.id)).toEqual(MIGRATIONS.map((each) => each.id));
   expect(dir).toEndWith("backups/pre-migrate-20261108T100000Z");
   expect(listBackups(paths)[0]!.files).toEqual(["household.db", "household.yaml"]);
 
   const store = new SqliteStore(paths.database);
-  await migrateHousehold({ config: new ConfigStore(paths.configFile), records: store });
+  await migrateHousehold({ config: new ConfigStore(paths.configFile), records: store, key: KEY });
   store.set("after", "migrating");
   store.close();
   expect(backUpBeforeMigrating(paths, { now: new Date("2026-11-08T11:00:00Z") }).dir).toBeUndefined();
@@ -203,7 +210,7 @@ houses:
   expect(readFileSync(join(backup.dir!, "household.yaml"), "utf8")).toBe(old);
   const records = new SqliteStore(paths.database);
   try {
-    expect((await migrateHousehold({ config, records })).map(step => step.id)).toEqual([4, 5, 6, 7, 8, 9]); // the secrets, the resource budgets, sideworkers' default size, the inboxes switch, the templates' install hosts, then Google's storage
+    expect((await migrateHousehold({ config, records, key: KEY })).map(step => step.id)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12]); // the secrets, the resource budgets, sideworkers' default size, the inboxes switch, the templates' install hosts, Google's storage, the inbox names, the unmasked test logs, the inboxes' ids and stored text
     const saved = readFileSync(paths.configFile, "utf8");
     expect(saved).not.toMatch(/^secrets:/m);
     expect(saved).toContain("# Owner configuration");
@@ -215,7 +222,7 @@ houses:
     expect((await config.load()).houses[1]!.secrets![0]!.value).toBe("synthetic-shared");
     await config.createHouse("future");
     expect((await config.load()).houses.find(house => house.name === "future")!.secrets ?? []).toEqual([]);
-    expect(await migrateHousehold({ config, records })).toEqual([]);
+    expect(await migrateHousehold({ config, records, key: KEY })).toEqual([]);
   } finally { records.close(); }
 });
 
@@ -321,4 +328,306 @@ test("migration 9: a browser capability with migration 8's install hosts gets Go
   expect(js.houses.work!.capabilities[0]!.installHosts).toEqual(expect.arrayContaining(LEGACY_BROWSER_INSTALL_HOSTS));
   expect(js.houses.home!.capabilities[0]!.installHosts).not.toContain("storage.googleapis.com"); // the owner's list
   migration.change(parseDocument("houses:\n  work:\n    network: { allow: [] }\n")); // nothing to rewrite: harmless
+});
+
+test("migration 10: an inbox named by the old default made from what it watches gets a name by its kind; names its owner wrote, and every id, stay", async () => {
+  const { parseDocument } = await import("yaml");
+  const migration = CONFIG_MIGRATIONS.find((each) => each.id === 10)!;
+  const url = "https://example.com/feeds/alice-private-feed-2024/rss";
+  const doc = parseDocument([
+    "houses:", "  work:", "    inboxes:",
+    `      - {name: rss-atom-example-com-feeds-x1, title: "RSS / Atom · example.com/feeds/…/rss", channel: "1", pets: [], source: {kind: rss, url: "${url}"}}`,
+    `      - {name: health, title: "Health check · example.com/health", channel: "1", pets: [], source: {kind: health, url: "https://example.com/health"}}`,
+    `      - {name: mine, title: "Alice's feed", channel: "1", pets: [], source: {kind: rss, url: "${url}"}}`,
+    `      - {name: mail, title: "IMAP · me on imap.example.com", channel: "1", pets: [], source: {kind: imap, host: imap.example.com, port: 993, username: me, password: x}}`,
+    `      - {name: alice-mail, title: "Alice mail", channel: "1", pets: [], source: {kind: imap, host: mail.example.org, port: 993, username: alice, password: x}}`,
+    "  home:", "    network: { allow: [] }", "",
+  ].join("\n"));
+  migration.change(doc);
+  const inboxes = (doc.toJS() as { houses: { work: { inboxes: { name: string; title: string }[] } } }).houses.work.inboxes;
+  expect(inboxes.map((each) => [each.name, each.title])).toEqual([
+    ["rss-atom-example-com-feeds-x1", "RSS feed 1"],
+    ["health", "Health check 1"],
+    ["mine", "Alice's feed"],
+    ["mail", "Mailbox 1"],
+    ["alice-mail", "Alice mail"], // a bare user name is no address
+  ]);
+  for (const { title } of inboxes) for (const word of ["feeds", "example.com"]) expect(title).not.toContain(word);
+  migration.change(parseDocument("houses:\n  work:\n    network: { allow: [] }\n")); // nothing to rewrite: harmless
+});
+
+test("migration 12: an inbox id made from what it watches is renamed by its name, its state, history, queued deliveries and sender with it; a crash between the steps converges", async () => {
+  const OLD = "rss-atom-example-com-feeds-alice-rs-1a2b3c", NEW = "feeds-1a2b3c";
+  const paths = household();
+  writeFileSync(paths.configFile, [
+    `version: ${CONFIG_VERSION}`, "houses:", "  work:", "    network: { allow: [] }", "    features: { inboxes: true }", "    pets:", "      sibling: {}",
+    "    channels:", `      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: [sibling]}`,
+    "    inboxes:", `      - {name: ${OLD}, title: Feeds, channel: "100", pets: [sibling], source: {kind: rss, url: "https://example.com/feeds/alice/rss"}}`,
+    `      - {name: mine, title: Mine, channel: "100", pets: [sibling], source: {kind: rss, url: "https://example.com/other/rss"}}`, "",
+  ].join("\n"));
+  const config = new ConfigStore(paths.configFile);
+  const store = new SqliteStore(paths.database);
+  try {
+    const inbox = (await config.load()).houses[0]!.inboxes![0]!;
+    // What Household keeps of it under its old name: polling state, an event, a queued delivery, the sender bots know.
+    store.set(`house.inboxes.v1.work/${OLD}`, JSON.stringify({ cursor: "c1" }));
+    store.inboxEvents.record("work", inbox, { id: "e1", title: "New post", text: "body" });
+    const queued = store.add("work", "sibling", { text: "event", origin: "inbox", ref: `house-inbox:${OLD}:e1:sibling` as never, header: { channel: { inbox: OLD } } as never });
+    const sender = store.personId("work", `inbox:${OLD}` as never);
+    // The first run stops between the database and the config (a crash): the database moved, the config did not yet.
+    const crashing = { document: () => config.document(), load: () => config.load(), renameInbox: async () => { throw new Error("killed"); } };
+    await expect(renameUrlInboxes({ records: store, config: crashing, key: KEY })).rejects.toThrow("killed");
+    expect((await config.load()).houses[0]!.inboxes!.map((each) => each.name)).toEqual([OLD, "mine"]);
+    expect(JSON.parse(store.get(INBOX_RENAMES_KEY)!)).toEqual([{ house: "work", from: OLD, to: NEW, source: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+    expect(store.get(INBOX_RENAMES_KEY)).not.toContain("example.com"); // a keyed fingerprint, never the URL
+    // The next start: the same plan, each step finding done what was done.
+    await renameUrlInboxes({ records: store, config, key: KEY });
+    await renameUrlInboxes({ records: store, config, key: KEY }); // and again: nothing left to do, nothing broken
+    expect((await config.load()).houses[0]!.inboxes!.map((each) => each.name)).toEqual([NEW, "mine"]);
+    expect(store.get(`house.inboxes.v1.work/${OLD}`)).toBeUndefined();
+    expect(JSON.parse(store.get(`house.inboxes.v1.work/${NEW}`)!)).toEqual({ cursor: "c1" });
+    expect(store.inboxEvents.find("work", "sibling", { inbox: NEW }).events.map((event) => event.title)).toEqual(["New post"]);
+    expect(store.inboxEvents.find("work", "sibling", { inbox: OLD }).events).toEqual([]);
+    expect(store.unfinished("work", "sibling").find((message) => message.id === queued.id)).toMatchObject({ ref: `house-inbox:${NEW}:e1:sibling`, header: { channel: { inbox: NEW } } });
+    expect(String(store.personRef("work", sender))).toBe(`inbox:${NEW}`);
+    expect(store.personId("work", `inbox:${NEW}` as never)).toBe(sender);
+  } finally { store.close(); }
+});
+
+/** A workspace with an inbox whose id came from its URL's path, its rename planned and its database moved (then a crash). */
+async function halfRenamed() {
+  const OLD = "rss-atom-example-com-feeds-alice-rs-1a2b3c", NEW = "feeds-1a2b3c";
+  const paths = household();
+  const yaml = (inboxes: string[]) => [
+    `version: ${CONFIG_VERSION}`, "houses:", "  work:", "    network: { allow: [] }", "    features: { inboxes: true }", "    pets:", "      sibling: {}",
+    "    channels:", `      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: [sibling]}`, inboxes.length ? "    inboxes:" : "    inboxes: []", ...inboxes, "",
+  ].join("\n");
+  const inbox = (name: string, url = "https://example.com/feeds/alice/rss") => `      - {name: ${name}, title: Feeds, channel: "100", pets: [sibling], source: {kind: rss, url: "${url}"}}`;
+  writeFileSync(paths.configFile, yaml([inbox(OLD)]));
+  const config = new ConfigStore(paths.configFile);
+  const store = new SqliteStore(paths.database);
+  const crashing = { document: () => config.document(), load: () => config.load(), renameInbox: async () => { throw new Error("killed"); } };
+  await expect(renameUrlInboxes({ records: store, config: crashing, key: KEY })).rejects.toThrow("killed");
+  return { OLD, NEW, paths, config, store, yaml, inbox };
+}
+
+test("migration 12 checks the config step against its plan: a hand-rename, a hand-delete or a new inbox under the old id stops it, named, never taken as done", async () => {
+  for (const [what, inboxes, error] of [
+    ["renamed by hand", (h: Awaited<ReturnType<typeof halfRenamed>>) => [h.inbox("my-feed")], "has no inbox 'rss-atom-example-com-feeds-alice-rs-1a2b3c' any more"],
+    ["removed by hand", () => [], "has no inbox 'rss-atom-example-com-feeds-alice-rs-1a2b3c' any more"],
+    ["a new inbox under the old id", (h: Awaited<ReturnType<typeof halfRenamed>>) => [h.inbox(h.OLD, "https://example.com/another/feed")], "watches something else now"],
+    ["the new id taken", (h: Awaited<ReturnType<typeof halfRenamed>>) => [h.inbox(h.OLD), h.inbox(h.NEW, "https://example.com/another/feed")], "another inbox has the id 'feeds-1a2b3c'"],
+  ] as const) {
+    const h = await halfRenamed();
+    try {
+      writeFileSync(h.paths.configFile, h.yaml(inboxes(h)));
+      const before = readFileSync(h.paths.configFile, "utf8");
+      const refused = await renameUrlInboxes({ records: h.store, config: h.config, key: KEY }).then(() => "", (e: Error) => e.message);
+      expect([what, refused]).toEqual([what, expect.stringContaining(error)]);
+      expect(refused).toContain("Household was renaming inbox 'rss-atom-example-com-feeds-alice-rs-1a2b3c' of workspace work to 'feeds-1a2b3c'");
+      expect(readFileSync(h.paths.configFile, "utf8")).toBe(before); // nothing written
+      // Through the migration runner: it stops, and is not recorded as done (the next start tries again).
+      await expect(migrateHousehold({ config: h.config, records: h.store, key: KEY, migrations: MIGRATIONS.filter((each) => each.id === 12) })).rejects.toThrow(error);
+      expect(appliedMigrations(h.store).map((each) => each.id)).not.toContain(12);
+    } finally { h.store.close(); }
+  }
+});
+
+/** A workspace with one inbox (`source`), and its database, as before the upgrade's state migrations. */
+function beforeUpgrade(source: string) {
+  const paths = household();
+  writeFileSync(paths.configFile, [
+    `version: ${CONFIG_VERSION}`, "houses:", "  work:", "    network: { allow: [] }", "    features: { inboxes: true }", "    pets:", "      sibling: {}",
+    "    channels:", `      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: [sibling]}`,
+    "    inboxes:", `      - {name: feed, title: Feed, channel: "100", pets: [sibling], source: ${source}}`, "",
+  ].join("\n"));
+  return { paths, config: new ConfigStore(paths.configFile), store: new SqliteStore(paths.database) };
+}
+
+test("migration 12: what inboxes brought before is suppressed where it is kept, never masked again: ids, refs, times and statuses stay, search finds no word of it; run twice, the same", async () => {
+  const hidden = "alice-private";
+  const { paths, config, store } = beforeUpgrade(`{kind: rss, url: "https://example.com/feeds/${hidden}"}`);
+  try {
+    const inbox = (await config.load()).houses[0]!.inboxes![0]!;
+    // Kept before the upgrade, as they came: of a configured inbox, and of one gone since.
+    store.inboxEvents.record("work", { ...inbox, title: `Feed · example.com/feeds/${hidden}` }, { id: "e1", title: `New on https://example.com/feeds/${hidden}`, text: `see example.com/feeds/${hidden}.`, url: `https://example.com/feeds/${hidden}/post1.html`, occurredAt: "2026-01-02T03:04:05.000Z", metadata: { link: `https://example.com/feeds/${hidden}` } }, Date.parse("2026-01-03T00:00:00Z"));
+    store.inboxEvents.record("work", { ...inbox, name: "gone", title: "Gone" }, { id: "e2", title: `Old on https://old.example.net/private/${hidden}/x`, text: "body", url: `https://old.example.net/private/${hidden}/x` });
+    store.remember("work", { refs: ["house-inbox:feed:e1" as never], place: "p1", pet: "sibling", journals: ["sibling"], sender: { kind: "household" }, text: `Feed · New on https://example.com/feeds/${hidden}`, excerpt: `New on https://example.com/feeds/${hidden}`, relayed: true, facts: { shown: { title: hidden } } } as never);
+    const queued = store.add("work", "sibling", { text: `External inbox event.\n${JSON.stringify({ inbox: "Feed", id: "e1", title: `New on ${hidden}`, receivedAt: "2026-01-03T00:00:00.000Z", metadata: { k: hidden } })}`, origin: "inbox", ref: "house-inbox:feed:e1:sibling" as never, header: { from: { id: "u1", name: "Feed", trust: "guest" }, channel: { id: "c1", kind: "telegram-private", name: "x", audience: "private", meta: { inbox: "feed", source: "rss", inboxTitle: `Feed · ${hidden}`, eventTitle: `New on ${hidden}` } } } as never }); // as `Chat.deliverInbox` makes it (the producer's own test: history.test.ts)
+    store.set("house.inboxes.v1.work/feed", JSON.stringify({ fingerprint: "f", recent: [{ id: "e1", title: `New on ${hidden}`, at: "t", status: "queued" }], error: `GET example.com/feeds/${hidden} failed`, pending: [{ item: { id: "e3", title: `Queued ${hidden}`, text: "x", url: "https://example.com/x" }, delivered: ["sibling"] }], cursor: "kept as is", seen: ["s1"] }));
+    const db = new Database(paths.database);
+    const kept = () => db.query("SELECT id, house, inbox, event_id, received, occurred FROM inbox_events ORDER BY id").all();
+    const ids = kept();
+    const everything = () => JSON.stringify([store.inboxEvents.find("work", "sibling", {}), store.unfinished("work", "sibling"), store.get("house.inboxes.v1.work/feed"), db.query("SELECT text, excerpt, facts FROM chat_messages").all()]);
+    expect(everything()).toContain(hidden);
+    await suppressPreUpgradeInboxText({ records: store, config, key: KEY });
+    const once = everything();
+    expect(once).not.toContain(hidden);
+    expect(once).toContain(HIDDEN);
+    expect(kept()).toEqual(ids); // ids, inboxes, times as they were
+    expect(store.inboxEvents.find("work", "sibling", {}).events.map((event) => [event.title, event.text, event.url, event.metadata])).toEqual([[HIDDEN, HIDDEN, undefined, {}], [HIDDEN, HIDDEN, undefined, {}]]);
+    const message = db.query<{ ref: string; status: string; text: string; meta: string }, [number]>("SELECT ref, status, text, meta FROM messages WHERE id = ?").get(queued.id)!;
+    expect([message.ref, message.status]).toEqual(["house-inbox:feed:e1:sibling", "received"]);
+    expect(JSON.parse(message.text.slice(message.text.indexOf("\n") + 1))).toEqual({ inbox: HIDDEN, id: "e1", title: HIDDEN, receivedAt: "2026-01-03T00:00:00.000Z" });
+    expect(JSON.parse(message.meta)).toMatchObject({ from: { id: "u1", name: HIDDEN }, channel: { meta: { inbox: "feed", source: "rss", inboxTitle: HIDDEN, eventTitle: HIDDEN } } });
+    const state = JSON.parse(store.get("house.inboxes.v1.work/feed")!);
+    expect(state).toMatchObject({ fingerprint: "f", cursor: "kept as is", seen: ["s1"], recent: [{ id: "e1", title: HIDDEN, at: "t", status: "queued" }], error: HIDDEN, pending: [{ item: { id: "e3", title: HIDDEN, text: HIDDEN }, delivered: ["sibling"] }] });
+    // The search indexes answer from what is kept now: no word of what was there before.
+    for (const word of [hidden, "body", "Old"]) expect(store.inboxEvents.find("work", "sibling", { query: word }).events).toEqual([]);
+    expect(db.query("SELECT count(*) AS n FROM inbox_event_search WHERE inbox_event_search MATCH ?").get(`"${hidden}"`)).toEqual({ n: 0 });
+    expect(db.query("SELECT count(*) AS n FROM chat_search WHERE chat_search MATCH ?").get(`"${hidden}"`)).toEqual({ n: 0 });
+    await suppressPreUpgradeInboxText({ records: store, config, key: KEY });
+    expect(everything()).toBe(once);
+  } finally { store.close(); }
+});
+
+test("suppressing one inbox reads and rewrites its rows only (by workspace and inbox, by its refs' prefix), a page at a time, its search entries alone updated", () => {
+  const dir = tempDir();
+  const store = new SqliteStore(join(dir, "household.db"));
+  try {
+    const inbox = (name: string) => ({ name, title: name, enabled: true, intervalSeconds: 60, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce" as const, initial: "new" as const, source: { kind: "rss" as const, url: "https://example.com/feed", headers: {} } });
+    // Its own: more rows than a page. Around it: an inbox whose name it starts (`feed2`), the same name in another workspace.
+    for (let i = 0; i < 1200; i++) store.inboxEvents.record("work", inbox("feed"), { id: `e${i}`, title: `ownword ${i}`, text: "t" });
+    for (const [house, name] of [["work", "feed2"], ["home", "feed"]] as const) {
+      store.inboxEvents.record(house, inbox(name), { id: "o1", title: "otherword", text: "t" });
+      store.remember(house, { refs: [`house-inbox:${name}:o1` as never], place: "p", pet: "sibling", journals: ["sibling"], sender: { kind: "household" }, text: "otherword post", excerpt: "otherword", relayed: true } as never);
+      store.add(house, "sibling", { text: "External inbox event.\n{\"title\":\"otherword\"}", origin: "inbox", ref: `house-inbox:${name}:o1:sibling` as never });
+    }
+    store.remember("work", { refs: ["house-inbox:feed:e1" as never], place: "p", pet: "sibling", journals: ["sibling"], sender: { kind: "household" }, text: "ownword post", excerpt: "ownword", relayed: true } as never);
+    store.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"ownword\"}", origin: "inbox", ref: "house-inbox:feed:e1:sibling" as never });
+    const db = new Database(join(dir, "household.db"));
+    const others = () => JSON.stringify([
+      db.query("SELECT * FROM inbox_events WHERE NOT (house = 'work' AND inbox = 'feed') ORDER BY id").all(),
+      db.query("SELECT * FROM chat_messages WHERE text NOT LIKE 'ownword%' AND text != ? ORDER BY id").all(HIDDEN),
+      db.query("SELECT * FROM messages WHERE ref NOT LIKE 'house-inbox:feed:%' OR house != 'work' ORDER BY id").all(),
+    ]);
+    const before = others();
+    const counts = store.transaction(() => store.suppressInbox("work", "feed", inboxSuppression("Feed")));
+    // What it read: its own rows, every one, nothing else.
+    expect(counts).toEqual({ events: 1200, records: 1, messages: 1 });
+    expect(others()).toBe(before);
+    expect(store.inboxEvents.find("work", "sibling", { query: "ownword" }).events).toEqual([]);
+    expect(db.query("SELECT count(*) AS n FROM chat_search WHERE chat_search MATCH 'ownword'").get()).toEqual({ n: 0 });
+    // The others' search entries are as they were: no rebuild took them out or put them back.
+    for (const house of ["work", "home"]) expect(store.inboxEvents.find(house, "sibling", { query: "otherword" }).events).toHaveLength(1);
+    expect(db.query("SELECT count(*) AS n FROM chat_search WHERE chat_search MATCH 'otherword'").get()).toEqual({ n: 2 });
+    expect(db.query("SELECT count(*) AS n FROM inbox_event_search WHERE inbox_event_search MATCH ?").get(`"${HIDDEN.replace(/[^a-z ]/gi, " ").trim().split(" ")[0]}"`)).toEqual({ n: 1200 });
+    // Each select goes by an index, never through every row.
+    for (const sql of ["SELECT id FROM inbox_events WHERE house = 'w' AND inbox = 'f' AND id > 0 ORDER BY id LIMIT 500", "SELECT DISTINCT record FROM chat_refs WHERE house = 'w' AND ref >= 'a' AND ref < 'b'", "SELECT id FROM messages WHERE house = 'w' AND ref >= 'a' AND ref < 'b' AND id > 0 ORDER BY id LIMIT 500"]) {
+      const plan = JSON.stringify(db.query(`EXPLAIN QUERY PLAN ${sql}`).all());
+      expect(plan).toMatch(/USING (COVERING )?INDEX|PRIMARY KEY/);
+    }
+    db.close();
+  } finally { store.close(); }
+});
+
+test("suppression and migration 12's discovery read a page at a time: no read takes more rows than a page, however many an inbox kept", () => {
+  const dir = tempDir();
+  const store = new SqliteStore(join(dir, "household.db"));
+  try {
+    const inbox = { name: "feed", title: "Feed", enabled: true, intervalSeconds: 60, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce" as const, initial: "new" as const, source: { kind: "rss" as const, url: "https://example.com/feed", headers: {} } };
+    for (let i = 0; i < 120; i++) {
+      store.inboxEvents.record("work", inbox, { id: `e${i}`, title: `word ${i}`, text: "t" });
+      store.remember("work", { refs: [`house-inbox:feed:e${i}` as never], place: "p", pet: "sibling", journals: ["sibling"], sender: { kind: "household" }, text: `post ${i}`, excerpt: "post", relayed: true } as never);
+      store.add("work", "sibling", { text: "External inbox event.\n{}", origin: "inbox", ref: `house-inbox:feed:e${i}:sibling` as never });
+    }
+    // Every read's rows, as the store's database answers them.
+    const db = (store as unknown as { db: Database }).db;
+    const query = db.query.bind(db), sizes: number[] = [];
+    (db as unknown as { query: typeof db.query }).query = ((sql: string) => {
+      const statement = query(sql);
+      const all = statement.all.bind(statement);
+      return Object.assign(statement, { all: (...args: never[]) => { const rows = all(...args); sizes.push(rows.length); return rows; } });
+    }) as typeof db.query;
+    expect(store.inboxesKept()).toEqual([{ house: "work", inbox: "feed" }]);
+    expect(Math.max(...sizes)).toBe(1); // one row per inbox, told apart in SQL
+    sizes.length = 0;
+    expect(store.transaction(() => store.suppressInbox("work", "feed", inboxSuppression("Feed"), 50))).toEqual({ events: 120, records: 120, messages: 120 });
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(51);
+    (db as unknown as { query: typeof db.query }).query = query;
+    expect(JSON.stringify(new Database(join(dir, "household.db")).query("SELECT text FROM chat_messages").all())).not.toContain("post ");
+  } finally { store.close(); }
+});
+
+test("the upgrade, end to end: names made from what inboxes watch become names by their kind, their ids follow (the old ones aliases), what they kept is hidden; run again, nothing", async () => {
+  const { HouseInboxes } = await import("../../src/app/house-inboxes");
+  const paths = household();
+  // As this Household's previous version left them: the form's default names, made from what each watched, and ids from those.
+  writeFileSync(paths.configFile, [
+    "version: 9", "houses:", "  work:", "    network: { allow: [] }", "    features: { inboxes: true }", "    pets:", "      sibling: {}",
+    "    channels:", `      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: [sibling]}`, "    inboxes:",
+    `      - {name: rss-atom-example-com-feeds-alice-rs-1a2b3c, title: "RSS / Atom · example.com/feeds/alice/rss", channel: "100", pets: [sibling], source: {kind: rss, url: "https://example.com/feeds/alice/rss"}}`,
+    `      - {name: imap-me-on-imap-example-com-0f0f0f, title: "IMAP · me on imap.example.com", channel: "100", pets: [sibling], source: {kind: imap, host: imap.example.com, port: 993, username: me, password: pw}}`,
+    `      - {name: mine, title: Mine, channel: "100", pets: [sibling], source: {kind: rss, url: "https://example.com/other/rss"}}`,
+    // Its owner's own name and id, naming its host: both rewritten too (bots see both).
+    `      - {name: status-example-org-checks, title: "Status (status.example.org)", channel: "100", pets: [sibling], source: {kind: health, url: "https://status.example.org/checks/api"}}`, "",
+  ].join("\n"));
+  const config = new ConfigStore(paths.configFile);
+  const store = new SqliteStore(paths.database);
+  const service0 = () => new HouseInboxes(store, { post: async () => {}, pet: () => {} });
+  try {
+    const OLD = "rss-atom-example-com-feeds-alice-rs-1a2b3c";
+    // An inbox deleted before the upgrade: its history kept under its id made from its old default name.
+    const GONE = "json-watcher-api-example-net-v1-sta-9e9e9e";
+    const archive = (name: string, title: string, kind: "json-watch" | "rss", id: string) => store.inboxEvents.record("work", { name, title, enabled: true, intervalSeconds: 60, channel: "100", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: kind === "rss" ? { kind, url: "https://feeds.example.net/x", headers: {} } : { kind, url: "https://api.example.net/v1/status", headers: {}, pointers: [] } }, { id, title: `changed · ${title}`, text: "x" });
+    archive(GONE, "JSON watcher · api.example.net/v1/status", "json-watch", "g1");
+    // Two more deleted ones: an owner's own id and name naming its host, and one whose neutral id is taken already.
+    archive("my-feeds-example-net", "My feed (feeds.example.net)", "rss", "g2");
+    archive("archived-rss-feed-1", "Old feed", "rss", "g3");
+    const old = { name: OLD, title: "RSS / Atom · example.com/feeds/alice/rss", enabled: true, intervalSeconds: 60, channel: "100", pets: ["sibling"], quiet: [], delivery: "announce" as const, initial: "new" as const, source: { kind: "rss" as const, url: "https://example.com/feeds/alice/rss", headers: {} } };
+    store.inboxEvents.record("work", old, { id: "e1", title: "New on example.com/feeds/alice/rss", text: "body" });
+    store.add("work", "sibling", { text: 'External inbox event.\n{"title":"New on example.com/feeds/alice/rss"}', origin: "inbox", ref: `house-inbox:${OLD}:e1:sibling` as never });
+    expect((await migrateHousehold({ config, records: store, key: KEY })).map((step) => step.id)).toEqual([10, 11, 12]);
+    const inboxes = (await config.load()).houses[0]!.inboxes!;
+    expect(inboxes.map((each) => [each.name, each.title])).toEqual([["rss-feed-1-1a2b3c", "RSS feed 1"], ["mailbox-1-0f0f0f", "Mailbox 1"], ["mine", "Mine"], [expect.stringMatching(/^health-check-1-[0-9a-f]{6}$/), "Health check 1"]]);
+    // The archived one renamed by its history; a bot's list of archives names only the new ids.
+    // Every archived inbox gets a neutral id (one already named archived-rss-feed-1 too), none an id there was; each
+    // history stays its own.
+    expect(store.inboxEvents.list("work", "sibling").map((each) => [each.inbox, each.events]).sort()).toEqual([["archived-json-watcher-1", 1], ["archived-rss-feed-2", 1], ["archived-rss-feed-3", 1], ["rss-feed-1-1a2b3c", 1]]);
+    expect(JSON.stringify(store.inboxEvents.find("work", "sibling", {}))).not.toMatch(/example\.net|example-net/);
+    expect(service0().currentName("work", "my-feeds-example-net")).toBe("archived-rss-feed-3");
+    // What it kept went with it, hidden; bots that knew it by its old id still find it.
+    const kept = JSON.stringify([store.inboxEvents.find("work", "sibling", { inbox: "rss-feed-1-1a2b3c" }), store.unfinished("work", "sibling")]);
+    expect(kept).toContain(HIDDEN);
+    expect(kept).toContain("house-inbox:rss-feed-1-1a2b3c:e1:sibling");
+    for (const word of ["example.com", "alice", "imap"]) expect(kept).not.toContain(word);
+    for (const name of (await config.load()).houses[0]!.inboxes!.map((each) => `${each.name} ${each.title}`)) for (const word of ["example", "status-example", "imap"]) expect(name).not.toContain(word);
+    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} });
+    service.setHouses((await config.load()).houses);
+    expect(service.currentName("work", OLD)).toBe("rss-feed-1-1a2b3c");
+    expect(service.currentName("work", "imap-me-on-imap-example-com-0f0f0f")).toBe("mailbox-1-0f0f0f");
+    // The next start: nothing left to run, nothing changed.
+    const before = readFileSync(paths.configFile, "utf8");
+    expect(await migrateHousehold({ config, records: store, key: KEY })).toEqual([]);
+    expect(readFileSync(paths.configFile, "utf8")).toBe(before);
+  } finally { store.close(); }
+});
+
+test("the upgrade reserves every id before it picks one: a configured inbox's new id held by an archive is not merged into it; every archive, one already shaped archived-…-N too, gets a neutral id; run again, nothing", async () => {
+  const paths = household();
+  writeFileSync(paths.configFile, [
+    "version: 9", "houses:", "  work:", "    network: { allow: [] }", "    features: { inboxes: true }", "    pets:", "      sibling: {}",
+    "    channels:", `      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: [sibling]}`, "    inboxes:",
+    `      - {name: rss-atom-example-com-feeds-alice-rs-1a2b3c, title: "RSS / Atom · example.com/feeds/alice/rss", channel: "100", pets: [sibling], source: {kind: rss, url: "https://example.com/feeds/alice/rss"}}`, "",
+  ].join("\n"));
+  const config = new ConfigStore(paths.configFile);
+  const store = new SqliteStore(paths.database);
+  try {
+    const event = (name: string, kind: "rss" | "json-watch", id: string) => store.inboxEvents.record("work", { name, title: "t", enabled: true, intervalSeconds: 60, channel: "100", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: kind === "rss" ? { kind, url: "https://x.example/f", headers: {} } : { kind, url: "https://x.example/f", headers: {}, pointers: [] } }, { id, title: id, text: id });
+    event("rss-atom-example-com-feeds-alice-rs-1a2b3c", "rss", "configured-event");
+    // Deleted before the upgrade: one under the very id the configured inbox would get, one an owner named archived-…-N.
+    event("rss-feed-1-1a2b3c", "rss", "archive-event");
+    event("archived-example-com-1", "json-watch", "owner-event");
+    await migrateHousehold({ config, records: store, key: KEY });
+    const configured = (await config.load()).houses[0]!.inboxes![0]!;
+    expect(configured.name).toBe("rss-feed-1-1a2b3c-2");
+    const histories = Object.fromEntries(store.inboxEvents.list("work", "sibling").map((each) => [each.inbox, each.events]));
+    expect(histories).toEqual({ "rss-feed-1-1a2b3c-2": 1, "archived-rss-feed-1": 1, "archived-json-watcher-1": 1 });
+    expect(store.inboxEvents.find("work", "sibling", { inbox: "rss-feed-1-1a2b3c-2" }).events).toHaveLength(1);
+    expect(JSON.stringify(store.inboxEvents.list("work", "sibling"))).not.toContain("example-com");
+    // The next start: nothing more.
+    const before = JSON.stringify([readFileSync(paths.configFile, "utf8"), store.inboxEvents.list("work", "sibling")]);
+    expect(await migrateHousehold({ config, records: store, key: KEY })).toEqual([]);
+    expect(JSON.stringify([readFileSync(paths.configFile, "utf8"), store.inboxEvents.list("work", "sibling")])).toBe(before);
+  } finally { store.close(); }
 });

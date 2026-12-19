@@ -39,6 +39,11 @@ export interface ChannelKindField {
   initial?: string;
   /** Never sent back to the browser: a form shows it empty, and an edit that leaves it empty keeps the one there. */
   secret?: true;
+  /**
+   * A secret its service issues (a bot's token): high-entropy, so its last four characters and a fingerprint may show.
+   * Without it a secret is one a person may have typed: it shows only that it is set (unless Household generated it).
+   */
+  issued?: true;
 }
 
 /**

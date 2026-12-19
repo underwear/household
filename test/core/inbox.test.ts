@@ -109,7 +109,7 @@ test("messages wait while a dialog is open, in order, and leave only when delive
   expect(inbox.next(25)).toEqual({ messages: [], complete: true });
   inbox.observe(closed);
   expect(texts(inbox)).toEqual(["one"]);
-  inbox.delivered();
+  inbox.delivered(inbox.next(25).messages);
   expect([texts(inbox), inbox.size]).toEqual([["two"], 1]);
 });
 
@@ -117,7 +117,7 @@ test("a waiting message can be edited; one that left cannot", () => {
   const inbox = new PetInbox();
   inbox.push(message(1, "one"));
   inbox.push(message(2, "two"));
-  inbox.delivered();
+  inbox.delivered(inbox.next(25).messages);
   expect(inbox.replace(1, "uno")).toBe(false);
   expect(inbox.replace(2, "dos")).toBe(true);
   expect(texts(inbox)).toEqual(["dos"]);
@@ -136,7 +136,7 @@ function drain(inbox: PetInbox, max: number): [number[], boolean][] {
   const batches: [number[], boolean][] = [];
   for (let next = inbox.next(max); next.messages.length > 0; next = inbox.next(max)) {
     batches.push([next.messages.map((m) => m.id), next.complete]);
-    inbox.delivered(next.messages.length);
+    inbox.delivered(next.messages);
   }
   return batches;
 }
@@ -149,7 +149,7 @@ test("new messages in a row from one person in one place go together; the batch 
   expect(inbox.next(25)).toMatchObject({ messages: [{ id: 1 }, { id: 2 }], complete: false });
   inbox.push(chat(3, "c2")); // another place
   expect(inbox.next(25)).toMatchObject({ messages: [{ id: 1 }, { id: 2 }], complete: true });
-  inbox.delivered(2);
+  inbox.delivered(inbox.next(25).messages);
   inbox.push(chat(4, "c2", "p2")); // another person
   inbox.push(chat(5, "c2", "p2", "edit")); // an edit: on its own
   inbox.push({ ...message(6, "cli") }); // `house pet send`: on its own, at once
@@ -160,12 +160,12 @@ test("a batch is full at `max`; a boundary the queue does not show closes it", (
   const inbox = new PetInbox();
   for (let id = 1; id <= 4; id++) inbox.push(chat(id));
   expect(inbox.next(3)).toMatchObject({ messages: [{ id: 1 }, { id: 2 }, { id: 3 }], complete: true });
-  inbox.delivered(3);
+  inbox.delivered(inbox.next(3).messages);
   expect(inbox.next(3)).toMatchObject({ messages: [{ id: 4 }], complete: false });
   inbox.close(); // e.g. a message refused after it
   inbox.push(chat(5));
   expect(inbox.next(3)).toMatchObject({ messages: [{ id: 4 }], complete: true });
-  inbox.delivered();
+  inbox.delivered(inbox.next(3).messages);
   expect(inbox.next(3)).toMatchObject({ messages: [{ id: 5 }], complete: false });
   inbox.observe(dialog); // held: boundaries pile up with the messages
   inbox.close();
@@ -193,10 +193,25 @@ test("withdraw takes the messages it picks out of the queue, never one handed ou
   inbox.push(event(3, "house-inbox:cve:b:zd"));
   inbox.close(); // a boundary after 3
   inbox.push(message(4, "after"));
-  inbox.delivered(1); // message 1 is handed out
+  inbox.delivered(inbox.next(10).messages); // message 1 is handed out
   expect(inbox.withdraw(m => m.origin === "inbox").map(m => m.id)).toEqual([2, 3]);
   expect(inbox.size).toBe(1);
   expect(inbox.next(10).messages.map(m => m.id)).toEqual([4]);
   expect(inbox.withdraw(() => true).map(m => m.id)).toEqual([4]);
   expect(inbox.size).toBe(0);
+});
+
+test("what was handed out leaves the queue by id: withdrawn meanwhile, or something put first, no other message goes with it", () => {
+  const inbox = new PetInbox();
+  inbox.push(chat(1, "c1"));
+  inbox.push(chat(2, "c2"));
+  inbox.push({ ...chat(3, "c3"), ref: "r3" as Message["ref"] });
+  const handed = inbox.next(25).messages; // [1]
+  expect(handed.map((m) => m.id)).toEqual([1]);
+  // While it was being sent: it was withdrawn, and 3 was put first.
+  inbox.withdraw((m) => m.id === 1);
+  inbox.prioritize("r3" as Message["ref"]);
+  inbox.delivered(handed);
+  expect(inbox.size).toBe(2);
+  expect(drain(inbox, 25).map(([ids]) => ids)).toEqual([[3], [2]]);
 });

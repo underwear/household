@@ -1,7 +1,11 @@
 import type { InboxEventStore } from "../infra/inbox-event-store";
 import { HouseholdError } from "../core/errors";
-import { createHash, randomUUID } from "node:crypto";
-import { InboxPollError, inboxMetadataSchema, houseInboxSchema, pollResultSchema, type HouseInbox, type InboxItem, type InboxState, type InboxView } from "../core/house-inboxes";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { InboxPollError, inboxMetadataSchema, inboxTarget, inboxUrlUnits, inboxUrlView, maskCredentialQueries, maskUrlUnits, houseInboxSchema, pollResultSchema, sourceCredentials, withoutCredentials, type HouseInbox, type InboxItem, type InboxState, type InboxView } from "../core/house-inboxes";
+import { describeCredential } from "./credentials";
+import { maskItem, type Maskers } from "./inbox-masking";
+
+import { redactValues } from "../core/redact";
 import type { House } from "../core/household";
 import { houseFeatures } from "../core/house-features";
 import type { KeyValueStore } from "../infra/sqlite-store";
@@ -32,6 +36,8 @@ export class HouseInboxes {
     private readonly poll: Poller = pollInbox,
     private readonly now: () => number = Date.now,
     private readonly history?: InboxEventStore,
+    /** This install's own key (`infra/secrets.ts` `installKey`): what keys an inbox's alert ids (`alertScope`). */
+    private readonly key: Uint8Array = new Uint8Array(),
   ) {}
   setHouses(houses: House[]) {
     this.houses = houses;
@@ -53,9 +59,29 @@ export class HouseInboxes {
   }
   list(house: string): InboxView[] {
     return (this.houses.find(h => h.name === house)?.inboxes ?? []).map(inbox => {
+      // Served as kept: masked once, as it came in (`redact`).
       const { cursor, seen, pending, fingerprint, notifications, ...status } = this.state(house, inbox);
-      return { inbox, status: { ...status, pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)) } };
+      const source = inbox.source;
+      // Write-only: no credential leaves, only what describes it.
+      return {
+        inbox: { ...inbox, source: withoutCredentials(source) },
+        // What it watches, from the URL as shown (its hidden parts never in it).
+        target: inboxTarget(source) ?? null,
+        urlHidden: "url" in source && inboxUrlView(source.url).hidden,
+        credentials: Object.fromEntries(sourceCredentials(source).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
+        status: { ...status, pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)) },
+      };
     });
+  }
+  /**
+   * The name an inbox has today, for one a bot still knows by the name it had before a rename (`INBOX_RENAMES_KEY`):
+   * only when no inbox of the workspace has that name now (one made since under the old name is itself).
+   */
+  currentName(house: string, name: string): string {
+    if (this.houses.find(h => h.name === house)?.inboxes?.some(inbox => inbox.name === name)) return name;
+    const raw = this.store.get(INBOX_RENAMES_KEY);
+    const renames = raw ? JSON.parse(raw) as { house: string; from: string; to: string }[] : [];
+    return renames.find(each => each.house === house && each.from === name)?.to ?? name;
   }
   async edit<T>(house: string, name: string, action: () => Promise<T>, remove = false): Promise<T> {
     const key = stateKey(house, name);
@@ -77,9 +103,11 @@ export class HouseInboxes {
   async test(input: HouseInbox): Promise<{ count: number; message: string }> {
     const inbox = houseInboxSchema.parse(input);
     let result;
-    try { result = pollResultSchema.parse(await (this.poll.test ?? this.poll)(inbox.source.kind === "health" ? { ...inbox.source, failures: 1 } : inbox.source, undefined, inbox.source.kind === "health" ? "latest" : "new", AbortSignal.timeout(65_000))); }
-    catch (error) { throw new HouseholdError(error instanceof InboxPollError ? error.message : "Connection failed. Check the endpoint, TLS, credentials and expected source format."); }
-    return { count: result.items.length, message: inbox.source.kind === "health" ? `${result.items[0]?.title ?? "Endpoint checked"}. No events delivered; monitoring state unchanged.` : "Connection works. No events posted, no pet notified, and no polling cursor changed." };
+    try { result = pollResultSchema.parse(await (this.poll.test ?? this.poll)(inbox.source.kind === "health" ? { ...inbox.source, failures: 1 } : inbox.source, undefined, inbox.source.kind === "health" ? "latest" : "new", AbortSignal.timeout(65_000), inbox.title)); }
+    catch (error) { throw new HouseholdError(redact(inbox, { id: "error", title: "", text: error instanceof InboxPollError ? error.message : "Connection failed. Check the endpoint, TLS, credentials and expected source format." }).text); }
+    // What the source said goes through the same redactor as anything it says when polled.
+    const title = result.items[0] ? redact(inbox, result.items[0]).title : "Endpoint checked";
+    return { count: result.items.length, message: inbox.source.kind === "health" ? `${title}. No events delivered; monitoring state unchanged.` : "Connection works. No events posted, no pet notified, and no polling cursor changed." };
   }
   start() {
     if (this.timer) return;
@@ -123,7 +151,7 @@ export class HouseInboxes {
       // Drain first: a failed channel cannot consume unbounded source pages.
       await this.drain(house, inbox, state, save, current);
       current();
-      const result = pollResultSchema.parse(await this.poll(inbox.source, state.cursor, inbox.initial, controller.signal));
+      const result = pollResultSchema.parse(await this.poll(inbox.source, state.cursor, inbox.initial, controller.signal, inbox.title, alertScope(this.key, house, inbox.name)));
       current();
       const baseline = !state.initialized && inbox.initial === "new" && !result.baselineHandled;
       const seen = new Set(state.seen);
@@ -187,7 +215,8 @@ export class HouseInboxes {
     const at = new Date(this.now()).toISOString();
     const item: InboxItem = {
       id: `poller-status:${state.incident}:${status}`,
-      title: status === "failed" ? "Poller needs attention" : "Poller recovered",
+      // By the inbox's name, never its address.
+      title: status === "failed" ? `«${inbox.title}» needs attention` : `«${inbox.title}» recovered`,
       text: status === "failed"
         ? `${state.failures} consecutive checks failed. New data may be delayed. ${state.error} Automatic retries continue; review this inbox in House → Inboxes.`
         : "Checks and event delivery are working again. Polling has resumed normally.",
@@ -223,15 +252,67 @@ export class HouseInboxes {
     }
   }
 }
-/** Prevent a source that echoes its authentication material from forwarding it into a chat or VM. */
-function redact(inbox: HouseInbox, item: InboxItem): InboxItem {
-  const source = inbox.source;
-  const values = source.kind === "telegram-bot" ? [source.token] : "password" in source ? [source.password] : Object.values(source.headers).flatMap(v => [v, v.replace(/^(Bearer|Basic) /i, "")]);
-  const clean = (text: string) => {
-    for (const value of values.filter(v => v.length > 0).sort((a, b) => b.length - a.length)) text = text.split(value).join("[redacted credential]");
-    return text;
+/**
+ * What masks an event's own link of `inbox`'s (`inboxRedactor`): a link that would not be a whole link once masked (it
+ * echoes the inbox's address, a query secret, a credential) is dropped (""), never cut to its site.
+ */
+export function inboxLinkRedactor(inbox: Pick<HouseInbox, "source">): (url: string) => string {
+  const clean = inboxRedactor(inbox);
+  return (url) => {
+    const masked = clean(url);
+    return masked.includes(MARK) ? "" : masked;
   };
-  const scrub = (value: unknown): unknown => typeof value === "string" ? clean(value) : Array.isArray(value) ? value.map(scrub) : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, v]) => [clean(key), scrub(v)])) : value;
-  const metadata = item.metadata ? inboxMetadataSchema.safeParse(scrub(item.metadata)) : undefined;
-  return { ...item, ...(metadata ? { metadata: metadata.success ? metadata.data : { truncated: true } } : {}), id: clean(item.id), title: clean(item.title).slice(0,300), text: clean(item.text).slice(0,16000), ...(item.url ? { url: clean(item.url) } : {}) };
+}
+
+/**
+ * What masks a text of `inbox`'s once, as it comes in (titles, errors, events): its credentials (a token, a password,
+ * a header's value) anywhere and at any length, as written, URL-encoded and in base64; exact echoes of its URL
+ * (`inboxUrlUnits`, `maskUrlUnits`). A bot never gets an inbox's address: what a source echoes of it is masked here.
+ */
+export function inboxRedactor(inbox: Pick<HouseInbox, "source">): (text: string) => string {
+  const source = inbox.source;
+  const values = "token" in source ? [source.token] : "password" in source ? [source.password, `${source.username}:${source.password}`]
+    : Object.values(source.headers).flatMap(v => [v, v.replace(/^(Bearer|Basic) /i, "")]);
+  // A source that requests under its URL (an API base): what it echoes of those requests too.
+  const units = "url" in source ? inboxUrlUnits(source.url, source.kind === "grafana" || source.kind === "datadog") : undefined;
+  // Once, from the text as the source sent it: each step puts in `CUT` (no unit or value matches it), the marker
+  // only at the end, so no step looks into what another masked, and a marker the source wrote is text like any other.
+  return (text) => {
+    // The URL's units first: a value inside one (a token segment) masked before would break the unit around it.
+    const unitsMasked = maskCredentialQueries(units ? maskUrlUnits(text, units, CUT) : text, CUT);
+    return redactValues(unitsMasked, [...values, ...units?.values ?? []], CUT, 1).split(CUT).join(MARK);
+  };
+}
+const MARK = "[redacted credential]";
+/** Where something was masked, until the marker goes in (a NUL the source sent comes out a marker too). */
+const CUT = "\u0000";
+
+/**
+ * An inbox's own secret for what its alert ids are made of (`alertKey`): the install key's HMAC of its workspace and
+ * id. Not of its address (a bot sees alert ids and could test guesses at an address), and the same across a credential
+ * rotation; another inbox's, another install's, differ. The upgrade's migration converts kept cursors with it too.
+ */
+export function alertScope(key: Uint8Array, house: string, inbox: string): string {
+  return createHmac("sha256", key).update(`inbox-alerts\0${house}\0${inbox}`).digest("hex");
+}
+
+/** The renames a state migration planned (`renameUrlInboxes`), kept: a crash finds the same plan again, and an old name stays an alias bots may still use. */
+export const INBOX_RENAMES_KEY = "inboxes.renames.v1";
+
+/**
+ * Prevent a source that echoes its authentication material or its own address from forwarding it into a chat or VM,
+ * or into what is kept and shown: titles, errors, the event itself.
+ */
+function redact(inbox: HouseInbox, item: InboxItem): InboxItem {
+  // Its content fields only (`maskItem`): its id is its identity (dedup, delivered marks, refs) and stays as it is.
+  const masked = maskItem(item, inboxMaskers(inbox));
+  const metadata = masked.metadata ? inboxMetadataSchema.safeParse(masked.metadata) : undefined;
+  // A link masked away is no link (`inboxLinkRedactor`).
+  const { url, ...rest } = masked;
+  return { ...rest, ...(url ? { url } : {}), ...(metadata ? { metadata: metadata.success ? metadata.data : { truncated: true } } : {}), title: masked.title.slice(0,300), text: masked.text.slice(0,16000) };
+}
+
+/** What masks what `inbox` sent, as it is kept (`inbox-masking.ts`): its texts and its links. */
+export function inboxMaskers(inbox: Pick<HouseInbox, "source">): Maskers {
+  return { text: inboxRedactor(inbox), link: inboxLinkRedactor(inbox) };
 }

@@ -32,22 +32,28 @@ test("an inbox's queued event is still for a bot only while the inbox runs with 
   expect(inboxStillFor(house(), "zd", "house-inbox:cve:poller-status:1f2e:failed:zd")).toBe(true);
 });
 
-test("what an inbox watches, safe to show: host and path, a mailbox's user at its host, a bot by its id; never a query or credentials", async () => {
-  const { inboxTarget, inboxLink, defaultInboxTitle } = await import("../../src/core/house-inboxes");
-  expect(inboxTarget({ kind: "health", url: "https://user:pw@api.example.com/health?token=t#f" })).toBe("api.example.com/health");
+test("what an inbox watches, as its owner's admin shows it: its host with the path's parts as `…`, a mailbox's user at its host, a bot by its id; its default name says none of it", async () => {
+  const { inboxTarget, defaultInboxTitle, namesAddress } = await import("../../src/core/house-inboxes");
+  expect(inboxTarget({ kind: "health", url: "https://user:pw@api.example.com/health?token=t#f" })).toBe("api.example.com/…");
   expect(inboxTarget({ kind: "rss", url: "https://cve.now/" })).toBe("cve.now");
   expect(inboxTarget({ kind: "imap", host: "imap.example.com", username: "me@example.com" })).toBe("me@example.com on imap.example.com");
   expect(inboxTarget({ kind: "telegram-bot", token: "123456:AAHsecret" })).toBe("bot 123456");
   expect(inboxTarget({ kind: "rss", url: "not a url" })).toBeUndefined();
-  expect(inboxLink({ url: "https://user:pw@api.example.com/health?token=t#f" })).toBe("https://api.example.com/health");
-  expect(defaultInboxTitle("Health check", { kind: "health", url: "https://api.example.com/health" })).toBe("Health check · api.example.com/health");
-  expect(defaultInboxTitle("Health check", { kind: "health", url: `https://api.example.com/${"a/".repeat(60)}` })).toBe("Health check · api.example.com");
-  // A token in the path is masked everywhere it is shown, and the link goes to the site only.
-  for (const url of ["https://api.telegram.org/bot123456:AAHsecretsecret/getUpdates", "https://discord.com/api/webhooks/123/AbCdEfGhIjKlMnOpQrStUvWxYz012345", "https://hc-ping.com/0b3f2c7e-1a2b-4c3d-9e8f-0123456789ab"]) {
-    expect(inboxTarget({ kind: "health", url })).toContain("…");
-    expect(`${inboxTarget({ kind: "health", url })} ${inboxLink({ url })} ${defaultInboxTitle("Health check", { kind: "health", url })}`).not.toMatch(/AAHsecret|AbCdEfGh|0b3f2c7e/);
-    expect(inboxLink({ url })).toBe(`${new URL(url).origin}/`);
-  }
-  expect(inboxTarget({ kind: "health", url: "https://status.example.com/api/v1/health" })).toBe("status.example.com/api/v1/health");
-  expect(defaultInboxTitle("Health check", { kind: "health", url: "" })).toBe("Health check");
+  expect(inboxTarget({ kind: "health", url: "https://status.example.com/api/v1/health" })).toBe("status.example.com/…/…/…"); // ordinary words hidden too: structure, not a guess
+  // A default name is the kind and a number: never what it watches.
+  expect(defaultInboxTitle("health")).toBe("Health check 1");
+  expect(defaultInboxTitle("imap", ["Mailbox 1"])).toBe("Mailbox 2");
+  expect(defaultInboxTitle("telegram-bot")).toBe("Bot updates 1");
+  // A name that carries the address (its host, its path) is one bots would read it from.
+  const source = { kind: "health" as const, url: "https://api.example.com/v1/health", headers: {}, timeoutMs: 1000, failures: 1, expectedStatus: 200 };
+  for (const title of ["Health check · api.example.com/v1/health", "API (api.example.com)", "ping /v1/health"]) expect(namesAddress(title, source)).toBe(true);
+  for (const title of ["Health check 1", "API health", "v1"]) expect(namesAddress(title, source)).toBe(false);
+  expect(namesAddress("Mail at imap.example.com", { kind: "imap", host: "imap.example.com", port: 993, username: "me", password: "p", mailbox: "INBOX" })).toBe(true);
+  // A mailbox's user too, word by word; an id the same as a name.
+  const mailbox = { kind: "imap" as const, host: "mail.example.org", port: 993, username: "alice.doe@corp.example", password: "p", mailbox: "INBOX" };
+  for (const text of ["Alice.Doe@corp.example mail", "imap-alice-doe-corp-example-1a2b3c", "rss-atom-api-example-com-v1-health-1a2b3c"]) expect([text, namesAddress(text, text.startsWith("rss") ? source : mailbox)]).toEqual([text, true]);
+  for (const text of ["Home mail", "Alice's mail", "health-check-1-1a2b3c"]) expect([text, namesAddress(text, text.startsWith("health") ? source : { ...mailbox, username: "me" })]).toEqual([text, false]);
+  // A bare user name is someone's name, not their address.
+  for (const text of ["Alice mail", "alice-mail-1a2b3c"]) expect(namesAddress(text, { ...mailbox, username: "alice" })).toBe(false);
+  expect(namesAddress("alice@corp.example inbox", { ...mailbox, username: "alice@corp.example" })).toBe(true);
 });

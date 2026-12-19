@@ -18,7 +18,7 @@
       "src/app/daemon.ts": 70,
       "src/app/doctor.ts": 2,
       "src/app/export.ts": 2,
-      "src/app/house-inboxes.ts": 2,
+      "src/app/house-inboxes.ts": 1,
       "src/app/household-log.ts": 2,
       "src/app/import.ts": 2,
       "src/app/onboarding.ts": 1,
@@ -49,7 +49,7 @@
       "web/components/setup.tsx": 53,
       "web/components/slack-setup.tsx": 10,
       "web/components/workspace-connectors.tsx": 106,
-      "web/components/workspace-inboxes.tsx": 5
+      "web/components/workspace-inboxes.tsx": 4
     },
     "module-mutable-state": {
       "web/api.ts": 1

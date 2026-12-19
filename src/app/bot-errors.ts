@@ -1,6 +1,7 @@
 import { HouseholdError } from "../core/errors";
 import { redactSecrets } from "../core/redact";
 import { errorRef, internalErrorText } from "../infra/mcp-server";
+import { describeError } from "../infra/failures";
 
 /**
  * What a bot may be told when something it asked for fails, wherever it is told (a tool's answer, a notice, a
@@ -23,15 +24,7 @@ export interface BotErrors {
   report(error: unknown, context: FailureContext): string;
 }
 
-/** An error as text, whatever was thrown (an object whose `toString` throws too). */
-export function describeError(error: unknown): string {
-  try {
-    if (error instanceof Error) return error.stack ?? `${error.name}: ${error.message}`;
-    return String(error);
-  } catch {
-    return "[an error that cannot be shown as text]";
-  }
-}
+export { describeError } from "../infra/failures";
 
 /**
  * The owner's log of failures. Each line names the bot, what failed and the ref, then the error with every secret

@@ -1,0 +1,40 @@
+import { HouseholdError, OwnerError } from "../core/errors";
+import { redactSecrets } from "../core/redact";
+import { errorRef } from "./mcp-server";
+
+/** An error as text, whatever was thrown (an object whose `toString` throws too). */
+export function describeError(error: unknown): string {
+  try {
+    if (error instanceof Error) return error.stack ?? `${error.name}: ${error.message}`;
+    return String(error);
+  } catch {
+    return "[an error that cannot be shown as text]";
+  }
+}
+
+/** Where an owner-facing failure is logged, and every stored credential to mask in it first. */
+export interface FailureSink {
+  log(line: string): void;
+  secrets(): Iterable<string>;
+}
+
+/**
+ * What the owner's clients (the admin, the CLI over the control socket) read of a failure: a `HouseholdError`'s or
+ * an `OwnerError`'s message, which is written for them; of any other error nothing but a ref, with the error itself
+ * logged under that ref, every stored credential and credential shape masked (its text may quote what it handled:
+ * a token in a URL, a value). One path for every router, so no answer carries raw exception text.
+ */
+export function failureAnswer(error: unknown, what: string, sink?: FailureSink): string {
+  if (error instanceof HouseholdError || error instanceof OwnerError) return error.message;
+  const ref = errorRef();
+  // The whole line is masked, `what` too: a request's path may carry a credential (an inbox's name, a key's).
+  // The ref goes in after, never through the redactor, so it always matches what the caller was told.
+  let line: string;
+  try {
+    const [head, details] = [redactSecrets(what, sink?.secrets() ?? []), redactSecrets(describeError(error), sink?.secrets() ?? [])];
+    line = `${head} failed (ref ${ref}): ${details}`;
+  }
+  catch { line = `request failed (ref ${ref}): [details withheld: they could not be redacted]`; }
+  try { sink?.log(line); } catch { /* the log is gone too: the ref still tells the owner something failed */ }
+  return `internal error (ref ${ref}): see Household's log`;
+}

@@ -4,6 +4,7 @@ import { api, type ChannelFields, type ChannelKindView, type ChannelView, type W
 import { Dialog } from "./dialog";
 import { CheckList, SelectField, TextField } from "./fields";
 import { channelLabel } from "./workspaces";
+import { credentialWords } from "../../src/core/credentials";
 
 const STEPS = ["App", "Your account", "Bots"] as const;
 const APPS = "https://api.slack.com/apps";
@@ -22,8 +23,9 @@ export function SlackSetup({ house, spec, channel, onClose, back, save }: {
   back: () => void; save: (kind: string, fields: ChannelFields) => Promise<void>;
 }) {
   const [step, setStep] = useState(channel ? 2 : 0);
-  const [token, setToken] = useState(channel?.fields.token ?? "");
-  const [appToken, setAppToken] = useState(channel?.fields.appToken ?? "");
+  // Write-only: an edit starts with both empty, and one left empty stays as saved.
+  const [token, setToken] = useState("");
+  const [appToken, setAppToken] = useState("");
   const [member, setMember] = useState("");
   const [destination, setDestination] = useState<{ chat: string; owner: string; url: string }>();
   const [pets, setBots] = useState(channel?.pets ?? []);
@@ -38,10 +40,11 @@ export function SlackSetup({ house, spec, channel, onClose, back, save }: {
       {text} ↗
     </a>
   );
+  const kept = (key: string) => `Leave empty to keep the current one${channel?.secrets[key] ? ` (${credentialWords(channel.secrets[key])})` : ""}.`;
   const tokens = (
     <>
-      <TextField label="Bot token" type="password" mono placeholder="xoxb-…" value={token} onChange={setToken} hint="OAuth & Permissions → Bot User OAuth Token." />
-      <TextField label="Socket Mode app token" type="password" mono placeholder="xapp-…" value={appToken} onChange={setAppToken} hint="Basic Information → App-Level Tokens, with connections:write." />
+      <TextField label="Bot token" type="password" mono placeholder="xoxb-…" value={token} onChange={setToken} hint={channel ? kept("token") : "OAuth & Permissions → Bot User OAuth Token."} />
+      <TextField label="Socket Mode app token" type="password" mono placeholder="xapp-…" value={appToken} onChange={setAppToken} hint={channel ? kept("appToken") : "Basic Information → App-Level Tokens, with connections:write."} />
     </>
   );
   return (

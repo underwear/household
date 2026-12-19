@@ -95,6 +95,22 @@ export const SECRET_PRESETS: SecretPreset[] = [
 /** «github.com, example.com:8443»: the default port left out. */
 export const formatHosts = (hosts: readonly Endpoint[]) => hosts.map(formatAllowEntry);
 
+/** What an edit that sends a secret to a new host without its value is refused with (values are write-only). */
+export const SECRET_MOVED = "Enter the value again to change where this secret goes";
+/** What an edit that changes a key's provider without its value is refused with. */
+export const KEY_MOVED = "Enter the value again to change the key's provider";
+
+/**
+ * Whether `hosts` (as a form gives them; none: unchanged) add a host the secret does not go to now. A kept value
+ * (write-only: nobody re-enters what they cannot see) goes only where it went: a host added takes the value again.
+ * Removing one, reordering or writing one otherwise (`Example.com:443`) moves nothing.
+ */
+export function secretMoves(saved: readonly Endpoint[], hosts: readonly string[] | undefined): boolean {
+  if (hosts === undefined) return false;
+  const now = new Set(formatHosts(saved));
+  return hosts.some((text) => { const found = secretHost(text); return "problem" in found || !now.has(formatAllowEntry(found)); });
+}
+
 /**
  * A header value with the placeholder replaced by the value: where it stands as is (`Bearer …`, `token …`), or
  * inside `Basic` credentials (`user:placeholder`, base64). Undefined when the placeholder is in neither.

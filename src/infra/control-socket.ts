@@ -1,5 +1,6 @@
 import { rmSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
+import { failureAnswer, type FailureSink } from "./failures";
 
 // The CLI ↔ daemon channel is HTTP over a unix socket in the state dir (mode 0700).
 // Never TCP on 127.0.0.1: anything on the machine could call it; the socket is the owner's alone.
@@ -14,6 +15,8 @@ export type ControlRoutes = Record<string, (body: unknown) => Promise<unknown>>;
 export async function serveControl(
   socketPath: string,
   routes: ControlRoutes,
+  /** Where an unexpected failure is logged (redacted, under the ref the CLI is told); none: the ref alone. */
+  failures?: FailureSink,
 ): Promise<{ stop: () => Promise<void> }> {
   const listen = () =>
     Bun.serve({
@@ -22,13 +25,15 @@ export async function serveControl(
       // Bun honours idleTimeout on unix sockets, but its types only allow it for TCP.
       ...({ idleTimeout: 0 } as object),
       async fetch(request) {
-        const route = routes[new URL(request.url).pathname];
+        const path = new URL(request.url).pathname;
+        const route = routes[path];
         if (!route) return Response.json({ error: "not found" }, { status: 404 });
         try {
           const body = request.headers.get("content-type") === "application/json" ? await request.json() : undefined;
           return Response.json({ result: await route(body) });
         } catch (error) {
-          return Response.json({ error: (error as Error).message }, { status: 500 });
+          // A Household or owner error's message; of any other, a ref only (its text may quote a credential).
+          return Response.json({ error: failureAnswer(error, `control ${path}`, failures) }, { status: 500 });
         }
       },
     });

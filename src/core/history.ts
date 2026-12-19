@@ -41,8 +41,8 @@ export interface HistoryItem {
  */
 export interface FoundRecord {
   id: string;
-  /** Never Household's: notices and cards are not found. */
-  sender: Exclude<ChatSender, { kind: "household" }>;
+  /** Household's only for an inbox's post (journaled to its subscribers): notices and cards are in no journal. */
+  sender: ChatSender;
   when: string;
   relayed?: true;
   meta?: External;

@@ -3,11 +3,22 @@ import { connectorAccessSchema } from "../core/connector-write-policy";
 import { HouseholdError } from "../core/errors";
 import type { MicrosoftConnectors } from "./microsoft-connectors";
 import { cookieValue, sessionCookieName } from "./web-auth";
+import { tabled, type RouteEntry } from "./route-table";
 
 async function body(request: Request): Promise<unknown> { try { return await request.json(); } catch { throw new HouseholdError("The request body is not valid JSON"); } }
 /** webRoutes authenticates the owner; enrollment IDs are also bound to their workspace and session. */
+/** Every request this router answers (`tabled`: nothing else reaches it); a credential-scan test enumerates it. */
+export const MICROSOFT_CONNECTOR_ROUTES: readonly RouteEntry[] = [
+  { method: "GET", pattern: /^\/api\/houses\/[^/]+\/connectors\/microsoft$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/microsoft\/authorize$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/microsoft\/poll$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/microsoft\/cancel$/ },
+  { method: "PATCH", pattern: /^\/api\/houses\/[^/]+\/connectors\/microsoft\/(?!(?:authorize|poll|cancel)$)[^/]+$/ },
+  { method: "DELETE", pattern: /^\/api\/houses\/[^/]+\/connectors\/microsoft\/(?!(?:authorize|poll|cancel)$)[^/]+$/ },
+];
+
 export function microsoftConnectorRoutes(connectors: MicrosoftConnectors) {
-  return async (request: Request): Promise<Response | undefined> => {
+  return tabled(MICROSOFT_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url), match = /^\/api\/houses\/([^/]+)\/connectors\/microsoft(?:\/(authorize|poll|cancel|[^/]+))?$/.exec(url.pathname);
     if (!match) return;
     const house = decodeURIComponent(match[1]!), action = match[2];
@@ -30,5 +41,5 @@ export function microsoftConnectorRoutes(connectors: MicrosoftConnectors) {
       if (request.method === "DELETE") { connectors.disconnect(house, decodeURIComponent(action)); return json({ ok: true }); }
     }
     return new Response(null, { status: 405 });
-  };
+  });
 }

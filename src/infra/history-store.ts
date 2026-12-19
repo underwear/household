@@ -66,7 +66,7 @@ export function searchHistory(db: Database, { house, pet, channel, words, sender
   const records = rows.slice(0, limit).map((row): FoundRecord => {
     const { id, sender, relayed, facts, text, excerpt } = toRecord(row);
     const meta = facts?.shown;
-    // Household's own records are in no journal.
+    // Household's own records are in no journal, but an inbox's posts (relayed to its subscribers).
     return {
       id,
       sender: sender as FoundRecord["sender"],

@@ -66,6 +66,11 @@ test("mail enrollment probes both endpoints; credentials stay on host and blank 
   expect(updated.title).toBe("Edited");
   expect(s.store.get("house.connectors.mail.v1")).toContain("private-password");
   await expect(s.service.save("home", { ...config(), imap: { ...endpoint, host: "other.test", password: "" } }, id)).rejects.toThrow("Enter the IMAP password");
+  // Trusted otherwise (another security mode, a certificate of one's own): the password is asked for again.
+  const pem = "-----BEGIN CERTIFICATE-----\nTUlJQ2xvb2thbGlrZQ==\n-----END CERTIFICATE-----";
+  for (const changed of [{ security: "tls" }, { tlsCertificate: pem }]) {
+    await expect(s.service.save("home", { ...config(), imap: { ...endpoint, ...changed, password: "" } }, id)).rejects.toThrow("retained passwords require the same server, port, username and TLS settings");
+  }
 });
 
 test("mail grants isolate workspaces, bots and scouts; sideworkers inherit enabled parent", async () => {

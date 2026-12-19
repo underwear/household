@@ -9,6 +9,9 @@ import type { Allowance } from "../core/allowance";
 import type { HostCapacity } from "../core/resources";
 import type { TemporaryGrant } from "./network-requests";
 import type { PetLifecycle } from "../core/lifecycle";
+import type { CredentialView } from "../core/credentials";
+
+export type { CredentialView } from "../core/credentials";
 
 /** A kind of channel: its platform, label, a line on it, its own fields (a form renders them as they are). */
 export type ChannelKindView = ChannelKindSpec;
@@ -57,13 +60,17 @@ export interface AgentModelsView {
   source: "live" | "cache" | "default";
 }
 
-/** A key the pets may run on, as the Keys page shows it: its value too (the owner's own screen). */
+/** A key the pets may run on, as the Keys page shows it: never its value (write-only: a form replaces it), only what tells it apart. */
 export interface KeyView {
   name: string;
   provider: Provider;
   /** What kind of key it is (`subscription`, `API key`), as an agent of its provider tells; null when none can. */
   kind: string | null;
-  value: string;
+  /** Its value described: last four, length, fingerprint. */
+  credential: CredentialView;
+  /** When it was added and its value last replaced (epoch ms); null where Household cannot tell (saved before it kept times). */
+  createdAt: number | null;
+  updatedAt: number | null;
   note: string | null;
   /** `house/pet` of each pet that names it. */
   pets: string[];
@@ -109,11 +116,15 @@ export interface KeysView {
   applying?: true;
 }
 
-/** An owner's secret as the web UI shows it (its value too, as the keys'). */
+/** An owner's secret as the web UI shows it: never its value (write-only, as the keys'), only what tells it apart. */
 export interface SecretView {
   onlyForCapabilities?: string[];
   name: string;
-  value: string;
+  /** Its value described: last four, length, fingerprint. */
+  credential: CredentialView;
+  /** When it was added and its value last replaced (epoch ms); null where Household cannot tell. */
+  createdAt: number | null;
+  updatedAt: number | null;
   hosts: string[];
   header: string;
   env: string;
@@ -181,8 +192,14 @@ export interface ChannelView {
   ownName: string | null;
   /** The owner's note on it (for them only: never told to a pet). */
   note: string | null;
-  /** Its kind's own fields, by key, in the kind's order (its bot token too: the owner's own screen). */
+  /** Its kind's own fields, by key, in the kind's order; a secret one (a bot token) is always empty: see `secrets`. */
   fields: Record<string, string>;
+  /**
+   * Its secret fields that are set (a bot token), by key, described: never their values. A token its service issued
+   * or Household generated shows its last four and fingerprint; one typed by hand only its length. With when it was
+   * set and last replaced, as Household saw it (null: not known).
+   */
+  secrets: Record<string, CredentialView & { createdAt: number | null; updatedAt: number | null }>;
   /** How its fields that say what they are show (the bot token: its bot's @username), by key; null when not such a value. */
   shown: Record<string, string | null>;
   /** Its chat (its kind's `chat` field): what names it, the API's id for it. */

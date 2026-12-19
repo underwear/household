@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { HouseholdError } from "../core/errors";
+import { HouseholdError, OwnerError } from "../core/errors";
 import { blueprintNetwork, capabilityKind, scoutLimits, scoutNetwork, scoutProblems, blueprintCapabilities, routineBlocker, type CapabilityDefinition, type ScoutDefinition } from "../core/scouts";
 import { formatAllowEntry } from "../core/network-policy";
 import { CAPABILITY_TEMPLATES } from "../builtin-capabilities";
@@ -14,11 +14,13 @@ import { isPetLogSource, PET_LOG_SOURCES, type PetLogSource, type PetLogView } f
 import type { Scouts } from "./scouts";
 import type { ScoutRun } from "../core/scouts";
 import { AppliedNotLiveError, type ScoutDrafts } from "./scout-drafts";
+import { tabled, type RouteEntry, type Router } from "./route-table";
 
 export interface ScoutRoutesDeps {
   config: ConfigStore;
   storage: ScoutStorage;
-  scouts: Pick<Scouts, "list" | "cancel"> & Partial<Pick<Scouts, "ownerSpawn">>;
+  /** `redact`: what of a run's VM goes out (its log, its screen) with the values that went into it masked. */
+  scouts: Pick<Scouts, "list" | "cancel" | "redact"> & Partial<Pick<Scouts, "ownerSpawn">>;
   /** A run's VM, while it runs: a log inside it (as a pet's), and its agent's terminal screen (agents with one). */
   vm?: {
     log(house: string, run: string, source: PetLogSource, read: { lines?: number; after?: string }): Promise<PetLogView | undefined>;
@@ -75,9 +77,29 @@ function assertRoutine(scouts: readonly ScoutDefinition[], capabilities: readonl
   }
 }
 
-/** Mounted behind the existing owner authentication (and on the owner's private CLI socket). */
-export function scoutRoutes(deps: ScoutRoutesDeps): (request: Request) => Promise<Response | undefined> {
-  return async request => {
+const under = (path: string) => new RegExp(`^/api/houses/[^/]+/${path}$`);
+const ONE = "[^/]+";
+/**
+ * Every route the scout router answers (`tabled`: a request none matches never reaches it), one concrete route
+ * (method and path) each, never an alternation: a scan counts a route covered only by a request of that route.
+ */
+export const SCOUT_ROUTES: readonly RouteEntry[] = ([
+  ["GET", "scout-runs"], ["GET", `scout-runs/${ONE}`], ["DELETE", `scout-runs/${ONE}`], ["GET", `scout-runs/${ONE}/logs`], ["GET", `scout-runs/${ONE}/screen`],
+  ["GET", "scout-limits"], ["PUT", "scout-limits"], ["GET", "scout-agent"], ["PUT", "scout-agent"],
+  ["GET", "scout-drafts"], ["GET", `scout-drafts/${ONE}`], ["POST", `scout-drafts/${ONE}/apply`], ["DELETE", `scout-drafts/${ONE}`],
+  ["GET", "capability-templates"],
+  ["GET", "capability-drafts"], ["POST", `capability-drafts/${ONE}/apply`], ["DELETE", `capability-drafts/${ONE}`],
+  ["GET", "capabilities"], ["POST", "capabilities"], ["GET", `capabilities/${ONE}`], ["PUT", `capabilities/${ONE}`], ["DELETE", `capabilities/${ONE}`],
+  ["POST", `capabilities/${ONE}/restore`], ["POST", `capabilities/${ONE}/duplicate`], ["POST", `capabilities/${ONE}/test`], ["POST", `capabilities/${ONE}/keys`],
+  ["DELETE", `capabilities/${ONE}/keys/${ONE}`],
+  ["GET", `capabilities/${ONE}/skills`], ["GET", `capabilities/${ONE}/skills/file`], ["PUT", `capabilities/${ONE}/skills/file`], ["DELETE", `capabilities/${ONE}/skills/file`],
+  ["GET", "scouts"], ["POST", "scouts"], ["GET", `scouts/${ONE}`], ["PATCH", `scouts/${ONE}`], ["DELETE", `scouts/${ONE}`],
+  ["POST", `scouts/${ONE}/runs`], ["POST", `scouts/${ONE}/own`], ["GET", `scouts/${ONE}/instructions`], ["PUT", `scouts/${ONE}/instructions`],
+] as const).map(([method, path]) => ({ method, pattern: under(path) }));
+
+/** Mounted behind the existing owner authentication (and on the owner's private CLI socket); gated by `SCOUT_ROUTES`. */
+export function scoutRoutes(deps: ScoutRoutesDeps): Router & { routes: readonly RouteEntry[] } {
+  return tabled(SCOUT_ROUTES, async request => {
     const url = new URL(request.url), match = /^\/api\/houses\/([^/]+)\/(scouts|scout-runs|scout-limits|scout-agent|scout-drafts|capabilities|capability-drafts|capability-templates)(?:\/([^/]+))?(?:\/(.*))?$/.exec(url.pathname);
     if (!match) return undefined;
     try {
@@ -126,13 +148,13 @@ export function scoutRoutes(deps: ScoutRoutesDeps): (request: Request) => Promis
           if (ended(run.status)) return json({ error: `The run has ended (${run.status}): its VM is gone` }, 409);
           if (tail === "screen") {
             const screen = await deps.vm.screen(houseName, name);
-            return screen ? json(screen) : json({ error: "No terminal screen: its VM is not up yet, or its agent has none" }, 409);
+            return screen ? json({ ...screen, text: deps.scouts.redact(houseName, name, screen.text) }) : json({ error: "No terminal screen: its VM is not up yet, or its agent has none" }, 409);
           }
           const source = url.searchParams.get("source") ?? "setup";
           if (!isPetLogSource(source)) throw new HouseholdError(`source: ${Object.keys(PET_LOG_SOURCES).join(", ")}`);
           const lines = url.searchParams.get("lines"), after = url.searchParams.get("after");
           const view = await deps.vm.log(houseName, name, source, { ...(lines ? { lines: Number(lines) } : {}), ...(after ? { after } : {}) });
-          return view ? json(view) : json({ error: "Its VM is not up yet" }, 409);
+          return view ? json({ ...view, text: deps.scouts.redact(houseName, name, view.text) }) : json({ error: "Its VM is not up yet" }, 409);
         }
         return json({ error: "Not found" }, 404);
       }
@@ -305,8 +327,10 @@ export function scoutRoutes(deps: ScoutRoutesDeps): (request: Request) => Promis
       }
       return json({ error: "Not found" }, 404);
     } catch (error) {
+      // Any other error is the API's to answer (`failureAnswer`: a ref, its text masked in the log), never its text here.
+      if (!(error instanceof HouseholdError || error instanceof OwnerError || error instanceof SkillFileError)) throw error;
       const status = error instanceof NotFoundError ? 404 : error instanceof ScoutRevisionError ? 409 : error instanceof SkillFileError ? error.status : error instanceof AppliedNotLiveError ? 500 : 400;
-      return json({ error: error instanceof Error ? error.message : "Scout request failed" }, status);
+      return json({ error: error.message }, status);
     }
-  };
+  });
 }

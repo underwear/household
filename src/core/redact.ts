@@ -1,8 +1,9 @@
 import type { Household } from "./household";
+import { inboxUrlUnits } from "./house-inboxes";
 
 /**
  * The credentials household.yaml holds: agent keys, workspace secrets, channel tokens and what the inboxes poll
- * with (an inbox's user and password also as the `user:password` of Basic authentication). A log line is checked
+ * with (an inbox's user and password also as the `user:password` of Basic authentication; its URL's credentials). A log line is checked
  * against them (`redactSecrets`) before it is written.
  */
 export function householdSecrets(household: Pick<Household, "keys" | "houses">): string[] {
@@ -15,6 +16,9 @@ export function householdSecrets(household: Pick<Household, "keys" | "houses">):
       if ("password" in source) values.push(source.password, ...("username" in source ? [`${source.username}:${source.password}`] : []));
       // A header's value as is, and its credential alone (`Bearer …`).
       if ("headers" in source) for (const value of Object.values(source.headers)) values.push(value, value.replace(/^(Bearer|Basic|token) /i, ""));
+      // Its URL's credentials: its user and password, token-shaped segments, each query pair (the owner's log keeps its
+      // host and path; bots never get any of it).
+      if ("url" in source) { const units = inboxUrlUnits(source.url); values.push(...units.values, ...units.bounded.filter(({ query }) => query).map(({ unit }) => unit)); }
     }
   }
   return values;
@@ -45,12 +49,18 @@ function encodedForms(value: string): string[] {
   return forms;
 }
 
-/** `text` with each of `values` (3 characters or more) taken out, as is and in its encoded forms, longest first. */
-export function redactValues(text: string, values: Iterable<string>): string {
-  let result = text;
-  const forms = new Set([...values].filter((value) => value.length >= MIN_SECRET).flatMap(encodedForms).filter((form) => form.length >= MIN_SECRET));
-  for (const form of [...forms].sort((a, b) => b.length - a.length)) result = result.split(form).join("[redacted]");
-  return result;
+/**
+ * `text` with each of `values` taken out, as is and in its encoded forms, longest first, once. `min`: the shortest value
+ * (and form) taken out, 3 by default (a log's inventory of everything stored); 1 for values that are each one
+ * credential of one source (an inbox's password or header value, its URL's units), masked at any length as the
+ * inbox redactor always did.
+ */
+export function redactValues(text: string, values: Iterable<string>, marker = "[redacted]", min = MIN_SECRET): string {
+  const forms = [...new Set([...values].filter((value) => value.length >= min).flatMap(encodedForms).filter((form) => form.length >= min))].sort((a, b) => b.length - a.length);
+  if (forms.length === 0) return text;
+  // One pass over the text as given, the longest form first at each place: a marker put in is never looked into, and
+  // one the text brought itself is text like any other.
+  return text.replace(new RegExp(forms.map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), () => marker);
 }
 
 /**

@@ -35,7 +35,7 @@ async function fixture(yaml = "", scouts = true, reload: () => Promise<unknown> 
     send: (_house, pet, text) => { sent.push({ pet, text }); },
     title: (_house, pet) => pet === "sibling" ? "Sibling <Bot>" : pet,
   });
-  const routes = scoutRoutes({ config, storage: new ScoutStorage(root), capabilities, drafts, scouts: { list: () => [], cancel: async () => ({ status: "cancelled" }) }, apply: async () => {}, applySecrets: async () => {} });
+  const routes = scoutRoutes({ config, storage: new ScoutStorage(root), capabilities, drafts, scouts: { list: () => [], cancel: async () => ({ status: "cancelled" }), redact: (_h, _r, text) => text }, apply: async () => {}, applySecrets: async () => {} });
   const call = async (method: string, suffix: string, data?: unknown) => (await routes(new Request(`http://local/api/houses/work/${suffix}`, { method, ...(data === undefined ? {} : { body: JSON.stringify(data), headers: { "content-type": "application/json" } }) })))!;
   const house = async () => (await config.load()).houses.find(h => h.name === "work")!;
   /** The owner's apply with choices, as the review page sends it: with the fingerprint of the view they decided on. */
@@ -622,7 +622,7 @@ test("the API lists drafts with what a review needs, and the scouts list counts 
   expect((await (await f.call("GET", "scouts")).json()).drafts).toEqual([waiting]);
   await f.call("POST", "scouts", { name: "other", description: "Other" });
   expect((await (await f.call("GET", "scouts/other")).json()).drafts).toEqual([]); // a scout's page: its own drafts only
-  expect((await f.call("PUT", "scout-drafts")).status).toBe(404);
+  expect((await f.call("PUT", "scout-drafts")).status).toBe(405); // not a route of its table
   expect((await f.call("POST", `scout-drafts/${list[0].id}/apply`, { routine: ["sibling"], keys: [] })).status).toBe(400); // only routine
 });
 

@@ -92,6 +92,41 @@ export interface KeyValueStore {
   delete(key: string): void;
 }
 
+/** Moves what Household keeps of an inbox to a new name (`SqliteStore.renameInbox`); suppresses what it kept (`suppressInbox`). */
+export interface InboxRenaming {
+  renameInbox(house: string, from: string, to: string): void;
+  /** `page`: how many rows one read takes at most. */
+  suppressInbox(house: string, inbox: string, suppress: InboxSuppression, page?: number): SuppressedRows;
+  /** What an inbox's latest archived event says of it (its kind, its title then); none without one. */
+  inboxArchive(house: string, inbox: string): { kind: string; title: string } | undefined;
+  /** Every inbox (by workspace and name) of which this database holds anything: events, posts, deliveries, a state. */
+  inboxesKept(): { house: string; inbox: string }[];
+  /** `work` in one transaction of this database (its key-value records included). */
+  transaction<T>(work: () => T): T;
+}
+
+/** An archived inbox event's fields `suppressInbox` may rewrite (`app/inbox-masking.ts` names the content ones). */
+export interface StoredEventRow { inbox_title: string; title: string; text: string; metadata: string; url: string | null }
+/** The chat record of an inbox's post. */
+export interface StoredRecordRow { text: string | null; excerpt: string; facts: string | null }
+/** A message a bot was or is to be given from an inbox. */
+export interface StoredMessageRow { text: string; meta: string | null }
+
+/** How `suppressInbox` rewrites one inbox's rows, a shape at a time; `state`: its polling state (JSON). */
+export interface InboxSuppression {
+  event(row: StoredEventRow): StoredEventRow;
+  record(row: StoredRecordRow): StoredRecordRow;
+  message(row: StoredMessageRow): StoredMessageRow;
+  state(json: string): string;
+}
+/** How many rows of each kind `suppressInbox` read (and rewrote): that inbox's own only. */
+export interface SuppressedRows { events: number; records: number; messages: number }
+
+/** The keys a key-value store holds under a prefix: for a migration that removes a family of them. */
+export interface KeyListing {
+  keysWithPrefix(prefix: string): string[];
+}
+
 interface Row {
   id: number;
   pet: string;
@@ -152,7 +187,7 @@ export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed,
 });
 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
-export class SqliteStore implements MessageStore, KeyValueStore, ChatRecords, ChatIds, SessionStore {
+export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore {
   private readonly db: Database;
   readonly crons: CronStore;
   readonly memory: MemoryStore;
@@ -318,6 +353,113 @@ export class SqliteStore implements MessageStore, KeyValueStore, ChatRecords, Ch
 
   delete(key: string): void {
     this.db.run("DELETE FROM state WHERE key = ?", [key]);
+  }
+
+  /**
+   * Moves everything Household keeps of inbox `from` of `house` to the name `to`, in one transaction: its polling
+   * state (`house.inboxes.v1.<house>/<name>`, kept as it is when `to` has one already), its event history, the refs
+   * of its chat posts and of the deliveries still queued for bots (`house-inbox:<name>:…`), the facts those carry
+   * (`"inbox":"<name>"`), and the sender bots know it as (`inbox:<name>`). Idempotent: run again, it finds nothing
+   * left under `from`.
+   */
+  renameInbox(house: string, from: string, to: string): void {
+    const prefix = (name: string) => `house-inbox:${name}:`;
+    this.db.transaction(() => {
+      const state = this.get(`house.inboxes.v1.${house}/${from}`);
+      if (state !== undefined) {
+        if (this.get(`house.inboxes.v1.${house}/${to}`) === undefined) this.set(`house.inboxes.v1.${house}/${to}`, state);
+        this.delete(`house.inboxes.v1.${house}/${from}`);
+      }
+      this.db.run("UPDATE inbox_events SET inbox = ? WHERE house = ? AND inbox = ?", [to, house, from]);
+      for (const table of ["messages", "chat_refs", "chat_messages"]) {
+        this.db.run(`UPDATE ${table} SET ref = ? || substr(ref, ?) WHERE house = ? AND substr(ref, 1, ?) = ?`, [prefix(to), prefix(from).length + 1, house, prefix(from).length, prefix(from)]);
+      }
+      this.db.run("UPDATE messages SET meta = replace(meta, ?, ?) WHERE house = ? AND meta IS NOT NULL AND instr(meta, ?) > 0", [`"inbox":"${from}"`, `"inbox":"${to}"`, house, `"inbox":"${from}"`]);
+      this.db.run("UPDATE chat_ids SET value = ? WHERE house = ? AND kind = 'person' AND value = ?", [`inbox:${to}`, house, `inbox:${from}`]);
+    })();
+  }
+
+  /**
+   * Suppresses what this database holds of one inbox (`suppress`, a shape at a time): its events, the chat records of
+   * its posts, the messages queued or given to bots from it, its polling state. Its rows only, selected in SQL (by
+   * workspace and inbox; by the ref prefix `house-inbox:<inbox>:` for posts and messages), a page at a time; the search
+   * indexes updated for those rows only (the old entry out, the new one in). Ids, refs and times never change. Run it
+   * inside `transaction` (the upgrade's state migration).
+   */
+  suppressInbox(house: string, inbox: string, suppress: InboxSuppression, page = 500): SuppressedRows {
+    const counts: SuppressedRows = { events: 0, records: 0, messages: 0 };
+    // Refs of this inbox: `house-inbox:<inbox>:` up to (not including) `house-inbox:<inbox>;`, the index's own range.
+    const [low, high] = [`house-inbox:${inbox}:`, `house-inbox:${inbox};`];
+    type Event = StoredEventRow & { id: number };
+    for (let after = 0; ;) {
+      const rows = this.db.query<Event, [string, string, number, number]>("SELECT id, inbox_title, title, text, metadata, url FROM inbox_events WHERE house = ? AND inbox = ? AND id > ? ORDER BY id LIMIT ?").all(house, inbox, after, page);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const next = suppress.event(row);
+        // The search entry of this row only: the old one out, the new one in (no trigger does it on an update). An
+        // external-content FTS entry is removed by the text it was indexed with: the row's current one, read above, so
+        // the index must always follow the row in the same step (anything that changes indexed text updates it too).
+        this.db.run("INSERT INTO inbox_event_search (inbox_event_search, rowid, title, text, metadata) VALUES ('delete', ?, ?, ?, ?)", [row.id, row.title, row.text, row.metadata]);
+        this.db.run("UPDATE inbox_events SET inbox_title = ?, title = ?, text = ?, metadata = ?, url = ? WHERE id = ?", [next.inbox_title, next.title, next.text, next.metadata, next.url, row.id]);
+        this.db.run("INSERT INTO inbox_event_search (rowid, title, text, metadata) VALUES (?, ?, ?, ?)", [row.id, next.title, next.text, next.metadata]);
+        counts.events++;
+      }
+      after = rows.at(-1)!.id;
+    }
+    // Its posts' records, a page of refs at a time (by the refs' own index, from the last ref read; a post has one ref of
+    // its inbox's). The chat search follows by its own trigger (on an update of the text).
+    for (let after = low; ;) {
+      const refs = this.db.query<{ ref: string; record: number }, [string, string, string, number]>("SELECT ref, record FROM chat_refs WHERE house = ? AND ref >= ? AND ref < ? ORDER BY ref LIMIT ?").all(house, after, high, page + 1);
+      const more = refs.length > page;
+      for (const { record } of refs.slice(0, page)) {
+        const row = this.db.query<StoredRecordRow, [number]>("SELECT text, excerpt, facts FROM chat_messages WHERE id = ?").get(record);
+        if (!row) continue;
+        const next = suppress.record(row);
+        this.db.run("UPDATE chat_messages SET text = ?, excerpt = ?, facts = ? WHERE id = ?", [next.text, next.excerpt, next.facts, record]);
+        counts.records++;
+      }
+      if (!more) break;
+      after = refs[page]!.ref;
+    }
+    for (let after = 0; ;) {
+      const rows = this.db.query<StoredMessageRow & { id: number }, [string, string, string, number, number]>("SELECT id, text, meta FROM messages WHERE house = ? AND ref >= ? AND ref < ? AND id > ? ORDER BY id LIMIT ?").all(house, low, high, after, page);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const next = suppress.message(row);
+        this.db.run("UPDATE messages SET text = ?, meta = ? WHERE id = ?", [next.text, next.meta, row.id]);
+        counts.messages++;
+      }
+      after = rows.at(-1)!.id;
+    }
+    const state = this.get(`house.inboxes.v1.${house}/${inbox}`);
+    if (state !== undefined) this.set(`house.inboxes.v1.${house}/${inbox}`, suppress.state(state));
+    return counts;
+  }
+
+  inboxArchive(house: string, inbox: string): { kind: string; title: string } | undefined {
+    return this.db.query<{ kind: string; title: string }, [string, string]>("SELECT source AS kind, inbox_title AS title FROM inbox_events WHERE house = ? AND inbox = ? ORDER BY id DESC LIMIT 1").get(house, inbox) ?? undefined;
+  }
+
+  inboxesKept(): { house: string; inbox: string }[] {
+    const pairs = new Map<string, { house: string; inbox: string }>();
+    const add = (house: string, inbox: string) => pairs.set(JSON.stringify([house, inbox]), { house, inbox });
+    for (const { house, inbox } of this.db.query<{ house: string; inbox: string }, []>("SELECT DISTINCT house, inbox FROM inbox_events").all()) add(house, inbox);
+    // Each inbox once, as SQL tells them apart (`house-inbox:<inbox>:…`): never every ref read into memory.
+    for (const table of ["chat_refs", "messages"]) {
+      const inboxes = this.db.query<{ house: string; inbox: string }, []>(`SELECT DISTINCT house, substr(rest, 1, instr(rest, ':') - 1) AS inbox
+        FROM (SELECT house, substr(ref, 13) AS rest FROM ${table} WHERE ref >= 'house-inbox:' AND ref < 'house-inbox;') WHERE instr(rest, ':') > 1`).all();
+      for (const { house, inbox } of inboxes) add(house, inbox);
+    }
+    for (const key of this.keysWithPrefix("house.inboxes.v1.")) { const [house, inbox] = key.slice("house.inboxes.v1.".length).split("/"); if (house && inbox) add(house, inbox); }
+    return [...pairs.values()];
+  }
+
+  transaction<T>(work: () => T): T {
+    return this.db.transaction(work)();
+  }
+
+  keysWithPrefix(prefix: string): string[] {
+    return this.db.query<{ key: string }, [number, string]>("SELECT key FROM state WHERE substr(key, 1, ?) = ? ORDER BY key").all(prefix.length, prefix).map((row) => row.key);
   }
 
   addSession(hash: string, expires: number): void {

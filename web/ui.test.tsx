@@ -38,8 +38,8 @@ const work: WorkspaceView = {
     { platform: "telegram", id: "@oleg", note: null, problem: "'@oleg' is not a Telegram user id" },
   ],
   channels: [
-    { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: "test bot, delete later", fields: { token: TOKEN }, shown: { token: "@my_household_bot" }, chat: "100200300", pets: ["sibling", "chair"], default: "sibling", forwardGeneral: false, problem: null },
-    { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "Telegram Bot DM (threaded)", ownName: null, note: null, fields: { token: "pasted wrong" }, shown: { token: null }, chat: "42", pets: [], default: null, forwardGeneral: false, problem: "its token is not a bot token" },
+    { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: "test bot, delete later", fields: { token: "" }, secrets: { token: { last4: "wxyz", length: "32–63", fingerprint: "1a2b3c4d", createdAt: null, updatedAt: null } }, shown: { token: "@my_household_bot" }, chat: "100200300", pets: ["sibling", "chair"], default: "sibling", forwardGeneral: false, problem: null },
+    { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "Telegram Bot DM (threaded)", ownName: null, note: null, fields: { token: "" }, secrets: { token: { last4: null, length: "under 16", fingerprint: null, createdAt: null, updatedAt: null } }, shown: { token: null }, chat: "42", pets: [], default: null, forwardGeneral: false, problem: "its token is not a bot token" },
   ],
   pets: [
     { name: "sibling", title: "Sibling", ownTitle: "Sibling", display: "🦉 Sibling", emoji: "🦉", ownEmoji: "🦉", aliases: ["Sib"], agent: "claude-code-tmux", model: "opus", settings: {}, mode: "manual", key: "claude", problem: null, state: "running" },
@@ -56,8 +56,8 @@ const agents: HarnessView[] = [
 const kinds = [telegramPrivate];
 const platforms = [{ platform: telegram.platform, label: telegram.label, icon: telegram.icon, ownerId: telegram.ownerId }];
 const keys: KeyView[] = [
-  { name: "claude", provider: "anthropic", kind: "subscription", value: "sk-ant-oat01-ui-test", note: "Max", pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null },
-  { name: "gpt", provider: "openai", kind: null, value: "sk-openai-ui-test", note: null, pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null },
+  { name: "claude", provider: "anthropic", kind: "subscription", credential: { last4: "test", length: "32–63", fingerprint: "c0ffee12" }, createdAt: Date.UTC(2026, 11, 3), updatedAt: Date.UTC(2026, 11, 10), note: "Max", pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null },
+  { name: "gpt", provider: "openai", kind: null, credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null },
 ];
 const lab: WorkspaceView = { name: "lab", allow: [], owners: [], channels: [], pets: [] };
 // A 10-core, 32 GiB host; work's two bots take the defaults (2 vCPU, 1 GiB each).
@@ -167,11 +167,14 @@ test("the forms render with what they edit: a channel's bots to tick and its def
   const channel = form(<ChannelDialog house={work} kinds={kinds} channel={work.channels[0]} onClose={() => {}} save={async () => {}} />);
   expect(channel).toContain("Edit DM · Telegram Bot DM (threaded)");
   expect(channel).toMatch(/>Note<\/label><input[^>]*value="test bot, delete later"/); // the common fields' last
-  // The token: a plain text field (mono) on its own row, shown in full.
-  const token = /<input[^>]*placeholder="123456789:AAH4x…from @BotFather"[^>]*>/.exec(channel)![0];
-  expect(token).not.toContain('type="password"');
-  expect(token).toContain(`value="${TOKEN}"`);
+  // The token: write-only, a password field (mono) on its own row, empty, its bot as the placeholder; left empty it stays.
+  const token = /<input[^>]*placeholder="@my_household_bot"[^>]*>/.exec(channel)![0];
+  expect(token).toContain('type="password"');
+  expect(token).toContain('value=""');
+  expect(token).toContain('autoComplete="new-password"');
   expect(token).toContain('class="control mono"');
+  expect(channel).not.toContain(TOKEN);
+  expect(channel).toContain("Leave empty to keep the current one (…wxyz · 32–63 characters · sha256 1a2b3c4d). Household never shows a saved one.");
   expect(token).not.toContain("data-1p-ignore");
   expect(channel).not.toContain("form-grid"); // the token and the chat each on its own row
   expect(channel).toMatch(/>Chat id<\/label><input[^>]*readOnly=""[^>]*value="100200300"/); // its chat names it: another chat is another channel
@@ -242,19 +245,26 @@ test("the forms render with what they edit: a channel's bots to tick and its def
   expect(form(<HarnessFields agents={agents} keys={[]} />)).toContain("No anthropic key yet (add one under Keys)");
 });
 
-test("the Keys section: each key's name, provider, kind, value masked (first ten characters), note and bots; its form", () => {
+test("the Keys section: each key's name, provider, kind, what tells its value apart (never the value, no Reveal), note and bots; its form", () => {
   const page = renderToStaticMarkup(<KeysSection keys={keys} houses={["work"]} providers={["anthropic", "openai"]} refresh={async () => {}} notify={() => {}} />);
   expect(page).toContain("anthropic · subscription");
   expect(page).toContain("openai · unknown kind");
-  expect(page).toContain('<span class="id">sk-ant-oat••</span>');
-  expect(page).not.toContain("sk-ant-oat01-ui-test"); // whole only on Reveal
+  expect(page).toContain(">…test · 32–63 characters · sha256 c0ffee12</span>");
+  expect(page).toContain(">under 16 characters</span>"); // a short one: no last four, no fingerprint
+  expect(page).toMatch(/<span class="hint">added [^<]*2026 · replaced [^<]*2026<\/span>/);
+  expect(page).not.toContain("Reveal");
+  expect(page).not.toContain("Copy");
   expect(page).toContain('<span class="label">Used in</span><span><span class="strong">work</span> · sibling</span>');
   expect(page).toContain("Not used by any bot.");
   expect(page).toContain('<span class="hint">Max</span>');
   const form = renderToStaticMarkup(<KeyDialog providers={["anthropic", "openai"]} noteMax={200} keyView={keys[0]} onClose={() => {}} save={async () => {}} />);
   expect(form).toContain("Edit key claude");
   expect(form).not.toContain(">Name<"); // a key's name stays
-  expect(form).toMatch(/<input[^>]*class="control mono"[^>]*value="sk-ant-oat01-ui-test"/);
+  // Write-only: a password field, empty, saying what is saved and that empty keeps it.
+  expect(form).toMatch(/>New value<\/label><input[^>]*type="password"[^>]*class="control mono"[^>]*value=""/);
+  expect(form).toContain('placeholder="Saved: …test · 32–63 characters · sha256 c0ffee12"');
+  expect(form).toContain("Leave empty to keep the current one for the same provider; another provider takes the value again.");
+  expect(form).not.toContain("Enter the value again"); // its own provider: nothing to re-enter
   expect(form).toMatch(/maxLength="200"[^>]*value="Max"/);
   expect(routeOf("/settings")).toEqual({ page: "settings" });
   expect(routeOf("/keys")).toEqual({ page: "redirect", to: "/settings" });
@@ -610,7 +620,7 @@ test("Claude connectors render as a bot switch and are absent from scout setting
 
 test("Claude connectors need a signed-in key: on a pasted token the switch is off, disabled, and says where to get one", () => {
   const claude = { ...agents[0]!, settings: [...claudeCodeTmux.settings!] };
-  const signedIn: KeyView = { ...keys[0]!, name: "signed", kind: "sign-in", value: "claude-signin:org-1", accountConnectors: true,
+  const signedIn: KeyView = { ...keys[0]!, name: "signed", kind: "sign-in", accountConnectors: true,
     signin: { email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null } };
   function Form({ chosen }: { chosen: string }) {
     return <>{useHarnessForm([claude], [keys[0]!, signedIn], { ...work.pets[0]!, agent: claude.name, key: chosen, settings: {} }).fields}</>;
@@ -669,12 +679,13 @@ test("an HTTP endpoint (beta): offered only with its beta on; its form starts fr
   expect(fresh).toMatch(/>Header<\/label><input[^>]*value="Authorization"/);
   expect(fresh).toMatch(/>Wait for the bot, seconds<\/label><input[^>]*value="20"/);
   expect(fresh).toContain("Whoever holds the token speaks to the bot as you");
-  const channel = { kind: "http-endpoint", platform: "http", label: "HTTP endpoint", name: "HomePod", ownName: "HomePod", note: null, fields: { token: "", port: "8790", bindAddress: "192.168.1.20", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, shown: { token: "token set" }, chat: "homepod", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null };
+  const channel = { kind: "http-endpoint", platform: "http", label: "HTTP endpoint", name: "HomePod", ownName: "HomePod", note: null, fields: { token: "", port: "8790", bindAddress: "192.168.1.20", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, secrets: { token: { last4: "9f8e", length: "32–63", fingerprint: "0badf00d", createdAt: null, updatedAt: null } }, shown: { token: "token set" }, chat: "homepod", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null };
   const page = renderToStaticMarkup(<ChannelsPage house={{ ...on, channels: [channel], owners: [{ platform: "http", id: "homepod", note: null, problem: null }] }} ask={() => {}} save={async () => {}} kinds={endpointKinds} platforms={withHttp} />);
   expect(page).toContain("POST http://192.168.1.20:8790/homepod · Authorization · token set · waits 20 s");
   expect(page).not.toContain("chat homepod");
   expect(page).toContain('<span class="strong ellipsis">HTTP</span><span class="id ellipsis">homepod</span>'); // its caller, an owner
   const editing = renderToStaticMarkup(<ChannelDialog house={on} kinds={endpointKinds} channel={channel} onClose={() => {}} save={async () => {}} />);
-  expect(editing).toContain("Leave empty to keep the current one.");
+  expect(editing).toContain("Leave empty to keep the current one (…9f8e · 32–63 characters · sha256 0badf00d)");
+  expect(editing).toMatch(/<input[^>]*type="password"[^>]*placeholder="token set"[^>]*value=""/); // the saved token never comes back
   expect(editing).toMatch(/>Path<\/label><input[^>]*readOnly=""[^>]*value="homepod"/);
 });
