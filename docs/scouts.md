@@ -28,7 +28,7 @@ Say you ask your bot to buy a bus ticket.
 
 **Secrets.** Most keys stay hidden even from the scout: it holds a placeholder, and Household fills in the real value on the way out (see [Network and secrets](../network/)). Card details typed into a page need the real value inside the scout's VM; Household hides it in what the scout posts, and the VM is deleted after the run. Give a scout like that **only these hosts**.
 
-**One more secret, mid-errand.** A scout that turns out to need another credential asks the bot that called it, never you. The bot judges whether the errand needs it: it hands over a value it has (you confirm), refuses, or asks you. Then you type the value in the scout's thread, for that run only, or ignore the request.
+**One more secret, mid-errand.** A scout that turns out to need another credential asks the bot that called it, never you. The bot judges whether the errand needs it: it hands over a value it has (you confirm), refuses, or asks you. Then you type the value in the scout's thread, for that run only, or ignore the request. A refusal that comes before the value is on its way wins; once it is being handed over, it can no longer be refused. If Household cannot tell whether a value arrived, it asks you again instead of sending it twice: an answer on a card from before that no longer counts.
 
 A run holds CPU and memory from the moment it waits for **Run**; see [Resources](../resources/).
 

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { chmodSync, lstatSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ConfigStore, NotFoundError } from "../../src/infra/config-store";
+import { configDigest, ConfigStore, NotFoundError } from "../../src/infra/config-store";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ENVIRONMENT_SETUP_MAX_BYTES } from "../../src/core/environment";
 import { tempDir } from "../helpers";
@@ -768,4 +768,23 @@ test("a volume naming a bot the workspace has not is a config problem", () => {
   const { config, path } = store("houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n    volumes:\n      a:\n        path: /x\n        access: read\n        bots: [ghost]\n");
   void path;
   return expect(config.load()).rejects.toThrow("volume 'work/a' is for unknown bot 'ghost'");
+});
+
+test("an edit's evidence: the digests of the text it replaces and of the text it writes, said before the write; a hook that throws stops it", async () => {
+  const file = join(tempDir(), "household.yaml");
+  const store = new ConfigStore(file);
+  await store.createHouse("work");
+  await store.addPet("work", "sibling", {});
+  const before = readFileSync(file, "utf8");
+  expect(await store.digest()).toBe(configDigest(before));
+  // Stopped before its write: the file is as it was.
+  await expect(store.removePet("work", "sibling", { beforeWrite: () => { throw new Error("no record of it"); } })).rejects.toThrow("no record of it");
+  expect(readFileSync(file, "utf8")).toBe(before);
+  const seen: string[] = [];
+  await store.removePet("work", "sibling", {
+    beforeWrite: (evidence) => { seen.push(`before-write ${evidence.before === configDigest(before)} ${readFileSync(file, "utf8") === before}`); seen.push(`after:${evidence.after}`); },
+    afterWrite: () => { seen.push(`after-write ${configDigest(readFileSync(file, "utf8"))}`); },
+  });
+  expect(seen).toEqual(["before-write true true", `after:${configDigest(readFileSync(file, "utf8"))}`, `after-write ${configDigest(readFileSync(file, "utf8"))}`]);
+  expect(await store.digest()).toBe(configDigest(readFileSync(file, "utf8")));
 });

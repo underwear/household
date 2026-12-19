@@ -251,7 +251,11 @@ export interface ScoutRun {
   /** When its pet was last reminded that it idles; cleared by its next activity. */
   remindedAt?: number;
   infrastructure?: number; networkRequests?: {domain:string;status:string}[]; steps: number; actions: { at: number; tool: string; domain?: string }[];
-  secretRequests: { key: string; status: "pending" | "given" | "refused" }[];
+  /**
+   * `delivering`: approved, its value on its way into the VM (written before it goes); `given` once it arrived. One left
+   * delivering by a failed write (or a restart) waits for a new decision: it is never delivered again on its own.
+   */
+  secretRequests: { key: string; status: "pending" | "delivering" | "given" | "refused" }[];
   files: ScoutFile[]; definition: ScoutRunDefinition; reportText?: string;
   /** Started by the owner (`house scout run`), not called by a pet: no Run card, its result is the owner's, and its pet hears nothing of it. */
   byOwner?: boolean;

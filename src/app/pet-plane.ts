@@ -7,14 +7,14 @@ import type { PetInstructions } from "../infra/pet-instructions";
 import type { EventLog } from "../infra/event-log";
 import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSONAL_SKILLS } from "../infra/house-skills";
 import { knownAgents } from "./agents";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { AgentAdapter, Exec } from "../core/agent";
 import type { ContainerInfo, ContainerRuntime, ContainerSpec, Mount, PetRuntime } from "../infra/runtime";
 import type { PlacedPet } from "./agents";
 import { VOLUMES_ROOT, volumeTarget } from "../core/volumes";
 import { mountable } from "../infra/volume-folders";
 import { LifecycleProgress } from "./lifecycle-progress";
-import { petContainer, petDockerDisk, petVolume } from "../core/names";
+import { petContainer, petDockerDisk, petScopedDisk, petVolume } from "../core/names";
 
 export const agentImage = (agent: AgentAdapter) => `household-agent-${agent.name}`;
 
@@ -22,12 +22,12 @@ export const agentImage = (agent: AgentAdapter) => `household-agent-${agent.name
  * `placement`: the placement (`placementOf`) the VM was launched for, with the launch it was written with
  * (`<placement>@<launch>`), so it proves nothing once another launch (an older Household's) has replaced that one.
  */
-const LABEL = { owner: "household.owner", house: "household.house", pet: "household.pet", identity: "household.identity", launch: "household.launch", env: "household.env", volumes: "household.volumes", placement: "household.placement" };
+const LABEL = { owner: "household.owner", house: "household.house", pet: "household.pet", identity: "household.identity", launch: "household.launch", env: "household.env", volumes: "household.volumes", placement: "household.placement", lineage: "household.vm", disk: "household.disk" };
 /** The placement label of a VM launched as `placed` with launch `launch`. */
 const placementLabel = (placed: PlacedPet, launch: string) => ({ [LABEL.placement]: `${placementOf(profileOf(placed))}@${launch}` });
 /** A VM spec's placement label, written wherever its launch label is. */
 const placementOfVm = (vm: { spec: { labels?: Record<string, string> } }) => vm.spec.labels?.[LABEL.placement] === undefined ? {} : { [LABEL.placement]: vm.spec.labels[LABEL.placement]! };
-/** Labels Household's own throwaway VMs (`runUtility`), by instance: never `LABEL.owner`, whose strays a reload deletes (`inventory`). */
+/** Labels Household's own throwaway VMs (`runUtility`), by instance: never `LABEL.owner`, whose VMs no placement wants a reload stops (`reconcile`). */
 const UTILITY_LABEL = "household.utility";
 /** Runtime states of a pet that lives: a paused one (an export reading its home) is not recreated. */
 const ALIVE = new Set(["running", "paused"]);
@@ -126,9 +126,41 @@ interface ImageEntry { promise: Promise<{ ref: string; id: string }>; fetching: 
 type ExecutionRuntime = PetRuntime & Pick<ContainerRuntime, "prepareImage">;
 
 /**
+ * `lineage`: written when this Household creates a VM, and carried over when it recreates the same agent's VM (same
+ * placement), so a deletion asked for one VM (`VmIdentity`) is never carried out on another under the same name. A VM
+ * made before lineages is known by its launch label until a reconcile gives it one.
+ */
+const newLineage = () => randomBytes(8).toString("hex");
+/** A VM's lineage: its label, or for one made before lineages, one derived from its launch label (and then written). */
+const lineageOf = (info: Pick<ContainerInfo, "labels">): string => info.labels[LABEL.lineage] ?? `l-${createHash("sha256").update(info.labels[LABEL.launch] ?? "").digest("hex").slice(0, 16)}`;
+/** Which VM `info` is (see `VmIdentity` in app/deletions.ts). */
+export const identityOf = (info: Pick<ContainerInfo, "labels">): string => `id:${lineageOf(info)}`;
+/**
+ * The Docker disk a VM mounts: the one its label names, or for a VM made before that label, the pet's legacy disk. Only
+ * a VM created anew gets a disk named for this instance (`petScopedDisk`); one recreated keeps the disk it had, so no
+ * existing VM changes disk (nor identity, nor launch).
+ */
+const diskOf = (info: Pick<ContainerInfo, "labels">, house: string, pet: string): string => info.labels[LABEL.disk] ?? petDockerDisk(house, pet);
+/** The placement a VM was launched for, as its label records it (any launch). */
+const placementOfLabels = (labels: Record<string, string>) => /^(.+)@[^@]+$/.exec(labels[LABEL.placement] ?? "")?.[1];
+
+/**
+ * A deletion as the pet plane carries it out: of the VM `vm` names (none: it covers nothing), at `phase` (see
+ * `DeletionPhase` in app/deletions.ts). `mark` persists the next phase and throws when it cannot: then nothing more is
+ * touched.
+ */
+export interface VmDeletion { house: string; pet: string; vm?: string; phase: "asked" | "removing" | "vm-gone"; disk?: string }
+/**
+ * What became of a deletion: carried out, saying what of it went (`vm`: removed now, or already absent; `disk`:
+ * removed, or kept, with `diskKept` its name when it was one this run could not prove its own), or skipped, and why
+ * (nothing was touched).
+ */
+export type VmDeletionResult = { done: true; vm: "deleted" | "absent"; disk: "deleted" | "kept"; diskKept?: string } | { skipped: string };
+
+/**
  * One isolated VM per pet, labelled with house, pet and the hashes of its identity and launch configuration; what a
- * change to either does is `petChange`'s. This instance's VMs of pets no longer in the config are removed with their
- * Docker disks. Homes stay.
+ * change to either does is `petChange`'s. This instance's VMs are removed with their Docker disks only when told to
+ * (`reconcile`'s `deleted`); one no longer placed is stopped and kept. Homes stay.
  */
 export class PetPlane {
   readonly progress = new LifecycleProgress();
@@ -150,6 +182,31 @@ export class PetPlane {
   }
   resourceAllocations(house: string): ResourceAllocation[] {
     return this.resident.filter(vm => vm.labels[LABEL.house] === house && vm.resources).map(vm => ({ name: vm.labels[LABEL.pet]!, kind: "pet", ...vm.resources!, resident: { ...vm.resources! }, state: "resident" }));
+  }
+  /**
+   * This instance's VMs, as they were last listed, that `placed` does not have: those a reload stops and keeps (see
+   * `reconcile`), with their state. Only VMs labelled with their house and pet.
+   */
+  kept(placed: readonly { house: string; pet: string }[]): { house: string; pet: string; state: string; vm: string }[] {
+    const names = new Set(placed.map(({ house, pet }) => petContainer(house, pet)));
+    return this.resident.flatMap((vm) => {
+      const house = vm.labels[LABEL.house], pet = vm.labels[LABEL.pet];
+      return house && pet && vm.name === petContainer(house, pet) && !names.has(vm.name) ? [{ house, pet, state: vm.state, vm: identityOf(vm) }] : [];
+    });
+  }
+  /** This instance's VM under the name, as last listed: which one (`identityOf`), and the placement it was launched for. */
+  vmOf(house: string, pet: string): { vm: string; placement?: string } | undefined {
+    const found = this.resident.find((vm) => vm.name === petContainer(house, pet) && ownerOf(vm) === this.owner);
+    if (!found) return undefined;
+    const placement = placementOfLabels(found.labels);
+    return { vm: identityOf(found), ...(placement === undefined ? {} : { placement }) };
+  }
+  /** The pets of `house` with a VM of this instance, as they were last listed, placed or not. */
+  vmsOf(house: string): string[] {
+    return this.resident.flatMap((vm) => {
+      const pet = vm.labels[LABEL.pet];
+      return vm.labels[LABEL.house] === house && pet && vm.name === petContainer(house, pet) ? [pet] : [];
+    });
   }
 
   private readonly terminalReads = new Map<string, Promise<{ text: string } | undefined>>();
@@ -212,43 +269,129 @@ export class PetPlane {
   }
 
   /**
-   * Places `wanted` and removes the VMs `deleted` names (`petContainer`), with their Docker disks; their homes stay.
-   * Only those: a VM of this instance that is neither is left as it is, and one of another Household is never removed.
-   * A name both wanted and deleted is refused before anything changes. It goes by `inventory`, the VMs `inventory()`
-   * listed just before in the same job (it lists them itself when not given), and by no other read of them. Starts what
-   * is missing without waiting for it (see `awaitReady`); `onStopped` hears of each running VM it stops or replaces.
-   * Resolves to the started pets and the removed VMs.
+   * Carries out one deletion, on the VM it names and nothing else, read again now (never from an earlier listing): a VM
+   * of another Household, or another VM of this one under the name (replaced since), is skipped and kept, disk and all.
+   * Once its VM is found to be the one asked, `mark("removing")` is persisted before it goes: from then on the Docker
+   * disk of its name is proven this intent's, and a crash resumes there; `mark("vm-gone")` once it went. A disk with
+   * no such proof is never removed: a deletion that covers no VM, or finds none, removes nothing. Throws on any failure
+   * (a mark that cannot be written included), leaving what it has not reached.
    */
-  async reconcile(plan: { wanted: PlacedPet[]; deleted: readonly string[]; inventory?: readonly ContainerInfo[] }, onStopped: (pet: { house: string; pet: string }) => Promise<void> = async () => {}) {
-    const wanted = new Set(plan.wanted.map(({ house, pet }) => petContainer(house, pet)));
-    const both = [...new Set(plan.deleted)].filter((name) => wanted.has(name));
-    if (both.length > 0) throw new Error(`bot runtime ${both.join(", ")} is both wanted and to be deleted; refusing to change anything`);
+  async deleteVm(deletion: VmDeletion, mark: (phase: "removing" | "vm-gone", disk?: string) => void): Promise<VmDeletionResult> {
+    try { return await this.deleteOne(deletion, mark); }
+    finally { await this.progress.run("refreshing VM inventory", () => this.refreshResources()).catch(() => {}); }
+  }
+
+  private async deleteOne({ house, pet, vm, phase, disk: recordedDisk }: VmDeletion, mark: (phase: "removing" | "vm-gone", disk?: string) => void): Promise<VmDeletionResult> {
+    const name = petContainer(house, pet);
+    const subject = { house, pet };
+    if (!vm) return { done: true, vm: "absent", disk: "kept" };
+    /** Whether `live` is the VM asked; else why it is skipped. */
+    const check = (live: ContainerInfo | undefined): string | undefined => {
+      if (!live || (ownerOf(live) === this.owner && identityOf(live) === vm)) return undefined;
+      if (phase !== "asked") return "another VM has its name now, and may use its disk"; // its own went already
+      return ownerOf(live) === this.owner ? "its VM was replaced since it was asked" : "a VM of another Household has its name";
+    };
+    const first = await this.progress.run("checking the VM to delete", () => this.runtime.container(name), subject);
+    const skipped = check(first);
+    if (skipped) return { skipped };
+    if (!first && phase === "asked") {
+      // Gone by other means (outside Household). A disk named for this instance is its own, and with no VM under the name
+      // none uses it: it goes. One of a legacy name is not proven its: it stays.
+      const scoped = petScopedDisk(house, pet, this.owner);
+      await this.progress.run("removing deleted VM disk", async () => this.runtime.removeDisk?.(scoped), subject);
+      return { done: true, vm: "absent", disk: "deleted" };
+    }
+    // Removed now, by this run, and seen gone: the only proof that the disk it mounted was its own, for a legacy name.
+    let removedNow = false;
+    let vmOutcome: "deleted" | "absent" = "absent";
+    let disk = recordedDisk;
+    if (first) {
+      await this.progress.run("closing bot services", () => this.beforeStop(house, pet), subject);
+      const outcome = await this.progress.run("removing deleted VM", async () => {
+        // Read again right before it goes; the removal itself is conditional on the labels that identified it.
+        const live = await this.runtime.container(name);
+        const changed = check(live);
+        if (changed) return { skipped: changed };
+        if (!live) return "absent" as const;
+        // Never by name alone: only on the labels that identified it, by a runtime that can remove on them. Checked
+        // before anything is marked: a deletion that cannot be done records nothing of it.
+        const lineage = live.labels[LABEL.lineage], launch = live.labels[LABEL.launch];
+        if (!this.runtime.removeContainerIf) return { skipped: "the runtime cannot remove a VM on a condition, so it is kept" };
+        if (!lineage && !launch) return { skipped: "its VM carries no label to check it by, so it is kept" };
+        disk = diskOf(live, house, pet);
+        if (phase === "asked") mark("removing", disk);
+        const expected: Record<string, string> = { [LABEL.owner]: this.owner, ...(lineage ? { [LABEL.lineage]: lineage } : { [LABEL.launch]: launch! }) };
+        return this.runtime.removeContainerIf(name, expected);
+      }, subject);
+      if (typeof outcome === "object") return outcome;
+      if (outcome === "mismatch") return { skipped: "its VM was replaced since it was asked" };
+      if (outcome === "replaced") {
+        // Ours went, and another VM has its name now (outside Household): its disk may be that one's.
+        this.note("error", `${name}: deleted, but another VM (another lineage or Household) has its name now; its disk is kept`);
+        mark("vm-gone", disk);
+        return { done: true, vm: "deleted", disk: "kept", ...(disk ? { diskKept: disk } : {}) };
+      }
+      removedNow = outcome === "removed";
+      if (outcome === "removed") vmOutcome = "deleted";
+    }
+    if (phase !== "vm-gone") mark("vm-gone", disk);
+    disk ??= petDockerDisk(house, pet);
+    // A disk named for this instance is its own; one of a legacy name only when this run removed the VM mounting it,
+    // that exact VM, and saw it gone: after a crash, a failure or an unproven removal, nothing proves whose it is.
+    if (!removedNow && disk !== petScopedDisk(house, pet, this.owner)) return { done: true, vm: vmOutcome, disk: "kept", diskKept: disk };
+    await this.progress.run("removing deleted VM disk", async () => this.runtime.removeDisk?.(disk!), subject);
+    return { done: true, vm: vmOutcome, disk: "deleted" };
+  }
+
+  /**
+   * Places `wanted`. A VM of this instance it does not place is stopped and kept, with its disk (deleting is
+   * `deleteVm`'s alone); one of another Household is never touched. It goes by `inventory`, the VMs `inventory()`
+   * listed just before in the same job (it lists them itself when not given), and by no other read of them; a VM of
+   * this instance with no lineage yet gets one. Starts what is missing without waiting for it (see `awaitReady`);
+   * `onStopped` hears of each running VM of a wanted pet it stops or replaces. Resolves to the started pets, the pets
+   * whose VMs it stopped and kept now, and the kept VMs it could not stop (not its failure: they have no token).
+   */
+  async reconcile(
+    plan: { wanted: PlacedPet[]; inventory?: readonly ContainerInfo[] },
+    onStopped: (pet: { house: string; pet: string }) => Promise<void> = async () => {},
+  ) {
     const inventory = plan.inventory ?? await this.progress.run("reading VM inventory", () => this.inventory());
-    try { return await this.reconcileVms(plan.wanted, new Set(plan.deleted), inventory, onStopped); }
+    try { return await this.reconcileVms(plan.wanted, inventory, onStopped); }
     finally { await this.progress.run("refreshing VM inventory", () => this.refreshResources()); }
   }
 
   private async reconcileVms(
     pets: PlacedPet[],
-    deleted: ReadonlySet<string>,
     inventory: readonly ContainerInfo[],
     onStopped: (pet: { house: string; pet: string }) => Promise<void>,
-  ): Promise<{ started: PlacedPet[]; removed: string[] }> {
+  ): Promise<{ started: PlacedPet[]; stopped: { house: string; pet: string }[]; failed: { house: string; pet: string; what: "stop" | "place"; error: unknown }[] }> {
     const existing = new Map(inventory.map((info) => [info.name, info]));
     const wanted = new Set(pets.map(({ house, pet }) => petContainer(house, pet)));
     for (const name of wanted) {
       const present = existing.get(name) ?? await this.progress.run("checking VM ownership", () => this.runtime.container(name), pets.find(pet => petContainer(pet.house, pet.pet) === name));
       if (present && ownerOf(present) !== this.owner) throw new Error(`bot runtime ${name} belongs to another Household; refusing to replace it`);
     }
-    const removed: string[] = [];
+    // A VM made before lineages gets the one its identity was derived from, before anything relabels its launch.
     for (const [name, info] of existing) {
-      if (!deleted.has(name)) continue;
+      if (info.labels[LABEL.lineage] || !this.runtime.label) continue;
+      const lineage = lineageOf(info);
+      try {
+        await this.progress.run("labelling VM", () => this.runtime.label!(name, { [LABEL.lineage]: lineage }));
+        existing.set(name, { ...info, labels: { ...info.labels, [LABEL.lineage]: lineage } });
+      } catch { /* known by its launch label meanwhile; a deletion asked for it then is skipped, never misapplied */ }
+    }
+    // Not placed (a bot taken out of the config by hand, one being deleted): stopped, its VM and disk kept for its owner
+    // to delete or put back. It has no gateway token any more. One paused (a backup reading its home) is left to finish.
+    const stopped: { house: string; pet: string }[] = [];
+    const failed: { house: string; pet: string; what: "stop" | "place"; error: unknown }[] = [];
+    for (const [name, info] of existing) {
+      if (wanted.has(name) || info.state === "stopped" || info.state === "paused") continue;
       const house = info.labels[LABEL.house], pet = info.labels[LABEL.pet];
       const subject = house && pet ? { house, pet } : undefined;
-      if (house && pet) await this.progress.run("closing bot services", () => this.beforeStop(house, pet), subject);
-      await this.progress.run("removing unused VM", () => this.runtime.removeContainer(name), subject);
-      if (house && pet) await this.progress.run("removing unused VM disk", async () => this.runtime.removeDisk?.(petDockerDisk(house, pet)), subject);
-      removed.push(name);
+      try {
+        await this.progress.run("stopping VM no longer in the config", () => this.stop(name), subject);
+        if (subject) stopped.push(subject);
+      } catch (error) { if (subject) failed.push({ ...subject, what: "stop", error }); }
     }
     const started: PlacedPet[] = [];
     for (const placed of pets) {
@@ -268,7 +411,7 @@ export class PetPlane {
         continue; // Retain the VM and disks; do not build or start disabled pets.
       }
       const moved = await this.progress.run("preparing instructions", () => this.prepareInstructions(placed), placed);
-      const vm = await this.progress.run("preparing image and mounts", () => this.vm(placed), placed);
+      const vm = await this.progress.run("preparing image and mounts", () => this.vm(placed, current), placed);
       this.runtime.configureEnvironmentSetup?.(name, placed.scout?.setup ?? placed.environment?.setup, placed.environment?.onStart);
       // A VM that is not running gets its folders as they can be mounted now: a stored mount of a folder gone since (an
       // unplugged disk) would keep it from starting, and one that came back is mounted. A running one is left as it is.
@@ -281,9 +424,17 @@ export class PetPlane {
       }
       if (change === "create" || change === "recreate") {
         await this.progress.run("closing bot services", () => this.beforeStop(placed.house, placed.pet), placed);
-        await this.progress.run("removing old VM", () => this.runtime.removeContainer(name), placed);
+        // Never by name: a recreation removes only the VM it replaces, on its labels; a creation removes nothing, and a
+        // name taken meanwhile (another Household's VM, say) fails this pet alone.
+        const cleared = current
+          ? await this.progress.run("removing old VM", () => this.removeIdentified(name, current), placed)
+          : (await this.progress.run("checking the name is free", () => this.runtime.container(name), placed)) ? "taken" : "free";
+        if (cleared !== "removed" && cleared !== "absent" && cleared !== "free") {
+          failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new Error(cleared === "taken" ? "a VM of its name appeared before it was created (another Household's?): not created" : "the VM it was to replace is no longer the one it read: nothing removed, not created") });
+          continue;
+        }
         if (current && current.state !== "stopped") await this.progress.run("sending stopped notice", () => onStopped({ house: placed.house, pet: placed.pet }), placed);
-        await this.progress.run("starting VM and agent", () => this.runtime.runContainer(vm.spec), placed);
+        await this.progress.run("starting VM and agent", () => this.runtime.runContainer(withLineage(vm.spec, current, placed)), placed);
         moved?.();
         started.push(placed);
         continue;
@@ -313,7 +464,7 @@ export class PetPlane {
       moved?.();
       started.push(placed);
     }
-    return { started, removed };
+    return { started, stopped, failed };
   }
 
   private async stop(name: string): Promise<void> {
@@ -328,6 +479,17 @@ export class PetPlane {
     if (current.labels[LABEL.launch] === vm.launch && current.labels[LABEL.env] === vm.env) return;
     if (!this.runtime.configureLaunch) throw new Error("runtime does not support changing a bot VM's launch configuration");
     await this.runtime.configureLaunch(name, { env: vm.spec.env ?? {}, labels: { [LABEL.launch]: vm.launch, [LABEL.env]: vm.env, ...placementOfVm(vm) } });
+  }
+
+  /**
+   * Removes `current` (a VM of this instance under `name`) only if the VM there now still carries the labels that
+   * identify it (its lineage, or for one made before lineages its launch): never by name alone.
+   */
+  private async removeIdentified(name: string, current: ContainerInfo): Promise<"removed" | "absent" | "mismatch" | "replaced"> {
+    if (!this.runtime.removeContainerIf) throw new Error("runtime cannot remove a VM on a condition; nothing removed");
+    const lineage = current.labels[LABEL.lineage], launch = current.labels[LABEL.launch];
+    if (!lineage && !launch) throw new Error("bot VM carries no label to check it by; nothing removed");
+    return this.runtime.removeContainerIf(name, { [LABEL.owner]: this.owner, ...(lineage ? { [LABEL.lineage]: lineage } : { [LABEL.launch]: launch! }) });
   }
 
   /** Restarts the same owned VM, on its current launch configuration; never creates/removes it or discards its disks. */
@@ -351,17 +513,18 @@ export class PetPlane {
     if (!this.runtime.stopContainer || !this.runtime.startContainer) throw new Error("runtime does not support VM restart");
     if (placed.agent.sessionFile && !this.runtime.resetSession) throw new Error("runtime cannot reset this harness’s session");
     const moved = await this.prepareInstructions(placed);
-    const vm = await this.vm(placed);
+    const vm = await this.vm(placed, current);
     this.runtime.configureEnvironmentSetup?.(name, placed.scout?.setup ?? placed.environment?.setup, placed.environment?.onStart);
     await onLeave();
     const wasStopped = current.state === "stopped";
     await this.beforeStop(placed.house, placed.pet);
     // Its folders are fixed when its VM is made: one that came back (or went) since needs a new VM, home and disks kept.
     if ((current.labels[LABEL.volumes] ?? "") !== (vm.spec.labels?.[LABEL.volumes] ?? "")) {
-      await this.runtime.removeContainer(name);
+      const cleared = await this.removeIdentified(name, current);
+      if (cleared === "mismatch" || cleared === "replaced") throw new Error("bot VM was replaced meanwhile; it is not restarted");
       if (!wasStopped) await onStopped();
       if (placed.agent.sessionFile) await this.runtime.resetSession!(petVolume(placed.house, placed.pet), placed.agent.sessionFile);
-      await this.runtime.runContainer(vm.spec);
+      await this.runtime.runContainer(withLineage(vm.spec, current, placed));
       return;
     }
     await this.runtime.stopContainer(name);
@@ -444,16 +607,28 @@ export class PetPlane {
     let closed = false;
     return {
       exec: (command, stdin, timeoutMs) => this.runtime.exec(name, command, stdin, timeoutMs),
-      close: async () => { if (!closed) { closed = true; await this.runtime.removeContainer(name); } },
+      close: async () => { if (!closed) { closed = true; await this.removeUtilityVm(name); } },
     };
   }
 
   /** Removes one throwaway VM (`runUtility`'s, by its identity's `pet`), as when it failed to start. */
-  async removeUtility(pet: string): Promise<void> { await this.runtime.removeContainer(`household-utility-${pet}`); }
+  async removeUtility(pet: string): Promise<void> { await this.removeUtilityVm(`household-utility-${pet}`); }
+  /**
+   * A throwaway VM of this instance, removed only while it carries this instance's utility label: never by name alone.
+   * A runtime that cannot remove on a condition keeps it, and it is logged.
+   */
+  private async removeUtilityVm(name: string): Promise<void> {
+    if (!this.runtime.removeContainerIf) {
+      this.note("error", `${name}: kept: the runtime cannot remove a VM on a condition, and Household never removes one by name alone`);
+      return;
+    }
+    const outcome = await this.runtime.removeContainerIf(name, { [UTILITY_LABEL]: this.owner });
+    if (outcome === "mismatch" || outcome === "replaced") this.note("error", `${name}: ${outcome === "mismatch" ? "not removed: the VM under its name is not this Household's sign-in VM" : "removed, but another VM has its name now"}`);
+  }
 
   /** Removes this instance's throwaway VMs a crash left behind. */
   async removeUtilities(): Promise<void> {
-    for (const vm of await this.runtime.listContainers(`${UTILITY_LABEL}=${this.owner}`)) await this.runtime.removeContainer(vm.name).catch(() => {});
+    for (const vm of await this.runtime.listContainers(`${UTILITY_LABEL}=${this.owner}`)) await this.removeUtilityVm(vm.name).catch(() => {});
   }
 
   /** Runs commands in a pet's container, each given 5 s unless `timeoutMs` says otherwise. */
@@ -543,7 +718,8 @@ export class PetPlane {
     this.waiting = false;
   }
 
-  private async vm(placed: PlacedPet): Promise<PetVm> {
+  /** `current`: its VM now, whose disk a recreation keeps; none, and it gets a new disk named for this instance. */
+  private async vm(placed: PlacedPet, current: ContainerInfo | undefined): Promise<PetVm> {
     const { house, pet, agent, model, reasoningEffort, mode, settings, keyUse, secrets = [] } = placed;
     const image = await this.image(agent);
     const name = petContainer(house, pet);
@@ -571,13 +747,15 @@ export class PetPlane {
       HOUSEHOLD_PET_TOKEN: token,
     };
     const labels = { [LABEL.owner]: this.owner, [LABEL.house]: house, [LABEL.pet]: pet };
+    // The disk its VM mounts now, kept by a recreation; a new VM gets one named for this instance (`diskOf`).
+    const disk = current && ownerOf(current) === this.owner ? diskOf(current, house, pet) : petScopedDisk(house, pet, this.owner);
     const mounts: Mount[] = [
       ...(skillsPath ? [{ type: "bind" as const, source: skillsPath, target: GUEST_SKILLS }, { type: "bind" as const, source: BUILTIN_SKILLS, target: GUEST_BUILTIN_SKILLS, readOnly: true }] : []),
       ...(placed.scout ? [{ type: "bind" as const, source: placed.scout.homePath, target: agent.home }, { type: "bind" as const, source: `${placed.scout.homePath}/../secrets`, target: "/run/household/secrets", readOnly: true }] : [{ type: "volume" as const, source: petVolume(house, pet), target: effectivePetHome(placed, agent.home) }]),
       ...(placed.sideworker ? [{ type: "volume" as const, source: petVolume(house, placed.sideworker.parent), target: placed.sideworker.parentHome ?? agent.home }] : []),
       ...await this.volumeMounts(placed),
       { type: "bind", source: this.caCert, target: PET_CA_CERT, readOnly: true },
-      { type: "disk", source: petDockerDisk(house, pet), target: "/var/lib/docker", size: DOCKER_DISK_SIZE },
+      { type: "disk", source: disk, target: "/var/lib/docker", size: DOCKER_DISK_SIZE },
     ];
     // Resource allocations are staged on the same VM, outside its identity.
     // Its volumes as configured, not as mounted now: a folder that goes missing or comes back recreates no VM.
@@ -589,7 +767,7 @@ export class PetPlane {
     const whole = hash(env);
     const { cpus, memoryMiB } = petResources(placed);
     const spec: ContainerSpec = {
-      name, image: image.ref, env, labels: { ...labels, [LABEL.identity]: identity, [LABEL.launch]: launch, [LABEL.env]: whole, ...placementLabel(placed, launch), ...(mountedVolumes(mounts) ? { [LABEL.volumes]: mountedVolumes(mounts) } : {}) }, mounts,
+      name, image: image.ref, env, labels: { ...labels, [LABEL.identity]: identity, [LABEL.launch]: launch, [LABEL.env]: whole, ...placementLabel(placed, launch), [LABEL.disk]: disk, ...(mountedVolumes(mounts) ? { [LABEL.volumes]: mountedVolumes(mounts) } : {}) }, mounts,
       cpus, limits: { ...PET_LIMITS, memory: `${memoryMiB}M` },
       ...(placed.environment?.onStart === undefined ? {} : { environmentOnStart: placed.environment.onStart }),
       ...(placed.scout?.setup !== undefined ? { environmentSetup: placed.scout.setup } : placed.environment?.setup === undefined ? {} : { environmentSetup: placed.environment.setup }),
@@ -629,6 +807,16 @@ export class PetPlane {
       await Bun.sleep(500);
     }
   }
+}
+
+/**
+ * `spec` with its lineage: the current VM's when it is the same agent's (its placement, or one made before placements
+ * were recorded), so a deletion asked for it still finds it after a recreation; else a new one.
+ */
+function withLineage(spec: ContainerSpec, current: ContainerInfo | undefined, placed: PlacedPet): ContainerSpec {
+  const recorded = current ? placementOfLabels(current.labels) : undefined;
+  const same = !!current && (recorded === undefined || recorded === placementOf(profileOf(placed)));
+  return { ...spec, labels: { ...spec.labels, [LABEL.lineage]: same ? lineageOf(current!) : newLineage() } };
 }
 
 /** The volumes a VM has mounted, by target, as its label keeps them. */

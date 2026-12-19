@@ -4,6 +4,8 @@ import type { ApiAnswer, ApiCall } from "../app/daemon";
 import { formatLogLine, formatLogTime, LOG_KINDS, readLog, type LogFilter, type LogKind, type LogPage } from "../app/household-log";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogView } from "../app/pet-logs";
 import type { HouseView } from "../app/web-views";
+import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
+import type { WriteView } from "../app/web-views";
 import type { CronJob, CronRun } from "../core/cron";
 import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../core/memory";
@@ -18,8 +20,12 @@ import type { Paths } from "../infra/paths";
  */
 
 export const MORE_USAGE = `  house workspace show <workspace>             a workspace: its bots and their state, channels, owners, allowlist and temporary access
-  house workspace delete <workspace>           remove a workspace (refused while it has bots or channels)
+  house workspace delete <workspace>           delete a workspace: its bots' VMs and Docker disks go, their files stay on disk
   house workspace revoke <workspace> <host[:port]>  end a bot's temporary access to a host
+  house kept                     VMs of bots taken out of household.yaml by hand (stopped, kept), and those being deleted
+  house kept rm <workspace> <bot>    delete the kept VM listed under that name (never a bot of the config): its VM and
+                                 Docker disk go, its files stay on disk; forgets a deletion set aside (skipped, unconfirmed)
+  house kept retry <workspace> <bot> try a deletion again now; one not confirmed is carried out (its VM and disk go)
   house timezone [<zone>]        the Household timezone (IANA, e.g. Europe/Madrid): show it, or set it
   house key set <name> [--note <text>] [--value <value>]
                                  change a key's note or value (the value from stdin when neither is given)
@@ -76,6 +82,18 @@ export interface MoreValues {
   pet?: string;
   kind?: string;
   problems?: boolean;
+}
+
+/**
+ * What a removal's answer says, line by line, as it is: `done` first (what changed in the config, true either way),
+ * then each VM's and disk's outcome; waiting behind a reload, only that.
+ */
+export function removalLines(done: string, house: string, answer: Pick<WriteView, "queued" | "applying" | "outcomes" | "deleting">): string[] {
+  if (answer.queued) return ["waiting for the reload under way: the removal runs right after it (`house kept` and `house logs` say how it went)"];
+  if (answer.outcomes?.length) return [done, ...answer.outcomes.map((outcome) => outcomeLine(house, outcome))];
+  if (answer.applying) return [done, "its VM and Docker disk are being deleted (`house kept` says how it goes)"];
+  if (answer.deleting?.length) return [done, `${answer.deleting.join(", ")}: VM not deleted yet; each reload tries again (\`house kept\` says how it goes)`];
+  return [done];
 }
 
 /** Calls the daemon's web API; its error message when it answers with one. */
@@ -232,10 +250,28 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   const [a, b, c, d] = args;
   const say = (text: string) => console.log(text);
   if (command === "logs" && args.length === 0) return showLog(paths, values).then(() => true);
+  if (command === "kept" && args.length === 0) {
+    const kept = await api<KeptVm[]>(paths, "GET", "/api/kept-vms");
+    if (kept.length === 0) say("no kept VMs");
+    for (const vm of kept) say(keptVmLine(vm));
+    return true;
+  }
+  if (command === "kept" && (a === "rm" || a === "retry") && args.length === 3) {
+    // The entry as listed now: the route refuses it if its VM is another by the time it gets there.
+    const listed = (await api<KeptVm[]>(paths, "GET", "/api/kept-vms")).filter((each) => each.house === b && each.pet === c && each.vm);
+    const asideStates = ["skipped", "needs-owner", "disk-kept"];
+    const entry = a === "retry" ? listed.find((each) => each.deletion) : listed.find((each) => each.deletion && asideStates.includes(each.deletion.state)) ?? listed.find((each) => !each.deletion);
+    if (!entry) throw new HouseholdError(a === "retry" ? `no deletion of ${b}/${c} to retry: \`house kept\` lists them` : `no kept VM of ${b}/${c}: \`house kept\` lists them`);
+    const action = a === "retry" ? "retry" : entry.deletion ? "forget" : "delete";
+    const answer = await api<WriteView>(paths, "DELETE", `/api/kept-vms/${enc(b!)}/${enc(c!)}?vm=${enc(entry.vm!)}&action=${action}`);
+    if (action === "forget") say(`the record of ${b}/${c} is forgotten; nothing was deleted`);
+    else for (const line of removalLines(`the VM of ${b}/${c}: deletion asked`, b!, answer)) say(line);
+    return true;
+  }
   if (command === "show" && args.length === 1) return showHouse(paths, a!).then(() => true);
   if (command === "delete" && args.length === 1) {
-    await api(paths, "DELETE", housePath(a!));
-    say(`workspace '${a}' deleted`);
+    const answer = await api<WriteView>(paths, "DELETE", housePath(a!));
+    for (const line of removalLines(`workspace '${a}' deleted`, a!, answer)) say(line);
     return true;
   }
   if (command === "revoke" && args.length === 2) {

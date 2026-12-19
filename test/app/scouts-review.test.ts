@@ -100,3 +100,109 @@ test("concurrent capability tests share the workspace resource budget", async ()
   expect(prepares).toBe(1);
   await f.scouts.stop();
 });
+test("an approval decides on the request as it is after the card: a refusal meanwhile wins; once delivering, a refusal is refused", async () => {
+  const f = fixture();
+  // The owner's own supply: refused by the pet while its card is open: nothing is delivered.
+  await f.scouts.askSecret(self, "phone");
+  const giving = f.scouts.ownerSecret(self, "phone", "synthetic-value");
+  f.scouts.refuseSecret(caller, self.pet, "phone");
+  f.decide("yes");
+  expect(await giving).toEqual({ status: "refused" });
+  expect(f.delivered).toEqual([]);
+  // Approved first: the request is claimed (written given) before the value is delivered, so a refusal during the
+  // delivery finds nothing pending.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.deps.secret = async (_r, _k, value) => { await gate; f.delivered.push(value); };
+  await f.scouts.askSecret(self, "pin");
+  await f.scouts.giveSecret(caller, self.pet, "pin", "1234");
+  f.decide("yes"); await settle();
+  expect(() => f.scouts.refuseSecret(caller, self.pet, "pin")).toThrow("Secret pin is being delivered: it can no longer be refused");
+  expect(f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status).toBe("delivering");
+  release(); await settle();
+  expect(f.delivered).toEqual(["1234"]);
+  expect(f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status).toBe("given");
+});
+test("a failed delivery whose failure cannot be recorded either leaves the request delivering, waiting for a new decision: never stuck as given", async () => {
+  const f = fixture();
+  await f.scouts.askSecret(self, "pin");
+  // Delivery fails, and so does every write after the claim.
+  let failWrites = false;
+  const set = f.deps.store.set.bind(f.deps.store);
+  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  f.deps.secret = async () => { failWrites = true; throw new Error("VM unreachable"); };
+  await f.scouts.giveSecret(caller, self.pet, "pin", "1234");
+  f.decide("yes"); await settle(); await settle();
+  failWrites = false;
+  expect(f.delivered).toEqual([]);
+  expect(f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status).toBe("delivering");
+  expect(f.sent.some((text) => text.includes("Household could not record whether it was delivered"))).toBe(true);
+  // A new decision: it may be refused, or given again (and then it is delivered and given).
+  f.deps.secret = async (_r, _k, value) => { f.delivered.push(value); };
+  await f.scouts.giveSecret(caller, self.pet, "pin", "1234");
+  f.decide("yes"); await settle(); await settle();
+  expect(f.delivered).toEqual(["1234"]);
+  expect(f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status).toBe("given");
+});
+test("overlapping approvals from both cards: when the first delivery's outcome cannot be written, the other card's Allow is stale and a fresh decision is asked", async () => {
+  const f = fixture();
+  const cards: ((answer: "yes" | "no" | undefined) => void)[] = [], notices: string[] = [];
+  f.deps.choose = async (_caller, _card, signal) => new Promise(resolve => { cards.push(resolve); signal.addEventListener("abort", () => resolve(undefined)); });
+  f.deps.notice = async (_r, text) => { notices.push(text); };
+  let failWrites = false, release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const set = f.deps.store.set.bind(f.deps.store);
+  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  f.deps.secret = async (_r, _k, value) => { await gate; f.delivered.push(value); failWrites = true; };
+  const pin = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status;
+  await f.scouts.askSecret(self, "pin");
+  // Both cards open: the pet's (scout_secret) and the owner's (escalated, the value they typed).
+  await f.scouts.giveSecret(caller, self.pet, "pin", "1234");
+  const owner = f.scouts.ownerSecret(self, "pin", "5678"); await settle();
+  expect(cards).toHaveLength(2);
+  // Both approved while the first delivery is under way: the second waits for it.
+  cards[0]!("yes"); await settle(); cards[1]!("yes"); await settle();
+  expect(pin()).toBe("delivering");
+  expect(() => f.scouts.refuseSecret(caller, self.pet, "pin")).toThrow("being delivered");
+  // The value reaches the VM, but its outcome cannot be written: the request stays delivering, uncertain.
+  release(); await settle(); await settle(); failWrites = false;
+  expect(f.delivered).toEqual(["1234"]);
+  expect(pin()).toBe("delivering");
+  expect(f.sent.some((text) => text.includes("Household could not record whether it was delivered"))).toBe(true);
+  // The owner's Allow was given before that: it delivers nothing and says so; a new card asks again.
+  expect(notices).toContain("Secret pin: this request's delivery is uncertain, decide again.");
+  expect(cards).toHaveLength(3);
+  expect(f.delivered).toEqual(["1234"]);
+  // The fresh decision delivers.
+  f.deps.secret = async (_r, _k, value) => { f.delivered.push(value); };
+  cards[2]!("yes");
+  expect(await owner).toEqual({ status: "given" });
+  expect(f.delivered).toEqual(["1234", "5678"]);
+  expect(pin()).toBe("given");
+});
+test("a stale Deny or an escalation that expired from before the uncertainty does not decide the request", async () => {
+  const f = fixture();
+  const cards: ((answer: "yes" | "no" | undefined) => void)[] = [];
+  f.deps.choose = async (_caller, _card, signal) => new Promise(resolve => { cards.push(resolve); signal.addEventListener("abort", () => resolve(undefined)); });
+  let failWrites = false;
+  const set = f.deps.store.set.bind(f.deps.store);
+  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  f.deps.secret = async (_r, _k, value) => { f.delivered.push(value); failWrites = true; };
+  const pin = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status;
+  await f.scouts.askSecret(self, "pin");
+  const { seen } = f.scouts.escalation(caller, self.pet, "pin");
+  const owner = f.scouts.ownerSecret(self, "pin", "5678"); await settle();
+  await f.scouts.giveSecret(caller, self.pet, "pin", "1234"); await settle();
+  cards[1]!("yes"); await settle(); await settle(); failWrites = false;
+  expect(pin()).toBe("delivering");
+  // The escalation's time runs out and the owner's old card says Deny: neither refuses the uncertain request.
+  f.scouts.secretUnanswered(self, "pin", seen);
+  cards[0]!("no"); await settle();
+  expect(pin()).toBe("delivering");
+  expect(cards).toHaveLength(3);
+  // Deny on the fresh card refuses it.
+  cards[2]!("no");
+  expect(await owner).toEqual({ status: "refused" });
+  expect(pin()).toBe("refused");
+  expect(f.delivered).toEqual(["1234"]);
+});

@@ -15,10 +15,10 @@ export class ScoutSecretRequests {
   async escalate(c:PetIdentity,id:unknown,key:unknown,reason?:unknown){
     if(typeof id!=='string')throw new HouseholdError('id: a scout run you called');
     if(reason!==undefined&&(typeof reason!=='string'||reason.length>300))throw new HouseholdError('reason must be at most 300 characters');
-    const {run,key:k,pet,scout:name}=this.scouts.escalation(c,id,key),scout={house:c.house,pet:run.id};
+    const {run,key:k,pet,scout:name,seen}=this.scouts.escalation(c,id,key),scout={house:c.house,pet:run.id};
     const prior=this.pending.get(run.id);if(prior&&prior.expires>Date.now())return {status:'busy',key:prior.key};
     if(prior)clearTimeout(prior.timer);
-    const timer=setTimeout(()=>{const current=this.pending.get(run.id);if(current?.timer!==timer||current.confirming)return;this.pending.delete(run.id);this.scouts.secretUnanswered(scout,k);},600_000);
+    const timer=setTimeout(()=>{const current=this.pending.get(run.id);if(current?.timer!==timer||current.confirming)return;this.pending.delete(run.id);this.scouts.secretUnanswered(scout,k,seen);},600_000);
     timer.unref?.();
     this.pending.set(run.id,{key:k,expires:Date.now()+600_000,confirming:false,timer});
     try {

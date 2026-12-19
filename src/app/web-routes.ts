@@ -56,6 +56,7 @@ import { ensureFolder, inspectFolder, mountable } from "../infra/volume-folders"
 import { petVolume } from "../core/names";
 import { join } from "node:path";
 import type { VolumesView } from "./web-views";
+import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type Removal, type RemovalDeps } from "./deletions";
 
 const RESERVED_SKILL = "Names starting with household- are Household's own skills";
 /** The skill a newly written file starts, when it is a skill's SKILL.md. */
@@ -89,6 +90,11 @@ export interface WebRoutesDeps {
   platforms: Platforms;
   /** The daemon's reload (the same as `house reload`). */
   apply: () => Promise<unknown>;
+  /**
+   * What removing a bot or a workspace records besides the config edit: that their VMs and Docker disks are to go
+   * (app/deletions.ts), and which VMs are kept, stopped, since they left the config by hand.
+   */
+  removal: Omit<RemovalDeps, "config">;
   /** Update gateway secret rules without restarting pet sessions. */
   applySecrets?: () => Promise<unknown>;
   petStates: () => Promise<PetStatus[]>;
@@ -357,6 +363,36 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     events.info(`web: workspace ${name} ${what}`);
     const state = await applied();
     return json({ house: await viewOf(household, name), ...state } satisfies WriteView, status);
+  };
+  /**
+   * After a removal: as `written`, and the bots whose VMs it could not delete yet (`deleting`), once the reload is
+   * done: each reload tries again, and Household's log says why.
+   */
+  const removed = async (removal: () => Promise<Removal>, name: string, what: string): Promise<Response> => {
+    // Behind a reload under way (a bot starting holds it for minutes): past the wait, said so rather than hanging. It goes
+    // on; a failure of it is the log's, and `house kept` shows how its deletions go. Asked before the removal queues
+    // itself (it would count then).
+    const behind = deps.removal.busy?.() ?? false;
+    const running = removal();
+    if (behind) {
+      running.catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waited = await Promise.race([running.then(() => false, () => false), new Promise<true>((resolve) => { timer = setTimeout(() => resolve(true), deps.applyWaitMs ?? 5000); })]).finally(() => clearTimeout(timer));
+      if (waited) {
+        void running.then(async () => { events.info(`web: workspace ${name} ${what}`); await deps.apply(); })
+          .catch((error: unknown) => events.error(`web: workspace ${name}: ${what} failed after waiting for a reload: ${error instanceof HouseholdError ? error.message : "see the log"}`));
+        return json({ queued: true } satisfies WriteView, 202);
+      }
+    }
+    const { household, deleting, intents = [], unconfirmed = [] } = await running;
+    events.info(`web: workspace ${name} ${what}`);
+    const state = await applied();
+    const outcomes: DeletionOutcome[] = state.applying ? [] : [
+      ...intents.map(({ pet, id }) => deps.removal.outcome(id, pet)),
+      ...unconfirmed.map((pet): DeletionOutcome => ({ pet, vm: "needs-owner", disk: "kept" })),
+    ];
+    const pending = state.applying ? deleting : outcomes.filter((outcome) => outcome.vm === "pending" || outcome.vm === "failed").map((outcome) => outcome.pet);
+    return json({ house: await viewOf(household, name), ...state, ...(pending.length ? { deleting: pending } : {}), ...(outcomes.length ? { outcomes } : {}), ...(unconfirmed.length ? { unconfirmed } : {}) } satisfies WriteView);
   };
   /** A route under one house's path, e.g. `at("/pets/([^/]+)")`. */
   const at = (path: string) => new RegExp(`^/api/houses/([^/]+)${path}$`);
@@ -723,7 +759,20 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const view = await viewOf(await config.load(), name!);
       return view ? json(view) : failure(404, `unknown house '${name}'`);
     }],
-    ["DELETE", /^\/api\/houses\/([^/]+)$/, async ({ params: [name] }) => written(await config.deleteHouse(name!), name!, "deleted")],
+    ["DELETE", /^\/api\/houses\/([^/]+)$/, async ({ params: [name] }) => removed(() => removeWorkspace({ config, ...deps.removal }, name!), name!, "deleted")],
+    // The VMs of this Household kept, stopped, since their bots left the config by hand, and what is left of those being
+    // deleted: each to delete (the route below) or put back.
+    ["GET", /^\/api\/kept-vms$/, async () => json(deps.removal.kept())],
+    // One kept VM, the one listed (`vm`): never a config edit. `retry` or `forget` act on the deletion recorded for it
+    // (whatever the config says now); `delete` (the default) is refused (409) while its name is a bot again or the VM
+    // under it is no longer that one.
+    ["DELETE", /^\/api\/kept-vms\/([^/]+)\/([^/]+)$/, async ({ request, params: [house, pet] }) => {
+      const query = new URL(request.url).searchParams;
+      const vm = query.get("vm"), action = query.get("action") ?? "delete";
+      if (!vm) throw new HouseholdError("which VM: ?vm=<id> as the list of kept VMs gives it");
+      if (action !== "delete" && action !== "retry" && action !== "forget") throw new HouseholdError("action: delete, retry or forget");
+      return removed(() => removeKeptVm({ config, ...deps.removal }, house!, pet!, vm, action), house!, `${action} kept VM of ${pet}`);
+    }],
     ["POST", /^\/api\/houses\/([^/]+)\/allow$/, async ({ request, params: [name] }) => {
       const { host } = await bodyOf(request, hostBody);
       const { household, entry, changed } = await config.allowHost(name!, host);
@@ -987,7 +1036,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["PATCH", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) =>
       written(await config.updatePet(name!, pet!, await bodyOf(request, petBody)), name!, `changed pet ${pet}`)],
-    ["DELETE", at("/pets/([^/]+)"), async ({ params: [name, pet] }) => written(await config.removePet(name!, pet!), name!, `no longer has pet ${pet}`)],
+    ["DELETE", at("/pets/([^/]+)"), async ({ params: [name, pet] }) => removed(() => removeBot({ config, ...deps.removal }, name!, pet!), name!, `no longer has pet ${pet}`)],
   ];
 
   async function api(request: Request, path: string): Promise<Response> {
@@ -1014,6 +1063,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (error instanceof CronError) return failure(error.status, error.message);
       if (error instanceof SkillFileError) return failure(error.status, error.message);
       if (error instanceof NotFoundError) return failure(404, error.message);
+      if (error instanceof StaleRemovalError) return failure(409, error.message);
       // An owner's error reads as a refusal does here: this is the owner's page.
       if (error instanceof HouseholdError || error instanceof OwnerError) return failure(400, withoutPaths(error.message));
       // The reload logged its failure already.

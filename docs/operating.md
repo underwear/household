@@ -91,7 +91,7 @@ WantedBy=default.target
 
 ## Check that it runs and read the logs
 
-`house status` shows whether Household and each bot run; `house doctor` lists what the machine, config, keys and Telegram bots still need.
+`house status` shows whether Household and each bot run; `house doctor` lists what the machine, config, keys and Telegram bots still need, and the VMs of bots taken out of `household.yaml` by hand, kept until you remove or restore them.
 
 ```sh
 house logs --problems                       # only what went wrong

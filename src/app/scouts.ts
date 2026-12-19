@@ -24,6 +24,13 @@ export interface ScoutDeps {
   choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal, channel?: string, origin?: string): Promise<Decision | undefined>;
   prepare(run: ScoutRun, secrets: Record<string,string>): Promise<Pet["scout"]>;
   launch(): Promise<unknown>; ready(run: ScoutRun): Promise<boolean>;
+  /**
+   * The run's VM and Docker disk are to go (a deletion intent, app/deletions.ts): said before each reload that cleans
+   * it up, and for every run a restart left to clean up. Without it an ended run's VM is only stopped and kept.
+   */
+  discard?(run: ScoutRun): void;
+  /** Whether that deletion is still to be carried out (a reload could not remove the VM): its cleanup is not done. */
+  discarding?(run: ScoutRun): boolean;
   remove(run: ScoutRun): Promise<void>;
   closedNotice(run: ScoutRun): () => Promise<void>;
   notice(run: ScoutRun, text: string): Promise<void>;
@@ -135,7 +142,8 @@ export class Scouts {
   private controls = new Map<string, Set<AbortController>>();
   private activities = new Map<string, number>();
   private pending = new Map<string, number>();
-  private secretDecisions = new Set<string>();
+  /** Secret requests with a card from their calling pet open (`giveSecret`): one at a time. */
+  private secretCards = new Set<string>();
   private cleaning = new Map<string, Promise<void>>();
   /** Runs whose human has a Close card open (see `finish`). */
   private closing = new Set<string>();
@@ -152,19 +160,38 @@ export class Scouts {
   private readonly now: () => number;
   constructor(private deps: ScoutDeps) {
     this.now = deps.now ?? Date.now;
-    this.runs = JSON.parse(deps.store.get(KEY) ?? "[]");
+    const runs = JSON.parse(deps.store.get(KEY) ?? "[]") as ScoutRun[];
     // Runs saved before capabilities existed carry none, and were all called by a scout's name (now a blueprint's).
-    for (const run of this.runs) {
+    for (const run of runs) {
       run.capabilities ??= [];
       const legacy = run as ScoutRun & { template?: string }; if (legacy.template) { run.blueprint ??= legacy.template; delete legacy.template; }
       if (!run.blueprint && !run.probe && run.scout !== "scout") run.blueprint = run.scout; // assembled ones are all "scout"
       run.files ??= []; run.secretRequests ??= []; run.actions ??= [];
     }
     // Ephemeral jobs never resume with missing in-memory task credentials after a daemon restart.
-    for (const run of this.runs) if (!terminal(run.status)) { run.status = "cancelled"; run.endedAt = this.now(); run.cleanupPending = true; }
-    this.save();
+    for (const run of runs) if (!terminal(run.status)) { run.status = "cancelled"; run.endedAt = this.now(); run.cleanupPending = true; }
+    // Written before they are taken (nothing else holds them yet).
+    this.deps.store.set(KEY, JSON.stringify(runs));
+    this.runs = runs;
+    for (const run of this.runs) if (run.cleanupPending) deps.discard?.(run);
   }
-  private save() { this.deps.store.set(KEY, JSON.stringify(this.runs)); }
+  /**
+   * Every change to a run: `change` edits a copy of it, the runs are written with that copy, and only then does the run
+   * take it, in place (callers keep the same object; objects inside it, such as its secret requests, are new). A failed
+   * write throws with memory and store as they were. A run no longer listed changes in memory only.
+   */
+  private update(run: ScoutRun, change: (next: ScoutRun) => void): void {
+    const next = structuredClone(run);
+    change(next);
+    if (this.runs.includes(run)) this.deps.store.set(KEY, JSON.stringify(this.runs.map(each => each === run ? next : each)));
+    for (const key of Object.keys(run)) delete (run as unknown as Record<string, unknown>)[key];
+    Object.assign(run, next);
+  }
+  /** A new run: written with the others, then listed. */
+  private add(run: ScoutRun): void {
+    this.deps.store.set(KEY, JSON.stringify([...this.runs, run]));
+    this.runs = [...this.runs, run];
+  }
   private serial<T>(f: () => Promise<T>) { const p = this.queue.then(f); this.queue = p.catch(()=>{}); return p; }
   run(house: string, id: string) { return this.runs.find(r => r.house === house && r.id === id); }
   isScout(c: PetIdentity) { return !!this.run(c.house,c.pet); }
@@ -218,7 +245,7 @@ export class Scouts {
     if(h?.scouts?.find(s=>s.name===r.blueprint)?.routine?.includes(r.parent))return true;
     this.unroutine(r,"its human no longer lists its pet");return false;
   }
-  private unroutine(r:ScoutRun,why:string){if(!r.routine)return;delete r.routine;this.save();this.deps.log(`scout ${r.house}/${r.id}: no longer routine (${why})`);}
+  private unroutine(r:ScoutRun,why:string){if(!r.routine)return;this.update(r,n=>{delete n.routine;});this.deps.log(`scout ${r.house}/${r.id}: no longer routine (${why})`);}
   private async choose(r:ScoutRun,caller:PetIdentity,text:string,yes:string,no:string,timeout?:number,signal?:AbortSignal,approved?:string,declined?:string,keep=false,posted?:(notice:PostedNotice)=>void):Promise<boolean> {
     const control=new AbortController(); const set=this.controls.get(r.id)??new Set(); set.add(control);this.controls.set(r.id,set);
     this.pending.set(r.id,(this.pending.get(r.id)??0)+1);
@@ -226,7 +253,7 @@ export class Scouts {
     const abort=()=>control.abort();signal?.addEventListener("abort",abort,{once:true});if(signal?.aborted)control.abort();
     const timer=timeout?setTimeout(()=>control.abort(),timeout):undefined;
     try { return await this.deps.choose(caller,{...scoutDecision(text,yes,no,approved,declined,keep),...(posted?{posted}:{})},control.signal,r.channel,caller.pet === r.parent || r.placement === "same" ? r.originPlace : undefined)==="yes" && !control.signal.aborted; }
-    finally { signal?.removeEventListener("abort",abort);clearTimeout(timer);set.delete(control);this.pending.set(r.id,Math.max(0,(this.pending.get(r.id)??1)-1)); if(r.status==="waiting_owner"&&!this.pending.get(r.id))r.status="running";this.activities.set(r.id,this.now());this.save(); }
+    finally { signal?.removeEventListener("abort",abort);clearTimeout(timer);set.delete(control);this.pending.set(r.id,Math.max(0,(this.pending.get(r.id)??1)-1)); this.activities.set(r.id,this.now()); if(r.status==="waiting_owner"&&!this.pending.get(r.id))try{this.update(r,n=>{n.status="running";});}catch{this.deps.log(`scout ${r.house}/${r.id}: its status could not be recorded`);} }
   }
   /**
    * A pet calls a scout by name. It runs on the scout's agent and resources (the house's where it sets none), as they
@@ -278,7 +305,7 @@ export class Scouts {
       r.originPlace=destination?.origin ?? petPlaceKey(c.pet, origin);
       r.placement=(input.placement as "same" | "thread" | undefined) ?? "thread";
       if (destination) r.place=r.placement === "same" ? destination.publicOrigin : petPlaceKey(r.id,parsePlaceKey(destination.publicOrigin)!.channel);
-      this.secrets.set(r.id,Object.values(values));r.task=this.redact(r.house,r.id,r.task);this.runs.push(r);this.save();return r;
+      this.secrets.set(r.id,Object.values(values));r.task=this.redact(r.house,r.id,r.task);this.add(r);return r;
     });
     void this.begin(run,values).catch(()=>this.end(run,"failed")).catch(()=>this.deps.log(`scout ${run.house}/${run.id}: cleanup failed`));
     return {id:run.id,status:run.status,...(run.routine?{routine:true}:{}),...(run.place ? {place:run.place} : {})};
@@ -303,7 +330,7 @@ export class Scouts {
     if(!r.byOwner){
       const text=launchCard({pet:this.title(r),scout:`${d.emoji??"🧭"} ${d.title??d.name}`,task:r.task,report:r.report,capabilities:r.capabilities.map(capability=>({name:capability.name,own:capability.owner===d.name})),network:scoutNetwork(d,r.capabilities),installs:scoutInstallHosts(d,r.capabilities),
         keysInVm:r.capabilities.flatMap(capability=>capability.keys.flatMap(key=>key.via==="vm"?[key.env]:[])),secrets:Object.keys(values),...(r.runtime?{runtime:r.runtime}:{}),...(r.taskHidden?{hidden:r.taskHidden}:{})});
-      const posted=(notice:PostedNotice,shown=text)=>{r.announcement={...notice,text:shown};r.channel=parsePlaceKey(notice.place)?.channel??r.channel;this.save();};
+      const posted=(notice:PostedNotice,shown=text)=>{this.update(r,n=>{n.announcement={...notice,text:shown};n.channel=parsePlaceKey(notice.place)?.channel??n.channel;});};
       // Routine: the owner approved it in advance, so the same card goes up as a notice, saying so; nothing waits on it.
       if(r.routine){
         const shown=`${text}\n\n<b>▶ Started as routine: no approval asked.</b>`;
@@ -319,7 +346,9 @@ export class Scouts {
     this.secrets.set(r.id,[...(this.secrets.get(r.id)??[]),...await this.deps.values?.(r)??[]]);
     const metadata=await this.deps.prepare(r,values);
     if(terminal(r.status)){await this.deps.remove(r);return;}
-    this.launches.set(r.id,metadata!);r.status="running";r.startedAt=this.now();this.activities.set(r.id,this.now());this.save();
+    // Running written first; only then is it launched (placed): a failed write leaves no launch to start it.
+    this.update(r,n=>{n.status="running";n.startedAt=this.now();});
+    this.launches.set(r.id,metadata!);this.activities.set(r.id,this.now());
     // Its thread opens with the next reload (`opened`): the card shows the task, and its status line how the start goes.
     const installs=r.capabilities.map(capability=>capability.name);
     this.card(r,`⏳ Starting its VM${installs.length?` and installing ${installs.join(", ")}`:""}…`,true);
@@ -328,7 +357,7 @@ export class Scouts {
     if(!await this.deps.ready(r)){this.card(r,"❌ Could not start: its agent did not come up.");throw new Error("Scout failed to become ready");}
     const failure=await this.deps.setupFailure?.(r);
     if(failure){
-      r.setupFailure=this.redact(r.house,r.id,failure);this.save();
+      this.update(r,n=>{n.setupFailure=this.redact(r.house,r.id,failure);});
       this.card(r,"❌ Could not start: its setup failed (log below).");
       await this.deps.notice(r,`The scout could not be set up, so it did not start its task.\n\n${failure}`).catch(()=>{});
       await this.end(r,"failed");return;
@@ -386,7 +415,7 @@ export class Scouts {
     if((this.pending.get(r.id)??0)>=8)throw new HouseholdError("Too many pending owner decisions");
     // What its pet may get is what its human reads: characters no one sees are removed, and the card says so.
     const clean=withoutHidden(text),safe=this.redact(r.house,r.id,clean.text),masked=safe!==clean.text;
-    const collected=await this.deps.collect?.(r,files??[])??[];r.files=mergeFiles(r.files,collected);r.reportText=safe;this.save();
+    const collected=await this.deps.collect?.(r,files??[])??[];this.update(r,n=>{n.files=mergeFiles(n.files,collected);n.reportText=safe;});
     const names:Record<string,string>=await this.deps.fileNames?.(r,collected.map(f=>f.id)).catch(()=>({}))??{};
     const pet=this.title(r),scout=`${r.definition.emoji??"🧭"} ${r.definition.title??r.scout}`;
     const decisions:Promise<unknown>[]=[];
@@ -406,52 +435,146 @@ export class Scouts {
     void Promise.all(decisions).catch(()=>this.deps.log(`scout ${r.house}/${r.id}: moderation delivery failed`));
     return {status:"waiting_owner"};
   }
-  async askSecret(c:PetIdentity,key:unknown) {const r=this.self(c),k=secretKey(key);let request=r.secretRequests.find(q=>q.key===k);if(!request){if(r.secretRequests.length>=16)throw new HouseholdError("Secret request limit reached");request={key:k,status:"pending"};r.secretRequests.push(request);this.deps.send(r.house,r.parent,`Household: scout ${r.id} asks you for secret ${k}. You decide: scout_secret if the task needs it and you have the value (your human confirms), scout_secret_escalate if you do not have it or are not sure (your human supplies it or refuses), scout_secret_refuse if the scout can do without. This is an internal notice, not a message from your human.`);this.save();}return {...request};}
+  async askSecret(c:PetIdentity,key:unknown) {const r=this.self(c),k=secretKey(key);let request=r.secretRequests.find(q=>q.key===k);if(!request){if(r.secretRequests.length>=16)throw new HouseholdError("Secret request limit reached");request={key:k,status:"pending"};const asked=request;this.update(r,n=>{n.secretRequests.push({...asked});});this.deps.send(r.house,r.parent,`Household: scout ${r.id} asks you for secret ${k}. You decide: scout_secret if the task needs it and you have the value (your human confirms), scout_secret_escalate if you do not have it or are not sure (your human supplies it or refuses), scout_secret_refuse if the scout can do without. This is an internal notice, not a message from your human.`);}return {...request};}
   async giveSecret(c:PetIdentity,id:string,key:unknown,value:unknown) {
     const r=this.parent(c,id),k=secretKey(key);if(terminal(r.status))throw new HouseholdError("Scout has ended");
-    const q=r.secretRequests.find(q=>q.key===k&&q.status==="pending");if(!q)throw new HouseholdError("No pending request with that key");
-    const v=secretValues({[k]:value})[k]!, decisionKey=`${id}:${k}`;
-    if(this.secretDecisions.has(decisionKey))throw new HouseholdError("An owner decision is already pending for this secret");
-    this.secretDecisions.add(decisionKey);
+    if(!this.decidable(r,k))throw new HouseholdError("No pending request with that key");
+    const v=secretValues({[k]:value})[k]!, card=`${id}:${k}`;
+    if(this.secretCards.has(card))throw new HouseholdError("An owner decision is already pending for this secret");
+    this.secretCards.add(card);
     void (async()=>{
-      const approved=await this.choose(r,{house:r.house,pet:r.id},cardText({title:`${html(this.title(r))} gives ${html(r.definition.title??r.scout)} a secret`,facts:[`Secret: <code>${k}</code>`],note:"The value will be inside this scout's VM for this run."}),"Allow","Deny",10*60_000);
-      if(q.status!=="pending")return;
-      if(approved&&!terminal(r.status)){
-        this.secrets.set(id,[...(this.secrets.get(id)??[]),v]);await this.deps.secret(r,k,v);q.status="given";
-        this.deps.send(r.house,r.id,`Household: secret ${k} was given by ${r.parent}. Read /run/household/secrets/${k}.`);
-      }else {q.status="refused";if(!terminal(r.status))this.deps.send(r.house,r.id,`Household: secret ${k} refused by your human.`);}
-      this.save();
-    })().catch(()=>{if(q.status==="pending")q.status="refused";this.save();}).finally(()=>this.secretDecisions.delete(decisionKey));
+      for(;;){
+        const seen=this.uncertainty(r,k);
+        const approved=await this.choose(r,{house:r.house,pet:r.id},cardText({title:`${html(this.title(r))} gives ${html(r.definition.title??r.scout)} a secret`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside this scout's VM for this run.`}),"Allow","Deny",10*60_000);
+        let outcome;
+        // A failed delivery leaves the request to be decided again (`deliver`): its pet hears so, nothing is refused.
+        try{outcome=await this.answer(r,k,seen,approved&&!terminal(r.status)?v:undefined);}
+        catch{this.deps.log(`scout ${r.house}/${r.id}: secret ${k} could not be delivered`);this.deps.send(r.house,r.parent,`Household: scout ${r.id}'s secret ${k} could not be delivered. Decide again: scout_secret gives it again, scout_secret_refuse refuses it. This is an internal notice, not a message from your human.`);return;}
+        if(outcome==="stale")continue;
+        if(outcome==="given")this.deps.send(r.house,r.id,`Household: secret ${k} was given by ${r.parent}. Read /run/household/secrets/${k}.`);
+        else if(outcome==="refused"&&!terminal(r.status))this.deps.send(r.house,r.id,`Household: secret ${k} refused by your human.`);
+        return;
+      }
+    })().catch(()=>{try{this.decidedNow(r,k,()=>{if(this.waiting(r,k)==="pending")this.decideSecret(r,k);});}catch{/* stays as written */}}).finally(()=>this.secretCards.delete(card));
     return {status:"waiting_owner"};
   }
   /** A pending request the calling pet may hand to its human (`scout_secret_escalate`): the run and its key. */
   escalation(c:PetIdentity,id:string,key:unknown) {
     const r=this.parent(c,id),k=secretKey(key);if(terminal(r.status))throw new HouseholdError("Scout has ended");
-    if(!r.secretRequests.some(q=>q.key===k&&q.status==="pending"))throw new HouseholdError("No pending request with that key");
-    if(this.secretDecisions.has(`${id}:${k}`))throw new HouseholdError("An owner decision is already pending for this secret");
-    return {run:r,key:k,pet:this.title(r),scout:this.name(r)};
+    if(!this.decidable(r,k))throw new HouseholdError("No pending request with that key");
+    if(this.secretCards.has(`${id}:${k}`))throw new HouseholdError("An owner decision is already pending for this secret");
+    return {run:r,key:k,pet:this.title(r),scout:this.name(r),seen:this.uncertainty(r,k)};
   }
   /** The owner's answer to an escalated request: the value they typed, given only on their Allow. */
   async ownerSecret(c:PetIdentity,key:unknown,value:unknown,signal?:AbortSignal) {
     const r=this.self(c),k=secretKey(key),v=secretValues({[k]:value})[k]!;
-    const approved=await this.choose(r,c,cardText({title:`Give ${html(r.scout)} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:"The value will be inside its VM and is not saved as a house secret."}),"Allow","Deny",10*60_000,signal);
-    const q=r.secretRequests.find(q=>q.key===k&&q.status==="pending");
-    if(!q||terminal(r.status))return {status:"refused"};
-    if(!approved){this.secretUnanswered(c,k,"refused by your human");return {status:"refused"};}
-    this.secrets.set(r.id,[...(this.secrets.get(r.id)??[]),v]);
-    await this.deps.secret(r,k,v);q.status="given";this.save();
-    this.deps.send(r.house,r.id,`Household: your human supplied secret ${k}. Read /run/household/secrets/${k}.`);
-    return {status:"given"};
+    for(;;){
+      const seen=this.uncertainty(r,k);
+      const approved=await this.choose(r,c,cardText({title:`Give ${html(r.scout)} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved as a house secret.`}),"Allow","Deny",10*60_000,signal);
+      const outcome=await this.answer(r,k,seen,approved&&!terminal(r.status)?v:undefined);
+      // Its time ran out with the card: the request stays as it is, waiting for a decision (its pet was told).
+      if(outcome==="stale"&&signal?.aborted)return {status:"uncertain"};
+      if(outcome==="stale")continue;
+      if(outcome==="given"){this.deps.send(r.house,r.id,`Household: your human supplied secret ${k}. Read /run/household/secrets/${k}.`);return {status:"given"};}
+      if(outcome==="refused"&&!terminal(r.status))this.deps.send(r.house,r.id,`Household: secret ${k} was refused by your human. Go on without it, or finish as blocked.`);
+      return {status:"refused"};
+    }
   }
-  /** An escalated request the owner declined or let expire: it is refused, and its scout is told. */
-  secretUnanswered(c:PetIdentity,key:string,why="not supplied by your human in time") {
-    const r=this.run(c.house,c.pet),q=r?.secretRequests.find(q=>q.key===key&&q.status==="pending");
-    if(!r||!q||terminal(r.status))return;
-    q.status="refused";this.save();
-    this.deps.send(r.house,r.id,`Household: secret ${key} was ${why}. Go on without it, or finish as blocked.`);
+  /**
+   * An escalated request the owner let expire: it is refused, and its scout is told. Not when a delivery became
+   * uncertain after it was escalated (`seen`): that waits for a new decision.
+   */
+  secretUnanswered(c:PetIdentity,key:string,seen?:number) {
+    const r=this.run(c.house,c.pet);
+    if(!r||terminal(r.status))return;
+    this.decidedNow(r,key,()=>{
+      if(!this.waiting(r,key)||(seen!==undefined&&seen!==this.uncertainty(r,key)))return;
+      this.decideSecret(r,key);
+      this.deps.send(r.house,r.id,`Household: secret ${key} was not supplied by your human in time. Go on without it, or finish as blocked.`);
+    });
   }
-  recordReply(c:PetIdentity,text:string) {const r=this.run(c.house,c.pet);if(!r)return;r.reportText=this.redact(c.house,c.pet,text);this.save();}
-  refuseSecret(c:PetIdentity,id:string,key:unknown){const r=this.parent(c,id),k=secretKey(key),q=r.secretRequests.find(q=>q.key===k&&q.status==="pending");if(!q)throw new HouseholdError("No pending request");q.status="refused";this.save();this.deps.send(r.house,r.id,`Household: secret ${k} refused by your calling pet.`);return {status:"refused"};}
+  recordReply(c:PetIdentity,text:string) {const r=this.run(c.house,c.pet);if(!r)return;this.update(r,n=>{n.reportText=this.redact(c.house,c.pet,text);});}
+  /** The status of the run's request for `key` while it waits for a decision, as the run has it now. */
+  private waiting(r:ScoutRun,key:string){const status=r.secretRequests.find(q=>q.key===key)?.status;return status==="pending"||status==="delivering"?status:undefined;}
+  /**
+   * Whether the run's request for `key` waits for a decision, as the run has it now (never an object read before an
+   * await): pending, or left delivering by a write that failed (or a restart), and no decision on it under way.
+   */
+  private decidable(r:ScoutRun,key:string){return !!this.waiting(r,key)&&!this.secretDecisions.has(`${r.id}:${key}`);}
+  /** The run's request for `key`, if it is in one of `from`, moved to `to`: written first (`update`). */
+  private moveSecret(r:ScoutRun,key:string,from:readonly string[],to:"pending"|"delivering"|"given"|"refused"){this.update(r,n=>{for(const q of n.secretRequests)if(q.key===key&&from.includes(q.status))q.status=to;});}
+  /** A refusal of a request that waits for a decision; only under its reservation (`decided`, `decidedNow`). */
+  private decideSecret(r:ScoutRun,key:string){this.moveSecret(r,key,["pending","delivering"],"refused");}
+  /**
+   * The one decision on a request (`run:key`) under way in this process, by any path: an Allow or Deny from either
+   * card, a refusal by its pet, an escalation that expired. Decisions on one request run one after another, each on
+   * the request as it is then; a delivery holds it until its outcome is written.
+   */
+  private secretDecisions=new Map<string,Promise<void>>();
+  /** Per request: how many times its delivery became uncertain in this process (`deliveryUnknown`). */
+  private uncertain=new Map<string,number>();
+  private uncertainty(r:ScoutRun,key:string){return this.uncertain.get(`${r.id}:${key}`)??0;}
+  private uncertainNote(r:ScoutRun,key:string){return this.waiting(r,key)==="delivering"?"An earlier delivery of it is uncertain: the value may already be there.\n":"";}
+  /** `decide` under the request's reservation, after any decision on it under way. */
+  private async decided<T>(r:ScoutRun,key:string,decide:()=>Promise<T>):Promise<T>{
+    const id=`${r.id}:${key}`;
+    for(let held=this.secretDecisions.get(id);held;held=this.secretDecisions.get(id))await held;
+    let release!:()=>void;this.secretDecisions.set(id,new Promise<void>(resolve=>{release=resolve;}));
+    try{return await decide();}finally{this.secretDecisions.delete(id);release();}
+  }
+  /** A decision made at once under the request's reservation; undefined when another decision on it is under way. */
+  private decidedNow<T>(r:ScoutRun,key:string,decide:()=>T):T|undefined{
+    const id=`${r.id}:${key}`;if(this.secretDecisions.has(id))return undefined;
+    this.secretDecisions.set(id,Promise.resolve());
+    try{return decide();}finally{this.secretDecisions.delete(id);}
+  }
+  /**
+   * An owner's answer from a card opened when the request's uncertainty count was `seen`: `value` on Allow, undefined
+   * on Deny. Decided on the request as it is now: "gone" when it no longer waits for a decision (a refusal meanwhile
+   * wins); "stale" when a delivery became uncertain after the card opened, so the answer is not used and the owner
+   * decides again; else delivered or refused.
+   */
+  private answer(r:ScoutRun,key:string,seen:number,value:string|undefined):Promise<"gone"|"stale"|"given"|"refused">{
+    return this.decided(r,key,async()=>{
+      if(terminal(r.status)||!this.waiting(r,key))return "gone";
+      if(this.uncertainty(r,key)!==seen){
+        this.deps.log(`scout ${r.house}/${r.id}: secret ${key}: an answer from before its delivery became uncertain was not used`);
+        void this.deps.notice(r,`Secret ${key}: this request's delivery is uncertain, decide again.`).catch(()=>{});
+        return "stale";
+      }
+      if(value===undefined){this.decideSecret(r,key);return "refused";}
+      await this.deliver(r,key,value);return "given";
+    });
+  }
+  /**
+   * An approved secret delivered, under the request's reservation: pending → delivering (written first: a failed write
+   * delivers nothing), the value into the VM, then delivering → given (written). A refusal before the delivering write
+   * wins; from that write on the value is on its way, and a refusal is refused until its outcome is written. A failed
+   * delivery moves it back to pending (decided again). A write that fails after the claim leaves it delivering: shown to
+   * its pet and the owner's log as waiting for a new decision, never delivered again on its own; a card opened before
+   * that is stale (`answer`).
+   */
+  private async deliver(r:ScoutRun,key:string,value:string):Promise<void>{
+    this.moveSecret(r,key,["pending","delivering"],"delivering");
+    try{this.secrets.set(r.id,[...(this.secrets.get(r.id)??[]),value]);await this.deps.secret(r,key,value);}
+    catch(error){try{this.moveSecret(r,key,["delivering"],"pending");}catch{this.deliveryUnknown(r,key);}throw error;}
+    try{this.moveSecret(r,key,["delivering"],"given");}catch(error){this.deliveryUnknown(r,key);throw error;}
+  }
+  /** A request left delivering by a failed write: its pet and the owner's log are told it needs a new decision. */
+  private deliveryUnknown(r:ScoutRun,key:string){
+    this.uncertain.set(`${r.id}:${key}`,this.uncertainty(r,key)+1);
+    this.deps.log(`scout ${r.house}/${r.id}: secret ${key}: its delivery could not be recorded; it waits for a new decision`);
+    this.deps.send(r.house,r.parent,`Household: scout ${r.id}'s secret ${key}: Household could not record whether it was delivered. Decide again: scout_secret gives it again, scout_secret_refuse refuses it. This is an internal notice, not a message from your human.`);
+  }
+  refuseSecret(c:PetIdentity,id:string,key:unknown){
+    const r=this.parent(c,id),k=secretKey(key);
+    const refused=this.decidedNow(r,k,()=>{
+      if(!this.waiting(r,k))throw new HouseholdError("No pending request");
+      this.decideSecret(r,k);this.deps.send(r.house,r.id,`Household: secret ${k} refused by your calling pet.`);return {status:"refused"};
+    });
+    if(!refused)throw new HouseholdError(`Secret ${k} is being delivered: it can no longer be refused`);
+    return refused;
+  }
   async file(c:PetIdentity,id:string,name:unknown) {const r=this.require(c,id);if(typeof name!=="string"||name.length>1024)throw new HouseholdError("Invalid file name");const file=await this.deps.file?.(r,name);return file?{exists:true,file}:{exists:false};}
   /**
    * The scout says it is done. Nothing ends on its word: its human gets a card in its thread, Close (Household stops
@@ -460,7 +583,7 @@ export class Scouts {
    */
   async finish(c:PetIdentity,outcome:unknown) {
     const r=this.self(c);if(!['success','failed','blocked'].includes(String(outcome)))throw new HouseholdError("outcome must be success, failed or blocked");
-    r.outcome=outcome as ScoutOutcome;this.save();
+    this.update(r,n=>{n.outcome=outcome as ScoutOutcome;});
     const routine=await this.stillRoutine(r);
     // Cancelled while the config was read: nothing left to close.
     if(terminal(r.status))return {outcome:r.outcome,closing:"You have ended already."};
@@ -549,7 +672,7 @@ export class Scouts {
       if(!terminal(r.status) || r.cleanupPending) await this.end(r,"cancelled");
       const removed=await this.deps.removeThread(r);
       if(removed===undefined)return another;
-      r.threadDeleted=true;this.save();
+      this.update(r,n=>{n.threadDeleted=true;});
       this.deps.log(`scout ${r.house}/${r.id}: thread deleted at ${r.parent}'s request`);
       const a=r.announcement;
       if(a)await this.deps.rewrite?.(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>🗑 The thread of ${html(name)} was deleted.</b>`,false).catch(()=>{});
@@ -565,6 +688,27 @@ export class Scouts {
     if(!(await this.deps.configured()).houses.find(h=>h.name===r.house)?.pets.some(p=>p.name===r.id))return;
     await this.deps.launch().catch(()=>this.deps.log(`bot ${r.house}/${r.id}: not started after its name was freed; the next reload starts it`));
   }
+  /** Its VM was deleted (a deletion the owner confirmed): a run not over yet ends now, never placed again. */
+  vmDeleted(house:string,id:string){
+    const r=this.run(house,id);
+    if(r&&!terminal(r.status)){
+      // Retired with one write (`markEnded`: a failed write throws, the run as it was); once it succeeds the run is
+      // unlaunched and stopped here, before this returns. Its cleanup follows, and no failure of it revives the run.
+      const notice=this.deps.closedNotice(r);
+      this.markEnded(r,"cancelled");
+      void this.cleanup(r,"cancelled",true,notice).catch(()=>this.deps.log(`scout ${house}/${id}: cleanup failed (it is retried; the run stays ended)`));
+      return;
+    }
+    // What the store holds decides too: a run still live there (memory lost it, or holds it ended without that written)
+    // is ended there now; only when neither has it live is there nothing to retire.
+    const stored=JSON.parse(this.deps.store.get(KEY)??"[]") as ScoutRun[];
+    const live=stored.find(run=>run.house===house&&run.id===id&&!terminal(run.status));
+    if(!live)return;
+    if(r){this.deps.store.set(KEY,JSON.stringify(this.runs));return;}
+    const text=JSON.stringify(stored.map(run=>run===live?{...run,status:"cancelled",endedAt:this.now(),cleanupPending:true}:run));
+    this.deps.store.set(KEY,text);
+    this.deps.log(`scout ${house}/${id}: ended in the records (its VM was deleted)`);
+  }
   /** How a run is shown: its scout's emoji, title and the run's number ("🧭 General #3"). */
   private name(r:ScoutRun){const d=r.definition;return `${d.emoji??"🧭"} ${d.title??d.name}${r.number?` #${r.number}`:""}`;}
   /** Chat places were laid out again (a reload): a run whose thread is new posts its card there. */
@@ -574,22 +718,40 @@ export class Scouts {
   async end(r:ScoutRun,status:ScoutStatus):Promise<void> {
     const active=this.cleaning.get(r.id);if(active)return active;
     if(terminal(r.status)&&!r.cleanupPending)return;
+    // Its closing notice is prepared while it is still placed (its thread found by its placement).
     const initial=!terminal(r.status),notice=this.deps.closedNotice(r);
-    if(initial){
-      if(status!=="done")for(const control of this.controls.get(r.id)??[])control.abort();
-      r.status=status;r.endedAt=this.now();r.cleanupPending=true;this.save();
-      this.launches.delete(r.id);
-      const took=r.startedAt?` · ${since(r.endedAt-r.startedAt)}`:"";
-      const shown=this.cards.get(r.id)?.line??"";
-      if(!shown.startsWith("❌"))this.card(r,status==="done"?`${r.outcome==="success"||!r.outcome?"✅":"⚠️"} Finished: ${r.outcome??"done"}${took}`:status==="cancelled"?`⏹ Stopped${took}`:`❌ Failed${took}`);
-      this.settle(r.id);
-    }
+    if(initial)this.markEnded(r,status);
+    return this.cleanup(r,status,initial,notice);
+  }
+  /**
+   * The run ends, in one write (status, end time, cleanup pending): a failed write throws, the run as it was. Only once
+   * written is it unlaunched (never placed again), its controls stopped and its card updated.
+   */
+  private markEnded(r:ScoutRun,status:ScoutStatus){
+    this.update(r,n=>{n.status=status;n.endedAt=this.now();n.cleanupPending=true;});
+    this.launches.delete(r.id);
+    if(status!=="done")for(const control of this.controls.get(r.id)??[])control.abort();
+    const took=r.startedAt?` · ${since(r.endedAt!-r.startedAt)}`:"";
+    const shown=this.cards.get(r.id)?.line??"";
+    if(!shown.startsWith("❌"))this.card(r,status==="done"?`${r.outcome==="success"||!r.outcome?"✅":"⚠️"} Finished: ${r.outcome??"done"}${took}`:status==="cancelled"?`⏹ Stopped${took}`:`❌ Failed${took}`);
+    this.settle(r.id);
+  }
+  /**
+   * An ended run's cleanup: its files collected (`initial`: it ended just now), its VM gone (asked through the reload),
+   * its storage removed, then marked clean and its notices sent. A failure leaves it ended, cleanup pending: the tick
+   * tries again; nothing here can bring the run back.
+   */
+  private async cleanup(r:ScoutRun,status:ScoutStatus,initial:boolean,notice:()=>Promise<void>):Promise<void> {
+    const active=this.cleaning.get(r.id);if(active)return active;
     const clean=(async()=>{
       // Capture before removal; approved moderation remains valid after a normal finish.
-      if(initial)try{r.files=mergeFiles(r.files,await this.deps.collect?.(r)??[]);}catch{}
-      await this.deps.launch();await this.deps.remove(r);
-      this.secrets.delete(r.id);this.tasked.delete(r.id);
-      r.cleanupPending=false;this.save();await notice().catch(()=>{});
+      if(initial)try{const collected=await this.deps.collect?.(r)??[];this.update(r,n=>{n.files=mergeFiles(n.files,collected);});}catch{}
+      this.deps.discard?.(r);
+      await this.deps.launch();
+      if(this.deps.discarding?.(r))throw new Error("Its VM is not removed yet");
+      await this.deps.remove(r);
+      this.secrets.delete(r.id);this.tasked.delete(r.id);for(const id of this.uncertain.keys())if(id.startsWith(`${r.id}:`))this.uncertain.delete(id);
+      this.update(r,n=>{n.cleanupPending=false;});await notice().catch(()=>{});
       if(initial&&status!=="done"&&!r.probe&&!r.byOwner)this.deps.send(r.house,r.parent,`Household: scout ${r.id} ${status}.`);
       this.deps.log(`scout ${r.house}/${r.id} ${r.status}`);
       await this.release(r);
@@ -597,7 +759,7 @@ export class Scouts {
     this.cleaning.set(r.id,clean);
     try{await clean;}finally{this.cleaning.delete(r.id);}
   }
-  networkFact(house:string,id:string,target:string,_status:string){const r=this.run(house,id);if(!r||terminal(r.status))return;const fact=scoutDomain(target);if(fact.infrastructure)r.infrastructure=(r.infrastructure??0)+1;else if(fact.domain){r.domains??={};r.domains[fact.domain]??=this.now();}this.activities.set(id,this.now());this.save();}
+  networkFact(house:string,id:string,target:string,_status:string){const r=this.run(house,id);if(!r||terminal(r.status))return;const fact=scoutDomain(target);this.activities.set(id,this.now());if(!fact.infrastructure&&!fact.domain)return;this.update(r,n=>{if(fact.infrastructure)n.infrastructure=(n.infrastructure??0)+1;else if(fact.domain){n.domains??={};n.domains[fact.domain]??=this.now();}});}
   /**
    * The owner allowed a host for a run, before it is applied: routine was trusted on the network the run had, so it
    * ends here, and no message of its pet slips through unreviewed while the grant goes in.
@@ -606,7 +768,7 @@ export class Scouts {
   /** What a network card for a run adds (HTML): on a routine run, that its pet's messages reached it unreviewed. */
   networkFacts(house:string,id:string):string[]{const r=this.run(house,id);return r?.routine?[`Routine run: messages from ${html(this.title(r))} reached it unreviewed.`]:[];}
   accessFact(house:string,id:string,domain:string,status:string){
-    const r=this.run(house,id);if(!r)return;const fact=scoutDomain(domain);r.networkRequests??=[];r.networkRequests.push({domain:fact.domain??"infrastructure",status});r.networkRequests=r.networkRequests.slice(-50);this.save();
+    const r=this.run(house,id);if(!r)return;const fact=scoutDomain(domain);this.update(r,n=>{n.networkRequests??=[];n.networkRequests.push({domain:fact.domain??"infrastructure",status});n.networkRequests=n.networkRequests.slice(-50);});
     // Routine was trusted on the network it had at the call: one more host or port granted, and it asks as any run
     // does. `grantDecided` ends it on the decision already; this holds for any other way a grant gets in.
     if(GRANTED.includes(status))this.unroutine(r,"a host was granted to it");
@@ -614,9 +776,11 @@ export class Scouts {
   activity(update:DeliveryUpdate) {
     const r=this.run(update.house,update.pet);if(!r||terminal(r.status))return;
     this.activities.set(r.id,this.now());
-    if(update.kind==="progress"&&update.event.kind==="tool-started") {const allowed=['Read','Write','Edit','Bash','Glob','Grep','WebFetch','WebSearch','exec_command','apply_patch','browser_navigate'];r.steps++;r.actions.push({at:this.now(),tool:allowed.includes(update.event.tool)?update.event.tool:'other'});r.actions=r.actions.slice(-200);}
-    if(update.kind==='dialog')r.status=update.dialog?'waiting_owner':this.pending.get(r.id)?'waiting_owner':'running';
-    this.save();
+    const allowed=['Read','Write','Edit','Bash','Glob','Grep','WebFetch','WebSearch','exec_command','apply_patch','browser_navigate'];
+    const step=update.kind==="progress"&&update.event.kind==="tool-started"?{at:this.now(),tool:allowed.includes(update.event.tool)?update.event.tool:'other'}:undefined;
+    const status=update.kind==='dialog'?(update.dialog?'waiting_owner':this.pending.get(r.id)?'waiting_owner':'running') as ScoutStatus:undefined;
+    if(!step&&!status)return;
+    this.update(r,n=>{if(step){n.steps++;n.actions.push(step);n.actions=n.actions.slice(-200);}if(status)n.status=status;});
   }
   /**
    * A capability's test VM: a scout of this one capability (its install script, network and keys), with the agent of
@@ -631,7 +795,7 @@ export class Scouts {
       assertWorkspaceCapacity(h, [...this.allocations(house), ...this.deps.otherAllocations?.(house) ?? []], runtime.resources);
       const definition:ScoutRunDefinition={name:capability.name,description:`Test of ${capability.name}`,instructions:"",capabilities:[capability.name],...structuredClone(runtime.agent),resources:runtime.resources};
       const run:ScoutRun={probe:true,id:`scout-${randomBytes(5).toString('hex')}`,house,scout:capability.name,parent:h.pets[0]?.name??"owner",task:"Test install",report:"owner",status:"running",createdAt:this.now(),startedAt:this.now(),steps:0,actions:[],secretRequests:[],files:[],definition,capabilities:[structuredClone(capability)]};
-      this.runs.push(run);this.save();return run;
+      this.add(run);return run;
     });
     // The VM starts outside the queue: a slow install must not hold every pet's scout_spawn.
     try {
@@ -653,17 +817,17 @@ export class Scouts {
       // Not while it waits for the owner (their cards, their Run), and never for an install test (no pet).
       if(r.probe||r.status!=="running"||this.pending.get(r.id)||!r.startedAt)continue;
       const quiet=this.now()-(this.activities.get(r.id)??r.startedAt);
-      if(quiet<SCOUT_IDLE_MS){if(r.remindedAt){delete r.remindedAt;this.save();}continue;}
+      if(quiet<SCOUT_IDLE_MS){if(r.remindedAt)this.update(r,n=>{delete n.remindedAt;});continue;}
       if(r.remindedAt&&this.now()-r.remindedAt<SCOUT_IDLE_MS)continue;
       if(this.deps.isIdle&&!await this.deps.isIdle(r.house,r.id).catch(()=>false))continue;
       const d=r.definition;
       // The owner started it: no pet decides, so the reminder is theirs, in its thread.
       if(r.byOwner){
         await this.deps.notice(r,`Idle for ${Math.floor(quiet/60_000)} minutes. Stop it if you no longer need it: house scout cancel ${r.house} ${r.id}`).catch(()=>{});
-        r.remindedAt=this.now();this.save();continue;
+        this.update(r,n=>{n.remindedAt=this.now();});continue;
       }
       this.deps.send(r.house,r.parent,`Household: Your scout ${d.title??d.name} (${r.id}) has been idle for ${Math.floor(quiet/60_000)} minutes. If you no longer need it, stop it with scout_cancel({id: "${r.id}"}); scout_status gives its facts. This is an internal reminder, not a message from your human.`);
-      r.remindedAt=this.now();this.save();
+      this.update(r,n=>{n.remindedAt=this.now();});
       this.deps.log(`scout ${r.house}/${r.id}: idle reminder sent to ${r.parent}`);
     }
   }

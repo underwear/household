@@ -252,6 +252,14 @@ export interface WriteView {
   house?: HouseView;
   /** Saved, but Household is still applying it (a bot starting holds every reload); it goes on by itself. */
   applying?: true;
+  /** Removed, but these bots' VMs could not be deleted yet: each reload tries again (Household's log says why). */
+  deleting?: string[];
+  /** What became of each deletion a removal asked, resource by resource. */
+  outcomes?: import("./deletions").DeletionOutcome[];
+  /** Removed from household.yaml; their VMs' deletion waits for the owner's confirmation. */
+  unconfirmed?: string[];
+  /** Waiting behind a reload under way: the removal runs after it (HTTP 202). */
+  queued?: true;
 }
 
 /** A ChatGPT sign-in started for the web: where to go and the code to enter there. */

@@ -9,6 +9,7 @@ import { placePets, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
 import { assertOwners, knownChannelKinds } from "./kinds";
 import type { StatusReport } from "./daemon";
+import { keptVmLine } from "./deletions";
 import { IMAGE_REGISTRY } from "./agent-images";
 import { agentImage } from "./pet-plane";
 import { VERSION } from "./version";
@@ -99,10 +100,24 @@ export async function doctor({ paths, config, agents, run, messengers, released 
         ? { ok: true, text: `daemon: ${status.state}, ${status.pets.length} pets` }
         : { ok: true, text: "daemon: not running; start it with `house start`" },
     );
+    if (status) findings.push(...vmFindings(status));
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
   }
   return findings;
+}
+
+/**
+ * What the daemon keeps that the config no longer has: a bot's VM stopped and kept since it left the config (by hand),
+ * a deletion not carried out yet or skipped, and records of what to delete it cannot read. Warnings: the owner decides.
+ */
+export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords">): Finding[] {
+  const records = status.deletionRecords;
+  return [
+    ...(status.kept ?? []).map((vm): Finding => ({ ok: true, warning: true, text: keptVmLine(vm) })),
+    ...(records?.broken ? [{ ok: false, text: "the records of what to delete cannot be read: nothing is deleted, and no bot can be removed, until they are restored from a backup (house export keeps them)" }] : []),
+    ...(records && !records.broken && records.entries ? [{ ok: true, warning: true as const, text: `${records.entries} record(s) of what to delete cannot be read: kept as they are; nothing is deleted for them` }] : []),
+  ];
 }
 
 /** The keys the pets run on, each with its pets. */

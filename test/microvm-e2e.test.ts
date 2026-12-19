@@ -33,6 +33,9 @@ import { waitFor } from "./helpers";
 import { callControl } from "../src/infra/control-socket";
 import type { ApiAnswer } from "../src/app/daemon";
 
+/** Removes a VM the test owns outright, by name (`removeContainerIf` with nothing to check). */
+const removeByName = (runtime: { removeContainerIf(name: string, expected: Readonly<Record<string, string>>): Promise<unknown> }, name: string) => runtime.removeContainerIf(name, {});
+
 const enabled = process.env.E2E_MICROVM === "1";
 const root = mkdtempSync(join(tmpdir(), "household-microvm-e2e-"));
 const house = `vmtest${randomBytes(4).toString("hex")}`;
@@ -118,7 +121,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await daemon?.stop();
   if (enabled && runtime) {
-    await runtime.removeContainer(pet).catch(() => {});
+    await removeByName(runtime, pet).catch(() => {});
     await runtime.removeDisk(petDockerDisk(house, "probe")).catch(() => {}); // a pet's Docker disk outlives its VM
   }
   store?.close();
@@ -274,14 +277,14 @@ test.skipIf(!enabled)("a shared folder is mounted at /volumes/<name>, read-only 
 test.skipIf(!enabled)("recreating a VM restores configured system dependencies even when HOME says setup was complete", async () => {
   const setup = 'set -eu\nsudo sh -c \'printf "#!/bin/sh\\nprintf restored\\n" > /usr/local/bin/qa-restored; chmod 755 /usr/local/bin/qa-restored\'\necho installed >> "$HOME/restoration-count"\n';
   await new ConfigStore(paths.configFile).updatePetEnvironment(house, "probe", { setup });
-  await runtime!.removeContainer(pet);
+  await removeByName(runtime!, pet);
   await callControl(paths.socket, "/reload");
   expect(await exec(["/usr/local/bin/qa-restored"])).toBe("restored");
   expect(await exec(["sh", "-c", "ssh -V 2>&1"])).toContain("OpenSSH");
   expect(await exec(["cat", "/home/agent/restoration-count"])).toBe("installed\n");
   expect(runtime!.environmentSetupResult(pet)?.status).toBe("complete");
   // Simulates replacing the root filesystem with a new image, retaining the persistent home.
-  await runtime!.removeContainer(pet);
+  await removeByName(runtime!, pet);
   await callControl(paths.socket, "/reload");
   expect(await exec(["/usr/local/bin/qa-restored"])).toBe("restored");
   expect(await exec(["cat", "/home/agent/restoration-count"])).toBe("installed\ninstalled\n");
@@ -297,7 +300,7 @@ test.skipIf(!enabled)("production host backup pauses/resumes a real VM and resto
   await exportHousehold({ paths, runtime: backupRuntime(paths), log: () => {} }, archive);
   expect((await runtime!.container(pet))!.state).toBe("running");
   await daemon!.stop(); daemon = undefined;
-  await runtime!.removeContainer(pet);
+  await removeByName(runtime!, pet);
   const restored = resolvePaths({ HOUSEHOLD_CONFIG_DIR: join(root, "restored-config"), HOUSEHOLD_STATE_DIR: join(root, "restored-state") });
   await importHousehold({ paths: restored, runtime: backupRuntime(restored), log: () => {} }, archive);
   const file = join(homesDirectory(restored), petVolume(house, "probe"), "memory", "portable");

@@ -20,11 +20,30 @@ export async function written(write: Promise<unknown>): Promise<string | undefin
     const answer = await write;
     // Saved; the reload is still going (a bot starting holds it): not a failure, but not done yet either.
     if (answer && typeof answer === "object" && "applying" in answer && answer.applying) return "Saved. Household is still applying it (a bot is starting): give it a minute.";
+    const view = (answer && typeof answer === "object" ? answer : {}) as WriteView;
+    // Behind a reload under way: the removal runs after it.
+    if (view.queued) return "Waiting for the reload under way: the removal runs right after it. Kept VMs, on the Workspaces page, shows how it goes.";
+    // Removed: what became of each VM and disk, said as it is when not both are gone.
+    const partial = (view.outcomes ?? []).filter((outcome) => outcome.vm !== "deleted" || outcome.disk !== "deleted");
+    if (partial.length) return `Removed from the config. ${partial.map(outcomeText).join(" ")}`;
+    if (view.deleting?.length) return `Removed. The VM of ${view.deleting.join(", ")} could not be deleted yet: Household tries again on each reload, and its log says why.`;
     return undefined;
   } catch (error) {
     if (error instanceof NotApplied) return error.message;
     throw error;
   }
+}
+
+/**
+ * One deletion's outcome in a sentence: what became of its VM and of its disk. It says what `outcomeLine`
+ * (app/deletions.ts) says for the CLI, in the admin's words: the web may import only types from the server.
+ */
+function outcomeText({ pet, vm, disk, note }: NonNullable<WriteView["outcomes"]>[number]): string {
+  const why = note ? ` (${note})` : "";
+  if (vm === "needs-owner") return `${pet}: its VM's deletion waits for your confirmation under Kept VMs${why}.`;
+  if (vm === "skipped") return `${pet}: its VM was not deleted${why}; nothing of it was removed.`;
+  if (vm === "pending" || vm === "failed") return `${pet}: its VM is not deleted yet${why}; Household tries again on each reload.`;
+  return `${pet}: ${vm === "deleted" ? "its VM was deleted" : "its VM was gone already"}, its Docker disk ${disk === "deleted" ? "deleted" : disk === "pending" ? "not yet" : `kept${why}`}.`;
 }
 
 /** Edit and Remove, at a row's end. */

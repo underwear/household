@@ -189,11 +189,11 @@ test("a bot configured by hand under a live sideworker's name is held back, with
     for (const name of ["memory_get", "cron_list"]) expect((await call(FIXTURE.worker, name, { key: "notes.private" }, "bot")).error?.code).toBe(unknownTool);
 
     // The owner closes the sideworker and its VM cannot be removed: its record stays, closing, and so the bot stays
-    // held back: the name has no token at all.
+    // held back: the name has no token at all. Its VM is stopped meanwhile, its deletion still asked.
     const remove = f.runtime.removeContainer.bind(f.runtime);
     f.runtime.removeContainer = async (name) => { if (name === WORKER_VM) throw new Error("the VM is busy"); return remove(name); };
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/sideworkers/${FIXTURE.worker}`).catch(() => undefined))?.status).not.toBe(200);
-    expect(f.runtime.containers.get(WORKER_VM)?.state).toBe("running");
+    expect(f.runtime.containers.get(WORKER_VM)?.state).toBe("stopped");
     expect(tokenOf(FIXTURE.worker)).toBeUndefined();
     expect(await relayList(f, old)).toEqual({ status: 403 });
     expect((await f.mcp(FIXTURE.worker, { method: "tools/list" }, FIXTURE.house, "bot")).result.tools).toEqual([]);
