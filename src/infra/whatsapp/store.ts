@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
 
 /** What a message is, as bots see it; `text` is its text or caption (empty for media without one). */
 export type WhatsAppKind = "text" | "image" | "video" | "audio" | "document" | "sticker" | "location" | "contact" | "poll" | "other";
@@ -231,7 +231,7 @@ export class WhatsAppStore {
   }
 
   chats(connection: string, input: { query?: string; limit: number; before?: number }): WhatsAppChatSummary[] {
-    const rows = this.db.query<{ jid: string; name: string | null; last: number | null; text: string | null; from_me: number | null; sender_name: string | null; sender: string | null; kind: WhatsAppKind | null; edited: number | null; deleted: number | null }, any[]>(`
+    const rows = this.db.query<{ jid: string; name: string | null; last: number | null; text: string | null; from_me: number | null; sender_name: string | null; sender: string | null; kind: WhatsAppKind | null; edited: number | null; deleted: number | null }, SQLQueryBindings[]>(`
       SELECT c.jid, ${NAME("c.jid", "c")} AS name, c.last,
         m.text, m.from_me, m.sender, m.kind, m.edited, m.deleted, ${NAME("m.sender", "m")} AS sender_name
       FROM whatsapp_chats c
@@ -270,23 +270,23 @@ export class WhatsAppStore {
   }
   /** A chat's messages before `before` (seconds), oldest first. */
   messages(connection: string, chat: string, input: { limit: number; before?: number; after?: number }): WhatsAppMessageView[] {
-    return this.db.query<MessageRow, any[]>(`${this.select("m.connection=? AND m.chat=? AND (? IS NULL OR m.at < ?) AND (? IS NULL OR m.at > ?)")} ORDER BY m.at DESC LIMIT ?`)
+    return this.db.query<MessageRow, SQLQueryBindings[]>(`${this.select("m.connection=? AND m.chat=? AND (? IS NULL OR m.at < ?) AND (? IS NULL OR m.at > ?)")} ORDER BY m.at DESC LIMIT ?`)
       .all(connection, chat, input.before ?? null, input.before ?? null, input.after ?? null, input.after ?? null, input.limit).reverse().map(r => this.view(r));
   }
   /** The newest messages of every chat, newest first. */
   recent(connection: string, input: { limit: number; before?: number; after?: number }): WhatsAppMessageView[] {
-    return this.db.query<MessageRow, any[]>(`${this.select("m.connection=? AND (? IS NULL OR m.at < ?) AND (? IS NULL OR m.at > ?)")} ORDER BY m.at DESC LIMIT ?`)
+    return this.db.query<MessageRow, SQLQueryBindings[]>(`${this.select("m.connection=? AND (? IS NULL OR m.at < ?) AND (? IS NULL OR m.at > ?)")} ORDER BY m.at DESC LIMIT ?`)
       .all(connection, input.before ?? null, input.before ?? null, input.after ?? null, input.after ?? null, input.limit).map(r => this.view(r));
   }
   search(connection: string, input: { query: string; chat?: string; limit: number }): WhatsAppMessageView[] {
     const match = searchTerms(input.query);
     if (!match) return [];
-    return this.db.query<MessageRow, any[]>(`${this.select("m.connection=? AND (? IS NULL OR m.chat=?) AND m.rowid IN (SELECT rowid FROM whatsapp_message_search WHERE whatsapp_message_search MATCH ?)")} ORDER BY m.at DESC LIMIT ?`)
+    return this.db.query<MessageRow, SQLQueryBindings[]>(`${this.select("m.connection=? AND (? IS NULL OR m.chat=?) AND m.rowid IN (SELECT rowid FROM whatsapp_message_search WHERE whatsapp_message_search MATCH ?)")} ORDER BY m.at DESC LIMIT ?`)
       .all(connection, input.chat ?? null, input.chat ?? null, match, input.limit).map(r => this.view(r));
   }
   /** One message, with what a reply, a reaction or a download needs: its sender's JID and, for media, the whole message. */
   message(connection: string, chat: string, id: string): (WhatsAppMessageView & { raw?: string; senderJid?: string }) | undefined {
-    const row = this.db.query<MessageRow, any[]>(`${this.select("m.connection=? AND m.chat=? AND m.id=?").replace("m.media,", "m.media, m.raw,")}`).get(connection, chat, id);
+    const row = this.db.query<MessageRow, SQLQueryBindings[]>(`${this.select("m.connection=? AND m.chat=? AND m.id=?").replace("m.media,", "m.media, m.raw,")}`).get(connection, chat, id);
     return row ? { ...this.view(row), ...(row.raw ? { raw: row.raw } : {}), ...(row.sender ? { senderJid: row.sender } : {}) } : undefined;
   }
   /** SQLite folds case for ASCII only; names are matched here, in any script. */

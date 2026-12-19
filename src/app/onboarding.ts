@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { Contact, FoundGroup } from "../channel-adapters/telegram/first-contact";
 import { HouseholdError } from "../core/errors";
+import type { Contact, FoundGroup } from "../core/onboarding";
 import { NotFoundError } from "../infra/config-store";
 import type { DeviceLogin } from "./codex-login";
 

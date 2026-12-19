@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
-import { watchSetup, type Contact, type FoundGroup } from "../../src/channel-adapters/telegram";
+import { watchSetup } from "../../src/channel-adapters/telegram";
+import type { Contact, FoundGroup } from "../../src/core/onboarding";
 
 /**
  * A Bot API over a fixed list of updates (offset n: those from n on), and a group whose settings the test changes:

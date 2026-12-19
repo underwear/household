@@ -9,19 +9,10 @@
       "src/agent-adapters/codex-app-server/translate.ts": 5,
       "src/app/google-connectors.ts": 2,
       "src/app/mail-connectors.ts": 2,
-      "src/app/scouts.ts": 1,
-      "src/app/slack-connectors.ts": 1,
-      "src/app/whatsapp-connectors.ts": 1,
-      "src/channel-adapters/slack/bot.ts": 1,
       "src/infra/google/operations.ts": 7,
-      "src/infra/inbox-pollers/watchers.ts": 3,
       "src/infra/mail/client.ts": 1,
-      "src/infra/memory-store.ts": 1,
-      "src/infra/microsandbox-runtime.ts": 1,
       "src/infra/microsoft/operations.ts": 9,
-      "src/infra/whatsapp/client.ts": 23,
-      "src/infra/whatsapp/operations.ts": 1,
-      "src/infra/whatsapp/store.ts": 5
+      "src/infra/whatsapp/client.ts": 23
     },
     "lint/inline-disable": {
       "web/app.tsx": 1,

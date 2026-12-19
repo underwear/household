@@ -104,3 +104,57 @@ test("pasted callback is session and house bound, never fetched, and cannot be r
   await expect(post("home", "complete", { url })).rejects.toThrow();
   expect(await route(new Request("https://household.example.com/api/connectors/slack/callback"))).toBeUndefined();
 });
+
+test("an OAuth callback whose Slack answers are of another shape fails the connection plainly and saves nothing", async () => {
+  const user = { id: "U123", token_type: "user", access_token: "oauth-access", refresh_token: "oauth-refresh", expires_in: 3600 };
+  const good = { signin: { ok: true, team: { id: "T123" }, authed_user: user }, identity: { ok: true, team_id: "T123", user_id: "U123", team: "Team", user: "Igor" } };
+  let answers: { signin: object; identity: object } = good;
+  const c = new SlackConnectors(new SqliteStore(":memory:"), async (url) => {
+    if (String(url).endsWith("oauth.v2.access")) return Response.json(answers.signin);
+    if (new URL(url).pathname.endsWith("auth.test")) return Response.json(answers.identity, { headers: { "x-oauth-scopes": SLACK_READ_SCOPES.join(",") } });
+    return Response.json({ ok: true });
+  }, "123.456", () => 1000);
+  const house: House = { name: "home", pets: [{ name: "alice" }], channels: [], people: { owners: [] }, network: { kind: "allowlist", allow: [] } };
+  c.setHouses([house]);
+  const finish = () => {
+    const start = new URL(c.begin("home", { pets: ["alice"] }, "http://localhost:8780", "session").url);
+    return c.finish(new URL(`${SLACK_REDIRECT}?state=${start.searchParams.get("state")}&code=secret-code`), "session");
+  };
+  for (const signin of [{ ok: true, team: "T123", authed_user: user }, { ok: true, team: { id: "T123" }, authed_user: { ...user, access_token: 42 } }, { ok: true, team: { id: "T123" }, authed_user: { ...user, refresh_token: 42 } }]) {
+    answers = { ...good, signin };
+    await expect(finish()).rejects.toThrow("Slack connection failed");
+  }
+  answers = { ...good, identity: { ok: true, team_id: "T123", user_id: 123 } };
+  await expect(finish()).rejects.toThrow("Slack connection failed");
+  expect(c.list("home").connections).toEqual([]);
+  // A sign-in without the user's token keeps its own message; a well-formed one connects.
+  answers = { ...good, signin: { ok: true, team: { id: "T123" }, authed_user: { id: "U123" } } };
+  await expect(finish()).rejects.toThrow("Slack did not grant user access");
+  // A lifetime of another shape keeps its own message, as before.
+  answers = { ...good, signin: { ...good.signin, authed_user: { ...user, expires_in: "3600" } } };
+  await expect(finish()).rejects.toThrow("Invalid Slack token lifetime");
+  answers = good;
+  expect(await finish()).toBe("home");
+  expect(c.list("home").connections).toHaveLength(1);
+});
+
+test("an OAuth sign-in without a refresh token (null or left out, and no lifetime) connects as a login that does not rotate", async () => {
+  const s = setup();
+  const user = { id: "U123", token_type: "user", access_token: "oauth-access" };
+  for (const authed_user of [{ ...user, refresh_token: null, expires_in: null }, { ...user, refresh_token: null }, user]) {
+    const c = new SlackConnectors(new SqliteStore(":memory:"), async (url) => {
+      if (String(url).endsWith("oauth.v2.access")) return Response.json({ ok: true, team: { id: "T123" }, authed_user });
+      if (new URL(url).pathname.endsWith("auth.test")) return Response.json({ ok: true, team_id: "T123", user_id: "U123" }, { headers: { "x-oauth-scopes": SLACK_READ_SCOPES.join(",") } });
+      return Response.json({ ok: true });
+    }, "123.456", () => 1000);
+    c.setHouses([s.house]);
+    const start = new URL(c.begin("home", { pets: ["alice"] }, "http://localhost:8780", "session").url);
+    if ("expires_in" in authed_user) {
+      // A null lifetime was refused before R1 too, with the same message.
+      await expect(c.finish(new URL(`${SLACK_REDIRECT}?state=${start.searchParams.get("state")}&code=secret-code`), "session")).rejects.toThrow("Invalid Slack token lifetime");
+      continue;
+    }
+    expect(await c.finish(new URL(`${SLACK_REDIRECT}?state=${start.searchParams.get("state")}&code=secret-code`), "session")).toBe("home");
+    expect(c.list("home").connections).toHaveLength(1);
+  }
+});

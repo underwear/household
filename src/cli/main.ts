@@ -3,7 +3,7 @@ import { normalizeCliArgs, normalizeCommand } from "./terminology";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, keyKind, knownAgents, placePets } from "../app/agents";
+import { DEFAULT_AGENT, hostLoginRefresher, keyKind, knownAgents, placePets, type LoginRefresher } from "../app/agents";
 import { configCheck, knownChannelKinds } from "../app/kinds";
 import { channelChecks, checkFields } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
@@ -127,7 +127,7 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
   if (open && !(await openInBrowser(link.url))) console.log("could not open a browser: open the link yourself");
 }
 
-async function startOnboarding(paths: Paths, config: ConfigStore): Promise<void> {
+async function startOnboarding(paths: Paths, config: ConfigStore, refresher: LoginRefresher): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
   const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API;
   await onboard({
@@ -145,7 +145,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore): Promise<void>
     },
     watch: (token, options) => watchSetup(token, { ...options, apiBase: telegramApi }),
     checkGroup: (token, chat) => checkGroup(token, chat, telegramApi),
-    codexLogin: (name) => connectCodex(paths, config, name, console.log),
+    codexLogin: (name) => connectCodex(paths, config, name, console.log, refresher),
     claudeSignin: (name, terminal) => signInClaude(terminal, paths, name),
     claudeHere: async () => Bun.which("claude") !== null,
     async claudeSetupToken() {
@@ -352,11 +352,13 @@ async function main(argv: string[]): Promise<void> {
   const { positionals, values } = parsed;
   const paths = resolvePaths();
   const config = new ConfigStore(paths.configFile, configCheck(knownAgents()));
+  // This process's one refresher of the harness logins Household keeps (a Codex sign-in renews an expired one).
+  const refresher = hostLoginRefresher();
   const [givenCommand, ...givenArgs] = positionals;
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
   if (command === "start" && args.length === 0) return runDaemon(paths);
-  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config);
+  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, refresher);
   if (command === "update" && args.length <= 1) { await update({ tag: args[0] }); return; }
   if (command === "status" && args.length === 0) return status(paths);
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
@@ -376,7 +378,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "key" && args[0] === "codex" && args.length === 2) {
     if (values.local) throw new HouseholdError("Household no longer copies this machine's Codex login: `house key codex <name>` signs it in on its own");
-    await connectCodex(paths, config, args[1]!, console.log, values.note);
+    await connectCodex(paths, config, args[1]!, console.log, refresher, values.note);
     return notifyDaemon(paths);
   }
   // The daemon boots the sign-in VM and saves the key; it reloads by itself.

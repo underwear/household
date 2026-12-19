@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { lstat, mkdtemp, readFile, readlink, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { codexAuthEnvironment, readLocalCodexAuth, refreshLocalCodexAuth, runCodexAuthServer, startCodexRefresh } from "../../src/agent-adapters/codex-app-server/host-auth";
+import { codexAuthEnvironment, CodexRefresher, readLocalCodexAuth, runCodexAuthServer, startCodexRefresh } from "../../src/agent-adapters/codex-app-server/host-auth";
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -55,8 +55,9 @@ test("refresh shares one managed credential file, coalesces concurrent callers, 
     await held;
     await writeFile(join(tempHome, "auth.json"), JSON.stringify(auth(jwt(3000))));
   };
-  const a = refreshLocalCodexAuth(dir, run);
-  const b = refreshLocalCodexAuth(dir, run);
+  const refresher = new CodexRefresher(run);
+  const a = refresher.refresh(dir);
+  const b = refresher.refresh(dir);
   await Bun.sleep(20);
   release();
   await Promise.all([a, b]);
@@ -68,10 +69,10 @@ test("refresh shares one managed credential file, coalesces concurrent callers, 
 test("an app-server atomic auth replacement updates managed store without keeping a credential copy", async () => {
   const dir = await home();
   await writeFile(join(dir, "auth.json"), JSON.stringify(auth()));
-  await refreshLocalCodexAuth(dir, async (tempHome) => {
+  await new CodexRefresher(async (tempHome) => {
     await unlink(join(tempHome, "auth.json"));
     await writeFile(join(tempHome, "auth.json"), JSON.stringify(auth(jwt(3000))));
-  });
+  }).refresh(dir);
   expect((await readLocalCodexAuth(undefined, { home: dir, now: 1000 })).accessToken).toBe(jwt(3000));
   expect((await lstat(join(dir, "auth.json"))).mode & 0o777).toBe(0o600);
 });
@@ -79,11 +80,11 @@ test("an app-server atomic auth replacement updates managed store without keepin
 test("concurrent external account changes are never overwritten by an isolated atomic refresh", async () => {
   const dir = await home();
   await writeFile(join(dir, "auth.json"), JSON.stringify(auth()));
-  await expect(refreshLocalCodexAuth(dir, async (tempHome) => {
+  await expect(new CodexRefresher(async (tempHome) => {
     await unlink(join(tempHome, "auth.json"));
     await writeFile(join(tempHome, "auth.json"), JSON.stringify(auth(jwt(3000))));
     await writeFile(join(dir, "auth.json"), JSON.stringify(auth(jwt(4000, "different-account"), "different-account")));
-  })).rejects.toThrow("authentication is unavailable or invalid");
+  }).refresh(dir)).rejects.toThrow("authentication is unavailable or invalid");
   expect(JSON.parse(await readFile(join(dir, "auth.json"), "utf8")).tokens.account_id).toBe("different-account");
 });
 

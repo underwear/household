@@ -1,5 +1,5 @@
 import { SlackReadError, slackRead, slackWrite, type SlackFetch } from "./client";
-import { inboxFileName, type FileRef } from "../../core/attachment";
+import { inboxFileName } from "../../core/attachment";
 
 export const SLACK_FILE_MAX_BYTES = 50 * 1024 * 1024;
 const authenticatedHosts = new Set(["files.slack.com", "files-origin.slack.com"]);
@@ -60,7 +60,7 @@ export async function slackDownload(fetcher: SlackFetch, token: string, file: st
     }
     const bytes = await fileBytes(response, signal);
     const contentType = typeof data.file?.mimetype === "string" ? data.file.mimetype : response.headers.get("content-type") ?? "application/octet-stream";
-    const filename = inboxFileName(file, { kind: "document", file: file as FileRef, name: typeof data.file?.name === "string" ? data.file.name : file, mime: contentType });
+    const filename = inboxFileName(file, { kind: "document", name: typeof data.file?.name === "string" ? data.file.name : file, mime: contentType });
     return { bytes, filename, contentType };
   }
 }

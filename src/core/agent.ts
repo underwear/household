@@ -48,6 +48,30 @@ export interface AllowanceReader {
 }
 
 /**
+ * A key value that names an account Household signed in to, instead of holding a credential: `prefix`, then the
+ * account. Household keeps that account's tokens itself and gives the gateway the current one; the value never
+ * reaches a bot.
+ */
+export interface SubscriptionMarker {
+  readonly prefix: string;
+  /** The account `value` names; undefined when it is no such marker or its account is malformed. */
+  account(value: string): string | undefined;
+  /** What people call such a key, in messages. */
+  readonly label: string;
+  /**
+   * A bot on such a key while Household holds no token for it (being renewed, or ended): `empty` places it with an
+   * empty credential, which the provider refuses until a token comes; `refuse` fails the reload instead.
+   */
+  readonly withoutToken: "empty" | "refuse";
+}
+
+/** `agent`'s own marker when `value` is one of its markers; undefined for any other value. */
+export function subscriptionMarker(agent: Pick<AgentAdapter, "subscription">, value: string): SubscriptionMarker | undefined {
+  const marker = agent.subscription;
+  return marker && value.startsWith(marker.prefix) ? marker : undefined;
+}
+
+/**
  * The contract for one kind of agent: what Household needs to build, start, watch and talk to a pet.
  * It is not IO-free domain logic — it names an image dir and talks to the container through `Exec` — but it
  * knows nothing of Docker or the daemon. Core owns the shape; each adapter (src/agent-adapters/<name>/) fills it in,
@@ -114,6 +138,8 @@ export interface AgentAdapter {
   readonly settings?: readonly AgentSetting[];
   /** How its provider reports a subscription's allowance; absent: it cannot be metered (nothing is refused). */
   readonly allowance?: AllowanceReader;
+  /** The marker of the sign-ins Household holds for its keys; absent: its keys are all credentials. */
+  readonly subscription?: SubscriptionMarker;
   /** The providers whose keys it runs on (a pet of it runs on one key of one of them). */
   readonly providers: readonly Provider[];
   /**

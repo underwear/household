@@ -19,12 +19,16 @@ export const WHATSAPP_OPERATIONS = {
 } satisfies Record<string, Operation>;
 export type WhatsAppOperation = keyof typeof WHATSAPP_OPERATIONS;
 
-export function whatsappOperation(operation: string, input: unknown): { name: WhatsAppOperation; spec: Operation; params: any } {
+/** An operation with its parameters as its schema parsed them: telling `name` tells the type of `params`. */
+export type WhatsAppCall = { [K in WhatsAppOperation]: { name: K; spec: Operation; params: z.infer<(typeof WHATSAPP_OPERATIONS)[K]["schema"]> } }[WhatsAppOperation];
+
+export function whatsappOperation(operation: string, input: unknown): WhatsAppCall {
   if (!Object.hasOwn(WHATSAPP_OPERATIONS, operation)) throw new HouseholdError("Unknown WhatsApp operation; call household_connectors_whatsapp_operations");
   const spec: Operation = WHATSAPP_OPERATIONS[operation as WhatsAppOperation];
   const parsed = spec.schema.safeParse(input);
   if (!parsed.success) throw new HouseholdError(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
-  return { name: operation as WhatsAppOperation, spec, params: parsed.data };
+  // The schema of `operation` parsed `params`, so they are of its type.
+  return { name: operation, spec, params: parsed.data } as WhatsAppCall;
 }
 export function whatsappCatalog(writable: boolean) {
   return Object.entries(WHATSAPP_OPERATIONS).filter(([, op]: [string, Operation]) => !op.write || writable).map(([name, op]) => ({ name, description: op.description, write: "write" in op, parameters: z.toJSONSchema(op.schema) }));

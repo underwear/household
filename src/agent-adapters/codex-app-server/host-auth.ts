@@ -46,17 +46,27 @@ export function codexAuthEnvironment(home: string, source: NodeJS.ProcessEnv = p
   return env;
 }
 
-const refreshing = new Map<string, Promise<void>>();
+/**
+ * Refreshes managed auth stores, one refresh of a store at a time: asked again while one runs (by the same path or
+ * another link to the same auth.json), it joins that one. Everything in a process that refreshes the same stores
+ * shares one, so two refreshes of a store never overlap (each rotates its refresh token). Another process's
+ * refresher is not seen: refreshes from two processes can still overlap.
+ */
+export class CodexRefresher {
+  private readonly running = new Map<string, Promise<void>>();
 
-/** Refresh only the managed auth store. Never creates a thread, starts a turn, or authorizes a server request. */
-export async function refreshLocalCodexAuth(home: string, run = runCodexAuthServer): Promise<void> {
-  let source: string;
-  try { source = await realpath(join(home, "auth.json")); } catch { throw invalid(); }
-  const existing = refreshing.get(source);
-  if (existing) return existing;
-  const work = refreshFile(source, run);
-  refreshing.set(source, work);
-  try { await work; } finally { if (refreshing.get(source) === work) refreshing.delete(source); }
+  constructor(private readonly run: (home: string, cwd: string) => Promise<void> = runCodexAuthServer) {}
+
+  /** Refresh only the managed auth store. Never creates a thread, starts a turn, or authorizes a server request. */
+  async refresh(home: string): Promise<void> {
+    let source: string;
+    try { source = await realpath(join(home, "auth.json")); } catch { throw invalid(); }
+    const existing = this.running.get(source);
+    if (existing) return existing;
+    const work = refreshFile(source, this.run);
+    this.running.set(source, work);
+    try { await work; } finally { if (this.running.get(source) === work) this.running.delete(source); }
+  }
 }
 
 async function refreshFile(source: string, run: (home: string, cwd: string) => Promise<void>): Promise<void> {
@@ -147,7 +157,8 @@ export interface CodexRefreshOptions {
 
 export interface CodexRefreshDependencies {
   read?: (accountId: string, home: string) => Promise<LocalCodexAuth>;
-  refresh?: (home: string) => Promise<void>;
+  /** Refreshes a store: a `CodexRefresher` shared with every other refresh of the same stores. */
+  refresh: (home: string) => Promise<void>;
   now?: () => number;
   /** Maximum time between managed-store checks. */
   intervalMs?: number;
@@ -155,7 +166,7 @@ export interface CodexRefreshDependencies {
 }
 
 /** Initial credentials are ready before resolving; stop prevents any subsequent publication. */
-export async function startCodexRefresh(options: CodexRefreshOptions, deps: CodexRefreshDependencies = {}): Promise<{ stop(): void }> {
+export async function startCodexRefresh(options: CodexRefreshOptions, deps: CodexRefreshDependencies): Promise<{ stop(): void }> {
   if (options.keys.length === 0) return { stop() {} };
   const keys = options.keys.map(({ name, value, home }) => {
     const accountId = parseSubscriptionMarker(value);
@@ -163,7 +174,7 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
     return { name, accountId, home };
   });
   const read = deps.read ?? ((accountId, home) => readLocalCodexAuth(accountId, { home }));
-  const refresh = deps.refresh ?? ((home) => refreshLocalCodexAuth(home));
+  const refresh = deps.refresh;
   const now = deps.now ?? Date.now;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;

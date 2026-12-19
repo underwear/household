@@ -314,7 +314,7 @@ export class WhatsAppConnectors {
         catch (error) { if (error instanceof HouseholdError) throw error; throw new HouseholdError("WhatsApp could not deliver this file; it may have expired on the sender's phone"); }
         if (bytes.length > FILE_MAX) throw new HouseholdError("This file is too large to save");
         this.allowed(caller, id);
-        const path = await this.files.save(caller, inboxFileName(`whatsapp-${m.id}`, { kind: "document", name: m.media?.fileName ?? m.kind, mime: m.media?.mimetype } as any), bytes);
+        const path = await this.files.save(caller, inboxFileName(`whatsapp-${m.id}`, { kind: "document", name: m.media?.fileName ?? m.kind, mime: m.media?.mimetype }), bytes);
         return result({ path, kind: m.kind, size: bytes.length, ...(m.media?.mimetype ? { mimetype: m.media.mimetype } : {}) });
       }
     }
@@ -340,6 +340,7 @@ export class WhatsAppConnectors {
     let file: { bytes: Uint8Array; name: string; mimetype: string } | undefined;
     const snapshot = async () => {
       if (!this.files) throw new HouseholdError("File transfer is unavailable");
+      if (name !== "files.send") throw new HouseholdError("Only files.send sends a file"); // its only caller
       const bytes = await this.files.read(caller, params.path, FILE_MAX);
       const fileName = String(params.path).split(/[/\\]/).pop() || "file";
       file = { bytes, name: fileName, mimetype: Bun.file(fileName).type.split(";")[0] || "application/octet-stream" };

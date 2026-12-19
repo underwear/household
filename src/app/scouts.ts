@@ -221,7 +221,7 @@ export class Scouts {
    * A pet calls a scout by name. It runs on the scout's agent and resources (the house's where it sets none), as they
    * are now, and only once the owner presses Run; at once when the owner made it routine for that pet (`routine`).
    */
-  async spawn(c:PetIdentity,input:{cpus?:unknown;memoryMiB?:unknown;blueprint?:unknown;template?:unknown;scout?:unknown;capabilities?:unknown;task:unknown;secrets?:unknown;report?:unknown;place?:unknown;placement?:unknown},byOwner=false) {
+  async spawn(c:PetIdentity,input:{cpus?:unknown;memoryMiB?:unknown;blueprint?:unknown;template?:unknown;scout?:unknown;capabilities?:unknown;task?:unknown;secrets?:unknown;report?:unknown;place?:unknown;placement?:unknown},byOwner=false) {
     if (input.place !== undefined && typeof input.place !== "string") throw new HouseholdError("place must be a place.id from the header or places");
     if (input.placement !== undefined && input.placement !== "same" && input.placement !== "thread") throw new HouseholdError("placement must be same or thread");
     const destination = this.deps.place?.(c.house, c.pet, input.place as string | undefined);
@@ -334,7 +334,7 @@ export class Scouts {
    * scout, like the launch card) shows the text, and only Pass delivers it. The pet hears back only when it was dropped.
    * On a routine run it goes at once, and shows in the scout's thread.
    */
-  async send(c:PetIdentity,id:string,text:string) {
+  async send(c:PetIdentity,id:string,text:unknown) {
     const r=this.parent(c,id);if(terminal(r.status))throw new HouseholdError("Scout has ended");
     if(r.status==="waiting_approval")throw new HouseholdError(r.routine?"Scout has not started yet: wait until it runs":"Scout has not started yet: your human has not pressed Run");
     if(typeof text!=="string"||!text.trim()||text.length>16000)throw new HouseholdError("text must contain 1–16000 characters");
@@ -369,9 +369,9 @@ export class Scouts {
    * or Skip), each independent of the rest. The owner sees the files first, in the scout's thread; the pet learns of
    * a file only when it is sent, under a neutral name, or that one (by its handle) was not.
    */
-  async parentSend(c:PetIdentity,text:string,files?:string[]) {
+  async parentSend(c:PetIdentity,text:unknown,files?:unknown) {
     const r=this.self(c);if(typeof text!=="string"||text.length>16000)throw new HouseholdError("text must be at most 16000 characters");
-    if(files!==undefined&&(!Array.isArray(files)||files.length>16||files.some(f=>typeof f!=="string")))throw new HouseholdError("files must be at most 16 paths under /work/out");
+    if(files!==undefined&&(!Array.isArray(files)||files.length>16||!files.every((f):f is string=>typeof f==="string")))throw new HouseholdError("files must be at most 16 paths under /work/out");
     if((this.pending.get(r.id)??0)>=8)throw new HouseholdError("Too many pending owner decisions");
     // What its pet may get is what its human reads: characters no one sees are removed, and the card says so.
     const clean=withoutHidden(text),safe=this.redact(r.house,r.id,clean.text),masked=safe!==clean.text;
@@ -441,7 +441,7 @@ export class Scouts {
   }
   recordReply(c:PetIdentity,text:string) {const r=this.run(c.house,c.pet);if(!r)return;r.reportText=this.redact(c.house,c.pet,text);this.save();}
   refuseSecret(c:PetIdentity,id:string,key:unknown){const r=this.parent(c,id),k=secretKey(key),q=r.secretRequests.find(q=>q.key===k&&q.status==="pending");if(!q)throw new HouseholdError("No pending request");q.status="refused";this.save();this.deps.send(r.house,r.id,`Household: secret ${k} refused by your calling pet.`);return {status:"refused"};}
-  async file(c:PetIdentity,id:string,name:string) {const r=this.require(c,id);if(typeof name!=="string"||name.length>1024)throw new HouseholdError("Invalid file name");const file=await this.deps.file?.(r,name);return file?{exists:true,file}:{exists:false};}
+  async file(c:PetIdentity,id:string,name:unknown) {const r=this.require(c,id);if(typeof name!=="string"||name.length>1024)throw new HouseholdError("Invalid file name");const file=await this.deps.file?.(r,name);return file?{exists:true,file}:{exists:false};}
   /**
    * The scout says it is done. Nothing ends on its word: its human gets a card in its thread, Close (Household stops
    * it) or Keep (it goes on, waiting for their messages). Its pet learns the outcome at once, without text. A routine
@@ -649,20 +649,22 @@ export class Scouts {
 function mergeFiles(a:ScoutFile[],b:ScoutFile[]){return [...new Map([...a,...b].map(f=>[f.id,f])).values()];}
 
 export function scoutTools(s:Scouts,enabled:(c:PetIdentity)=>boolean):McpTool<PetIdentity>[] {
-  const make=(name:string,description:string,properties:Record<string,unknown>,required:string[],call:(c:PetIdentity,a:any,signal?:AbortSignal)=>unknown,self=false):McpTool<PetIdentity>=>({name,description,inputSchema:{type:'object',additionalProperties:false,properties,required},available:c=>self?s.isScout(c):!s.isScout(c)&&enabled(c),call:async(c,a,signal)=>JSON.stringify(await call(c,a,signal))});
+  const make=(name:string,description:string,properties:Record<string,unknown>,required:string[],call:(c:PetIdentity,a:Record<string,unknown>,signal?:AbortSignal)=>unknown,self=false):McpTool<PetIdentity>=>({name,description,inputSchema:{type:'object',additionalProperties:false,properties,required},available:c=>self?s.isScout(c):!s.isScout(c)&&enabled(c),call:async(c,a,signal)=>JSON.stringify(await call(c,a,signal))});
   const str={type:'string'},id={id:str};
+  /** The run an argument names: one that is no string names none (as an unknown id). */
+  const runId=(a:Record<string,unknown>)=>{if(typeof a.id!=="string")throw new HouseholdError("Unknown scout run");return a.id;};
   return [
     make('scouts','List the scouts of your house (name, title, description, shared capabilities, network: open internet or only its hosts; routine: true when your human lets you run it without asking): pick the one whose description fits the task and call it with scout_spawn; when none fits, propose one with scout_draft. Read the household-scouts skill.',{},[],c=>s.catalog(c)),
     make('scouts_running','House-generated facts about active scout runs. No scout text.',{},[],c=>s.running(c)),
     make('scout_spawn','Call a scout by name (from the scouts tool) for one task. Your human approves every run (and sees the names of secrets you pass) before it starts, except on a scout routine for you when you pass no secrets and have no other run of it going: that one starts at once (routine: true in the result), and scout_send reaches it once it runs. secrets values never appear in chat; do not put secrets in task. report defaults owner. Use workspace_resources and choose cpus/memoryMiB within the shared available budget; omitted sizes use blueprint/workspace defaults.',{cpus:{type:'integer',minimum:1,maximum:1024},memoryMiB:{type:'integer',minimum:512,multipleOf:128},scout:str,task:str,place:{type:'string',description:'Parent place.id from the request header or places; defaults to the current request place.'},placement:{type:'string',enum:['same','thread'],description:'thread (default): a dedicated place in the selected channel; same: share the selected place.'},secrets:{type:'object',additionalProperties:{type:'string'}},report:{type:'string',enum:['pet','owner']}},['scout','task'],(c,a)=>s.spawn(c,a)),
     make('scouts_ended','Your scout runs that have ended and whose thread is still in the chat: id, scout, status, outcome. For scout_thread_delete.',{},[],c=>s.ended(c)),
-    make('scout_thread_delete','Request deletion of a dedicated thread of a scout you called, at any time, active or ended. No prior chat agreement is needed: this tool asks your human with Delete thread / Keep and waits. Approval stops any active VM and deletes its thread; refusal or timeout keeps both unchanged. Irreversible: all messages and files in the thread are removed. Channels without deletion support keep history and do not prompt. Use scout_cancel to stop only the VM without approval.',id,['id'],(c,a,signal)=>s.deleteThread(c,a.id,signal)),
-    make('scout_status','Get facts only: fixed status/outcome, steps, tool counts, domain counts (never names), secret requests and neutral file handles.',id,['id'],(c,a)=>s.status(c,a.id)),
-    make('scout_cancel','Stop any scout run in your own house immediately, at your discretion, without owner approval. Removes its VM but preserves its chat history. Thread deletion is a separate owner-approved request via scout_thread_delete.',id,['id'],(c,a)=>s.cancel(c,a.id)),
-    make('scout_send','Send a message to the scout you called. Your human reads every message first, on a card in your chat, and passes or drops it: it reaches the scout only on Pass. Returns at once (waiting_owner); you are told only if it was dropped. On a routine run it is delivered at once (sent: true), shown in the scout\'s thread.',{...id,text:str},['id','text'],(c,a)=>s.send(c,a.id,a.text)),
-    make('scout_file','Check a file name you chose; returns only exists and neutral handle.',{...id,name:str},['id','name'],(c,a)=>s.file(c,a.id,a.name)),
-    make('scout_secret','Answer a scout\'s pending secret request with a value you have, when its task needs it. Your human confirms before the value reaches the scout.',{...id,key:str,value:str},['id','key','value'],(c,a)=>s.giveSecret(c,a.id,a.key,a.value)),
-    make('scout_secret_refuse','Refuse a scout\'s pending secret request: the scout can do without it.',{...id,key:str},['id','key'],(c,a)=>s.refuseSecret(c,a.id,a.key)),
+    make('scout_thread_delete','Request deletion of a dedicated thread of a scout you called, at any time, active or ended. No prior chat agreement is needed: this tool asks your human with Delete thread / Keep and waits. Approval stops any active VM and deletes its thread; refusal or timeout keeps both unchanged. Irreversible: all messages and files in the thread are removed. Channels without deletion support keep history and do not prompt. Use scout_cancel to stop only the VM without approval.',id,['id'],(c,a,signal)=>s.deleteThread(c,runId(a),signal)),
+    make('scout_status','Get facts only: fixed status/outcome, steps, tool counts, domain counts (never names), secret requests and neutral file handles.',id,['id'],(c,a)=>s.status(c,runId(a))),
+    make('scout_cancel','Stop any scout run in your own house immediately, at your discretion, without owner approval. Removes its VM but preserves its chat history. Thread deletion is a separate owner-approved request via scout_thread_delete.',id,['id'],(c,a)=>s.cancel(c,runId(a))),
+    make('scout_send','Send a message to the scout you called. Your human reads every message first, on a card in your chat, and passes or drops it: it reaches the scout only on Pass. Returns at once (waiting_owner); you are told only if it was dropped. On a routine run it is delivered at once (sent: true), shown in the scout\'s thread.',{...id,text:str},['id','text'],(c,a)=>s.send(c,runId(a),a.text)),
+    make('scout_file','Check a file name you chose; returns only exists and neutral handle.',{...id,name:str},['id','name'],(c,a)=>s.file(c,runId(a),a.name)),
+    make('scout_secret','Answer a scout\'s pending secret request with a value you have, when its task needs it. Your human confirms before the value reaches the scout.',{...id,key:str,value:str},['id','key','value'],(c,a)=>s.giveSecret(c,runId(a),a.key,a.value)),
+    make('scout_secret_refuse','Refuse a scout\'s pending secret request: the scout can do without it.',{...id,key:str},['id','key'],(c,a)=>s.refuseSecret(c,runId(a),a.key)),
     make('parent_send','Send text and optional /work/out file paths to your calling pet, only after owner Pass. Call before scout_finish for a report to pet.',{text:str,files:{type:'array',items:str}},['text'],(c,a)=>s.parentSend(c,a.text,a.files),true),
     make('secret_ask','Ask your calling pet for one named secret, without commentary. It decides: gives it, refuses, or brings in your human. The only way to get a credential; never ask your human for one in chat.',{key:str},['key'],(c,a)=>s.askSecret(c,a.key),true),
     make('scout_finish','Tell your human you are done, with an outcome, once you have shown them your work. They get a card to close you (Close) or keep you (Keep); nothing ends until they press Close. On a routine run you are closed at once. The outcome reaches your calling pet at once, without text.',{outcome:{type:'string',enum:['success','failed','blocked']}},['outcome'],(c,a)=>s.finish(c,a.outcome),true),

@@ -23,10 +23,10 @@ test("a file's name in the inbox is Household's: the message id, the sender's la
   expect(inboxFileName("m12", file({ name: "x.not an extension" }))).toBe("m12-x.bin");
   expect(inboxFileName("m12", file({ name: `${"é".repeat(300)}.jpg` }))).toBe(`m12-${"é".repeat(60)}.jpg`);
   // No name: the kind, and the MIME type's extension.
-  expect(inboxFileName("m3", { kind: "photo", file: "p" as FileRef, mime: "image/jpeg" })).toBe("m3-photo.jpg");
-  expect(inboxFileName("m3", { kind: "video-note", file: "v" as FileRef, mime: "video/mp4" })).toBe("m3-video-note.mp4");
-  expect(inboxFileName("m3", { kind: "sticker", file: "s" as FileRef, mime: "application/x-tgsticker" })).toBe("m3-sticker.tgs");
-  expect(inboxFileName("../m3", { kind: "voice", file: "v" as FileRef })).toBe("m3-voice.bin");
+  expect(inboxFileName("m3", { kind: "photo", mime: "image/jpeg" })).toBe("m3-photo.jpg");
+  expect(inboxFileName("m3", { kind: "video-note", mime: "video/mp4" })).toBe("m3-video-note.mp4");
+  expect(inboxFileName("m3", { kind: "sticker", mime: "application/x-tgsticker" })).toBe("m3-sticker.tgs");
+  expect(inboxFileName("../m3", { kind: "voice" })).toBe("m3-voice.bin");
 });
 
 test("records and notices name a message's files before its text", () => {

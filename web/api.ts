@@ -121,6 +121,7 @@ export class SignedOut extends Error {}
 /** A write the daemon saved in household.yaml but could not apply (its log says why): done, with a warning. */
 export class NotApplied extends Error {}
 
+// Counted module state (repo-rules baseline), kept on purpose: one SPA per page, so one sign-out handler per page.
 let onSignedOut = () => {};
 
 /** Called whenever the API answers 401, so the app can show the sign-in screen. */

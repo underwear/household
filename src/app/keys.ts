@@ -1,5 +1,3 @@
-import { SUBSCRIPTION_PREFIX } from "../agent-adapters/codex-app-server/auth";
-import { SIGNIN_PREFIX } from "../agent-adapters/claude-code-tmux/signin";
 import { HouseholdError } from "../core/errors";
 import type { House, Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
@@ -8,7 +6,8 @@ import { sameEndpoint } from "../core/network-policy";
 import type { PetKeys } from "./gateway";
 import type { KeyView, SecretView, SigninView } from "./web-views";
 import { formatHosts, secretPlaceholder } from "../core/secrets";
-import { keyKind, type Agents, type PlacedPet } from "./agents";
+import { keyKind, subscriptionOf, type Agents, type PlacedPet } from "./agents";
+import { subscriptionMarker } from "../core/agent";
 import { keySecret, ownSecret } from "./gateway";
 import type { CredentialRule } from "../core/egress";
 
@@ -21,12 +20,14 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
   const secrets: Record<string, string> = {};
   const pets = placed.map(({ house, pet, agent, key, keyUse, secrets: placedSecrets = [] }) => {
     let value = keys.find((each) => each.name === key)?.value;
-    if (value?.startsWith(SIGNIN_PREFIX)) {
-      // A sign-in between tokens (renewing, or ended) still places its bots: they get Claude's 401 until it has one.
+    // A marker of the bot's harness is never a credential: its account's current token, which Household keeps, goes in its place.
+    const marker = value === undefined ? undefined : subscriptionMarker(agent, value);
+    if (marker?.withoutToken === "empty") {
+      // A sign-in between tokens (renewing, or ended) still places its bots: they get the provider's 401 until it has one.
       value = resolved.get(key) ?? "";
-    } else if (value?.startsWith(SUBSCRIPTION_PREFIX)) {
+    } else if (marker) {
       value = resolved.get(key);
-      if (!value) throw new HouseholdError(`key '${key}': ChatGPT subscription is not authenticated`);
+      if (!value) throw new HouseholdError(`key '${key}': ${marker.label} is not authenticated`);
     }
     if (value !== undefined) secrets[keySecret(key)] = value;
     const credentials: CredentialRule[] = keyUse.wire.map((wire) => {
@@ -64,7 +65,7 @@ export function keyViews(agents: Agents, household: Household, allowances?: (key
     allowOverage: key.allowOverage === true,
     allowance: allowances?.(key.name) ?? null,
     accountConnectors: keyUseOf(agents, key)?.accountConnectors === true,
-    signin: signinView(key.value.startsWith(SIGNIN_PREFIX) || key.value.startsWith(SUBSCRIPTION_PREFIX) ? signins?.(key.name) : undefined),
+    signin: signinView(subscriptionOf(agents, key) ? signins?.(key.name) : undefined),
   }));
 }
 
