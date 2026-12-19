@@ -772,7 +772,7 @@ export async function startDaemon(deps: DaemonDeps) {
     log: text => events.info(text),
     botErrors: botError,
   });
-  const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text))throw new Error("The scout's thread is not available yet");});
+  const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text))throw new Error("The scout's thread is not available yet");},text=>events.info(text));
   chat.setSecretRequests({handle:async input=>await scoutSecretRequests.handle(input)||await secretRequests.handle(input)});
   const previewGateway = new PreviewGateway();
   const previews = new Previews({
