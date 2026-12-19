@@ -1,6 +1,8 @@
 import { z } from "zod";
 import type { House } from "./household";
 import { houseFeatures } from "./house-features";
+import type { CredentialView } from "./credentials";
+import { HouseholdError } from "./errors";
 
 /** Poller credentials belong to the host config, never to a pet's environment. */
 const endpoint = z.string().trim().max(2048).refine(value => {
@@ -16,14 +18,16 @@ const mail = {
   security: z.enum(["tls", "starttls"]).optional(),
   tlsCertificate: z.string().trim().max(32768).regex(/^(?:-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+\s+-----END CERTIFICATE-----\s*)+$/, "Use PEM certificates only, never a private key").optional(),
 };
+/** A source's URL (bots never get it, nor anything made of it) and the headers its requests carry. */
+const url = { url: endpoint, headers: headers.default({}) };
 export const pollSourceSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("telegram-bot"), token: z.string().trim().max(256).regex(/^[1-9][0-9]*:[A-Za-z0-9_-]{20,}$/) }),
-  z.strictObject({ kind: z.literal("rss"), url: endpoint, headers: headers.default({}) }),
-  z.strictObject({ kind: z.literal("health"), url: endpoint, headers: headers.default({}), timeoutMs: z.number().int().min(100).max(60000).default(10000), failures: z.number().int().min(1).max(10).default(3), expectedStatus: z.number().int().min(200).max(599).default(200) }),
-  z.strictObject({ kind: z.literal("json-watch"), url: endpoint, headers: headers.default({}), pointers: z.array(z.string().max(512).regex(/^(?:\/(?:[^~]|~[01])*)*$/)).max(30).refine(v => new Set(v).size === v.length).default([]) }),
-  z.strictObject({ kind: z.literal("http"), url: endpoint, headers: headers.default({}) }),
-  z.strictObject({ kind: z.literal("grafana"), url: endpoint, headers: headers.default({}) }),
-  z.strictObject({ kind: z.literal("datadog"), url: endpoint, headers: headers.default({}), monitor: z.string().regex(/^[0-9]+$/) }),
+  z.strictObject({ kind: z.literal("rss"), ...url }),
+  z.strictObject({ kind: z.literal("health"), ...url, timeoutMs: z.number().int().min(100).max(60000).default(10000), failures: z.number().int().min(1).max(10).default(3), expectedStatus: z.number().int().min(200).max(599).default(200) }),
+  z.strictObject({ kind: z.literal("json-watch"), ...url, pointers: z.array(z.string().max(512).regex(/^(?:\/(?:[^~]|~[01])*)*$/)).max(30).refine(v => new Set(v).size === v.length).default([]) }),
+  z.strictObject({ kind: z.literal("http"), ...url }),
+  z.strictObject({ kind: z.literal("grafana"), ...url }),
+  z.strictObject({ kind: z.literal("datadog"), ...url, monitor: z.string().regex(/^[0-9]+$/) }),
   z.strictObject({ kind: z.literal("imap"), ...mail, mailbox: z.string().min(1).max(200).refine(v => !/[\r\n\0]/.test(v)).default("INBOX") }),
   z.strictObject({ kind: z.literal("pop3"), ...mail }),
 ]);
@@ -82,9 +86,84 @@ export interface InboxState {
   incident?: string;
   notifications?: InboxState["pending"];
 }
+/**
+ * An inbox as the API shows it. Its credentials are write-only: in `inbox` they are empty (a bot token, a password,
+ * every header's value) and its URL is cut to what is safe to show (`inboxUrlView`); `credentials` describes the ones set, by where they are (`token`, `password`,
+ * `header <name>`); and a form that leaves one empty keeps it (`keepInboxCredentials`).
+ */
 export interface InboxView {
   inbox: HouseInbox;
+  /** What it watches, safe to show (`inboxTarget` of the saved source: a Telegram bot by its id too). */
+  target: string | null;
+  /** Its URL had parts that may be credentials (a token-like path segment, a query), shown as `…` (`inboxUrlView`). */
+  urlHidden: boolean;
+  credentials: Record<string, CredentialView>;
   status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean };
+}
+
+/**
+ * A source's credentials, each by where it is (`token`, `password`, `header <name>`), and whether it is a bot's token
+ * (high-entropy, of a known shape) rather than a password or a header's value, which may be anything (Basic credentials).
+ */
+export function sourceCredentials(source: PollSource): { at: string; value: string; token: boolean }[] {
+  if ("token" in source) return [{ at: "token", value: source.token, token: true }];
+  if ("password" in source) return [{ at: "password", value: source.password, token: false }];
+  return Object.entries(source.headers).filter(([, value]) => value !== "").map(([name, value]) => ({ at: `header ${name}`, value, token: false }));
+}
+
+/** A source with its credentials emptied (the bot token, the password, each header's value; the header names stay). */
+export function withoutCredentials(source: PollSource): PollSource {
+  if ("token" in source) return { ...source, token: "" };
+  if ("password" in source) return { ...source, password: "" };
+  return { ...source, url: inboxUrlView(source.url).url, headers: Object.fromEntries(Object.keys(source.headers).map(name => [name, ""])) };
+}
+
+/** What an inbox edit that points a kept password elsewhere is refused with. */
+export const INBOX_PASSWORD_MOVED = "Enter the password again: a kept password needs the same server, port, username and TLS settings";
+
+const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const originOf = (url: unknown) => { try { return new URL(String(url).trim()).origin; } catch { return undefined; } };
+
+/**
+ * An inbox as a form sends it (unchecked JSON), with each credential it left empty taken from the saved source
+ * `saved`, so a form never needs the value back. Only to where the saved one went: a password stays only for the
+ * same server, port, username and TLS settings (mode, trusted certificate), a header's value only for the same origin (else it is asked for again, so a
+ * changed address cannot carry it off); a bot token goes only to its messenger. Another kind of source keeps nothing.
+ */
+export function keepInboxCredentials(raw: unknown, saved: PollSource | undefined): unknown {
+  if (!saved || !record(raw) || !record(raw.source) || raw.source.kind !== saved.kind) return raw;
+  const source: Record<string, unknown> = { ...raw.source };
+  const blank = (value: unknown) => value === undefined || value === "";
+  if ("token" in saved) {
+    if (blank(source.token)) source.token = saved.token;
+  } else if ("password" in saved) {
+    if (blank(source.password)) {
+      // Trusted as it was too: another security mode or certificate of one's own could hand it to a lookalike server.
+      const certificate = (value: unknown) => typeof value === "string" ? value.trim() : "";
+      if (String(source.host ?? "").trim() !== saved.host || source.port !== saved.port || source.username !== saved.username
+        || (source.security ?? "tls") !== (saved.security ?? "tls") || certificate(source.tlsCertificate) !== certificate(saved.tlsCertificate)) {
+        throw new HouseholdError(INBOX_PASSWORD_MOVED);
+      }
+      source.password = saved.password;
+    }
+  } else {
+    // Its URL as shown (hidden parts as `…`): the saved one, only exactly so; changed, the hidden parts are asked again.
+    if (typeof source.url === "string" && source.url.includes("…")) {
+      if (source.url.trim() !== inboxUrlView(saved.url).url) throw new HouseholdError(INBOX_URL_MOVED);
+      source.url = saved.url;
+    }
+  }
+  if (!("token" in saved) && !("password" in saved) && record(source.headers)) {
+    const headers: Record<string, unknown> = { ...source.headers };
+    for (const [name, value] of Object.entries(headers)) {
+      const old = Object.entries(saved.headers).find(([each]) => each.toLowerCase() === name.trim().toLowerCase())?.[1];
+      if (!blank(value) || !old) continue;
+      if (originOf(source.url) !== originOf(saved.url)) throw new HouseholdError(`Enter the value of header ${name} again: a kept value needs the same server`);
+      headers[name] = old;
+    }
+    source.headers = headers;
+  }
+  return { ...raw, source };
 }
 
 /** A fixed, credential-free poller diagnostic safe to show in the owner UI. */
@@ -127,53 +206,161 @@ export function inboxStillFor(house: Pick<House, "inboxes" | "features">, pet: s
 }
 
 /**
- * A path segment that may be a secret rather than a name: a Telegram bot token (`bot123:AAH…`), a UUID, or a long
- * token-like run (webhook and push tokens, ping ids). Shown as `…`.
+ * A path segment shaped like a token: a Telegram bot token (`bot123:AAH…`), a UUID, or a long token-like run (webhook
+ * and push tokens, ping ids).
  */
-const secretSegment = (segment: string) => {
+const tokenSegment = (segment: string) => {
   const text = (() => { try { return decodeURIComponent(segment); } catch { return segment; } })();
   return text.includes(":") || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text) || /[A-Za-z0-9_-]{20,}/.test(text);
 };
 
-/** A URL's host and path with secret-looking segments masked, and whether any was. */
-function safePath(text: string): { url: URL; path: string; masked: boolean } | undefined {
-  try {
-    const url = new URL(text);
-    let masked = false;
-    const path = url.pathname === "/" ? "" : url.pathname.split("/").map(segment => segment && secretSegment(segment) ? (masked = true, "…") : segment).join("/");
-    return { url, path, masked };
-  } catch { return undefined; }
+/**
+ * An inbox's URL as its owner's admin shows it: its scheme and host, everything after the host as `…` (each path
+ * segment, each query value; its names stay), never its user, password or fragment. `target`: its host and path so (what
+ * the owner's list names it by). `hidden`: anything was. An edit that gives it back exactly as shown keeps the hidden
+ * parts (`keepInboxCredentials`). Bots get none of it.
+ */
+export function inboxUrlView(text: string): { url: string; target: string; hidden: boolean } {
+  let url: URL;
+  try { url = new URL(text); } catch { return { url: "", target: "", hidden: true }; }
+  const segments = url.pathname.split("/").slice(1);
+  const path = segments.every((segment) => segment === "") ? url.pathname : `/${segments.map((segment) => (segment ? "…" : segment)).join("/")}`;
+  const query = url.search ? `?${url.search.slice(1).split("&").map((pair) => { const at = pair.indexOf("="); return at < 0 ? "…" : `${pair.slice(0, at)}=…`; }).join("&")}` : "";
+  const hidden = path !== url.pathname || !!url.search || !!url.hash || !!url.username || !!url.password;
+  return { url: `${url.protocol}//${url.host}${path}${query}`, target: `${url.host}${path === "/" ? "" : path}`, hidden };
 }
 
 /**
- * What an inbox watches, safe to show anywhere (a list, a channel post, a bot's event): a URL's host and path, with
- * any segment that looks like a token masked, never its query, fragment or credentials; a mailbox's user on its host;
- * a Telegram bot by its id (the part of its token before the colon). Undefined when the source says nothing usable.
+ * What may follow a URL or path unit for it to be the unit: anything but what continues a word (`.` only before a
+ * word character) or a path (`/` before a path character), so a trailing `.`, `)`, `,`, `]` or `/` ends it, and
+ * `site.com/blog` never eats `site.com/blog/my-post` (a page the source publishes under it), `/feed` never `/feedback`.
+ * An API base (its source requests under it, `…/api/v2/alerts`) also ends before a path (`AFTER_BASE`).
+ */
+const AFTER_URL = String.raw`(?![\w%~+-]|\.\w|/[\w%~+.-])`;
+const AFTER_PATH = AFTER_URL;
+const AFTER_BASE = String.raw`(?![\w%~+-]|\.\w)`;
+/**
+ * What a query pair must stand between: a standalone mention, or what is left of its own URL once a part before it
+ * was masked (`]`), never another path's query (`/list?page=1`); and its end (a sentence's too: `?key=v.`).
+ */
+const BEFORE_QUERY = String.raw`(?<=^|[\s"'<>(,&\]])`;
+const AFTER_QUERY = String.raw`(?=$|[&#\s"'<>),.;!])`;
+
+/**
+ * A unit as text may carry it: as is, percent-encoded (`encodeURIComponent`), with only its slashes encoded
+ * (`feeds%2Fsecret`, as a query value carries a path) and JSON-escaped (`\/`).
+ */
+const encodings = (unit: string) => [...new Set([unit, encodeURIComponent(unit), unit.replace(/\//g, "%2F"), unit.replace(/\//g, "%2f"), unit.replace(/\//g, "\\/")])];
+
+/**
+ * What a source's answer may echo of its own URL (a title quoting its address, an error, an item's link), masked once
+ * as it comes in. `values`: masked wherever they appear, at any length: its user and password (`user:pass@`), its
+ * fragment, its token-shaped path segments and query values. `bounded`: masked only as units with their delimiters, in every encoding
+ * (`encodings`), so a short one never eats ordinary text: the whole URL (as entered, normalized, without its scheme,
+ * without its user, without its query), its whole path with its query and without (also without the leading `/` when
+ * that leaves more than one word), its query (`?…`), each query pair `key=value`, and each query value after an `=`.
+ * `base`: an API base (its source requests under it): its units go on through a path too.
+ */
+export interface UrlUnits { values: string[]; bounded: { unit: string; pattern: string; query: boolean }[] }
+export function inboxUrlUnits(text: string, base = false): UrlUnits {
+  let url: URL;
+  try { url = new URL(text.trim()); } catch { return { values: [], bounded: [] }; }
+  const decoded = (part: string) => { try { return [...new Set([part, decodeURIComponent(part.replace(/\+/g, " "))])]; } catch { return [part]; } };
+  const escape = (part: string) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const scheme = `${url.protocol}//`, entered = text.trim();
+  const userinfo = url.username || url.password ? `${url.username}${url.password ? `:${url.password}` : ""}@` : "";
+  // Token-shaped query values too (`access_token=ghp_…`): wherever they appear, a link of another site included.
+  const queryValues = [...url.searchParams.values()].filter((value) => tokenSegment(value));
+  const values = [userinfo, url.hash, ...url.pathname.split("/").filter((segment) => segment && tokenSegment(segment)), ...queryValues].filter(Boolean).flatMap(decoded);
+  // The URL with and without its scheme, with and without its user (an error names the request it made).
+  const bare = `${url.host}${url.pathname}${url.search}`;
+  // Without its query too (`site.com/blog`, as a source names itself or links back to itself).
+  const unqueried = url.pathname !== "/" ? [`${url.origin}${url.pathname}`, `${url.host}${url.pathname}`] : [];
+  const urls = [entered, url.href, url.href.slice(scheme.length), entered.startsWith(scheme) ? entered.slice(scheme.length) : "", `${url.origin}${url.pathname}${url.search}`, bare, ...unqueried].filter(Boolean).flatMap(decoded);
+  // Its path with its query, and without: without its leading `/` only when that still holds one (`feeds/secret`): one word alone (`health`) is no unit.
+  const whole = url.pathname === "/" && !url.search ? [] : [...new Set([`${url.pathname}${url.search}`, ...(url.pathname !== "/" ? [url.pathname] : [])])];
+  const paths = [...whole, ...whole.filter((path) => path.slice(1).includes("/")).map((path) => path.slice(1))].flatMap(decoded);
+  const pairs = url.search ? url.search.slice(1).split("&").filter((pair) => pair.includes("=")).flatMap(decoded) : [];
+  const query = url.search ? decoded(url.search) : [];
+  // Its query's values that could be secrets (6 characters or more, neither all digits nor all letters: `u=a8f3k2m9`,
+  // not `lang=en`, `page=1`), wherever a query carries them (`=a8f3k2m9`, another path's link included). The others
+  // stay masked as their own pair; a credential-named one goes anywhere, at any length (`maskCredentialQueries`).
+  const assigned = [...url.searchParams.values()].filter((value) => value.length >= 6 && !/^\d+$/.test(value) && !/^\p{L}+$/u.test(value)).flatMap(decoded);
+  // A credential-named one's value (`key=ab9`), at any length, even alone (`your key is ab9`): as a whole token, so a
+  // short one never garbles a word (`abba`).
+  // Not a word of a switch (`auth=true`): masked as its own pair only, or every "true" would go.
+  const credentials = [...url.searchParams.entries()].filter(([name, value]) => value && CREDENTIAL_NAME.test(name) && !/^(?:true|false|yes|no|on|off)$/i.test(value)).map(([, value]) => value).flatMap(decoded);
+  // An encoded form goes on encoded (`%20(`): a `%` after it does not continue it.
+  const forms = (units: string[], before: string, after: string, query: boolean) =>
+    [...new Set(units)].flatMap((unit) => encodings(unit).map((form) => ({ unit: form, pattern: `${before}${escape(form)}${form === unit ? after : after.replace("%", "")}`, query })));
+  const after = base ? AFTER_BASE : AFTER_URL;
+  const bounded = [...forms(credentials, String.raw`(?<!\w)`, String.raw`(?!\w)`, true), ...forms(urls, "", after, false), ...forms(paths, "", base ? AFTER_BASE : AFTER_PATH, false), ...forms(query, BEFORE_QUERY, AFTER_QUERY, true), ...forms(pairs, BEFORE_QUERY, AFTER_QUERY, true), ...forms(assigned, "(?<==)", AFTER_QUERY, true)];
+  return { values: [...new Set(values)], bounded };
+}
+
+/** `text` with a source's URL units masked (`inboxUrlUnits`): the URL and path units first (longest first), then its query pairs. */
+export function maskUrlUnits(text: string, units: UrlUnits, marker: string): string {
+  let result = text;
+  for (const { pattern } of [...units.bounded].sort((a, b) => Number(a.query) - Number(b.query) || b.unit.length - a.unit.length)) result = result.replace(new RegExp(pattern, "g"), marker);
+  return result;
+}
+
+/** What an inbox edit that changes a URL with hidden parts, yet leaves them hidden, is refused with. */
+export const INBOX_URL_MOVED = "Enter the URL again: its hidden parts are kept only for the same address";
+
+/**
+ * What an inbox watches, as its owner's admin shows it (never a bot): a URL by its projection (`inboxUrlView`); a
+ * mailbox's user on its host; a Telegram bot by its id (the part of its token before the colon). Undefined when the
+ * source says nothing usable.
  */
 export function inboxTarget(source: { kind: string; url?: string; host?: string; username?: string; token?: string }): string | undefined {
-  if (source.url) {
-    const safe = safePath(source.url);
-    return safe ? `${safe.url.host}${safe.path}`.slice(0, 200) : undefined;
-  }
+  if (source.url) return inboxUrlView(source.url).target.slice(0, 200) || undefined;
   if (source.host) return `${source.username ? `${source.username} on ` : ""}${source.host}`.slice(0, 200);
   if (source.token) return `bot ${source.token.split(":")[0]}`;
   return undefined;
 }
 
+/** What each kind of source is called in an inbox's default name (`defaultInboxTitle`), in users' words; a messenger's bot: "Bot updates". */
+export const INBOX_KIND_NAMES: Readonly<Partial<Record<PollSource["kind"], string>>> = {
+  rss: "RSS feed", health: "Health check", "json-watch": "JSON watcher", grafana: "Grafana alerts", datadog: "Datadog monitor",
+  http: "HTTP source", imap: "Mailbox", pop3: "Mailbox",
+};
+
 /**
- * An inbox's address to link, safe to show: its URL without query, fragment or credentials; when a path segment looked
- * like a token, its site only.
+ * An inbox's name when its owner gives none: its kind and the first number no other name `taken` has (`RSS feed 1`,
+ * `Health check 2`). Never made of what it watches: bots see an inbox's name, never its address.
  */
-export function inboxLink(source: { url?: string }): string | undefined {
-  const safe = source.url ? safePath(source.url) : undefined;
-  if (!safe) return undefined;
-  return safe.masked ? `${safe.url.origin}/` : `${safe.url.origin}${safe.url.pathname}`;
+export function defaultInboxTitle(kind: PollSource["kind"], taken: Iterable<string> = []): string {
+  const names = new Set(taken), kindName = INBOX_KIND_NAMES[kind] ?? "Bot updates";
+  for (let n = 1; ; n++) if (!names.has(`${kindName} ${n}`)) return `${kindName} ${n}`;
 }
 
-/** An inbox's name when its owner gives none: its kind, then what it watches (`Health check · api.example.com/ready`). */
-export function defaultInboxTitle(label: string, source: Parameters<typeof inboxTarget>[0]): string {
-  const target = inboxTarget(source);
-  if (!target) return label;
-  const named = `${label} · ${target}`;
-  return named.length <= 100 ? named : `${label} · ${target.split("/")[0]}`.slice(0, 100);
+/**
+ * Whether an inbox's name or id carries its address or the account it watches: its host (without a port), its path
+ * (of more than one word), a mailbox's server, or its user as a whole address (`alice@corp.com`; a bare `alice` is
+ * someone's name, not a secret), compared word by word (`My feed (example.com)`, `rss-atom-example-com-feeds-1a2b3c`),
+ * never a single word inside another. Such a name or id is
+ * refused by the API (bots see both) and rewritten by the upgrade; a hand edit of household.yaml is not refused as
+ * it is loaded (that would stop Household): the API and the upgrade's migration keep it out.
+ */
+export function namesAddress(text: string, source: PollSource): boolean {
+  const words = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const named = `-${words(text)}-`;
+  // A path of one word (`/feed`) or a bare user name alone says nothing: a name may well say `feed` or `Alice`.
+  const parts: string[] = [];
+  if ("url" in source) {
+    try { const url = new URL(source.url); parts.push(url.hostname, url.pathname.slice(1).includes("/") ? url.pathname : ""); } catch { return false; }
+  }
+  if ("host" in source) parts.push(source.host, source.username.includes("@") ? source.username : "");
+  return parts.map(words).filter(Boolean).some((part) => named.includes(`-${part}-`));
+}
+
+/** A query parameter's name that says it holds a credential (as a log's `redactSecrets` knows them). */
+const CREDENTIAL_NAMES = String.raw`(?:access_token|refresh_token|id_token|client_secret|api_?key|apikey|token|key|auth|secret|pass(?:word|code)?|pin|otp|sig(?:nature)?|code)`;
+const CREDENTIAL_NAME = new RegExp(`^${CREDENTIAL_NAMES}$`, "i");
+const CREDENTIAL_QUERY = new RegExp(String.raw`([?&#;]${CREDENTIAL_NAMES}=)[^&#;\s"'<>]+`, "gi");
+
+/** `text` with the value of every query parameter named as a credential masked (`?key=…`, `&access_token=…`), any URL's. */
+export function maskCredentialQueries(text: string, marker: string): string {
+  return text.replace(CREDENTIAL_QUERY, (_match, name: string) => `${name}${marker}`);
 }

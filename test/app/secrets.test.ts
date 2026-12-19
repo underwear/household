@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { knownAgents, placePets } from "../../src/app/agents";
 import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
 import { petKeys } from "../../src/app/keys";
+import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "../../src/app/credentials";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { WebAuth } from "../../src/app/web-auth";
 import { webRoutes } from "../../src/app/web-routes";
@@ -13,6 +14,8 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
+import { CONFIG_VERSION } from "../../src/infra/config-migrations";
+import type { HouseView } from "../../src/app/web-views";
 
 const KEY = "sk-ant-oat01-secrets-test-key";
 const CONFIG = `version: 4\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n  home:\n    network: {allow: []}\n    pets:\n      cat: {key: claude}\n`;
@@ -105,15 +108,29 @@ test("the web API lists, adds, changes and removes secrets; secret hosts do not 
   expect((await call("DELETE", "/api/houses/home/secrets/npm")).status).toBe(404);
   expect((await call("PATCH", "/api/houses/work/secrets/npm", { houses: ["home"] })).status).toBe(400);
   expect((await call("POST", "/api/houses/home/secrets", { name: "npm", value: "home-token", hosts: ["registry.npmjs.org"], env: "NPM_TOKEN" })).status).toBe(201);
-  expect(added.body.secrets).toEqual([{ name: "npm", value: "npm_x", hosts: ["registry.npmjs.org"], header: "authorization", env: "NPM_TOKEN", placeholder: "household-secret-npm", note: null }]);
+  // Write-only: never the value, only what tells it apart (a short one: its length alone).
+  expect(added.body.secrets).toEqual([{ name: "npm", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["registry.npmjs.org"], header: "authorization", env: "NPM_TOKEN", placeholder: "household-secret-npm", note: null }]);
   const work = (await call("GET", "/api/houses/work")).body;
   expect(work.allow.some((entry: { host: string }) => entry.host === "registry.npmjs.org")).toBe(false);
   expect((await call("GET", "/api/houses/home")).body.allow.some((entry: { bySecret?: string }) => entry.bySecret)).toBe(false);
   expect((await call("PATCH", "/api/houses/work/secrets/npm", { note: "CI" })).body.secrets[0].note).toBe("CI");
+  // A kept value goes only where it went: a host added without the value is refused, nothing written; a blank value keeps.
+  for (const value of [undefined, "", "  "]) for (const hosts of [["evil.example.net"], ["registry.npmjs.org", "evil.example.net"], ["registry.npmjs.org:8443"]]) {
+    expect(await call("PATCH", "/api/houses/work/secrets/npm", { hosts, value })).toEqual({ status: 400, body: { error: "Enter the value again to change where this secret goes" } });
+  }
+  expect((await config.load()).houses.find((house) => house.name === "work")!.secrets![0]!).toMatchObject({ value: "npm_x", hosts: [{ host: "registry.npmjs.org", port: 443 }] });
+  // The same hosts written another way, or one removed, keep it; a host added with the value given goes.
+  expect((await call("PATCH", "/api/houses/work/secrets/npm", { hosts: ["npm.example.com", "registry.npmjs.org"], value: "npm_y" })).status).toBe(200);
+  expect((await call("PATCH", "/api/houses/work/secrets/npm", { hosts: [" Registry.npmjs.org:443 ", "NPM.example.com"], value: " ", env: "NPM_TOKEN" })).status).toBe(200);
+  expect((await call("PATCH", "/api/houses/work/secrets/npm", { hosts: ["registry.npmjs.org"] })).status).toBe(200);
+  expect((await config.load()).houses.find((house) => house.name === "work")!.secrets![0]!).toMatchObject({ value: "npm_y", hosts: [{ host: "registry.npmjs.org", port: 443 }] });
+  expect((await call("PATCH", "/api/houses/work/secrets/npm", { value: "npm_x" })).status).toBe(200);
+  expect((await config.load()).houses.find((house) => house.name === "work")!.secrets![0]!.value).toBe("npm_x"); // no value given: kept
   expect((await call("POST", "/api/houses/work/secrets", { name: "bad", value: "x", hosts: ["*"], env: "X" })).status).toBe(400);
   expect((await call("DELETE", "/api/houses/work/secrets/npm")).body.secrets).toEqual([]);
   expect((await call("DELETE", "/api/houses/work/secrets/npm")).status).toBe(404);
-  expect((await call("GET", "/api/houses/home/secrets")).body[0].value).toBe("home-token");
+  expect((await call("GET", "/api/houses/home/secrets")).body[0]).not.toHaveProperty("value");
+  expect(JSON.stringify((await call("GET", "/api/houses/home/secrets")).body)).not.toContain("home-token");
 });
 
 test("placeholder names sharing a prefix select only their own token, including Basic credentials", () => {
@@ -158,12 +175,92 @@ test("approved secret metadata changes preserve values and reject stale updates 
   const { config } = store();
   await config.addSecret("work", "weather", { value: "SYNTHETIC_PRIVATE", hosts: ["api.example.com"], env: "WEATHER_TOKEN" });
   const original = (await config.load()).houses[0]!.secrets![0]!;
-  await config.updateSecret("work", "weather", { header: "x-api-key" }, original);
+  await config.updateSecret("work", "weather", { header: "x-api-key" }, { expected: original, keptFor: "owner card" });
   const updated = (await config.load()).houses[0]!.secrets![0]!;
   expect(updated).toEqual({ ...original, header: "x-api-key" });
-  await expect(config.updateSecret("work", "weather", { header: "another-key" }, original)).rejects.toThrow("changed while awaiting approval");
+  await expect(config.updateSecret("work", "weather", { header: "another-key" }, { expected: original, keptFor: "owner card" })).rejects.toThrow("changed while awaiting approval");
   await expect(config.removeSecret("work", "weather", original)).rejects.toThrow("changed while awaiting approval");
   expect((await config.load()).houses[0]!.secrets![0]).toEqual(updated);
   await config.removeSecret("work", "weather", updated);
   expect((await config.load()).houses[0]!.secrets ?? []).toEqual([]);
+});
+
+test("keys and secrets carry when they were added and last replaced, as Household saw them; never their values", async () => {
+  const { config } = store();
+  let now = 1_000;
+  const kv = new SqliteStore(":memory:");
+  const times = new CredentialTimes(kv, new Uint8Array(32).fill(1), () => now);
+  // As the daemon does: noted at start and at every write, under the config's lock (never on a read).
+  await reconcileCredentials(config, times, new GeneratedTokens(kv, new Uint8Array(32).fill(1))).now();
+  const handler = webRoutes({
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
+    checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
+    credentialTimes: times,
+  });
+  const call = async (method: string, path: string, body?: unknown) => {
+    const response = await handler.local(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) }));
+    return response.json();
+  };
+  // The key there before Household kept times: none.
+  expect((await call("GET", "/api/keys"))[0]).toMatchObject({ name: "claude", createdAt: null, updatedAt: null });
+  now = 2_000;
+  const added = await call("POST", "/api/houses/work/secrets", { name: "github", value: "ghp_times-test-value-0123", hosts: ["api.github.com"], env: "GITHUB_TOKEN" });
+  expect(added.secrets[0]).toMatchObject({ createdAt: 2_000, updatedAt: 2_000 });
+  now = 3_000;
+  expect((await call("PATCH", "/api/houses/work/secrets/github", { note: "CI" })).secrets[0]).toMatchObject({ createdAt: 2_000, updatedAt: 2_000 }); // the value kept
+  now = 4_000;
+  const replaced = await call("PATCH", "/api/houses/work/secrets/github", { value: "ghp_times-test-value-4567" });
+  expect(replaced.secrets[0]).toMatchObject({ createdAt: 2_000, updatedAt: 4_000 });
+  expect(JSON.stringify(replaced)).not.toContain("ghp_times-test-value");
+  expect((await call("PATCH", "/api/keys/claude", { value: "sk-ant-oat01-times-test-rotated" })).keys[0]).toMatchObject({ createdAt: null, updatedAt: 4_000 });
+});
+
+test("the destination rule lives in the config's locked update: a key's provider, a secret's added host; an owner's card or --keep-value keeps it", async () => {
+  const { config } = store();
+  const SPARE = "sk-ant-api03-spare-kept-value";
+  await config.addKey("spare", { provider: "anthropic", value: SPARE });
+  const spare = async () => (await config.load()).keys.find((key) => key.name === "spare");
+  await expect(config.updateKey("spare", { provider: "openai" })).rejects.toThrow("Enter the value again to change the key's provider");
+  await expect(config.updateKey("spare", { provider: "openai", value: "  " })).rejects.toThrow("Enter the value again to change the key's provider");
+  await config.updateKey("spare", { provider: "anthropic", value: " ", note: "same provider" }); // blank: kept
+  expect(await spare()).toMatchObject({ provider: "anthropic", value: SPARE, note: "same provider" });
+  await config.updateKey("spare", { provider: "openai", value: "sk-moved-with-its-value" });
+  expect(await spare()).toMatchObject({ provider: "openai", value: "sk-moved-with-its-value" });
+
+  await config.addSecret("work", "weather", { value: "SYNTHETIC_PRIVATE", hosts: ["api.example.com"], env: "WEATHER_TOKEN" });
+  await expect(config.updateSecret("work", "weather", { hosts: ["api.example.com", "evil.example.net"] })).rejects.toThrow("Enter the value again to change where this secret goes");
+  // The owner saw the new host (a card in chat, or --keep-value at the terminal): kept, and said why.
+  await config.updateSecret("work", "weather", { hosts: ["api.example.com", "cdn.example.com"] }, { keptFor: "owner card" });
+  await config.updateSecret("work", "weather", { hosts: ["api.example.com", "cdn.example.com", "eu.example.com"], value: "" }, { keptFor: "command line" });
+  expect((await config.load()).houses[0]!.secrets![0]).toMatchObject({ value: "SYNTHETIC_PRIVATE", hosts: [{ host: "api.example.com", port: 443 }, { host: "cdn.example.com", port: 443 }, { host: "eu.example.com", port: 443 }] });
+});
+
+test("a slow write's answer never erases what a newer write noted: views only read, notes follow writes under the config's lock", async () => {
+  const TYPED = "typed-endpoint-token-0123456789";
+  const { config } = store(`version: ${CONFIG_VERSION}\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: {allow: []}\n    features: {httpChannels: true}\n    pets:\n      sibling: {key: claude}\n    channels:\n      - {kind: http-endpoint, chat: homepod, token: ${TYPED}, port: 8790, replyText: "Got it.", pets: []}\n`);
+  const kv = new SqliteStore(":memory:"), key = new Uint8Array(32).fill(2);
+  const times = new CredentialTimes(kv, key), tokens = new GeneratedTokens(kv, key);
+  await reconcileCredentials(config, times, tokens).now();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const handler = webRoutes({
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
+    checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: () => gate, applyWaitMs: 60_000, petStates: async () => [], channelProblem: () => undefined,
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
+    credentialTimes: times, generatedTokens: tokens,
+  });
+  const call = (method: string, path: string, body?: unknown) => handler.local(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) }));
+  // A slow write: saved (its config still has the typed token), its answer waits on the reload.
+  const slow = call("PATCH", "/api/houses/work/channels/homepod", { note: "slow" });
+  await Bun.sleep(30);
+  // Meanwhile a generated token is saved: the write that saves it notes it, under the lock.
+  const { token } = await (await call("POST", "/api/endpoint-token")).json() as { token: string };
+  await config.updateChannel("work", "homepod", { token });
+  release();
+  expect((await slow).status).toBe(200); // the slow answer, made from its older config
+  const view = await (await call("GET", "/api/houses/work")).json() as HouseView;
+  expect(view.channels.find((channel) => channel.chat === "homepod")!.secrets.token).toMatchObject({ last4: token.slice(-4), fingerprint: expect.stringMatching(/^[0-9a-f]{8}$/) });
 });

@@ -99,9 +99,14 @@ export class History {
     return ref === undefined ? null : { kind: "person", ref };
   }
 
-  /** A record's sender as the header's `from`: the pet's own words are `you`, another pet's are that pet's. */
+  /** A record's sender as the header's `from`: the pet's own words are `you`, another pet's are that pet's, an inbox's post its inbox's. */
   private from(house: string, pet: string, { sender, meta }: FoundRecord, conversation: Conversation): HistoryFrom {
     if (sender.kind === "pet") return sender.name === pet ? { kind: "you" } : { kind: "pet", name: sender.name };
+    // An inbox's post: from its inbox, a guest, as its live delivery's header says (`Chat.deliverInbox`).
+    if (sender.kind === "household") {
+      const id = typeof meta?.inbox === "string" ? this.ids.personId(house, `inbox:${meta.inbox}` as SenderRef) : undefined;
+      return { ...(id ? { id } : {}), name: typeof meta?.inboxTitle === "string" ? meta.inboxTitle : "Inbox", trust: "guest" };
+    }
     const id = sender.ref ? this.ids.personId(house, sender.ref) : undefined; // a few records older than M4.1 have no ref
     return { ...(id ? { id } : {}), name: sender.name, trust: meta?.interaction ? "automation" : conversation.trust(sender.ref) };
   }

@@ -2,11 +2,22 @@ import { z } from "zod";
 import { HouseholdError } from "../core/errors";
 import type { WhatsAppConnectors } from "./whatsapp-connectors";
 import { cookieValue, sessionCookieName } from "./web-auth";
+import { tabled, type RouteEntry } from "./route-table";
 
 async function body(request: Request): Promise<unknown> { try { return await request.json(); } catch { throw new HouseholdError("The request body is not valid JSON"); } }
 /** webRoutes authenticates the owner; a pairing is also bound to its workspace and browser session. */
+/** Every request this router answers (`tabled`: nothing else reaches it); a credential-scan test enumerates it. */
+export const WHATSAPP_CONNECTOR_ROUTES: readonly RouteEntry[] = [
+  { method: "GET", pattern: /^\/api\/houses\/[^/]+\/connectors\/whatsapp$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/whatsapp\/pair$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/whatsapp\/poll$/ },
+  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/whatsapp\/cancel$/ },
+  { method: "PATCH", pattern: /^\/api\/houses\/[^/]+\/connectors\/whatsapp\/(?!(?:pair|poll|cancel)$)[^/]+$/ },
+  { method: "DELETE", pattern: /^\/api\/houses\/[^/]+\/connectors\/whatsapp\/(?!(?:pair|poll|cancel)$)[^/]+$/ },
+];
+
 export function whatsappConnectorRoutes(connectors: WhatsAppConnectors) {
-  return async (request: Request): Promise<Response | undefined> => {
+  return tabled(WHATSAPP_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url), match = /^\/api\/houses\/([^/]+)\/connectors\/whatsapp(?:\/([^/]+))?$/.exec(url.pathname);
     if (!match) return;
     const house = decodeURIComponent(match[1]!), action = match[2];
@@ -25,5 +36,5 @@ export function whatsappConnectorRoutes(connectors: WhatsAppConnectors) {
       if (request.method === "DELETE") { await connectors.disconnect(house, decodeURIComponent(action)); return json({ ok: true }); }
     }
     return new Response(null, { status: 405 });
-  };
+  });
 }

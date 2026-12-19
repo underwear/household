@@ -510,8 +510,10 @@ test("a link on the way to a protected file is protected too: a share holding it
 
 test("msb is resolved once to an absolute path, never from a folder shared with a bot, and every spawn uses exactly that", async () => {
   const share = realpathSync(tempDir()), good = realpathSync(tempDir()), later = realpathSync(tempDir()), log = join(realpathSync(tempDir()), "ran.log");
+  // Each run is logged before it prints anything: the preview dial kills its msb on the first byte it does not
+  // expect, so a line written after the output could be cut off, under load, before it reached the log.
   for (const [dir, name] of [[share, "planted"], [good, "good"], [later, "later"]] as const) {
-    writeFileSync(join(dir, "msb"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "msb 0.7.13"; else echo "[]"; fi\necho "${name}" >> ${log}\n`, { mode: 0o755 });
+    writeFileSync(join(dir, "msb"), `#!/bin/sh\necho "${name}" >> ${log}\nif [ "$1" = "--version" ]; then echo "msb 0.7.13"; else echo "[]"; fi\n`, { mode: 0o755 });
   }
   const env = { PATH: `${share}:${good}` };
   expect(resolveMsbExecutable(env)).toBe(join(share, "msb")); // first on PATH

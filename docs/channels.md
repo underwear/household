@@ -25,6 +25,8 @@ You are its **owner**: setup adds your messenger id, and bots take orders and ap
 
 Several bots share one channel. Talk to one in its topic or thread, by name (`Chef, plan dinner`), or by replying to it; the **default** bot gets the rest. **Stop** on a bot's message, or `/stop`, stops it. [Sideworkers](../sideworkers/) and [scouts](../scouts/) report in their bot's channel, each in a topic or thread of its own.
 
+A channel's tokens (a Telegram or Slack bot's, an endpoint's) are write-only once saved: the admin and the API show what tells one apart, such as its bot's name and a bot token's last four characters and fingerprint, never the token. An endpoint token you typed yourself shows only that it is set, and since when: its last characters could help guess it. One made with **Generate** shows its last four and fingerprint too. To change one, paste the new token; leave the field empty to keep it. BotFather and Slack's app settings show their tokens again when you need them. An endpoint's token is shown once, in the form, when you press **Generate**: copy it before you save. A [backup](../backup/) holds them all, on purpose.
+
 ## Telegram
 
 One Telegram bot from [@BotFather](https://t.me/BotFather) speaks for all the workspace's bots, in that workspace only. For a group, see [Before you connect Telegram](../start/#before-you-connect-telegram). For a threaded chat, turn on **Threaded Mode** in BotFather's Mini App and stop users from creating threads. For a plain chat, press **Start**.

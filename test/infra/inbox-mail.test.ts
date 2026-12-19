@@ -95,6 +95,9 @@ for (const kind of ["pop3", "imap"] as const) for (const security of ["tls", "st
       expect(next.items[0]!.title).toBe("New mail");
       expect(next.items[0]!.text).toContain("Hello inbox");
       expect(next.items[0]!.text).not.toContain("do bad things");
+      // The connection is no content: not its folder or server.
+      expect(Object.keys(next.items[0]!.metadata ?? {})).not.toContain("mailbox");
+      for (const part of ["127.0.0.1", "INBOX"]) expect(JSON.stringify(next.items[0]!.metadata ?? {})).not.toContain(part);
       expect((await poll(source, next.cursor)).items).toHaveLength(0);
       if (kind === "imap") {
         m.resetValidity();

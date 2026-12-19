@@ -10,6 +10,11 @@ import { keyKind, subscriptionOf, type Agents, type PlacedPet } from "./agents";
 import { subscriptionMarker } from "../core/agent";
 import { keySecret, ownSecret } from "./gateway";
 import type { CredentialRule } from "../core/egress";
+import { describeCredential, keyCredentialKind, keyScope, secretScope, type CredentialTimesView } from "./credentials";
+
+/** When each key or secret (by its scope, `credentials.ts`) was added and last replaced; none: Household keeps no times here. */
+export type CredentialTimesOf = (scope: string) => CredentialTimesView;
+const noTimes: CredentialTimesOf = () => ({ createdAt: null, updatedAt: null });
 
 /**
  * What the gateway needs to fill in the pets' keys: each pet's rules (its key's wire, naming the key's file, and
@@ -45,11 +50,11 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
   return { pets, secrets };
 }
 
-/** The keys as the web UI shows them, with the pets that name each. */
 /** A sign-in as the key list shows it: whose (what the provider says of it) and until when. */
 export interface KeySignin { email?: string; orgName?: string; subscriptionType?: string; expiresAt: number; endsAt?: number; renewedAt?: number }
 
-export function keyViews(agents: Agents, household: Household, allowances?: (key: string) => Allowance | undefined, signins?: (key: string) => KeySignin | undefined): KeyView[] {
+/** The keys as the web UI and the API show them, with the pets that name each: never a value, only its description. */
+export function keyViews(agents: Agents, household: Household, allowances?: (key: string) => Allowance | undefined, signins?: (key: string) => KeySignin | undefined, times: CredentialTimesOf = noTimes): KeyView[] {
   const users = new Map<string, string[]>();
   for (const house of household.houses) {
     for (const pet of house.pets) if (pet.key !== undefined) users.set(pet.key, [...(users.get(pet.key) ?? []), `${house.name}/${pet.name}`]);
@@ -58,7 +63,8 @@ export function keyViews(agents: Agents, household: Household, allowances?: (key
     name: key.name,
     provider: key.provider,
     kind: keyKind(agents, key) ?? null,
-    value: key.value,
+    credential: describeCredential(key.value, keyCredentialKind(key.value)),
+    ...times(keyScope(key.name)),
     note: key.note ?? null,
     pets: users.get(key.name) ?? [],
     houses: key.houses ?? null,
@@ -84,11 +90,12 @@ function keyUseOf(agents: Agents, key: AgentKey) {
   return undefined;
 }
 
-/** The owner's secrets as the web UI shows them. */
-export function secretViews(house: House): SecretView[] {
+/** The owner's secrets as the web UI and the API show them: never a value, only its description. */
+export function secretViews(house: House, times: CredentialTimesOf = noTimes): SecretView[] {
   return (house.secrets ?? []).map((secret) => ({
     name: secret.name,
-    value: secret.value,
+    credential: describeCredential(secret.value, "opaque"), // may be a password, or go inside Basic credentials
+    ...times(secretScope(house.name, secret.name)),
     hosts: formatHosts(secret.hosts),
     header: secret.header,
     env: secret.env,

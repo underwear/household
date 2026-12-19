@@ -11,7 +11,10 @@ import type { HouseholdVersion } from "./version";
  * A backup is one `.tar.gz` (mode 600) of: `manifest.json`, the config `household.yaml` (with the keys and bot
  * tokens in it), a snapshot of the database `household.db`, Household's CA (certificate and key) as `tls/` —
  * all in plain form, so the archive is as private as the config (TODO, the owner's call: encrypt it) — and the
- * configured ChatGPT subscription credentials as `codex-auth/<key>/auth.json`, and the
+ * configured ChatGPT subscription credentials as `codex-auth/<key>/auth.json`, this install's own key as `install.key`
+ * (what keys everything Household derived from a secret or an id: when each credential last changed, which tokens it
+ * made, inboxes' alert ids; the archive already holds the secrets themselves, so a restored Household reads all of it
+ * as before: no alert seen anew, no credential's time lost), and the
  * home volume of each pet that has one, as `volumes/<volume>.tar`. Enough for a whole Household on a new Mac:
  * pets keep trusting the same CA. Not the leaf (made again on the next start), the gateway's copies of the keys
  * (made on every start) or the logs. Which pets there are, and so which volumes, is the config's to say. Not the
@@ -27,6 +30,8 @@ export const BACKUP = {
   tls: "tls",
   volumes: "volumes",
   skills: "skills",
+  /** This install's own key (`infra/secrets.ts` `installKey`); an archive made before it has none. */
+  installKey: "install.key",
 } as const;
 
 /** The files of the TLS dir a backup carries: the CA's. */
@@ -82,6 +87,8 @@ export interface BackupDeps {
   /** Progress, a line at a time. */
   log: (line: string) => void;
   now?: () => Date;
+  /** Where export and import stage their files (the system's temporary folder unless given). */
+  tmpDir?: string;
 }
 
 /** Workers can write their parent's home and their private sessions are not part of portable backups yet. */

@@ -3,6 +3,8 @@ import { CAPABILITY_TEMPLATES, GENERAL_SCOUT, LEGACY_BROWSER_INSTALL_HOSTS, LEGA
 import { HouseholdError } from "../core/errors";
 import { DEFAULT_WORKSPACE_RESOURCES, workspaceBudget } from "../core/resources";
 import { formatAllowEntry } from "../core/network-policy";
+import { createHash } from "node:crypto";
+import { defaultInboxTitle, INBOX_KIND_NAMES, namesAddress, pollSourceSchema, type PollSource } from "../core/house-inboxes";
 import { setIn } from "./yaml-doc";
 
 /**
@@ -29,6 +31,7 @@ export const CONFIG_MIGRATIONS: readonly ConfigMigration[] = [
   { id: 7, store: "config", name: "inboxes become a workspace feature, on where a workspace has inboxes", change: migrateInboxesFeature },
   { id: 8, store: "config", name: "the browser, media and dev capabilities say where their install scripts download from", change: migrateInstallHosts },
   { id: 9, store: "config", name: "the browser capability downloads Chromium from Google's storage too", change: migrateBrowserStorage },
+  { id: 10, store: "config", name: "inbox names made from what they watch (an address, a server, a bot) become a name by their kind", change: migrateInboxTitles },
 ];
 
 /** The houses the config names. */
@@ -207,4 +210,120 @@ export function migrateBrowserStorage(doc: Document): void {
       if (JSON.stringify(listed) === JSON.stringify(LEGACY_BROWSER_INSTALL_HOSTS)) item.set("installHosts", doc.createNode(template.installHosts!.map(formatAllowEntry)));
     }
   }
+}
+
+/**
+ * The form's labels for each kind of source before this version, the start of an inbox's default name then: frozen
+ * here, as they were, to know such a name again. (A messenger bot's default named it by its id, no address: it stays.)
+ */
+const LEGACY_INBOX_LABELS: Readonly<Record<string, string>> = {
+  imap: "IMAP", pop3: "POP3", rss: "RSS / Atom", health: "Health check", "json-watch": "JSON watcher", grafana: "Grafana",
+  datadog: "Datadog", http: "Custom HTTP",
+};
+
+/**
+ * What an inbox's default name showed of what it watched before this version (its URL's host and path, only
+ * token-shaped segments masked; a mailbox's user on its server; a bot by its id): frozen here, as it was.
+ */
+function legacyInboxTarget(source: { url?: unknown; host?: unknown; username?: unknown; token?: unknown }): string | undefined {
+  if (typeof source.url === "string") {
+    const tokenLike = (segment: string) => {
+      const decoded = (() => { try { return decodeURIComponent(segment); } catch { return segment; } })();
+      return decoded.includes(":") || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(decoded) || /[A-Za-z0-9_-]{20,}/.test(decoded);
+    };
+    try {
+      const url = new URL(source.url);
+      const path = url.pathname === "/" ? "" : url.pathname.split("/").map((segment) => (segment && tokenLike(segment) ? "…" : segment)).join("/");
+      return `${url.host}${path}`.slice(0, 200);
+    } catch { return undefined; }
+  }
+  if (typeof source.host === "string") return `${typeof source.username === "string" && source.username ? `${source.username} on ` : ""}${source.host}`.slice(0, 200);
+  if (typeof source.token === "string") return `bot ${source.token.split(":")[0]}`;
+  return undefined;
+}
+
+/** The default name an inbox of `source` had before this version, when it watched something nameable. */
+function legacyDefaultTitle(source: Record<string, unknown>): string | undefined {
+  const label = typeof source.kind === "string" ? LEGACY_INBOX_LABELS[source.kind] : undefined;
+  const target = legacyInboxTarget(source);
+  if (!label || !target) return undefined;
+  const named = `${label} · ${target}`;
+  return named.length <= 100 ? named : `${label} · ${target.split("/")[0]}`.slice(0, 100);
+}
+
+/** An inbox item of the config as plain values: its source parsed (none when it is no source this version knows). */
+function inboxOf(item: unknown): { name?: string; title?: string; raw: Record<string, unknown>; source?: PollSource } | undefined {
+  if (!isMap(item)) return undefined;
+  const plain = item.toJSON() as Record<string, unknown>;
+  const raw = (plain.source && typeof plain.source === "object" ? plain.source : {}) as Record<string, unknown>;
+  const parsed = pollSourceSchema.safeParse(raw);
+  return { ...(typeof plain.name === "string" ? { name: plain.name } : {}), ...(typeof plain.title === "string" ? { title: plain.title } : {}), raw, ...(parsed.success ? { source: parsed.data } : {}) };
+}
+
+/**
+ * An inbox whose name carries what it watches gets today's default, by its kind (`RSS feed 1`): bots see an inbox's
+ * name, never its address. Two rules: the default the form made from it before (`<kind> · <host and path>`,
+ * `IMAP · me on imap.example.com`), as an exact match; and any name that names its host, path or mailbox user
+ * (`namesAddress`, the rule the API applies to new names), its owner's own included. Any other name stays. Its id is
+ * renamed by a state migration.
+ */
+export function migrateInboxTitles(doc: Document): void {
+  for (const house of houseNames(doc)) {
+    const inboxes = doc.getIn(["houses", house, "inboxes"]);
+    if (!isSeq(inboxes)) continue;
+    const taken = inboxes.items.flatMap((item) => { const title = isMap(item) ? item.get("title") : undefined; return typeof title === "string" ? [title] : []; });
+    for (const item of inboxes.items) {
+      const inbox = inboxOf(item);
+      if (!inbox?.title || !inbox.source || (inbox.title !== legacyDefaultTitle(inbox.raw) && !namesAddress(inbox.title, inbox.source))) continue;
+      const now = defaultInboxTitle(inbox.source.kind, taken);
+      taken.push(now);
+      (item as YAMLMap).set("title", now);
+    }
+  }
+}
+
+/** The name the admin's form gave an inbox from its title (`web/components/workspace-inboxes.tsx`), before its suffix. */
+const formSlug = (title: string) => title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 35).replace(/^[^a-z]+/, "") || "inbox";
+
+/**
+ * The inboxes whose id carries what they watch: the form made it from their old default name
+ * (`rss-atom-example-com-feeds-alice-pr-1a2b3c`), or it names their host, path or mailbox user (`namesAddress`). Each
+ * with the id its name now gives it, the suffix kept (`rss-feed-1-1a2b3c`; one made from the old id when it has none);
+ * by its kind's default when its name still names its address. Any other id stays. A target `reserved` already (an id
+ * there is, archived or planned) or another planned here gets the next free `-<n>`: two histories never merge.
+ */
+export function inboxRenames(doc: Document, reserved: (house: string) => Set<string> = () => new Set()): { house: string; from: string; to: string }[] {
+  const renames: { house: string; from: string; to: string }[] = [];
+  for (const house of houseNames(doc)) {
+    const inboxes = doc.getIn(["houses", house, "inboxes"]);
+    if (!isSeq(inboxes)) continue;
+    const names = reserved(house);
+    for (const item of inboxes.items) if (isMap(item) && typeof item.get("name") === "string") names.add(String(item.get("name")));
+    for (const item of inboxes.items) {
+      const inbox = inboxOf(item);
+      if (!inbox?.name || !inbox.source) continue;
+      const old = legacyDefaultTitle(inbox.raw);
+      const suffix = /^(.*)-([0-9a-f]{6})$/.exec(inbox.name);
+      const fromDefault = !!old && !!suffix && suffix[1] === formSlug(old);
+      if (!fromDefault && !namesAddress(inbox.name, inbox.source)) continue;
+      const title = inbox.title && !namesAddress(inbox.title, inbox.source) ? inbox.title : defaultInboxTitle(inbox.source.kind);
+      const natural = `${formSlug(title)}-${suffix?.[2] ?? createHash("sha256").update(`${house}/${inbox.name}`).digest("hex").slice(0, 6)}`;
+      if (natural === inbox.name) continue;
+      let to = natural;
+      for (let n = 2; names.has(to); n++) to = `${natural}-${n}`;
+      names.add(to);
+      renames.push({ house, from: inbox.name, to });
+    }
+  }
+  return renames;
+}
+
+/**
+ * The neutral id an archived inbox (removed from the config; its history kept) gets: `archived-<kind>-<n>`
+ * (`archived-rss-feed-2`), the first number no id in `taken` has. Every archived id gets one, one already so shaped
+ * too (an id its owner chose may look so and name a host): with no source left, nothing tells how it was made.
+ */
+export function archivedInboxRename(kind: string | undefined, taken: ReadonlySet<string>): string {
+  const kindName = formSlug((kind ? INBOX_KIND_NAMES[kind as PollSource["kind"]] : undefined) ?? "inbox");
+  for (let n = 1; ; n++) if (!taken.has(`archived-${kindName}-${n}`)) return `archived-${kindName}-${n}`;
 }

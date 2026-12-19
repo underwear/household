@@ -2,12 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowRightLeft, ChevronRight, TriangleAlert } from "lucide-react";
 import { capabilityApi } from "../scout-api";
 import { api, type AllowView, type SecretFields, type SecretView } from "../api";
-import { DEFAULT_SECRET_HEADER, SECRET_PRESETS, envProblem, secretHost, secretPlaceholder } from "../../src/core/secrets";
+import { DEFAULT_SECRET_HEADER, SECRET_MOVED, SECRET_PRESETS, envProblem, secretHost, secretMoves, secretPlaceholder } from "../../src/core/secrets";
 import { covers, parseAllowEntry } from "../../src/core/network-policy";
 import { workspacePath } from "../router";
 import { Dialog, useDialog } from "./dialog";
 import { CheckList, ChoiceList, TextField } from "./fields";
-import { masked } from "./keys";
+import { CredentialLine, credentialDates } from "./credential";
+import { credentialWords } from "../../src/core/credentials";
 import { Cell, FormGrid, List, ListRow, Page, Section } from "./layout";
 import { Link } from "./link";
 import { RowActions, written } from "./section";
@@ -63,8 +64,6 @@ export function SecretsPage({ house, allow, noteMax, refresh, notify }: { house:
       danger: true,
       onConfirm: () => save(api.removeSecret(house, secret.name), `Secret ${secret.name} removed`),
     });
-  const reveal = (secret: SecretView) =>
-    dialog.open({ title: `Secret ${secret.name}`, body: <span className="id key-value">{secret.value}</span>, confirmLabel: "Done", onConfirm: async () => {} });
   const allowHosts = (secret: SecretView, hosts: string[]) =>
     dialog.open({
       title: hosts.length === 1 ? `Allow ${hosts[0]}?` : `Allow ${hosts.length} hosts?`,
@@ -105,16 +104,13 @@ export function SecretsPage({ house, allow, noteMax, refresh, notify }: { house:
             return (
               <ListRow
                 key={secret.name}
-                actions={
-                  <>
-                    <button type="button" className="text-btn plain" onClick={() => reveal(secret)}>Reveal</button>
-                    <RowActions onEdit={() => setEditing({ secret })} onRemove={() => remove(secret)} />
-                  </>
-                }
+                actions={<RowActions onEdit={() => setEditing({ secret })} onRemove={() => remove(secret)} />}
               >
                 <Cell lines>
                   <span className="strong ellipsis">{secret.name}</span>
-                  {secret.note ? <span className="muted ellipsis" title={secret.note}>{secret.note}</span> : <span className="id">{masked(secret.value)}</span>}
+                  {secret.note && <span className="muted ellipsis" title={secret.note}>{secret.note}</span>}
+                  <CredentialLine credential={secret.credential} />
+                  {credentialDates(secret.createdAt, secret.updatedAt) && <span className="faint">{credentialDates(secret.createdAt, secret.updatedAt)}</span>}
                 </Cell>
                 <Cell label="Who gets it" lines>
                   {scoped === undefined ? (
@@ -182,7 +178,8 @@ export function SecretDialog({ house, allow, taken = [], noteMax, secret, preset
   useEffect(() => { let active = true; capabilityApi.list(house).then(view => { if (active) setCapabilities(view.capabilities); }, e => { if (active) setCapabilityError(e.message); }); return () => { active = false; }; }, [house]);
   const [preset, setPreset] = useState(start?.id ?? CUSTOM);
   const [name, setName] = useState(secret?.name ?? start?.id ?? "");
-  const [value, setValue] = useState(secret?.value ?? "");
+  // Write-only: an edit starts empty; a value typed in replaces the saved one, none keeps it.
+  const [value, setValue] = useState("");
   const [hosts, setHosts] = useState(secret?.hosts.join(", ") ?? start?.hosts.join(", ") ?? "");
   const [env, setEnv] = useState(secret?.env ?? start?.env ?? "");
   const [header, setHeader] = useState(secret?.header ?? DEFAULT_SECRET_HEADER);
@@ -201,6 +198,8 @@ export function SecretDialog({ house, allow, taken = [], noteMax, secret, preset
   const hostList = hostsOf(hosts);
   const nameError = !secret && taken.includes(name.trim()) ? `${name.trim()} already exists in ${house}.` : undefined;
   const blocked = allow && audience === "bots" ? blockedHosts(hostList, allow) : [];
+  // A kept value goes only where it went: a host added takes the value again (the server refuses it too).
+  const moved = secret !== undefined && !value.trim() && secretMoves(secret.hosts.flatMap((host) => { const found = secretHost(host); return "problem" in found ? [] : [found]; }), hostList);
   const placeholder = secretPlaceholder(name.trim() || "name");
   // Restricting is offered when the workspace has capabilities (or the secret already is restricted).
   const variableField = <TextField label="Variable" mono value={env} onChange={setEnv} placeholder="GITHUB_TOKEN" error={envError || undefined} hint={audience === "bots" ? "Where bots find it." : "Where scouts find it."} />;
@@ -215,7 +214,8 @@ export function SecretDialog({ house, allow, taken = [], noteMax, secret, preset
         onConfirm: async () => {
           if (nameError) throw new Error(nameError);
           if (envError) throw new Error(`Variable: ${envError}`);
-          await save(name.trim(), { onlyForCapabilities: audience === "capabilities" ? onlyFor : null, value: value.trim(), hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null });
+          if (moved) throw new Error(`${SECRET_MOVED}.`);
+          await save(name.trim(), { onlyForCapabilities: audience === "capabilities" ? onlyFor : null, ...(secret && !value.trim() ? {} : { value: value.trim() }), hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null });
         },
         children: (
           <>
@@ -235,7 +235,10 @@ export function SecretDialog({ house, allow, taken = [], noteMax, secret, preset
                 {variableField}
               </FormGrid>
             )}
-            <TextField label="Value" mono value={value} onChange={setValue} placeholder={VALUE_HINTS[preset] ?? "The token"} />
+            <TextField label={secret ? "New value" : "Value"} mono type="password" value={value} onChange={setValue}
+              placeholder={secret ? `Saved: ${credentialWords(secret.credential)}` : VALUE_HINTS[preset] ?? "The token"}
+              error={moved ? `${SECRET_MOVED}.` : undefined}
+              hint={secret ? "Leave empty to keep the current one while it goes to the same hosts; adding a host takes the value again (removing one doesn't). Household never shows a saved value: keep your own copy." : "Household never shows it again: keep your own copy."} />
             <TextField label="Hosts" mono value={hosts} onChange={setHosts} placeholder="github.com, api.github.com" hint="Exact hosts, comma-separated."
               warning={blocked.length > 0 && <>Not allowed in Network: {blocked.join(", ")}. Bots cannot reach {blocked.length === 1 ? "it" : "them"} until you allow {blocked.length === 1 ? "it" : "them"}.</>} />
             {canRestrict && (

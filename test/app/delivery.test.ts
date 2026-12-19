@@ -2000,6 +2000,28 @@ test("failed startup keeps follow-ups durable; restored startup task stays first
   } finally { third.delivery.stop(); store.close(); }
 });
 
+test("an inbox event withdrawn while its batch waits on the idle probe is not sent, and no other message leaves the queue for it", async () => {
+  let release!: (idle: boolean) => void;
+  const probe = new Promise<boolean>((resolve) => { release = resolve; });
+  const { delivery, sent, store } = setup({ idle: () => probe });
+  try {
+    delivery.send("work", "sibling", { text: "cve 1", origin: "inbox", ref: "house-inbox:cve:a:sibling" as MessageRef });
+    await Bun.sleep(10); // its batch picked, the probe asked
+    delivery.send("work", "sibling", { text: "owner's", origin: "cli" });
+    expect(delivery.withdraw("work", "sibling", (message) => message.origin === "inbox")).toBe(1);
+    release(true);
+    await waitFor(() => sent.length === 1);
+    await Bun.sleep(30);
+    expect(sent.map((one) => one.text).join("\n")).not.toContain("cve 1");
+    expect(sent.map((one) => one.text).join("\n")).toContain("owner's");
+    expect(store.byRef("work", "house-inbox:cve:a:sibling" as MessageRef)?.status).toBe("rejected");
+  } finally { delivery.stop(); }
+});
+
+/**
+ * An agent that, like the real ones, looks at the session first (`preflight`), then asks `canSubmit` before it types (the
+ * submission boundary), types, and asks again before it submits (`beforeEnter`); `typed` and `submitted` record it.
+ */
 test("withdraw takes inbox events still queued out of the pet's queue, kept as rejected; what was handed out stays", async () => {
   const { delivery, sent, store } = setup();
   await delivery.suspend("work", "sibling");

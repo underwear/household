@@ -35,6 +35,8 @@ import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scou
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { formatHosts } from "../core/secrets";
+import { credentialWords } from "../core/credentials";
+import { describeCredential, keyCredentialKind } from "../app/credentials";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { HISTORY_PROCESS_COMMAND, runHistoryProcess } from "../infra/history-process";
 import { commandUsage, commandWord, noSuchForm, optionError, spokenCommand, UsageError } from "./usage";
@@ -49,7 +51,8 @@ const COMMANDS = `  house --version                Household's version (and the 
   house reload                   check the config, then apply it to the running daemon
   house update [<tag>]           install the newest release (or that one) where install.sh put Household; restart to run it
   house doctor                   check images, microsandbox, openssl, the config, the keys, bots and the daemon
-  house ls                       keys, workspaces and bots from the config (no values)
+  house ls                       keys, secrets, workspaces and bots from the config: never a key's or secret's value,
+                                 only its last four characters, length and sha256 fingerprint (values are write-only)
   house key add <name> --provider anthropic|openai [--value <value>] [--note <text>]
                                  a key the bots may run on (its value from stdin when --value is left out:
                                  a command line stays in the shell's history)
@@ -70,6 +73,8 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  the value in its place only in that header (authorization by default) to those hosts
                                  (exact hosts; the value from stdin when --value is left out)
   house secret set <workspace> <name> [--host …] [--env …] [--header …] [--value …] [--note …]  ("" removes)
+                                 a host added takes the value again (--value), or --keep-value to send the saved
+                                 one there too; removing a host, or any other change, keeps it
   house secret rm <workspace> <name>         remove a secret
   house workspace create <workspace>           add a workspace
   house workspace allow|disallow <workspace> <host>
@@ -248,8 +253,9 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
 async function list(paths: Paths): Promise<void> {
   const household = await new ConfigStore(paths.configFile).load();
   const { houses } = household;
-  for (const key of household.keys) console.log(`key ${key.name}  ${key.provider}  ${keyKind(knownAgents(), key) ?? "unknown kind"}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}`);
-  for (const house of household.houses) for (const secret of house.secrets ?? []) console.log(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}${secret.note ? `  (${secret.note})` : ""}`);
+  // Values are write-only: each shows only what tells it apart (last four, length, fingerprint).
+  for (const key of household.keys) console.log(`key ${key.name}  ${key.provider}  ${keyKind(knownAgents(), key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, keyCredentialKind(key.value)))}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}`);
+  for (const house of household.houses) for (const secret of house.secrets ?? []) console.log(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${credentialWords(describeCredential(secret.value, "opaque"))}${secret.note ? `  (${secret.note})` : ""}`);
   if (houses.length === 0) console.log("no workspaces");
   for (const house of houses) {
     const allow = house.network.allow.map((entry) => `${formatEndpoint(entry)}${entry.reach ? " (granted in chat)" : ""}`).join(", ");
@@ -339,6 +345,7 @@ const OPTIONS = {
   capabilities: { type: "string" },
   routine: { type: "string" },
   "keep-keys": { type: "boolean" },
+  "keep-value": { type: "boolean" },
   reviewed: { type: "string" },
   "drop-keys": { type: "boolean" },
   instructions: { type: "string" },
@@ -437,7 +444,9 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "secret" && args[0] === "set" && args.length === 3) {
     const blank = (text: string | undefined) => (text === "" ? null : text);
-    await config.updateSecret(args[1]!, args[2]!, { value: values.value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) });
+    if (values["keep-value"] && values.value !== undefined) throw new UsageError("--keep-value keeps the saved value: leave out --value, or --keep-value");
+    // A host added takes the value again (--value), or the owner's word that the saved one goes there too (--keep-value).
+    await config.updateSecret(args[1]!, args[2]!, { value: values.value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) }, values["keep-value"] ? { keptFor: "command line" } : {});
     console.log(`secret '${args[1]}/${args[2]}' changed`);
     return notifyDaemon(paths);
   }

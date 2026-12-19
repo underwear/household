@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { houseInboxSchema } from "../src/core/house-inboxes";
+import { defaultInboxTitle, houseInboxSchema, inboxTarget, inboxUrlView, withoutCredentials } from "../src/core/house-inboxes";
 import type { ChannelKindView, ChannelView, WorkspaceView, InboxView, BotView } from "./api";
 import { SlackSetup, slackUrl } from "./components/slack-setup";
-import { WorkspaceInboxesPage, BotInboxes, everyWords, inboxState, subscribedCount } from "./components/workspace-inboxes";
+import { WorkspaceInboxesPage, BotInboxes, SOURCES, everyWords, inboxState, subscribedCount } from "./components/workspace-inboxes";
 
 const pet = (name: string, title: string, emoji: string) => ({ name, title, emoji, display: `${emoji} ${title}` }) as BotView;
 const WORKSPACE = {
@@ -14,11 +14,12 @@ const WORKSPACE = {
     { chat: "2", name: "Slack", pets: ["sibling"] },
   ],
 } as unknown as WorkspaceView;
-const status = { initialized: true, recent: [], nextCheck: 0, failures: 0, pendingCount: 0, running: false };
-const view = (inbox: object, more: Partial<InboxView["status"]> = {}): InboxView => ({
-  inbox: houseInboxSchema.parse({ title: "Mail", channel: "1", pets: [], intervalSeconds: 300, source: { kind: "rss", url: "https://example.com/feed" }, ...inbox }),
-  status: { ...status, ...more },
-});
+const status = { initialized: true, recent: [], nextCheck: 0, failures: 0, pendingCount: 0, running: false, applying: false };
+/** An inbox as the API shows it: its credentials emptied, what it watches said apart. */
+const view = (inbox: object, more: Partial<InboxView["status"]> = {}): InboxView => {
+  const parsed = houseInboxSchema.parse({ title: "Mail", channel: "1", pets: [], intervalSeconds: 300, source: { kind: "rss", url: "https://example.com/feed" }, ...inbox });
+  return { inbox: { ...parsed, source: withoutCredentials(parsed.source) }, target: inboxTarget(parsed.source) ?? null, urlHidden: "url" in parsed.source && inboxUrlView(parsed.source.url).hidden, credentials: {}, status: { ...status, ...more } };
+};
 
 test("an inbox's interval and state in words", () => {
   expect(everyWords(60)).toBe("every minute");
@@ -36,6 +37,7 @@ test("a bot's Inboxes tab: a Receives and a Silent switch per inbox; a channel i
   const items = [
     view({ name: "mail", title: "Work mail", pets: ["sibling"], quiet: ["sibling"], delivery: "silent" }),
     view({ name: "health", title: "Prod health", channel: "2", source: { kind: "health", url: "https://example.com/healthz?token=secret" } }),
+    view({ name: "updates", title: "Bot updates", channel: "2", source: { kind: "telegram-bot", token: `777000:${"T".repeat(35)}` } }),
   ];
   const notify = () => {};
   const html = (name: "sibling" | "chair") => renderToStaticMarkup(<BotInboxes house={WORKSPACE} pet={WORKSPACE.pets.find((p) => p.name === name)!} inboxes={{ items, error: "", now: 0, refresh: async () => {} }} notify={notify} />);
@@ -46,10 +48,12 @@ test("a bot's Inboxes tab: a Receives and a Silent switch per inbox; a channel i
   // The inbox itself is paused from here too; editing and removing are a link away, on its page.
   expect(sibling).toContain(">Pause</button>");
   expect(sibling).toContain('href="/workspaces/work/inboxes" class="text-link hint">Edit or remove</a>');
-  // What each watches is in its line: two health checks never read alike; a token in its query is never shown.
-  expect(sibling).toContain('<span class="mono">example.com/healthz</span>');
-  expect(sibling).toContain('<span class="mono">example.com/feed</span>');
+  // What each watches is in its line, as the API names it: its host, its path hidden (it may carry a credential).
+  expect(sibling).toContain('<span class="mono">example.com/…</span>');
+  expect(sibling).not.toContain("healthz");
   expect(sibling).not.toContain("secret");
+  expect(sibling).toContain('<span class="mono">bot 777000</span>'); // a bot by its id, though its token never comes
+  expect(sibling).not.toContain("TTTT");
   const chair = html("chair");
   expect(chair).toContain("Not in Slack");
   expect(chair).not.toContain('aria-checked="true"');
@@ -67,11 +71,23 @@ test("the workspace's Inboxes page renders in the design's parts while it loads"
 
 test("a Slack DM's edit form is one form, as every channel's: no folded settings, its DM read only with a way to it", () => {
   const spec = { kind: "slack-private", label: "Slack Bot DM", chat: { label: "Workspace:DM" } } as unknown as ChannelKindView;
-  const channel = { kind: "slack-private", label: "Slack Bot DM", name: "Slack", ownName: "Slack", chat: "T01:D02", fields: { token: "xoxb-x", appToken: "xapp-x" }, pets: ["sibling"], default: null, note: null } as unknown as ChannelView;
+  const channel = { kind: "slack-private", label: "Slack Bot DM", name: "Slack", ownName: "Slack", chat: "T01:D02", fields: { token: "", appToken: "" }, secrets: { token: { last4: "abcd", length: "32–63", fingerprint: "12345678" }, appToken: { last4: "wxyz", length: "64–127", fingerprint: "9abcdef0" } }, pets: ["sibling"], default: null, note: null } as unknown as ChannelView;
   const html = renderToStaticMarkup(<SlackSetup house={WORKSPACE} spec={spec} channel={channel} onClose={() => {}} back={() => {}} save={async () => {}} />);
   expect(html).toContain("Edit Slack · Slack Bot DM");
   expect(html).not.toContain("<details");
   expect(html).toContain('href="https://app.slack.com/client/T01/D02"');
   expect(html).toContain("Socket Mode app token");
+  // Write-only tokens: both password fields, empty, and what is saved said apart.
+  expect(html.match(/<input[^>]*type="password"[^>]*value=""/g)).toHaveLength(2);
+  expect(html).toContain("Leave empty to keep the current one (…abcd · 32–63 characters · sha256 12345678).");
+  expect(html).toContain("Leave empty to keep the current one (…wxyz · 64–127 characters · sha256 9abcdef0).");
   expect(slackUrl("T01:D02")).toBe("https://app.slack.com/client/T01/D02");
+});
+
+test("the form offers every kind of source, and an inbox it names itself is named by its kind and a number, never by what it watches", () => {
+  for (const kind of ["imap", "pop3", "rss", "health", "json-watch", "grafana", "datadog", "telegram-bot", "http"] as const) {
+    expect(SOURCES.some((source) => source.value === kind)).toBe(true);
+    expect(defaultInboxTitle(kind)).toMatch(/^[A-Z][A-Za-z ]+ 1$/);
+  }
+  expect(defaultInboxTitle("rss", ["RSS feed 1"])).toBe("RSS feed 2");
 });

@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { commandUsage, noSuchForm } from "../../src/cli/usage";
 import { resolvePaths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
@@ -166,4 +169,37 @@ test("help asks only as the first word after house: after an option it is no req
   expect(run.code).toBe(0);
   expect(run.out).toStartWith("household ");
   expect(run.out).not.toContain("usage");
+});
+
+test("house ls: keys and secrets by what tells their values apart, never a value (write-only)", async () => {
+  const config = tempDir();
+  const key = "sk-ant-oat01-ls-test-value-0123456789abcd";
+  const secret = "ghp_ls-test-secret-0123456789wxyz";
+  writeFileSync(join(config, "household.yaml"), `version: ${CONFIG_VERSION}\nkeys:\n  claude: {provider: anthropic, value: ${key}}\nhouses:\n  work:\n    network: {allow: []}\n    secrets:\n      github: {value: ${secret}, hosts: [api.github.com], env: GITHUB_TOKEN}\n      pin: {value: "1234", hosts: [example.com], env: PIN}\n`);
+  const proc = Bun.spawn([process.execPath, cli, "ls"], { env: { ...process.env, HOUSEHOLD_CONFIG_DIR: config, HOUSEHOLD_STATE_DIR: tempDir() }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  expect(code).toBe(0);
+  for (const value of [key, secret, "1234"]) expect(out).not.toContain(value);
+  expect(out).toContain(`key claude  anthropic  subscription  …abcd · 32–63 characters · sha256 ${createHash("sha256").update(key).digest("hex").slice(0, 8)}`);
+  expect(out).toContain("secret work/github  GITHUB_TOKEN  api.github.com  32–63 characters"); // a secret: its length alone
+  expect(out).not.toContain(createHash("sha256").update(secret).digest("hex").slice(0, 8));
+  expect(out).toContain("secret work/pin  PIN  example.com  under 16 characters"); // a short one: its length alone
+});
+
+test("house secret set: a host added takes --value, or --keep-value to send the saved one there too", async () => {
+  const config = tempDir(), state = tempDir();
+  writeFileSync(join(config, "household.yaml"), `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: {allow: []}\n    secrets:\n      github: {value: ghp_cli-kept-value-0123456789, hosts: [api.github.com], env: GITHUB_TOKEN}\n`);
+  const run = async (...args: string[]) => {
+    const proc = Bun.spawn([process.execPath, cli, ...args], { env: { ...process.env, HOUSEHOLD_CONFIG_DIR: config, HOUSEHOLD_STATE_DIR: state }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    return { out, err, code };
+  };
+  const refused = await run("secret", "set", "work", "github", "--host", "api.github.com,evil.example.net");
+  expect(refused).toMatchObject({ code: 1, err: "Enter the value again to change where this secret goes\n" });
+  expect(await run("secret", "set", "work", "github", "--host", "api.github.com", "--note", "mine")).toMatchObject({ code: 0 }); // nothing added
+  expect(await run("secret", "set", "work", "github", "--host", "api.github.com,uploads.github.com", "--keep-value")).toMatchObject({ code: 0 });
+  const yaml = await Bun.file(join(config, "household.yaml")).text();
+  expect(yaml).toContain("ghp_cli-kept-value-0123456789");
+  expect(yaml).toContain("uploads.github.com");
+  expect(yaml).not.toContain("evil.example.net");
 });

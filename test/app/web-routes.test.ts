@@ -30,6 +30,7 @@ import { serveWeb, type WebAssets } from "../../src/infra/web-server";
 import { fakeTelegram } from "../fake-telegram";
 import { Onboarding } from "../../src/app/onboarding";
 import { tempDir } from "../helpers";
+import { describeCredential, keyCredentialKind } from "../../src/app/credentials";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const ASSETS: WebAssets = new Map([
@@ -284,8 +285,8 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     ],
     owners: [{ platform: "telegram", id: "100200300", note: null, problem: null }],
     channels: [
-      // Its token in full (the owner's own screen), and what it is: its bot (its id until Telegram has said its @username).
-      { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: null, fields: { token: BOT }, shown: { token: expect.stringMatching(/^(bot 4242|@fake_bot)$/) as never }, chat: "100200300", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null },
+      // Never its token (write-only): what it is, its bot (its id until Telegram has said its @username), and what tells it apart.
+      { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: null, fields: { token: "" }, secrets: { token: { ...describeCredential(BOT, "token"), createdAt: null, updatedAt: null } }, shown: { token: expect.stringMatching(/^(bot 4242|@fake_bot)$/) as never }, chat: "100200300", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null },
     ],
     pets: [{ name: "sibling", cpus: 2, memoryMiB: 1024, enabled: true, title: "Sibling", ownTitle: null, display: "🤖 Sibling", emoji: "🤖", ownEmoji: null, aliases: [], agent: "claude-code-tmux", model: "opus", reasoningEffort: null, settings: {}, lifecycle: null, mode: "bypassPermissions", key: "claude", problem: null, state: "running" }],
   };
@@ -353,7 +354,6 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["PATCH", "/api/houses/work/channels/777", { token: BOT }, 404, "workspace 'work' has no channel of chat '777'"],
     ["POST", "/api/houses/work/channels", { kind: "telegram-private", token: BOT }, 400, "chat"],
     ["PATCH", "/api/houses/work/channels/100200300", { phone: "1" }, 400, "a Telegram Bot DM (threaded) channel has no field 'phone'"],
-    ["PATCH", "/api/houses/work/channels/100200300", { token: " " }, 400, "Bot token is required"],
     ["POST", "/api/keys", { name: "gpt", provider: "mistral", value: "x" }, 400, "unknown provider 'mistral' (known: anthropic, openai)"],
     ["POST", "/api/keys", { name: "claude", provider: "anthropic", value: "x" }, 400, "key 'claude' already exists"],
     ["POST", "/api/keys", { name: "spaced", provider: "anthropic", value: "a b" }, 400, "printable ASCII without spaces"],
@@ -424,8 +424,10 @@ test("error bodies carry no absolute paths; an unexpected failure is a generic 5
   broken.failStates(new Error("docker ps failed in /Users/me/secret-place"));
   const internal = await broken.call("GET", "/api/houses");
   expect(internal.status).toBe(500);
-  expect(await internal.json()).toEqual({ error: "internal error: see the daemon's log" });
-  expect(broken.logged.some((line) => line.includes("web: GET /api/houses failed: docker ps failed in /Users/me/secret-place"))).toBe(true);
+  const told = (await internal.json() as { error: string }).error;
+  expect(told).toMatch(/^internal error \(ref [0-9a-f]{8}\): see Household's log$/);
+  const ref = /ref ([0-9a-f]{8})/.exec(told)![1]!;
+  expect(broken.logged.some((line) => line.includes(`web: GET /api/houses failed (ref ${ref})`) && line.includes("docker ps failed in /Users/me/secret-place"))).toBe(true);
 });
 
 test("a channel can be created before assigning bots and owners, and the last owner can be removed", async () => {
@@ -477,7 +479,7 @@ test("channels, owners and pets: added, changed and removed in household.yaml (c
   // Channels: a second one with both pets (default required), changed, a problem shown.
   const channel = { kind: "telegram-private", token: OTHER_BOT, chat: "555", name: "Home", note: "test bot", pets: ["sibling", "chair"], default: "chair" };
   const two = await house(await call("POST", "/api/houses/work/channels", channel));
-  expect(two.channels[1]).toEqual({ kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "Home", ownName: "Home", note: "test bot", fields: { token: OTHER_BOT }, shown: { token: "@fake_bot" }, chat: "555", pets: ["sibling", "chair"], default: "chair", forwardGeneral: false, problem: null });
+  expect(two.channels[1]).toEqual({ kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "Home", ownName: "Home", note: "test bot", fields: { token: "" }, secrets: { token: { ...describeCredential(OTHER_BOT, "token"), createdAt: null, updatedAt: null } }, shown: { token: "@fake_bot" }, chat: "555", pets: ["sibling", "chair"], default: "chair", forwardGeneral: false, problem: null });
   const noDefault = await call("POST", "/api/houses/work/channels", { ...channel, chat: "556", default: null });
   expect(((await noDefault.json()) as { error: string }).error).toContain("default is required when a channel has two bots or more");
   problems.set("work/telegram-private:555", "bot secret 'telegram-home' is missing or unreadable");
@@ -612,7 +614,7 @@ test("one bot, one house, by the bot's id: another house's bot is refused; a new
   expect(await text()).toBe(before);
 });
 
-test("a bot token given in the form: checked with Telegram (not again when unchanged), kept in the config as given (trimmed), shown back, never logged", async () => {
+test("a bot token given in the form: checked with Telegram (not again when unchanged), kept in the config as given (trimmed), never shown back nor logged; left empty, kept", async () => {
   const { call, signIn, text, logged, telegram } = setup();
   await signIn();
   const send = async (method: string, path: string, body?: unknown) => {
@@ -624,8 +626,14 @@ test("a bot token given in the form: checked with Telegram (not again when uncha
   expect(added.status).toBe(201);
   const asked = () => telegram.calls.filter((each) => each.method === "getMe" && each.bot === "4343").length;
   expect(asked()).toBe(1); // checked once; what it said is remembered for the view
-  expect(added.answer.house!.channels[1]).toMatchObject({ fields: { token: OTHER_BOT }, shown: { token: "@fake_bot" } });
+  expect(added.answer.house!.channels[1]).toMatchObject({ fields: { token: "" }, secrets: { token: { ...describeCredential(OTHER_BOT, "token"), createdAt: null, updatedAt: null } }, shown: { token: "@fake_bot" } });
+  expect(JSON.stringify(added.answer)).not.toContain(OTHER_BOT);
   expect(await text()).toContain(`token: ${OTHER_BOT}`);
+  // Write-only: an edit that leaves it empty (the form never had it) keeps it, and asks Telegram nothing.
+  for (const token of [undefined, "", " "]) {
+    expect((await send("PATCH", "/api/houses/work/channels/555", { token, note: "kept" })).status).toBe(200);
+    expect(await text()).toContain(`token: ${OTHER_BOT}`);
+  }
 
   // Editing with the token as it is asks Telegram nothing; a changed one is checked; one Telegram refuses changes nothing.
   expect((await send("PATCH", "/api/houses/work/channels/555", { token: OTHER_BOT, name: "Home 2" })).status).toBe(200);
@@ -636,16 +644,17 @@ test("a bot token given in the form: checked with Telegram (not again when uncha
   for (const token of [BOT, BOT_NEW, OTHER_BOT, UNKNOWN_BOT]) expect(logged.join("\n")).not.toContain(token);
 });
 
-test("keys: listed with their kind, value and pets; added, changed, removed (not while a pet runs on it); a pet picks one", async () => {
+test("keys: listed with their kind, what tells the value apart (never the value) and pets; added, changed, removed (not while a pet runs on it); a pet picks one", async () => {
   const { call, signIn, text, logged, applied } = setup();
   await signIn();
   const keys = async (response: Response) => ((await response.json()) as KeysView).keys;
-  const claude: KeyView = { name: "claude", provider: "anthropic", kind: "subscription", value: KEY, note: null, pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null };
+  const noTimes = { createdAt: null, updatedAt: null };
+  const claude: KeyView = { name: "claude", provider: "anthropic", kind: "subscription", credential: describeCredential(KEY, keyCredentialKind(KEY)), ...noTimes, note: null, pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null };
   expect(await (await call("GET", "/api/keys")).json()).toEqual([claude]);
 
   const added = await call("POST", "/api/keys", { name: "api", provider: "anthropic", value: " sk-ant-api03-web-routes-test ", note: "pay as you go" });
   expect(added.status).toBe(201);
-  expect(await keys(added)).toEqual([claude, { name: "api", provider: "anthropic", kind: "API key", value: "sk-ant-api03-web-routes-test", note: "pay as you go", pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null }]);
+  expect(await keys(added)).toEqual([claude, { name: "api", provider: "anthropic", kind: "API key", credential: describeCredential("sk-ant-api03-web-routes-test", keyCredentialKind("sk-ant-api03-web-routes-test")), ...noTimes, note: "pay as you go", pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null }]);
   // Two keys fit now; sibling names its own, as every pet does: nothing changes for it.
   const [work] = (await (await call("GET", "/api/houses")).json()) as HouseView[];
   expect(work!.pets[0]).toMatchObject({ key: "claude", problem: null });
@@ -653,11 +662,14 @@ test("keys: listed with their kind, value and pets; added, changed, removed (not
   expect(picked.house!.pets[0]).toMatchObject({ key: "api", problem: null });
   expect(await text()).toContain("sibling:\n        key: api");
 
-  expect(await keys(await call("PATCH", "/api/keys/claude", { value: "sk-ant-oat01-rotated", note: "Max" }))).toContainEqual({ ...claude, value: "sk-ant-oat01-rotated", note: "Max", pets: [] });
+  // An edit without a value keeps it (write-only: the form never had it); a new one replaces it.
+  expect(await keys(await call("PATCH", "/api/keys/claude", { note: "Max" }))).toContainEqual({ ...claude, note: "Max", pets: [] });
+  expect(await text()).toContain(`value: ${KEY}`);
+  expect(await keys(await call("PATCH", "/api/keys/claude", { value: "sk-ant-oat01-rotated", note: "Max" }))).toContainEqual({ ...claude, credential: describeCredential("sk-ant-oat01-rotated", keyCredentialKind("sk-ant-oat01-rotated")), note: "Max", pets: [] });
   const inUse = await call("DELETE", "/api/keys/api");
   expect(((await inUse.json()) as { error: string }).error).toBe("key 'api' is in use by work/sibling: give it another key first");
-  expect(await keys(await call("DELETE", "/api/keys/claude"))).toEqual([{ name: "api", provider: "anthropic", kind: "API key", value: "sk-ant-api03-web-routes-test", note: "pay as you go", pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null }]);
-  expect(applied).toHaveLength(4);
+  expect(await keys(await call("DELETE", "/api/keys/claude"))).toEqual([{ name: "api", provider: "anthropic", kind: "API key", credential: describeCredential("sk-ant-api03-web-routes-test", keyCredentialKind("sk-ant-api03-web-routes-test")), ...noTimes, note: "pay as you go", pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null }]);
+  expect(applied).toHaveLength(5);
   expect(logged.some((line) => line.includes("web: key api added"))).toBe(true);
   for (const value of [KEY, "sk-ant-oat01-rotated", "sk-ant-api03-web-routes-test"]) expect(logged.join("\n")).not.toContain(value);
 });

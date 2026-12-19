@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { HouseInboxes } from "../../src/app/house-inboxes";
-import { houseInboxSchema, type InboxItem } from "../../src/core/house-inboxes";
+import { HouseInboxes, inboxLinkRedactor, inboxRedactor } from "../../src/app/house-inboxes";
+import { defaultInboxTitle, houseInboxSchema, InboxPollError, type InboxItem } from "../../src/core/house-inboxes";
 import type { House } from "../../src/core/household";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import type { Poller } from "../../src/infra/inbox-pollers";
+import { pollInbox, type Poller } from "../../src/infra/inbox-pollers";
 
 const inbox = () => houseInboxSchema.parse({ name: "mail", title: "Mail", source: { kind: "http", url: "https://example.com/feed" }, channel: "one", pets: ["alice", "bob"], intervalSeconds: 60 });
 const event = (id: string): InboxItem => ({ id, title: "New " + id, text: "External content" });
@@ -313,4 +313,339 @@ test("with inboxes off in the workspace nothing is checked, a manual check is re
   expect(polls).toBe(2);
   release();
   await s.service.stop();
+});
+
+test("a URL credential that looks like nothing in particular never comes out: not in the view, nor in a title or error a poll stores", async () => {
+  const hidden = "alice-private-feed-2024";
+  const url = `https://example.com/feeds/${hidden}/rss`;
+  let fail = false;
+  // The source echoes its own address: in a title, and in the error a poll raises.
+  const poll: Poller = async () => { if (fail) throw new InboxPollError(`Feed at example.com/feeds/${hidden}/rss answered 500`); return { items: [event("one"), { id: "two", title: `New post on ${url}`, text: `Read ${encodeURIComponent(hidden)}` }], cursor: "c" }; };
+  const s = setup(poll, "latest");
+  s.source.source = { kind: "rss", url, headers: {} };
+  s.service.setHouses([s.house]);
+  await s.service.run("work", "mail");
+  fail = true;
+  await s.service.run("work", "mail");
+  const view = s.service.list("work")[0]!;
+  expect(view.inbox.source).toMatchObject({ url: "https://example.com/…/…/…" });
+  expect(view.target).toBe("example.com/…/…/…");
+  expect(view.urlHidden).toBe(true);
+  // The whole URL, as entered and without its scheme, is one unit.
+  expect(view.status.recent.map((each) => each.title)).toContain("New post on [redacted credential]");
+  expect(view.status.error).toBe("Feed at [redacted credential] answered 500");
+  // Stored so, not only shown so.
+  const stored = [...Array(1)].map(() => s.store.get("house.inboxes.v1.work/mail")).join("");
+  for (const text of [JSON.stringify(view), stored, JSON.stringify(s.posted)]) {
+    expect(text).not.toContain(hidden);
+    expect(text).not.toContain(encodeURIComponent(hidden).replace(/-/g, "-"));
+  }
+});
+
+test("short URL credentials are masked as units with their delimiters, a mailbox's 1-character password at any length, and ordinary feeds stay readable", async () => {
+  // A query pair and a user's password of two characters, echoed by the source in a title and an error.
+  let fail = false;
+  const url = "https://u:pw@example.com/feed?k=ab";
+  const poll: Poller = async () => { if (fail) throw new InboxPollError("GET example.com/feed?k=ab as u:pw@ failed"); return { items: [{ id: "one", title: "Fetched with k=ab via u:pw@example.com", text: "the query was ?k=ab" }], cursor: "c" }; };
+  const s = setup(poll, "latest");
+  s.source.source = { kind: "http", url, headers: {} };
+  s.service.setHouses([s.house]);
+  await s.service.run("work", "mail");
+  fail = true;
+  await s.service.run("work", "mail");
+  const view = s.service.list("work")[0]!;
+  const stored = s.store.get("house.inboxes.v1.work/mail")!;
+  for (const text of [JSON.stringify(view.status), stored, JSON.stringify(s.posted)]) for (const unit of ["k=ab", "u:pw@"]) expect(text).not.toContain(unit);
+  expect(view.status.recent[0]!.title).toBe("Fetched with [redacted credential] via [redacted credential]example.com");
+
+  // A mailbox password of one character, in the error a poll raises.
+  const mail = setup(async () => { throw new InboxPollError("login refused: password Q is wrong"); });
+  mail.source.source = { kind: "imap", host: "imap.example.com", port: 993, username: "me@example.com", password: "Q", mailbox: "INBOX" };
+  mail.service.setHouses([mail.house]);
+  await mail.service.run("work", "mail");
+  expect(mail.service.list("work")[0]!.status.error).toBe("login refused: password [redacted credential] is wrong");
+
+  // A public releases feed, a health check and a JSON watch: their own words come through as they are.
+  for (const [source, title, text] of [
+    [{ kind: "rss", url: "https://github.com/oven-sh/bun/releases.atom", headers: {} }, "Bun v1.2.0", "New in github.com/oven-sh/bun/releases: the releases page"],
+    [{ kind: "health", url: "https://example.com/health", headers: {}, timeoutMs: 1000, failures: 1, expectedStatus: 200 }, "example.com/… is healthy", "health checked"],
+    [{ kind: "json-watch", url: "https://example.com/api/status", headers: {}, pointers: ["/status"] }, "JSON changed · example.com/…/…", "/status: \"up\""],
+  ] as const) {
+    const plain = setup(async () => ({ items: [{ id: "x", title, text }], cursor: "c" }), "latest");
+    plain.source.source = source as never;
+    plain.service.setHouses([plain.house]);
+    await plain.service.run("work", "mail");
+    expect([source.kind, plain.posted[0]?.title, plain.posted[0]?.text]).toEqual([source.kind, title, text]);
+  }
+});
+
+test("an inbox's default name is its kind and a number; a health check's events name the inbox, never its address, nor does the connection test", async () => {
+  const hidden = "alice-private-feed-2024";
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("down", { status: 500 }) });
+  try {
+    const url = `http://127.0.0.1:${server.port}/feeds/${hidden}/health`;
+    const source = { kind: "health" as const, url, headers: {}, timeoutMs: 2000, failures: 1, expectedStatus: 200 };
+    expect(defaultInboxTitle("health")).toBe("Health check 1");
+    expect(defaultInboxTitle("health", ["Health check 1", "RSS feed 1"])).toBe("Health check 2");
+    expect(defaultInboxTitle("rss", ["Health check 1"])).toBe("RSS feed 1");
+    const s = setup(pollInbox, "latest");
+    Object.assign(s.source, { title: defaultInboxTitle("health"), source });
+    s.service.setHouses([s.house]);
+    const tested = await s.service.test(s.source);
+    await s.service.run("work", "mail");
+    expect(s.posted[0]!.title).toBe("Health check «Health check 1» is down (HTTP 500)");
+    expect(tested.message).toStartWith("Health check «Health check 1» is down (HTTP 500)");
+    const toBots = [JSON.stringify(tested), JSON.stringify(s.posted), s.store.get("house.inboxes.v1.work/mail")!];
+    for (const text of toBots) { expect(text).not.toContain(hidden); expect(text).not.toContain("/feeds/"); expect(text).not.toContain(`127.0.0.1:${server.port}`); }
+  } finally { server.stop(true); }
+});
+
+/** An inbox polling a real feed on a local server (its links resolved as a reader would), with its history kept. */
+async function feedInbox(path: string, xml: string) {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(xml, { headers: { "content-type": "application/rss+xml" } }) });
+  const port = server.port;
+  const store = new SqliteStore(":memory:");
+  const s = setup(pollInbox, "latest", store);
+  const url = `http://127.0.0.1:${port}${path}`;
+  Object.assign(s.source, { source: { kind: "rss", url, headers: {} } });
+  const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, store.inboxEvents);
+  service.setHouses([s.house]);
+  await service.run("work", "mail");
+  server.stop(true);
+  const history = store.inboxEvents.find("work", "alice", {}).events;
+  return { url, port, service, posted: s.posted, history, everything: JSON.stringify([s.posted, service.list("work"), history, store.get("house.inboxes.v1.work/mail")]) };
+}
+const rss = (items: string, site = "") => `<rss version="2.0"><channel><title>Feed</title>${site ? `<link>${site}</link>` : ""}${items}</channel></rss>`;
+
+test("a feed's relative links resolve against the site it declares, never against its own address; with none declared they are dropped", async () => {
+  const hidden = "alice-private-feed-2024";
+  const items = `<item><guid>1</guid><title>First</title><pubDate>Mon, 30 Nov 2026 12:00:00 GMT</pubDate><link>post1.html</link></item><item><guid>2</guid><title>Second</title><pubDate>Mon, 30 Nov 2026 12:00:00 GMT</pubDate><link>https://blog.example.org/about</link></item>`;
+  const declared = await feedInbox(`/${hidden}/feed.xml`, rss(items, "https://blog.example.org/posts/"));
+  expect(declared.posted.map((item) => item.url).sort()).toEqual(["https://blog.example.org/about", "https://blog.example.org/posts/post1.html"]);
+  const undeclared = await feedInbox(`/${hidden}/feed.xml`, rss(items));
+  expect(undeclared.posted.map((item) => item.url ?? null).sort()).toEqual(["https://blog.example.org/about", null]);
+  // What bots get (the events, the history): nothing of the feed's own address. (Its owner's list shows its host.)
+  for (const feed of [declared, undeclared]) { const toBots = JSON.stringify([feed.posted, feed.history]); expect(toBots).not.toContain(hidden); expect(toBots).not.toContain(`127.0.0.1:${feed.port}`); }
+  // Atom: its own `xml:base` or alternate link, the same.
+  const atom = await feedInbox(`/${hidden}/feed.atom`, `<feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://site.example.net/news/"><title>F</title><entry><id>a</id><title>A</title><link href="a.html"/></entry></feed>`);
+  expect(atom.posted.map((item) => item.url)).toEqual(["https://site.example.net/news/a.html"]);
+});
+
+test("what a feed echoes of its own address is masked: the whole URL, its encoded forms, its path and query, a token in an item's link (the link dropped)", async () => {
+  const token = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+  const path = `/acme/secretword/releases.atom`;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
+    const url = request.url;
+    return new Response(rss(`<item><guid>1</guid><title>Fetched ${url}</title><link>https://github.com/acme/repo/releases?access_token=${token}</link><description>Encoded ${encodeURIComponent(url)} and escaped ${JSON.stringify(url).slice(1, -1).replace(/\//g, "\\/")} and path ${path}?access_token=${token}</description></item>`, "https://github.com/acme/repo"));
+  } });
+  try {
+    const store = new SqliteStore(":memory:");
+    const s = setup(pollInbox, "latest", store);
+    Object.assign(s.source, { source: { kind: "rss", url: `http://127.0.0.1:${server.port}${path}?access_token=${token}`, headers: {} } });
+    const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, store.inboxEvents);
+    service.setHouses([s.house]);
+    await service.run("work", "mail");
+    const everything = JSON.stringify([s.posted, store.inboxEvents.find("work", "alice", {}), store.get("house.inboxes.v1.work/mail")]);
+    for (const word of ["secretword", token, `127.0.0.1:${server.port}`, encodeURIComponent(path)]) expect(everything).not.toContain(word);
+    expect(s.posted[0]!.url).toBeUndefined();
+  } finally { server.stop(true); }
+});
+
+test("units are masked only with their delimiters: a feed's own URL never eats its site's other paths", () => {
+  const redact = (url: string, text: string) => inboxRedactor({ source: { kind: "rss", url, headers: {} } })(text);
+  // The feed's own URL never eats its site's other pages, its own pages under it neither (exact echoes only).
+  expect(redact("https://site.com/blog?format=rss", "Read site.com/blog/my-post and https://site.com/blog/my-post")).toBe("Read site.com/blog/my-post and https://site.com/blog/my-post");
+  expect(redact("https://site.com/feed", "Comments at /feedback-wanted")).toBe("Comments at /feedback-wanted");
+  // Another path's query with the same plain pair (`page=1`): whole (a value goes anywhere only when it could be a secret).
+  expect(redact("https://site.com/x?page=1", "Next: https://site.com/list?page=1")).toBe("Next: https://site.com/list?page=1");
+  // The units themselves still go, with their delimiters.
+  expect(redact("https://site.com/blog?format=rss", "from site.com/blog?format=rss and more")).toBe("from [redacted credential] and more");
+  expect(redact("https://site.com/blog?format=rss", "ends with site.com/blog?format=rss.")).not.toContain("format=rss");
+});
+
+test("an inbox's URL is masked however text carries it: before punctuation, in brackets or a link, with a slash after, percent-encoded, partly encoded, JSON-escaped", () => {
+  const url = "https://example.com/feeds/alice-private";
+  const redact = inboxRedactor({ source: { kind: "rss", url, headers: {} } });
+  const cases: [string, string][] = [
+    [`See ${url}.`, "See [redacted credential]."],
+    [`(${url})`, "([redacted credential])"],
+    [`[feed](${url}), next`, "[feed]([redacted credential]), next"],
+    [`${url}/`, "[redacted credential]/"],
+    [`go to ${encodeURIComponent(url)} now`, "go to [redacted credential] now"],
+    [`path=feeds%2Falice-private&x=1`, "path=[redacted credential]&x=1"],
+    [`{"link":"${url.replace(/\//g, "\\/")}"}`, `{"link":"[redacted credential]"}`],
+  ];
+  for (const [text, masked] of cases) expect([text, redact(text)]).toEqual([text, masked]);
+  for (const [text] of cases) expect(redact(text)).not.toContain("alice-private");
+});
+
+test("masking happens once, from the text as it came: a marker the source wrote itself is text like any other, a 1-character credential beside it masked", () => {
+  const redact = inboxRedactor({ source: { kind: "imap", host: "imap.example.com", port: 993, username: "me", password: "]", mailbox: "INBOX" } });
+  // The source's own `[redacted credential]` hides no `]` of it; and no marker Household puts in is looked into again.
+  expect(redact("see [redacted credential] and ]")).toBe("see [redacted credential[redacted credential] and [redacted credential]");
+  const short = inboxRedactor({ source: { kind: "imap", host: "imap.example.com", port: 993, username: "me", password: "e", mailbox: "INBOX" } });
+  expect(short("e [redacted credential]")).toBe("[redacted credential] [r[redacted credential]dact[redacted credential]d cr[redacted credential]d[redacted credential]ntial]");
+  expect(short("one")).toBe("on[redacted credential]");
+  // Its URL's units and its values in one pass too: no value is looked for inside the marker a unit put in.
+  const both = inboxRedactor({ source: { kind: "http", url: "https://example.com/feeds/abc", headers: { "X-Key": "e" } } });
+  const out = both("at https://example.com/feeds/abc now");
+  expect(out).not.toContain("abc");
+  expect(out.replaceAll("[redacted credential]", "")).not.toMatch(/[[\]]/);
+});
+
+test("masking touches content only: a 1-character credential in an id's digest leaves every id as it was; a metadata key holding it goes whole", async () => {
+  // A mailbox password of one character: `e`, as in any 64-digit hex digest, and as a key of the source's metadata.
+  const poll: Poller = async () => ({ items: [{ id: "event-7", title: "Login e ok", text: "body", metadata: { e: "x e", a: { b: ["e", "c"] } } }], cursor: "c" });
+  const store = new SqliteStore(":memory:");
+  const s = setup(poll, "latest", store);
+  s.source.source = { kind: "imap", host: "imap.example.com", port: 993, username: "me", password: "e", mailbox: "INBOX" };
+  const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: (_h, _i, p) => { s.delivered.push(p); } }, poll, () => 1_000_000, store.inboxEvents);
+  service.setHouses([s.house]);
+  await service.run("work", "mail");
+  await service.run("work", "mail"); // seen already: nothing new, nothing doubled
+  // Its id: the digest Household gave it, `e` among its digits, never masked.
+  const given = s.posted[0]!.id;
+  expect(given).toMatch(/^[0-9a-f]{64}$/);
+  expect(given).toContain("e");
+  const masked = "[redacted credential]";
+  // The key that is the credential is no content to rewrite: that entry goes, the rest masked in place.
+  expect(s.posted.map((item) => [item.title, item.metadata])).toEqual([[`Login ${masked} ok`, { a: { b: [masked, "c"] } }]]);
+  const archive = store.inboxEvents.find("work", "alice", {}).events;
+  expect(archive).toHaveLength(1);
+  expect(archive[0]!.metadata).toEqual({ a: { b: [masked, "c"] } });
+  const state = JSON.parse(store.get("house.inboxes.v1.work/mail")!);
+  expect(state.recent.map((each: { id: string; status: string }) => [each.id, each.status])).toEqual([[given, "delivered"]]); // the mark on the original row
+  expect(s.delivered).toEqual(["alice", "bob"]);
+});
+
+test("a short query secret is masked wherever a query carries it, a link of another path included (the link dropped); the address without its query too, never a page under it", () => {
+  const redact = inboxRedactor({ source: { kind: "rss", url: "https://example.com/feed?key=abc123", headers: {} } });
+  const link = inboxLinkRedactor({ source: { kind: "rss", url: "https://example.com/feed?key=abc123", headers: {} } });
+  expect(link("https://example.com/other?key=abc123")).toBe("");
+  expect(redact("see https://example.com/other?key=abc123 and https://cdn.example.net/x?sig=zz9&token=t0k")).toBe("see https://example.com/other?key=[redacted credential] and https://cdn.example.net/x?sig=[redacted credential]&token=[redacted credential]");
+  // The address without its query, as the source names itself: masked; a page it publishes under it: whole.
+  expect(redact("Feed at example.com/feed, item at example.com/feed/item-1")).toBe("Feed at [redacted credential], item at example.com/feed/item-1");
+  expect(link("https://example.com/feed")).toBe("");
+  expect(link("https://example.com/feed/item-1")).toBe("https://example.com/feed/item-1");
+});
+
+test("the upgrade makes an alert snapshot's kept cursor opaque (its keys, states and titles said by the source), and a cleared alert then says nothing of it; any other cursor is kept byte for byte", async () => {
+  const { suppressPreUpgradeInboxText } = await import("../../src/app/migrations");
+  let alerts: unknown[] = [{ fingerprint: "f1", startsAt: "2026-12-01T00:00:00Z", labels: { alertname: "Disk full" }, annotations: {}, status: { state: "active" } }];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(alerts) });
+  try {
+    const store = new SqliteStore(":memory:");
+    const s = setup(pollInbox, "latest", store);
+    const url = `http://127.0.0.1:${server.port}`;
+    Object.assign(s.source, { source: { kind: "grafana", url, headers: { Authorization: "Bearer graf-token-0001" } } });
+    const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, store.inboxEvents);
+    service.setHouses([s.house]);
+    await service.run("work", "mail");
+    const key = "house.inboxes.v1.work/mail";
+    // As this Household's previous version kept it: the source's own key, state and title (a credential in them, say).
+    const state = JSON.parse(store.get(key)!);
+    state.cursor = JSON.stringify({ entries: { "f1:2026-12-01T00:00:00Z": { state: "active graf-token-0001", title: "Disk full on graf-token-0001" } }, generation: 1 });
+    store.set(key, JSON.stringify(state));
+    // A custom HTTP source's own cursor, with an `entries` object of its own: not an alert snapshot.
+    const custom = JSON.stringify({ entries: { a: { state: "x", title: "keep me" } }, next: 7 });
+    store.set("house.inboxes.v1.work/custom", JSON.stringify({ fingerprint: "f", cursor: custom }));
+    const http = { ...s.source, name: "custom", source: { kind: "http" as const, url: "https://example.com/inbox", headers: {} } };
+    store.inboxEvents.record("work", http, { id: "x", title: "t", text: "t" });
+    await suppressPreUpgradeInboxText({ records: store, config: { load: async () => ({ houses: [{ ...s.house, inboxes: [s.source, http] }], keys: [] }) as never, document: async () => { throw new Error("unused"); }, renameInbox: async () => {} }, key: new Uint8Array(32) });
+    for (const word of ["Disk full", "graf-token-0001", "f1:2026"]) expect(store.get(key)).not.toContain(word);
+    expect(JSON.parse(store.get("house.inboxes.v1.work/custom")!).cursor).toBe(custom);
+    alerts = [];
+    await service.run("work", "mail");
+    expect(s.posted.at(-1)!.title).toBe("An alert is no longer active");
+    expect(s.posted.at(-1)!.metadata).toMatchObject({ state: "absent", previousState: "unknown" });
+    expect(JSON.stringify(s.posted.slice(1))).not.toContain("graf-token-0001");
+    expect(JSON.stringify(s.posted.slice(1))).not.toContain("Disk full");
+  } finally { server.stop(true); }
+});
+
+test("a subscription's query value goes anywhere only when it could be a secret; plain ones stay masked as their own pair, credential-named ones anywhere", () => {
+  const redact = (url: string, text: string) => inboxRedactor({ source: { kind: "http", url, headers: {} } })(text);
+  const link = (url: string, text: string) => inboxLinkRedactor({ source: { kind: "rss", url, headers: {} } })(text);
+  // Plain values (`lang=en`, `page=1`, `limit=50`): an ordinary link, a count, survive.
+  expect(link("https://site.com/feed?lang=en", "https://site.com/post/1?lang=en")).toBe("https://site.com/post/1?lang=en");
+  expect(redact("https://api.example.com/events?page=1&limit=50", "count=1, total=50")).toBe("count=1, total=50");
+  // As their own pair, standing alone: masked still.
+  expect(redact("https://api.example.com/events?page=1&limit=50", "asked with limit=50")).toBe("asked with [redacted credential]");
+  // A value that could be a secret, under a neutral name: masked in another link too.
+  expect(redact("https://site.com/feed?u=a8f3k2m9", "see https://site.com/other?ref=a8f3k2m9")).toBe("see https://site.com/other?ref=[redacted credential]");
+  // A credential-named one: anywhere, at any length.
+  expect(redact("https://site.com/feed?key=ab", "see https://cdn.example.net/x?key=ab")).toBe("see https://cdn.example.net/x?key=[redacted credential]");
+});
+
+test("a credential-named query value of the subscription is masked anywhere, at any length, even alone, as a whole token only", async () => {
+  const redact = inboxRedactor({ source: { kind: "rss", url: "https://example.com/feed?key=ab9", headers: {} } });
+  expect(redact("your key is ab9, abba stays, xab9y too")).toBe("your key is [redacted credential], abba stays, xab9y too");
+  // In an event's metadata value too, as it comes in.
+  const poll: Poller = async () => ({ items: [{ id: "x", title: "t", text: "key ab9", metadata: { k: "ab9", band: "abba" } }], cursor: "c" });
+  const store = new SqliteStore(":memory:");
+  const s = setup(poll, "latest", store);
+  s.source.source = { kind: "rss", url: "https://example.com/feed?key=ab9", headers: {} };
+  s.service.setHouses([s.house]);
+  await s.service.run("work", "mail");
+  expect(s.posted.map((item) => [item.text, item.metadata])).toEqual([["key [redacted credential]", { k: "[redacted credential]", band: "abba" }]]);
+});
+
+test("an alert's id is the install key's, per workspace and inbox: the same alert differs between inboxes and installs, and stays across a credential rotation", async () => {
+  const { alertScope } = await import("../../src/app/house-inboxes");
+  const alerts = [{ fingerprint: "f1", startsAt: "2026-12-01T00:00:00Z", labels: { alertname: "Disk" }, annotations: {}, status: { state: "active" } }];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(alerts) });
+  try {
+    const url = `http://127.0.0.1:${server.port}`;
+    const alertOf = async (key: Uint8Array, name: string, token: string) => {
+      const s = setup(pollInbox, "latest");
+      Object.assign(s.source, { name, source: { kind: "grafana", url, headers: { Authorization: `Bearer ${token}` } } });
+      const service = new HouseInboxes(s.store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, undefined, key);
+      service.setHouses([s.house]);
+      await service.run("work", name);
+      return String(s.posted[0]!.metadata!.alert);
+    };
+    const one = new Uint8Array(32).fill(1), two = new Uint8Array(32).fill(2);
+    const first = await alertOf(one, "alerts", "token-a");
+    expect(first).toMatch(/^[0-9a-f]{32}$/);
+    expect(await alertOf(one, "alerts", "token-b")).toBe(first); // a credential rotated: the same alert
+    expect(await alertOf(one, "other-alerts", "token-a")).not.toBe(first); // another inbox
+    expect(await alertOf(two, "alerts", "token-a")).not.toBe(first); // another install
+    // Not of the address: the same inbox under another URL keeps its scope (what keys it is the install's and the inbox's).
+    expect(alertScope(one, "work", "alerts")).not.toContain(url);
+  } finally { server.stop(true); }
+});
+
+test("the upgrade converts a kept alert cursor with the ids its polls make: an alert still firing brings no event", async () => {
+  const { suppressPreUpgradeInboxText } = await import("../../src/app/migrations");
+  const alerts = [{ fingerprint: "f1", startsAt: "2026-12-01T00:00:00Z", labels: { alertname: "Disk" }, annotations: {}, status: { state: "active" } }];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(alerts) });
+  try {
+    const key = new Uint8Array(32).fill(7);
+    const store = new SqliteStore(":memory:");
+    const s = setup(pollInbox, "latest", store);
+    Object.assign(s.source, { source: { kind: "grafana", url: `http://127.0.0.1:${server.port}`, headers: {} } });
+    const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, store.inboxEvents, key);
+    service.setHouses([s.house]);
+    await service.run("work", "mail");
+    // As the previous version kept it: the alert by the source's own key and state.
+    const state = JSON.parse(store.get("house.inboxes.v1.work/mail")!);
+    state.cursor = JSON.stringify({ entries: { "f1:2026-12-01T00:00:00Z": { state: "active", title: "Disk" } }, generation: 3 });
+    store.set("house.inboxes.v1.work/mail", JSON.stringify(state));
+    await suppressPreUpgradeInboxText({ records: store, config: { load: async () => ({ houses: [s.house], keys: [] }) as never, document: async () => { throw new Error("unused"); }, renameInbox: async () => {} }, key });
+    const before = s.posted.length;
+    await service.run("work", "mail");
+    expect(s.posted.slice(before)).toEqual([]);
+  } finally { server.stop(true); }
+});
+
+test("a numeric credential of the subscription a source sends back as a JSON number is masked by its text; a switch's word stays", async () => {
+  const poll: Poller = async () => ({ items: [{ id: "x", title: "t", text: "pin 482913, auth true", metadata: { pin: 482913, other: 7, ok: true, list: [482913] } }], cursor: "c" });
+  const s = setup(poll, "latest");
+  s.source.source = { kind: "http", url: "https://example.com/events?pin=482913&auth=true", headers: {} };
+  s.service.setHouses([s.house]);
+  await s.service.run("work", "mail");
+  expect(s.posted.map((item) => [item.text, item.metadata])).toEqual([["pin [redacted credential], auth true", { pin: "[redacted credential]", other: 7, ok: true, list: ["[redacted credential]"] }]]);
+  // A switch's word (`auth=true`) is masked only as its own pair; a short credential still anywhere.
+  const redact = inboxRedactor({ source: { kind: "rss", url: "https://example.com/feed?auth=true&key=ab", headers: {} } });
+  expect(redact("true story: ab, see ?auth=true")).toBe("true story: [redacted credential], see ?auth=[redacted credential]");
 });

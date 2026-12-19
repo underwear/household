@@ -250,7 +250,8 @@ export class Delivery {
   withdraw(house: string, pet: string, match: (message: Message) => boolean): number {
     const box = this.boxes.get(key(house, pet));
     if (!box) return 0;
-    const taken = box.inbox.withdraw(match);
+    // What is being typed now is handed out already: it stays.
+    const taken = box.inbox.withdraw((message) => !box.sending.some(({ id }) => id === message.id) && match(message));
     for (const message of taken) this.mark(message, "rejected");
     // What waited behind them may go now.
     if (taken.length) void this.flush(house, pet);
@@ -746,6 +747,8 @@ export class Delivery {
           void Promise.all(fetching.map((message) => this.fetch(house, pet, box, message))).then(() => this.flush(house, pet));
           return;
         }
+        // Picked before the probe, the quiet wait or the files: one withdrawn meanwhile is not sent (pick again).
+        if (!box.inbox.holds(next.messages)) continue;
         const messages = next.messages as [Message, ...Message[]];
         box.sending = messages;
         const zone = this.timezone?.();
@@ -800,7 +803,7 @@ export class Delivery {
           return;
         }
         // Once typed, a message is never typed again: a retry could leave it twice in the agent's input.
-        box.inbox.delivered(messages.length);
+        box.inbox.delivered(messages);
         box.refusal = undefined;
         box.retry.reset();
         const what = messages.length === 1 ? "message" : `batch of ${messages.length} messages`;

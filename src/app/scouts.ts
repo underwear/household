@@ -16,6 +16,7 @@ import { withoutHidden } from "../core/hidden-text";
 import { channelKey, parsePlaceKey, petPlaceKey } from "../core/channels";
 import { quietly } from "./quietly";
 import { HouseholdError } from "../core/errors";
+import { redactValues } from "../core/redact";
 
 export interface ScoutDeps {
   otherAllocations?(house: string): ResourceAllocation[];
@@ -23,7 +24,12 @@ export interface ScoutDeps {
   place?(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string };
   channel?(house: string, pet: string): string | undefined;
   choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal, channel?: string, origin?: string): Promise<Decision | undefined>;
-  prepare(run: ScoutRun, secrets: Record<string,string>): Promise<Pet["scout"]>;
+  /**
+   * Prepares the run's VM. `inVm`: told the values that go into it (keys with `via: "vm"`), read from the very config
+   * the VM is made from, before it is made: what a log of the run masks. Never a second read that a rotation in
+   * between could make differ.
+   */
+  prepare(run: ScoutRun, secrets: Record<string,string>, inVm?: (values: readonly string[]) => void): Promise<Pet["scout"]>;
   launch(): Promise<unknown>; ready(run: ScoutRun): Promise<boolean>;
   /**
    * The run's VM and Docker disk are to go (a deletion intent, app/deletions.ts): said before each reload that cleans
@@ -37,7 +43,6 @@ export interface ScoutDeps {
   notice(run: ScoutRun, text: string): Promise<void>;
   send(house: string, pet: string, text: string): void;
   secret(run: ScoutRun, key: string, value: string): Promise<void>;
-  values?(run: ScoutRun): Promise<string[]>;
   collect?(run: ScoutRun, files?: string[]): Promise<ScoutFile[]>;
   file?(run: ScoutRun, name: string): Promise<string | undefined>;
   passFiles?(run: ScoutRun, files: string[]): Promise<string[]>;
@@ -229,7 +234,11 @@ export class Scouts {
   }
   /** The values of a run's secrets that went into its VM (and its owner-approved ones): for a log's redactor, never for a bot. */
   secretValues(_house:string,id:string): string[] { return [...(this.secrets.get(id)??[])]; }
-  redact(house:string,id:string,text:string): string { for (const value of [...(this.secrets.get(id)??[])].sort((a,b)=>b.length-a.length)) if(value) text=text.split(value).join("[masked]"); return text; }
+  /**
+   * `text` with the run's values masked, as they are and URL-encoded or in base64 (`redactValues`), at any length:
+   * a secret of one character too (a run's own values; a garbled diagnostic is the price of a value that short).
+   */
+  redact(_house:string,id:string,text:string): string { return redactValues(text,this.secrets.get(id)??[],"[masked]",1); }
   redactPayload(c:PetIdentity,value:unknown):unknown {
     if (!this.isScout(c)) return value;
     if(typeof value==="string") return this.redact(c.house,c.pet,value);
@@ -323,10 +332,10 @@ export class Scouts {
    */
   async ownerSpawn(house:string,scout:string,input:{task:unknown;pet?:unknown;place?:unknown;placement?:unknown}) {
     const h=(await this.deps.configured()).houses.find(each=>each.name===house);
-    if(!h)throw new Error("Unknown workspace");
-    if(input.pet!==undefined&&(typeof input.pet!=="string"||!input.pet))throw new Error("pet: a bot of the workspace");
+    if(!h)throw new HouseholdError("Unknown workspace");
+    if(input.pet!==undefined&&(typeof input.pet!=="string"||!input.pet))throw new HouseholdError("pet: a bot of the workspace");
     const pet=(input.pet as string|undefined)??h.pets.find(p=>p.enabled!==false&&h.channels.some(ch=>ch.pets.includes(p.name)))?.name;
-    if(!pet)throw new Error("A scout's thread opens in a bot's channel: this workspace has no enabled bot in a channel");
+    if(!pet)throw new HouseholdError("A scout's thread opens in a bot's channel: this workspace has no enabled bot in a channel");
     return this.spawn({house,pet},{scout,task:input.task,place:input.place,placement:input.placement},true);
   }
   private async begin(r:ScoutRun,values:Record<string,string>) {
@@ -350,8 +359,7 @@ export class Scouts {
     const h=(await this.deps.configured()).houses.find(h=>h.name===r.house);
     if(!h||!houseFeatures(h).scouts){await this.end(r,"cancelled");return;}
     assertWorkspaceCapacity(h, [...this.allocations(r.house).filter(a => a.name !== r.id), ...this.deps.otherAllocations?.(r.house) ?? []], d.resources);
-    this.secrets.set(r.id,[...(this.secrets.get(r.id)??[]),...await this.deps.values?.(r)??[]]);
-    const metadata=await this.deps.prepare(r,values);
+    const metadata=await this.deps.prepare(r,values,inVm=>{this.secrets.set(r.id,[...(this.secrets.get(r.id)??[]),...inVm]);});
     if(terminal(r.status)){await this.deps.remove(r);return;}
     // Running written first; only then is it launched (placed): a failed write leaves no launch to start it.
     this.update(r,n=>{n.status="running";n.startedAt=this.now();});
@@ -824,9 +832,9 @@ export class Scouts {
   async launchProbe(house:string,capability:CapabilityDefinition) {
     const r=await this.serial(async()=>{
       const config=await this.deps.configured(),h=config.houses.find(h=>h.name===house);
-      if(!h||!houseFeatures(h).scouts)throw new Error("Scouts are disabled");
+      if(!h||!houseFeatures(h).scouts)throw new HouseholdError("Scouts are disabled");
       const owner=capability.owner?h.scouts?.find(s=>s.name===capability.owner):undefined,runtime=scoutRuntime(h,owner);
-      if(!runtime.agent)throw new Error(owner?"Choose a harness first (Scouts → Settings, or this scout's own)":"Choose the scouts' harness first (Scouts → Settings)");
+      if(!runtime.agent)throw new HouseholdError(owner?"Choose a harness first (Scouts → Settings, or this scout's own)":"Choose the scouts' harness first (Scouts → Settings)");
       assertWorkspaceCapacity(h, [...this.allocations(house), ...this.deps.otherAllocations?.(house) ?? []], runtime.resources);
       const definition:ScoutRunDefinition={name:capability.name,description:`Test of ${capability.name}`,instructions:"",capabilities:[capability.name],...structuredClone(runtime.agent),resources:runtime.resources};
       const run:ScoutRun={probe:true,id:`scout-${randomBytes(5).toString('hex')}`,house,scout:capability.name,parent:h.pets[0]?.name??"owner",task:"Test install",report:"owner",status:"running",createdAt:this.now(),startedAt:this.now(),steps:0,actions:[],secretRequests:[],files:[],definition,capabilities:[structuredClone(capability)]};
@@ -834,9 +842,8 @@ export class Scouts {
     });
     // The VM starts outside the queue: a slow install must not hold every pet's scout_spawn.
     try {
-      this.secrets.set(r.id,await this.deps.values?.(r)??[]);
-      const metadata=await this.deps.prepare(r,{});this.launches.set(r.id,metadata!);
-      await this.deps.launch();if(!await this.deps.ready(r))throw new Error("The test VM did not become ready");
+      const metadata=await this.deps.prepare(r,{},inVm=>{this.secrets.set(r.id,[...inVm]);});this.launches.set(r.id,metadata!);
+      await this.deps.launch();if(!await this.deps.ready(r))throw new HouseholdError("The test VM did not become ready");
     } catch(e){await this.end(r,"failed");throw e;}
     return r;
   }

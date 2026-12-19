@@ -118,7 +118,9 @@ export function TextField({ label, hideLabel, hint, help, error, warning, value,
         className={mono ? "control mono" : "control"}
         value={value}
         onChange={(event) => onChange(event.target.value)}
-        autoComplete="off"
+        // A browser fills a saved password into a password field despite "off": "new-password" keeps it out of a
+        // form that would save it as a key or token.
+        autoComplete={input.type === "password" ? "new-password" : "off"}
         spellCheck={mono ? false : undefined}
         autoCapitalize={mono ? "off" : undefined}
       />

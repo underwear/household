@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parse, stringify } from "yaml";
 import { ConfigStore } from "../../src/infra/config-store";
 import { parseHousehold } from "../../src/infra/config-schema";
+import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { tempDir } from "../helpers";
 
 const config = { houses: { work: { resources: { cpus: 8, memoryMiB: 8192 }, network: { allow: [] }, pets: { sibling: { cpus: 2, memoryMiB: 2048, enabled: false } } } } };
@@ -31,7 +32,7 @@ test("migration drops counts, preserves zero-count off switches, persists a budg
   expect(raw.features).toEqual({ scouts: false, sideworkers: false });
   expect(raw.scoutLimits).toEqual({ cpus: 1 });
   expect(raw.sideworkerLimits).toBeUndefined(); // bots size each sideworker (migration 6)
-  expect(parse(await Bun.file(path).text()).version).toBe(9);
+  expect(parse(await Bun.file(path).text()).version).toBe(CONFIG_VERSION);
 });
 
 test("an unmigrated config with sideworkers' old default size still loads, without it", async () => {

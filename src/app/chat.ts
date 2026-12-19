@@ -333,7 +333,9 @@ ${item.text}${item.url ? "\n\n" + item.url : ""}`;
       : await spot.channel.notice(place, `<b>${escape(inbox.title)} · ${escape(item.title)}</b>
 
 ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "html");
-    this.records.remember(house, { refs: [...refs, ref], place: place.id, pet: inbox.pets[0] ?? "", journals: [...inbox.pets], sender: { kind: "household" }, text, excerpt: headAndTail(text), relayed: true });
+    // Its inbox's facts as a delivery's header shows them (`deliverInbox`): the history a bot reads names the inbox the same way.
+    const shown = { inbox: inbox.name, source: inbox.source.kind, inboxTitle: inbox.title, eventTitle: item.title, ...(item.occurredAt ? { occurredAt: item.occurredAt } : {}) };
+    this.records.remember(house, { refs: [...refs, ref], place: place.id, pet: inbox.pets[0] ?? "", journals: [...inbox.pets], sender: { kind: "household" }, text, excerpt: headAndTail(text), relayed: true, facts: { shown } });
   }
 
   deliverInbox(house: string, inbox: HouseInbox, pet: string, item: InboxItem, receivedAt?: string): void {

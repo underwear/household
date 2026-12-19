@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { pollInbox, transitions } from "../../src/infra/inbox-pollers";
+import { alertKey, pollInbox, transitions, upgradeAlertCursor } from "../../src/infra/inbox-pollers";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 
 test("HTTP contract sends cursor, limit and authorization; rejects redirects and malformed responses", async () => {
@@ -26,18 +26,22 @@ test("HTTP contract sends cursor, limit and authorization; rejects redirects and
   } finally { server.stop(true); }
 });
 test("monitor transitions are quiet when unchanged, include recovery, and drain batches over 50", () => {
+  const S = "https://grafana.example.com";
   const a = { state: "active", title: "CPU", text: "busy" };
-  const first = transitions({ cpu: a });
+  const first = transitions({ cpu: a }, undefined, S);
   expect(first.items).toHaveLength(1);
-  expect(transitions({ cpu: a }, first.cursor).items).toHaveLength(0);
-  const cleared = transitions({}, first.cursor);
-  expect(cleared.items[0]!.title).toContain("No longer active");
-  const reactivated = transitions({ cpu: a }, cleared.cursor);
+  expect(transitions({ cpu: a }, first.cursor, S).items).toHaveLength(0);
+  const cleared = transitions({}, first.cursor, S);
+  // By its key only: the cursor keeps no title (what a source said is masked as it comes in; the cursor is not).
+  expect(cleared.items[0]!.title).toBe("An alert is no longer active");
+  expect(cleared.items[0]!.metadata).toMatchObject({ alert: alertKey(S, "cpu"), state: "absent", previousState: "firing" });
+  expect(first.cursor).not.toContain("title");
+  const reactivated = transitions({ cpu: a }, cleared.cursor, S);
   expect(reactivated.items[0]!.id).not.toBe(first.items[0]!.id);
   const many = Object.fromEntries(Array.from({ length: 120 }, (_, n) => [String(n), a]));
-  const one = transitions(many), two = transitions(many, one.cursor), three = transitions(many, two.cursor);
+  const one = transitions(many, undefined, S), two = transitions(many, one.cursor, S), three = transitions(many, two.cursor, S);
   expect([one.items.length, two.items.length, three.items.length]).toEqual([50, 50, 20]);
-  expect(transitions(many, three.cursor).items).toHaveLength(0);
+  expect(transitions(many, three.cursor, S).items).toHaveLength(0);
 });
 test("Grafana baseline and Datadog monitor state use documented API endpoints", async () => {
   let kind = "grafana", state = "Alert";
@@ -70,11 +74,31 @@ test("config rejects transport header overrides, embedded URL credentials and un
   ]) expect(houseInboxSchema.safeParse(bad).success).toBe(false);
 });
 
-test("alert cursor retains only identity, state and title, not repeated message bodies", () => {
-  const result = transitions({ cpu: { state: "active", title: "CPU", text: "large body".repeat(1000) } });
+test("an alert cursor keeps opaque keys and states of a fixed set: no title, no source's key or words; an old one is read as such, and nothing of it comes out again", () => {
+  const S = "https://grafana.example.com";
+  const result = transitions({ cpu: { state: "active", title: "CPU", text: "large body".repeat(1000) } }, undefined, S);
   expect(result.cursor!.length).toBeLessThan(200);
-  expect(result.cursor).not.toContain("large body");
-  expect(transitions({ cpu: { state: "active", title: "CPU", text: "changed annotation" } }, result.cursor).items).toHaveLength(0);
+  for (const word of ["large body", "CPU", "cpu", "active"]) expect(result.cursor).not.toContain(word);
+  expect(JSON.parse(result.cursor!)).toEqual({ v: 2, tag: expect.stringMatching(/^[0-9a-f]{32}$/), entries: { [alertKey(S, "cpu")]: { state: "firing" } }, generation: 1 });
+  // Read under another scope (a new install key): nothing of it compares, the alerts now are the baseline, quietly.
+  expect(transitions({ mem: { state: "active", title: "Mem", text: "" } }, result.cursor, "another install").items).toEqual([]);
+  // The upgrade meeting such a cursor leaves it so: its first poll still takes the baseline quietly, a later change says so.
+  const migrated = upgradeAlertCursor(result.cursor!, "another install");
+  expect(migrated).toBe(result.cursor!);
+  const firing = { mem: { state: "active", title: "Mem", text: "" }, disk: { state: "active", title: "Disk", text: "" } };
+  const baseline = transitions(firing, migrated, "another install");
+  expect(baseline.items).toEqual([]);
+  expect(transitions({ ...firing, disk: { state: "ok", title: "Disk", text: "" } }, baseline.cursor, "another install").items).toHaveLength(1);
+  expect(transitions({ cpu: { state: "active", title: "CPU", text: "changed annotation" } }, result.cursor, S).items).toHaveLength(0);
+  // A cursor kept before: its key and state hold a credential (a source said them). Read (or upgraded), then cleared.
+  const old = JSON.stringify({ entries: { "tok-SECRET123:2026": { state: "Alerting tok-SECRET123", title: "x tok-SECRET123" } }, generation: 4 });
+  expect(upgradeAlertCursor(old, S)).not.toContain("SECRET123");
+  for (const cursor of [old, upgradeAlertCursor(old, S)]) {
+    const cleared = transitions({}, cursor, S);
+    expect(cleared.items).toHaveLength(1);
+    expect(JSON.stringify(cleared)).not.toContain("SECRET123");
+    expect(cleared.items[0]!.metadata).toMatchObject({ state: "absent", previousState: "unknown" });
+  }
 });
 
 test("JSON watcher compares canonical fields, missing vs null, recurrence and persisted hashes", async () => {
@@ -112,30 +136,30 @@ test("health checks debounce failure, emit recovery once, and distinguish parent
   let status = 200;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ignored", {status}) });
   const source = {kind: "health" as const, url: `http://127.0.0.1:${server.port}/health?token=secret#x`, headers: {}, failures: 2, timeoutMs: 1000, expectedStatus: 200};
-  const where = `127.0.0.1:${server.port}/health`;
-  const poll = (cursor?: string) => pollInbox(source, cursor, "new", new AbortController().signal);
+  // Its events name the inbox, never its address (a bot never gets it).
+  const poll = (cursor?: string) => pollInbox(source, cursor, "new", new AbortController().signal, "Status page");
   try {
     let result = await poll(); expect(result.items).toHaveLength(0);
     status = 503;
     result = await poll(result.cursor); expect(result.items).toHaveLength(0);
-    result = await poll(result.cursor); expect(result.items[0]!.title).toBe(`${where} is down`);
-    // Which endpoint, for the bot and the channel: its host and path, never its query (a token may ride there).
-    expect(result.items[0]!.url).toBe(`http://${where}`);
-    expect(result.items[0]!.metadata).toMatchObject({ endpoint: where, state: "down" });
-    expect(JSON.stringify(result.items[0])).not.toContain("secret");
+    result = await poll(result.cursor); expect(result.items[0]!.title).toBe("Health check «Status page» is down (HTTP 503)");
+    expect(result.items[0]!.url).toBeUndefined();
+    expect(result.items[0]!.metadata).toMatchObject({ state: "down", httpStatus: 503 });
+    for (const word of ["secret", "127.0.0.1", "/health"]) expect(JSON.stringify(result.items[0])).not.toContain(word);
     result = await poll(result.cursor); expect(result.items).toHaveLength(0);
     status = 200;
-    result = await poll(result.cursor); expect(result.items[0]!.title).toBe(`${where} recovered`);
+    result = await poll(result.cursor); expect(result.items[0]!.title).toBe("Health check «Status page» is back");
     result = await poll(result.cursor); expect(result.items).toHaveLength(0);
     status = 503; source.failures = 1;
-    result = await poll(); expect(result.items[0]!.title).toBe(`${where} is down`); expect(result.baselineHandled).toBe(true);
+    result = await poll(); expect(result.items[0]!.title).toBe("Health check «Status page» is down (HTTP 503)"); expect(result.baselineHandled).toBe(true);
     const controller = new AbortController(); controller.abort();
     await expect(pollInbox(source, result.cursor, "new", controller.signal)).rejects.toThrow("cancelled");
   } finally { server.stop(true); }
 });
 
 test("RSS/Atom baseline consumes the whole feed; latest brings its newest 50 once; a burst arrives whole, oldest first; namespaces, CDATA and links work", async () => {
-  let xml = '<rss version="2.0"><channel><title>Feed</title>' + Array.from({length: 120}, (_,i) => `<item><guid>${i}</guid><title>Entry ${i}</title><description><![CDATA[<b>Hello</b> world]]></description><link>/item/${i}</link></item>`).join("") + '</channel></rss>';
+  // The feed declares its site: its relative links resolve against it (never against the address it is fetched from).
+  let xml = '<rss version="2.0"><channel><title>Feed</title><link>https://site.example/</link>' + Array.from({length: 120}, (_,i) => `<item><guid>${i}</guid><title>Entry ${i}</title><description><![CDATA[<b>Hello</b> world]]></description><link>/item/${i}</link></item>`).join("") + '</channel></rss>';
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(xml) });
   const source = { kind: "rss" as const, url: `http://127.0.0.1:${server.port}/feed`, headers: {} };
   const poll = (cursor?: string, initial: "new" | "latest" = "new") => pollInbox(source, cursor, initial, new AbortController().signal);
@@ -148,13 +172,13 @@ test("RSS/Atom baseline consumes the whole feed; latest brings its newest 50 onc
     expect([a.items.length, b.items.length]).toEqual([50, 0]);
     expect(a.items.map(item => item.title)).toEqual(Array.from({ length: 50 }, (_, i) => `Entry ${49 - i}`));
     expect(a.items.at(-1)!.text).toBe("Hello world");
-    expect(a.items.at(-1)!.url).toBe(`http://127.0.0.1:${server.port}/item/0`);
+    expect(a.items.at(-1)!.url).toBe("https://site.example/item/0");
     // 120 entries new since the last check: all of them, 50 a check, oldest first.
     xml = xml.replace("<title>Feed</title>", "<title>Feed</title>" + Array.from({length: 120}, (_,i) => `<item><guid>n${i}</guid><title>New ${i}</title><pubDate>${new Date(Date.UTC(2026, 10, 30, 12, 0, 120 - i)).toUTCString()}</pubDate></item>`).join(""));
     const n1 = await poll(b.cursor), n2 = await poll(n1.cursor), c = await poll(n2.cursor);
     expect([n1.items.length, n2.items.length, c.items.length]).toEqual([50, 50, 20]);
     expect([n1.items[0]!.title, n2.items[0]!.title, c.items.at(-1)!.title]).toEqual(["New 119", "New 69", "New 0"]);
-    xml = '<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"><atom:title>Atom</atom:title><atom:entry><atom:id>new</atom:id><atom:title>A &amp; B</atom:title><atom:summary>Summary</atom:summary><atom:link rel="self" href="/api"/><atom:link rel="alternate" href="/article"/><atom:updated>2026-11-09T12:00:00Z</atom:updated></atom:entry></atom:feed>';
+    xml = '<atom:feed xmlns:atom="http://www.w3.org/2005/Atom" xml:base="https://site.example/"><atom:title>Atom</atom:title><atom:entry><atom:id>new</atom:id><atom:title>A &amp; B</atom:title><atom:summary>Summary</atom:summary><atom:link rel="self" href="/api"/><atom:link rel="alternate" href="/article"/><atom:updated>2026-11-09T12:00:00Z</atom:updated></atom:entry></atom:feed>';
     const atom = await poll(c.cursor);
     expect(atom.items[0]!.title).toBe("A & B"); expect(atom.items[0]!.url).toEndWith("/article");
     expect(atom.items[0]!.occurredAt).toBe("2026-11-09T12:00:00.000Z");
@@ -228,16 +252,16 @@ test("a healthy inbox loses nothing on upgrade; a feed turned over whole brings 
   } finally { server.stop(true); }
 });
 
-test("a token in a watched URL's path never reaches an event: not its title, link or facts", async () => {
+test("a watched URL never reaches an event, a token in its path least of all: not its title, link or facts", async () => {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ ok: true, result: [] }) });
   const url = `http://127.0.0.1:${server.port}/bot123456:AAHsecretsecretsecret/getUpdates?offset=1`;
   try {
-    const watch = await pollInbox({ kind: "json-watch" as const, url, headers: {}, pointers: [] }, undefined, "latest", new AbortController().signal);
-    const health = await pollInbox({ kind: "health" as const, url, headers: {}, failures: 1, timeoutMs: 1000, expectedStatus: 500 }, undefined, "new", new AbortController().signal);
+    const watch = await pollInbox({ kind: "json-watch" as const, url, headers: {}, pointers: [] }, undefined, "latest", new AbortController().signal, "Updates");
+    const health = await pollInbox({ kind: "health" as const, url, headers: {}, failures: 1, timeoutMs: 1000, expectedStatus: 500 }, undefined, "new", new AbortController().signal, "Updates");
     for (const item of [...watch.items, ...health.items]) {
-      expect(JSON.stringify(item)).not.toContain("AAHsecret");
-      expect(item.title).toContain(`127.0.0.1:${server.port}/…/getUpdates`);
-      expect(item.url).toBe(`http://127.0.0.1:${server.port}/`);
+      for (const word of ["AAHsecret", "127.0.0.1", "getUpdates", "offset"]) expect(JSON.stringify(item)).not.toContain(word);
+      expect(item.title).toContain("«Updates»");
+      expect(item.url).toBeUndefined();
     }
     expect(watch.items.length + health.items.length).toBe(2);
   } finally { server.stop(true); }

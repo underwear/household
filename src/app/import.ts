@@ -4,6 +4,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { HouseholdError } from "../core/errors";
+import { installKeyFile, installKeyProblem } from "../infra/secrets";
 import { ConfigStore } from "../infra/config-store";
 import { schemaVersion } from "../infra/db-snapshot";
 import { copyPlainTree } from "../infra/plain-tree";
@@ -32,13 +33,13 @@ const databaseFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`];
  * `signal` aborts; the unpacked archive (keys and tokens in plain form) is always removed.
  */
 export async function importHousehold(
-  { paths, runtime, log, now = () => new Date() }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), tmpDir }: BackupDeps,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},
 ): Promise<void> {
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new HouseholdError(`no such file: ${file}`);
   if (existsSync(paths.database)) sideworkerBackupStamp(paths.database);
-  const staging = mkdtempSync(join(tmpdir(), "household-import-"));
+  const staging = mkdtempSync(join(tmpDir ?? tmpdir(), "household-import-"));
   const skillStorage = new HostHomeStorage(houseSkillsRoot(paths.stateDir));
   const cancelSkills = () => skillStorage.cancel();
   signal?.addEventListener("abort", cancelSkills, { once: true });
@@ -68,6 +69,11 @@ export async function importHousehold(
     const tls = checked(BACKUP.tls);
     for (const name of tls.files) if (!TLS_FILES.includes(name)) log(`ignored: ${BACKUP.tls}/${name} (a backup carries only the CA)`);
     const ca = tls.files.filter((name) => TLS_FILES.includes(name));
+    // This install's own key, when the archive has it (one made before it has none: a new key is made on the next start).
+    const key = lstatSync(join(root, BACKUP.installKey), { throwIfNoEntry: false }) ? entry(BACKUP.installKey) : undefined;
+    // Checked as a start would check it, before anything here moves: a key the daemon would refuse is no restore.
+    const keyProblem = key ? installKeyProblem(readFileSync(key)) : undefined;
+    if (keyProblem) throw new HouseholdError(`the backup's ${BACKUP.installKey} ${keyProblem}: nothing was restored (remove it from the archive to restore without it: a new one is made on start)`);
     const household = await new ConfigStore(config).load();
     const schema = schemaVersion(database);
     if (schema > SCHEMA_VERSION) {
@@ -112,7 +118,7 @@ export async function importHousehold(
       }
     }
     if (blocked.length > 0) throw new HouseholdError(blocked.join("\n"));
-    const present = [paths.configFile, ...databaseFiles(paths.database), ...(ca.length > 0 ? [paths.tlsDir] : []), ...auth.map(({ target }) => target)].filter((path) => existsSync(path));
+    const present = [paths.configFile, ...databaseFiles(paths.database), ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...auth.map(({ target }) => target)].filter((path) => existsSync(path));
     const used: string[] = [];
     for (const { volume } of restore) if (await runtime.volumeHasFiles(volume)) used.push(volume);
     const usedSkills: string[] = [];
@@ -120,7 +126,7 @@ export async function importHousehold(
     if (!force && (present.length > 0 || used.length > 0 || usedSkills.length > 0)) {
       const what = [...present, ...used.map((volume) => `volume ${volume} (has files)`), ...usedSkills.map(house => `house ${house} skills (has files)`)];
       throw new HouseholdError(
-        `would replace:\n  ${what.join("\n  ")}\nrun again with --force: the config, the database and TLS are moved aside to *.bak-<time>, the homes replaced`,
+        `would replace:\n  ${what.join("\n  ")}\nrun again with --force: the config, the database${key ? ", TLS and this Household's own secret are" : " and TLS are"} moved aside to *.bak-<time>, the homes replaced`,
       );
     }
 
@@ -148,6 +154,11 @@ export async function importHousehold(
         for (const name of ca) writeFileSync(join(paths.tlsDir, name), readFileSync(join(tls.dir, name)), { mode: 0o600, flag: "wx" });
         restored.push("tls"); // the same CA: pets keep trusting it
         log(`tls: ${paths.tlsDir}`);
+      }
+      if (key) {
+        writeFileSync(installKeyFile(paths.stateDir), readFileSync(key), { mode: 0o600, flag: "wx" });
+        restored.push("install key");
+        log(`${BACKUP.installKey}: this install's key`);
       }
       for (const { name, source } of auth) {
         copyDedicatedAuth(source, authRoot, name);

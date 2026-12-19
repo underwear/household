@@ -3,9 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { KeyDialog } from "./components/keys";
 import { SecretDialog, SecretsPage, blockedHosts } from "./components/secrets";
 
-const github = { name: "github", value: "ghp_secret-value", hosts: ["github.com", "api.github.com"], header: "authorization", env: "GITHUB_TOKEN", placeholder: "household-secret-github", houses: ["work"], note: "mine" };
+const github = { name: "github", credential: { last4: null, length: "16–31", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["github.com", "api.github.com"], header: "authorization", env: "GITHUB_TOKEN", placeholder: "household-secret-github", houses: ["work"], note: "mine" };
 
-const heroku = { name: "heroku", value: "hrku-x", hosts: ["api.heroku.com"], header: "authorization", env: "HEROKU_API_KEY", placeholder: "household-secret-heroku", note: null, onlyForCapabilities: ["heroku-prod"] };
+const heroku = { name: "heroku", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["api.heroku.com"], header: "authorization", env: "HEROKU_API_KEY", placeholder: "household-secret-heroku", note: null, onlyForCapabilities: ["heroku-prod"] };
 const allow = [{ host: "github.com", byAgent: false }, { host: "*.github.com", byAgent: false }];
 
 test("Workspace · Secrets: one page heading, the add button beside it, the list loading under the explanation", () => {
@@ -38,6 +38,7 @@ test("a new secret starts from a preset; the summary says what bots get and that
   expect(npm).toContain("<code>NPM_TOKEN=household-secret-npm</code>");
   expect(npm).toContain("Not allowed in Network: registry.npmjs.org.");
   expect(npm).toContain('placeholder="npm_…"');
+  expect(npm).toMatch(/>Value<\/label><input[^>]*type="password"/); // typed unseen, never shown again
 });
 
 test("editing: name and preset are set once; nothing that needs a new VM changed yet; the header waits under Advanced", () => {
@@ -50,6 +51,11 @@ test("editing: name and preset are set once; nothing that needs a new VM changed
   expect(edit).not.toContain("Not allowed in Network");
   expect(edit).toMatch(/<details class="field-help disclosure">.*Advanced.*>Header</s);
   expect(edit).not.toContain(">Workspaces<"); // a secret belongs to its workspace
+  // Write-only: the value field is a password field, empty, saying what is saved and that empty keeps it.
+  expect(edit).toMatch(/>New value<\/label><input[^>]*type="password"[^>]*placeholder="Saved: 16–31 characters"[^>]*value=""/);
+  expect(edit).toContain("Leave empty to keep the current one while it goes to the same hosts; adding a host takes the value again (removing one doesn&#x27;t).");
+  expect(edit).not.toContain("Enter the value again"); // the hosts as saved: nothing to re-enter
+  expect(edit).not.toContain("Reveal");
 });
 
 test("a name already used in the workspace is refused before saving", () => {
@@ -65,7 +71,7 @@ test("a capability-only secret: who gets it is chosen, its capabilities ticked, 
 });
 
 test("provider keys can be restricted to the only existing workspace, excluding future workspaces", () => {
-  const key = { name: "claude", provider: "anthropic" as const, kind: "subscription", value: "sk-ant-oat01-x", note: null, pets: [], houses: ["work"], allowOverage: false, allowance: null, accountConnectors: false, signin: null };
+  const key = { name: "claude", provider: "anthropic" as const, kind: "subscription", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, note: null, pets: [], houses: ["work"], allowOverage: false, allowance: null, accountConnectors: false, signin: null };
   expect(renderToStaticMarkup(<KeyDialog houses={["work", "home"]} providers={["anthropic"]} keyView={key} onClose={() => {}} save={async () => {}} />)).toContain("Only bots in work.");
   expect(renderToStaticMarkup(<KeyDialog houses={["work"]} providers={["anthropic"]} onClose={() => {}} save={async () => {}} />)).toContain(">Workspaces<");
 });

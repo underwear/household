@@ -115,9 +115,25 @@ export class PetInbox {
     if (last) this.closed.add(last.id);
   }
 
-  /** The first `count` waiting messages were handed out. */
-  delivered(count = 1): void {
-    for (const { id } of this.waiting.splice(0, count)) { this.closed.delete(id); this.catchup.delete(id); }
+  /**
+   * These messages were handed out: they leave the queue, by id (never a count from its head: what waits may have
+   * changed while they were sent, one withdrawn, another put first).
+   */
+  delivered(handed: readonly Pick<Message, "id">[]): void {
+    const ids = new Set(handed.map(({ id }) => id));
+    for (let i = this.waiting.length - 1; i >= 0; i--) {
+      const { id } = this.waiting[i]!;
+      if (!ids.has(id)) continue;
+      this.waiting.splice(i, 1);
+      // A boundary after it stays a boundary after the one before it (as `withdraw` keeps it).
+      if (this.closed.delete(id) && i > 0 && !ids.has(this.waiting[i - 1]!.id)) this.closed.add(this.waiting[i - 1]!.id);
+      this.catchup.delete(id);
+    }
+  }
+
+  /** Whether all of these are still waiting (none withdrawn or handed out since they were picked). */
+  holds(messages: readonly Pick<Message, "id">[]): boolean {
+    return messages.every(({ id }) => this.waiting.some((waiting) => waiting.id === id));
   }
 
   /** Takes the waiting messages `match` picks out of the queue (never one handed out already): they are not to come. */

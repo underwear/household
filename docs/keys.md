@@ -26,6 +26,19 @@ Claude keys fit Claude Code; ChatGPT and OpenAI keys fit Codex. A sign-in doesn'
 
 ⚠️ With account connectors, the bot acts as you, with every connector of that account and whatever access you gave each one there. For narrower access, such as read-only on one mailbox, use the workspace's own [Connectors](../connectors/).
 
+## Saved keys are write-only
+
+Once saved, a key's value never comes back in the admin or the API, and `house ls` doesn't print it either. You see what tells keys apart: for an API key or token, its last four characters, its length and a fingerprint (the start of the value's SHA-256), so you can match it with your own copy. Keep that copy in your password manager.
+
+To change a key, paste the new value. An empty field keeps the old value, but only while the destination stays the same: moving a key to another provider needs the value again. So anyone who gets into your admin session can replace your keys, but can't read them or send them somewhere else.
+
+Two things do hold the values, on purpose:
+
+- **Backups.** [`house export`](../backup/) writes your keys, secrets and tokens in plain form, so a restore works. Keep the file private: it is written readable by you only, so store it where you keep passwords, or encrypt it.
+- **The config file** on this computer, readable only by your user.
+
+`house dashboard` doesn't show a key either: it prints a one-time sign-in link for the admin that expires within a minute.
+
 ## Set it up
 
 Add keys under **Household → Settings → Keys** and pick one on a bot's **Harness** tab. A sign-in gives a link to open on any device; an API key comes from the [Claude Console](https://platform.claude.com/settings/keys) or [OpenAI Platform](https://platform.openai.com/api-keys).

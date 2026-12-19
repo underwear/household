@@ -2,11 +2,16 @@ import { Database } from "bun:sqlite";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseDocument } from "yaml";
-import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "../infra/config-migrations";
+import { createHmac } from "node:crypto";
+import { isMap, isSeq } from "yaml";
+import { archivedInboxRename, CONFIG_MIGRATIONS, CONFIG_VERSION, inboxRenames, type ConfigMigration } from "../infra/config-migrations";
+import { alertScope, INBOX_RENAMES_KEY } from "./house-inboxes";
+import { inboxSuppression } from "./inbox-masking";
+import { upgradeAlertCursor } from "../infra/inbox-pollers";
 import type { ConfigStore } from "../infra/config-store";
 import { snapshotDatabase } from "../infra/db-snapshot";
 import type { Paths } from "../infra/paths";
-import type { KeyValueStore } from "../infra/sqlite-store";
+import type { InboxRenaming, KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import { SCHEMA_VERSION } from "../infra/sqlite-store";
 import { configVersionOf } from "../infra/yaml-doc";
 import { VERSION } from "./version";
@@ -26,7 +31,11 @@ import { VERSION } from "./version";
  */
 
 export interface StateContext {
-  records: KeyValueStore;
+  records: KeyValueStore & KeyListing & InboxRenaming;
+  /** For a step that reads the config or changes it with the database (`upgradeInboxes`). */
+  config: Pick<ConfigStore, "document" | "renameInbox" | "load">;
+  /** This install's own key (`infra/secrets.ts` `installKey`): for what a step notes of a URL, never the URL itself. */
+  key: Uint8Array;
 }
 
 /**
@@ -43,7 +52,104 @@ export interface StateMigration {
 export type Migration = ConfigMigration | StateMigration;
 
 /** Append here (an id after every config migration's and state migration's). */
-export const STATE_MIGRATIONS: readonly StateMigration[] = [];
+export const STATE_MIGRATIONS: readonly StateMigration[] = [
+  { id: 11, store: "state", name: "capability test logs kept from before they were masked are removed (their outcome went with them)", run: dropUnmaskedTestLogs },
+  { id: 12, store: "state", name: "inbox ids made from what they watch are renamed (history, state, queued deliveries with them); the text inboxes brought before is hidden where it is kept", run: upgradeInboxes },
+];
+
+/**
+ * Inboxes as bots see them from this version on: never their address, nor anything made of it. Two steps, in order:
+ * the ids made from what an inbox watches are renamed (`renameUrlInboxes`), then what inboxes brought before is
+ * suppressed where it is kept (`suppressPreUpgradeInboxText`). Both are safe to run again: a crash runs the step it
+ * stopped in again (the rename by its kept plan), before any delivery is restored.
+ */
+export async function upgradeInboxes(context: StateContext): Promise<void> {
+  await renameUrlInboxes(context);
+  await suppressPreUpgradeInboxText(context);
+}
+
+/**
+ * Inbox ids made from what an inbox watches (`inboxRenames`; an archived inbox's by its history,
+ * `archivedInboxRename`), into chats, bots' tools and the history. Each gets the id its name gives it now, and
+ * everything kept of it follows: the
+ * database first (its state, history, the refs of its posts and queued deliveries: `SqliteStore.renameInbox`), then
+ * the config. Planned once, from the config as it was, and the plan kept before anything moves: a crash between the
+ * steps runs the same plan again on the next start, each step finding done what was done, and nothing is left under
+ * either name alone. The old id stays an alias bots may still use (`HouseInboxes.currentName`).
+ */
+export async function renameUrlInboxes({ records, config, key }: StateContext): Promise<void> {
+  // What each inbox watches by a keyed fingerprint (this install's key), never itself: what the config step checks.
+  const fingerprint = (source: Record<string, unknown>) => createHmac("sha256", key).update(`inbox-source\0${JSON.stringify([source.kind, source.url ?? null, source.host ?? null, source.username ?? null, typeof source.token === "string" ? source.token.split(":")[0] : null])}`).digest("hex");
+  const kept = records.get(INBOX_RENAMES_KEY);
+  const plan: { house: string; from: string; to: string; source: string; archived?: true }[] = kept ? JSON.parse(kept) : await (async () => {
+    const doc = await config.document();
+    const rows = records.inboxesKept();
+    // First every id there is (configured, archived, anything with rows), then the archives' new ids, then the
+    // configured ones', none of them a reserved or planned one: two histories never merge, no rename meets another.
+    const taken = new Map<string, Set<string>>();
+    const takenIn = (house: string) => taken.get(house) ?? taken.set(house, new Set([...configuredNames(doc, house), ...rows.filter((each) => each.house === house).map((each) => each.inbox)])).get(house)!;
+    // Archived inboxes (removed from the config, their history kept): each a neutral id, with no config step.
+    const archived = rows.flatMap(({ house, inbox }) => {
+      if (configuredNames(doc, house).includes(inbox)) return [];
+      const to = archivedInboxRename(records.inboxArchive(house, inbox)?.kind, takenIn(house));
+      takenIn(house).add(to);
+      return [{ house, from: inbox, to, source: "", archived: true as const }];
+    });
+    const configured = (await inboxRenamesOf(config, takenIn)).map(({ house, from, to, source }) => ({ house, from, to, source: fingerprint(source) }));
+    return [...archived, ...configured];
+  })();
+  if (!kept) records.set(INBOX_RENAMES_KEY, JSON.stringify(plan));
+  for (const { house, from, to } of plan) records.renameInbox(house, from, to);
+  for (const { house, from, to, source, archived } of plan) if (!archived) await config.renameInbox(house, from, to, (now) => fingerprint(now) === source);
+}
+
+/** The inbox ids the config names in a workspace. */
+function configuredNames(doc: Awaited<ReturnType<ConfigStore["document"]>>, house: string): string[] {
+  const inboxes = doc.getIn(["houses", house, "inboxes"]);
+  return isSeq(inboxes) ? inboxes.items.flatMap((item) => (isMap(item) && typeof item.get("name") === "string" ? [String(item.get("name"))] : [])) : [];
+}
+
+async function inboxRenamesOf(config: Pick<ConfigStore, "document">, reserved: (house: string) => Set<string>) {
+  const doc = await config.document();
+  return inboxRenames(doc, reserved).map((rename) => {
+    const inboxes = doc.getIn(["houses", rename.house, "inboxes"]);
+    const item = isSeq(inboxes) ? inboxes.items.find((each) => isMap(each) && each.get("name") === rename.from) : undefined;
+    const source = isMap(item) ? item.get("source") : undefined;
+    return { ...rename, source: (isMap(source) ? source.toJSON() : {}) as Record<string, unknown> };
+  });
+}
+
+/**
+ * What inboxes brought before this version was kept with titles, links and errors made of their addresses, masked by
+ * rules since replaced: it is suppressed, never masked again (`inboxSuppression`: every inbox's events, the chat
+ * records of its posts, the messages queued or given to bots, its polling state; content fields to a neutral note,
+ * ids, refs, times and statuses as they are; the search indexes updated for those rows). One transaction, before any
+ * delivery is restored; run again, the same.
+ */
+export async function suppressPreUpgradeInboxText({ records, config, key }: StateContext): Promise<void> {
+  const household = await config.load();
+  const configured = household.houses.flatMap((house) => (house.inboxes ?? []).map((inbox) => ({ house: house.name, inbox })));
+  const find = (house: string, inbox: string) => configured.find((each) => each.house === house && each.inbox.name === inbox)?.inbox;
+  // An alert snapshot's cursor kept what its source said (its keys, states, titles): made opaque (`upgradeAlertCursor`).
+  // Only those kinds': any other cursor is the source's own, kept byte for byte.
+  const cursor = (house: string, inbox: string) => {
+    const source = find(house, inbox)?.source;
+    // Keyed as its polls key them (`alertScope`): converted, its alerts read as the same ones (no false transitions).
+    return source && (source.kind === "grafana" || source.kind === "datadog") ? (kept: string) => upgradeAlertCursor(kept, alertScope(key, house, inbox)) : undefined;
+  };
+  records.transaction(() => {
+    for (const { house, inbox } of records.inboxesKept()) records.suppressInbox(house, inbox, inboxSuppression(find(house, inbox)?.title ?? inbox, cursor(house, inbox)));
+  });
+}
+
+/**
+ * "Test install" results kept before outputs were masked when kept (`capabilities.tests.v1.*`): their output may hold a
+ * value rotated or removed since, in the database and in every backup of it. Gone, with their outcome: the next test
+ * of each capability makes a new one.
+ */
+export function dropUnmaskedTestLogs({ records }: StateContext): void {
+  for (const key of records.keysWithPrefix("capabilities.tests.v1.")) records.delete(key);
+}
 
 export const MIGRATIONS: readonly Migration[] = [...CONFIG_MIGRATIONS, ...STATE_MIGRATIONS].sort((a, b) => a.id - b.id);
 
@@ -67,9 +173,11 @@ export function pendingOf(migrations: readonly Migration[], configVersion: numbe
  * Runs what is pending, in order, each recorded as it completes (a failed one stops the rest: the next start tries
  * it again). The database's schema has been migrated already: that happens when it opens.
  */
-export async function migrateHousehold({ config, records, migrations = MIGRATIONS, log = () => {} }: {
-  config: Pick<ConfigStore, "version" | "applyMigration">;
-  records: KeyValueStore;
+export async function migrateHousehold({ config, records, key, migrations = MIGRATIONS, log = () => {} }: {
+  config: Pick<ConfigStore, "version" | "applyMigration" | "document" | "renameInbox" | "load">;
+  records: KeyValueStore & KeyListing & InboxRenaming;
+  /** This install's own key (`StateContext.key`). */
+  key: Uint8Array;
   migrations?: readonly Migration[];
   log?: (text: string) => void;
 }): Promise<Migration[]> {
@@ -79,7 +187,7 @@ export async function migrateHousehold({ config, records, migrations = MIGRATION
     if (migration.store === "config") {
       if (!(await config.applyMigration(migration))) continue;
     } else {
-      await migration.run({ records });
+      await migration.run({ records, config, key });
       records.set(APPLIED_KEY, JSON.stringify([...appliedMigrations(records), { id: migration.id, name: migration.name, at: new Date().toISOString(), by: VERSION }]));
     }
     log(`migration ${migration.id} (${migration.store}): ${migration.name}`);

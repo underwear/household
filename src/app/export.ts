@@ -7,6 +7,7 @@ import { HouseholdError } from "../core/errors";
 import { ConfigStore } from "../infra/config-store";
 import { snapshotDatabase } from "../infra/db-snapshot";
 import { packDir } from "../infra/tarball";
+import { installKeyFile } from "../infra/secrets";
 import { BACKUP, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest } from "./backup";
 import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer, petVolume } from "../core/names";
@@ -23,7 +24,7 @@ import { CODEX_AUTH_BACKUP, copyDedicatedAuth, dedicatedAuthRoot, readDedicatedA
  * Resolves to the archive and its size.
  */
 export async function exportHousehold(
-  { paths, runtime, log, now = () => new Date() }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), tmpDir }: BackupDeps,
   file?: string,
   signal?: AbortSignal,
 ): Promise<{ file: string; bytes: number }> {
@@ -43,7 +44,7 @@ export async function exportHousehold(
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new HouseholdError(`${target} exists; give another file name`);
     throw error;
   }
-  const staging = mkdtempSync(join(tmpdir(), "household-export-"));
+  const staging = mkdtempSync(join(tmpDir ?? tmpdir(), "household-export-"));
   const skillStorage = new HostHomeStorage(houseSkillsRoot(paths.stateDir));
   const cancelSkills = () => skillStorage.cancel();
   signal?.addEventListener("abort", cancelSkills, { once: true });
@@ -59,6 +60,12 @@ export async function exportHousehold(
       chmodSync(join(staging, BACKUP.tls, name), 0o600);
     }
     log(`${BACKUP.tls}: ${ca.join(", ") || "none"}`);
+    // This install's own key: what Household derived from it reads the same after a restore (`BACKUP`).
+    if (existsSync(installKeyFile(paths.stateDir))) {
+      copyFileSync(installKeyFile(paths.stateDir), join(staging, BACKUP.installKey));
+      chmodSync(join(staging, BACKUP.installKey), 0o600);
+      log(`${BACKUP.installKey}: this install's key`);
+    }
     for (const { name, accountId } of subscriptionAuthKeys(household.keys)) {
       const source = readDedicatedAuth(dedicatedAuthRoot(paths.configFile), name, accountId);
       copyDedicatedAuth(source, join(staging, CODEX_AUTH_BACKUP), name);

@@ -1,5 +1,5 @@
 import { afterAll } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "../src/core/clock";
@@ -18,8 +18,9 @@ for (const name of Object.keys(process.env)) {
 const root = mkdtempSync(join(tmpdir(), "household-test-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-/** A fresh temp dir, removed after the test run. */
+/** A fresh temp dir, removed after the test run (`--rerun-each` runs the global afterAll between reruns: made again). */
 export function tempDir(): string {
+  mkdirSync(root, { recursive: true });
   return mkdtempSync(join(root, "t-"));
 }
 

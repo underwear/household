@@ -408,7 +408,7 @@ function KeyDialog({ capability, onClose, save }: { capability: CapabilityView; 
             { value: "vm", label: "Inside its VM", description: "The real value in the variable. Needed by database clients and some CLIs; a tricked scout could disclose it." },
           ]} />
           <TextField label="Variable" mono value={env} onChange={setEnv} placeholder="HEROKU_API_KEY" error={envError || undefined} />
-          <TextField label="Value" mono value={value} onChange={setValue} placeholder="hrku-…" hint="Kept by Household; only scouts with this capability get it." />
+          <TextField label="Value" mono type="password" value={value} onChange={setValue} placeholder="hrku-…" hint="Kept by Household, never shown again: keep your own copy. Only scouts with this capability get it." />
           <TextField label="Hosts" mono value={hosts} onChange={setHosts} placeholder="api.heroku.com" hint="Where it is used (comma-separated)." />
           <TextField label="Secret name" mono value={secret} onChange={setSecret} hint="Its name in this workspace’s Secrets page." />
         </>

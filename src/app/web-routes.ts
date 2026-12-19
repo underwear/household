@@ -1,8 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { currentRoom, ownerSamples } from "../core/metrics";
 import { googleOAuthCookieName } from "./google-connector-routes";
 import type { HouseInboxes } from "./house-inboxes";
-import { houseInboxSchema, inboxSubscriberSchema } from "../core/house-inboxes";
+import { defaultInboxTitle, houseInboxSchema, inboxSubscriberSchema, keepInboxCredentials, namesAddress, pollSourceSchema, type HouseInbox, type PollSource } from "../core/house-inboxes";
 import type { Previews } from "./previews";
 import { houseFeatures, previewSettings, houseFeatureSettingsSchema } from "../core/house-features";
 import { sideworkerProfileProblems } from "./agents";
@@ -36,6 +37,10 @@ import type { AgentModels } from "./agent-models";
 import { agentHosts, agentOf, DEFAULT_AGENT, type Agents } from "./agents";
 import { checkFields, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
 import { keyViews, secretViews } from "./keys";
+import { channelScope, describeCredential, type CredentialTimes, type GeneratedTokens } from "./credentials";
+import { failureAnswer } from "../infra/failures";
+import type { RouteEntry } from "./route-table";
+export type { RouteEntry } from "./route-table";
 import { ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
@@ -128,6 +133,12 @@ export interface WebRoutesDeps {
   signins?: (key: string) => KeySignin | undefined;
   /** Removes a key's Claude sign-in files, if it had any. */
   forgetSignin?: (key: string) => Promise<void>;
+  /** Every stored credential's value (keys, secrets, tokens, passwords): masked in what an unexpected error logs. */
+  secretValues?: () => readonly string[];
+  /** When each key and secret was added and last replaced (noted at each look); none: no times shown. */
+  credentialTimes?: Pick<CredentialTimes, "of">;
+  /** The endpoint tokens Household generated (`POST /api/endpoint-token`); none: every endpoint token counts as typed. */
+  generatedTokens?: Pick<GeneratedTokens, "mint" | "generated">;
   /** Where the bots' homes are on this computer (shown on the Volumes pages). */
   homesDir?: string;
   /** Host folders no volume may be (infra/volume-folders.ts `protectedFolders`). */
@@ -136,8 +147,11 @@ export interface WebRoutesDeps {
   msbShareCheck?: (share: string) => string | undefined;
 }
 
-/** The web routes, and the same API without a browser session for the daemon's own control socket (the CLI). */
-export type ApiHandler = WebHandler & { local: (request: Request) => Promise<Response> };
+/**
+ * The web routes, and the same API without a browser session for the daemon's own control socket (the CLI); `routes`:
+ * every route of this API's own table (a test enumerates them; the connector and scout routers have their own).
+ */
+export type ApiHandler = WebHandler & { local: (request: Request) => Promise<Response>; routes: readonly RouteEntry[] };
 
 /** A query parameter as a whole number from 0, or undefined when it is not there; a 400 when it is not one. */
 function count(query: URLSearchParams, name: string): number | undefined {
@@ -209,14 +223,15 @@ const failure = (status: number, error: string) => json({ error }, status);
 export const withoutPaths = (message: string) => message.replace(/(?<![\w.:/])\/(?:[^\s/'"():]+\/)*([^\s/'"():]+)/g, "$1");
 
 /** A request's JSON body checked against `schema`; a HouseholdError (so a 400) when it does not fit. */
-async function bodyOf<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
+/** A request's JSON body, checked against `schema` (after `prepare`, which may fill it in or refuse it). */
+async function bodyOf<T>(request: Request, schema: z.ZodType<T>, prepare: (raw: unknown) => unknown = (raw) => raw): Promise<T> {
   let raw: unknown;
   try {
     raw = await request.json();
   } catch {
     throw new HouseholdError("the body must be JSON");
   }
-  const parsed = schema.safeParse(raw);
+  const parsed = schema.safeParse(prepare(raw));
   if (!parsed.success) throw new HouseholdError(z.prettifyError(parsed.error));
   return parsed.data;
 }
@@ -290,8 +305,17 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           name: channelName(deps.channelKinds, channel),
           ownName: channel.name ?? null,
           note: channel.note ?? null,
-          // A secret field (an endpoint's token) never goes back: what it is shows in `shown`.
+          // A secret field (a bot's or an endpoint's token) never goes back: what it is shows in `shown` and `secrets`.
           fields: Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
+          secrets: Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).flatMap(({ key, secret, issued }) => {
+            const value = (channel as unknown as Record<string, unknown>)[key];
+            if (!secret || typeof value !== "string" || !value) return [];
+            // A typed token (an endpoint's, not one Household generated) may be guessable from any of it: that it is
+            // set, and when, only; not even its length.
+            const scope = channelScope(house.name, channel.chat, key);
+            const described = issued || deps.generatedTokens?.generated(scope, value) ? describeCredential(value, "token") : { last4: null, length: null, fingerprint: null };
+            return [[key, { ...described, ...(deps.credentialTimes?.of(scope) ?? { createdAt: null, updatedAt: null }) }]];
+          })),
           shown: fieldsShown(deps.checks, channel),
           chat: channel.chat,
           pets: channel.pets.filter(name => { const pet = house.pets.find(pet => pet.name === name); return !pet || profileOf(pet).listedInChannel; }),
@@ -350,18 +374,27 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }
   };
 
+  /** The keys as the API shows them: no values (write-only), their times as noted (a projection never notes: `reconcileCredentials`). */
+  const keysOf = (household: Household) => {
+    return keyViews(deps.agents, household, deps.allowances, deps.signins, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)));
+  };
+  /** A workspace's secrets as the API shows them, likewise. */
+  const secretsOf = (household: Household, houseName: string) => {
+    return secretViews(household.houses.find(house => house.name === houseName)!, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)));
+  };
+
   /** After a write to the keys: the reload, and the keys as written. */
   const keysWritten = async (household: Household, what: string, status = 200): Promise<Response> => {
     events.info(`web: key ${what}`);
     const state = await applied();
-    return json({ keys: keyViews(deps.agents, household, deps.allowances, deps.signins), ...state } satisfies KeysView, status);
+    return json({ keys: keysOf(household), ...state } satisfies KeysView, status);
   };
 
   /** After a write to the secrets: the reload, and the secrets as written (never their values in the log). */
   const secretsWritten = async (household: Household, houseName: string, what: string, status = 200): Promise<Response> => {
     events.info(`web: secret ${what}`);
     await applied(deps.applySecrets ?? deps.apply);
-    return json({ secrets: secretViews(household.houses.find(house => house.name === houseName)!) }, status);
+    return json({ secrets: secretsOf(household, houseName) }, status);
   };
 
   /** After a write: the reload, and the answer with the house as written (none for a delete). */
@@ -525,7 +558,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!deps.claudeSignins) throw new HouseholdError("this Household cannot sign in to Claude");
       const account = await deps.claudeSignins.finish(id!, code);
       events.info(`web: Claude sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
-      return json({ keys: keyViews(deps.agents, await config.load(), deps.allowances, deps.signins) } satisfies KeysView, 201);
+      return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
     }],
     // The code for key `name`'s waiting sign-in (`house key claude <name> --code`): a CLI or an agent knows the key, not the id.
     ["POST", /^\/api\/keys\/([^/]+)\/claude-signin\/code$/, async ({ params: [name], request }) => {
@@ -534,7 +567,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!waiting) throw new HouseholdError(`no sign-in of key '${name}' waits for a code (they last 10 minutes): start one with house key claude ${name} --link`);
       const account = await deps.claudeSignins!.finish(waiting.id, code);
       events.info(`Claude sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
-      return json({ keys: keyViews(deps.agents, await config.load(), deps.allowances, deps.signins) } satisfies KeysView, 201);
+      return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
     }],
     ["DELETE", /^\/api\/keys\/claude\/signin\/([^/]+)$/, async ({ params: [id] }) => {
       await deps.claudeSignins?.cancel(id!);
@@ -719,7 +752,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const [household, states] = await Promise.all([loadEffective(), deps.petStates()]);
       return json(household.houses.map((house) => houseView(house, states, household.keys)));
     }],
-    ["GET", /^\/api\/keys$/, async () => json(keyViews(deps.agents, await config.load(), deps.allowances, deps.signins))],
+    ["GET", /^\/api\/keys$/, async () => json(keysOf(await config.load()))],
+    // A new endpoint token, made here and given once to the form that asked (before it is saved): never again after.
+    ["POST", /^\/api\/endpoint-token$/, async () => deps.generatedTokens ? json({ token: deps.generatedTokens.mint() }) : failure(503, "token generation is unavailable")],
     ["POST", /^\/api\/keys$/, async ({ request }) => {
       const { name, ...fields } = await bodyOf(request, newKeyBody);
       return keysWritten(await config.addKey(name, fields), `${name} added`, 201);
@@ -729,7 +764,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const effective = await loadEffective();
       const keys = effective.keys.map(key => key.name !== name ? key : { ...key,
         ...(fields.provider === undefined ? {} : { provider: fields.provider as typeof key.provider }),
-        ...(fields.value === undefined ? {} : { value: fields.value.trim() }),
+        ...(fields.value?.trim() ? { value: fields.value.trim() } : {}), // blank: kept (write-only)
         ...(fields.houses === undefined ? {} : { houses: fields.houses ?? undefined }),
       });
       for (const house of effective.houses) for (const pet of house.pets.filter(pet => roleOf(pet) === "sideworker" && pet.key === name)) {
@@ -746,16 +781,19 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return keysWritten(removed, `${name} removed`);
     }],
     ["GET", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ params: [houseName] }) => {
-      const house = (await config.load()).houses.find(house => house.name === houseName);
-      if (!house) throw new NotFoundError(`unknown workspace '${houseName}'`);
-      return json(secretViews(house));
+      const household = await config.load();
+      if (!household.houses.some(house => house.name === houseName)) throw new NotFoundError(`unknown workspace '${houseName}'`);
+      return json(secretsOf(household, houseName!));
     }],
     ["POST", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ request, params: [houseName] }) => {
       const { name, ...fields } = await bodyOf(request, newSecretBody);
       return secretsWritten(await config.addSecret(houseName!, name, fields), houseName!, `${houseName}/${name} added`, 201);
     }],
-    ["PATCH", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ request, params: [houseName, name] }) =>
-      secretsWritten(await config.updateSecret(houseName!, name!, await bodyOf(request, secretBody)), houseName!, `${houseName}/${name} changed`)],
+    ["PATCH", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ request, params: [houseName, name] }) => {
+      // Write-only: a value kept (none given) goes only where it went; the config's update refuses a host added without it.
+      const fields = await bodyOf(request, secretBody);
+      return secretsWritten(await config.updateSecret(houseName!, name!, fields), houseName!, `${houseName}/${name} changed`);
+    }],
     ["DELETE", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ params: [houseName, name] }) => secretsWritten(await config.removeSecret(houseName!, name!), houseName!, `${houseName}/${name} removed`)],
     ["POST", /^\/api\/houses$/, async ({ request }) => {
       const { name } = await bodyOf(request, nameBody);
@@ -969,22 +1007,39 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", at("/inboxes/test"), async ({ request, params: [house] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      if (!findHouse(await config.load(), house!)) throw new NotFoundError("Workspace not found");
-      return json(await deps.houseInboxes.test(await bodyOf(request, houseInboxSchema)));
+      const found = findHouse(await config.load(), house!);
+      if (!found) throw new NotFoundError("Workspace not found");
+      // Testing an inbox being edited: what its form left empty is the saved one's (only to where that one went).
+      const saved = (raw: unknown) => (found.inboxes ?? []).find(each => each.name === (raw as { name?: unknown } | null)?.name)?.source;
+      return json(await deps.houseInboxes.test(await bodyOf(request, houseInboxSchema, (raw) => keepInboxCredentials(raw, saved(raw)))));
     }],
     ["POST", at("/inboxes"), async ({ request, params: [house] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      const inbox = await bodyOf(request, houseInboxSchema);
+      const taken = (findHouse(await config.load(), house!)?.inboxes ?? []).map((each) => each.title);
+      // No name or id given: a name by its kind (`RSS feed 1`) and an id made from it, as the admin's form makes them.
+      const inbox = await bodyOf(request, houseInboxSchema, (raw) => inboxDefaults(raw, taken));
+      assertInboxTitle(inbox);
+      // Its id too, as it is made (an id is never changed after).
+      if (namesAddress(inbox.name, inbox.source)) throw new HouseholdError("An inbox's ID cannot contain its address (bots see it): choose another, or leave it empty for one made from its name");
       return deps.houseInboxes.edit(house!, inbox.name, async () =>
         written(await config.putInbox(house!, inbox, true), house!, `added inbox ${inbox.name}`, 201));
     }],
     ["PUT", at("/inboxes/([^/]+)"), async ({ request, params: [house, name] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      const inbox = await bodyOf(request, houseInboxSchema);
-      if (inbox.name !== name) throw new HouseholdError("An inbox's ID cannot be changed");
+      const raw = await bodyOf(request, z.unknown());
+      if ((raw as { name?: unknown } | null)?.name !== name) throw new HouseholdError("An inbox's ID cannot be changed");
       return deps.houseInboxes.edit(house!, name!, async () => {
-        deps.houseInboxes!.assertChange(house!, inbox);
-        return written(await config.putInbox(house!, inbox), house!, `updated inbox ${name}`);
+        const household = await config.putInbox(house!, { name: name!, resolve: (saved) => {
+          // Credentials are write-only: one the form left empty is the saved one, as saved now (under the config's lock).
+          const parsed = houseInboxSchema.safeParse(keepInboxCredentials(raw, saved?.source));
+          if (!parsed.success) throw new HouseholdError(z.prettifyError(parsed.error));
+          assertInboxTitle(parsed.data);
+          // Its id stays (the API never renames one): one that names the address it is given now cannot.
+          if (namesAddress(parsed.data.name, parsed.data.source)) throw new HouseholdError("This inbox's ID names the address you gave it (bots see IDs, and an ID cannot change): add a new inbox for this address instead");
+          deps.houseInboxes!.assertChange(house!, parsed.data);
+          return parsed.data;
+        } });
+        return written(household, house!, `updated inbox ${name}`);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)/subscribers/([^/]+)"), async ({ request, params: [house, name, pet] }) => {
@@ -1087,8 +1142,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (error instanceof HouseholdError || error instanceof OwnerError) return failure(400, withoutPaths(error.message));
       // The reload logged its failure already.
       if (error instanceof NotApplied) return failure(500, "saved in household.yaml, but the daemon could not apply it: see its log");
-      events.error(`web: ${request.method} ${path} failed: ${(error as Error).message}`);
-      return failure(500, "internal error: see the daemon's log");
+      // Of any other error, a ref only; its text, masked, goes to the log under it (`failureAnswer`).
+      return failure(500, failureAnswer(error, `web: ${request.method} ${path}`, { log: (line) => events.error(line), secrets: () => deps.secretValues?.() ?? [] }));
     }
   }
 
@@ -1116,5 +1171,29 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     return response;
   };
   // The control socket is the owner's (mode 0700, like household.yaml): no session there.
-  return Object.assign(handle, { local: (request: Request) => answer(request, new URL(request.url).pathname) });
+  return Object.assign(handle, { local: (request: Request) => answer(request, new URL(request.url).pathname), routes: routes.map(([method, pattern]) => ({ method, pattern })) });
+}
+
+/**
+ * An inbox's name never carries its address: bots see the name (`namesAddress`). The API refuses it; a hand edit of
+ * household.yaml is not refused as it loads (that would stop Household), and the upgrade's migration renamed the ones
+ * there were.
+ */
+function assertInboxTitle(inbox: HouseInbox): void {
+  if (namesAddress(inbox.title, inbox.source)) throw new HouseholdError("An inbox's name cannot contain its address (bots see the name): give it another name, or leave it empty for a default one");
+}
+
+/**
+ * A new inbox's body with what it leaves empty filled in as the admin's form does: its name by its kind and a number
+ * (`defaultInboxTitle`, after the names `taken`), its id made from that name and a random suffix.
+ */
+function inboxDefaults(raw: unknown, taken: readonly string[]): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const body = raw as Record<string, unknown>;
+  const kind = body.source && typeof body.source === "object" ? (body.source as { kind?: unknown }).kind : undefined;
+  const blank = (value: unknown) => value === undefined || (typeof value === "string" && !value.trim());
+  const parsedKind = pollSourceSchema.options.some((option) => option.shape.kind.value === kind) ? kind as PollSource["kind"] : undefined;
+  const title = blank(body.title) && parsedKind ? defaultInboxTitle(parsedKind, taken) : body.title;
+  const slug = typeof title === "string" ? title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 35).replace(/^[^a-z]+/, "") || "inbox" : "inbox";
+  return { ...body, title, name: blank(body.name) ? `${slug}-${randomBytes(3).toString("hex")}` : body.name };
 }

@@ -1,6 +1,7 @@
 import { SlackSetup, slackUrl } from "./slack-setup";
 import { Fragment, useState } from "react";
 import { houseFeatures } from "../../src/core/house-features";
+import { credentialWords } from "../../src/core/credentials";
 import { api, type ChannelFields, type ChannelKindView, type ChannelView, type WorkspaceView, type PlatformView } from "../api";
 import { Dialog } from "./dialog";
 import { CheckList, ChoiceList, SelectField, Switch, TextField } from "./fields";
@@ -129,11 +130,6 @@ function endpointSummary(channel: ChannelView): string {
   return [`POST http://${host}:${port}/${channel.chat}`, authHeader, channel.shown.token ?? "", waits].filter(Boolean).join(" · ");
 }
 
-/** A token for an endpoint: 32 random characters, safe in a header. */
-function newToken(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(24));
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_");
-}
 
 /** What a kind's form starts with: its fields' defaults. */
 const initialFields = (spec: ChannelKindView | undefined) => Object.fromEntries((spec?.fields ?? []).flatMap((field) => (field.initial === undefined ? [] : [[field.key, field.initial]])));
@@ -164,6 +160,8 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
   const [kind, setKind] = useState(channel?.kind ?? chosenKind);
   const [choice, setChoice] = useState(channel?.kind ?? chosenKind ?? kinds[0]?.kind ?? "");
   const [own, setOwn] = useState<Record<string, string>>(channel?.fields ?? initialFields(kinds.find((each) => each.kind === chosenKind)));
+  /** The endpoint token Generate made here: shown as typed so it can be copied now, the one time it is seen. */
+  const [generated, setGenerated] = useState<string>();
   const [chat, setChat] = useState(channel?.chat ?? "");
   /** The kind the fields were typed for: going back and on to the same kind keeps them. */
   const [typedFor, setTypedFor] = useState(channel?.kind ?? chosenKind);
@@ -240,16 +238,18 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                 <Fragment key={field.key}>
                   <TextField
                     label={field.label}
-                    hint={channel && field.secret ? "Leave empty to keep the current one." : field.hint}
+                    hint={channel && field.secret ? `Leave empty to keep the current one${channel.secrets[field.key] ? ` (${credentialWords(channel.secrets[field.key]!)})` : ""}. Household never shows a saved one.` : field.hint}
                     help={field.help}
                     mono={field.mono}
+                    // A secret is typed unseen; only a token just generated here shows, to be copied.
+                    type={field.secret && !(generated && own[field.key] === generated) ? "password" : undefined}
                     placeholder={channel && field.secret ? channel.shown[field.key] ?? field.placeholder : field.placeholder}
                     value={own[field.key] ?? ""}
                     onChange={(value) => setOwn({ ...own, [field.key]: value })}
                   />
                   {spec.kind === "http-endpoint" && field.key === "token" && (
                     <div>
-                      <button type="button" className="btn small" onClick={() => setOwn({ ...own, token: newToken() })}>
+                      <button type="button" className="btn small" onClick={() => void api.endpointToken().then(({ token }) => { setGenerated(token); setOwn({ ...own, token }); })}>
                         Generate token
                       </button>
                     </div>

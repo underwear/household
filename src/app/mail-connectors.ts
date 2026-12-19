@@ -137,8 +137,11 @@ export class MailConnectors {
     for (const kind of ["imap", "smtp"] as const) {
       const endpoint = value[kind], prior = old?.[kind];
       if (!endpoint) continue;
-      if (!endpoint.password && prior && endpoint.host === prior.host && endpoint.port === prior.port && endpoint.username === prior.username) endpoint.password = prior.password;
-      if (!endpoint.password) throw new HouseholdError(`Enter the ${kind.toUpperCase()} password; retained passwords require the same server, port and username`);
+      // A kept password goes only where it went, trusted as it was: another server, port, user, security mode or trusted
+      // certificate takes it again (a certificate of one's own would let a lookalike server read it).
+      if (!endpoint.password && prior && endpoint.host === prior.host && endpoint.port === prior.port && endpoint.username === prior.username
+        && endpoint.security === prior.security && (endpoint.tlsCertificate ?? "") === (prior.tlsCertificate ?? "")) endpoint.password = prior.password;
+      if (!endpoint.password) throw new HouseholdError(`Enter the ${kind.toUpperCase()} password; retained passwords require the same server, port, username and TLS settings`);
     }
     return value;
   }

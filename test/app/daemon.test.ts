@@ -19,6 +19,7 @@ import { channelKey } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 import { decide, openUntil, subjectHouse } from "../../src/core/egress";
 import { identityOf } from "../../src/app/pet-plane";
+import { HIDDEN } from "../../src/app/inbox-masking";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
@@ -360,9 +361,16 @@ test("a reload that fails is logged once with the config's secrets and credentia
   try {
     // The key's value in base64 (no shape to know it by) and a URL with credentials, in the runtime's own words.
     runtime.listContainers = async () => { throw new Error(`docker said ${btoa(KEY)} at https://u:pw@registry.example/v2?token=abc123`); };
-    await expect(callControl(paths.socket, "/reload")).rejects.toThrow();
-    const failed = lines.filter((line) => line.includes("reload failed"));
+    // The CLI is told a ref, never the raw text: not the key, not the URL's token.
+    const told = await callControl(paths.socket, "/reload").then(() => "", (error: Error) => error.message);
+    expect(told).toMatch(/^daemon: internal error \(ref [0-9a-f]{8}\): see Household's log$/);
+    expect(told).not.toContain(btoa(KEY));
+    expect(told).not.toContain("abc123");
+    const failed = lines.filter((line) => line.includes("ERROR reload failed"));
     expect(failed).toHaveLength(1);
+    // The CLI's ref is in the log too, with the error masked the same way.
+    const ref = /ref ([0-9a-f]{8})/.exec(told)![1]!;
+    expect(lines.find((line) => line.includes(`control /reload failed (ref ${ref})`))).toContain("[redacted]");
     expect(failed[0]).toContain("docker said [redacted] at https://[redacted]@registry.example/v2?[redacted]");
     expect(lines.join("\n")).not.toContain(btoa(KEY));
     expect(lines.join("\n")).not.toContain("abc123");
@@ -379,7 +387,7 @@ test("a reload failure goes on as it was even when its log line cannot be writte
   const daemon = await startDaemon({ ...deps, events });
   try {
     runtime.listContainers = async () => { throw new Error("the runtime's own failure"); };
-    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("the runtime's own failure");
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow(/internal error \(ref [0-9a-f]{8}\)/);
   } finally {
     await daemon.stop();
   }
@@ -1256,7 +1264,8 @@ test("disabled pets stay stopped across daemon restart and enable reuses the sam
 
 test("a scout limited to its own hosts reaches its install hosts while its install scripts run, and not once they have", async () => {
   const { paths, config, runtime, deps } = setup();
-  runtime.output = () => "❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+  // Its agent ready: a scout that never is fails its run once its start is waited for (real time), its rule gone.
+  runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await connect(config, "work"); // a run's thread opens in its bot's channel
@@ -1287,7 +1296,9 @@ test("a scout limited to its own hosts reaches its install hosts while its insta
 test("a scout's temporary grant is its own rule's, pinned to the addresses checked once allowed; its tunnels may stay open until it runs out", async () => {
   const { paths, config, runtime, deps, channels } = setup();
   const clock = fakeClock();
-  runtime.output = () => "❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+  // Its agent ready: one that never is fails its run once its start is waited for (real time), taking its VM and its
+  // rule with it, whatever the test checks then.
+  runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await connect(config, "work"); // a run's thread opens in its bot's channel
@@ -1454,3 +1465,53 @@ test("a resumed sideworker holds restored follow-ups until ready and dispatches 
     expect(JSON.parse(deps.records.get("sideworkers.v1")!)[0].starting).toBeUndefined();
   } finally { await daemon.stop(); }
 });
+
+test("write-only credentials: the control socket's answers (status, reload, dashboard, send, the API) carry no stored value", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  const SECRET = "ghp_control-socket-secret-0123456789";
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.addChannel("work", { kind: "telegram-private", token: BOT, chat: "100", pets: ["sibling"] });
+  const daemon = await startDaemon(deps);
+  try {
+    const values = [KEY, BOT, SECRET];
+    const scan = (what: string, answer: unknown) => { for (const value of values) expect([what, JSON.stringify(answer ?? null).includes(value)]).toEqual([what, false]); };
+    const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+    const added = await api("POST", "/api/houses/work/secrets", { name: "github", value: SECRET, hosts: ["api.github.com"], env: "GITHUB_TOKEN" });
+    expect(added!.status).toBe(201);
+    scan("POST secrets", added);
+    for (const path of ["/api/keys", "/api/houses", "/api/houses/work", "/api/houses/work/secrets"]) {
+      const answer = await api("GET", path);
+      expect([path, answer!.status]).toEqual([path, 200]);
+      scan(path, answer);
+    }
+    scan("/status", await callControl(paths.socket, "/status"));
+    scan("/reload", await callControl(paths.socket, "/reload"));
+    scan("/dashboard", await callControl(paths.socket, "/dashboard")); // a one-time sign-in link: never a stored value
+    scan("/send", await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "hello" }));
+    const removed = await api("DELETE", "/api/houses/work/secrets/github");
+    expect(removed!.status).toBe(200);
+    scan("DELETE secrets", removed);
+  } finally { await daemon.stop(); }
+});
+
+test("a pre-upgrade queued inbox event is given to its bot suppressed on the very first start: the state migration runs before any delivery", async () => {
+  const { config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  const hidden = "alice-private-feed-2024";
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "rss", url: `https://example.com/feeds/${hidden}/rss`, headers: {} } }, true);
+  // Queued before the upgrade, as it came (no migration has run on this database yet).
+  deps.records.add("work", "sibling", { text: `External inbox event.\n{"title":"New on https://example.com/feeds/${hidden}/rss"}`, origin: "inbox", ref: "house-inbox:feed:e1:sibling" as never });
+  const daemon = await startDaemon(deps);
+  try {
+    await waitFor(() => runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes("External inbox event")), 5_000);
+    const typed = runtime.execs.filter((exec) => exec.includes("load-buffer")).join("\n");
+    expect(typed).toContain(HIDDEN);
+    expect(typed).not.toContain(hidden);
+  } finally { await daemon.stop(); }
+}, 15_000);

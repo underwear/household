@@ -2,7 +2,6 @@ import { HouseSkills, houseSkillsRoot } from "../../src/infra/house-skills";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dedicatedAuthRoot } from "../../src/app/codex-auth-backup";
 import { parseManifest, stamp, type BackupDeps } from "../../src/app/backup";
@@ -319,11 +318,14 @@ test("house --version: package.json's version, and the commit from a checkout", 
 test("an import stopped by its signal changes nothing and leaves no unpacked archive behind", async () => {
   const { file } = await exported();
   const { deps, paths } = blank();
-  const staged = () => readdirSync(tmpdir()).filter((name) => name.startsWith("household-import-")).length;
+  // Its own staging folder: the system's temporary folder is shared with whatever else runs (another import, another
+  // test process), so counting there was a race.
+  const own = tempDir();
+  const staged = () => readdirSync(own).filter((name) => name.startsWith("household-import-")).length;
   const before = staged();
   const stop = new AbortController();
   stop.abort();
-  await fails(importHousehold(deps, file, { signal: stop.signal }));
+  await fails(importHousehold({ ...deps, tmpDir: own }, file, { signal: stop.signal }));
   expect(staged()).toBe(before);
   expect(existsSync(paths.configFile)).toBe(false);
 });
@@ -655,4 +657,72 @@ test("a skills export that fails resumes the bots and throws its own failure; wh
     expect(cause).toBeInstanceOf(AggregateError);
     expect(cause.errors.map((e: Error) => e.message)).toEqual([expect.stringContaining("unsafe Household home archive"), "unpause failed"]);
   }
+});
+
+test("the install key goes with a backup: imported, an inbox's alerts read as the same ones (nothing new, nothing cleared), a real change still says so; an archive without it re-baselines quietly", async () => {
+  const { installKey, installKeyFile } = await import("../../src/infra/secrets");
+  const { alertScope } = await import("../../src/app/house-inboxes");
+  const { transitions } = await import("../../src/infra/inbox-pollers");
+  const source = await household();
+  const key = installKey(installKeyFile(source.paths.stateDir));
+  const firing = { f1: { state: "active", title: "Disk", text: "" }, f2: { state: "active", title: "CPU", text: "" } };
+  const kept = transitions(firing, undefined, alertScope(key, "work", "alerts")).cursor!;
+  const store = new SqliteStore(source.paths.database);
+  store.set("house.inboxes.v1.work/alerts", JSON.stringify({ cursor: kept }));
+  store.close();
+  const file = join(tempDir(), "backup.tar.gz");
+  await exportHousehold(source.deps, file);
+  const cursorIn = (paths: ReturnType<typeof blank>["paths"]) => { const db = new SqliteStore(paths.database); try { return JSON.parse(db.get("house.inboxes.v1.work/alerts")!).cursor as string; } finally { db.close(); } };
+  // Restored with its key: the same alerts, the same ids.
+  const restored = blank();
+  await importHousehold(restored.deps, file);
+  const same = installKey(installKeyFile(restored.paths.stateDir));
+  expect(Buffer.compare(same, key)).toBe(0);
+  expect(statSync(installKeyFile(restored.paths.stateDir)).mode & 0o777).toBe(0o600);
+  const scope = alertScope(same, "work", "alerts");
+  expect(transitions(firing, cursorIn(restored.paths), scope).items).toEqual([]);
+  const changed = transitions({ ...firing, f2: { state: "ok", title: "CPU", text: "" } }, cursorIn(restored.paths), scope);
+  expect(changed.items.map((item) => item.metadata?.previousState)).toEqual(["firing"]);
+  // An archive without it (made before backups carried it): a new key, and its cursors re-baseline, saying nothing.
+  const older = await altered(file, (dir) => rmSync(join(dir, "install.key")));
+  const fresh = blank();
+  await importHousehold(fresh.deps, older);
+  const other = alertScope(installKey(installKeyFile(fresh.paths.stateDir)), "work", "alerts");
+  const baseline = transitions({ f1: firing.f1 }, cursorIn(fresh.paths), other);
+  expect(baseline.items).toEqual([]);
+  expect(transitions(firing, baseline.cursor, other).items.map((item) => item.title)).toEqual(["active: CPU"]);
+});
+
+test("an archive whose install key a start would refuse is refused before anything moves, even with --force; the key there still passes the start check", async () => {
+  const { installKey, installKeyFile } = await import("../../src/infra/secrets");
+  const source = await exported();
+  installKey(installKeyFile(source.paths.stateDir));
+  const file = join(tempDir(), "with-key.tar.gz");
+  await exportHousehold(source.deps, file);
+  const truncated = await altered(file, (dir) => writeFileSync(join(dir, "install.key"), "short"));
+  // A Household already here, with its own key.
+  const here = await household();
+  const key = installKey(installKeyFile(here.paths.stateDir));
+  const snapshot = () => [readFileSync(here.paths.configFile), readFileSync(here.paths.database), readFileSync(installKeyFile(here.paths.stateDir)), readdirSync(here.paths.stateDir).sort()];
+  const before = snapshot();
+  const refused = await fails(importHousehold(here.deps, truncated, { force: true }));
+  expect(refused).toContain("install.key is not a key (too short): nothing was restored");
+  // Byte for byte: the config, the database, the key; and nothing added or moved aside.
+  expect(snapshot()).toEqual(before);
+  // The start check (`installKey`, what the daemon runs first) on the state left: the same key, accepted.
+  expect(Buffer.compare(installKey(installKeyFile(here.paths.stateDir)), key)).toBe(0);
+});
+
+test("the would-replace message names this Household's own secret only when the archive carries one", async () => {
+  const { installKey, installKeyFile } = await import("../../src/infra/secrets");
+  const source = await household();
+  installKey(installKeyFile(source.paths.stateDir));
+  const file = join(tempDir(), "keyed.tar.gz");
+  await exportHousehold(source.deps, file);
+  const keyless = await altered(file, (dir) => rmSync(join(dir, "install.key")));
+  const here = await household();
+  here.runtime.containers.set(SIBLING, { state: "stopped", labels: here.owner });
+  installKey(installKeyFile(here.paths.stateDir));
+  expect(await fails(importHousehold(here.deps, file))).toContain("the config, the database, TLS and this Household's own secret are moved aside");
+  expect(await fails(importHousehold(here.deps, keyless))).toContain("the config, the database and TLS are moved aside");
 });

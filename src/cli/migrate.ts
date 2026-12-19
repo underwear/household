@@ -9,6 +9,7 @@ import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { SqliteStore } from "../infra/sqlite-store";
+import { installKey, installKeyFile } from "../infra/secrets";
 import { noSuchForm } from "./usage";
 
 export const MIGRATE_USAGE = `  house migrate                  where the config and the database stand against this Household, and what is to run
@@ -50,7 +51,7 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     if (!values.json) console.log(`config and database copied to ${dir}`);
     const store = new SqliteStore(paths.database); // its schema migrates as it opens
     try {
-      const ran = await migrateHousehold({ config: new ConfigStore(paths.configFile, configCheck(knownAgents())), records: store, log: values.json ? undefined : console.log });
+      const ran = await migrateHousehold({ config: new ConfigStore(paths.configFile, configCheck(knownAgents())), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : console.log });
       if (values.json) console.log(JSON.stringify({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database }, null, 2));
       else if (report.database && report.database.schema < report.database.latest) console.log(`database schema ${report.database.schema} → ${report.database.latest}`);
     } finally {

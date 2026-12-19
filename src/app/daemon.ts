@@ -18,6 +18,7 @@ import type { WhatsAppStore } from "../infra/whatsapp/store";
 import { GoogleConnectors } from "./google-connectors";
 import { googleConnectorTools } from "./google-connector-tools";
 import { googleConnectorRoutes } from "./google-connector-routes";
+import type { Poller } from "../infra/inbox-pollers";
 import { HouseInboxes } from "./house-inboxes";
 import type { LiveNotice } from "./chat";
 import { askRedactedDialog, redactAgentEvent } from "./scout-redaction";
@@ -84,7 +85,9 @@ import { HistoryRunner } from "../infra/history-runner";
 import type { HistorySearch } from "../infra/history-store";
 import type { Paths } from "../infra/paths";
 import { ownAddresses, screenHost, systemResolve, type Resolve } from "../infra/public-resolve";
-import { SqliteStore, type ChatIds, type ChatRecords, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
+import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
+import { installKey, installKeyFile } from "../infra/secrets";
+import { SqliteStore, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
@@ -130,10 +133,12 @@ export interface DaemonDeps {
   crons?: CronStore;
   memory?: MemoryStore;
   inboxEvents?: InboxEventStore;
+  /** What checks the inboxes' sources (`pollInbox` unless given). */
+  inboxPoller?: Poller;
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
-  records: ChatRecords & ChatIds & KeyValueStore;
+  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming;
   /** Where the pets' history searches run, off the daemon's connection. */
   history: HistorySearch;
   openChannels: OpenChannels;
@@ -257,7 +262,10 @@ const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentit
 export async function startDaemon(deps: DaemonDeps) {
   const { paths, config, agents, network, pets, events, messages, records, history, openChannels } = deps;
   // The database's schema migrated when it opened; the config's and the records' go here, in their order.
-  await migrateHousehold({ config, records, log: (text) => events.info(text) });
+  // This install's own key: what is noted of a credential or a URL (times, provenance, a rename's plan) is keyed with it.
+  const credentialKey = installKey(installKeyFile(paths.stateDir));
+  // Before anything is restored or delivered: what inboxes kept before an upgrade is suppressed first (state migration 12).
+  await migrateHousehold({ config, records, key: credentialKey, log: (text) => events.info(text) });
   // Not while microsandbox's storage moved (or had no baseline): those would run msb. Doctor and reloads say why.
   if (!pets.storageMoved()) {
     await pets.refreshResources();
@@ -430,13 +438,12 @@ export async function startDaemon(deps: DaemonDeps) {
     place: (house,pet,place)=>chat.spawnPlace(house,pet,place),
     channel: (house,pet)=>chat.targetChannel(house,pet),
     choose: (caller,card,signal,channel,origin)=>chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
-    values: async run => {
+    prepare: async (run,values,inVm)=>{
+      // One read: the values the VM is made with are the ones its logs mask (a rotation cannot come between).
       const current=await config.load();
-      return scoutStorage.vmValues(run.house,run.definition,run.capabilities,current.houses.find(house => house.name === run.house)?.secrets ?? []);
-    },
-    prepare: async (run,values)=>{
-      const current=await config.load();
-      const material=await scoutStorage.prepare(run.house,run.id,run.definition,{capabilities:run.capabilities,values,ownedSecrets:current.houses.find(house => house.name === run.house)?.secrets ?? [],sharedSkills:await new HouseSkills(houseSkillsRoot(paths.stateDir)).ensure(run.house)});
+      const owned=current.houses.find(house => house.name === run.house)?.secrets ?? [];
+      inVm?.(scoutStorage.vmValues(run.house,run.definition,run.capabilities,owned));
+      const material=await scoutStorage.prepare(run.house,run.id,run.definition,{capabilities:run.capabilities,values,ownedSecrets:owned,sharedSkills:await new HouseSkills(houseSkillsRoot(paths.stateDir)).ensure(run.house)});
       // No capability limits it: any host, any port. A limit's own `*` stays as written (its port too).
       const network=scoutNetwork(run.definition,run.capabilities);
       // Where its capabilities' install scripts download from: open until they have run (`pets.scoutSetupDone`).
@@ -505,8 +512,12 @@ export async function startDaemon(deps: DaemonDeps) {
     title: (house, pet) => { const found = appliedHousehold?.houses.find(h => h.name === house)?.pets.find(p => p.name === pet); return found ? petDisplay(found) : pet; },
   });
   const drafting = mayDraft(() => appliedHousehold?.houses);
-  const capabilityTests = new CapabilityTests({store:records,launch:async(house,capability)=>{const r=await scouts.launchProbe(house,capability);return {
-    result: async()=>{const setup=pets.environmentSetupResult(house,r.id);const log=await pets.exec(house,r.id,30_000)(["bash","-lc","tail -n 200 ~/environment/setup.log 2>/dev/null"]).catch(()=>undefined);return {ok:setup?.status!=="failed",output:log?.output??""};},
+  // A test's output is its install log: whatever went into the VM (a `via: "vm"` key) is masked, by the run while it
+  // lives and by the workspace's secrets as configured, before it is kept and again when it is read.
+  const capabilityTests = new CapabilityTests({store:records,
+    secrets:()=>appliedHousehold?householdSecrets(appliedHousehold):[],
+    launch:async(house,capability)=>{const r=await scouts.launchProbe(house,capability);return {
+    result: async()=>{const setup=pets.environmentSetupResult(house,r.id);const log=await pets.exec(house,r.id,30_000)(["bash","-lc","tail -n 200 ~/environment/setup.log 2>/dev/null"]).catch(()=>undefined);return {ok:setup?.status!=="failed",output:scouts.redact(house,r.id,log?.output??"")};},
     close:()=>scouts.end(r,"cancelled"),
   };}});
   const histories = new History((house, pet) => chat.conversation(house, pet), records, history);
@@ -558,6 +569,11 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
   const allowances = new KeyAllowances(records, (text) => events.info(text));
+  // When keys and secrets were added and replaced: the config keeps no times, so each reload notes what changed.
+  const credentialTimes = new CredentialTimes(records, credentialKey);
+  const generatedTokens = new GeneratedTokens(records, credentialKey);
+  // Noted from every write of the config under its lock, and from the current config at each reload: never a snapshot.
+  const credentials = reconcileCredentials(config, credentialTimes, generatedTokens);
   let appliedHousehold: Household | undefined;
   const connectorWrites = new ConnectorWrites(records, { ask: async (caller, write, signal) => {
     const answer = await chat.ownerCard(caller.house, caller.pet, connectorWriteCard(write), signal);
@@ -594,7 +610,7 @@ export async function startDaemon(deps: DaemonDeps) {
     save: (caller, name, bytes) => whatsappInboxFiles.save(petVolume(caller.house, caller.pet), new Date().toISOString().slice(0, 10), name, bytes),
   }, connectorWrites, undefined, undefined, text => events.info(text)) : undefined;
   const whatsappRoutes = whatsappConnectors ? whatsappConnectorRoutes(whatsappConnectors) : async () => undefined;
-  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, undefined, undefined, deps.inboxEvents);
+  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey);
   const crons = deps.crons ? new Crons(deps.crons, delivery,
     (house, pet) => placed.some((item) => item.house === house && item.pet === pet && profileOf(item).crons),
     (message) => events.info(message), undefined,
@@ -742,6 +758,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const applySecrets = () => enqueue(async () => {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
     const latest = await config.load();
+    await credentials.now();
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
     const refreshed = placePets(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), knownChannelKinds());
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
@@ -757,7 +774,8 @@ export async function startDaemon(deps: DaemonDeps) {
       await applySecrets();
     },
     update: async (house, name, fields, expected) => {
-      await config.updateSecret(house, name, fields, expected);
+      // The owner approved this on a card that showed the new hosts: the value is kept for them.
+      await config.updateSecret(house, name, fields, { expected, keptFor: "owner card" });
       await applySecrets();
     },
     remove: async (house, name, expected) => {
@@ -986,6 +1004,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
       const configured = await config.load();
+      await credentials.now();
       // Removals cut off between their intent and their config edit: in force if the edit landed, dropped if not.
       for (const id of deletions.settle(configured, await config.digest())) before.add(id);
       for (const house of configured.houses) {
@@ -1195,6 +1214,9 @@ export async function startDaemon(deps: DaemonDeps) {
         // Whose each sign-in is: Claude's from Household's own files, ChatGPT's from its own auth.json.
         signins: (key) => signinStore.infoNow(key) ?? codexSigninInfo(dedicatedAuthRoot(paths.configFile), key),
         forgetSignin: (key) => signinState.lock(key, () => signinStore.remove(key)), // after any renewal of it
+        credentialTimes,
+        generatedTokens,
+        secretValues: () => appliedHousehold ? householdSecrets(appliedHousehold) : [],
         terminalSnapshot: async (house, pet, agent) => {
           const current = placed.find((item) => item.house === house && item.pet === pet && item.agent.name === agent);
           return current ? pets.terminalSnapshot(current) : undefined;
@@ -1255,7 +1277,7 @@ export async function startDaemon(deps: DaemonDeps) {
       if (webOff !== undefined) return { off: webOff };
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
-  });
+  }, { log: (line) => events.error(line), secrets: () => appliedHousehold ? householdSecrets(appliedHousehold) : [] });
   let agentApi: ReturnType<typeof serveAgentApi> | undefined;
   // A bot that keeps trying a host its policy does not allow: one line for the repeats, not one each.
   const denies = new DenyFolding((entry) => events.append({ type: "proxy", ...entry }));

@@ -17,9 +17,9 @@ import { HouseholdError, OwnerError } from "../core/errors";
 import { DEFAULT_HARNESS } from "../core/agent";
 import { joining, PLATFORMS, type ChannelConfig } from "../core/channels";
 import { assertCanAddPet, assertCanCreateHouse, findHouse, sameOwner, type House, type Household, type Owner } from "../core/household";
-import { PROVIDERS, type Provider } from "../core/keys";
+import { PROVIDERS, type AgentKey, type Provider } from "../core/keys";
 import { assertName } from "../core/names";
-import { DEFAULT_SECRET_HEADER, type Secret } from "../core/secrets";
+import { DEFAULT_SECRET_HEADER, KEY_MOVED, SECRET_MOVED, secretMoves, type Secret } from "../core/secrets";
 import { allowEntryError, formatAllowEntry, parseAllowEntry, parseEndpoint, sameEndpoint, type AllowEntry } from "../core/network-policy";
 import { ConfigInvalid, ownerIdOf, parseHousehold, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, capabilityDefinitionSchema } from "./config-schema";
 import { withFileLock } from "./file-lock";
@@ -127,11 +127,28 @@ export interface ChannelFields {
 export class ConfigStore {
   /** What runs in a workspace besides its configured pets (the daemon's helpers, with their names), for checks. */
   resourceAllocations?: (house: string) => ResourceAllocation[];
+  /** Told every config this store writes, under its lock, before the lock goes (`onWrite`). */
+  private readonly written: ((household: Household) => void)[] = [];
 
   constructor(
     private readonly path: string,
     private readonly check: (household: Household) => string[] = () => [],
   ) {}
+
+  /**
+   * `listener` hears each config this store writes, as written, still under the config's lock: what it derives
+   * from the config (when a credential changed, which token Household generated) follows writes in their order, never
+   * an older snapshot. A listener that throws does not undo the write.
+   */
+  onWrite(listener: (household: Household) => void): void {
+    this.written.push(listener);
+  }
+
+  /** `work` with the config as it is now, under its lock: for what must derive from the current config, never a snapshot. */
+  async withCurrent<T>(work: (household: Household) => T): Promise<T> {
+    await mkdir(dirname(this.path), { recursive: true });
+    return withFileLock(this.path, async () => work((await this.read()).household));
+  }
 
   /**
    * The config, read at once without the lock: an edit is written whole (a temp file renamed over it), so this never
@@ -150,11 +167,43 @@ export class ConfigStore {
     return withFileLock(this.path, async () => (await this.read()).household);
   }
 
-  async putInbox(house: string, input: HouseInbox, create = false): Promise<Household> {
-    const inbox = houseInboxSchema.parse(input);
+  /**
+   * Adds or replaces an inbox. `input` may resolve the inbox from the one saved under its name now (none for a new
+   * one): it runs under the config's lock, so what it takes of the saved inbox (a kept credential) is the current one,
+   * never a stale read.
+   */
+  /**
+   * Renames an inbox (`inboxRenames`): its name, and nothing else of the config names it. Checked under the config's
+   * lock against what was planned: the inbox `from` is there and still watches what was planned (`planned`, given its
+   * source, checks it by a fingerprint), and no inbox has the name `to`. Done already (`from` gone, `to` there watching
+   * that): nothing to do.
+   * Anything else (renamed, removed or replaced by hand meanwhile) is refused with what to do, never taken as done.
+   */
+  async renameInbox(house: string, from: string, to: string, planned: (source: Record<string, unknown>) => boolean): Promise<void> {
+    const urlOf = (item: unknown) => { const source = isMap(item) ? item.get("source") : undefined; return (isMap(source) ? source.toJSON() : {}) as Record<string, unknown>; };
+    const stop = (what: string) => new HouseholdError(`Household was renaming inbox '${from}' of workspace ${house} to '${to}' (its id was made from what it watches, which bots must not see), but ${what}. Its history and queued events are under '${to}' now: in household.yaml, give that inbox the id '${to}', then start Household again (or restore the backup Household made before migrating).`);
+    await this.edit((doc) => {
+      const inboxes = doc.getIn(["houses", house, "inboxes"]);
+      const items = isSeq(inboxes) ? inboxes.items.filter(isMap) : [];
+      const source = items.find((item) => item.get("name") === from), target = items.find((item) => item.get("name") === to);
+      if (!source && target && planned(urlOf(target))) return; // renamed already
+      if (!source) throw stop(`household.yaml has no inbox '${from}' any more`);
+      if (!planned(urlOf(source))) throw stop(`inbox '${from}' watches something else now`);
+      if (target) throw stop(`another inbox has the id '${to}'`);
+      source.set("name", to);
+    });
+  }
+
+  /** The config's document as it is now, read only: for planning a migration on what the file holds. */
+  async document(): Promise<Document> {
+    return (await this.read()).doc;
+  }
+
+  async putInbox(house: string, input: HouseInbox | { name: string; resolve(saved: HouseInbox | undefined): HouseInbox }, create = false): Promise<Household> {
     return this.edit((doc, household) => {
       const h = knownHouse(household, house);
       const current = h.inboxes ?? [];
+      const inbox = houseInboxSchema.parse("resolve" in input ? input.resolve(current.find(item => item.name === input.name)) : input);
       const exists = current.some(item => item.name === inbox.name);
       if (create && exists) throw new HouseholdError("An inbox with this name already exists");
       if (!create && !exists) throw new NotFoundError("Inbox not found");
@@ -428,13 +477,18 @@ export class ConfigStore {
     });
   }
 
-  /** Changes a key's provider, value or note (the pets on it run on the new value from their next request). */
+  /**
+   * Changes a key's provider, value or note (the pets on it run on the new value from their next request). Values are
+   * write-only: a blank one keeps the key's, but only for the same provider; another provider takes the value again.
+   */
   async updateKey(name: string, { provider, value, note, houses, allowOverage }: KeyFields): Promise<Household> {
     return this.edit((doc, household) => {
-      knownKey(household, name);
-      if (value !== undefined && !value.trim()) throw new HouseholdError("a key's value cannot be empty: remove the key instead");
+      const current = knownKey(household, name);
+      const given = value?.trim() || undefined;
+      const to = provider === undefined ? undefined : providerOf(provider);
+      if (to !== undefined && to !== current.provider && given === undefined) throw new HouseholdError(KEY_MOVED);
       // Off is the default: written only when on.
-      setFields(doc, ["keys", name], { provider: provider === undefined ? undefined : providerOf(provider), value, note, houses: housesOf(household, houses), allowOverage: allowOverage === undefined ? undefined : allowOverage || null });
+      setFields(doc, ["keys", name], { provider: to, value: given, note, houses: housesOf(household, houses), allowOverage: allowOverage === undefined ? undefined : allowOverage || null });
     });
   }
 
@@ -449,15 +503,22 @@ export class ConfigStore {
     });
   }
 
-  /** Changes a secret; a new value reaches the gateway at once, a new variable on the pets' next VM. */
-  async updateSecret(houseName: string, name: string, fields: SecretFields, expected?: Secret): Promise<Household> {
+  /**
+   * Changes a secret; a new value reaches the gateway at once, a new variable on the pets' next VM. Values are
+   * write-only: a blank one keeps the secret's, but only while it goes to the same hosts; a host added takes the
+   * value again, unless the owner saw the new destination and kept the value (`keptFor`: an owner card in chat, or
+   * `--keep-value` at the command line). Checked and written under one lock, against the config as it is.
+   */
+  async updateSecret(houseName: string, name: string, fields: SecretFields, { expected, keptFor }: { expected?: Secret; keptFor?: "owner card" | "command line" } = {}): Promise<Household> {
     return this.edit((doc, household) => {
-      if (expected && JSON.stringify(knownHouse(household, houseName).secrets?.find(s => s.name === name)) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
-      if (!(knownHouse(household, houseName).secrets ?? []).some((secret) => secret.name === name)) throw new NotFoundError(`unknown secret '${name}'`);
-      if (fields.value !== undefined && !fields.value.trim()) throw new HouseholdError("a secret's value cannot be empty: remove the secret instead");
+      const current = (knownHouse(household, houseName).secrets ?? []).find((secret) => secret.name === name);
+      if (expected && JSON.stringify(current) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
+      if (!current) throw new NotFoundError(`unknown secret '${name}'`);
+      const value = fields.value?.trim() || undefined;
       if (fields.hosts !== undefined && fields.hosts.length === 0) throw new HouseholdError("a secret needs at least one host");
+      if (value === undefined && keptFor === undefined && secretMoves(current.hosts, fields.hosts)) throw new HouseholdError(SECRET_MOVED);
       setFields(doc, ["houses", houseName, "secrets", name], {
-        value: fields.value?.trim(),
+        value,
         hosts: fields.hosts?.map((host) => host.trim()),
         env: fields.env?.trim(),
         header: fields.header === undefined ? undefined : fields.header?.trim().toLowerCase() === DEFAULT_SECRET_HEADER ? null : fields.header,
@@ -812,6 +873,7 @@ export class ConfigStore {
       }
       // Written for good (no rollback after this): the caller may record that it was.
       options.afterWrite?.();
+      for (const listener of this.written) { try { listener(written); } catch { /* derived state; the next write or reload redoes it */ } }
       return written;
     });
   }
@@ -876,8 +938,10 @@ function housesOf(household: Household, houses: string[] | null | undefined): st
   return names.length > 0 ? names : null;
 }
 
-function knownKey(household: Household, name: string): void {
-  if (!household.keys.some((key) => key.name === name)) throw new NotFoundError(`unknown key '${name}'`);
+function knownKey(household: Household, name: string): AgentKey {
+  const key = household.keys.find((each) => each.name === name);
+  if (!key) throw new NotFoundError(`unknown key '${name}'`);
+  return key;
 }
 
 function providerOf(text: string): Provider {
