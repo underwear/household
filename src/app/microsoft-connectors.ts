@@ -1,3 +1,4 @@
+import { connectorOwner, profileOf } from "../core/agent-profile";
 import { connectorCallers, connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorWrites } from "./connector-writes";
 import { randomUUID } from "node:crypto";
@@ -30,7 +31,7 @@ export class MicrosoftConnectors {
   private house(name: string) { const h = this.houses.find(h => h.name === name); if (!h) throw new HouseholdError("Workspace not found"); return h; }
   private pets(house: string, names: string[]) {
     const configured = this.house(house).pets;
-    if (names.some(name => !configured.some(p => p.name === name && !p.scout && !p.sideworker && p.enabled !== false))) throw new HouseholdError("Select enabled configured bots from this workspace");
+    if (names.some(name => !configured.some(p => p.name === name && profileOf(p).connectors === "own" && p.enabled !== false))) throw new HouseholdError("Select enabled configured bots from this workspace");
     return [...new Set(names)];
   }
   setHouses(houses: House[]) {
@@ -39,7 +40,7 @@ export class MicrosoftConnectors {
     const saved = this.read(), kept = saved.filter(c => houses.some(h => h.name === c.house));
     for (const c of saved) if (!kept.includes(c)) this.abort(c.id);
     for (const c of kept) {
-      const pets = c.pets.filter(name => houses.find(h => h.name === c.house)?.pets.some(p => p.name === name && !p.scout && !p.sideworker && p.enabled !== false));
+      const pets = c.pets.filter(name => houses.find(h => h.name === c.house)?.pets.some(p => p.name === name && profileOf(p).connectors === "own" && p.enabled !== false));
       if (pets.length !== c.pets.length) this.abort(c.id);
       c.pets = pets;
     }
@@ -49,7 +50,7 @@ export class MicrosoftConnectors {
     }
     this.write(kept);
     for (const [id, p] of this.pending) {
-      if (p.expires <= this.now() || !houses.some(h => h.name === p.house && p.pets.every(name => h.pets.some(pet => pet.name === name && !pet.scout && !pet.sideworker && pet.enabled !== false)))) this.drop(id);
+      if (p.expires <= this.now() || !houses.some(h => h.name === p.house && p.pets.every(name => h.pets.some(pet => pet.name === name && profileOf(pet).connectors === "own" && pet.enabled !== false)))) this.drop(id);
     }
   }
   list(house: string) { this.house(house); return { ready: !!this.client.id, connections: this.read().filter(c => c.house === house).map(c => this.view(c)) }; }
@@ -136,8 +137,7 @@ export class MicrosoftConnectors {
   }
   private parent(caller: PetIdentity) {
     const house = this.houses.find(h => h.name === caller.house), pet = house?.pets.find(p => p.name === caller.pet);
-    if (!pet || pet.scout || pet.enabled === false) return;
-    return (pet.sideworker ? house?.pets.find(p => p.name === pet.sideworker!.parent && !p.sideworker && !p.scout && p.enabled !== false) : pet)?.name;
+    return pet ? connectorOwner(pet, house!.pets) : undefined;
   }
   available(caller: PetIdentity) { return this.parent(caller) !== undefined; }
   accounts(caller: PetIdentity) { const parent = this.parent(caller); return parent ? this.read().filter(c => c.house === caller.house && c.pets.includes(parent)).map(c => this.view(c)) : []; }

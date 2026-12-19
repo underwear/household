@@ -1,3 +1,4 @@
+import { profileOf, roleOf } from "../core/agent-profile";
 import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
@@ -662,7 +663,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
 
   /** Where a person answers what waits in the pet's terminal: its session (`pets`), or /stop for a scout, which has none to open. */
   private terminalHint(house: string, pet: string, pets: string): string {
-    return this.channels.spotsOf(house, pet).found?.scout ? "Send /stop here to cancel it." : pets;
+    const found = this.channels.spotsOf(house, pet).found;
+    return found && !profileOf(found).attachHint ? "Send /stop here to cancel it." : pets;
   }
 
   /** A notice from Household where the pet was last written to; the log gets it when the chat cannot. Never throws. */
@@ -675,8 +677,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const heading = `💬 ${title(from)} → ${title(to)}:`;
     const shown = `${heading}\n\n${text.split(/\r?\n/).map(line => `> ${line}`).join("\n")}`;
     const participants = [from, to].map(name => this.channels.spotsOf(house, name).found);
-    const helper = participants.find(p => p?.originPlace && participants.some(other => other && other.name === (p.sideworker?.parent ?? p.scout?.parent)));
-    const parent = helper?.sideworker?.parent ?? helper?.scout?.parent;
+    const helper = participants.find(p => p?.originPlace && participants.some(other => other && other.name === profileOf(p).parent));
+    const parent = helper && profileOf(helper).parent;
     const postedPlaces = new Set<string>();
     const results = await Promise.allSettled([from, to].map(async pet => {
       const target = pet === parent && helper?.originPlace
@@ -848,7 +850,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       // One read off the screen to be put to the person comes as a question instead.
       if (update.dialog === "unknown" && !update.screen && found && this.budget("terminal notices", house, pet).take()) {
         // A scout has no session to attach to from the command line: /stop is the way out.
-        const attach = found.scout ? "" : `, or open \`house bot attach ${house} ${pet}\``;
+        const attach = !profileOf(found).attachHint ? "" : `, or open \`house bot attach ${house} ${pet}\``;
         void this.notice(house, pet, `${petTitle(found)} is waiting for an answer in the terminal. Send /stop here to cancel the request${attach}. Messages are kept in the queue until this request is resolved.`);
       }
       return update.dialog ? this.live.dialogOpened(house, pet, update.dialog, update.input) : this.live.dialogClosed(house, pet);
@@ -860,7 +862,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     }
     const { messages } = update;
     if (update.kind === "failed") {
-      const worker = !!this.channels.spotsOf(house, pet).found?.sideworker;
+      const found = this.channels.spotsOf(house, pet).found;
+      const worker = !!found && roleOf(found) === "sideworker";
       const [first, ...more] = messages.filter((message) => message.origin !== "cron" && (message.origin !== "internal" || worker));
       if (!first) return;
       const what = more.length === 0 ? quote(first.text) : `${quote(first.text)} and ${more.length} more`;
@@ -918,7 +921,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const at = last && this.channels.spotAt(house, last.place!);
     // Delegated work has no chat-origin place. A worker's own thread still shows its native progress;
     // internal reminders delivered to ordinary pets and scheduled tasks remain silent.
-    const internalWork = (found.sideworker || found.scout) && messages.some(message => message.origin === "internal");
+    const internalWork = roleOf(found) !== "bot" && messages.some(message => message.origin === "internal");
     // Only lines of a group's that are nobody's in particular: the bot reads, and may say nothing; no live message,
     // no typing in the group for that.
     const quiet = messages.every(unaddressed);
@@ -1140,7 +1143,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const last = this.misdirectedAt.get(name);
     if (last !== undefined && Date.now() - last < MISDIRECTED_EVERY_MS) return;
     keep(this.misdirectedAt, name, () => this.misdirectedAt.set(name, Date.now()));
-    const bots = configured.pets.filter((pet) => config.pets.includes(pet.name) && pet.enabled !== false && !pet.scout && !pet.sideworker && !pet.chatPlace);
+    const bots = configured.pets.filter((pet) => config.pets.includes(pet.name) && pet.enabled !== false && profileOf(pet).listedInChannel && !pet.chatPlace);
     const places = await Promise.all(bots.map(async (pet) => {
       const place = petPlace(pet, petPlaceKey(pet.name, key));
       const link = await channel.placeLink?.(place, { create: false }).catch(() => undefined);

@@ -1,3 +1,4 @@
+import { profileOf } from "../core/agent-profile";
 import { CLOCK, type Clock } from "../core/clock";
 import { cardText, html } from "../core/card";
 import { HouseholdError } from "../core/errors";
@@ -75,13 +76,13 @@ export class VolumeRequests {
     if (action === "create" && args.path === undefined) throw new HouseholdError("create needs path: the host folder to share");
 
     const configured = this.options.house(house);
-    const member = configured?.pets.find(p => p.name === pet && !p.sideworker && !p.scout);
+    const member = configured?.pets.find(p => p.name === pet && profileOf(p).volumes === "own");
     if (this.stopped || !configured || !member) return { status: "refused", message: "Only a bot of the workspace can ask for its folders." };
     const existing = configured.volumes?.find(volume => volume.name === name);
     if (action === "create" && existing) return { status: "refused", message: `Volume ${name} already exists: use action update to change it.` };
     if (action !== "create" && !existing) return { status: "refused", message: `No volume ${name} in this workspace.` };
     const bots = args.bots === undefined ? (existing?.bots ?? [pet]) : [...new Set(args.bots as string[])];
-    const unknown = bots.filter(bot => !configured.pets.some(p => p.name === bot && !p.sideworker && !p.scout));
+    const unknown = bots.filter(bot => !configured.pets.some(p => p.name === bot && profileOf(p).volumes === "own"));
     if (unknown.length) return { status: "refused", message: `Unknown bots: ${unknown.join(", ")}.` };
     if (this.pending.has(house)) return { status: "busy", message: "This workspace already has a folder request waiting for its owner. Wait for its outcome." };
     const recent = (this.rate.get(house) ?? []).filter(time => time > this.clock.now() - HOUR);
@@ -169,7 +170,7 @@ export class VolumeRequests {
         : [`Before:\n${facts(before!).join("\n")}`, `After:\n${facts(after!, folder).join("\n")}`, ...warning],
       note: [
         action === "delete" ? "Unmounts it; the folder and its files stay on your computer." : folder && !folder.exists ? (after?.path !== before?.path ? "Household creates the folder." : "The folder is not there now (an unplugged disk?): it is mounted once it is back.") : "",
-        restarted.length ? `Approving restarts the VM of ${title(restarted)}${house.pets.some(p => p.sideworker && restarted.includes(p.sideworker.parent)) ? " and their sideworkers" : ""} once its turn ends (homes stay).` : "",
+        restarted.length ? `Approving restarts the VM of ${title(restarted)}${house.pets.some(p => profileOf(p).volumes === "parent" && restarted.includes(profileOf(p).parent!)) ? " and their sideworkers" : ""} once its turn ends (homes stay).` : "",
         "Expires in 10 minutes.",
       ].filter(Boolean).join(" "),
     });

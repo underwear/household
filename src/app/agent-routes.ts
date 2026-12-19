@@ -14,6 +14,7 @@ import { requestPort, type NetworkRequests } from "./network-requests";
 import type { PetEnvironment } from "./environment";
 import { ENVIRONMENT_SETUP_MAX_BYTES, environmentSetupProblem } from "../core/environment";
 import { HouseholdError } from "../core/errors";
+import { mayUseTool, PROFILES } from "../core/agent-profile";
 import type { FailureLog } from "./bot-errors";
 
 const isLabels = (value: unknown): value is string[] => Array.isArray(value) && value.every((label) => typeof label === "string");
@@ -155,18 +156,20 @@ export function toolFailureLog(failures: FailureLog) {
   return ({ caller, tool, ref, error }: McpFailure<PetIdentity>) => failures({ house: caller.house, pet: caller.pet, what: `tool ${tool}`, ref, error });
 }
 
-/** What the agent API answers, per path: hook events at /events, Household's MCP server (tools `reply`, `react`, `history`) at /mcp. */
-export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], isSideworker: (identity: PetIdentity) => boolean = () => false, guard?: { allow(caller: PetIdentity, tool: string): boolean; redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void) {
+/**
+ * What the agent API answers, per path: hook events at /events, Household's MCP server (tools `reply`, `react`, `history`) at /mcp.
+ * A caller `isHelper` names (a sideworker or a scout) gets no tool a helper's profile leaves out (`BOT_ONLY_TOOLS`);
+ * `guard.allow` narrows any caller's further.
+ */
+export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], isHelper: (identity: PetIdentity) => boolean = () => false, guard?: { allow(caller: PetIdentity, tool: string): boolean; redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void) {
   const tools = [replyTool(chat), reactTool(chat), historyTool(history), ...extraTools];
   if (chat.channelTools && chat.channelTool) {
     tools.push({
       name: "channel_tools", description: "Discover adapter-specific tools and their argument schemas for a destination (e.g. Telegram widgets). Omitted place uses the current request destination.",
-      available: caller => !isSideworker(caller),
       inputSchema: { type: "object", properties: { place: { type: "string" } }, additionalProperties: false },
       call: async ({ house, pet }, { place }) => JSON.stringify(chat.channelTools!(house, pet, textArg("place", place))),
     }, {
       name: "channel_tool", description: "Call an adapter tool discovered with channel_tools. Pass its exact name, arguments, and destination place. For tools targeting an own-post, pass the Household id returned by an earlier call. Widget clicks arrive as user messages; update widget data to respond.",
-      available: caller => !isSideworker(caller),
       inputSchema: { type: "object", properties: { name: { type: "string" }, arguments: { type: "object" }, place: { type: "string" }, id: { type: "string" } }, required: ["name", "arguments"], additionalProperties: false },
       call: async ({ house, pet }, args, signal) => {
         if (typeof args.name !== "string" || !args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments)) throw new HouseholdError("name and arguments are required");
@@ -209,7 +212,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
     },
   });
   if (memory) tools.push(...memoryTools(memory));
-  if (crons) tools.push(...cronTools(crons).map(tool => ({ ...tool, available: (caller: PetIdentity) => !isSideworker(caller) })));
+  if (crons) tools.push(...cronTools(crons));
   if (network) tools.push(...networkTools(network));
   if (environment) tools.push({
     name: ENVIRONMENT_SETUP_TOOL,
@@ -240,7 +243,6 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
   });
   if (environment?.updateEnvironment) tools.push({
     name: ENVIRONMENT_UPDATE_TOOL,
-    available: caller => !isSideworker(caller),
     description: "Save your own Bash environment scripts without executing them. setup installs/prepares once per new VM; failed setup is not automatically retried. onStart starts services at every VM boot. Omitted fields stay unchanged; empty string or null clears a field. Use environment_setup or environment_on_start for explicit execution of the saved version. Updating setup does not reset its once-per-VM marker. Never embed credentials. Keep both safe to retry after partial failures.",
     inputSchema: { type: "object", properties: { setup: { type: ["string", "null"], maxLength: ENVIRONMENT_SETUP_MAX_BYTES }, onStart: { type: ["string", "null"], maxLength: ENVIRONMENT_SETUP_MAX_BYTES } }, additionalProperties: false },
     async call({ house, pet }, args) {
@@ -260,7 +262,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       catch { throw new HouseholdError("Your environment scripts could not be saved. Check their size and retry."); }
     },
   });
-  const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(tool => ({ ...tool, available: caller => (!tool.available || tool.available(caller)) && (!guard || guard.allow(caller, tool.name)), call: async (caller,args,signal)=>{const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);return result;} })), failed);
+  const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(tool => ({ ...tool, available: caller => (!isHelper(caller) || mayUseTool(PROFILES.sideworker, tool.name)) && (!tool.available || tool.available(caller)) && (!guard || guard.allow(caller, tool.name)), call: async (caller,args,signal)=>{const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);return result;} })), failed);
   return async (pet: PetIdentity, request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     if (pathname === "/mcp") return mcp(pet, request);

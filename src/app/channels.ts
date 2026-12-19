@@ -1,3 +1,4 @@
+import { profileOf } from "../core/agent-profile";
 import { HttpChannel, HttpListener, httpTokenDigest } from "../channel-adapters/http";
 import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken } from "../channel-adapters/slack";
 import { isBotToken, TelegramBot, TelegramChannel } from "../channel-adapters/telegram";
@@ -178,7 +179,7 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
           const before = channels.get(name);
           // One channel per kind and chat in a house (the config's rule), so a chat is one bot's once.
           const channel = before?.token === token ? before.channel : new TelegramChannel(bot, Number(config.chat), `house ${house.name} ${channelName(knownChannelKinds(), config)}`, config.kind === "telegram-group" ? "group" : config.kind === "telegram-plain-group" ? "group-chat" : config.kind === "telegram-dm" ? "dm" : "private");
-          const primary = house.pets.filter(pet => config.pets.includes(pet.name) && !pet.sideworker && !pet.scout);
+          const primary = house.pets.filter(pet => config.pets.includes(pet.name) && profileOf(pet).listedInChannel);
           (channel as TelegramChannel).setSoloPlace(primary.length === 1 ? petPlaceKey(primary[0]!.name, key) : undefined);
           (channel as TelegramChannel).setForwardGeneral(config.forwardGeneral === true);
           nextChannels.set(name, { token, channel });

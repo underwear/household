@@ -60,11 +60,8 @@ export interface ScoutDeps {
   removeThread?(run: ScoutRun): Promise<number>;
   log(text: string): void; now?(): number;
 }
-/**
- * The only Household tools a scout has: to talk to its human (and send them files), reach the network, pass things
- * to its calling pet through its human, ask that pet for a secret, and say it is done. Its prompt names no others.
- */
-export const SCOUT_TOOLS: readonly string[] = ["reply", "edit_reply", "react", "channel_format", "places", "send_file", "network_request", "network_list", "parent_send", "secret_ask", "scout_finish"];
+/** A scout's tools: they are its profile's (core/agent-profile.ts). */
+export { SCOUT_TOOLS } from "../core/agent-profile";
 /** How long a scout may idle before its pet is reminded, and again after each reminder. Nothing stops it on its own. */
 export const SCOUT_IDLE_MS = 30 * 60_000;
 type Decision = "pending" | "yes" | "no";

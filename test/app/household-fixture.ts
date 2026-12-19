@@ -1,0 +1,131 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { knownAgents } from "../../src/app/agents";
+import { startDaemon, type ApiAnswer } from "../../src/app/daemon";
+import type { HostNetworkPlane } from "../../src/app/host-network-plane";
+import type { AgentAdapter } from "../../src/core/agent";
+import { channelKey } from "../../src/core/channels";
+import type { House } from "../../src/core/household";
+import { ConfigStore } from "../../src/infra/config-store";
+import { callControl } from "../../src/infra/control-socket";
+import { EventLog } from "../../src/infra/event-log";
+import { resolvePaths } from "../../src/infra/paths";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { tempDir } from "../helpers";
+import { FakeChannel } from "./fake-channel";
+import { FakeRuntime } from "./fake-runtime";
+import { testServices } from "./test-services";
+
+/** The harness of the fixture's bot: a test's own, so a test can take it away (`Fixture.agents`). */
+export const FAKE_HARNESS = "fake-harness";
+
+/** A harness that needs nothing real: ready when the VM's screen says READY; a send is taken once its VM is there. */
+export function fakeHarness(name = FAKE_HARNESS): AgentAdapter {
+  return {
+    name,
+    imageContext: `/adapters/${name}`,
+    home: "/home/agent",
+    env: ({ model }) => ({ MODEL: model }),
+    models: ["small"],
+    defaultModel: "small",
+    providers: ["anthropic"],
+    useKey: () => ({ kind: "API key", env: { FAKE_KEY: "fake-key-placeholder" }, wire: [] }),
+    credentialHeaders: [],
+    isReady: async (exec) => {
+      const { output } = await exec(["screen"]);
+      return { ready: output.includes("READY"), output };
+    },
+    translate: () => [],
+    send: async (exec, text) => (await exec(["fake-send", text])).ok ? { status: "sent" } : { status: "refused", reason: "its VM is not there" },
+    dialogVisible: async () => false,
+  };
+}
+
+/** The fixture's names: one workspace, one bot in one Telegram chat, one sideworker of it. */
+export const FIXTURE = { house: "work", bot: "sibling", worker: "sw-one", chat: "1", token: "777:token-of-the-fixture-bot" } as const;
+const telegram = { kind: "telegram-private", chat: FIXTURE.chat } as const;
+/** The key of the fixture's Telegram chat, as places and last-place records name it. */
+export const FIXTURE_CHANNEL = channelKey(telegram);
+/** The fixture's Google connection: its tokens are fakes, and nothing ever calls Google with them. */
+export const FIXTURE_CONNECTION = "google-fixture";
+
+/**
+ * A daemon over fakes with one of everything a bot owns, for tests of what survives what: a bot on a harness the
+ * test can remove, a channel it is in (with its last place), a connector binding, a message queued for it, a cron
+ * job and a sideworker. Scouts are on in its workspace, with one blueprint (`meter`) on the same harness.
+ * Nothing is started: `start()` starts the daemon, on a connection of its own to the fixture's database that its
+ * `stop()` closes (and may be called again after it). `read()` looks into the database on another connection.
+ */
+export async function householdFixture() {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
+  const config = new ConfigStore(paths.configFile);
+  await config.createHouse(FIXTURE.house);
+  await config.addPet(FIXTURE.house, FIXTURE.bot, { title: "Sibling", agent: FAKE_HARNESS, key: "fake" });
+  await config.addOwner(FIXTURE.house, "telegram", FIXTURE.chat);
+  await config.addChannel(FIXTURE.house, { ...telegram, token: FIXTURE.token, pets: [FIXTURE.bot] });
+  await config.setHouseFeatures(FIXTURE.house, { features: { scouts: true, sideworkers: true, inboxes: true, preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.setScoutAgent(FIXTURE.house, { agent: FAKE_HARNESS, key: "fake" });
+  await config.addCapability(FIXTURE.house, { name: "meter", description: "The meter's site", install: "", network: { any: false, allow: [{ host: "meter.example.com", port: 443 }] }, keys: [] });
+  await config.putScout(FIXTURE.house, { name: "meter", description: "Reads the meter", instructions: "", capabilities: ["meter"] }, undefined);
+
+  const database = join(paths.stateDir, "household.db");
+  const seed = new SqliteStore(database);
+  // What the bot owns besides its VM, put where the daemon keeps it.
+  seed.set("house.connectors.google.v1", JSON.stringify([{ id: FIXTURE_CONNECTION, house: FIXTURE.house, subject: "fixture-subject", email: "owner@example.com", services: ["calendar"], writable: [], pets: [FIXTURE.bot], connectedAt: "2026-01-01T00:00:00.000Z", needsReconnect: false, accessToken: "fake-access-token", refreshToken: "fake-refresh-token", expiresAt: 0 }]));
+  seed.set(`chat.last-place.${FIXTURE.house}/${FIXTURE.bot}`, `pet:${FIXTURE.bot}@${FIXTURE_CHANNEL}`);
+  const queued = seed.add(FIXTURE.house, FIXTURE.bot, { origin: "cli", text: "queued before the start" });
+  seed.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Morning notes", body: "Read your notes.", cron: "0 9 * * *" }, Date.now());
+  seed.set("sideworkers.v1", JSON.stringify([{ house: FIXTURE.house, name: FIXTURE.worker, parent: FIXTURE.bot, cwd: "/home/agent/projects/one", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
+  seed.close();
+
+  const runtime = new FakeRuntime();
+  /** The harnesses the daemon knows: delete `FAKE_HARNESS` to take the bot's away. */
+  const agents = new Map([...knownAgents(), [FAKE_HARNESS, fakeHarness()]]);
+  const lines: string[] = [];
+  const channels = new Map<string, FakeChannel>();
+  const services = testServices(paths, runtime);
+  const deps = (store: SqliteStore) => ({
+    paths, config, agents, pets: services.pets,
+    events: new EventLog(paths.eventLog, (line) => lines.push(line)),
+    messages: store, records: store, sessions: store,
+    crons: store.crons, memory: store.memory, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
+    history: { search: async () => ({ records: [], more: false }) },
+    openChannels: (houses: House[]) => new Map(houses.map((house) => [house.name, new Map(house.channels.map((channel) => {
+      const name = `${house.name}/${channelKey(channel)}`;
+      if (!channels.has(name)) channels.set(name, new FakeChannel());
+      return [channelKey(channel), { channel: channels.get(name)! }];
+    }))])),
+    channelChecks: new Map(),
+    webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html><title>Household</title>"), type: "text/html;charset=utf-8" }]]),
+  });
+  let gateway: HostNetworkPlane | undefined;
+  const fixture = {
+    paths, config, runtime, agents, lines, channels, queued,
+    /** The gateway of the running daemon: what it was last told (its policy). */
+    get gateway() { return gateway!; },
+    /** The fixture's Telegram chat, once the daemon has opened it. */
+    get channel() { return channels.get(`${FIXTURE.house}/${FIXTURE_CHANNEL}`); },
+    start: async () => {
+      gateway = services.network();
+      const store = new SqliteStore(database);
+      const daemon = await startDaemon({ ...deps(store), network: gateway }).catch((error: unknown) => { store.close(); throw error; });
+      return { stop: async () => { try { await daemon.stop(); } finally { store.close(); } } };
+    },
+    /** What the database holds now, read on a connection of its own. */
+    read: <T>(look: (store: SqliteStore) => T): T => {
+      const store = new SqliteStore(database);
+      try { return look(store); } finally { store.close(); }
+    },
+    api: (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) }),
+    /** Calls the agent API's MCP server as `pet` of `house`, the way the gateway relay would. */
+    mcp: async (pet: string, body: object, house: string = FIXTURE.house) => {
+      const secret = readFileSync(`${paths.gatewaySecretsDir}/household-agent-api`, "utf8");
+      const headers = { "x-household-secret": secret, "x-household-house": house, "x-household-pet": pet, "content-type": "application/json" };
+      const response = await fetch(`${gateway!.policy.agentApi}/mcp`, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }) });
+      return (await response.json()) as { result: any; error?: { code: number; message: string } };
+    },
+  };
+  return fixture;
+}
+export type HouseholdFixture = Awaited<ReturnType<typeof householdFixture>>;

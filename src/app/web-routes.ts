@@ -1,3 +1,4 @@
+import { profileOf, roleOf } from "../core/agent-profile";
 import { googleOAuthCookieName } from "./google-connector-routes";
 import type { HouseInboxes } from "./house-inboxes";
 import { houseInboxSchema, inboxSubscriberSchema } from "../core/house-inboxes";
@@ -281,7 +282,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           fields: Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
           shown: fieldsShown(deps.checks, channel),
           chat: channel.chat,
-          pets: channel.pets.filter(name => !house.pets.find(pet => pet.name === name)?.sideworker),
+          pets: channel.pets.filter(name => { const pet = house.pets.find(pet => pet.name === name); return !pet || profileOf(pet).listedInChannel; }),
           default: defaultPet(channel) ?? null,
           forwardGeneral: channel.forwardGeneral === true,
           problem: deps.channelProblem(house.name, channelKey(channel)) ?? null,
@@ -386,7 +387,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // sideworker's directory is a project unless it shares the parent's personal workspace.
     // In that workspace use the canonical directory rather than following the harness symlink on the host.
     const personalWorkspace = cwd === `${home}/work`;
-    const directory = !configured.sideworker || personalWorkspace ? PERSONAL_SKILLS.slice("work/".length) : adapter.workspaceSkillsDirectory;
+    const directory = roleOf(configured) !== "sideworker" || personalWorkspace ? PERSONAL_SKILLS.slice("work/".length) : adapter.workspaceSkillsDirectory;
     const target = [relative, directory].filter(Boolean).join("/");
     return { files: deps.petSkills.at(house, configured.sideworker?.parent ?? pet, target), path: `${cwd}/${directory}` };
   };
@@ -578,7 +579,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           const state = await mountable(volume.path, deps.protectedDirs ?? []);
           return { ...volume, note: volume.note ?? null, target: volumeTarget(volume.name), present: state === "ok", problem: state === "ok" ? null : state };
         })),
-        homes: house.pets.filter(pet => !pet.scout).map(pet => ({
+        homes: house.pets.filter(pet => roleOf(pet) !== "scout").map(pet => ({
           bot: pet.name,
           parent: pet.sideworker?.parent ?? null,
           hostPath: deps.homesDir ? join(deps.homesDir, petVolume(house.name, pet.name)) : petVolume(house.name, pet.name),
@@ -689,14 +690,14 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         ...(fields.value === undefined ? {} : { value: fields.value.trim() }),
         ...(fields.houses === undefined ? {} : { houses: fields.houses ?? undefined }),
       });
-      for (const house of effective.houses) for (const pet of house.pets.filter(pet => pet.sideworker && pet.key === name)) {
+      for (const house of effective.houses) for (const pet of house.pets.filter(pet => roleOf(pet) === "sideworker" && pet.key === name)) {
         const found = agentOf(deps.agents, pet, keys, house.name);
         if ("problem" in found) throw new HouseholdError(`sideworker ${house.name}/${pet.name}: ${found.problem}`);
       }
       return keysWritten(await config.updateKey(name!, fields), `${name} changed`);
     }],
     ["DELETE", /^\/api\/keys\/([^/]+)$/, async ({ params: [name] }) => {
-      const active = (await loadEffective()).houses.flatMap(house => house.pets.filter(pet => pet.sideworker && pet.key === name).map(pet => `${house.name}/${pet.name}`));
+      const active = (await loadEffective()).houses.flatMap(house => house.pets.filter(pet => roleOf(pet) === "sideworker" && pet.key === name).map(pet => `${house.name}/${pet.name}`));
       if (active.length) throw new HouseholdError(`key '${name}' is used by sideworkers: ${active.join(", ")}; close them first`);
       const removed = await config.removeKey(name!);
       await deps.forgetSignin?.(name!); // a Claude sign-in's tokens go with its key
