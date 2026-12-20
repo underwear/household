@@ -171,7 +171,7 @@
   </header>
 
   <div class="layout">
-    <nav class="side" aria-label="Docs"><h3>Getting started</h3><ul><li><a href="../">Overview</a></li><li><a href="../start/">Quick start</a></li></ul><h3>Bots</h3><ul><li><a href="../bots/">Bots</a></li><li><a href="../keys/">Provider keys</a></li><li><a href="../instructions/">Instructions, skills and memory</a></li><li><a href="../sideworkers/">Sideworkers</a></li><li><a href="../scouts/">Scouts</a></li></ul><h3>Talking to bots</h3><ul><li><a href="../channels/">Channels</a></li></ul><h3>What bots can reach</h3><ul><li><a href="../connectors/">Connectors</a></li><li><a href="../network/">Network and secrets</a></li><li><a href="../volumes/">Shared folders</a></li><li><a href="../previews/">Previews</a></li><li><a href="../mcp/">MCP servers</a></li></ul><h3>Automation</h3><ul><li><a href="../inboxes/">Inboxes</a></li><li><a href="../schedules/">Scheduled tasks</a></li></ul><h3>Running Household</h3><ul><li><a href="../resources/">Resources</a></li><li><a href="../backup/">Back up and move</a></li><li><a href="./" aria-current="page">Updates and troubleshooting</a></li></ul></nav>
+    <nav class="side" aria-label="Docs"><h3>Getting started</h3><ul><li><a href="../">Overview</a></li><li><a href="../start/">Quick start</a></li></ul><h3>Bots</h3><ul><li><a href="../bots/">Bots</a></li><li><a href="../keys/">Provider keys</a></li><li><a href="../instructions/">Instructions, skills and memory</a></li><li><a href="../sideworkers/">Sideworkers</a></li><li><a href="../scouts/">Scouts</a></li></ul><h3>Talking to bots</h3><ul><li><a href="../channels/">Channels</a></li><li><a href="../http-endpoints/">HTTP endpoints</a></li></ul><h3>What bots can reach</h3><ul><li><a href="../connectors/">Connectors</a></li><li><a href="../network/">Network and secrets</a></li><li><a href="../volumes/">Shared folders</a></li><li><a href="../previews/">Previews</a></li><li><a href="../mcp/">MCP servers</a></li></ul><h3>Automation</h3><ul><li><a href="../inboxes/">Inboxes</a></li><li><a href="../schedules/">Scheduled tasks</a></li></ul><h3>Running Household</h3><ul><li><a href="../resources/">Resources</a></li><li><a href="../backup/">Back up and move</a></li><li><a href="./" aria-current="page">Updates and troubleshooting</a></li></ul></nav>
 
     <article><p class="crumb">Running Household</p><h1>Updates and troubleshooting</h1>
 <p class="lead">Keep Household current, keep it running, and find what went wrong.</p>
@@ -194,7 +194,7 @@ house migrate restore &lt;backup&gt;
 <p>Run only one Household at a time. While a service runs it, stop and restart it through the service, not with Ctrl-C or <code>house start</code>.</p>
 <details>
 <summary>An example for a Mac (launchd)</summary>
-<p>Save this as <code>~/Library/LaunchAgents/dev.agents-household.house.plist</code>, with your user name in place of <code>YOU</code>:</p>
+<p>Save this as <code>~/Library/LaunchAgents/dev.agents-household.house.plist</code>, with your user name in place of <code>YOU</code>. It starts Household through <code>/bin/sh</code>: macOS ties a background service to the exact program it starts, and <code>/bin/sh</code> stays the same across updates, so the service restarts on the first try after one.</p>
 <pre><code class="language-xml">&lt;?xml version=&quot;1.0&quot; encoding=&quot;UTF-8&quot;?&gt;
 &lt;!DOCTYPE plist PUBLIC &quot;-//Apple//DTD PLIST 1.0//EN&quot; &quot;http://www.apple.com/DTDs/PropertyList-1.0.dtd&quot;&gt;
 &lt;plist version=&quot;1.0&quot;&gt;
@@ -202,8 +202,9 @@ house migrate restore &lt;backup&gt;
   &lt;key&gt;Label&lt;/key&gt;&lt;string&gt;dev.agents-household.house&lt;/string&gt;
   &lt;key&gt;ProgramArguments&lt;/key&gt;
   &lt;array&gt;
-    &lt;string&gt;/Users/YOU/.household/bin/house&lt;/string&gt;
-    &lt;string&gt;start&lt;/string&gt;
+    &lt;string&gt;/bin/sh&lt;/string&gt;
+    &lt;string&gt;-c&lt;/string&gt;
+    &lt;string&gt;exec /Users/YOU/.household/bin/house start&lt;/string&gt;
   &lt;/array&gt;
   &lt;key&gt;EnvironmentVariables&lt;/key&gt;
   &lt;dict&gt;
@@ -221,6 +222,7 @@ house migrate restore &lt;backup&gt;
 <li>Restart it, after an update say: <code>launchctl kickstart -k gui/$(id -u)/dev.agents-household.house</code></li>
 <li>Stop it: <code>launchctl bootout gui/$(id -u)/dev.agents-household.house</code></li>
 </ul>
+<p>A service set up from an earlier version of this example starts <code>house</code> itself, and after an update macOS refuses its first start; launchd tries again ten seconds later and it comes up. To avoid that, switch its plist to the <code>/bin/sh</code> form above (stop it and start it again to load the change), or restart it after each update by stopping and starting it (<code>bootout</code>, then <code>bootstrap</code>) instead of <code>kickstart</code>. If <code>bootstrap</code> reports an I/O error right after <code>bootout</code>, run it again a moment later.</p>
 </details>
 <details>
 <summary>An example for Linux (systemd)</summary>
@@ -245,13 +247,13 @@ WantedBy=default.target
 </ul>
 </details>
 <h2 id="check-that-it-runs-and-read-the-logs">Check that it runs and read the logs</h2>
-<p><code>house status</code> shows whether Household and each bot run; <code>house doctor</code> lists what the machine, config, keys and Telegram bots still need.</p>
+<p><code>house status</code> shows whether Household and each bot run; <code>house doctor</code> lists what the machine, config, keys and Telegram bots still need, and the VMs of bots taken out of <code>household.yaml</code> by hand, kept until you remove or restore them.</p>
 <pre><code class="language-sh">house logs --problems                       # only what went wrong
 house logs --bot &lt;bot&gt; -f                   # one bot, following new lines
 house logs --bot &lt;bot&gt; --kind network       # its network requests, and why one was denied
 house bot logs &lt;workspace&gt; &lt;bot&gt; --source setup
 </code></pre>
-<p>The admin shows them under <strong>Logs</strong> on a bot's page. Backups: <a href="../backup/">Back up and move</a>.</p>
+<p>The admin shows them under <strong>Logs</strong> on a bot's page. A bot that keeps trying a host its network policy does not allow gets one line for the first denial and, some minutes later, one that counts the repeats and how long they went on (&quot;×129 more in 6 min&quot;), not a line each. Requests an <a href="../channels/">HTTP endpoint</a> refuses are counted the same way, and are no problem unless one address keeps on. Backups: <a href="../backup/">Back up and move</a>.</p>
 <h2 id="troubleshooting">Troubleshooting</h2>
 <h3 id="household-won-t-install-or-start">Household won't install or start</h3>
 <ul>

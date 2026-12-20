@@ -171,15 +171,15 @@
   </header>
 
   <div class="layout">
-    <nav class="side" aria-label="Docs"><h3>Getting started</h3><ul><li><a href="../">Overview</a></li><li><a href="../start/">Quick start</a></li></ul><h3>Bots</h3><ul><li><a href="../bots/">Bots</a></li><li><a href="../keys/">Provider keys</a></li><li><a href="../instructions/">Instructions, skills and memory</a></li><li><a href="../sideworkers/">Sideworkers</a></li><li><a href="../scouts/">Scouts</a></li></ul><h3>Talking to bots</h3><ul><li><a href="../channels/">Channels</a></li></ul><h3>What bots can reach</h3><ul><li><a href="../connectors/">Connectors</a></li><li><a href="../network/">Network and secrets</a></li><li><a href="../volumes/">Shared folders</a></li><li><a href="../previews/">Previews</a></li><li><a href="../mcp/">MCP servers</a></li></ul><h3>Automation</h3><ul><li><a href="../inboxes/">Inboxes</a></li><li><a href="../schedules/">Scheduled tasks</a></li></ul><h3>Running Household</h3><ul><li><a href="./" aria-current="page">Resources</a></li><li><a href="../backup/">Back up and move</a></li><li><a href="../operating/">Updates and troubleshooting</a></li></ul></nav>
+    <nav class="side" aria-label="Docs"><h3>Getting started</h3><ul><li><a href="../">Overview</a></li><li><a href="../start/">Quick start</a></li></ul><h3>Bots</h3><ul><li><a href="../bots/">Bots</a></li><li><a href="../keys/">Provider keys</a></li><li><a href="../instructions/">Instructions, skills and memory</a></li><li><a href="../sideworkers/">Sideworkers</a></li><li><a href="../scouts/">Scouts</a></li></ul><h3>Talking to bots</h3><ul><li><a href="../channels/">Channels</a></li><li><a href="../http-endpoints/">HTTP endpoints</a></li></ul><h3>What bots can reach</h3><ul><li><a href="../connectors/">Connectors</a></li><li><a href="../network/">Network and secrets</a></li><li><a href="../volumes/">Shared folders</a></li><li><a href="../previews/">Previews</a></li><li><a href="../mcp/">MCP servers</a></li></ul><h3>Automation</h3><ul><li><a href="../inboxes/">Inboxes</a></li><li><a href="../schedules/">Scheduled tasks</a></li></ul><h3>Running Household</h3><ul><li><a href="./" aria-current="page">Resources</a></li><li><a href="../backup/">Back up and move</a></li><li><a href="../operating/">Updates and troubleshooting</a></li></ul></nav>
 
     <article><p class="crumb">Running Household</p><h1>Resources</h1>
-<p class="lead">Every bot, sideworker and scout runs in its own VM, which takes some of your computer's CPU and memory. Each workspace has one budget for all of them, so a busy afternoon of helpers cannot starve your bots or the machine.</p>
+<p class="lead">Every bot, sideworker and scout runs in its own VM, which takes some of your computer's CPU and memory. Each workspace has one budget for all of them, so a busy afternoon of sideworkers and scouts cannot starve your bots or the machine.</p>
 <h2 id="how-the-budget-works">How the budget works</h2>
 <ul>
 <li><strong>Each bot reserves its size</strong>, running or not. Only making it smaller or removing it frees that share; disabling it does not.</li>
 <li><strong>Scouts and sideworkers share the rest.</strong> Each holds its VM's full size from the moment it is requested until its VM is gone.</li>
-<li><strong>A start that doesn't fit is refused.</strong> The bot is told what is free and can pick a smaller VM, wait, or close a helper. Nothing running is stopped to make room.</li>
+<li><strong>A start that doesn't fit is refused.</strong> The bot is told what is free and can pick a smaller VM, wait, or close a sideworker or scout. Nothing running is stopped to make room.</li>
 </ul>
 <h2 id="how-big-to-make-things">How big to make things</h2>
 <table>
@@ -192,11 +192,26 @@
 <tr><td>A sideworker</td><td>none</td><td>The bot sizes each one for its job.</td></tr>
 </tbody>
 </table>
-<p>Leave room for the helpers you expect at once: four default bots fill a new workspace's 8 vCPU, and then no scout or sideworker can start.</p>
+<p>Leave room for the sideworkers and scouts you expect at once: four default bots fill a new workspace's 8 vCPU, and then no scout or sideworker can start.</p>
 <p>Change the workspace's total on <strong>Workspace → Resources</strong>, and a bot's size on its <strong>Resources</strong> tab; a new bot size applies on its next restart.</p>
+<h2 id="storage">Storage</h2>
+<p>A bot keeps its files in three places, and only two of them have a size:</p>
+<ul>
+<li><strong>Its home</strong> is a folder on your computer, not a disk. It has no size of its own and grows into the free space of the disk it is on, but between two starts of its VM it can grow only by so much: 4 GiB by default, microsandbox's allowance. A restart gives it a fresh allowance. A bot that renders video or downloads datasets can use up that allowance long before your disk fills up.</li>
+<li><strong>Its system disk</strong> holds what is installed outside the home, on top of the image. It has a fixed size, 4 GiB by default.</li>
+<li><strong>Its Docker disk</strong> holds Docker's images, containers and volumes. It has a fixed size, 10 GiB by default; a bot made before a default changed keeps the disk it was given.</li>
+</ul>
+<p>The admin and <code>house bot show</code> count each place by what it really holds, also while a bot is stopped or disabled:</p>
+<ul>
+<li><strong>The home</strong> shows its size on your computer, never a bar or a total, since it has none. That size is measured at most once every 30 minutes, because walking a big folder is slow, so it comes with when it was measured. A home too large to measure within a minute says so, and is tried again only hours later.</li>
+<li><strong>The room left before the next restart</strong> is microsandbox's own estimate, shown as &quot;about X more (estimate)&quot;. It is counted lazily, so it can be off, mostly low after files are deleted. Where the free space on the disk holding the home is known and smaller, that is shown instead. Right after a restart it says it is not measured yet, until the first measurement of the new start; when the start cannot be verified, it says the room is unknown.</li>
+<li><strong>The two disks</strong> show used of their own size, which is a real limit, and what they take on your computer: only what has been written to them, never their full size up front.</li>
+</ul>
+<p>Free space on your computer is the outer limit for all of them. It is shown once for each disk that holds homes, system disks or Docker disks, so storage that microsandbox's configuration moves to another disk gets its own figure. Wherever that configuration puts microsandbox's storage, no bot can be given those folders as a volume. The system and Docker disks' fill and the home's size are kept for seven days with the other measurements.</p>
+<p>A bot and a sideworker see these figures, free space included, for themselves through their <code>disk_status</code> tool, since <code>df</code> inside the VM cannot tell them: it shows the home as what was there at the VM's start plus the allowance, which is no disk. A sideworker also sees the size of its bot's home, which it works in. Scouts do not get the tool.</p>
 </article>
 
-    <nav class="toc" aria-label="On this page"><h3>On this page</h3><ul><li><a href="#how-the-budget-works">How the budget works</a></li><li><a href="#how-big-to-make-things">How big to make things</a></li></ul></nav>
+    <nav class="toc" aria-label="On this page"><h3>On this page</h3><ul><li><a href="#how-the-budget-works">How the budget works</a></li><li><a href="#how-big-to-make-things">How big to make things</a></li><li><a href="#storage">Storage</a></li></ul></nav>
   </div>
   <script>
     // highlight the section being read in "On this page": the last heading above the top fifth of the screen
