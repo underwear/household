@@ -64,7 +64,7 @@ export const STATE_MIGRATIONS: readonly StateMigration[] = [
 
 /**
  * Incarnations (D-37) for what was there before they were kept, once: a bot of the config its live incarnation; a
- * running sideworker its own, bound to its bot's. No home is claimed here: whose each one is comes from the
+ * running sideworker its own, bound to its bot's. Each one's chat history is all of it (it is the same agent). No home is claimed here: whose each one is comes from the
  * conservative rule (D-38, `ownLegacyHomes`), run at each start after a fresh VM inventory. Safe to run again.
  */
 export async function backfillIncarnations({ records, config }: StateContext): Promise<void> {
@@ -74,9 +74,9 @@ export async function backfillIncarnations({ records, config }: StateContext): P
   const running = (house: string, name: string) => workers.some((worker) => worker.house === house && worker.name === name);
   for (const house of household.houses) for (const pet of house.pets) {
     if (roleOf(pet) !== "bot" || running(house.name, pet.name)) continue;
-    store.ensure(house.name, pet.name, "bot");
+    store.ensure(house.name, pet.name, "bot", undefined, "all");
   }
-  for (const worker of workers) store.ensure(worker.house, worker.name, "sideworker", store.current(worker.house, worker.parent)?.id);
+  for (const worker of workers) store.ensure(worker.house, worker.name, "sideworker", store.current(worker.house, worker.parent)?.id, "all");
   // The deletions recorded before incarnations keep B5's meaning (`DeletionIntent.legacy`): none is bound to anyone.
   // Records that cannot be read are left as they are (nothing is deleted for them anyway).
   const raw = records.get(DELETIONS_KEY);

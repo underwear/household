@@ -468,6 +468,9 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   // it through any channel; NULL as posted (and every record before W1). A bot's records in a channel, by the index.
   `ALTER TABLE chat_messages ADD COLUMN look TEXT;
   CREATE INDEX chat_messages_by_pet ON chat_messages (house, pet, channel_id, id);`,
+  // Where each incarnation's chat history starts (W1): the newest chat record's key when it was made, so a name used
+  // again never reads its predecessor's; 0 (no cut) for every one made before, and for those the backfill makes.
+  `ALTER TABLE incarnations ADD COLUMN history_floor INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** The schema version this code migrates databases to; a database with a newer one is not opened. */

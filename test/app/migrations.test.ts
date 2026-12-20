@@ -695,6 +695,8 @@ test("incarnations are backfilled once: each bot and running sideworker its own 
     store.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent/work", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
     store.set("sideworkers.v1.used-names", JSON.stringify(["work/sw-one", "work/sw-old", "work/desk"]));
     store.set("sideworkers.v1.used-by", JSON.stringify({ "work/sw-one": "sibling", "work/sw-old": "sibling", "work/desk": "sibling" }));
+    // Chat history from before: every backfilled incarnation's is its own (no cut).
+    store.remember("work", { refs: ["t.1.1"], place: "pet:sibling@telegram-private:1", pet: "sibling", journals: ["sibling"], sender: { kind: "pet", name: "sibling" }, text: "hi", excerpt: "hi" });
     const run = migrateHousehold({ config, records: store, key: KEY, migrations: MIGRATIONS.filter((each) => each.id === 13) });
     expect((await run).map((each) => each.id)).toEqual([13]);
     const { incarnations } = store;
@@ -702,6 +704,7 @@ test("incarnations are backfilled once: each bot and running sideworker its own 
     expect([sibling.role, desk.role, worker.role, worker.parent, incarnations.last("work", "sw-old")]).toEqual(["bot", "bot", "sideworker", sibling.id, undefined]);
     expect([incarnations.owner("work", "sibling"), incarnations.owner("work", "desk"), incarnations.owner("work", "sw-one"), incarnations.owner("work", "sw-old")]).toEqual([undefined, undefined, undefined, undefined]);
     expect(incarnations.children(sibling.id).map(({ name }) => name)).toEqual(["sw-one"]);
+    expect([sibling, desk, worker].map(({ historyFloor }) => historyFloor)).toEqual([0, 0, 0]);
     // Once: recorded as run, and the same again changes nothing.
     expect(await migrateHousehold({ config, records: store, key: KEY, migrations: MIGRATIONS.filter((each) => each.id === 13) })).toEqual([]);
     await backfillIncarnations({ records: store, config, key: KEY });

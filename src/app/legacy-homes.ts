@@ -41,7 +41,8 @@ export async function ownLegacyHomes(homes: readonly HomeName[], facts: HomeFact
       if (held?.role === "sideworker") { incarnations.claim(house, name, held.id); continue; }
     } else if (facts.configuredBot(house, name)) {
       if (!facts.sideworkerHistory(house, name)) {
-        const own = held?.role === "bot" ? held : incarnations.ensure(house, name, "bot");
+        // The bot from before incarnations whose home it is: its chat history all its own.
+        const own = held?.role === "bot" ? held : incarnations.ensure(house, name, "bot", undefined, "all");
         if (own) { incarnations.claim(house, name, own.id); continue; }
       }
     } else if (facts.vm(house, name)?.bot) {

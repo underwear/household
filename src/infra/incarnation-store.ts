@@ -4,11 +4,18 @@ import { randomBytes } from "node:crypto";
 /** The roles an incarnation is of: a scout run needs none, its run id is never reused. */
 export type IncarnationRole = "bot" | "sideworker";
 
-/** One life of an agent under a name: what binds what it owns (a home, a sideworker, a pending change) to it, not to the name. */
-export interface Incarnation { id: string; house: string; name: string; role: IncarnationRole; parent?: string; created: string; retired?: string; dormant?: true }
+/**
+ * One life of an agent under a name: what binds what it owns (a home, a sideworker, a pending change) to it, not to the
+ * name. `historyFloor`: where its chat history starts, the key (`chat_messages.id`) of the newest chat record when it
+ * was made; only records after it are its own. 0: all of them (one from before incarnations, or the backfill's).
+ */
+export interface Incarnation { id: string; house: string; name: string; role: IncarnationRole; parent?: string; created: string; retired?: string; dormant?: true; historyFloor: number }
 
-interface Row { id: string; house: string; name: string; role: string; parent: string | null; created: string; retired: string | null; dormant: number }
-const toIncarnation = (row: Row): Incarnation => ({ id: row.id, house: row.house, name: row.name, role: row.role as IncarnationRole, ...(row.parent ? { parent: row.parent } : {}), created: row.created, ...(row.retired ? { retired: row.retired } : {}), ...(row.dormant ? { dormant: true as const } : {}) });
+/** Where a new incarnation's chat history starts: after every record there is (`now`), or at the start (`all`, the backfill's). */
+export type HistoryStart = "now" | "all";
+
+interface Row { id: string; house: string; name: string; role: string; parent: string | null; created: string; retired: string | null; dormant: number; history_floor: number }
+const toIncarnation = (row: Row): Incarnation => ({ id: row.id, house: row.house, name: row.name, role: row.role as IncarnationRole, ...(row.parent ? { parent: row.parent } : {}), created: row.created, ...(row.retired ? { retired: row.retired } : {}), ...(row.dormant ? { dormant: true as const } : {}), historyFloor: row.history_floor });
 
 /**
  * Agents' incarnations, kept in the database: a name resolves to its live one (`current`); a deletion retires it, and a
@@ -27,6 +34,11 @@ export class IncarnationStore {
   dormant(house: string, name: string): Incarnation | undefined {
     const row = this.db.query<Row, [string, string]>("SELECT * FROM incarnations WHERE house = ? AND name = ? AND retired IS NULL AND dormant = 1").get(house, name);
     return row ? toIncarnation(row) : undefined;
+  }
+
+  /** Whether the name had an incarnation that is retired now (it was deleted, or a sideworker under it closed). */
+  hasRetired(house: string, name: string): boolean {
+    return this.db.query<{ one: number }, [string, string]>("SELECT 1 AS one FROM incarnations WHERE house = ? AND name = ? AND retired IS NOT NULL LIMIT 1").get(house, name) !== null;
   }
 
   /** The name's live or dormant incarnation: the one a deletion of it targets. */
@@ -53,14 +65,18 @@ export class IncarnationStore {
     return row ? toIncarnation(row) : undefined;
   }
 
-  /** The name's live incarnation of `role`, made now when it has none (with `parent`, a sideworker's). One live of another role: undefined. */
-  ensure(house: string, name: string, role: IncarnationRole, parent?: string): Incarnation | undefined {
+  /**
+   * The name's live incarnation of `role`, made now when it has none (with `parent`, a sideworker's), its chat history
+   * starting as `history` says. One live of another role: undefined.
+   */
+  ensure(house: string, name: string, role: IncarnationRole, parent?: string, history: HistoryStart = "now"): Incarnation | undefined {
     return this.db.transaction(() => {
       const live = this.current(house, name);
       if (live) return live.role === role ? live : undefined;
       if (this.dormant(house, name)) return undefined; // revived, never replaced
       const id = randomBytes(12).toString("hex");
-      this.db.run("INSERT INTO incarnations (id, house, name, role, parent) VALUES (?, ?, ?, ?, ?)", [id, house, name, role, parent ?? null]);
+      const floor = history === "all" ? 0 : this.db.query<{ floor: number }, []>("SELECT COALESCE(MAX(id), 0) AS floor FROM chat_messages").get()!.floor;
+      this.db.run("INSERT INTO incarnations (id, house, name, role, parent, history_floor) VALUES (?, ?, ?, ?, ?, ?)", [id, house, name, role, parent ?? null, floor]);
       return this.byId(id)!;
     }).immediate();
   }
