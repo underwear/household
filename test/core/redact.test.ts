@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { householdSecrets, redactProviderText, redactSecrets, redactValues, sanitizeDescription } from "../../src/core/redact";
+import { chatSecrets, householdSecrets, redactProviderText, redactSecrets, redactValues, sanitizeDescription, valuesRedactor } from "../../src/core/redact";
 import type { Household } from "../../src/core/household";
 
 test("known values go, longest first, from 3 characters on, also URL-encoded and in base64", () => {
@@ -159,4 +159,32 @@ test("a stored value with no percent-encoding (a lone surrogate) breaks nothing:
   expect(redactProviderText("status 429: rate limit reached, try again later", stored)).toBe("status 429: rate limit reached, try again later");
   expect(redactProviderText("status 401: key AbCd…W+X/9 rejected", stored)).toEndWith(HIDDEN);
   expect(redactProviderText("status 401: password pass\uD800word-1234… rejected", stored)).toEndWith(HIDDEN);
+});
+
+test("what the web chat masks: credential-like values only, 8 characters or more, no header that names no credential", () => {
+  const household = {
+    keys: [{ name: "k", provider: "anthropic", value: "sk-key-value-123" }, { name: "short", provider: "x", value: "1234" }],
+    houses: [{
+      name: "work", network: { allow: [] }, pets: [], people: { owners: [] },
+      secrets: [{ name: "gh", value: "secret-value" }, { name: "pin", value: "the" }],
+      channels: [{ kind: "telegram", token: "123456:bot-token", chat: "1", pets: [] }],
+      inboxes: [{ source: { kind: "rss", url: "https://feed.example", headers: { "User-Agent": "Household", Accept: "application/json", "X-Api-Key": "header-key-123", Authorization: "Bearer header-token" } } }],
+    }],
+  } as unknown as Household;
+  expect(chatSecrets(household, ["scout-approved-value", "short"]).sort()).toEqual([
+    "123456:bot-token", "Bearer header-token", "header-key-123", "header-token", "scout-approved-value", "secret-value", "sk-key-value-123",
+  ].sort());
+  // The logs keep masking every header and every length.
+  expect(householdSecrets(household)).toEqual(expect.arrayContaining(["Household", "application/json", "1234", "the"]));
+  // So ordinary words and numbers stay.
+  const redact = valuesRedactor(chatSecrets(household));
+  for (const text of ["Order #12345 shipped", "Household is up", "Accept: application/json", "the end"]) expect(redact(text)).toBe(text);
+  expect(redact("key sk-key-value-123")).toBe("key [redacted]");
+});
+
+test("redactValues takes any number of values of any size", () => {
+  const big = Array.from({ length: 12 }, (_, index) => `-----BEGIN KEY-----\n${String.fromCharCode(65 + index).repeat(5000)}\n-----END KEY-----`);
+  expect(redactValues(`a ${big[3]} b ${big[11]}`, big)).toBe("a [redacted] b [redacted]");
+  // Overlapping values: the longest at the earliest place, once.
+  expect(redactValues("xabcdex", ["abc", "bcde", "abcd"], "#", 1)).toBe("x#ex");
 });
