@@ -171,7 +171,7 @@
   </header>
 
   <div class="layout">
-    <nav class="side" aria-label="Docs"><h3>Getting started</h3><ul><li><a href="../">Overview</a></li><li><a href="../start/">Quick start</a></li></ul><h3>Bots</h3><ul><li><a href="../bots/">Bots</a></li><li><a href="./" aria-current="page">Provider keys</a></li><li><a href="../instructions/">Instructions, skills and memory</a></li><li><a href="../sideworkers/">Sideworkers</a></li><li><a href="../scouts/">Scouts</a></li></ul><h3>Talking to bots</h3><ul><li><a href="../channels/">Channels</a></li></ul><h3>What bots can reach</h3><ul><li><a href="../connectors/">Connectors</a></li><li><a href="../network/">Network and secrets</a></li><li><a href="../volumes/">Shared folders</a></li><li><a href="../previews/">Previews</a></li><li><a href="../mcp/">MCP servers</a></li></ul><h3>Automation</h3><ul><li><a href="../inboxes/">Inboxes</a></li><li><a href="../schedules/">Scheduled tasks</a></li></ul><h3>Running Household</h3><ul><li><a href="../resources/">Resources</a></li><li><a href="../backup/">Back up and move</a></li><li><a href="../operating/">Updates and troubleshooting</a></li></ul></nav>
+    <nav class="side" aria-label="Docs"><h3>Getting started</h3><ul><li><a href="../">Overview</a></li><li><a href="../start/">Quick start</a></li></ul><h3>Bots</h3><ul><li><a href="../bots/">Bots</a></li><li><a href="./" aria-current="page">Provider keys</a></li><li><a href="../instructions/">Instructions, skills and memory</a></li><li><a href="../sideworkers/">Sideworkers</a></li><li><a href="../scouts/">Scouts</a></li></ul><h3>Talking to bots</h3><ul><li><a href="../channels/">Channels</a></li><li><a href="../http-endpoints/">HTTP endpoints</a></li></ul><h3>What bots can reach</h3><ul><li><a href="../connectors/">Connectors</a></li><li><a href="../network/">Network and secrets</a></li><li><a href="../volumes/">Shared folders</a></li><li><a href="../previews/">Previews</a></li><li><a href="../mcp/">MCP servers</a></li></ul><h3>Automation</h3><ul><li><a href="../inboxes/">Inboxes</a></li><li><a href="../schedules/">Scheduled tasks</a></li></ul><h3>Running Household</h3><ul><li><a href="../resources/">Resources</a></li><li><a href="../backup/">Back up and move</a></li><li><a href="../operating/">Updates and troubleshooting</a></li></ul></nav>
 
     <article><p class="crumb">Bots</p><h1>Provider keys</h1>
 <p class="lead">A provider key is the model account your bots run on: a Claude or ChatGPT subscription or a pay-per-use API key. One Claude Max sign-in can run all the family bots. Bots never hold it; Household adds it to their requests, like any <a href="../network/">secret</a>.</p>
@@ -200,12 +200,21 @@
 <li><strong>Account connectors.</strong> A bot on a sign-in can use the connectors or apps set up in that account: a switch on its <strong>Harness</strong> tab, off by default. Its sideworkers get them too; scouts never do.</li>
 </ul>
 <p><svg class="warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Warning" role="img"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg> With account connectors, the bot acts as you, with every connector of that account and whatever access you gave each one there. For narrower access, such as read-only on one mailbox, use the workspace's own <a href="../connectors/">Connectors</a>.</p>
+<h2 id="saved-keys-are-write-only">Saved keys are write-only</h2>
+<p>Once saved, a key's value never comes back in the admin or the API, and <code>house ls</code> doesn't print it either. You see what tells keys apart: for an API key or token, its last four characters, its length and a fingerprint (the start of the value's SHA-256), so you can match it with your own copy. Keep that copy in your password manager.</p>
+<p>To change a key, paste the new value. An empty field keeps the old value, but only while the destination stays the same: moving a key to another provider needs the value again. So anyone who gets into your admin session can replace your keys, but can't read them or send them somewhere else.</p>
+<p>Two things do hold the values, on purpose:</p>
+<ul>
+<li><strong>Backups.</strong> <a href="../backup/"><code>house export</code></a> writes your keys, secrets and tokens in plain form, so a restore works. Keep the file private: it is written readable by you only, so store it where you keep passwords, or encrypt it.</li>
+<li><strong>The config file</strong> on this computer, readable only by your user.</li>
+</ul>
+<p><code>house dashboard</code> doesn't show a key either: it prints a one-time sign-in link for the admin that expires within a minute.</p>
 <h2 id="set-it-up">Set it up</h2>
 <p>Add keys under <strong>Household → Settings → Keys</strong> and pick one on a bot's <strong>Harness</strong> tab. A sign-in gives a link to open on any device; an API key comes from the <a href="https://platform.claude.com/settings/keys">Claude Console</a> or <a href="https://platform.openai.com/api-keys">OpenAI Platform</a>.</p>
 <p>Before a Claude sign-in ends, Household reminds you in the bots' chats; once it has, press <strong>Sign in again</strong>. Do the same after a <a href="../backup/">restore</a>.</p>
 </article>
 
-    <nav class="toc" aria-label="On this page"><h3>On this page</h3><ul><li><a href="#subscription-or-api-key">Subscription or API key</a></li><li><a href="#what-you-decide">What you decide</a></li><li><a href="#set-it-up">Set it up</a></li></ul></nav>
+    <nav class="toc" aria-label="On this page"><h3>On this page</h3><ul><li><a href="#subscription-or-api-key">Subscription or API key</a></li><li><a href="#what-you-decide">What you decide</a></li><li><a href="#saved-keys-are-write-only">Saved keys are write-only</a></li><li><a href="#set-it-up">Set it up</a></li></ul></nav>
   </div>
   <script>
     // highlight the section being read in "On this page": the last heading above the top fifth of the screen

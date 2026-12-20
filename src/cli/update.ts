@@ -70,7 +70,7 @@ export async function update(options: UpdateOptions = {}, env: Record<string, st
     renameSync(join(home, "current.new"), join(home, "current"));
     for (const old of readdirSync(releases)) if (old !== tag && join("releases", old) !== previous) rmSync(join(releases, old), { recursive: true, force: true });
     log(`✓ Household ${tag} installed (${previous.replace("releases/", "")} kept, to go back to)`);
-    log("Restart the daemon to run it: Ctrl-C and `house start`, or restart its service. It migrates and backs up on start.");
+    log("Restart Household to run it: restart Household through its service (https://agents-household.dev/docs/operating/#run-it-in-the-background), or Ctrl-C and `house start`. It migrates and backs up on start.");
     return { tag, changed: true };
   } finally {
     rmSync(staging, { recursive: true, force: true });

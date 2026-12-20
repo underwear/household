@@ -32,7 +32,7 @@ Run only one Household at a time. While a service runs it, stop and restart it t
 <details>
 <summary>An example for a Mac (launchd)</summary>
 
-Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with your user name in place of `YOU`:
+Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with your user name in place of `YOU`. It starts Household through `/bin/sh`: macOS ties a background service to the exact program it starts, and `/bin/sh` stays the same across updates, so the service restarts on the first try after one.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -42,8 +42,9 @@ Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with you
   <key>Label</key><string>dev.agents-household.house</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/YOU/.household/bin/house</string>
-    <string>start</string>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>exec /Users/YOU/.household/bin/house start</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -60,6 +61,8 @@ Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with you
 - Start it: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agents-household.house.plist`
 - Restart it, after an update say: `launchctl kickstart -k gui/$(id -u)/dev.agents-household.house`
 - Stop it: `launchctl bootout gui/$(id -u)/dev.agents-household.house`
+
+A service set up from an earlier version of this example starts `house` itself, and after an update macOS refuses its first start; launchd tries again ten seconds later and it comes up. To avoid that, switch its plist to the `/bin/sh` form above (stop it and start it again to load the change), or restart it after each update by stopping and starting it (`bootout`, then `bootstrap`) instead of `kickstart`. If `bootstrap` reports an I/O error right after `bootout`, run it again a moment later.
 
 </details>
 
