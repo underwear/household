@@ -1,34 +1,53 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { memo, startTransition, useEffect, useState, type ReactNode } from "react";
 import type { ChatBody, ChatNode } from "../../src/core/chat-view";
 import { linkAllowed } from "../../src/core/chat-view";
-import type { MarkdownRenderer, RenderedMarkdown } from "../markdown-renderer";
+import { markdownKey, type MarkdownRenderer } from "../markdown-renderer";
 
 /** A message's text, as plain text: its line breaks kept, nothing read as markup. */
 export function PlainText({ text }: { text: string }) {
   return <div className="chat-plain">{text}</div>;
 }
 
-/** A tree of `ChatNode`s as React elements: only these elements, no markup from the text, links per `linkAllowed`. */
-export function ChatNodes({ nodes }: { nodes: readonly ChatNode[] }) {
+/**
+ * A tree of `ChatNode`s as React elements: only these elements, no markup from the text, links per `linkAllowed`.
+ * Drawn again only for another tree (`memo` on the tree's identity), never for a poll that changed nothing.
+ */
+export const ChatNodes = memo(function ChatNodes({ nodes }: { nodes: readonly ChatNode[] }) {
   return <div className="chat-rich">{nodes.map(element)}</div>;
-}
+});
+
+/** A cached tree this small is drawn at once; a larger one in a transition, so a page of them never blocks input. */
+const LIGHT_TREE = 300;
 
 /**
- * A message's body (`ChatBody`): Household's nodes as they are; a bot's Markdown rendered by `renderer` (in its
- * worker, within its budget), shown as plain text until then and whenever it gives up; plain text as it is.
+ * A message's body (`ChatBody`): Household's nodes as they are; plain text as it is; a bot's Markdown rendered by
+ * `renderer` (in its worker, within its budget), as plain text until its tree for this exact text arrives (an edited
+ * message never shows its old tree), whenever the renderer gives up, and while the page already shows its most
+ * trees (`MarkdownRenderer.mount`).
  */
 export function ChatBodyView({ id, body, renderer }: { id: string; body: ChatBody; renderer: MarkdownRenderer }) {
   const text = body.markup === "nodes" ? "" : body.text;
-  const [rendered, setRendered] = useState<RenderedMarkdown | undefined>(() => body.markup === "markdown" ? renderer.cached(id, text) : undefined);
+  const key = body.markup === "markdown" ? markdownKey(id, text) : undefined;
+  const [shown, setShown] = useState<{ key: string; nodes?: ChatNode[] } | undefined>(() => {
+    const known = key === undefined ? undefined : renderer.cached(id, text);
+    return key !== undefined && known && "nodes" in known && known.size <= LIGHT_TREE ? { key, nodes: known.nodes } : undefined;
+  });
   useEffect(() => {
-    if (body.markup !== "markdown") return;
-    let current = true;
-    setRendered(renderer.cached(id, text));
-    void renderer.render(id, text).then((result) => { if (current) setRendered(result); });
-    return () => { current = false; };
-  }, [id, text, body.markup, renderer]);
+    if (key === undefined) return;
+    let current = true, release: (() => void) | undefined;
+    const show = (result: ReturnType<MarkdownRenderer["cached"]>) => {
+      if (!current || !result) return;
+      release = "nodes" in result ? renderer.mount(result.size) : undefined;
+      const nodes = release && "nodes" in result ? result.nodes : undefined;
+      startTransition(() => setShown({ key, ...(nodes ? { nodes } : {}) }));
+    };
+    const known = renderer.cached(id, text);
+    if (known) show(known);
+    else void renderer.render(id, text).then(show);
+    return () => { current = false; release?.(); };
+  }, [key, id, text, renderer]);
   if (body.markup === "nodes") return <ChatNodes nodes={body.nodes} />;
-  if (body.markup === "markdown" && rendered && "nodes" in rendered) return <ChatNodes nodes={rendered.nodes} />;
+  if (key !== undefined && shown?.key === key && shown.nodes) return <ChatNodes nodes={shown.nodes} />;
   return <PlainText text={text} />;
 }
 
