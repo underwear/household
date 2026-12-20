@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import { cardText, html } from "../core/card";
+import { approvalCard, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
+import { html } from "../core/card";
+import type { PostedNotice } from "../core/channel";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { OwnerCard } from "./chat";
@@ -15,6 +17,12 @@ export interface ConnectorWriteView {
   id: string; provider: ConnectorProvider; connection: string; account: string; operation: string;
   params: unknown; state: "pending" | "executing" | "succeeded" | "denied" | "cancelled" | "unknown";
   expiresAt: string; detail?: string;
+  /** How the owner's card shows it: its connector's words (a message to someone, or a change), from the reviewed parameters. */
+  preview?: ApprovalPreview;
+  /** The connector's name for the owner (from its own module), for a card its preview does not cover. */
+  label?: string;
+  /** The owner approved it: what happens after is its result, not its answer. */
+  approved?: true;
 }
 /** `incarnation`: the asking bot's (`IncarnationStore`); none on records from before incarnations, until its bot is deleted. */
 interface Write extends ConnectorWriteView { house: string; pet: string; key: string; fingerprint: string; result?: unknown; incarnation?: string }
@@ -22,27 +30,83 @@ interface Write extends ConnectorWriteView { house: string; pet: string; key: st
 const RETIRED = "retired";
 export interface ConnectorWriteApproval {
   ask(caller: PetIdentity, write: ConnectorWriteView, signal: AbortSignal): Promise<"approved" | "denied" | undefined>;
+  /** A change the owner was asked for is over, whichever way (made, denied, expired, failed, unknown): its card says so. */
+  settled?(caller: PetIdentity, write: ConnectorWriteView): void;
 }
 const KEY = "house.connectors.writes.v1", USED = "house.connectors.writes.used.v1.";
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const view = ({ house, pet, key, fingerprint, result, ...rest }: Write): ConnectorWriteView => structuredClone(rest);
 
-export function connectorWriteCard(write: ConnectorWriteView, now = Date.now()): OwnerCard<"pending" | "approved" | "denied"> {
+/** A parameter's name as a label: `addLabelIds` → «Add label ids». */
+const labelOf = (key: string) => {
+  const words = key.replace(/([a-z])([A-Z])/g, "$1 $2").replaceAll("_", " ").toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
+
+/**
+ * Every parameter of a change as facts: a short single-line string on its line, anything longer, with a line break,
+ * or not a string (a list, an object) quoted whole. What a bot gives is never left out, nor read as the card's own.
+ */
+export function paramFacts(params: unknown, keys?: readonly string[]): ApprovalFact[] {
+  return Object.entries((params ?? {}) as Record<string, unknown>)
+    .filter(([key, value]) => value !== undefined && (!keys || keys.includes(key)))
+    .map(([key, value]) => {
+      const text = typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? String(value);
+      return { label: labelOf(key), value: text, quote: typeof value !== "string" || text.length > 120 || /[\r\n]/.test(text) };
+    });
+}
+
+/**
+ * A change no preview of its connector describes fully (a record from before previews, an operation with no words
+ * of its own, a parameter its preview does not show): the operation's own first sentence, then every parameter.
+ */
+function genericPreview(write: ConnectorWriteView): ApprovalPreview {
   const registry: Record<string, { description: string }> = { google: GOOGLE_OPERATIONS, slack: SLACK_OPERATIONS, microsoft: MICROSOFT_OPERATIONS, mail: MAIL_OPERATIONS, whatsapp: WHATSAPP_OPERATIONS }[write.provider];
   const action = registry[write.operation]?.description.split(/\.\s/)[0] ?? write.operation;
-  const label = (key: string) => {
-    const words = key.replace(/([a-z])([A-Z])/g, "$1 $2").replaceAll("_", " ");
-    return words.charAt(0).toUpperCase() + words.slice(1);
+  return { kind: "change", where: write.label ?? write.account, action, facts: paramFacts(write.params), shown: Object.keys((write.params ?? {}) as object) };
+}
+
+/**
+ * Whether `preview` shows every parameter the change carries (`shown`): what it leaves out falls back to the generic
+ * card. Only a parameter not given is nothing to show: an empty one (a list emptied, a text cleared) is a change too.
+ */
+export function showsAll(preview: ApprovalPreview, params: unknown): boolean {
+  return Object.entries((params ?? {}) as Record<string, unknown>).every(([key, value]) => value === undefined || preview.shown.includes(key));
+}
+
+/** The card a change is asked on: the one card builder (core/approvals.ts), with its connector's words for it. */
+const cardOf = (write: ConnectorWriteView, now: number) => approvalCard(write.preview ?? genericPreview(write), { account: write.account, expiresAt: write.expiresAt, now });
+
+/**
+ * The owner's card for a change: Send / Don't send for a message, Approve change / Don't change for any other; once
+ * answered, the card keeps what it asked (without its expiry) and ends with the answer. `posted`: the card's handle,
+ * to end it with the change's result once it is over (`connectorWriteResult`).
+ */
+export function connectorWriteCard(write: ConnectorWriteView, now = Date.now(), posted?: (notice: PostedNotice) => void): OwnerCard<"pending" | "approved" | "denied"> {
+  const card = cardOf(write, now);
+  return {
+    text: card.text, format: "html", start: "pending",
+    view: state => state === "pending" ? { choices: [[card.approve], [card.deny]], text: card.text } : { outcome: state === "approved" ? card.working : card.outcome("denied"), text: card.body },
+    press: (state, index) => state !== "pending" ? state : index === 0 ? "approved" : index === 1 ? "denied" : state,
+    cancelledText: () => `${card.body}\n\n${html(card.outcome("closed"))}`,
+    ...(posted ? { posted } : {}),
   };
-  const details = Object.entries(write.params as Record<string, unknown>).filter(([, value]) => value !== undefined).map(([key, value]) => {
-    const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-    return `${html(label(key))}: ${["text", "html", "content", "initial_comment"].includes(key) || typeof value === "object" || text.includes("\n") ? `\n<blockquote>${html(text)}</blockquote>` : html(text)}`;
-  }).join("\n\n");
-  const remaining = Date.parse(write.expiresAt) - now;
-  const expiry = remaining <= 0 ? "Expired" : remaining < 60_000 ? "Expires in less than 1 min" : `Expires in ${Math.ceil(remaining / 60_000)} min`;
-  const text = cardText({ title: `Approve ${html(write.provider === "mail" ? "mailbox" : write.provider === "microsoft" ? "Microsoft To Do" : write.provider === "google" ? "Google" : write.provider === "whatsapp" ? "WhatsApp" : "Slack")} change`, facts: [`Account: ${html(write.account)}`, `Action: ${html(action)}`] })
-    + `\n\n${details}\n\nApprove applies exactly this change. Deny changes nothing.\n\n${expiry}`;
-  return { text, format: "html", start: "pending", view: state => state === "pending" ? { choices: [["Approve change"], ["Deny"]], text } : { outcome: state === "approved" ? "Approved for submission" : "Change denied" }, press: (state, index) => state !== "pending" ? state : index === 0 ? "approved" : index === 1 ? "denied" : state, cancelledText: () => "This approval request is closed. Nothing further can be approved with these buttons." };
+}
+
+/** How a change ended, for its card: made, denied, expired unanswered, failed after approval, unknown, or closed. */
+export function writeResult(write: Pick<ConnectorWriteView, "state" | "approved" | "expiresAt">, at: Date): ApprovalResult {
+  if (write.state === "succeeded") return "done";
+  if (write.state === "unknown") return "unknown";
+  if (write.state === "denied") return "denied";
+  if (write.approved) return "failed";
+  return at.getTime() >= Date.parse(write.expiresAt) ? "expired" : "closed";
+}
+
+/** A change's card once it is over: what it asked, and the line saying how it ended («Sent ✓ 09:41», «Expired: not sent»). */
+export function connectorWriteResult(write: ConnectorWriteView, at: Date, timezone?: string): { text: string; line: string } {
+  const card = cardOf(write, at.getTime());
+  const line = card.outcome(writeResult(write, at), at, timezone, write.detail);
+  return { text: `${card.body}\n\n${html(line)}`, line };
 }
 
 /** Durable, single-use approvals. No write is retried after a crash or an uncertain result. */
@@ -89,7 +153,13 @@ export class ConnectorWrites {
     this.active.get(id)?.abort();
     return { cancelled: true, state: "cancelled" };
   }
-  run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; execute: (signal: AbortSignal) => Promise<T> }): Promise<T> {
+  /**
+   * `preview`: the connector's prepare hook for the owner's card: what the change is, in its words, from the parameters
+   * as reviewed (after `prepare`, when there is one). Without it, or when it throws, the card lists the parameters.
+   * `recheck`: after the owner's approval, before anything is done: throws (a `HouseholdError`, in the owner's words)
+   * when what was reviewed is no longer what would be changed; nothing is then done.
+   */
+  run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; label?: string; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }): Promise<T> {
     if (this.stopped) throw new HouseholdError("Connector approvals are stopped");
     if (!input.clientRequestId || !/^[A-Za-z0-9._:-]{1,100}$/.test(input.clientRequestId)) throw new HouseholdError("This connection asks for approval. Supply a stable clientRequestId for this intended change; reuse it when checking the same request.");
     input.validate(); input.signal.throwIfAborted();
@@ -110,7 +180,7 @@ export class ConnectorWrites {
       params = { note: "Large parameters omitted from automatic-write history." };
     }
     const incarnation = this.incarnation(input.caller);
-    const w: Write = { id: randomUUID(), provider: input.provider, connection: input.connection, account: input.account, operation: input.operation, params, state: "pending", expiresAt: new Date(this.now() + this.lifetimeMs).toISOString(), ...input.caller, key, fingerprint, ...(incarnation ? { incarnation } : {}) };
+    const w: Write = { id: randomUUID(), provider: input.provider, connection: input.connection, account: input.account, ...(input.label ? { label: input.label } : {}), operation: input.operation, params, state: "pending", expiresAt: new Date(this.now() + this.lifetimeMs).toISOString(), ...input.caller, key, fingerprint, ...(incarnation ? { incarnation } : {}) };
     this.store.set(USED + key, fingerprint); this.put(w);
     const controller = new AbortController(); this.active.set(w.id, controller);
     const combined = AbortSignal.any([input.signal, controller.signal]);
@@ -118,7 +188,7 @@ export class ConnectorWrites {
     this.jobs.set(w.id, job);
     return job.finally(() => { this.jobs.delete(w.id); this.active.delete(w.id); }) as Promise<T>;
   }
-  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; requireApproval?: boolean; validate: () => void; execute: (signal: AbortSignal) => Promise<T> }, controller: AbortController, signal: AbortSignal) {
+  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; requireApproval?: boolean; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }, controller: AbortController, signal: AbortSignal) {
     const timer = setTimeout(() => controller.abort(), Math.max(0, Date.parse(w.expiresAt) - this.now()));
     let abort!: () => void;
     try {
@@ -130,26 +200,48 @@ export class ConnectorWrites {
         if (Buffer.byteLength(JSON.stringify(prepared)) > 128 * 1024) throw new HouseholdError("This change is too large to review in a chat. Split it into smaller changes.");
         w.params = structuredClone(prepared); this.put(w);
       }
-      const answer = input.requireApproval === false ? "approved" : await Promise.race([this.approval?.ask(input.caller, view(w), signal), cancelled]);
+      if (input.preview) {
+        // Its connector's words only when they show every parameter: otherwise the generic card, which shows all.
+        try { const preview = input.preview(w.params); if (preview && showsAll(preview, w.params)) { w.preview = preview; this.put(w); } } catch { /* the generic card */ }
+      }
+      const asked = input.requireApproval !== false;
+      const answer = !asked ? "approved" : await Promise.race([this.approval?.ask(input.caller, view(w), signal), cancelled]);
       if (answer !== "approved" || signal.aborted || this.now() >= Date.parse(w.expiresAt)) {
         w.state = answer === "denied" && !signal.aborted ? "denied" : "cancelled";
         w.detail = signal.aborted ? "Approval expired, access was revoked or the call was cancelled." : "No owner approval was granted. Nothing changed.";
-        this.put(w); return this.prior(w);
+        this.put(w);
+        if (asked) this.settle(input.caller, w);
+        return this.prior(w);
       }
+      if (asked) { w.approved = true; this.put(w); }
       clearTimeout(timer);
       input.validate(); signal.throwIfAborted();
+      // What was reviewed is still what would be changed (a draft not edited since): otherwise nothing is done.
+      await input.recheck?.(signal);
+      signal.throwIfAborted();
       w.state = "executing"; this.put(w);
       const result = await input.execute(signal);
       w.state = "succeeded"; w.result = result; this.put(w);
+      if (asked) this.settle(input.caller, w);
       return result;
     } catch (error) {
       if (w.state === "executing") { w.state = "unknown"; w.detail = "The change may have happened. Inspect the account; this request will never execute again."; }
-      else if (w.state === "pending") { w.state = "cancelled"; w.detail = "Approval could not be completed. Nothing changed."; }
+      else if (w.state === "pending") {
+        w.state = "cancelled";
+        // After the owner's approval, why it did not go on, in the words a HouseholdError has for it.
+        w.detail = w.approved && error instanceof HouseholdError ? error.message : w.approved && signal.aborted ? "access was revoked or the call was cancelled. Nothing changed." : "Approval could not be completed. Nothing changed.";
+      }
       this.put(w);
+      // Every end of a change the owner was asked about goes on its card (one never asked has none: no entry).
+      if (input.requireApproval !== false) this.settle(input.caller, w);
       if (w.state === "unknown") return this.prior(w);
       if (error instanceof HouseholdError) throw error;
       return this.prior(w);
     } finally { clearTimeout(timer); if (abort) signal.removeEventListener("abort", abort); controller.abort(); }
+  }
+  /** Its card says how the change ended; a card that cannot be written to keeps its answer. */
+  private settle(caller: PetIdentity, w: Write) {
+    try { this.approval?.settled?.(caller, view(w)); } catch { /* the change's record is what counts */ }
   }
   stop() { this.stopped = true; for (const controller of this.active.values()) controller.abort(); }
   /**

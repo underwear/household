@@ -1,8 +1,9 @@
-import { connectorAccessSchema } from "../core/connector-write-policy";
+import { connectorAccessSchema, connectorWritePolicy } from "../core/connector-write-policy";
 import { HouseholdError } from "../core/errors";
 import type { GoogleConnectors } from "./google-connectors";
 import { cookieValue, sessionCookieName } from "./web-auth";
 import { tabled, type RouteEntry } from "./route-table";
+import type { ConnectorSummary } from "../core/connectors";
 
 export const googleOAuthCookieName = (port: string) => `household_google_oauth_${port}`;
 export const googleOAuthCookie = (port: string, session: string, clear = false) => `${googleOAuthCookieName(port)}=${clear ? "" : session}; HttpOnly; SameSite=Lax; Path=/api/connectors/google/callback; Max-Age=${clear ? 0 : 600}`;
@@ -18,7 +19,12 @@ export const GOOGLE_CONNECTOR_ROUTES: readonly RouteEntry[] = [
 ];
 
 export function googleConnectorRoutes(connectors: GoogleConnectors) {
-  return tabled(GOOGLE_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
+  const summary = (house: string): ConnectorSummary => {
+    const view = connectors.list(house);
+    return { kind: "google", label: "Google", ready: view.ready, connect: "admin",
+      accounts: view.connections.map((c) => ({ id: c.id, account: `${c.email} (${c.services.join(", ")})`, bots: c.pets, access: connectorWritePolicy(c.writePolicy, c.writable.length > 0), needsReconnect: c.needsReconnect })) };
+  };
+  return Object.assign(tabled(GOOGLE_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url);
     const binding = cookieValue(request.headers.get("cookie"), sessionCookieName(url.port)) ?? (url.pathname === "/api/connectors/google/callback" ? cookieValue(request.headers.get("cookie"), googleOAuthCookieName(url.port)) : undefined) ?? "control-socket";
     if (url.pathname === "/api/connectors/google/callback") {
@@ -48,5 +54,5 @@ export function googleConnectorRoutes(connectors: GoogleConnectors) {
     }
     if (action && action !== "connect" && request.method === "DELETE") { connectors.disconnect(house, decodeURIComponent(action)); return Response.json({ ok: true }); }
     return new Response(null, { status: 405 });
-  });
+  }), { summary });
 }

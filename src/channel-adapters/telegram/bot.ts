@@ -158,6 +158,6 @@ export class TelegramBot {
     if (chat === undefined) return log.info(`telegram ${name}: update ${update.update_id} skipped (it names no chat)`);
     if (this.strangers.has(chat)) return;
     this.strangers.add(chat);
-    log.info(`telegram ${name}: chat ${chat} is no channel of this house: its updates are ignored`);
+    log.info(`telegram ${name}: chat ${chat} is no channel of this workspace: its updates are ignored`);
   }
 }

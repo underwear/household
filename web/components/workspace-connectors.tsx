@@ -31,6 +31,7 @@ const ACCESS = CONNECTOR_ACCESS_OPTIONS;
 export const accessWords = ({ services, writable, writePolicy }: Pick<GoogleConnectionView, "services" | "writable" | "writePolicy">) =>
   !writable.length || writePolicy === "disabled" ? "read only" : `${connectorAccessWords(connectorWritePolicy(writePolicy, true))}${services.every(s => writable.includes(s)) ? "" : ` (${servicesWords(writable)})`}`;
 const PRIVACY = "https://agents-household.dev/privacy/";
+const GOOGLE_DOCS = "https://agents-household.dev/docs/connectors/#google";
 const toggle = <T extends string>(values: T[], value: T) => (values.includes(value) ? values.filter((v) => v !== value) : [...values, value]);
 /** «Gmail, Drive and Calendar». */
 export const servicesWords = (services: readonly GoogleService[]) => {
@@ -339,7 +340,7 @@ const sharable = (house: WorkspaceView) => house.pets.filter((p) => !p.sideworke
  * Add connector, in two steps: what to connect, then the provider's form (services and bots), which leaves for its
  * sign-in page. Reconnecting an account starts at the form, with that account's choices.
  */
-function ConnectorSetup({ house, ready, existing, onClose, onSlack, onMicrosoft, onMail, onWhatsApp }: { onWhatsApp: () => void; onMail: () => void; onMicrosoft: () => void; /** Slack chosen: its own steps take over. */ onSlack: () => void; house: WorkspaceView; ready: boolean; existing?: GoogleConnectionView; onClose: () => void }) {
+export function ConnectorSetup({ house, ready, existing, onClose, onSlack, onMicrosoft, onMail, onWhatsApp }: { onWhatsApp: () => void; onMail: () => void; onMicrosoft: () => void; /** Slack chosen: its own steps take over. */ onSlack: () => void; house: WorkspaceView; ready: boolean; existing?: GoogleConnectionView; onClose: () => void }) {
   const [step, setStep] = useState(existing ? 1 : 0);
   const [type, setType] = useState<ConnectorType>("google");
   const [services, setServices] = useState<GoogleService[]>(existing?.services ?? ["gmail", "drive", "calendar"]);
@@ -353,6 +354,8 @@ function ConnectorSetup({ house, ready, existing, onClose, onSlack, onMicrosoft,
         step: `connector-${step}`,
         confirmLabel: step === 0 ? "Next" : "Continue to Google",
         busyLabel: "Opening Google…",
+        // Without Household's Google client nothing can open Google's page: said in the dialog, not tried.
+        confirmDisabled: step === 1 && !ready,
         back: step === 1 && !existing ? () => setStep(0) : undefined,
         onConfirm: async () => {
           if (step === 0) {
@@ -363,7 +366,6 @@ function ConnectorSetup({ house, ready, existing, onClose, onSlack, onMicrosoft,
             setStep(1);
             return "stay";
           }
-          if (!ready) throw new Error("Google isn't set up on this host: use an official release, or give a source build its own OAuth client.");
           if (!services.length) throw new Error("Choose at least one service.");
           const { url } = await api.connectGoogle(house.name, services, pets, access !== "disabled", access);
           window.location.assign(url);
@@ -386,7 +388,10 @@ function ConnectorSetup({ house, ready, existing, onClose, onSlack, onMicrosoft,
               </p>
               {!ready && (
                 <p className="error" role="alert">
-                  Google isn't set up on this host.
+                  This copy of Household can't connect Google accounts: Google sign-in comes with the official releases.{" "}
+                  <a className="text-link" href={GOOGLE_DOCS} target="_blank" rel="noreferrer">
+                    About Google accounts ↗
+                  </a>
                 </p>
               )}
               <ChoiceList label="Access" value={access} onChange={(value) => setAccess(value as ConnectorWritePolicy)} options={[...ACCESS]} />

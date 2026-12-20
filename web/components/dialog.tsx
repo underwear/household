@@ -28,6 +28,8 @@ export interface DialogSpec {
   skip?: { label: string; onSkip: () => void };
   /** A form of several groups: a wider card. */
   wide?: boolean;
+  /** The confirmation cannot be made now (the dialog says why): its button is disabled, and Enter does nothing. */
+  confirmDisabled?: boolean;
   /** Names the step on screen, for a dialog of steps: a new one gets the focus as a new dialog does. */
   step?: string;
 }
@@ -167,7 +169,7 @@ export function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => voi
         tabIndex={-1}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!busy) void confirm();
+          if (!busy && !spec.confirmDisabled) void confirm();
         }}
       >
         <h2 className="dialog-title">{spec.title}</h2>
@@ -200,7 +202,7 @@ export function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => voi
               <button type="button" name="cancel" className="btn primary" onClick={onClose} disabled={busy}>
                 {spec.cancelLabel ?? "Cancel"}
               </button>
-              <button type="submit" className={spec.danger ? "btn danger" : "btn"} disabled={busy}>
+              <button type="submit" className={spec.danger ? "btn danger" : "btn"} disabled={busy || spec.confirmDisabled}>
                 {busy ? (spec.busyLabel ?? "Working…") : spec.confirmLabel}
               </button>
             </>
@@ -222,7 +224,7 @@ export function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => voi
                   {spec.skip.label}
                 </button>
               )}
-              <button type="submit" className={spec.danger ? "btn danger-fill" : "btn primary"} disabled={busy}>
+              <button type="submit" className={spec.danger ? "btn danger-fill" : "btn primary"} disabled={busy || spec.confirmDisabled}>
                 {busy ? (spec.busyLabel ?? "Working…") : spec.confirmLabel}
               </button>
             </>

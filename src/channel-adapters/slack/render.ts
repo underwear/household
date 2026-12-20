@@ -2,22 +2,37 @@ import type { Choices, StatusView } from "../../core/channel";
 import { HouseholdError } from "../../core/errors";
 
 export const escapeSlack = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-export const slackCommands = (text: string) => text.replace(/\/(secret|stop)\b/g, "!$1");
+/**
+ * Household's own command examples as Slack users type them (`/stop` → `!stop`: Slack keeps slash commands for
+ * itself). Only a command written as code by Household (`<code>` in a card, a backtick span in a plain notice): never
+ * a bot's or anyone else's text, quoted or not, which the owner must see as it is.
+ */
+export const slackCommandsHtml = (html: string) => html.replace(/<code>(\/(?:secret|stop)\b[^<]*)<\/code>/g, (_match, inner: string) => `<code>!${inner.slice(1)}</code>`);
+export const slackCommandsPlain = (text: string) => text.replace(/`\/(secret|stop)\b([^`\n]*)`/g, "`!$1$2`");
 export const plainHtml = (text: string) => text.replace(/<br\s*\/?\s*>/gi, "\n").replace(/<[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
 /** Keep explicit links, but do not let a model's prose ping workspace-wide or user-group mentions. */
 export const quietMarkdown = (text: string) => text.replace(/<!(?:here|channel|everyone|subteam\^[^>]*)>/g, match => escapeSlack(match));
 export const cut = (text: string, length: number) => [...text].slice(0, length).join("");
-export function pieces(text: string, limit = 2800): string[] {
+/** `labelled`: a notice of Household's (a card), whose lines are labelled; a line cut there goes on under its label. */
+export function pieces(text: string, limit = 2800, labelled = false): string[] {
   if (!text.trim()) throw new HouseholdError("Nothing to post: the text is empty");
-  const chars = [...text];
+  const rest = [...text];
   const result: string[] = [];
-  while (chars.length) {
-    let end = Math.min(chars.length, limit);
-    if (end < chars.length) {
-      const newline = chars.slice(0, end).lastIndexOf("\n");
-      if (newline > limit / 2) end = newline + 1;
-    }
-    result.push(chars.splice(0, end).join(""));
+  while (rest.length) {
+    if (rest.length <= limit) { result.push(rest.splice(0).join("")); break; }
+    // At a line's end, so a quote stays a quote: each of its lines keeps its own "> ".
+    const newline = rest.slice(0, limit).lastIndexOf("\n");
+    if (newline > 0) { result.push(rest.splice(0, newline + 1).join("")); continue; }
+    // One line longer than a post: cut at a space when there is one. The rest of a quoted line stays quoted; the rest
+    // of any other line (a card's «Label: value») is said to go on, under its label: no post starts with bare text.
+    const quoted = rest[0] === ">" && rest[1] === " ";
+    const line = rest.slice(0, Math.min(rest.length, limit)).join("");
+    // A line cut before goes on under its own label once: never «(continued) (continued) …».
+    const label = /^(?:\(continued\) )?([^:\n]{1,60}): /.exec(line)?.[1];
+    const space = rest.slice(0, limit).lastIndexOf(" ");
+    const cut = space > limit / 2 ? space + 1 : limit;
+    result.push(rest.splice(0, cut).join(""));
+    if (rest.length && (quoted || labelled)) rest.unshift(...(quoted ? "> " : `(continued) ${label ? `${label}: ` : ""}`));
   }
   return result;
 }

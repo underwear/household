@@ -3,6 +3,7 @@ import { HouseholdError } from "../core/errors";
 import type { WhatsAppConnectors } from "./whatsapp-connectors";
 import { cookieValue, sessionCookieName } from "./web-auth";
 import { tabled, type RouteEntry } from "./route-table";
+import type { ConnectorSummary } from "../core/connectors";
 
 async function body(request: Request): Promise<unknown> { try { return await request.json(); } catch { throw new HouseholdError("The request body is not valid JSON"); } }
 /** webRoutes authenticates the owner; a pairing is also bound to its workspace and browser session. */
@@ -17,7 +18,11 @@ export const WHATSAPP_CONNECTOR_ROUTES: readonly RouteEntry[] = [
 ];
 
 export function whatsappConnectorRoutes(connectors: WhatsAppConnectors) {
-  return tabled(WHATSAPP_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
+  const summary = (house: string): ConnectorSummary => ({
+    kind: "whatsapp", label: "WhatsApp", ready: true, connect: "admin",
+    accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.name === c.phone ? c.phone : `${c.name} (${c.phone})`, bots: c.pets, access: c.writePolicy, needsReconnect: c.needsReconnect })),
+  });
+  return Object.assign(tabled(WHATSAPP_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url), match = /^\/api\/houses\/([^/]+)\/connectors\/whatsapp(?:\/([^/]+))?$/.exec(url.pathname);
     if (!match) return;
     const house = decodeURIComponent(match[1]!), action = match[2];
@@ -36,5 +41,5 @@ export function whatsappConnectorRoutes(connectors: WhatsAppConnectors) {
       if (request.method === "DELETE") { await connectors.disconnect(house, decodeURIComponent(action)); return json({ ok: true }); }
     }
     return new Response(null, { status: 405 });
-  });
+  }), { summary });
 }

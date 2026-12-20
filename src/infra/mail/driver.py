@@ -5,6 +5,7 @@ import datetime
 import email
 import email.policy
 import email.utils
+import errno
 from email.message import EmailMessage
 import imaplib
 import json
@@ -322,7 +323,7 @@ def send(config, params):
     except smtplib.SMTPDataError:
         return {"delivery": "not-sent", "error": "smtp-refused"}
     except Exception as error:
-        return {"delivery": "unknown" if phase == "data" else "not-sent", "error": safe_error(error)}
+        return {"delivery": "unknown" if phase == "data" else "not-sent", "error": safe_error(error, config["smtp"]["host"])}
 
 def execute(config, operation, params):
     if operation == "compose": return compose(config, params)
@@ -373,13 +374,22 @@ def execute(config, operation, params):
             return {"done": True, "destination": destination}
         raise MailError("operation")
 
-def safe_error(error):
+def connection_error(error, host):
+    """Why a connection failed, by what the system said (never its text): the server's name unknown, nothing
+    listening at its port (on this computer: a local bridge not running), no route to it, or another failure."""
+    if isinstance(error, socket.gaierror): return "host-not-found"
+    if isinstance(error, ConnectionRefusedError):
+        return "refused-local" if (host or "").strip("[]").lower() in ("127.0.0.1", "::1", "localhost") else "refused"
+    if isinstance(error, OSError) and error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL): return "unreachable"
+    if isinstance(error, ConnectionError): return "connection"
+    return None
+
+def safe_error(error, host=None):
     if isinstance(error, MailError): return str(error)
     if isinstance(error, ssl.SSLCertVerificationError): return "certificate"
     if isinstance(error, ssl.SSLError): return "tls"
     if isinstance(error, (TimeoutError, socket.timeout)): return "timeout"
-    if isinstance(error, (ConnectionError, socket.gaierror)): return "connection"
-    return "mail"
+    return connection_error(error, host) or "mail"
 
 if __name__ == "__main__":
     socket.setdefaulttimeout(15)
@@ -387,5 +397,7 @@ if __name__ == "__main__":
         request = json.load(sys.stdin)
         print(json.dumps({"data": execute(request["config"], request["operation"], request.get("params", {}))}))
     except Exception as error:
-        print(json.dumps({"error": safe_error(error)}))
+        try: host = request["config"]["smtp" if request.get("operation") == "send" and request["config"].get("smtp") else "imap"]["host"]
+        except Exception: host = None
+        print(json.dumps({"error": safe_error(error, host)}))
         sys.exit(1)

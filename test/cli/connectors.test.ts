@@ -1,0 +1,80 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ApiCall } from "../../src/app/daemon";
+import { runConnectors } from "../../src/cli/connectors";
+import type { ConnectorSummary } from "../../src/core/connectors";
+import { serveControl } from "../../src/infra/control-socket";
+import type { Paths } from "../../src/infra/paths";
+import { tempDir } from "../helpers";
+
+const stops: (() => Promise<void>)[] = [];
+afterEach(async () => { for (const stop of stops.splice(0)) await stop(); });
+
+const KINDS: ConnectorSummary[] = [
+  { kind: "mail", label: "Email", ready: true, connect: "form", accounts: [{ id: "m1", account: "me@example.org", bots: ["owl"], access: "approval", needsReconnect: false }] },
+  { kind: "todo", label: "Tasks", ready: true, connect: "device", accounts: [] },
+  { kind: "docs", label: "Docs", ready: false, connect: "admin", accounts: [] },
+  { kind: "chat", label: "Chat", ready: true, connect: "admin", accounts: [] },
+];
+
+/** A daemon whose `/api` answers in turn from `answers` (by "METHOD path", the last one again) and records every call. */
+async function daemon(answers: Record<string, unknown[]>) {
+  const dir = tempDir();
+  const paths = { socket: join(dir, "household.sock") } as Paths;
+  const calls: ApiCall[] = [];
+  const control = await serveControl(paths.socket, {
+    "/api": async (body) => {
+      const call = body as ApiCall;
+      calls.push(call);
+      const queue = answers[`${call.method} ${call.path}`] ?? [{ ok: true }];
+      return { status: 200, body: queue.length > 1 ? queue.shift() : queue[0] };
+    },
+  });
+  stops.push(control.stop);
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  stops.push(async () => log.mockRestore());
+  return { paths, calls, said, dir };
+}
+
+test("connectors: each kind as the daemon lists it, with how it is connected and each account's bots and access", async () => {
+  const { paths, said } = await daemon({ "GET /api/houses/work/connectors": [KINDS] });
+  await runConnectors(paths, "connector", ["ls", "work"], {});
+  expect(said).toEqual([
+    "Email (mail)  connect: house connector add work mail", "  m1  me@example.org  bots: owl  ask me first",
+    "Tasks (todo)  connect: house connector add work todo", "  no accounts",
+    "Docs (docs)  not set up on this computer", "  no accounts",
+    "Chat (chat)  connect in the admin", "  no accounts",
+  ]);
+});
+
+test("a form's kind connects from the admin's form as JSON; a device code is shown and waited for; a sign-in page is the admin's", async () => {
+  const { paths, calls, said, dir } = await daemon({
+    "GET /api/houses/work/connectors": [KINDS],
+    "POST /api/houses/work/connectors/mail": [{ id: "m2" }],
+    "POST /api/houses/work/connectors/todo/authorize": [{ id: "a1", userCode: "ABCD-1234", verificationUri: "https://login.example/device", expiresAt: new Date(Date.now() + 60_000).toISOString(), interval: 5 }],
+    "POST /api/houses/work/connectors/todo/poll": [{ status: "pending", interval: 5 }, { status: "connected" }],
+  });
+  const file = join(dir, "mail.json");
+  writeFileSync(file, JSON.stringify({ title: "Me", email: "me@example.org", imap: { host: "imap.example.org", port: 993, username: "me", password: "app-password" } }));
+  await runConnectors(paths, "connector", ["add", "work", "mail", file], { pets: "owl", access: "ask" });
+  expect(calls.find((call) => call.method === "POST")).toEqual({ method: "POST", path: "/api/houses/work/connectors/mail", body: { title: "Me", email: "me@example.org", imap: { host: "imap.example.org", port: 993, username: "me", password: "app-password" }, pets: ["owl"], writePolicy: "approval" } });
+  expect(said.at(-1)).toBe("Email connected to workspace 'work': m2");
+  const waited: number[] = [];
+  await runConnectors(paths, "connector", ["add", "work", "todo"], { pets: "owl" }, async (ms) => { waited.push(ms); });
+  expect(calls.filter((call) => call.path.startsWith("/api/houses/work/connectors/todo/")).map((call) => [call.path, call.body])).toEqual([
+    ["/api/houses/work/connectors/todo/authorize", { pets: ["owl"], write: false, writePolicy: "disabled" }],
+    ["/api/houses/work/connectors/todo/poll", { id: "a1" }],
+    ["/api/houses/work/connectors/todo/poll", { id: "a1" }],
+  ]);
+  expect(waited).toEqual([5000, 5000]);
+  expect(said.some((line) => line.startsWith("open https://login.example/device and enter the code ABCD-1234"))).toBe(true);
+  expect(said.at(-1)).toBe("Tasks connected to workspace 'work'");
+  await runConnectors(paths, "connector", ["add", "work", "chat"], {});
+  expect(said.at(-1)).toBe("Chat is connected in the admin, where you sign in to it: run house dashboard, then open the workspace's Connectors");
+  await expect(runConnectors(paths, "connector", ["add", "work", "docs"], {})).rejects.toThrow("Docs is not set up on this computer");
+  await expect(runConnectors(paths, "connector", ["add", "work", "nope"], {})).rejects.toThrow("a connector kind is one of: mail, todo, docs, chat");
+  await runConnectors(paths, "connector", ["rm", "work", "mail", "m1"], {});
+  expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/houses/work/connectors/mail/m1" });
+});

@@ -88,9 +88,13 @@ test("graceful restart waits outside lifecycle queue, rejects duplicates and rel
   const restart = environment.restartEnvironment("work", "sibling", "notify");
   while (!entered) await new Promise(r => setTimeout(r, 1));
   expect(queued).toBe(0);
-  await expect(environment.restartEnvironment("work", "sibling")).rejects.toThrow("already restarting");
+  // While the harness saves its work, the bot reads as restarting (the admin, the CLI); not once it is over.
+  expect([environment.isRestarting?.("work", "sibling"), environment.isRestarting?.("work", "other")]).toEqual([true, false]);
+  // A second restart with notice is refused; Restart now supersedes the notice instead (its own test).
+  await expect(environment.restartEnvironment("work", "sibling", "notify")).rejects.toThrow("already restarting");
   finish();
   await expect(restart).rejects.toThrow("VM unavailable");
+  expect(environment.isRestarting?.("work", "sibling")).toBe(false);
   expect(released).toBe(1);
   expect(queued).toBe(1);
   await expect(environment.restartEnvironment("work", "sibling")).rejects.toThrow("VM unavailable");
@@ -191,4 +195,55 @@ test("a notified disable runs only for the bot it was asked for: deleted (and an
   finish();
   await expect(disabling).rejects.toThrow("while this waited: nothing was done");
   expect(disabled).toEqual([]);
+});
+
+test("while a restart waits on its notice, Restart now restarts at once and a stop stops: neither is refused as already restarting", async () => {
+  for (const asked of ["now", "stop"] as const) {
+    const { config } = fixture();
+    const calls: string[] = [];
+    let endWait!: () => void;
+    let waiting = false;
+    const environment = petEnvironment(config, {
+      environmentSetupResult: () => undefined,
+      runEnvironmentSetup: async () => { throw new Error("unused"); },
+    }, async (job) => job(), () => true,
+    async () => { calls.push("restart"); },
+    // The harness is told to save its work; its notice's wait ends when it is done, or when it is ended.
+    async () => { waiting = true; await new Promise<void>((resolve) => { endWait = resolve; }); return () => { calls.push("released"); }; },
+    async () => { calls.push("disable"); }, undefined, undefined,
+    () => { calls.push("notice ended"); endWait(); });
+    const notified = environment.restartEnvironment("work", "sibling", "notify");
+    while (!waiting) await new Promise((resolve) => setTimeout(resolve, 1));
+    if (asked === "now") await environment.restartEnvironment("work", "sibling", "now");
+    else await environment.disableEnvironment!("work", "sibling", "now");
+    await notified;
+    expect(calls).toEqual(asked === "now" ? ["notice ended", "restart", "released"] : ["notice ended", "released", "disable"]);
+    expect(environment.isRestarting?.("work", "sibling")).toBe(false);
+  }
+});
+
+test("Restart now and a stop asked while a restart with notice still reads the config take effect at once: no notice wait follows", async () => {
+  for (const asked of ["now", "stop"] as const) {
+    const { config } = fixture();
+    const calls: string[] = [];
+    // The config read the restart starts with is slow: the urgent action arrives during it.
+    let readsLeft = 1, endRead!: () => void;
+    const read = new Promise<void>((resolve) => { endRead = resolve; });
+    const load = config.load.bind(config);
+    config.load = async () => { if (readsLeft-- > 0) await read; return load(); };
+    const environment = petEnvironment(config, {
+      environmentSetupResult: () => undefined,
+      runEnvironmentSetup: async () => { throw new Error("unused"); },
+    }, async (job) => job(), () => true,
+    async () => { calls.push("restart"); },
+    async () => { calls.push("notice wait"); await new Promise(() => {}); return () => {}; }, // never ends by itself
+    async () => { calls.push("disable"); }, undefined, undefined, () => { calls.push("notice ended"); });
+    const notified = environment.restartEnvironment("work", "sibling", "notify");
+    await Bun.sleep(5);
+    const urgent = asked === "now" ? environment.restartEnvironment("work", "sibling", "now") : environment.disableEnvironment!("work", "sibling", "now");
+    endRead();
+    await urgent;
+    await notified;
+    expect(calls).toEqual(asked === "now" ? ["notice ended", "restart"] : ["notice ended", "disable"]);
+  }
 });

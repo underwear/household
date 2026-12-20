@@ -9,7 +9,7 @@ import { whatsappAccessSchema, whatsappConnectSchema, type WhatsAppConnectionVie
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { baileysClients, type WhatsAppClient, type WhatsAppClientFactory, type WhatsAppIdentity, type WhatsAppMessageRef } from "../infra/whatsapp/client";
-import { phoneDigits, whatsappCatalog, whatsappOperation } from "../infra/whatsapp/operations";
+import { phoneDigits, whatsappCatalog, whatsappOperation, whatsappApprovalPreview } from "../infra/whatsapp/operations";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorWrites } from "./connector-writes";
 import { TokenBucket } from "./token-bucket";
@@ -329,18 +329,16 @@ export class WhatsAppConnectors {
         return result({ path, kind: m.kind, size: bytes.length, ...(m.media?.mimetype ? { mimetype: m.media.mimetype } : {}) });
       }
     }
-    // A change: as the owner, to someone. The card names who it goes to, always with the number or JID beside a
-    // name, since a name may be one the other side chose for themselves.
+    // A change: as the owner, to someone. The card names who it goes to, and always its number or JID on a line of
+    // its own (`address`), since a name may be one the other side chose for themselves.
     const to = name === "messages.react" ? params.chat : params.to;
     const digits = phoneDigits(to), lookup = digits ? `${digits}@s.whatsapp.net` : to;
-    const label = (jid: string) => {
-      const known = this.data.name(c.id, jid);
-      const address = jid.endsWith("@s.whatsapp.net") ? `+${jid.split("@")[0]}` : jid.endsWith("@g.us") ? `group ${jid}` : jid;
-      return known ? `${known} (${address})` : address;
-    };
+    const addressOf = (jid: string) => (jid.endsWith("@s.whatsapp.net") ? `+${jid.split("@")[0]}` : jid.endsWith("@g.us") ? `group ${jid}` : jid);
+    const label = (jid: string) => this.data.name(c.id, jid) ?? addressOf(jid);
     if (name === "messages.send" && params.replyTo && !this.data.message(c.id, lookup, params.replyTo)) throw new HouseholdError("The message to reply to is not in this chat; read the chat first. Nothing was sent.");
     const review: Record<string, unknown> = {
       to: label(lookup),
+      address: addressOf(lookup),
       ...(name === "messages.send" ? { text: params.text, ...(params.replyTo ? { replyTo: this.data.message(c.id, lookup, params.replyTo)!.text.slice(0, 200) } : {}) } : {}),
       ...(name === "files.send" ? { file: params.path, ...(params.caption ? { caption: params.caption } : {}) } : {}),
       ...(name === "messages.react" ? { emoji: params.emoji || "(remove reaction)", message: this.data.message(c.id, lookup, params.messageId)?.text.slice(0, 200) ?? params.messageId } : {}),
@@ -375,7 +373,7 @@ export class WhatsAppConnectors {
     };
     if (c.writePolicy === "approval" || (clientRequestId !== undefined && this.writes)) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
-      return this.writes.run({ caller, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: c.writePolicy === "approval", params, review, ...(name === "files.send" ? { prepare: snapshot } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
+      return this.writes.run({ caller, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: c.writePolicy === "approval", params, review, label: "WhatsApp", preview: (reviewed) => whatsappApprovalPreview(operation, reviewed), ...(name === "files.send" ? { prepare: snapshot } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
     }
     return execute(signal);
   }

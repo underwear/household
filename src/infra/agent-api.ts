@@ -63,7 +63,7 @@ export function serveAgentApi(options: AgentApiOptions): { port: number; stop: (
       }
       const house = request.headers.get(AGENT_API_HEADERS.house);
       const pet = request.headers.get(AGENT_API_HEADERS.pet);
-      if (!house || !pet) return new Response("missing pet identity\n", { status: 400 });
+      if (!house || !pet) return new Response("missing bot identity\n", { status: 400 });
       const placement = request.headers.get(AGENT_API_HEADERS.placement), generation = request.headers.get(AGENT_API_HEADERS.generation);
       server.timeout(request, 0);
       return options.handle({ house, pet, ...(placement ? { placement } : {}), ...(generation ? { generation } : {}) }, request);

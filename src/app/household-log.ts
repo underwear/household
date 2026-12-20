@@ -96,7 +96,7 @@ export function logLine(event: HouseholdEvent): LogEvent | undefined {
       // own 426 is shown as any other.
       const refusedWebSocket = event.status === 426 && event.reason === WEBSOCKET_REFUSED;
       const level = event.status >= 500 ? "error" : event.status >= 400 && !refusedWebSocket && !expectedMiss(event) ? "warn" : "info";
-      return { at: event.ts, kind: "network", level, ...whose, text: escapeControls(`${event.method} ${event.target} → ${event.status}${event.swapped ? " · key filled in" : ""}${why}`) };
+      return { at: event.ts, kind: "network", level, ...whose, text: escapeControls(`${event.method} ${event.target} → ${event.status}${event.swapped ? " · credential filled in" : ""}${why}`) };
     }
     const level = event.verdict === "ALLOW" ? "info" : event.verdict === "DENY" ? "warn" : "error";
     return { at: event.ts, kind: "network", level, ...whose, text: escapeControls(`${event.verdict.toLowerCase()} ${event.target}${event.intercepted ? " (intercepted)" : ""}${repeats(event)}${why}`) };

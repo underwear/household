@@ -37,7 +37,7 @@ export class ScoutSecretRequests {
     if(!value||value.length>4096||value.includes('\0')){await input.notice('Supply a value of 1–4096 characters.');return true;}
     request.confirming=true;clearTimeout(request.timer);const c={house:input.house,pet:input.pet},controller=new AbortController();const timer=setTimeout(()=>controller.abort(),Math.max(0,request.expires-Date.now()));
     // Do not hold the channel update loop while waiting for its callback.
-    void this.scouts.ownerSecret(c,request.key,value,controller.signal).catch(()=>input.notice("Secret delivery failed. Nothing was saved to the house.")).catch(()=>quietly(this.log,`scout ${c.house}/${c.pet}: secret ${request.key}: the owner could not be told that its delivery failed`)).finally(()=>{clearTimeout(timer);this.pending.delete(c.pet);});
+    void this.scouts.ownerSecret(c,request.key,value,controller.signal).catch(()=>input.notice("Secret delivery failed. Nothing was saved to the workspace.")).catch(()=>quietly(this.log,`scout ${c.house}/${c.pet}: secret ${request.key}: the owner could not be told that its delivery failed`)).finally(()=>{clearTimeout(timer);this.pending.delete(c.pet);});
     return true;
   }
   stop(){for(const request of this.pending.values())clearTimeout(request.timer);this.pending.clear();}

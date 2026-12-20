@@ -9,7 +9,7 @@ import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { slackRead, slackWrite, slackOAuth, SlackReadError, type SlackFetch } from "../infra/slack/client";
-import { slackCatalog, slackOperation, slackHasScope } from "../infra/slack/operations";
+import { slackCatalog, slackOperation, slackHasScope, slackApprovalPreview } from "../infra/slack/operations";
 import { slackDownload, slackUpload, SLACK_FILE_MAX_BYTES, type SlackUploadParams } from "../infra/slack/files";
 import { TokenBucket } from "./token-bucket";
 
@@ -282,7 +282,7 @@ export class SlackConnectors {
         if (!uploadBytes.length || uploadBytes.length > SLACK_FILE_MAX_BYTES) throw new HouseholdError("Slack upload must be between 1 byte and 50 MiB");
         return { ...parsed.params, file: { size: uploadBytes.length, sha256: createHash("sha256").update(uploadBytes).digest("hex") } };
       } : undefined;
-      return this.writes.run({ caller, provider: "slack", connection: id, account: `${c.team} · ${c.user}`, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.allowWrite === true) === "approval", params: parsed.params, prepare, clientRequestId, signal: combined, validate: () => {
+      return this.writes.run({ caller, provider: "slack", connection: id, account: `${c.team} · ${c.user}`, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.allowWrite === true) === "approval", params: parsed.params, prepare, label: "Slack", preview: (reviewed) => slackApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => {
         const current = this.allowed(caller, id);
         if (!current.allowWrite || current.writePolicy === "disabled") throw new HouseholdError("Writing is disabled for this Slack connection");
       }, execute });

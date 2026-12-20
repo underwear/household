@@ -5,7 +5,7 @@ import { SlackBot, type SlackState } from "./bot";
 import { SlackError, statusCall } from "./api";
 import { isSlackChat, isSlackOwner } from "./kind";
 import { parseInbound, senderRef, messageRef, timestamp, type SlackPayload } from "./events";
-import { blocks, cut, escapeSlack, pieces, plainHtml, quietMarkdown, slackCommands, statusText } from "./render";
+import { blocks, cut, escapeSlack, pieces, plainHtml, quietMarkdown, slackCommandsHtml, slackCommandsPlain, statusText } from "./render";
 import { HouseholdError } from "../../core/errors";
 export { SlackBot } from "./bot";
 export { slack, slackPrivate, slackTokenCheck, slackAppTokenCheck, isSlackBotToken, isSlackAppToken } from "./kind";
@@ -14,6 +14,8 @@ export { checkSlackTokens, resolveSlackDm } from "./setup";
 
 interface Shown { text: string; notice?: boolean; }
 const MAX_FILE = 20 * 1024 * 1024;
+/** A notice of Household's as Slack shows it: its heading, then its text (HTML or plain) in Slack's markup. */
+const noticeText = (text: string, format?: "plain" | "html") => `🏠 *Household*\n${format === "html" ? slackHtml(slackCommandsHtml(text)) : slackCommandsPlain(escapeSlack(text))}`;
 const EMOJI: Record<string, string> = { "👀": "eyes", "👍": "+1", "👎": "-1", "❤️": "heart", "❤": "heart", "✅": "white_check_mark", "🎉": "tada", "🔥": "fire", "🤔": "thinking_face", "🙏": "pray" };
 
 /** Bot DM only. Persistent root cards give every pet a named, directly linkable Slack thread. */
@@ -143,7 +145,10 @@ export class SlackChannel implements Channel {
     return this.send(place, quietMarkdown(text), choices, false);
   }
   async notice(place: Place, text: string, choices?: Choices, format?: "plain" | "html"): Promise<PostRef[]> {
-    return this.send(place, `🏠 *Household*\n${slackCommands(format === "html" ? slackHtml(text) : escapeSlack(text))}`, choices, true);
+    return this.send(place, noticeText(text, format), choices, true);
+  }
+  noticePosts(text: string, format?: "plain" | "html"): number {
+    return pieces(noticeText(text, format), undefined, true).length;
   }
   /** 📥 its inbox, its title (a link to it), its text quoted. */
   async inboxPost(place: Place, post: InboxPost): Promise<PostRef[]> {
@@ -156,7 +161,7 @@ export class SlackChannel implements Channel {
   }
   private async send(place: Place, text: string, choices: Choices | undefined, notice: boolean): Promise<PostRef[]> {
     const where = await this.where(place);
-    const split = pieces(text);
+    const split = pieces(text, undefined, notice);
     const result: PostRef[] = [];
     for (let i = 0; i < split.length; i++) {
       const body = split[i]!;
@@ -183,7 +188,7 @@ export class SlackChannel implements Channel {
     await this.bot.api.call("chat.update", { channel: this.chat, ts: this.ts(ref), text, blocks: rendered });
   }
   async setChoices(ref: PostRef, choices: Choices, note?: string, replacement?: { text: string; format?: "plain" | "html"; link?: LinkButton }): Promise<void> {
-    const shown = replacement ? { text: `🏠 *Household*\n${slackCommands(replacement.format === "html" ? slackHtml(replacement.text) : escapeSlack(replacement.text))}`, notice: true } : this.shown(ref);
+    const shown = replacement ? { text: noticeText(replacement.text, replacement.format), notice: true } : this.shown(ref);
     const rendered = blocks(shown.text, choices, note);
     if (!choices.length && replacement?.link) rendered.push({ type: "actions", elements: [{ type: "button", action_id: "household_link", text: { type: "plain_text", text: cut(replacement.link.label, 75) }, url: replacement.link.url }] });
     await this.update(ref, shown.text, rendered);
@@ -253,7 +258,7 @@ export class SlackChannel implements Channel {
     }
     const event = body.event;
     if (event?.type === "message" && !event.subtype && !event.bot_id && event.user && event.thread_ts && !this.state.get(this.key("place", event.thread_ts))) {
-      await this.bot.api.call("chat.postEphemeral", { channel: this.chat, user: event.user, thread_ts: event.thread_ts, text: "This is not a pet thread. Open a named pet thread above, or write in the main conversation to reach the default pet." });
+      await this.bot.api.call("chat.postEphemeral", { channel: this.chat, user: event.user, thread_ts: event.thread_ts, text: "This is not a bot's thread. Open a named bot thread above, or write in the main conversation to reach the default bot." });
       return;
     }
     const message = parseInbound(body, this.prefix, this.team, ts => this.state.get(this.key("place", ts)) || undefined);

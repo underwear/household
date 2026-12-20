@@ -26,7 +26,7 @@ export const telegramPrivate: ChannelKindSpec = {
     instructions: 'reply text uses Telegram HTML by default, not Markdown. Use <b>bold</b>, <i>italic</i>, <code>inline code</code>, <pre>multiline code or keys</pre>, <a href="https://example.com">link</a>, <blockquote>quote</blockquote>. Escape literal & as &amp;, < as &lt;, > as &gt;, including inside code/pre. Use newlines, not <br>; no Markdown fences, headings, tables or paragraph tags. Buttons and send_file captions are plain text.',
     rich: {
       name: "telegram-rich-markdown",
-      instructions: 'Use reply format="rich" for structured reports. Text is Telegram Rich Markdown, close to GitHub Markdown: # headings, **bold**, fenced code, lists, tables, and <details><summary>Title</summary>Body</details>. Household adds your pet title. Keep text under 32768 characters including that title. Use ordinary reply for short chat. This version supports text and the existing buttons; send media through send_file. edit_reply takes replacement text in the original format.',
+      instructions: 'Use reply format="rich" for structured reports. Text is Telegram Rich Markdown, close to GitHub Markdown: # headings, **bold**, fenced code, lists, tables, and <details><summary>Title</summary>Body</details>. Household adds your bot’s title. Keep text under 32768 characters including that title. Use ordinary reply for short chat. This version supports text and the existing buttons; send media through send_file. edit_reply takes replacement text in the original format.',
     },
   },
   platform: "telegram",

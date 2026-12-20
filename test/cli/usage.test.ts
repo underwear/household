@@ -32,7 +32,7 @@ test("house, house help, --help and -h: the whole usage on stdout, exit 0", asyn
   for (const run of runs) {
     expect(run).toMatchObject({ code: 0, err: "" });
     expect(run.out).toStartWith("usage:\n  house --version");
-    for (const word of ["onboard", "bot", "key", "workspace", "scout", "capability", "features", "volume", "migrate", "logs", "kept"]) expect(words(run.out).has(word)).toBe(true);
+    for (const word of ["onboard", "bot", "key", "workspace", "scout", "capability", "features", "volume", "migrate", "logs", "kept", "endpoint", "connector", "inbox"]) expect(words(run.out).has(word)).toBe(true);
   }
   expect(new Set(runs.map((run) => run.out)).size).toBe(1);
 });
@@ -43,6 +43,7 @@ const helpCases: [string[], string][] = [
   [["features", "--help"], "features"], [["features"], "features"],
   [["volume", "--help"], "volume"], [["volume"], "volume"],
   [["migrate", "--help"], "migrate"],
+  [["endpoint", "--help"], "endpoint"], [["connector"], "connector"], [["inbox", "--help"], "inbox"],
   [["bot", "--help"], "bot"], [["bot"], "bot"], [["pet", "--help"], "bot"], [["bot", "set", "--help"], "bot"],
   [["workspace"], "workspace"], [["key"], "key"], [["secret"], "secret"], [["kept", "--help"], "kept"], [["logs", "--help"], "logs"],
 ];
@@ -234,3 +235,22 @@ test("house secret set with no option: the new value from piped stdin, never sho
   expect(after).toContain("ghp_cli-new-value-9876543210");
   expect(after).not.toContain("ghp_cli-old-value-0123456789");
 });
+
+test("the endpoint, connector and inbox commands go to the daemon: without one, they say so (exit 1); budget is a workspace verb", async () => {
+  for (const args of [["endpoint", "ls", "work"], ["connector", "ls", "work"], ["inbox", "ls", "work"], ["workspace", "budget", "work"]]) {
+    const run = await house(...args);
+    expect(run).toMatchObject({ code: 1, out: "" });
+    expect(run.err).toContain("daemon not running");
+  }
+  expect((await house("workspace", "--help")).out).toContain("house workspace budget <workspace> [--cpus <n>] [--memory <GiB>]");
+  expect((await house("channel", "add", "work", "--kind", "http-endpoint", "--chat", "x")).err).toContain("house endpoint add");
+}, forRuns(6));
+
+test("an endpoint's callers are said, never assumed: add needs --owner or --guest", async () => {
+  for (const args of [[], ["--owner", "--guest"]]) {
+    const run = await house("endpoint", "add", "work", "homepod", "--bot", "sibling", "--port", "8790", ...args);
+    expect(run).toMatchObject({ code: 2, out: "" });
+    expect(run.err).toStartWith("say whom the endpoint's callers speak as: --owner or --guest");
+  }
+  expect((await house("endpoint", "add", "work", "homepod", "--bot", "sibling", "--port", "8790", "--guest")).err).toContain("daemon not running");
+}, forRuns(3));

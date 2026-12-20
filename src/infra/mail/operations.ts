@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { mailFolder, mailMessageRef } from "../../core/mail-connectors";
 import { HouseholdError } from "../../core/errors";
+import type { ApprovalFact, ApprovalPreview } from "../../core/approvals";
 
 const filter = z.string().min(1).max(300).refine(v => !/[\r\n\0]/.test(v));
 const date = z.iso.date();
@@ -29,4 +30,22 @@ export function mailOperation(name: string, input: unknown) {
 }
 export function mailCatalog(manage: boolean) {
   return Object.entries(operations).filter(([, spec]) => manage || !("manage" in spec)).map(([name, spec]) => ({ name, description: spec.description, manage: "manage" in spec, parameters: z.toJSONSchema(spec.schema, { unrepresentable: "any" }) }));
+}
+
+/** A change's card: a mailbox's flags, moves, folders and drafts, every value shown (`shown`), a draft's text quoted. */
+export function mailApprovalPreview(operation: string, reviewed: unknown): ApprovalPreview | undefined {
+  const r = (reviewed ?? {}) as Record<string, unknown>;
+  const ref = (r.ref ?? {}) as { mailbox?: unknown; uid?: unknown; uidValidity?: unknown };
+  const said = (value: unknown) => (value === undefined || value === null ? "" : Array.isArray(value) ? value.map(String).join(", ") : String(value));
+  /** Given: shown (an empty one as «none»); not given: left out. */
+  const fact = (label: string, value: unknown, quote = false): ApprovalFact[] => (value === undefined || value === null ? [] : [{ label, value: said(value) || "none", quote: quote && !!said(value) }]);
+  const message = r.ref ? [{ label: "Message", value: `${said(ref.uid) || "?"} in ${said(ref.mailbox) || "?"}` }] : [];
+  const done = (action: string, facts: ApprovalFact[]): ApprovalPreview => ({ kind: "change", where: "the mailbox", action, facts, shown: Object.keys(r) });
+  if (operation === "flags.update") return done("Change a message's flags", [...message, ...fact("Set", r.add), ...fact("Clear", r.remove)]);
+  if (operation === "messages.move") return done("Move a message", [...message, ...fact("To", r.destination)]);
+  if (operation === "messages.trash") return done("Move a message to Trash (recoverable)", [...message, ...fact("To", r.destination)]);
+  if (operation === "mailboxes.create") return done("Create a mailbox", fact("Mailbox", r.mailbox));
+  if (operation === "mailboxes.rename") return done("Rename a mailbox", [...fact("Mailbox", r.mailbox), ...fact("New name", r.destination)]);
+  if (operation === "drafts.save") return done("Save a draft (not sent)", [...fact("To", r.to), ...fact("In", r.mailbox), ...fact("Subject", r.subject), ...fact("Text", r.text, true)]);
+  return undefined;
 }

@@ -60,7 +60,7 @@ test("a window that is over closes when the same deny comes again, without waiti
 test("only a bot's policy denies fold: unknown callers, revocations, gateway faults and scouts are a line each", () => {
   const { folding, written } = setup();
   const each = [
-    deny({ policy: undefined, pet: undefined, subject: undefined, reason: "10.0.0.9 is not a known pet" }),
+    deny({ policy: undefined, pet: undefined, subject: undefined, reason: "10.0.0.9 is not a known bot" }),
     deny({ policy: undefined, reason: "the caller's capability was revoked" }),
     deny({ policy: undefined, reason: "credential interception is not available on this gateway" }),
     deny({ subject: { kind: "agent", house: "run-1", pet: "owl", role: "scout" }, target: "[scout network activity]", reason: undefined }),

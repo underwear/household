@@ -27,7 +27,7 @@ test("agent events read as one short line per event", () => {
     pet: "sibling",
     event: { kind: "turn-finished", text: `Hi!\n\nSecond paragraph \u001b[31m${"x".repeat(400)}` },
   });
-  expect(line).toMatch(/^\d\d:\d\d:\d\d PET   work\/sibling answer: Hi! Second paragraph \\x1b\[31mx+…$/);
+  expect(line).toMatch(/^\d\d:\d\d:\d\d BOT   work\/sibling answer: Hi! Second paragraph \\x1b\[31mx+…$/);
   expect(line.length).toBeLessThan(350);
 });
 

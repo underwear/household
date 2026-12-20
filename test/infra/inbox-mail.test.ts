@@ -174,3 +174,13 @@ test("invalid PEM data reports a safe actionable error", async () => {
   const source = pollSourceSchema.parse({ kind: "imap", host: "127.0.0.1", port: 1143, username: "test", password: "test-only", tlsCertificate: "-----BEGIN CERTIFICATE-----\nYmFk\n-----END CERTIFICATE-----" });
   await expect(poll(source)).rejects.toThrow("certificate could not be loaded");
 });
+
+test("a mailbox that cannot be reached says why: a name not found, or nothing answering at a local port", async () => {
+  const listening = createServer();
+  await new Promise<void>((resolve) => listening.listen(0, "127.0.0.1", resolve));
+  const { port } = listening.address() as { port: number };
+  await new Promise<void>((resolve) => listening.close(() => resolve()));
+  const source = (host: string, at: number) => pollSourceSchema.parse({ kind: "imap", host, port: at, username: "u", password: "p" });
+  await expect(poll(source("mail.household-test.invalid", 993))).rejects.toThrow("The mail server's name could not be found. Check the server address.");
+  await expect(poll(source("127.0.0.1", port))).rejects.toThrow("Nothing on this computer answers at that port. Check the port, and that the mail bridge (Proton Mail Bridge, for example) is running.");
+});

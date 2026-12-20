@@ -15,7 +15,7 @@ const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? on
 /** A workspace's entry page: what it has at a glance (each a way to its page), then its bots, each with its sideworkers under it. */
 export function WorkspaceOverviewPage({ house }: { house: WorkspaceView }) {
   const pets = ownBots(house.pets);
-  const running = pets.filter((pet) => pet.state === "running").length;
+  const running = pets.filter((pet) => pet.state === "running" || pet.state === "restarting").length;
   const workers = house.pets.length - pets.length;
   const closed = house.channels.filter((channel) => channel.problem).length;
   const temporary = house.temporary?.filter(({ expiresAt }) => expiresAt > Date.now()).length ?? 0;

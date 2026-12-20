@@ -69,7 +69,7 @@ const ESTABLISHED = "HTTP/1.1 200 Connection Established\r\n\r\n";
  */
 const TOLD = {
   request: "only CONNECT host:port is accepted",
-  caller: "not a known pet",
+  caller: "not a known bot",
   policy: "not allowed by the network policy",
   gateway: "the gateway cannot open this tunnel",
   unreachable: "cannot reach this host",
@@ -147,7 +147,7 @@ class Connection {
     if (!pet) {
       // No credentials at all is the first half of proxy authentication (git and libcurl send theirs only once asked):
       // asked for them, it is not logged as a refusal. Credentials that name no pet are.
-      if (headers.has("proxy-authorization") || headers.has(PET_TOKEN_HEADER)) this.log("DENY", { method, target, reason: `${this.source} is not a known pet` });
+      if (headers.has("proxy-authorization") || headers.has(PET_TOKEN_HEADER)) this.log("DENY", { method, target, reason: `${this.source} is not a known bot` });
       // Git/libcurl negotiates proxy authentication: a 403 never prompts it to send its credentials.
       return this.reply("407 Proxy Authentication Required", TOLD.caller, 'Proxy-Authenticate: Basic realm="Household"\r\n');
     }

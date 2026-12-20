@@ -10,7 +10,7 @@ const LEGACY_ROLES: Readonly<Record<string, string>> = { scout: "scout", househo
  */
 export function subjectLine(subject: { kind: string; name?: string; house?: string; pet?: string; role?: string }): string {
   const house = subject.house ?? subject.name ?? "?";
-  if (subject.kind === "house") return `house ${house}`;
+  if (subject.kind === "house") return `workspace ${house}`;
   const role = subject.kind === "agent" ? subject.role : LEGACY_ROLES[subject.kind];
   return role ? `agent (${role}) ${house}` : `${subject.kind} ${house}`;
 }

@@ -600,6 +600,11 @@ test("a key's allowance line: what is left per window and when it resets; used u
   const edit = renderToStaticMarkup(<KeyDialog houses={["work"]} providers={["anthropic"]} keyView={{ ...keys[0]!, allowOverage: true }} onClose={() => {}} save={async () => {}} />);
   expect(edit).toContain("Go on in overage (billed apart from the subscription)");
   expect(edit).toContain("the provider bills that to credits");
+  // An API key has no allowance: nothing about one, nor a subscription's note.
+  const apiKey = renderToStaticMarkup(<KeyDialog houses={["work"]} providers={["openai"]} keyView={{ ...keys[1]!, kind: "API key" }} onClose={() => {}} save={async () => {}} />);
+  expect(apiKey).not.toContain("Past its allowance");
+  expect(apiKey).not.toContain("overage");
+  expect(apiKey).not.toContain("Max subscription");
 });
 
 

@@ -7,7 +7,7 @@
       "src/agent-adapters/codex-app-server/index.ts": 1,
       "src/agent-adapters/codex-app-server/models.ts": 2,
       "src/agent-adapters/codex-app-server/translate.ts": 5,
-      "src/app/google-connectors.ts": 2,
+      "src/app/google-connectors.ts": 1,
       "src/app/mail-connectors.ts": 2,
       "src/infra/google/operations.ts": 7,
       "src/infra/mail/client.ts": 1,

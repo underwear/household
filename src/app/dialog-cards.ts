@@ -32,7 +32,7 @@ export function questionChoices(question: Question, marked: ReadonlySet<number>)
 }
 
 function planCard(title: string, plan: string): string {
-  const shown = plan.length > PLAN_SHOWN ? `${plan.slice(0, PLAN_SHOWN).trimEnd()}\n…\n(the rest is in \`house pet attach\`)` : plan.trim();
+  const shown = plan.length > PLAN_SHOWN ? `${plan.slice(0, PLAN_SHOWN).trimEnd()}\n…\n(the rest is in \`house bot attach\`)` : plan.trim();
   return `${title} asks you to approve a plan:\n\n${shown}\n\nApprove with the button or write what to change.`;
 }
 

@@ -11,6 +11,8 @@ import { SkillPreview } from "./skills";
 const KEY = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/;
 const CORE_LIMIT = 8000;
 const NOTE_LIMIT = 32000;
+/** Who wrote a revision, in the owner's words: the bot's records say `pet`, the admin's `owner`. */
+export const actorWord = (actor: string): string => (actor === "owner" ? "you" : actor === "pet" ? "the bot" : actor);
 
 /** A key's segment in the tree: the note by that key (if there is one) and the keys under it. */
 interface MemoryNode {
@@ -313,7 +315,7 @@ function MemoryNote({ house, pet, initial, changed, lock }: { house: string; pet
             {segments.at(-1)}
           </span>
           <span className={dirty ? "skills-doc-state unsaved" : "skills-doc-state"}>
-            {busy ? "Saving…" : dirty ? "Unsaved" : isNew ? "New" : entry.value === null ? "Deleted" : `v${entry.revision} · ${entry.actor === "owner" ? "you" : entry.actor} · ${relative(entry.updated)}`}
+            {busy ? "Saving…" : dirty ? "Unsaved" : isNew ? "New" : entry.value === null ? "Deleted" : `v${entry.revision} · ${actorWord(entry.actor)} · ${relative(entry.updated)}`}
           </span>
         </div>
         <div className="segmented" role="group" aria-label="View">
@@ -395,7 +397,7 @@ function MemoryNote({ house, pet, initial, changed, lock }: { house: string; pet
                   <summary>
                     <span className="memory-version">v{version.revision}</span>
                     <span className="ellipsis">{version.value === null ? <span className="faint">Deleted</span> : (version.value.split("\n").find((line) => line.trim()) ?? "")}</span>
-                    <span className="run-state">{version.actor === "owner" ? "you" : version.actor}</span>
+                    <span className="run-state">{actorWord(version.actor)}</span>
                     <span className="run-time">{new Date(version.updated).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</span>
                   </summary>
                   {version.value !== null && (

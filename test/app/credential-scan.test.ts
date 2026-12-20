@@ -216,7 +216,7 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("GET", `${W}/secrets`, undefined, 200);
 
   // Channels of every kind with a token: an endpoint, a Slack DM; changed with their tokens left out.
-  await scan("POST", `${W}/channels`, { kind: "http-endpoint", chat: "homepod", token: ENDPOINT, port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: [] }, 201);
+  await scan("POST", `${W}/channels`, { kind: "http-endpoint", chat: "homepod", token: ENDPOINT, port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: [], owner: true }, 201);
   await scan("POST", `${W}/slack/resolve`, { token: SLACK_BOT, appToken: SLACK_APP, member: "U123" }, 200);
   await scan("POST", `${W}/channels`, { kind: "slack-private", chat: "TTEST:DONE", token: SLACK_BOT, appToken: SLACK_APP, slackMember: "U123" }, 201);
   await scan("PATCH", `${W}/channels/homepod`, { token: "", note: "scan" }, 200);
@@ -267,6 +267,7 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("POST", `${W}/allow`, { host: "pypi.org" }, 200);
   await scan("POST", `${W}/allow/bulk`, { hosts: ["files.pythonhosted.org"] }, 200);
   await scan("GET", `${W}/resources`, undefined, 200);
+  await scan("GET", `${W}/connectors`, undefined, 200);
   await scan("PUT", `${W}/resources`, { cpus: 8, memoryMiB: 8192 }, 200);
   await scan("PUT", `${W}/sideworker-profiles`, { profiles: [{ name: "review", agent: "claude-code-tmux", key: "claude", model: "sonnet" }] }, 200);
   await scan("PUT", "/api/timezone", { timezone: "Europe/Madrid" }, 200);

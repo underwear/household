@@ -52,18 +52,7 @@ Then add the channel as **Slack Bot DM**. To revoke, remove the channel and dele
 
 ## HTTP endpoint (beta)
 
-Some callers cannot hold a chat: a Siri shortcut on a HomePod, a home automation, a script. An HTTP endpoint lets them send a bot text and get its words back, to show or read aloud. It is a beta: turn on **HTTP channels** in the workspace's features first.
-
-An endpoint answers for one bot, at a path and port you choose. The bot sees the channel's name with every request, so name it after what calls it, and tell the bot what that is. A request carries the endpoint's token in a header; one without it is refused before the bot hears of it. A path that is no endpoint's gets the same refusal, which makes your endpoints' names hard to find by probing; refusals are logged as information, so a mistyped path shows up in the log (by its length and a short fingerprint, never as sent, since a path can carry a token), while a stranger knocking cannot fill the problems: an address's repeats are counted in one line (an IPv6 address by its /64), and only probing that keeps on is a problem, one line for it: an address refused 50 times within 10 minutes, 200 refusals from any number of addresses, or a flood too fast to log. With no bot on the endpoint, a request is answered with an error at once (503), so the caller knows nobody got it.
-
-How long a request waits is up to you:
-
-- **0 seconds**: the request gets your reply text at once, and the bot works on the message in the background. What it says then reaches nobody, and it is told so.
-- **Up to 120 seconds**: the request waits for the bot to finish its turn and gets everything it said, or what it has said so far when time runs out, or your reply text when that is nothing. If the bot sends nothing at all during the turn that answers the request but ends that turn with words, those words are the reply.
-
-One request waits at a time; another meanwhile gets the reply text at once, and its message still reaches the bot. Nothing can be pressed over HTTP, so the bot's questions and approval cards go to your messenger, where you last wrote to the bot.
-
-⚠️ Whoever holds the token speaks to the bot as you: the endpoint's caller is an owner (remove that owner, and requests reach the bot as a guest's). Keep the endpoint on this computer or your home network; to reach it from outside, put HTTPS in front of it at your router. An address that keeps sending a wrong token is shut out for a while; requests with the right token still get through.
+Some callers cannot hold a chat: a Siri shortcut, a home automation, a script. An HTTP endpoint lets them send a bot text and get its words back. Whoever holds its token is an owner or a guest, as you choose when you add it. See [HTTP endpoints](../http-endpoints/).
 
 ## Going further
 

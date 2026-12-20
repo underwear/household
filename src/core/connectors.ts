@@ -1,0 +1,28 @@
+import type { ConnectorWritePolicy } from "./connector-write-policy";
+
+/**
+ * One kind of connector and its accounts in a workspace, in the same words for every interface (the admin and
+ * `house connector ls`): each kind's own route module makes it from what it keeps, so nothing outside names a kind.
+ */
+export interface ConnectorSummary {
+  /** Its part of the API's path (`/api/houses/<workspace>/connectors/<kind>`). */
+  kind: string;
+  label: string;
+  /** Whether this Household can connect a new account of it now (its sign-in client is set up). */
+  ready: boolean;
+  /**
+   * How a new account is connected: `form` (its settings and password sent, from any interface), `device` (a code to
+   * enter on the provider's site, from any interface), `admin` (the provider's own sign-in page or a QR code: the admin).
+   */
+  connect: "form" | "device" | "admin";
+  accounts: ConnectorAccount[];
+}
+
+export interface ConnectorAccount {
+  id: string;
+  /** Which account it is, as its owner knows it (an address, a team and user, a number). */
+  account: string;
+  bots: string[];
+  access: ConnectorWritePolicy;
+  needsReconnect: boolean;
+}

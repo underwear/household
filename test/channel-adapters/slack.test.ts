@@ -9,6 +9,15 @@ import { DownloadRefused, RateLimited, StatusGone } from "../../src/core/channel
 import { HouseholdError } from "../../src/core/errors";
 import { knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { isSlackOwner, isSlackChat, slackTokenCheck } from "../../src/channel-adapters/slack/kind";
+import { Chat } from "../../src/app/chat";
+import { Dialogs } from "../../src/app/dialogs";
+import { approvalCard } from "../../src/core/approvals";
+import { channelKey, petPlaceKey } from "../../src/core/channels";
+import type { House } from "../../src/core/household";
+import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { EventLog } from "../../src/infra/event-log";
+import { tempDir, waitFor } from "../helpers";
 
 const pet = { id: "pet:sibling@slack-private:TTEST:DTEST", kind: "pet-thread" as const, title: "🐾 Sibling" };
 const inbox = { id: "inbox", kind: "house-inbox" as const, title: "Inbox" };
@@ -277,4 +286,55 @@ test("all managed-secret request templates render in Slack with native approval 
     await s.channel.resolve(posted!, "Cancelled");
     expect((s.calls.at(-1)!.params.blocks as any[]).some(block => block.type === "actions")).toBe(false);
   }
+});
+
+test("a card shows a bot's /stop and /secret exactly as they would be sent; only Household's own command examples read !stop and !secret", async () => {
+  const s = setup();
+  const card = '<b>Send a Slack message to conversation C1?</b>\n\n<blockquote>Type /stop to stop, /secret to add one</blockquote>\n\nSubject: /stop now\n\nReply <code>/secret &lt;value&gt;</code>';
+  await s.channel.notice(inbox, card, [["Send"], ["Don't send"]], "html");
+  const text = s.calls.at(-1)!.params.text as string;
+  expect(text).toContain("> Type /stop to stop, /secret to add one");
+  expect(text).toContain("Subject: /stop now");
+  expect(text).toContain("Reply `!secret &lt;value&gt;`");
+  await s.channel.notice(inbox, "Send `/stop` here to cancel it. The bot wrote: “/stop it”", undefined, "plain");
+  expect(s.calls.at(-1)!.params.text).toContain("Send `!stop` here to cancel it. The bot wrote: “/stop it”");
+});
+
+test("a card's notice split over posts: a long labelled line goes on under its label in the next post", async () => {
+  const s = setup();
+  const subject = Array.from({ length: 900 }, (_, at) => `S${at}`).join(" ");
+  await s.channel.notice(inbox, `<b>Send an email to ann@example.org?</b>\n\nSubject: ${subject}`, [["Send"], ["Don't send"]], "html");
+  const posts = s.calls.filter((call) => call.method === "chat.postMessage").map((call) => call.params.text as string);
+  expect(posts.length).toBeGreaterThan(2);
+  for (const post of posts.slice(1)) expect(post.startsWith("Subject: ") || post.startsWith("(continued) Subject: ")).toBe(true);
+  expect(posts.slice(2).every((post) => post.startsWith("(continued) Subject: "))).toBe(true);
+});
+
+test("a card Slack posts in two pieces gets a reference even when short: Sol's 2,292-character card of short quoted lines", async () => {
+  const posted: string[] = [];
+  let serial = 0;
+  const api: SlackApi = { async call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    if (method === "chat.postMessage") posted.push(String(params.text));
+    const results: Record<string, object> = { "auth.test": { team_id: "TTEST", user_id: "UBOT", bot_id: "BBOT", user: "household" }, "conversations.info": { channel: { is_im: true } }, "chat.postMessage": { ts: `1700000000.${String(++serial).padStart(6, "0")}` } };
+    return (results[method] ?? { ok: true }) as T;
+  } };
+  const state = new SqliteStore(":memory:");
+  const log = new EventLog(`${tempDir()}/slack.log`, () => {});
+  const bot = new SlackBot({ token: "xoxb-fake-local-test-only-000000", appToken: "xapp-fake-local-test-only-000000", state, log, api, socket: () => ({ on: () => {}, start: async () => {}, disconnect: async () => {} }) });
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  const config = { kind: "slack-private" as const, token: "xoxb-synthetic", appToken: "xapp-synthetic", chat: "TTEST:DTEST", pets: ["sibling"], default: "sibling" };
+  channel.setMainPlace(petPlaceKey("sibling", channelKey(config)));
+  const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, people: { owners: [{ platform: "slack", id: "TTEST:UOWNER" }] }, pets: [{ name: "sibling" }], channels: [config] };
+  const chat = new Chat({ send: () => ({ activity: "idle", queued: 1 }), answered() {}, reject: () => true, interrupt: async () => ({ status: "stopped" }) }, () => new Map([["work", new Map([[channelKey(config), { channel }]])]]), log, new Dialogs(log), state);
+  const card = (lines: number, pad: string) => approvalCard(whatsappApprovalPreview("messages.send", { to: "Ann", address: "+34600111222", text: `${Array.from({ length: lines }, () => "ok").join("\n")}${pad}` })!, { account: "me", expiresAt: "2026-12-20T10:00:00.000Z", now: Date.parse("2026-12-20T09:41:00Z") });
+  const text = card(720, "x".repeat(2292 - card(720, "").text.length)).text;
+  expect(text.length).toBe(2292); // under any fixed threshold of 2,500
+  expect(channel.noticePosts(text, "html")).toBe(2); // each quoted line gains Slack's quote mark
+  try {
+    await chat.setHouses([house]);
+    const before = posted.length;
+    void chat.ownerCard("work", "sibling", { text, format: "html", start: 0, view: () => ({ choices: [["Send"], ["Don't send"]] }), press: () => 0 }, new AbortController().signal);
+    await waitFor(() => posted.length === before + 2);
+    expect(posted.at(-1)).toContain("_Card 1_");
+  } finally { await chat.stop(); state.close(); }
 });

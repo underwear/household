@@ -154,7 +154,7 @@ export class Previews {
       const house = houses.find(h => h.name === e.view.house);
       const oldHouse = this.deps.house(e.view.house);
       return !house || !houseFeatures(house).preview || !house.pets.some(p => p.name === e.view.pet && p.enabled !== false) || JSON.stringify(previewSettings(house)) !== JSON.stringify(previewSettings(oldHouse ?? house));
-    }).map(e => this.finish(e, "house settings changed or VM removed")));
+    }).map(e => this.finish(e, "workspace settings changed or VM removed")));
   }
   async stop() {
     this.stopped = true;

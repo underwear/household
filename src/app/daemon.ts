@@ -1,10 +1,10 @@
-import { ConnectorWrites, connectorWriteCard } from "./connector-writes";
+import { ConnectorWrites } from "./connector-writes";
+import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { MicrosoftConnectors } from "./microsoft-connectors";
 import { MailConnectors } from "./mail-connectors";
 import { mailConnectorTools } from "./mail-connector-tools";
 import { mailConnectorRoutes } from "./mail-connector-routes";
-import { mailApprovalCard } from "./mail-approval";
 import { petContainer } from "../core/names";
 import { microsoftConnectorTools } from "./microsoft-connector-tools";
 import { microsoftConnectorRoutes } from "./microsoft-connector-routes";
@@ -67,7 +67,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { channelKey, channelName, parsePlaceKey } from "../core/channels";
-import type { Clock } from "../core/clock";
+import { CLOCK, type Clock } from "../core/clock";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
 import { householdSecrets, redactSecrets } from "../core/redact";
@@ -104,6 +104,7 @@ import { SubscriptionKeys, type Keeper } from "./subscription-keys";
 import { assertOwners, configCheck, knownChannelKinds, knownPlatforms } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery } from "./delivery";
+import type { ConnectorSummary } from "../core/connectors";
 import { Dialogs } from "./dialogs";
 import { History, HISTORY_LIMITS } from "./history";
 import type { AgentApiAccess, SubjectSpec } from "./gateway";
@@ -162,6 +163,8 @@ export interface DaemonDeps {
   networkClock?: Clock;
   /** Injectable clock for scheduled pet restarts. */
   lifecycleClock?: Clock;
+  /** Injectable clock for the deadline of a relaunch waiting for its bot to be idle. */
+  relaunchClock?: Clock;
   /** How a domain a pet asks for is resolved before its owner is asked; tests stub it. */
   networkResolve?: Resolve;
   /** Filled with the ports the daemon listens on (its web UI, its agent API), so no HTTP endpoint takes one. */
@@ -770,19 +773,15 @@ export async function startDaemon(deps: DaemonDeps) {
   // Noted from every write of the config under its lock, and from the current config at each reload: never a snapshot.
   const credentials = reconcileCredentials(config, credentialTimes, generatedTokens);
   let appliedHousehold: Household | undefined;
-  const connectorWrites = new ConnectorWrites(records, { ask: async (caller, write, signal) => {
-    const answer = await chat.ownerCard(caller.house, caller.pet, connectorWriteCard(write), signal);
-    return answer === "approved" || answer === "denied" ? answer : undefined;
-  } }, Date.now, undefined, (caller) => records.incarnations.current(caller.house, caller.pet)?.id);
+  // The owner's approval cards (a connector's change, an email), each with its result written on it once over.
+  const approvals = approvalCards(chat, () => timezone);
+  const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, (caller) => records.incarnations.current(caller.house, caller.pet)?.id);
   const mailInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const mailOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const mailConnectors = new MailConnectors(records, {
     read: homeAccess.outboxReader(mailOutboxFiles),
     save: homeAccess.inboxSaver(mailInboxFiles),
-  }, { ask: async (caller, send, signal) => {
-    const answer = await chat.ownerCard(caller.house, caller.pet, mailApprovalCard(send), signal);
-    return answer === "approved" || answer === "denied" ? answer : undefined;
-  } }, undefined, undefined, connectorWrites, (caller) => records.incarnations.current(caller.house, caller.pet)?.id);
+  }, approvals.mail, undefined, undefined, connectorWrites, (caller) => records.incarnations.current(caller.house, caller.pet)?.id);
   const mailRoutes = mailConnectorRoutes(mailConnectors);
   const microsoftConnectors = new MicrosoftConnectors(records, undefined, undefined, undefined, connectorWrites);
   const microsoftRoutes = microsoftConnectorRoutes(microsoftConnectors);
@@ -805,6 +804,8 @@ export async function startDaemon(deps: DaemonDeps) {
     save: homeAccess.inboxSaver(whatsappInboxFiles),
   }, connectorWrites, undefined, undefined, text => events.info(text)) : undefined;
   const whatsappRoutes = whatsappConnectors ? whatsappConnectorRoutes(whatsappConnectors) : async () => undefined;
+  /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
+  const connectorRouters: (((request: Request) => Promise<Response | undefined>) & { summary?: (house: string) => ConnectorSummary })[] = [googleRoutes, slackRoutes, microsoftRoutes, mailRoutes, whatsappRoutes];
   /** Every connector's connections, for what they all do alike (stop; forget a deleted bot). */
   const connectorServices = [googleConnectors, microsoftConnectors, mailConnectors, slackConnectors, whatsappConnectors];
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
@@ -1007,7 +1008,8 @@ export async function startDaemon(deps: DaemonDeps) {
       const states = await pets.status(placed);
       return placed.filter(p => p.house === house && (bots.includes(p.pet) || (profileOf(p).volumes === "parent" && bots.includes(profileOf(p).parent!))) && states.some(s => s.house === house && s.pet === p.pet && s.state === "running")).map(p => p.pet);
     },
-    prepareRestart: (house, pet, notice) => delivery.prepareRestart(house, pet, undefined, "restart", notice),
+    // A restart with notice supersedes a relaunch waiting for idle: it restarts the VM with the new launch anyway.
+    prepareRestart: (house, pet, notice) => { forgetRelaunch(house, pet); return delivery.prepareRestart(house, pet, undefined, "restart", notice); },
     choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal),
     notify: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
     log: text => events.info(text),
@@ -1040,7 +1042,89 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   pets.onLog({ info: (text) => events.info(text), error: (text) => events.error(text) });
   // A reload that restarts a bot says why: what in its launch changed (names only), or a new image or mounts.
-  pets.onRelaunch((house, pet, why) => events.info(`bot ${house}/${pet}: restarting to apply ${why.kind === "recreate" ? "a new image or mounts" : why.changed?.length ? `changed ${why.changed.join(", ")}` : "a changed launch configuration"}`));
+  pets.onRelaunch((house, pet, why) => events.info(`bot ${house}/${pet}: restarting to apply ${why.kind === "recreate" ? "a new image or mounts" : launchWords(why.changed)}`));
+  /**
+   * Bots a reload found with a changed launch it did not apply at once, and how each is being restarted:
+   * - `idle`: only their instructions changed (a feature toggled): relaunched by a reload the next time they are idle,
+   *   messages reaching them meanwhile as ever; held only from that moment until the reload has relaunched them;
+   * - `notice`: anything else (model, permission mode, effort, key) while they work, or `idle` past its deadline: the
+   *   restart with notice (save your work, then restart), at once.
+   * Restart now, a stop and a restart with notice of the bot's own supersede it. Shown as restarting meanwhile.
+   */
+  const relaunches = new Map<string, { how: "idle" | "notice"; release: () => void; held: boolean; cancelDeadline: () => void }>();
+  const relaunchClock = deps.relaunchClock ?? CLOCK;
+  const instructionsOnly = (changed: readonly string[] | undefined) => !!changed?.length && changed.every((name) => name === "HOUSEHOLD_INSTRUCTIONS");
+  pets.onRelaunchGate((house, pet) => {
+    const pending = relaunches.get(`${house}/${pet}`);
+    if (pending) return pending.how === "idle" && pending.held;
+    // Idle as delivery tells it: nothing typed to it unanswered, so no message is lost with the old session.
+    if (!delivery.idle(house, pet)) return false;
+    // And kept so: delivery is held from this moment until the reload is over (relaunched, or failed), so nothing is
+    // typed to the VM being stopped.
+    const name = `${house}/${pet}`;
+    gateHolds.get(name)?.();
+    gateHolds.set(name, delivery.atIdle(house, pet, () => {}).release);
+    return true;
+  });
+  /** Holds a reload's relaunches took (`onRelaunchGate`), let go at the reload's end. */
+  const gateHolds = new Map<string, () => void>();
+  const releaseGateHolds = () => {
+    for (const release of gateHolds.values()) release();
+    gateHolds.clear();
+  };
+  /** A pending relaunch of the bot, ended: its hold let go, its deadline off. */
+  const forgetRelaunch = (house: string, pet: string) => {
+    const pending = relaunches.get(`${house}/${pet}`);
+    if (!pending) return;
+    relaunches.delete(`${house}/${pet}`);
+    pending.cancelDeadline();
+    pending.release();
+  };
+  const restartWithNotice = (house: string, pet: string, changed: readonly string[] | undefined) => {
+    const name = `${house}/${pet}`;
+    const entry = { how: "notice" as const, release: () => {}, held: false, cancelDeadline: () => {} };
+    relaunches.set(name, entry);
+    events.info(`bot ${house}/${pet}: restarts now to apply ${launchWords(changed)}, saving its work first`);
+    void environment.restartEnvironment(house, pet, "notify")
+      .catch((error: Error) => events.error(`bot ${house}/${pet}: the restart to apply its new launch failed: ${error.message}`))
+      .finally(() => { if (relaunches.get(name) === entry) relaunches.delete(name); });
+  };
+  /** Restarts each bot `deferred` names as its change asks; forgets those no longer waiting (relaunched, or changed back). */
+  const awaitRelaunches = (deferred: readonly { house: string; pet: string; changed?: string[] }[]) => {
+    for (const { house, pet, changed } of deferred) {
+      const name = `${house}/${pet}`;
+      const pending = relaunches.get(name);
+      // A restart under way restarts it with its launch as it is then: nothing more to do.
+      if (pending?.how === "notice" || environment.isRestarting?.(house, pet)) continue;
+      // Anything but its instructions (a permission mode, a model) never waits: it supersedes a relaunch waiting for idle.
+      if (!instructionsOnly(changed)) { forgetRelaunch(house, pet); restartWithNotice(house, pet, changed); continue; }
+      if (pending) continue;
+      const entry = { how: "idle" as const, release: () => {}, held: false, cancelDeadline: () => {} };
+      relaunches.set(name, entry);
+      events.info(`bot ${house}/${pet}: restarts to apply ${launchWords(changed)} once it is idle`);
+      // Not relaunched in time (still busy, or held by a reload that never came through): with notice, at once.
+      entry.cancelDeadline = relaunchClock.after(RELAUNCH_DEADLINE_MS, () => {
+        if (relaunches.get(name) !== entry) return;
+        forgetRelaunch(house, pet);
+        restartWithNotice(house, pet, changed);
+      });
+      entry.release = delivery.atIdle(house, pet, () => {
+        if (relaunches.get(name) !== entry) return;
+        entry.held = true;
+        // A reload that fails (its own failure is logged) lets go of the bot: messages go on, the next reload tries again.
+        void applyConfig().catch(() => {
+          if (relaunches.get(name) !== entry) return;
+          forgetRelaunch(house, pet);
+          events.error(`bot ${house}/${pet}: not restarted to apply ${launchWords(changed)}, as the reload failed; messages reach it as before, and the next reload tries again`);
+        });
+      }).release;
+    }
+    for (const [name, entry] of relaunches) {
+      if (entry.how === "notice" || deferred.some(({ house, pet }) => `${house}/${pet}` === name)) continue;
+      const [house, pet] = name.split("/") as [string, string];
+      forgetRelaunch(house, pet);
+    }
+  };
   const lifecycleTitle = (house: string, pet: string) => petDisplay(appliedHousehold?.houses.find(item => item.name === house)?.pets.find(item => item.name === pet) ?? { name: pet });
   const announceStopped = async ({ house, pet }: { house: string; pet: string }) => {
     events.info(`bot ${house}/${pet} stopped`);
@@ -1450,8 +1534,9 @@ export async function startDaemon(deps: DaemonDeps) {
     for (const intent of carriedOut) if (roleOfIntent(intent) !== "bot") held.add(`${intent.house}/${intent.pet}`);
     return held;
   };
-  const reload = () =>
-    enqueue(async () => {
+  // Whatever a reload held for a relaunch is let go at its end, whether it relaunched or failed.
+  const reload = () => enqueue(() => reloadJob().finally(releaseGateHolds));
+  const reloadJob = async () => {
       // microsandbox's storage moved since the start (or had no baseline then): nothing of this reload runs, no deletion
       // and no VM step (each would run msb); the running VMs are left as they are until Household is restarted.
       const moved = pets.storageMoved();
@@ -1473,7 +1558,7 @@ export async function startDaemon(deps: DaemonDeps) {
         for (const key of ["cpus", "memoryMiB"] as const) {
           const excess = budget.reserved[key] + budget.helpers[key] - budget.total[key];
           const oldExcess = before ? before.reserved[key] + before.helpers[key] - before.total[key] : 0;
-          if (excess > Math.max(0, oldExcess) || excess > 0 && house.pets.some(p => p.enabled !== false && previous?.pets.some(old => old.name === p.name && old.enabled === false))) throw new HouseholdError(`Workspace '${house.name}' resource budget exceeded (${key}); close helpers or increase capacity before reloading.`);
+          if (excess > Math.max(0, oldExcess) || excess > 0 && house.pets.some(p => p.enabled !== false && previous?.pets.some(old => old.name === p.name && old.enabled === false))) throw new HouseholdError(`Workspace '${house.name}' resource budget exceeded (${key}); close sideworkers or scouts, or increase capacity, before reloading.`);
         }
       }
       const { household: allowed, clashes } = placeable(configured);
@@ -1639,7 +1724,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // Nothing is deleted here (that was `runDeletions`'): a VM this reload does not place is stopped and kept. One read
       // of the VMs, after the deletions, which reconcile goes by.
       const inventory = await pets.progress.run("reading VM inventory", () => pets.inventory());
-      const { started, stopped, failed } = await pets.reconcile({ wanted, inventory }, announceStopped);
+      const { started, stopped, failed, deferred } = await pets.reconcile({ wanted, inventory }, announceStopped);
       for (const pet of started) delivery.restarted(pet.house, pet.pet); // before anything reaches the new session
       for (const { house, pet } of stopped) {
         const why = notStarted.get(`${house}/${pet}`) ?? (configured.houses.some((each) => each.name === house && each.pets.some((item) => item.name === pet)) ? "held back (house doctor says why)" : undefined);
@@ -1655,10 +1740,12 @@ export async function startDaemon(deps: DaemonDeps) {
         if (pet.enabled === false) continue;
         if (!delivery.isSuspended(pet.house, pet.pet) || ready.some((start) => start.house === pet.house && start.pet === pet.pet && start.ready)) delivery.resume(pet.house, pet.pet);
       }
+      // Relaunched (or no longer to be): delivery goes on, into the new session once it is ready.
+      awaitRelaunches(deferred);
       houseInboxes.setHouses(houses);
       withdrawInboxEvents(houses);
       return warnings;
-    });
+  };
   /** A reload asked for (CLI, web UI): one that fails is logged. */
   const applyConfig = async (): Promise<string[]> => {
     try {
@@ -1684,6 +1771,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const current = placed.find((item) => item.house === house && item.pet === pet)!;
     const wanted = { ...current, environment: { setup, onStart } };
     try {
+      forgetRelaunch(house, pet); // Restart now, or the end of one with notice: the new launch goes with it
       await pets.restart(wanted, async () => {
         await delivery.suspend(house, pet);
       }, () => announceStopped({ house, pet }));
@@ -1694,11 +1782,12 @@ export async function startDaemon(deps: DaemonDeps) {
       logFailure(() => `bot ${house}/${pet} VM restart failed: ${loggable(error)}`);
       throw error;
     }
-  }, (house, pet, action, notice) => delivery.prepareRestart(house, pet, notice?.timeoutMs, action, notice?.text), async (house, pet) => {
+  }, (house, pet, action, notice) => { forgetRelaunch(house, pet); return delivery.prepareRestart(house, pet, notice?.timeoutMs, action, notice?.text); }, async (house, pet) => {
+    forgetRelaunch(house, pet); // stopped: it starts with its new launch
     await config.updatePet(house, pet, { enabled: false });
     await applyConfig();
     events.info(`bot ${house}/${pet}: disabled`);
-  }, memoryOwner, bindTo);
+  }, memoryOwner, bindTo, (house, pet) => delivery.endNotice(house, pet));
 
   /** The web UI, or why it is off: never a reason for the daemon (and the pets) not to run. */
   /** The web API as the CLI calls it over the control socket; set when the web routes are. */
@@ -1712,7 +1801,14 @@ export async function startDaemon(deps: DaemonDeps) {
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
         resourceAllocations: house => [...sideworkers.allocations(house), ...scouts.allocations(house), ...pets.resourceAllocations(house)],
-        connectorRoutes: async request => await googleRoutes(request) ?? await slackRoutes(request) ?? await microsoftRoutes(request) ?? await mailRoutes(request) ?? await whatsappRoutes(request),
+        connectorRoutes: async request => {
+          for (const route of connectorRouters) {
+            const answer = await route(request);
+            if (answer) return answer;
+          }
+          return undefined;
+        },
+        connectorSummaries: house => connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,
             screen:async(house,id)=>{const current=placed.find(p=>p.house===house&&p.pet===id);return current?pets.terminalSnapshot(current):undefined;}}}),
@@ -1730,7 +1826,7 @@ export async function startDaemon(deps: DaemonDeps) {
         // An agent lists its skills when its session starts: one made since is announced, so it is not missed.
         skillAdded: (house, pet, name) => {
           for (const each of placed.filter((item) => item.house === house && item.enabled !== false && (pet === undefined ? true : item.pet === pet))) {
-            const where = pet === undefined ? `the house's shared skill ${name}, at /opt/household/skills/${name}/SKILL.md` : roleOf(each) === "sideworker" ? `the project skill ${name} in your working directory` : `your personal skill ${name}, at ~/${PERSONAL_SKILLS}/${name}/SKILL.md`;
+            const where = pet === undefined ? `the workspace's shared skill ${name}, at /opt/household/skills/${name}/SKILL.md` : roleOf(each) === "sideworker" ? `the project skill ${name} in your working directory` : `your personal skill ${name}, at ~/${PERSONAL_SKILLS}/${name}/SKILL.md`;
             delivery.send(house, each.pet, { origin: "internal", text: `Household: your human added ${where}. Your list of skills may show it only from your next session: read its SKILL.md when it applies. This is a notice, not a task.` });
           }
         },
@@ -1743,7 +1839,8 @@ export async function startDaemon(deps: DaemonDeps) {
         apply: applyConfig,
         removal,
         applySecrets,
-        petStates: () => pets.status(placed),
+        // A bot waiting to restart between its turns, or saving its work before a restart, reads as restarting.
+        petStates: async () => (await pets.status(placed)).map((status) => (status.state === "running" && (relaunches.has(`${status.house}/${status.pet}`) || environment.isRestarting?.(status.house, status.pet)) ? { ...status, state: "restarting" } : status)),
         allowances: (key) => allowances.of(key),
         claudeSignins,
         // Whose each sign-in is: Claude's from Household's own files, ChatGPT's from its own auth.json.
@@ -2036,4 +2133,14 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     store.close();
   }
   process.exit(0);
+}
+
+/** How long a relaunch waits for its bot to be idle before it restarts it with notice. */
+const RELAUNCH_DEADLINE_MS = 10 * 60_000;
+
+/** What a relaunch applies, in the owner's words: the launch variables that changed named by what they are. */
+export function launchWords(changed: readonly string[] | undefined): string {
+  const words: Record<string, string> = { HOUSEHOLD_INSTRUCTIONS: "its instructions", HOUSEHOLD_MODEL: "its model", HOUSEHOLD_REASONING_EFFORT: "its reasoning effort", HOUSEHOLD_PERMISSION_MODE: "its permission mode" };
+  const named = [...new Set((changed ?? []).map((name) => words[name] ?? "its launch settings"))];
+  return named.length ? `changed ${named.join(", ")}` : "a changed launch configuration";
 }

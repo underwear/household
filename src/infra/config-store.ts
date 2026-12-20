@@ -650,8 +650,17 @@ export class ConfigStore {
    * Adds a channel at the end of the house's list (and changes the house's channels `also` names, in the same
    * edit); the config's rules check it (core/channels.ts).
    */
-  async addChannel(house: string, { kind, name, pets, default: first, ...own }: ChannelFields & { kind: string }, also: AlsoChannel[] = [], newOwner?: { platform: string; id: string }): Promise<Household> {
+  /** `newOwner`: an owner the channel comes with; `noOwner`: one it must not inherit (removed if there), in the same edit. */
+  async addChannel(house: string, { kind, name, pets, default: first, ...own }: ChannelFields & { kind: string }, also: AlsoChannel[] = [], newOwner?: { platform: string; id: string }, noOwner?: { platform: string; id: string }): Promise<Household> {
     return this.edit((doc, household) => {
+      if (noOwner) {
+        const gone = ownerOf(noOwner.platform, noOwner.id);
+        const path = ["houses", house, "people", "owners", gone.platform];
+        if (knownHouse(household, house).people.owners.some(other => sameOwner(other, gone))) {
+          ownerList(doc, path);
+          removeItems(doc, path, (item) => itemOwnerId(item) === gone.id);
+        }
+      }
       if (newOwner) {
         const owner = ownerOf(newOwner.platform, newOwner.id);
         if (!knownHouse(household, house).people.owners.some(other => sameOwner(other, owner))) {
@@ -677,14 +686,27 @@ export class ConfigStore {
   }
 
   /** Removes the house's channel of chat `chat`. Resolves to the household written and the channel removed. */
-  async removeChannel(house: string, chat: string): Promise<{ household: Household; removed: ChannelConfig }> {
+  /**
+   * Removes the house's channel of chat `chat`; `owner(removed)` names an owner that goes with it in the same edit (an
+   * HTTP endpoint's caller, whose trust was given with the endpoint). `ownerRemoved`: that owner was there and is gone.
+   */
+  async removeChannel(house: string, chat: string, owner?: (removed: ChannelConfig) => { platform: string; id: string } | undefined): Promise<{ household: Household; removed: ChannelConfig; ownerRemoved?: { platform: string; id: string } }> {
     let removed: ChannelConfig | undefined;
+    let ownerRemoved: { platform: string; id: string } | undefined;
     const household = await this.edit((doc, read) => {
       const index = channelIndex(read, house, chat);
       removed = knownHouse(read, house).channels[index];
       doc.deleteIn(["houses", house, "channels", index]);
+      const named = removed && owner?.(removed);
+      if (!named) return;
+      const gone = ownerOf(named.platform, named.id);
+      if (!knownHouse(read, house).people.owners.some((other) => sameOwner(other, gone))) return;
+      const path = ["houses", house, "people", "owners", gone.platform];
+      ownerList(doc, path);
+      removeItems(doc, path, (item) => itemOwnerId(item) === gone.id);
+      ownerRemoved = { platform: gone.platform, id: gone.id };
     });
-    return { household, removed: removed! };
+    return { household, removed: removed!, ...(ownerRemoved ? { ownerRemoved } : {}) };
   }
 
   /**
@@ -808,18 +830,21 @@ export class ConfigStore {
 
   /**
    * Runs one config migration and records it as the config's version, unless the config has had it: the document as
-   * it rewrites it must still be a valid config. Resolves to whether it ran.
+   * it rewrites it must still be a valid config. Resolves to whether it ran, and if so whether it changed anything
+   * but the version (a config written without a version by hand, say, already as the latest makes it).
    */
-  async applyMigration(migration: ConfigMigration): Promise<boolean> {
+  async applyMigration(migration: ConfigMigration): Promise<false | "changed" | "unchanged"> {
     if (!existsSync(this.path)) return false;
     return withFileLock(this.path, async () => {
       const { doc } = await this.read();
       if (configVersionOf(doc) >= migration.id) return false;
+      const before = doc.toString();
       migration.change(doc);
+      const changed = doc.toString() !== before;
       setConfigVersion(doc, migration.id);
       parseHousehold(doc.toJS(), this.path);
       await writeWhole(this.path, doc.toString());
-      return true;
+      return changed ? "changed" : "unchanged";
     });
   }
 
@@ -839,7 +864,7 @@ export class ConfigStore {
       for (const key of ["cpus", "memoryMiB"] as const) {
         const excess = budget.reserved[key] + budget.helpers[key] - budget.total[key];
         const oldExcess = was ? was.reserved[key] + was.helpers[key] - was.total[key] : 0;
-        if (excess > Math.max(0, oldExcess)) return `Workspace '${house.name}' has allocated ${budget.reserved[key] + budget.helpers[key]} ${key}; close helpers or increase the budget before changing reservations.`;
+        if (excess > Math.max(0, oldExcess)) return `Workspace '${house.name}' has allocated ${budget.reserved[key] + budget.helpers[key]} ${key}; close sideworkers or scouts, or increase the budget, before changing reservations.`;
       }
     }
     return undefined;

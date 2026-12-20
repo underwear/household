@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { HouseholdError } from "../../core/errors";
+import type { ApprovalPreview } from "../../core/approvals";
 
 /** A chat: a JID from chats.list, or a phone number in international format (digits, an optional +). */
 const chat = z.string().min(3).max(200).refine(v => /^\+?[\d\s()-]{6,24}$/.test(v) || /^[\w.:-]+@(s\.whatsapp\.net|g\.us|lid)$/.test(v), "a chat JID from chats.list or a phone number like +34600111222");
@@ -35,3 +36,17 @@ export function whatsappCatalog(writable: boolean) {
 }
 /** A phone number's digits, or undefined for a JID. */
 export const phoneDigits = (value: string) => value.includes("@") ? undefined : value.replace(/\D/g, "");
+
+/**
+ * A change's card, from what the owner reviews of it (`to` named with its number, the text, a file's description),
+ * showing every parameter it carries (`shown`): a send is a message to someone; a reaction is a change.
+ */
+export function whatsappApprovalPreview(operation: string, reviewed: unknown): ApprovalPreview | undefined {
+  const r = (reviewed ?? {}) as { to?: string; address?: string; text?: string; replyTo?: string; file?: string; caption?: string; emoji?: string; message?: string };
+  const address = r.address === undefined ? {} : { address: r.address };
+  if (!r.to) return undefined;
+  if (operation === "messages.send") return { kind: "message", what: "a WhatsApp message", to: r.to, ...address, text: r.text ?? "", facts: r.replyTo ? [{ label: "In reply to", value: r.replyTo, quote: true }] : [], shown: ["to", "address", "text", "replyTo"] };
+  if (operation === "files.send") return { kind: "message", what: "a file on WhatsApp", to: r.to, ...address, text: r.caption ?? "", facts: [{ label: "File", value: r.file ?? "?" }], shown: ["to", "address", "file", "caption"] };
+  if (operation === "messages.react") return { kind: "change", where: "WhatsApp", action: r.emoji === "(remove reaction)" ? "Remove your reaction" : "React to a message", facts: [...(r.emoji === "(remove reaction)" ? [] : [{ label: "Reaction", value: r.emoji ?? "" }]), { label: "In the chat with", value: r.to }, ...(r.address === undefined || r.address === r.to ? [] : [{ label: "Address", value: r.address }]), { label: "To the message", value: r.message ?? "", quote: true }], shown: ["to", "address", "emoji", "message"] };
+  return undefined;
+}

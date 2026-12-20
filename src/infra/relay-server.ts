@@ -86,7 +86,7 @@ export function startRelay(options: RelayOptions) {
       const source = (server.requestIP(request)?.address ?? "").replace(/^::ffff:/i, "");
       const { agentApi } = options.policy();
       const pet = options.identify({ source, header: (name) => request.headers.get(name) ?? undefined });
-      if (!pet) return deny(403, `${source} is not a known pet`);
+      if (!pet) return deny(403, `${source} is not a known bot`);
       const secret = options.secret();
       if (!agentApi || !secret) return deny(503, "the daemon is not ready");
 

@@ -23,7 +23,9 @@ import { FakeRuntime } from "./fake-runtime";
 const SIBLING = "household.work.sibling";
 const HOME = `${SIBLING}.home`;
 const NOW = new Date(2026, 10, 3, 22, 15, 7);
-const BAK = `.bak-${NOW.getTime()}`;
+const two = (n: number) => String(n).padStart(2, "0");
+/** What an import moves aside is named by when, readably and in UTC: `.bak-20261103T211507Z`. */
+const BAK = `.bak-${NOW.getUTCFullYear()}${two(NOW.getUTCMonth() + 1)}${two(NOW.getUTCDate())}T${two(NOW.getUTCHours())}${two(NOW.getUTCMinutes())}${two(NOW.getUTCSeconds())}Z`;
 const NEXT = "next: `house doctor`, then `house start`";
 const TOKEN = "4242:the-bot-token";
 const KEY = "sk-ant-oat01-the-key";
@@ -242,8 +244,8 @@ test("import refuses, even with --force, a pet that is running, paused or betwee
     // On its way up or down, or its agent in a state the runtime cannot read: it may still write its home.
     ["stopping", "mine", `bot work/sibling is stopping: stop it first (msb stop ${SIBLING})`],
     ["unknown", "mine", `bot work/sibling is unknown: stop it first (msb stop ${SIBLING})`],
-    ["exited", { "household.owner": "0123456789ab" }, `container ${SIBLING} is another Household's (instance 0123456789ab): its home is not this Household's to replace`],
-    ["exited", {}, `container ${SIBLING} is not Household's: its home is not this Household's to replace`],
+    ["exited", { "household.owner": "0123456789ab" }, `the VM ${SIBLING} is another Household's (instance 0123456789ab): its home is not this Household's to replace`],
+    ["exited", {}, `the VM ${SIBLING} is not Household's: its home is not this Household's to replace`],
   ];
   for (const [state, labels, message] of cases) {
     const { deps, runtime, paths, owner } = blank();
@@ -335,7 +337,7 @@ test("import takes the pets from the restored config: a volume no pet has is ign
   const extra = await altered(file, (dir) => writeFileSync(join(dir, "volumes", "household.work.ghost.home.tar"), "{}"));
   const { deps, runtime, lines } = blank();
   await importHousehold(deps, extra);
-  expect(lines).toContain("ignored: volumes/household.work.ghost.home.tar (no such pet in the backup's config)");
+  expect(lines).toContain("ignored: volumes/household.work.ghost.home.tar (no such bot in the backup's config)");
   expect([...runtime.volumes.keys()]).toEqual([HOME]);
 });
 

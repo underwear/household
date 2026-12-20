@@ -101,7 +101,7 @@ export async function exportHousehold(
       // Says that bots stay paused; what failed, the save and every resume, is kept as the cause.
       if (unresumed.length) throw new HouseholdError("could not resume every bot after skills export; check house status", { cause: new AggregateError(failure ? [failure.error, ...unresumed] : unresumed) });
       if (failure) throw failure.error;
-      log(`house ${house.name}: shared skills saved`);
+      log(`workspace ${house.name}: shared skills saved`);
     }
     signal?.throwIfAborted();
     if (sideworkerBackupStamp(paths.database) !== workerStamp) throw new HouseholdError("A sideworker started during export; close all sideworkers and retry the export.");
@@ -134,6 +134,6 @@ async function saveHome(runtime: BackupDeps["runtime"], house: string, pet: stri
   } finally {
     if (pause) await runtime.unpause(container); // also when the pause itself was cut short: it may have taken
   }
-  const how = pause ? "paused while saved" : state === "paused" ? "it was paused, left so" : "pet not running";
+  const how = pause ? "paused while saved" : state === "paused" ? "it was paused, left so" : "bot not running";
   log(`bot ${house}/${pet}: home ${volume} (${how})`);
 }

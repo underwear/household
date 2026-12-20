@@ -95,7 +95,7 @@ const AGENT_SUBJECT_WORD: { readonly [R in AgentRole]: string } = { bot: "bot", 
 
 /** A subject as the log and the gateway's refusals name it: `house 'work'`, `scout 'work'`, `household 'household-auth'`. */
 export function describeSubject(subject: Subject): string {
-  return subject.kind === "house" ? `house '${subject.name}'` : `${AGENT_SUBJECT_WORD[subject.role]} '${subject.house}'`;
+  return subject.kind === "house" ? `workspace '${subject.name}'` : `${AGENT_SUBJECT_WORD[subject.role]} '${subject.house}'`;
 }
 
 /** The house a subject's callers come from (a utility's: the name Household keeps for its own VMs). */
@@ -121,7 +121,7 @@ export function petPolicy(rule: SubjectRule, pet: string): NetworkPolicy {
  */
 export function decide(rules: SubjectRule[], pet: PetIdentity, target: Endpoint, now = Date.now()): Decision {
   const rule = ruleOf(rules, pet);
-  if (!rule) return { verdict: "deny", reason: "the caller's house has no network policy" };
+  if (!rule) return { verdict: "deny", reason: "the caller's workspace has no network policy" };
   const { subject, intercept } = rule;
   const policy = petPolicy(rule, pet.pet);
   const allowed = reachOf(policy, target, now);

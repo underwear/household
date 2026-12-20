@@ -413,6 +413,14 @@ export class PetPlane {
   private relaunching: (house: string, pet: string, why: Relaunch) => void = () => {};
   /** Hears why a running VM is restarted by a reload: its new image or mounts, or the names of what its launch changes. */
   onRelaunch(callback: (house: string, pet: string, why: Relaunch) => void) { this.relaunching = callback; }
+  private mayRelaunch: (house: string, pet: string, changed: readonly string[] | undefined) => boolean = () => true;
+  /**
+   * Whether a running bot whose launch changed may be relaunched by this reload (`changed`: the names of what changed,
+   * unknown when this run did not launch it). One that may not runs on as it is, its new launch not applied, and is
+   * listed `deferred` by the reconcile, for the daemon to restart it its own way (when idle, or with notice). A new
+   * image or mounts recreate a VM at once, as before.
+   */
+  onRelaunchGate(gate: (house: string, pet: string, changed: readonly string[] | undefined) => boolean) { this.mayRelaunch = gate; }
 
   /**
    * The VMs of this instance's pets as the runtime lists them now (and as the resources count them from now on): the
@@ -535,8 +543,9 @@ export class PetPlane {
     pets: PlacedPet[],
     inventory: readonly ContainerInfo[],
     onStopped: (pet: { house: string; pet: string }) => Promise<void>,
-  ): Promise<{ started: PlacedPet[]; stopped: { house: string; pet: string }[]; failed: { house: string; pet: string; what: "stop" | "place"; error: unknown }[] }> {
+  ): Promise<{ started: PlacedPet[]; stopped: { house: string; pet: string }[]; failed: { house: string; pet: string; what: "stop" | "place"; error: unknown }[]; deferred: { house: string; pet: string; changed?: string[] }[] }> {
     const existing = new Map(inventory.map((info) => [info.name, info]));
+    const deferred: { house: string; pet: string; changed?: string[] }[] = [];
     const wanted = new Set(pets.map(({ house, pet }) => petContainer(house, pet)));
     for (const name of wanted) {
       const present = existing.get(name) ?? await this.progress.run("checking VM ownership", () => this.runtime.container(name), pets.find(pet => petContainer(pet.house, pet.pet) === name));
@@ -595,6 +604,12 @@ export class PetPlane {
       const remount = !!current && !ALIVE.has(current.state) && (current.labels[LABEL.volumes] ?? "") !== (vm.spec.labels?.[LABEL.volumes] ?? "");
       const change = remount && current?.labels[LABEL.identity] === vm.identity ? "recreate" : petChange(current, vm);
       const before = this.launched.get(name);
+      const changed = before ? changedKeys(before, vm.spec.env ?? {}) : undefined;
+      if (change === "relaunch" && current && current.state !== "stopped" && !this.mayRelaunch(placed.house, placed.pet, changed)) {
+        // Not now: it runs on with its launch as it is (what it was launched with still recorded as such).
+        deferred.push({ house: placed.house, pet: placed.pet, ...(changed ? { changed } : {}) });
+        continue;
+      }
       this.launched.set(name, vm.spec.env ?? {});
       if (current && current.state !== "stopped" && (change === "recreate" || change === "relaunch")) {
         this.relaunching(placed.house, placed.pet, change === "recreate" ? { kind: "recreate" } : { kind: "relaunch", ...(before ? { changed: changedKeys(before, vm.spec.env ?? {}) } : {}) });
@@ -641,7 +656,7 @@ export class PetPlane {
       moved?.();
       started.push(placed);
     }
-    return { started, stopped, failed };
+    return { started, stopped, failed, deferred };
   }
 
   /**

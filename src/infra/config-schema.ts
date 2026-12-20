@@ -451,7 +451,7 @@ export function parseHousehold(raw: unknown, source: string): Household {
   const at = (path: PropertyKey[], message: string) => { problems.push({ path, message }); };
   for (const house of household.houses) {
     const budget = workspaceBudget(house);
-    if (budget.reserved.cpus > budget.total.cpus || budget.reserved.memoryMiB > budget.total.memoryMiB) at([], `workspace '${house.name}': pet reservations exceed the CPU/RAM budget`);
+    if (budget.reserved.cpus > budget.total.cpus || budget.reserved.memoryMiB > budget.total.memoryMiB) at([], `workspace '${house.name}': bot reservations exceed the CPU/RAM budget`);
     for (const volume of house.volumes ?? []) for (const bot of volume.bots) if (!house.pets.some(pet => pet.name === bot))
       at([], `volume '${house.name}/${volume.name}' is for unknown bot '${bot}'`);
     for (const volume of house.volumes ?? []) {
@@ -461,7 +461,7 @@ export function parseHousehold(raw: unknown, source: string): Household {
     for (const [index, capability] of (house.capabilities ?? []).entries()) for (const key of capability.keys) {
       const secret = (house.secrets ?? []).find(item => item.name === key.secret);
       if (!secret || !secret.onlyForCapabilities?.includes(capability.name))
-        at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' key '${key.secret}' must be a secret restricted to this capability and house`);
+        at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' key '${key.secret}' must be a secret restricted to this capability and workspace`);
     }
     for (const [index, capability] of (house.capabilities ?? []).entries()) if (capability.owner && !house.scouts?.some(scout => scout.name === capability.owner))
       at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' belongs to unknown scout blueprint '${capability.owner}'`);

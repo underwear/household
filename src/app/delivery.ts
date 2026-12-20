@@ -80,6 +80,10 @@ export class Delivery {
   private readonly boxes = new Map<string, Mailbox>();
   private readonly suspended = new Set<string>();
   private readonly restarting = new Map<string, (event: AgentEvent) => void>();
+  /** How each restart notice's wait (`prepareRestart`) ends at once, by bot. */
+  private readonly noticeEnds = new Map<string, () => void>();
+  /** Bots waiting to be relaunched once idle (`atIdle`), and whether their delivery is held for it now. */
+  private readonly idleWaiters = new Map<string, { waiter: { idle: () => void; held: boolean }; release: () => void }>();
 
   constructor(
     private readonly events: EventLog,
@@ -380,13 +384,69 @@ export class Delivery {
     this.suspended.clear();
   }
 
+  /** What the bot is doing as its events tell (idle, busy, dialog); undefined for one Household delivers nothing to. */
+  activity(house: string, pet: string): Activity | undefined {
+    return this.boxes.get(key(house, pet))?.inbox.activity;
+  }
+
+  /**
+   * Calls `idle` once the bot is idle (at once, when it is now; else when its events next say so), and from then holds
+   * what would be typed to it until `release`: a relaunch comes between turns, and nothing typed just before it is lost
+   * with the old session. Nothing is held while it works: messages reach a busy bot as ever. `release` also cancels a
+   * wait not reached; a restart with notice (`prepareRestart`) supersedes it.
+   */
+  atIdle(house: string, pet: string, idle: () => void): { release: () => void } {
+    const name = key(house, pet);
+    const waiter = { idle, held: false };
+    this.idleWaiters.get(name)?.release();
+    const release = () => {
+      if (this.idleWaiters.get(name)?.waiter !== waiter) return;
+      this.idleWaiters.delete(name);
+      if (waiter.held) void this.flush(house, pet);
+    };
+    this.idleWaiters.set(name, { waiter, release });
+    this.checkIdle(house, pet);
+    return { release };
+  }
+
+  /**
+   * Whether the bot is idle, so that its VM can be restarted losing nothing: idle as its events say, nothing being
+   * typed, nothing typed to it unanswered (a message typed just now has no event yet). One Household delivers nothing
+   * to: idle.
+   */
+  idle(house: string, pet: string): boolean {
+    const box = this.boxes.get(key(house, pet));
+    return !box || (box.inbox.activity === "idle" && !box.flushing && box.awaiting.length === 0 && box.typed.length === 0);
+  }
+
+  /** A waiter of `atIdle` whose bot is idle now: held, then told (synchronously, before anything else is typed). */
+  private checkIdle(house: string, pet: string): void {
+    const name = key(house, pet);
+    const entry = this.idleWaiters.get(name);
+    if (!entry || entry.waiter.held || this.restarting.has(name) || this.suspended.has(name) || !this.idle(house, pet)) return;
+    entry.waiter.held = true;
+    entry.waiter.idle();
+  }
+
+  /** Whether delivery to the bot is held for a relaunch between its turns (`atIdle`). */
+  private heldForRelaunch(name: string): boolean {
+    return this.idleWaiters.get(name)?.waiter.held === true;
+  }
+
+  /** Ends the bot's restart notice's wait now (Restart now or a stop supersede it); no wait: nothing. */
+  endNotice(house: string, pet: string): void {
+    this.noticeEnds.get(key(house, pet))?.();
+  }
+
   /** Hold ordinary delivery while the agent saves its work. The caller releases after VM restart.
    * The notice is ephemeral: it must never be replayed into the restarted VM. */
   async prepareRestart(house: string, pet: string, timeoutMs = 180_000, action: "restart" | "disable" = "restart", notice?: string): Promise<() => void> {
     const name = key(house, pet);
     const box = this.box(house, pet);
+    // A restart with notice supersedes a relaunch waiting for idle: its notice goes, and it restarts the VM anyway.
+    this.idleWaiters.get(name)?.release();
     if (this.restarting.has(name)) throw new Error("bot is already restarting");
-    const text = notice ?? `Household will ${action === "disable" ? "stop" : "restart"} your VM shortly. Save your work and any important context to Household memory now, then finish this turn. Do not start new work or post to Telegram. You have at most three minutes; files and installed packages will be preserved.`;
+    const text = notice ?? `Household will ${action === "disable" ? "stop" : "restart"} your VM shortly. Save your work and any important context to Household memory now, then finish this turn. Do not start new work or send messages. You have at most three minutes; files and installed packages will be preserved.`;
     let active = true;
     let accepted = false;
     let turn: string | undefined;
@@ -401,6 +461,9 @@ export class Delivery {
         (event.kind === "turn-failed" && (event.scope === "session" || event.turn === turn)))) finish();
     };
     this.restarting.set(name, observe);
+    // Restart now or a stop end the wait at once (`endNotice`): the restart goes on, or gives way, without it.
+    const end = () => { active = false; finish(); };
+    this.noticeEnds.set(name, end);
     const cancelDeadline = this.clock.after(timeoutMs, () => {
       active = false;
       this.events.info(`bot ${house}/${pet}: restart grace period expired`);
@@ -443,6 +506,7 @@ export class Delivery {
     await done;
     active = false;
     cancelDeadline();
+    if (this.noticeEnds.get(name) === end) this.noticeEnds.delete(name);
     return release;
   }
 
@@ -541,6 +605,11 @@ export class Delivery {
       this.store.cronEvent?.(messages.filter(m => m.origin === "cron").map(m => m.id), visible);
       this.report({ kind: "turn-started", house, pet, ...turn, messages });
     }
+    // A Household tool that failed in a scheduled task's turn (its reply, a file): the run's outcome says so.
+    if (visible.kind === "tool-finished" && visible.failed && visible.household) {
+      const running = box.awaiting.filter(message => message.origin === "cron" && box.cronTurns.has(message.id) && (visible.turn === undefined || box.cronTurns.get(message.id) === visible.turn));
+      if (running.length > 0) this.store.cronEvent?.(running.map(message => message.id), visible);
+    }
     if (visible.kind === "tool-started" || visible.kind === "tool-finished" || visible.kind === "tool-review") this.report({ kind: "progress", house, pet, event: visible });
     if (visible.kind === "notification" && visible.audience === "chat") this.report({ kind: "notification", house, pet, text: visible.text });
     if (event.kind === "session-started" && !event.continues) {
@@ -554,6 +623,8 @@ export class Delivery {
     if (event.kind === "session-started" && !event.continues) this.report({ kind: "turn-lost", house, pet, why: "session" });
     if (event.kind === "dialog-opened") this.report({ kind: "dialog", house, pet, dialog: event.dialog, ...(event.input ? { input: event.input } : {}), ...(onScreen ? { screen: true as const } : {}) });
     if (event.kind === "dialog-closed") this.report({ kind: "dialog", house, pet });
+    // Idle now: a relaunch waiting for it is held for before anything else is typed (`atIdle`).
+    this.checkIdle(house, pet);
     return opened;
   }
 
@@ -729,7 +800,7 @@ export class Delivery {
    */
   private async flush(house: string, pet: string): Promise<void> {
     const box = this.boxes.get(key(house, pet));
-    if (!box || box.flushing || this.suspended.has(key(house, pet)) || this.restarting.has(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
+    if (!box || box.flushing || this.suspended.has(key(house, pet)) || this.restarting.has(key(house, pet)) || this.heldForRelaunch(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
     const firstRef = this.deliveryPolicy?.(house, pet).firstRef;
     if (firstRef) box.inbox.prioritize(firstRef);
     box.flushing = true;
@@ -737,7 +808,7 @@ export class Delivery {
     const name = `bot ${house}/${pet}`;
     try {
       for (let next = box.inbox.next(this.timing.batchMax); next.messages.length > 0; next = box.inbox.next(this.timing.batchMax)) {
-        if (this.suspended.has(key(house, pet)) || this.restarting.has(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
+        if (this.suspended.has(key(house, pet)) || this.restarting.has(key(house, pet)) || this.heldForRelaunch(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
         if (next.messages[0]?.origin === "cron" && box.awaiting.some(message => message.origin === "cron")) return;
         if (next.messages[0]?.origin === "inbox" && box.awaiting.some(message => message.origin === "inbox")) { box.inbox.markInboxCatchup(); return; }
         // A fresh mailbox cannot know whether the surviving VM is still working. Probe before
@@ -779,7 +850,7 @@ export class Delivery {
           const sessionEpoch = box.sessionEpoch;
           const needsIdle = scheduled.length > 0 || messages.some(m => m.origin === "inbox");
           const active = () => this.boxes.get(key(house, pet)) === box && box.agent === agent && box.sessionEpoch === sessionEpoch &&
-            !this.suspended.has(key(house, pet)) && !this.restarting.has(key(house, pet)) && !this.deliveryPolicy?.(house, pet).blocked;
+            !this.suspended.has(key(house, pet)) && !this.restarting.has(key(house, pet)) && !this.heldForRelaunch(key(house, pet)) && !this.deliveryPolicy?.(house, pet).blocked;
           const canWait = () => active() && box.inbox.activity !== "dialog";
           result = await agent.send(this.execIn(house, pet), typed.text, () => canWait() && (!needsIdle || box.inbox.activity === "idle"), needsIdle ? {
             canWait,

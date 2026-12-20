@@ -189,6 +189,8 @@ export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, s
   const [note, setNote] = useState(keyView?.note ?? "");
   const [only, setOnly] = useState<string[]>(keyView?.houses ?? []);
   const [allowOverage, setAllowOverage] = useState(keyView?.allowOverage ?? false);
+  // Only a subscription has an allowance to go past; a new key's kind is known once it is added (its Edit has it).
+  const subscription = keyView?.kind === "subscription";
   // A kept value stays with its provider: another provider takes the value again (the server refuses it too).
   const moved = keyView !== undefined && provider !== keyView.provider && !value.trim() ? `${KEY_MOVED}.` : undefined;
   return (
@@ -212,11 +214,16 @@ export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, s
                 />
               </>
             )}
-            <TextField label="Note" hint="Only you see this." value={note} onChange={setNote} placeholder="Max subscription" maxLength={noteMax} />
+            <TextField label="Note" hint="Only you see this." value={note} onChange={setNote} placeholder={subscription ? "Max subscription" : "work account"} maxLength={noteMax} />
             {houses.length > 0 && <WorkspacesField houses={houses} checked={only} onChange={setOnly} />}
-            <CheckList label="Past its allowance" options={[{ value: "overage", label: "Go on in overage (billed apart from the subscription)" }]}
-              checked={allowOverage ? ["overage"] : []} onToggle={() => setAllowOverage((current) => !current)} />
-            <p className="hint">{allowOverage ? "Bots keep sending once a subscription window is used up; the provider bills that to credits." : "Off: once a subscription window is used up, the gateway refuses its bots' requests until it resets."}</p>
+            {/* An allowance is a subscription's: an API key is billed as it goes, with nothing to go past. */}
+            {subscription && (
+              <>
+                <CheckList label="Past its allowance" options={[{ value: "overage", label: "Go on in overage (billed apart from the subscription)" }]}
+                  checked={allowOverage ? ["overage"] : []} onToggle={() => setAllowOverage((current) => !current)} />
+                <p className="hint">{allowOverage ? "Bots keep sending once a subscription window is used up; the provider bills that to credits." : "Off: once a subscription window is used up, the gateway refuses its bots' requests until it resets."}</p>
+              </>
+            )}
           </>
         ),
       }}

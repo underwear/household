@@ -21,6 +21,8 @@ export interface PetEnvironment {
   disableEnvironment?(house: string, pet: string, mode?: "now" | "notify"): Promise<void>;
   /** `notice`: in notify mode, what the agent is told and how long it has (a scheduled restart's); the defaults otherwise. */
   restartEnvironment(house: string, pet: string, mode?: "now" | "notify", notice?: RestartNotice): Promise<EnvironmentView>;
+  /** A restart of the bot is under way (its harness saving its work first, or its VM restarting). */
+  isRestarting?(house: string, pet: string): boolean;
 }
 
 export function petEnvironment(config: ConfigStore, runtime: {
@@ -28,8 +30,15 @@ export function petEnvironment(config: ConfigStore, runtime: {
   runEnvironmentSetup(house: string, pet: string, setup?: string, phase?: EnvironmentPhase): Promise<EnvironmentSetupResult>;
 }, enqueue: <T>(job: () => Promise<T>) => Promise<T>, applied: (house: string, pet: string) => boolean, restart?: (house: string, pet: string, setup?: string, onStart?: string) => Promise<void>, prepareRestart?: (house: string, pet: string, action?: "restart" | "disable", notice?: RestartNotice) => Promise<() => void>, disable?: (house: string, pet: string) => Promise<void>, scriptOwner: (house: string, pet: string) => string = (_house, pet) => pet,
   /** The bot as a restart is asked (its incarnation, D-39): `valid` when the restart runs, after any notice's wait. */
-  bindTo: (house: string, pet: string) => { valid(): boolean } = () => ({ valid: () => true })): PetEnvironment {
+  bindTo: (house: string, pet: string) => { valid(): boolean } = () => ({ valid: () => true }),
+  /** Ends a restart notice's wait at once (`Delivery.endNotice`): Restart now or a stop supersede it. */
+  endNotice: (house: string, pet: string) => void = () => {}): PetEnvironment {
   const restarting = new Set<string>();
+  /**
+   * The restarts under way, by bot: in their notice's wait (`notice`: the harness saving its work) or restarting. One
+   * waiting on its notice gives way to Restart now (it restarts at once) or a stop (it does not restart: it stops).
+   */
+  const restarts = new Map<string, { phase: "notice" | "restart"; superseded?: "now" | "stop"; done: Promise<EnvironmentView> }>();
   const saved = async (house: string, pet: string) => {
     const found = findHouse(await config.load(), house)?.pets.find((item) => item.name === scriptOwner(house, pet));
     if (!found) throw new NotFoundError("bot is no longer configured");
@@ -52,33 +61,59 @@ export function petEnvironment(config: ConfigStore, runtime: {
     },
     async restartEnvironment(house, pet, mode = "now", notice) {
       const key = `${house}/${pet}`;
+      const running = restarts.get(key);
+      // Restart now while one waits on its notice: that one restarts at once, and this is it.
+      if (running && mode === "now" && running.phase === "notice") {
+        running.superseded = "now";
+        endNotice(house, pet);
+        return running.done;
+      }
       if (restarting.has(key)) throw new Error("bot is already restarting");
       restarting.add(key);
-      let release: (() => void) | undefined;
+      const entry: { phase: "notice" | "restart"; superseded?: "now" | "stop"; done: Promise<EnvironmentView> } = { phase: mode === "notify" ? "notice" : "restart", done: Promise.resolve(view(house, pet)) };
       const asked = bindTo(house, pet);
-      try {
-        await saved(house, pet);
-        if (!applied(house, pet)) throw new Error("bot is no longer applied");
-        if (!restart) throw new Error("VM restart is unavailable");
-        if (mode === "notify") {
-          if (!prepareRestart) throw new Error("restart notification is unavailable");
-          // Agent tools may need the lifecycle queue while saving; never hold it during the grace period.
-          release = await prepareRestart(house, pet, "restart", notice);
-        }
-        return await enqueue(async () => {
-          const setup = await saved(house, pet);
+      const run = async (): Promise<EnvironmentView> => {
+        let release: (() => void) | undefined;
+        try {
+          await saved(house, pet);
           if (!applied(house, pet)) throw new Error("bot is no longer applied");
-          if (!asked.valid()) throw replaced();
-          await restart(house, pet, setup?.setup, setup?.onStart);
-          return view(house, pet, setup);
-        });
-      } finally {
-        release?.();
-        restarting.delete(key);
-      }
+          if (!restart) throw new Error("VM restart is unavailable");
+          // Restart now or a stop asked before the notice's wait began (while the config was read): no wait at all.
+          if (mode === "notify" && entry.superseded === undefined) {
+            if (!prepareRestart) throw new Error("restart notification is unavailable");
+            // Agent tools may need the lifecycle queue while saving; never hold it during the grace period.
+            release = await prepareRestart(house, pet, "restart", notice);
+          }
+          entry.phase = "restart";
+          // A stop asked meanwhile: it stops the bot instead; nothing restarts.
+          if (entry.superseded === "stop") return view(house, pet, await saved(house, pet));
+          return await enqueue(async () => {
+            const setup = await saved(house, pet);
+            if (!applied(house, pet)) throw new Error("bot is no longer applied");
+            if (!asked.valid()) throw replaced();
+            await restart(house, pet, setup?.setup, setup?.onStart);
+            return view(house, pet, setup);
+          });
+        } finally {
+          release?.();
+          restarting.delete(key);
+          if (restarts.get(key) === entry) restarts.delete(key);
+        }
+      };
+      restarts.set(key, entry);
+      entry.done = run();
+      return entry.done;
     },
+    isRestarting: (house, pet) => restarts.has(`${house}/${pet}`),
     async disableEnvironment(house, pet, mode = "now") {
       const key = `${house}/${pet}`;
+      const running = restarts.get(key);
+      // A stop while a restart waits on its notice: that restart gives way (it does not restart), and this stops.
+      if (running?.phase === "notice") {
+        running.superseded = "stop";
+        endNotice(house, pet);
+        await running.done.catch(() => undefined);
+      }
       if (restarting.has(key)) throw new Error("bot is already stopping or restarting");
       restarting.add(key);
       let release: (() => void) | undefined;

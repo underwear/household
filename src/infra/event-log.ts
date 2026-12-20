@@ -64,7 +64,7 @@ export function formatEvent(event: HouseholdEvent): string {
 
 function describe(event: HouseholdEvent): string {
   if (event.type === "daemon") return `${event.level === "error" ? "ERROR " : ""}${event.message}`;
-  if (event.type === "agent") return `PET   ${event.house}/${event.pet} ${describeAgent(event.event)}`;
+  if (event.type === "agent") return `BOT   ${event.house}/${event.pet} ${describeAgent(event.event)}`;
   const who = event.subject ? describeSubject(event.subject) : "unknown";
   const why = event.reason ? ` (${event.reason})` : "";
   if (event.kind === "request") {

@@ -62,7 +62,7 @@ export function networkCard(text: string, endpoint: string, scout = false, lan =
     view: (state) => {
       // A scout's grant lasts for its run: no "forever" (its network is its capabilities').
       if (state.step === "initial") return { choices: scout ? [NETWORK_CHOICES[0]!, NETWORK_CHOICES[2]!] : NETWORK_CHOICES, text };
-      if (state.step === "confirming") return { choices: CONFIRM_CHOICES, text: cardText({ title: `Allow ${html(endpoint)} for good?`, note: lan ? "Every pet in the house can reach this address on your local network until you remove it from the allowlist." : "Every pet in the house can reach it until you remove it from the allowlist." }) };
+      if (state.step === "confirming") return { choices: CONFIRM_CHOICES, text: cardText({ title: `Allow ${html(endpoint)} for good?`, note: lan ? "Every bot in the workspace can reach this address on your local network until you remove it from the allowlist." : "Every bot in the workspace can reach it until you remove it from the allowlist." }) };
       return { outcome: DECIDED[state.decision] };
     },
     press: (state, index) => {

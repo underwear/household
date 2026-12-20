@@ -1,9 +1,10 @@
 import { z } from "zod";
-import { connectorAccessSchema } from "../core/connector-write-policy";
+import { connectorAccessSchema, connectorWritePolicy } from "../core/connector-write-policy";
 import { HouseholdError } from "../core/errors";
 import type { SlackConnectors } from "./slack-connectors";
 import { cookieValue, sessionCookieName } from "./web-auth";
 import { tabled, type RouteEntry } from "./route-table";
+import type { ConnectorSummary } from "../core/connectors";
 
 /** A request's JSON body; malformed JSON is the caller's mistake (a 400), not a server error. */
 async function body(request: Request): Promise<unknown> {
@@ -22,7 +23,12 @@ export const SLACK_CONNECTOR_ROUTES: readonly RouteEntry[] = [
 ];
 
 export function slackConnectorRoutes(connectors: SlackConnectors) {
-  return tabled(SLACK_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
+  const summary = (house: string): ConnectorSummary => {
+    const view = connectors.list(house);
+    return { kind: "slack", label: "Slack", ready: view.oauthReady, connect: "admin",
+      accounts: view.connections.map((c) => ({ id: c.id, account: `${c.user} in ${c.team}`, bots: c.pets, access: connectorWritePolicy(c.writePolicy, !!c.allowWrite), needsReconnect: c.needsReconnect })) };
+  };
+  return Object.assign(tabled(SLACK_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url);
     const binding = cookieValue(request.headers.get("cookie"), sessionCookieName(url.port)) ?? "control-socket";
     const match = /^\/api\/houses\/([^/]+)\/connectors\/slack(?:\/(connect|authorize|complete|[^/]+))?$/.exec(url.pathname);
@@ -49,5 +55,5 @@ export function slackConnectorRoutes(connectors: SlackConnectors) {
     }
     if (action && !["connect", "authorize", "complete"].includes(action) && request.method === "DELETE") { connectors.disconnect(house, decodeURIComponent(action)); return Response.json({ ok: true }); }
     return new Response(null, { status: 405 });
-  });
+  }), { summary });
 }

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { makeEventBuffer, proto } from "baileys";
-import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval, type ConnectorWriteView } from "../../src/app/connector-writes";
+import { ConnectorWrites, connectorWriteCard, connectorWriteResult, type ConnectorWriteApproval, type ConnectorWriteView } from "../../src/app/connector-writes";
 import { WhatsAppConnectors } from "../../src/app/whatsapp-connectors";
 import { whatsappConnectorTools } from "../../src/app/whatsapp-connector-tools";
 import { whatsappConnectorRoutes } from "../../src/app/whatsapp-connector-routes";
@@ -204,12 +204,16 @@ test("read only refuses sends; Ask me first shows who it goes to and sends only 
   const result = await s.service.request(caller, id, "messages.send", { to: "34611222333@s.whatsapp.net", text: "Куплю", replyTo: "m1" }, undefined, "r1");
   expect(result).toMatchObject({ data: { sent: true, id: "sent-1" } });
   expect(client.sent).toEqual([{ chat: "34611222333@s.whatsapp.net", text: "Куплю", quoted: "m1" }]);
-  expect(cards[0]!.params).toEqual({ to: "Мама (+34611222333)", text: "Куплю", replyTo: "Купи молоко" });
+  expect(cards[0]!.params).toEqual({ to: "Мама", address: "+34611222333", text: "Куплю", replyTo: "Купи молоко" });
   await expect(s.service.request(caller, id, "messages.send", { to: "34611222333@s.whatsapp.net", text: "x", replyTo: "nope" }, undefined, "r0")).rejects.toThrow("Nothing was sent");
   expect(cards).toHaveLength(1);
-  const card = connectorWriteCard(cards[0]!);
-  expect(card.text).toContain("Approve WhatsApp change");
-  expect(card.text).toContain("Send a text message as the owner");
+  // A message: asked as a send to the person, by name and number, the text as the message, Send / Don't send.
+  const card = connectorWriteCard(cards[0]!, Date.parse(cards[0]!.expiresAt) - 600_000);
+  expect(card.text).toBe("<b>Send a WhatsApp message to Мама?</b>\n\n<blockquote>Куплю</blockquote>\n\nTo: Мама\nAddress: +34611222333\nIn reply to:\n<blockquote>Купи молоко</blockquote>\nFrom: Igor\n\n<i>Expires in 10 min</i>");
+  expect(card.view("pending")).toMatchObject({ choices: [["Send"], ["Don't send"]] });
+  expect(card.view("approved")).toMatchObject({ outcome: "Sending…", text: expect.not.stringContaining("Expires") });
+  expect(card.view("denied")).toMatchObject({ outcome: "Not sent" });
+  expect(connectorWriteResult({ ...cards[0]!, state: "succeeded" }, new Date("2026-12-20T08:41:00Z"), "Europe/Madrid")).toEqual({ text: expect.stringMatching(/\nFrom: Igor\n\nSent ✓ 09:41$/), line: "Sent ✓ 09:41" });
   answer = "denied";
   await expect(s.service.request(caller, id, "messages.react", { chat: "34611222333@s.whatsapp.net", messageId: "m1", emoji: "👍" }, undefined, "r2")).rejects.toThrow("denied");
   expect(client.sent).toHaveLength(1);
@@ -219,7 +223,7 @@ test("read only refuses sends; Ask me first shows who it goes to and sends only 
   s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "approval" });
   answer = "approved";
   await s.service.request(caller, id, "files.send", { to: "123-456@g.us", path: "outbox/photo.jpg" }, undefined, "f1");
-  expect(cards.at(-1)!.params).toEqual({ to: "group 123-456@g.us", file: expect.stringMatching(/^photo\.jpg \(image\/jpeg, 1 bytes, sha256 [0-9a-f]{16}…\)$/) });
+  expect(cards.at(-1)!.params).toEqual({ to: "group 123-456@g.us", address: "group 123-456@g.us", file: expect.stringMatching(/^photo\.jpg \(image\/jpeg, 1 bytes, sha256 [0-9a-f]{16}…\)$/) });
   s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "auto" });
   expect(client.sent.slice(-2)).toEqual([{ chat: "34699000111@s.whatsapp.net", file: "plan.pdf:application/pdf" }, { chat: "123-456@g.us", file: "photo.jpg:image/jpeg" }]);
   await expect(s.service.request(caller, id, "messages.send", { to: "+0123456", text: "x" })).rejects.toThrow("not on WhatsApp");

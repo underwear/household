@@ -45,7 +45,9 @@ export function outboxTool(files: Pick<PetOutboxFiles, "read">, chat: Pick<Chat,
         log.info(`bot ${house}/${pet}: sent ${kind} (${bytes.length} bytes), message ${sent.id} in ${sent.channel}`);
         return JSON.stringify(sent);
       } catch (error) {
-        log.error(`bot ${house}/${pet}: outgoing ${kind} failed`);
+        // Why, as the bot is told it: a HouseholdError's words (written for the bot, so free of secrets); any other
+        // error is logged with its details under the ref the bot gets (the tool's failure log), never here.
+        log.error(`bot ${house}/${pet}: outgoing ${kind} failed: ${error instanceof HouseholdError ? error.message : "an internal error (its details are logged under the ref the bot was given)"}`);
         throw error;
       }
     },

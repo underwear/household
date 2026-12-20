@@ -50,6 +50,21 @@ export interface CronRun {
   result: string | null;
   error: string | null;
 }
+/**
+ * A run's outcome as people read it, and its tone (the design's state colours). A task runs in the bot's own session,
+ * posted nowhere: a finished one is done, not "replied"; one in which a Household tool failed (a reply or a file that
+ * reached nobody, say) says so, with what failed in its `error`.
+ */
+export function runOutcome(run: Pick<CronRun, "status" | "error">): { label: string; tone: "busy" | "idle" | "danger" } {
+  switch (run.status) {
+    case "received": return { label: "Queued", tone: "busy" };
+    case "dispatching": return { label: "Sending", tone: "busy" };
+    case "delivered": return { label: "Running", tone: "busy" };
+    case "answered": return run.error ? { label: "Done, a step failed", tone: "danger" } : { label: "Done", tone: "idle" };
+    case "failed": return { label: "Failed", tone: "danger" };
+  }
+}
+
 export interface CronEvent {
   id: number;
   job: string;

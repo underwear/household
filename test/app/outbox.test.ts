@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { outboxTool } from "../../src/app/outbox";
+import { HouseholdError } from "../../src/core/errors";
 import { HomeLocks } from "../../src/app/home-locks";
 import { HomeAccess } from "../../src/app/homes";
 import type { HomeVolume } from "../../src/core/names";
@@ -50,4 +51,17 @@ test("send_file reads the home of the bot as its request came in: deleted (and a
   await expect(tool.call({ ...caller, incarnation: "first" }, { path: "report.pdf" })).rejects.toThrow("deleted");
   expect([reads, sends]).toEqual([[], 0]);
   current = "first";
+});
+
+test("a failed send says why in the owner's log: the bot's own words for an authored refusal, never another error's text", async () => {
+  const lines: string[] = [];
+  const said = { info() {}, error(text: string) { lines.push(text); } };
+  const refusing = outboxTool({ async read() { throw new HouseholdError("no file report.pdf in your outbox"); } }, { async sendAttachment() { return { id: "m1", channel: "c1" }; } }, said, undefined, byName);
+  await expect(refusing.call(caller, { path: "report.pdf" })).rejects.toThrow("no file report.pdf");
+  const broken = outboxTool({ async read() { return new Uint8Array([1]); } }, { async sendAttachment() { throw new Error("socket at /Users/owner/private hung up"); } }, said, undefined, byName);
+  await expect(broken.call(caller, { path: "report.pdf", kind: "photo" })).rejects.toThrow("hung up");
+  expect(lines).toEqual([
+    "bot home/worker: outgoing document failed: no file report.pdf in your outbox",
+    "bot home/worker: outgoing photo failed: an internal error (its details are logged under the ref the bot was given)",
+  ]);
 });

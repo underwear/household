@@ -72,6 +72,6 @@ export const CAPABILITY_TEMPLATES: (Omit<CapabilityDefinition, "keys"> & { label
 /** The scout a house gets when it turns scouts on: the three open tools, called freely by its pets. */
 export const GENERAL_SCOUT = {
   name: "general", title: "General", emoji: "🧭", instructions: "",
-  description: "General-purpose helper on the open internet: browse and buy on sites without an API, download media, inspect repositories, research. No keys of its own.",
+  description: "General-purpose assistant on the open internet: browse and buy on sites without an API, download media, inspect repositories, research. No keys of its own.",
   capabilities: ["browser", "media", "dev"],
 };

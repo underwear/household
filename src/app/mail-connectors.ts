@@ -8,7 +8,7 @@ import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { mailDriver, mailErrorText, MailTransportError, type MailDriver } from "../infra/mail/client";
-import { mailCatalog, mailOperation } from "../infra/mail/operations";
+import { mailCatalog, mailOperation, mailApprovalPreview } from "../infra/mail/operations";
 import { TokenBucket } from "./token-bucket";
 
 const KEY = "house.connectors.mail.v1", SENDS = "house.connectors.mail.sends.v1", USED = "house.connectors.mail.used.v1.";
@@ -24,6 +24,8 @@ export interface MailFiles {
 export interface MailApproval {
   /** Shows the immutable message to the owner and returns a decision; no mail transport here. */
   ask(caller: PetIdentity, send: MailSendView, signal: AbortSignal): Promise<"approved" | "denied" | undefined>;
+  /** A send the owner was asked about is over, whichever way (`approved`: after their approval): its card says so. */
+  settled?(caller: PetIdentity, send: MailSendView, approved: boolean): void;
 }
 const terminal = (s: Send) => !["preparing", "pending", "sending"].includes(s.state);
 
@@ -232,7 +234,7 @@ export class MailConnectors {
     if (manage && (mailWritePolicy(c) === "approval" || (clientRequestId !== undefined && this.writes))) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
       const review = { ...params, ...(operation === "messages.trash" ? { destination: c.trashFolder } : {}), ...(operation === "drafts.save" ? { mailbox: c.draftsFolder } : {}) };
-      return this.writes.run({ caller, provider: "mail", connection: id, account: c.email, operation, requireApproval: mailWritePolicy(c) === "approval", params, review, clientRequestId, signal: combined, validate: () => { this.allowed(caller, id, true); }, execute });
+      return this.writes.run({ caller, provider: "mail", connection: id, account: c.email, operation, requireApproval: mailWritePolicy(c) === "approval", params, review, label: "the mailbox", preview: (reviewed) => mailApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => { this.allowed(caller, id, true); }, execute });
     }
     return execute(combined);
   }
@@ -294,6 +296,9 @@ export class MailConnectors {
   private async submit(caller: PetIdentity, c: Connection, id: string, params: MailSendInput, signal: AbortSignal): Promise<MailSendView> {
     const cancelled = () => { if (["preparing", "pending"].includes(this.send(id).state)) this.cancel(id, "The originating call was cancelled."); };
     signal.addEventListener("abort", cancelled, { once: true });
+    /** Whether the owner was asked (then the card says how the send ended, every way), and whether they approved. */
+    let asked = false, approved = false;
+    const settled = () => { if (asked) try { this.approval?.settled?.(caller, this.sendView(this.send(id)), approved); } catch { /* the send's record is what counts */ } };
     try {
       signal.throwIfAborted();
       const attachments = [], summaries = [];
@@ -313,6 +318,7 @@ export class MailConnectors {
       s = this.send(id); if (s.state === "cancelled") return this.sendView(s);
       s.raw = composed.raw; s.attachments = summaries;
       if (mailWritePolicy(c) === "approval") {
+        asked = true;
         s.state = "pending"; this.putSend(s);
         const controller = new AbortController();
         let settle!: (decision: "approved" | "denied" | "cancelled") => void;
@@ -330,8 +336,10 @@ export class MailConnectors {
         s = this.send(id);
         if (answer !== "approved" || s.state === "cancelled") {
           if (s.state !== "cancelled") { s.state = answer === "denied" ? "denied" : "cancelled"; delete s.raw; this.putSend(s); }
+          settled();
           return this.sendView(s);
         }
+        approved = true;
       } else this.putSend(s);
       signal.throwIfAborted();
       const current = this.allowed(caller, c.id);
@@ -347,7 +355,7 @@ export class MailConnectors {
       if (result.delivery !== "sent") {
         s.state = result.delivery === "not-sent" ? "failed" : "unknown";
         s.detail = s.state === "unknown" ? "SMTP may have accepted the message. Do not automatically resend; inspect Sent and confirm delivery first." : mailErrorText(result.error);
-        delete s.raw; this.putSend(s); return this.sendView(s);
+        delete s.raw; this.putSend(s); settled(); return this.sendView(s);
       }
       // Commit SMTP acceptance before any separate Sent APPEND. Never retry SMTP for a copy failure.
       const raw = s.raw;
@@ -358,10 +366,12 @@ export class MailConnectors {
           await this.driver(current, "append", { mailbox: current.sentFolder, raw }, signal);
         } catch { s.state = "sent-copy-failed"; s.detail = "SMTP accepted this message, but its Sent copy could not be confirmed. Do not send it again."; this.putSend(s); }
       }
+      settled();
       return this.sendView(s);
     } catch (error) {
       const s = this.send(id);
       if (!terminal(s)) { s.state = signal.aborted ? "cancelled" : "failed"; s.detail = error instanceof MailTransportError || error instanceof HouseholdError ? error.message : "Could not prepare the outgoing message. Nothing was submitted."; delete s.raw; this.putSend(s); }
+      settled(); // a connection changed after approval, a send cancelled: its card says so too
       return this.sendView(s);
     } finally { signal.removeEventListener("abort", cancelled); this.waiting.get(id)?.controller.abort(); this.waiting.delete(id); }
   }

@@ -20,7 +20,11 @@ const mailErrors: Record<string, string> = {
   starttls: "The mail server did not accept STARTTLS. Check its connection mode and port. No credentials were sent.",
   authentication: "Mail login was rejected. Check the username and app password. For Proton Bridge, use the password shown in Bridge, not your Proton account password.",
   tls: "Mail TLS negotiation failed. Check that connection security (TLS or STARTTLS) matches the server port.",
-  connection: "Could not connect to the mail server. Check host and port. For Proton Bridge, keep Bridge running on the same computer as Household.",
+  connection: "The connection to the mail server failed. Check the server address and port.",
+  "host-not-found": "The mail server's name could not be found. Check the server address.",
+  refused: "The mail server refused the connection. Check the port, and that the server takes mail clients on it.",
+  "refused-local": "Nothing on this computer answers at that port. Check the port, and that the mail bridge (Proton Mail Bridge, for example) is running.",
+  unreachable: "The mail server cannot be reached from this computer. Check the network and the server address.",
   timeout: "The mail server timed out. Check host, port and connection security (TLS or STARTTLS).",
 };
 
@@ -117,7 +121,7 @@ const pollLegacy = async (source: Exclude<PollSource, { kind: "rss" | "health" |
       const result = await runCommand(["python3", "-c", mailHelper], { stdin: JSON.stringify({ source, cursor, initial }), timeoutMs: 60_000, signal });
       if (!result.ok) {
         let code = "mail";
-        try { code = z.object({ error: z.enum(["mail", "certificate", "certificate-config", "starttls", "authentication", "tls", "connection", "timeout"]) }).parse(JSON.parse(result.stdout)).error; } catch {}
+        try { code = z.object({ error: z.enum(["mail", "certificate", "certificate-config", "starttls", "authentication", "tls", "connection", "host-not-found", "refused", "refused-local", "unreachable", "timeout"]) }).parse(JSON.parse(result.stdout)).error; } catch {}
         throw new InboxPollError(mailErrors[code]!);
       }
       return pollResultSchema.parse(JSON.parse(result.stdout));

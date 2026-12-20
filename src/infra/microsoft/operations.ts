@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { HouseholdError } from "../../core/errors";
+import type { ApprovalFact, ApprovalPreview } from "../../core/approvals";
 
 const id = z.string().min(1).max(2048).refine(v => v !== "." && v !== ".." && !/[\/\\\x00-\x1f]/.test(v), "invalid Microsoft resource id");
 const text = z.string().max(2000);
@@ -90,4 +91,29 @@ export function microsoftPage(data: any, url: URL) {
     return { ...rest, nextPageToken: token };
   }
   return data;
+}
+
+/** A change's card: To Do's lists, tasks and checklists, every value it carries shown (`shown`), the task's text quoted. */
+export function microsoftApprovalPreview(operation: string, reviewed: unknown): ApprovalPreview | undefined {
+  const r = (reviewed ?? {}) as Record<string, unknown>;
+  const said = (value: unknown) => (typeof value === "string" ? value : value === undefined ? "" : JSON.stringify(value));
+  const fact = (label: string, value: unknown, quote = false): ApprovalFact[] => (value === undefined ? [] : [{ label, value: value === null || value === "" ? "cleared" : said(value), quote: quote && value !== null && value !== "" }]);
+  /** A task's fields (a new one's, or a change's), each by its name; its body quoted. */
+  const taskFacts = (task: Record<string, unknown>): ApprovalFact[] => Object.entries(task).flatMap(([key, value]): ApprovalFact[] => {
+    if (key === "body") {
+      const body = (value ?? {}) as { content?: unknown; contentType?: unknown };
+      return said(body.content) ? [{ label: `Notes (${said(body.contentType) || "text"})`, value: said(body.content), quote: true }] : [{ label: "Notes", value: "cleared" }];
+    }
+    return fact({ title: "Title", status: "Status", importance: "Importance", dueDateTime: "Due", startDateTime: "Starts", completedDateTime: "Completed", isReminderOn: "Reminder", reminderDateTime: "Reminder at", recurrence: "Repeats", displayName: "Name", isChecked: "Checked" }[key] ?? key, value, typeof value === "object" && value !== null);
+  });
+  const ids = (...keys: string[]): ApprovalFact[] => keys.flatMap((key) => fact({ listId: "List", taskId: "Task", checklistItemId: "Checklist item", ifMatch: "Only if unchanged since" }[key] ?? key, r[key]));
+  const { listId: _l, taskId: _t, checklistItemId: _c, ifMatch: _v, changes, ...fields } = r;
+  const changed = (changes ?? {}) as Record<string, unknown>;
+  const action = {
+    "todo.lists.create": "Create a list", "todo.lists.update": "Rename a list", "todo.lists.delete": "Delete a list and its tasks",
+    "todo.tasks.create": "Create a task", "todo.tasks.update": "Change a task (only what is listed)", "todo.tasks.delete": "Delete a task",
+    "todo.checklistItems.create": "Add a checklist item", "todo.checklistItems.update": "Change a checklist item", "todo.checklistItems.delete": "Delete a checklist item",
+  }[operation];
+  if (action === undefined) return undefined;
+  return { kind: "change", where: "Microsoft To Do", action, facts: [...ids("listId", "taskId", "checklistItemId"), ...taskFacts(fields), ...taskFacts(changed), ...ids("ifMatch")], shown: Object.keys(r) };
 }

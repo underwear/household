@@ -155,7 +155,7 @@ export class HouseInboxes {
     catch (error) { throw new HouseholdError(redact(inbox, { id: "error", title: "", text: error instanceof InboxPollError ? error.message : "Connection failed. Check the endpoint, TLS, credentials and expected source format." }).text); }
     // What the source said goes through the same redactor as anything it says when polled.
     const title = result.items[0] ? redact(inbox, result.items[0]).title : "Endpoint checked";
-    return { count: result.items.length, message: inbox.source.kind === "health" ? `${title}. No events delivered; monitoring state unchanged.` : "Connection works. No events posted, no pet notified, and no polling cursor changed." };
+    return { count: result.items.length, message: inbox.source.kind === "health" ? `${title}. No events delivered; monitoring state unchanged.` : "Connection works. No events posted, no bot notified, and no polling cursor changed." };
   }
   start() {
     if (this.timer) return;
@@ -232,7 +232,7 @@ export class HouseInboxes {
     } catch (error) {
       // Do not persist provider/transport exceptions (they can include credentials).
       if (!controller.signal.aborted) {
-        state.error = redact(inbox, { id: "error", title: "", text: error instanceof InboxPollError ? error.message : "Check or delivery failed. Verify credentials, source format, channel and pet placement; pending events will retry." }).text;
+        state.error = redact(inbox, { id: "error", title: "", text: error instanceof InboxPollError ? error.message : "Check or delivery failed. Verify credentials, source format, channel and bot placement; pending events will retry." }).text;
         state.problemSince ??= new Date(this.now()).toISOString();
         state.failures += 1;
         if (state.failures >= 3 && !state.incident) {
@@ -267,7 +267,7 @@ export class HouseInboxes {
       // By the inbox's name, never its address.
       title: status === "failed" ? `«${inbox.title}» needs attention` : `«${inbox.title}» recovered`,
       text: status === "failed"
-        ? `${state.failures} consecutive checks failed. New data may be delayed. ${state.error} Automatic retries continue; review this inbox in House → Inboxes.`
+        ? `${state.failures} consecutive checks failed. New data may be delayed. ${state.error} Automatic retries continue; review this inbox in the workspace's Inboxes.`
         : "Checks and event delivery are working again. Polling has resumed normally.",
       occurredAt: at,
       metadata: { kind: "poller_status", status, consecutiveFailures: state.failures, problemSince: state.problemSince ?? at },

@@ -55,7 +55,7 @@ test("a second channel on the same bot is dispatched by chat: one poller, each c
   api.push({ message: { message_id: 1, is_topic_message:true, message_thread_id:threadFor(OLEG), chat: { id: OLEG }, from: { id: OLEG, is_bot: false, first_name: "Oleg" }, text: "how is it?" } });
   api.push({ message: { message_id: 1, is_topic_message:true, message_thread_id:threadFor(777), chat: { id: 777 }, from: { id: 777, is_bot: false, first_name: "Vera" }, text: "hi" } });
   api.push({ message: { message_id: 1, chat: { id: 999 }, from: { id: 999, is_bot: false, first_name: "Someone" }, text: "let me in" } });
-  await waitFor(() => sent.length === 2 && lines.some((line) => line.includes("chat 999 is no channel of this house")));
+  await waitFor(() => sent.length === 2 && lines.some((line) => line.includes("chat 999 is no channel of this workspace")));
   expect(sent).toEqual(["work/sibling Telegram Bot DM (threaded) pet:sibling how is it?", "work/sibling Vera pet:sibling hi"]);
   expect(chat.conversation("work", "sibling")!.trust(oleg)).toBe("owner");
   expect(chat.conversation("work", "sibling")!.trust("telegram.user.777" as SenderRef)).toBe("guest");
@@ -131,9 +131,9 @@ test("a bot stays with the house that holds it, whatever the file order says; a 
   expect(first.channel).toBeDefined();
   // home comes first in the file now, with another token of the same bot: work keeps it, and its very channel.
   const second = open([house("home", channel(ROTATED, "2")), house("work", channel(TOKEN, "1"), channel(ROTATED, "3"))]);
-  expect(second.get("home")!.get("telegram-private:2")).toEqual({ problem: "its bot is house work's, and a bot serves one house" });
+  expect(second.get("home")!.get("telegram-private:2")).toEqual({ problem: "its bot is workspace work's, and a bot serves one workspace" });
   expect(second.get("work")!.get("telegram-private:1")!.channel).toBe(first.channel!);
-  expect(second.get("work")!.get("telegram-private:3")).toEqual({ problem: "its token is another token of a bot this house already runs: one token per bot" });
+  expect(second.get("work")!.get("telegram-private:3")).toEqual({ problem: "its token is another token of a bot this workspace already runs: one token per bot" });
   // Once work lets go of it, the bot goes to the first house that names it.
   const third = open([house("home", channel(ROTATED, "2")), house("work")]);
   expect(third.get("home")!.get("telegram-private:2")!.channel).toBeDefined();
@@ -212,7 +212,7 @@ test("a human-created topic is a place for the default bot and replies and live 
   expect(api.sent("editMessageText").at(-1)).toMatchObject({chat_id:groupId});
   expect(api.sent("sendMessage").every(p=>p.chat_id===groupId&&p.message_thread_id===500)).toBe(true);
   expect(api.sent("sendMessage").some(p=>String(p.text).includes("Passed"))).toBe(false);
-  expect(() => chat.spawnPlace("work","sibling",place.id)).toThrow("Helpers cannot");
+  expect(() => chat.spawnPlace("work","sibling",place.id)).toThrow("Sideworkers and scouts cannot");
   expect(chat.places("work","chair").some(p=>p.kind==="topic" || p.canCreatePlace)).toBe(false);
   await expect(chat.reply("work","chair","forbidden",undefined,undefined,"regular",place.id)).rejects.toThrow("default bot");
   await expect(chat.createPlace("work","chair","Forbidden")).rejects.toThrow("default bot");

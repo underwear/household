@@ -32,7 +32,7 @@ test("each kind of event reads as a line: where from, how bad, whose, what; cont
   expect(logLine(daemon("ready, control socket /x") as never)!.house).toBeUndefined();
   expect(logLine(agent as never)).toMatchObject({ kind: "agent", level: "warn", house: "work", pet: "sibling", text: "turn failed: no newline" });
   expect(logLine(deny as never)).toMatchObject({ kind: "network", level: "warn", house: "work", pet: "owl", text: "deny evil.example:443 — not allowed" });
-  expect(logLine(request as never)).toMatchObject({ level: "info", house: "home", text: "GET api.example:443/v1 → 200 · key filled in" });
+  expect(logLine(request as never)).toMatchObject({ level: "info", house: "home", text: "GET api.example:443/v1 → 200 · credential filled in" });
   expect(formatLogLine(logLine(deny as never)!)).toContain("network  work/owl            WARN  deny evil.example:443");
 });
 
