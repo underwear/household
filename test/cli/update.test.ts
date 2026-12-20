@@ -46,7 +46,7 @@ test("the newest release is unpacked beside the others and made current; the one
   expect(readdirSync(join(home, "releases")).sort()).toEqual(["v0.1.0", "v9.9.9"]);
   expect(existsSync(join(home, "current.new"))).toBe(false);
   expect(asked).toContain(`https://dl.test/v9.9.9/household-v9.9.9-${platform}.tar.gz`);
-  expect(said.join("\n")).toContain("restart Household through its service (https://agents-household.dev/docs/operating/");
+  expect(said.join("\n")).toContain("Restart Household to run it: through its service (https://agents-household.dev/docs/operating/#run-it-in-the-background)");
 });
 
 test("a download that does not match its checksum, or a house that does not run, changes nothing", async () => {

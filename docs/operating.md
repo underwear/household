@@ -44,7 +44,7 @@ Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with you
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>exec /Users/YOU/.household/bin/house start</string>
+    <string>exec "/Users/YOU/.household/bin/house" start</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

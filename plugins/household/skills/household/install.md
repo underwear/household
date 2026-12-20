@@ -44,8 +44,12 @@ doing them (it needs a real terminal, it asks questions).
 9. **Running for good**: `house start` as a launchd / systemd user service that restarts it whenever it exits,
    a clean exit too (an update's restart, a stop that is not the service's own): launchd `KeepAlive` `true`
    (not `SuccessfulExit` false), systemd `Restart=always` with `RestartSec=5`. Its `PATH` finds `openssl` and
-   `python3`. Only one daemon at a time. Stop it through the service (`launchctl bootout …`, `systemctl --user
-   stop household`), or the service starts it again.
+   `python3`. On macOS the service starts Household through `/bin/sh` (ProgramArguments `/bin/sh`, `-c`,
+   `exec "<path>/house" start`), not `house` itself: macOS ties the service to the program it starts, and
+   `/bin/sh` stays the same across `house update`, so the service restarts on the first try after one (example
+   plist: https://agents-household.dev/docs/operating/#run-it-in-the-background). Only one daemon at a time.
+   Stop it through the service (`launchctl bootout …`, `systemctl --user stop household`), or the service starts
+   it again.
 10. **Check**: `house doctor` all ✓, `house status` shows the bot `running` (the first start downloads its image).
 11. **Web UI**: `house dashboard` prints a one-time sign-in link (60 s) and opens it; the UI is at
     http://127.0.0.1:8780, on that machine only. On a remote one: `ssh -L 8780:127.0.0.1:8780 <host>` (the same
