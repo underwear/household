@@ -218,6 +218,27 @@ test("a running bot mid-turn is relaunched between its turns: it runs on as it i
   expect((await plane.reconcile({ wanted: [pets[0]!, { ...pets[1]!, model: "small" }] })).deferred).toEqual([]);
 });
 
+test("a launch is recorded only once its VM started with it: a failed boot leaves the launch it last ran with on record", async () => {
+  for (const path of ["reload", "restart"] as const) {
+    const { runtime, plane } = setup();
+    await plane.reconcile({ wanted: pets });
+    const gateSaw: (readonly string[] | undefined)[] = [];
+    plane.onRelaunchGate((_, pet, changed) => { if (pet === "chair") gateSaw.push(changed); return false; });
+    const chair = runtime.containers.get("household.work.chair")!;
+    const start = runtime.startContainer.bind(runtime);
+    runtime.startContainer = async () => { runtime.startContainer = start; throw new Error("boot failed"); };
+    // The model changes, and the VM given it fails to boot (stopped, then started: by a reload, or a restart).
+    if (path === "reload") {
+      chair.state = "stopped";
+      await expect(plane.reconcile({ wanted: [pets[0]!, { ...pets[1]!, model: "big" }] })).rejects.toThrow("boot failed");
+    } else await expect(plane.restart({ ...pets[1]!, model: "big" })).rejects.toThrow("boot failed");
+    // It runs again (on its own), and a mode changes too: both are what changed since it last ran.
+    chair.state = "running";
+    await plane.reconcile({ wanted: [pets[0]!, { ...pets[1]!, model: "big", mode: "careful" }] }).catch(() => undefined);
+    expect([path, gateSaw.at(-1)]).toEqual([path, ["MODE", "MODEL"]]);
+  }
+});
+
 test("a VM stopped to be relaunched keeps its shares counted through its start, a failed one too; only a final stop releases them", async () => {
   const share = realpathSync(tempDir());
   const runtime = new FakeRuntime();

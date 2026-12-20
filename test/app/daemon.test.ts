@@ -2,7 +2,7 @@ import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { notReady, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
+import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
 import { openChannels } from "../../src/app/channels";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -19,7 +19,7 @@ import { FakeRuntime } from "./fake-runtime";
 import { channelKey } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 import { decide, openUntil, subjectHouse } from "../../src/core/egress";
-import { identityOf } from "../../src/app/pet-plane";
+import { identityOf, launchChanges } from "../../src/app/pet-plane";
 import { HIDDEN } from "../../src/app/inbox-masking";
 import { spyOn } from "bun:test";
 import { createServer } from "node:net";
@@ -717,9 +717,11 @@ test("a feature toggled mid-turn relaunches the bot when it is next idle: messag
   const bot = await busyBot();
   try {
     expect((await bot.toggle())!.status).toBe(200);
-    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts to apply changed its instructions once it is idle")));
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts to apply its changed instructions once it is idle")));
     expect(bot.vmCalls()).toEqual([]); // not stopped mid-turn
     expect(await bot.state()).toBe("restarting");
+    // `house status` reads it the same way.
+    expect((await status(bot.paths.socket))!.pets.find((pet) => pet.pet === "sibling")!.state).toBe("restarting");
     // The owner can still steer it: a message goes to the busy bot at once, as ever.
     await callControl(bot.paths.socket, "/send", { house: "work", pet: "sibling", text: "steer this way" });
     await waitFor(() => bot.typed("steer this way") && bot.lines.some((line) => line.includes("bot work/sibling: message delivered")));
@@ -727,7 +729,7 @@ test("a feature toggled mid-turn relaunches the bot when it is next idle: messag
     await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" }); // idle now
     await waitFor(() => bot.vmCalls().includes("start household.work.sibling"));
     expect(bot.vmCalls()).toEqual(RELAUNCHED);
-    expect(bot.lines.some((line) => line.includes("bot work/sibling: restarting to apply changed its instructions"))).toBe(true);
+    expect(bot.lines.some((line) => line.includes("bot work/sibling: restarting to apply its changed instructions"))).toBe(true);
     // Nothing is held once it runs again: the next message goes into the new session.
     await callControl(bot.paths.socket, "/send", { house: "work", pet: "sibling", text: "after the restart" });
     await waitFor(() => bot.typed("after the restart"));
@@ -739,7 +741,7 @@ test("a permission mode changed mid-turn restarts the bot with notice at once: s
   const bot = await busyBot();
   try {
     expect((await bot.api("PATCH", "/api/houses/work/pets/sibling", { mode: "manual" }))!.status).toBe(200);
-    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply changed its permission mode, saving its work first")));
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply its changed permission mode, saving its work first")));
     expect(await bot.state()).toBe("restarting");
     await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
     await waitFor(() => bot.typed("Save your work"));
@@ -748,6 +750,77 @@ test("a permission mode changed mid-turn restarts the bot with notice at once: s
     await waitFor(() => bot.vmCalls().includes("start household.work.sibling"), 5000);
     expect(bot.vmCalls().slice(0, 1)).toEqual(["stop household.work.sibling"]);
   } finally { await bot.daemon.stop(); }
+});
+
+test("after a restart with notice or Restart now, the next feature toggle mid-turn is still a relaunch between turns: the launch the restart used is what Household records", async () => {
+  for (const how of ["notice", "now"] as const) {
+    const bot = await busyBot();
+    try {
+      expect((await bot.api("PATCH", "/api/houses/work/pets/sibling", { mode: "manual" }))!.status).toBe(200);
+      await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply its changed permission mode, saving its work first")));
+      if (how === "notice") {
+        await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+        await waitFor(() => bot.typed("Save your work"));
+        await postEvent(bot.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: bot.prompt("Save your work") });
+        await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+      } else expect((await bot.api("POST", "/api/houses/work/pets/sibling/environment/restart", { mode: "now" }))!.status).toBe(200);
+      await waitFor(() => bot.vmCalls().includes("start household.work.sibling"), 5000);
+      await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling started")), 5000);
+      // Busy again with the new session, and a feature is toggled: only its instructions changed since that restart.
+      await postEvent(bot.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: "more long work" });
+      const logged = bot.lines.length;
+      expect((await bot.toggle())!.status).toBe(200);
+      await waitFor(() => bot.lines.slice(logged).some((line) => line.includes("bot work/sibling: restarts")));
+      expect([how, bot.lines.slice(logged).filter((line) => line.includes("bot work/sibling: restart"))]).toEqual([how, ["bot work/sibling: restarts to apply its changed instructions once it is idle"].map((text) => expect.stringContaining(text))]);
+      expect(await bot.state()).toBe("restarting");
+    } finally { await bot.daemon.stop(); }
+  }
+});
+
+test("a secret saved with a variable, then a feature toggled mid-turn: still a relaunch between turns, the secret no reason to restart at once", async () => {
+  const bot = await busyBot();
+  try {
+    expect((await bot.api("POST", "/api/houses/work/secrets", { name: "github", value: "ghp_daemon-test-value-0123456789", hosts: ["api.github.com"], env: "GITHUB_TOKEN" }))!.status).toBe(201);
+    const logged = bot.lines.length;
+    expect((await bot.toggle())!.status).toBe(200);
+    await waitFor(() => bot.lines.slice(logged).some((line) => line.includes("bot work/sibling: restarts")));
+    expect(bot.lines.slice(logged).filter((line) => line.includes("bot work/sibling: restart"))).toEqual([expect.stringContaining("bot work/sibling: restarts to apply its changed instructions once it is idle")]);
+    expect(bot.vmCalls()).toEqual([]);
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+    await waitFor(() => bot.vmCalls().includes("start household.work.sibling"));
+    expect(bot.vmCalls()).toEqual(RELAUNCHED);
+  } finally { await bot.daemon.stop(); }
+});
+
+test("only its instructions (a feature toggle) and its secrets wait for the bot to be idle: every other launch change, a harness setting too, restarts it with notice at once", async () => {
+  expect(launchWords(["HOUSEHOLD_KEY", "HOUSEHOLD_INSTRUCTIONS"])).toBe("its changed key and instructions");
+  const bot = await busyBot();
+  try {
+    // A harness setting of its own: not its instructions, so not a change to wait with.
+    expect((await bot.api("PATCH", "/api/houses/work/pets/sibling", { settings: { subagentModel: "haiku" } }))!.status).toBe(200);
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts")));
+    expect(bot.lines.filter((line) => line.includes("bot work/sibling: restart"))).toEqual([expect.stringContaining("bot work/sibling: restarts now to apply its changed launch settings, saving its work first")]);
+  } finally { await bot.daemon.stop(); }
+});
+
+test("which launch changes restart at once, as each harness launches: Claude's effort, Codex's ChatGPT apps, any unknown one; a feature toggle alone or with a secret waits", () => {
+  const context = { caCertPath: "/ca.crt", eventsUrl: "http://relay/events", mcpUrl: "http://relay/mcp", instructions: "Be helpful.", model: "m" };
+  const launch = (harness: string, extra: object, secrets: Record<string, string> = {}) => ({ env: { ...secrets, ...knownAgents().get(harness)!.env({ ...context, ...extra }) }, key: [], secrets: Object.keys(secrets) });
+  const changes = (harness: string, before: object, after: object, secrets: [Record<string, string>, Record<string, string>] = [{}, {}]) => launchChanges(launch(harness, before, secrets[0]), launch(harness, after, secrets[1]));
+  expect(restartsAtOnce(changes("claude-code-tmux", { reasoningEffort: "low" }, { reasoningEffort: "high" }))).toBe(true);
+  expect(restartsAtOnce(changes("codex-app-server", { settings: { chatgptApps: "true" } }, { settings: { chatgptApps: "false" } }))).toBe(true);
+  expect(restartsAtOnce(["SOMETHING_NEW"])).toBe(true);
+  expect(restartsAtOnce(undefined)).toBe(true);
+  for (const harness of ["claude-code-tmux", "codex-app-server"]) {
+    expect(restartsAtOnce(changes(harness, {}, { instructions: "Be helpful. Preview on." }))).toBe(false);
+    expect(restartsAtOnce(changes(harness, {}, { instructions: "Be helpful. Preview on." }, [{}, { GITHUB_TOKEN: "placeholder" }]))).toBe(false);
+  }
+});
+
+test("a relaunch says what it applies in plain words", () => {
+  expect(launchWords(["HOUSEHOLD_INSTRUCTIONS"])).toBe("its changed instructions");
+  expect(launchWords(["HOUSEHOLD_INSTRUCTIONS", "HOUSEHOLD_PERMISSION_MODE", "HOUSEHOLD_MODEL"])).toBe("its changed instructions, permission mode and model");
+  expect(launchWords(undefined)).toBe("its changed launch settings");
 });
 
 test("a message arriving while an idle bot's VM is being stopped for a relaunch is delivered into the new session, not failed", async () => {
@@ -793,7 +866,7 @@ test("a permission mode changed while a relaunch waits for idle supersedes it: r
     await bot.toggle();
     await waitFor(() => bot.lines.some((line) => line.includes("once it is idle")));
     expect((await bot.api("PATCH", "/api/houses/work/pets/sibling", { mode: "manual" }))!.status).toBe(200);
-    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply changed its instructions, its permission mode, saving its work first")));
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply its changed instructions and permission mode, saving its work first")));
   } finally { await bot.daemon.stop(); }
 });
 
@@ -806,7 +879,7 @@ test("a relaunch never strands a bot: a failed reload at idle lets messages go o
     const config = readFileSync(bot.paths.configFile, "utf8");
     writeFileSync(bot.paths.configFile, `${config}\n  : not yaml [`);
     await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
-    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: not restarted to apply changed its instructions, as the reload failed")));
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: not restarted to apply its changed instructions, as the reload failed")));
     expect(bot.vmCalls()).toEqual([]);
     await callControl(bot.paths.socket, "/send", { house: "work", pet: "sibling", text: "still heard" });
     await waitFor(() => bot.typed("still heard")); // not held
@@ -827,7 +900,7 @@ test("a bot that stays busy past the deadline is restarted with notice; Restart 
     await bot.toggle();
     await waitFor(() => bot.lines.some((line) => line.includes("once it is idle")));
     clock.tick(10 * 60_000);
-    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply changed its instructions, saving its work first")));
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply its changed instructions, saving its work first")));
     expect(await bot.state()).toBe("restarting");
     expect(bot.vmCalls()).toEqual([]);
     // It finishes its long turn: told to save its work, it does, and its VM restarts with its new instructions.
@@ -898,17 +971,29 @@ test("the CLI's budget, HTTP endpoint, inbox and connector commands go through t
     expect((await house()).people.owners).toContainEqual({ platform: "http", id: "homepod" });
     await runEndpoints(paths, "endpoint", ["ls", "work"], {});
     expect(said.at(-1)).toContain(`homepod  POST http://127.0.0.1:${port}/homepod  bot: sibling  header Authorization  token set  waits 20 s  callers: owner`);
+    // An unknown path is said one way, whichever command names it.
+    const unknown = (verb: string) => runEndpoints(paths, "endpoint", [verb, "work", "nope"], {}).then(() => "", (error: Error) => error.message);
+    expect([await unknown("token"), await unknown("rm")]).toEqual(Array(2).fill("workspace 'work' has no HTTP endpoint nope: house endpoint ls work"));
     await runEndpoints(paths, "endpoint", ["token", "work", "homepod"], {});
     const rotated = ((await house()).channels.find((channel) => channel.chat === "homepod") as { token: string }).token;
     expect(rotated).not.toBe((endpoint as { token: string }).token);
     expect(said.at(-1)).toBe(`token (shown once: copy it now): ${rotated}`);
     // An inbox from the admin's form as JSON: named by its kind when given no name.
     const form = join(tempDir(), "inbox.json");
-    writeFileSync(form, JSON.stringify({ source: { kind: "http", url: `http://127.0.0.1:${source.port}/events` }, channel: "homepod", pets: ["sibling"] }));
+    // A form missing its fields is refused naming them as the owner knows them: bots, never the code's pets.
+    writeFileSync(form, JSON.stringify({ source: { kind: "http", url: `http://127.0.0.1:${source.port}/events` } }));
+    const refused = await runInboxes(paths, "inbox", ["add", "work", form]).then(() => "", (error: Error) => error.message);
+    expect(refused).toContain("→ at bots");
+    expect(refused).not.toMatch(/\bpets?\b/);
+    writeFileSync(form, JSON.stringify({ source: { kind: "http", url: `http://127.0.0.1:${source.port}/events` }, channel: "homepod", bots: ["sibling"] }));
     await runInboxes(paths, "inbox", ["add", "work", form]);
     const inbox = (await house()).inboxes![0]!;
     expect(inbox.title).toBe("HTTP source 1");
+    expect(inbox.pets).toEqual(["sibling"]);
     expect(said.at(-1)).toBe(`inbox ${inbox.name} ("HTTP source 1") added to workspace 'work'`);
+    await runInboxes(paths, "inbox", ["show", "work", inbox.name]);
+    expect(JSON.parse(said.at(-1)!)).toMatchObject({ bots: ["sibling"] });
+    expect(said.at(-1)).not.toContain('"pets"');
     writeFileSync(form, JSON.stringify({ ...inbox, intervalSeconds: 900 }));
     await runInboxes(paths, "inbox", ["set", "work", inbox.name, form]);
     expect((await house()).inboxes![0]!.intervalSeconds).toBe(900);

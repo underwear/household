@@ -220,15 +220,18 @@ const sized = ({ cpus, memoryMiB }: PetResources) => `${cpus} vCPU, ${memoryMiB 
 /** A workspace's budget, as its Resources page shows it; with --cpus or --memory, set (the other kept as it is). */
 async function budget(paths: Paths, house: string, values: Pick<MoreValues, "cpus" | "memory">): Promise<void> {
   const at = `${housePath(house)}/resources`;
+  const number = (flag: string, text: string) => {
+    const value = Number(text);
+    if (!text.trim() || !Number.isFinite(value)) throw new UsageError(`${flag} takes a number`);
+    return value;
+  };
+  // Checked as given, before anything is asked: memory in the GiB it is typed in, never refused in the MiB it is sent as.
+  const cpus = values.cpus === undefined ? undefined : number("--cpus", values.cpus);
+  const gib = values.memory === undefined ? undefined : number("--memory", values.memory);
+  if (gib !== undefined && (gib < 0.5 || !Number.isInteger(gib * 8))) throw new UsageError("--memory is at least 0.5 GiB, in 0.125 steps");
   let view = await api<WorkspaceBudget>(paths, "GET", at);
-  if (values.cpus !== undefined || values.memory !== undefined) {
-    const number = (flag: string, text: string) => {
-      const value = Number(text);
-      if (!text.trim() || !Number.isFinite(value)) throw new UsageError(`${flag} takes a number`);
-      return value;
-    };
-    const wanted = { cpus: values.cpus === undefined ? view.total.cpus : number("--cpus", values.cpus), memoryMiB: values.memory === undefined ? view.total.memoryMiB : Math.round(number("--memory", values.memory) * 1024) };
-    await api(paths, "PUT", at, wanted);
+  if (cpus !== undefined || gib !== undefined) {
+    await api(paths, "PUT", at, { cpus: cpus ?? view.total.cpus, memoryMiB: gib === undefined ? view.total.memoryMiB : gib * 1024 });
     view = await api<WorkspaceBudget>(paths, "GET", at);
     console.log(`workspace '${house}' budget set to ${sized(view.total)}`);
   }

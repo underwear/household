@@ -13,6 +13,8 @@ const root = join(import.meta.dir, "../..");
 const INTERNAL = /\b(pets?|houses?|helpers?)\b/i;
 /** A command a user would type that says the code's words (`house pet attach`): even quoted, it is what they read. */
 const COMMAND = /\bhouse (pets?|helpers?|houses?)\b/i;
+/** The code's word as a noun («the house owner»), never a command's name though a command's word follows it. */
+const NOUN = /\b(the|a|an|your|this|that|their|its|each|every|any|one) (houses?|pets?|helpers?)\b/i;
 /** Where a single word is what someone reads: a label, a title, a hint (JSX attributes and object keys of these names). */
 const LABELS = new Set(["label", "title", "placeholder", "aria-label", "hint", "description", "confirmLabel", "cancelLabel", "busyLabel", "empty", "outcome", "note"]);
 
@@ -62,7 +64,7 @@ test("no user-facing text says house, pet or helper", () => {
     for (const { text: literal, at, label } of found) {
       if (isCode(literal)) continue;
       if ((!/\s/.test(literal.trim()) && !label) ) continue;
-      if (COMMAND.test(literal) || INTERNAL.test(prose(literal))) leaks.push(`${relative(root, file)}:${text.slice(0, at).split("\n").length}: ${literal.trim().slice(0, 120)}`);
+      if (COMMAND.test(literal) || NOUN.test(literal) || INTERNAL.test(prose(literal))) leaks.push(`${relative(root, file)}:${text.slice(0, at).split("\n").length}: ${literal.trim().slice(0, 120)}`);
     }
   }
   expect(leaks).toEqual([]);

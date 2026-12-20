@@ -534,7 +534,7 @@ export class Scouts {
     const r=this.self(c),k=secretKey(key),v=secretValues({[k]:value})[k]!;
     for(;;){
       const seen=this.uncertainty(r,k);
-      const answer=await this.ask(r,c,cardText({title:`Give ${html(r.scout)} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved as a house secret.`}),"Allow","Deny",10*60_000,signal);
+      const answer=await this.ask(r,c,cardText({title:`Give ${html(r.scout)} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved among the workspace's secrets.`}),"Allow","Deny",10*60_000,signal);
       const outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"supplied");
       // A stale card is asked again while the escalation lasts; past it, the request waits for its pet's decision.
       if(outcome==="stale"&&signal?.aborted)return {status:"undecided"};

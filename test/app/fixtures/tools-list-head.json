@@ -505,7 +505,7 @@
   },
   {
    "name": "household_connectors_google_accounts",
-   "description": "List Google accounts and services the house owner has shared with you: services you can read, and writable ones you can also change. Tokens are never exposed. Sideworkers inherit their parent's current access; scouts have no access.",
+   "description": "List Google accounts and services the owner has shared with you: services you can read, and writable ones you can also change. Tokens are never exposed. Sideworkers inherit their parent's current access; scouts have no access.",
    "inputSchema": {
     "type": "object",
     "properties": {},
@@ -2349,7 +2349,7 @@
   },
   {
    "name": "household_connectors_google_accounts",
-   "description": "List Google accounts and services the house owner has shared with you: services you can read, and writable ones you can also change. Tokens are never exposed. Sideworkers inherit their parent's current access; scouts have no access.",
+   "description": "List Google accounts and services the owner has shared with you: services you can read, and writable ones you can also change. Tokens are never exposed. Sideworkers inherit their parent's current access; scouts have no access.",
    "inputSchema": {
     "type": "object",
     "properties": {},

@@ -229,7 +229,46 @@ const failure = (status: number, error: string) => json({ error }, status);
 /** A message for the browser: absolute paths (the config's, the state dir's) cut to their last part. */
 export const withoutPaths = (message: string) => message.replace(/(?<![\w.:/])\/(?:[^\s/'"():]+\/)*([^\s/'"():]+)/g, "$1");
 
-/** A request's JSON body checked against `schema`; a HouseholdError (so a 400) when it does not fit. */
+/** The code's names of fields as the owner knows them, where a refusal names the field it is about. */
+const FIELD_WORDS: Readonly<Record<string, string>> = { pets: "bots", pet: "bot", houses: "workspaces", house: "workspace", helpers: "sideworkers", helper: "sideworker" };
+
+/** A schema's definition, as zod keeps it: what `fieldPath` walks. */
+type SchemaDef = { type?: string; shape?: Record<string, z.ZodType>; valueType?: z.ZodType; element?: z.ZodType; innerType?: z.ZodType; in?: z.ZodType; options?: z.ZodType[]; getter?: () => z.ZodType };
+const defOf = (schema: z.ZodType | undefined): SchemaDef | undefined => (schema as { _zod?: { def?: SchemaDef } } | undefined)?._zod?.def;
+
+/**
+ * An issue's path, its schema's own field names in the owner's words (`pets` → `bots`), walked along `schema`: a key
+ * of a map someone gave (a header's name, say) is theirs and stays as they wrote it, whatever it is.
+ */
+function fieldPath(schema: z.ZodType | undefined, path: readonly PropertyKey[]): PropertyKey[] {
+  let at = schema;
+  return path.map((part) => {
+    let def = defOf(at);
+    // Through what wraps a schema (optional, default, a pipe's input, a lazy one) to what has the field.
+    for (let hops = 0; def && hops < 10; hops++) {
+      const inner = def.innerType ?? def.in ?? def.getter?.();
+      if (!inner || def.shape || def.valueType || def.element || def.options) break;
+      at = inner;
+      def = defOf(at);
+    }
+    if (def?.options) {
+      at = def.options.find((option) => typeof part === "string" && Object.hasOwn(defOf(option)?.shape ?? {}, part));
+      def = defOf(at);
+    }
+    if (def?.shape && typeof part === "string" && Object.hasOwn(def.shape, part)) {
+      at = def.shape[part];
+      return Object.hasOwn(FIELD_WORDS, part) ? FIELD_WORDS[part]! : part;
+    }
+    at = def?.valueType ?? def?.element;
+    return part;
+  });
+}
+
+/** Why a body does not fit `schema`, each of its fields named in the owner's words (`fieldPath`). */
+export function fieldErrors(error: z.ZodError, schema?: z.ZodType): string {
+  return z.prettifyError(new z.ZodError(error.issues.map((issue) => ({ ...issue, path: fieldPath(schema, issue.path) }))));
+}
+
 /** A request's JSON body, checked against `schema` (after `prepare`, which may fill it in or refuse it). */
 async function bodyOf<T>(request: Request, schema: z.ZodType<T>, prepare: (raw: unknown) => unknown = (raw) => raw): Promise<T> {
   let raw: unknown;
@@ -239,7 +278,7 @@ async function bodyOf<T>(request: Request, schema: z.ZodType<T>, prepare: (raw: 
     throw new HouseholdError("the body must be JSON");
   }
   const parsed = schema.safeParse(prepare(raw));
-  if (!parsed.success) throw new HouseholdError(z.prettifyError(parsed.error));
+  if (!parsed.success) throw new HouseholdError(fieldErrors(parsed.error, schema));
   return parsed.data;
 }
 
@@ -1073,7 +1112,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         const household = await config.putInbox(house!, { name: name!, resolve: (saved) => {
           // Credentials are write-only: one the form left empty is the saved one, as saved now (under the config's lock).
           const parsed = houseInboxSchema.safeParse(keepInboxCredentials(raw, saved?.source));
-          if (!parsed.success) throw new HouseholdError(z.prettifyError(parsed.error));
+          if (!parsed.success) throw new HouseholdError(fieldErrors(parsed.error, houseInboxSchema));
           assertInboxTitle(parsed.data);
           // Its id stays (the API never renames one): one that names the address it is given now cannot.
           if (namesAddress(parsed.data.name, parsed.data.source)) throw new HouseholdError("This inbox's ID names the address you gave it (bots see IDs, and an ID cannot change): add a new inbox for this address instead");

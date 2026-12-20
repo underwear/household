@@ -63,6 +63,9 @@ export function petChange(current: ContainerInfo | undefined, wanted: { identity
   return alive ? "adopt" : "start";
 }
 
+/** What a VM launched as `vm` was launched with. */
+const launchOf = (vm: PetVm): Launched => ({ env: vm.spec.env ?? {}, key: vm.key, secrets: vm.secrets });
+
 /** A pet's VM as Household wants it, with the hashes of its identity and launch configuration. */
 interface PetVm {
   spec: ContainerSpec;
@@ -71,6 +74,9 @@ interface PetVm {
   launch: string;
   /** Its whole environment: given to it whenever it starts anyway. */
   env: string;
+  /** The variables of its key, and of its secrets. */
+  key: readonly string[];
+  secrets: readonly string[];
 }
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
@@ -175,6 +181,19 @@ export type Relaunch = { kind: "recreate" } | { kind: "relaunch"; changed?: stri
 /** The names whose values differ between two launch environments (added, removed or changed), sorted. */
 export function changedKeys(before: Record<string, string>, after: Record<string, string>): string[] {
   return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((key) => before[key] !== after[key]).sort();
+}
+
+/** A launch as recorded: its environment, and which of its variables are its key's and its secrets'. */
+interface Launched { env: Record<string, string>; key: readonly string[]; secrets: readonly string[] }
+/** The key's variables, named as one, whatever its kind (`HOUSEHOLD_KEY`): what changed in a launch, in Household's terms. */
+export const KEY_CHANGED = "HOUSEHOLD_KEY";
+/**
+ * What changed from launch `before` to `after`, by name: a key's variables (either launch's) as `KEY_CHANGED`, a
+ * secret's left out (its placeholder only: the gateway applies a secret on its own, and it comes with the next start).
+ */
+export function launchChanges(before: Launched, after: Launched): string[] {
+  const key = new Set([...before.key, ...after.key]), secrets = new Set([...before.secrets, ...after.secrets]);
+  return [...new Set(changedKeys(before.env, after.env).flatMap((name) => (key.has(name) ? [KEY_CHANGED] : secrets.has(name) ? [] : [name])))].sort();
 }
 
 /**
@@ -409,7 +428,7 @@ export class PetPlane {
   onBeforeStop(callback: (house: string, pet: string) => Promise<void>) { this.beforeStop = callback; }
 
   /** Each pet VM's launch environment as this run last placed it: a relaunch can say what changed. */
-  private readonly launched = new Map<string, Record<string, string>>();
+  private readonly launched = new Map<string, Launched>();
   private relaunching: (house: string, pet: string, why: Relaunch) => void = () => {};
   /** Hears why a running VM is restarted by a reload: its new image or mounts, or the names of what its launch changes. */
   onRelaunch(callback: (house: string, pet: string, why: Relaunch) => void) { this.relaunching = callback; }
@@ -604,15 +623,14 @@ export class PetPlane {
       const remount = !!current && !ALIVE.has(current.state) && (current.labels[LABEL.volumes] ?? "") !== (vm.spec.labels?.[LABEL.volumes] ?? "");
       const change = remount && current?.labels[LABEL.identity] === vm.identity ? "recreate" : petChange(current, vm);
       const before = this.launched.get(name);
-      const changed = before ? changedKeys(before, vm.spec.env ?? {}) : undefined;
+      const changed = before ? launchChanges(before, launchOf(vm)) : undefined;
       if (change === "relaunch" && current && current.state !== "stopped" && !this.mayRelaunch(placed.house, placed.pet, changed)) {
         // Not now: it runs on with its launch as it is (what it was launched with still recorded as such).
         deferred.push({ house: placed.house, pet: placed.pet, ...(changed ? { changed } : {}) });
         continue;
       }
-      this.launched.set(name, vm.spec.env ?? {});
       if (current && current.state !== "stopped" && (change === "recreate" || change === "relaunch")) {
-        this.relaunching(placed.house, placed.pet, change === "recreate" ? { kind: "recreate" } : { kind: "relaunch", ...(before ? { changed: changedKeys(before, vm.spec.env ?? {}) } : {}) });
+        this.relaunching(placed.house, placed.pet, change === "recreate" ? { kind: "recreate" } : { kind: "relaunch", ...(changed ? { changed } : {}) });
       }
       if (change === "create" || change === "recreate") {
         await this.progress.run("closing bot services", () => this.beforeStop(placed.house, placed.pet), placed);
@@ -626,7 +644,7 @@ export class PetPlane {
           continue;
         }
         if (current && current.state !== "stopped") await this.progress.run("sending stopped notice", () => onStopped({ house: placed.house, pet: placed.pet }), placed);
-        await this.progress.run("starting VM and agent", () => this.runtime.runContainer(withLineage(vm.spec, current, placed)), placed);
+        await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.runContainer(withLineage(vm.spec, current, placed))), placed);
         moved?.();
         started.push(placed);
         continue;
@@ -650,9 +668,10 @@ export class PetPlane {
       if (change === "adopt" && current!.labels[LABEL.env] === undefined && this.runtime.label)
         await this.progress.run("labelling VM", () => this.runtime.label!(name, { [LABEL.launch]: vm.launch, [LABEL.env]: current!.labels[LABEL.launch]!, ...placementOfVm(vm) }), placed);
       await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
-      if (change === "adopt") { moved?.(); continue; }
+      if (change === "adopt") { await this.launch(name, vm, async () => {}); moved?.(); continue; } // it runs with its launch as it is
       if (!this.runtime.startContainer) throw new Error("runtime does not support starting a bot VM");
-      await this.progress.run("starting VM and agent", () => this.runtime.startContainer!(name), placed);
+      // Recorded once it has started with it: a boot that fails leaves the launch it last ran with on record.
+      await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.startContainer!(name)), placed);
       moved?.();
       started.push(placed);
     }
@@ -670,6 +689,16 @@ export class PetPlane {
     await this.runtime.stopContainer(name);
     if (final) this.placedShares.delete(name);
     this.resident = this.resident.map((info) => (info.name === name ? { ...info, state: "stopped" } : info));
+  }
+
+  /**
+   * The one way a pet VM is launched (made and started anew, started with its launch configuration, or kept running as
+   * it is): `how` does it, then, once it succeeded, what it was launched with is recorded, so the next change is told
+   * against what it really runs with. Every path goes through it: a reload's, a restart with notice, Restart now.
+   */
+  private async launch(name: string, vm: PetVm, how: () => Promise<unknown>): Promise<void> {
+    await how();
+    this.launched.set(name, launchOf(vm));
   }
 
   /** Gives a stopped VM its new launch configuration, if it changed; it applies when the VM starts. */
@@ -725,7 +754,7 @@ export class PetPlane {
       if (cleared === "mismatch" || cleared === "replaced") throw new Error("bot VM was replaced meanwhile; it is not restarted");
       if (!wasStopped) await onStopped();
       if (placed.agent.sessionFile) await this.runtime.resetSession!(placementHome(placed.house, placed.pet), placed.agent.sessionFile);
-      await this.runtime.runContainer(withLineage(vm.spec, current, placed));
+      await this.launch(name, vm, () => this.runtime.runContainer(withLineage(vm.spec, current, placed)));
       return;
     }
     await this.runtime.stopContainer(name);
@@ -733,7 +762,7 @@ export class PetPlane {
     if (placed.agent.sessionFile) await this.runtime.resetSession!(placementHome(placed.house, placed.pet), placed.agent.sessionFile);
     await this.applyLaunch(name, current, vm);
     await this.runtime.configureResources?.(name, petResources(placed));
-    await this.runtime.startContainer(name);
+    await this.launch(name, vm, () => this.runtime.startContainer!(name));
     moved?.();
   }
 
@@ -1087,7 +1116,7 @@ export class PetPlane {
       ...(placed.scout?.setup !== undefined ? { environmentSetup: placed.scout.setup } : placed.environment?.setup === undefined ? {} : { environmentSetup: placed.environment.setup }),
       ...(placed.scout?.setupNetwork?.length ? { afterSetup: () => this.scoutSetupDone?.(house, pet) ?? Promise.resolve() } : {}),
     };
-    return { spec, identity, launch, env: whole };
+    return { spec, identity, launch, env: whole, key: Object.keys(keyUse.env), secrets: [...secretVariables] };
   }
 
   /**

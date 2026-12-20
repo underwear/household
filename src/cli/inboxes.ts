@@ -14,7 +14,7 @@ export const INBOX_USAGE = `  house inbox ls <workspace>     its inboxes: id, na
   house inbox show <workspace> <id>  one, as JSON: the fields add and set take (credentials left empty)
   house inbox add <workspace> [<file>]
                                  a new one from JSON, from the file or stdin: {"source": {"kind": "rss", "url": "…"},
-                                 "channel": "<chat>", "pets": ["<bot>"]}, and any other field of the admin's form
+                                 "channel": "<chat>", "bots": ["<bot>"]}, and any other field of the admin's form
                                  (title, intervalSeconds, quiet, delivery, initial, enabled); no title: one by its kind
                                  ("RSS feed 1"), and its id made from it
   house inbox set <workspace> <id> [<file>]
@@ -25,6 +25,10 @@ export const INBOX_USAGE = `  house inbox ls <workspace>     its inboxes: id, na
 
 const enc = encodeURIComponent;
 const inboxes = (house: string) => `/api/houses/${enc(house)}/inboxes`;
+
+/** An inbox as the CLI shows and takes it: its bots under `bots` (the admin's form calls them `pets`). */
+const shown = ({ pets, ...inbox }: InboxView["inbox"]) => ({ ...inbox, bots: pets });
+const sent = ({ bots, ...fields }: Record<string, unknown>) => (bots === undefined ? fields : { ...fields, pets: bots });
 
 /** The admin's form as JSON, from a file or stdin. */
 async function form(file: string | undefined): Promise<Record<string, unknown>> {
@@ -56,13 +60,13 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
   if (verb === "show" && house && id && args.length === 3) {
     const found = (await api<InboxView[]>(paths, "GET", inboxes(house))).find((view) => view.inbox.name === id);
     if (!found) throw new HouseholdError(`workspace '${house}' has no inbox '${id}': house inbox ls ${house}`);
-    say(JSON.stringify(found.inbox, null, 2));
+    say(JSON.stringify(shown(found.inbox), null, 2));
     return true;
   }
   if (verb === "add" && house && args.length <= 3) {
     const fields = await form(id);
     const before = new Set((await api<InboxView[]>(paths, "GET", inboxes(house))).map((view) => view.inbox.name));
-    await api<WriteView>(paths, "POST", inboxes(house), fields);
+    await api<WriteView>(paths, "POST", inboxes(house), sent(fields));
     // Its name and id as made, when none were given (by its kind): read back as the admin shows them.
     const added = (await api<InboxView[]>(paths, "GET", inboxes(house))).find((view) => !before.has(view.inbox.name))?.inbox;
     say(`inbox ${added ? `${added.name} ("${added.title}") ` : ""}added to workspace '${house}'`);
@@ -71,7 +75,7 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
   if (verb === "set" && house && id && args.length <= 4) {
     const fields = await form(file);
     if (fields.name !== undefined && fields.name !== id) throw new UsageError("an inbox's id cannot be changed: leave name out, or give its own");
-    await api<WriteView>(paths, "PUT", `${inboxes(house)}/${enc(id)}`, { ...fields, name: id });
+    await api<WriteView>(paths, "PUT", `${inboxes(house)}/${enc(id)}`, sent({ ...fields, name: id }));
     say(`inbox ${id} of workspace '${house}' changed`);
     return true;
   }

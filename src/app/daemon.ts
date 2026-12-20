@@ -112,7 +112,7 @@ import { HostNetworkPlane } from "./host-network-plane";
 import { KeyAllowances } from "./key-allowances";
 import { runtimeServices } from "./runtime-services";
 import { NetworkRequests } from "./network-requests";
-import { PetPlane, type PetStart, type PetStatus } from "./pet-plane";
+import { KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
 import { REPO_ROOT, VERSION } from "./version";
 import { COMPILED, releaseShare } from "../infra/release";
 import { WebAuth } from "./web-auth";
@@ -825,6 +825,11 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   let statusProbe: { placed: PlacedPet[]; result: Promise<PetStatus[] | undefined> } | undefined;
   let statusCache: { placed: PlacedPet[]; statuses: PetStatus[]; at: number } | undefined;
+  /**
+   * A bot's state as the owner sees it, in `house status` and the admin alike: one waiting to restart between its turns,
+   * or saving its work before a restart, reads as restarting.
+   */
+  const asShown = (status: PetStatus): PetStatus => (status.state === "running" && (relaunches.has(`${status.house}/${status.pet}`) || environment.isRestarting?.(status.house, status.pet)) ? { ...status, state: "restarting" } : status);
   const report = async (): Promise<StatusReport> => {
     // Coalesce read-only probes, including ones still running after the response deadline. Never queue more
     // inventory calls just because the owner keeps checking a stuck runtime.
@@ -851,7 +856,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const unreadable = deletions.unreadable();
     return {
       state, subjects, ...(kept.length ? { kept } : {}), ...(homeLeftovers.length ? { homeLeftovers } : {}), ...(unresolvedHomes.length ? { unresolvedHomes: unresolvedHomes.map(({ house, name, why }) => `${homeArchive.home(homeVolume(house, name))} (${why})`) } : {}), ...(unreadable.broken || unreadable.entries ? { deletionRecords: unreadable } : {}), // home-paths: names a home to the owner
-      pets: shown ?? placed.map(({ house, pet, agent }) => ({ house, pet, agent: agent.name, container: petContainer(house, pet), state: "unknown" })),
+      pets: shown?.map(asShown) ?? placed.map(({ house, pet, agent }) => ({ house, pet, agent: agent.name, container: petContainer(house, pet), state: "unknown" })),
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
@@ -1053,7 +1058,7 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const relaunches = new Map<string, { how: "idle" | "notice"; release: () => void; held: boolean; cancelDeadline: () => void }>();
   const relaunchClock = deps.relaunchClock ?? CLOCK;
-  const instructionsOnly = (changed: readonly string[] | undefined) => !!changed?.length && changed.every((name) => name === "HOUSEHOLD_INSTRUCTIONS");
+  const immediate = restartsAtOnce;
   pets.onRelaunchGate((house, pet) => {
     const pending = relaunches.get(`${house}/${pet}`);
     if (pending) return pending.how === "idle" && pending.held;
@@ -1097,7 +1102,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // A restart under way restarts it with its launch as it is then: nothing more to do.
       if (pending?.how === "notice" || environment.isRestarting?.(house, pet)) continue;
       // Anything but its instructions (a permission mode, a model) never waits: it supersedes a relaunch waiting for idle.
-      if (!instructionsOnly(changed)) { forgetRelaunch(house, pet); restartWithNotice(house, pet, changed); continue; }
+      if (immediate(changed)) { forgetRelaunch(house, pet); restartWithNotice(house, pet, changed); continue; }
       if (pending) continue;
       const entry = { how: "idle" as const, release: () => {}, held: false, cancelDeadline: () => {} };
       relaunches.set(name, entry);
@@ -1839,8 +1844,7 @@ export async function startDaemon(deps: DaemonDeps) {
         apply: applyConfig,
         removal,
         applySecrets,
-        // A bot waiting to restart between its turns, or saving its work before a restart, reads as restarting.
-        petStates: async () => (await pets.status(placed)).map((status) => (status.state === "running" && (relaunches.has(`${status.house}/${status.pet}`) || environment.isRestarting?.(status.house, status.pet)) ? { ...status, state: "restarting" } : status)),
+        petStates: async () => (await pets.status(placed)).map(asShown),
         allowances: (key) => allowances.of(key),
         claudeSignins,
         // Whose each sign-in is: Claude's from Household's own files, ChatGPT's from its own auth.json.
@@ -2138,9 +2142,23 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
 /** How long a relaunch waits for its bot to be idle before it restarts it with notice. */
 const RELAUNCH_DEADLINE_MS = 10 * 60_000;
 
+/** The one change of a launch that may wait for the bot to be idle: Household's own instructions (a feature toggled). */
+const WAITS_FOR_IDLE = new Set(["HOUSEHOLD_INSTRUCTIONS"]);
+
+/**
+ * Whether a launch change (`changed`, as `launchChanges` names it: secrets' placeholders, applied by the gateway on
+ * their own, already left out) restarts the bot with notice at once. Anything but its instructions does, a change not
+ * recognised (any harness setting) or not known (a bot this run did not launch) too: the safe default wins.
+ */
+export function restartsAtOnce(changed: readonly string[] | undefined): boolean {
+  return !changed?.length || changed.some((name) => !WAITS_FOR_IDLE.has(name));
+}
+
 /** What a relaunch applies, in the owner's words: the launch variables that changed named by what they are. */
+
 export function launchWords(changed: readonly string[] | undefined): string {
-  const words: Record<string, string> = { HOUSEHOLD_INSTRUCTIONS: "its instructions", HOUSEHOLD_MODEL: "its model", HOUSEHOLD_REASONING_EFFORT: "its reasoning effort", HOUSEHOLD_PERMISSION_MODE: "its permission mode" };
-  const named = [...new Set((changed ?? []).map((name) => words[name] ?? "its launch settings"))];
-  return named.length ? `changed ${named.join(", ")}` : "a changed launch configuration";
+  const words: Record<string, string> = { HOUSEHOLD_INSTRUCTIONS: "instructions", HOUSEHOLD_MODEL: "model", HOUSEHOLD_REASONING_EFFORT: "reasoning effort", HOUSEHOLD_PERMISSION_MODE: "permission mode", [KEY_CHANGED]: "key" };
+  const named = [...new Set((changed ?? []).map((name) => words[name] ?? "launch settings"))];
+  const list = named.length > 1 ? `${named.slice(0, -1).join(", ")} and ${named.at(-1)}` : named[0] ?? "launch settings";
+  return `its changed ${list}`;
 }
