@@ -10,7 +10,8 @@ import { codeLanguage, isBlock, linkAllowed, mergedText as merged, type ChatNode
  * address only when `linkAllowed`, its first `href` counting; otherwise it is its text.
  *
  * Bounded: past `MAX_RICH` characters the whole text is one text node as written; past `MAX_OPEN` open elements a
- * further tag is text; a tag never spans a `<`, so each character is read a bounded number of times.
+ * further tag is text; tags are read by one scan (`tagsOf`) in which a tag never spans a `<`, so each character is
+ * read a bounded number of times.
  */
 export function richNodes(html: string): ChatNode[] {
   if (html.length > MAX_RICH) return html ? [{ t: "text", v: html }] : [];
@@ -18,10 +19,10 @@ export function richNodes(html: string): ChatNode[] {
   const stack: Open[] = [root];
   const top = () => stack[stack.length - 1]!;
   let at = 0;
-  for (const match of html.matchAll(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^<>"']|"[^<"]*"|'[^<']*')*)>/g)) {
+  for (const match of tagsOf(html)) {
     text(top(), html.slice(at, match.index));
-    at = match.index + match[0].length;
-    const [source, closing, name, rest] = [match[0], match[1], match[2]!.toLowerCase(), match[3]!];
+    at = match.index + match.source.length;
+    const { source, closing } = match, name = match.name.toLowerCase(), rest = match.rest;
     if (closing) {
       // Closing an element: what is still open inside it was never closed, so it is text as written (a `pre`'s own
       // `code` excepted). Inside code, only the code itself closes.
@@ -88,6 +89,33 @@ export function decodeEntities(text: string): string {
     }
     return Object.hasOwn(NAMED, name) ? NAMED[name]! : whole;
   });
+}
+
+/**
+ * The tags of `html` in order: `<`, an optional `/`, a name (`[a-zA-Z][a-zA-Z0-9-]*`, all of it), then anything but
+ * `<` and `>` (quoted parts may hold `>`, never `<`) up to `>`. A `<` that starts none is text. Each attempt reads
+ * no further than the next `<`, so the scan is linear.
+ */
+function* tagsOf(html: string): Generator<{ index: number; source: string; closing: boolean; name: string; rest: string }> {
+  const head = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)/y;
+  for (let at = html.indexOf("<"); at !== -1; ) {
+    head.lastIndex = at;
+    const found = head.exec(html);
+    let end = -1, quote = "", scan = head.lastIndex;
+    if (found) {
+      for (; scan < html.length; scan++) {
+        const character = html[scan]!;
+        if (character === "<") break;
+        if (quote) { if (character === quote) quote = ""; continue; }
+        if (character === '"' || character === "'") quote = character;
+        else if (character === ">") { end = scan; break; }
+      }
+    }
+    if (found && end !== -1) {
+      yield { index: at, source: html.slice(at, end + 1), closing: found[1] === "/", name: found[2]!, rest: html.slice(head.lastIndex, end) };
+      at = html.indexOf("<", end + 1);
+    } else at = html.indexOf("<", found ? Math.max(scan, at + 1) : at + 1);
+  }
 }
 
 /** The longest Household HTML read as markup, and the most elements open at once. */

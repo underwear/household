@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { chatMasker } from "../../src/app/chat-mask";
+import { CHAT_MARKER, chatMasker } from "../../src/app/chat-mask";
 import type { ChatEntryView, ChatNode } from "../../src/core/chat-view";
 import { richNodes } from "../../src/core/rich-text";
 
 const KEY = "sk-live-4f9a2b7c";
-const R = "[redacted]";
+const R = CHAT_MARKER;
 const mask = chatMasker([KEY]);
 
 const entry = (over: Partial<ChatEntryView> = {}): ChatEntryView => ({

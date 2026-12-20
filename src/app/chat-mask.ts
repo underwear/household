@@ -6,20 +6,24 @@ import { valuesRedactor } from "../core/redact";
 /**
  * The web chat's masking: display hygiene in the owner's own view, not a security boundary (D-48). Every string an
  * entry or the live status sends goes through the log redactor (`redactValues`, through `valuesRedactor`) with
- * `secrets` (`chatSecrets`: credential-like values of 8 characters or more), then has its hidden characters made
- * visible (`markHidden`). The view is built anew field by field: nothing it does not name passes.
+ * `secrets` (`chatSecrets`: credentials of 8 characters or more), each value taken out as `CHAT_MARKER` (no Markdown
+ * syntax: `[redacted]` would read as a link's text or label), then has its hidden characters made visible
+ * (`markHidden`). The view is built anew field by field: nothing it does not name passes.
  *
  * A link whose address a value was taken out of, that may not open, or that hides characters is its text; an entry
  * link the same. What it does not catch, as in the logs: a value encoded otherwise or split across strings, short
  * or rotated values. `markHidden` judges each string alone: a joiner at the edge of a mark shows as its code.
  */
+/** What a masked value shows as. */
+export const CHAT_MARKER = "‹secret›";
+
 export interface ChatMasker {
   entry(entry: ChatEntryView): ChatEntryView;
   live(live: ChatLiveView): ChatLiveView;
 }
 
 export function chatMasker(secrets: Iterable<string>): ChatMasker {
-  const redact = valuesRedactor(secrets);
+  const redact = valuesRedactor(secrets, CHAT_MARKER);
   const text = (value: string) => markHidden(redact(value));
   const url = (value: string) => redact(value) === value && markHidden(value) === value;
   const node = (each: ChatNode): ChatNode[] => {
