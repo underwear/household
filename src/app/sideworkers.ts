@@ -408,10 +408,11 @@ export class Sideworkers {
       // Admitted on the reload queue (`admit`): no reload places anything between these checks and the record that
       // takes the name, and one under way has finished, its candidates placed (or not) by then.
       await (this.deps.admit ?? (job => job()))(async () => {
+        if (await this.deps.reserved?.(caller.house, name, caller.pet)) throw new HouseholdError(taken);
+        // The saved config as it is after that wait: from here to the record taking the name there is no await.
         const latest = (await this.deps.configured()).houses.find(h => h.name === caller.house);
         if (!latest) throw new HouseholdError("Workspace was removed");
         if (latest.pets.some(pet => pet.name === name) || this.worker(caller.house, name)) throw new HouseholdError("This worker name is in use by a running sideworker or a bot; close it first or choose another name");
-        if (await this.deps.reserved?.(caller.house, name, caller.pet)) throw new HouseholdError(taken);
         // Still the bot that asked, and active: one deleted (or put in another's place) meanwhile spawns nothing.
         stillAsked();
         // And still in the conversation it asked from, now that its worktree is made: none closed or dropped meanwhile.

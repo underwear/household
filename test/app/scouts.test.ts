@@ -364,6 +364,15 @@ test('a bot replaced under its name while its call waits for the queue does not 
  await scouts.stop();
 });
 
+test('a bot being deleted (no current incarnation) gets no scout, nor does the owner start one for it',async()=>{
+ const {scouts,launches}=fixture(true,{parentIdentity:()=>undefined});
+ await expect(scouts.spawn(parent,{scout:'helper',task:'Test'})).rejects.toThrow('The calling bot is being deleted: no scout is started');
+ await expect(scouts.ownerSpawn('work','helper',{task:'Test',pet:'parent'})).rejects.toThrow('The calling bot is being deleted');
+ expect(scouts.list('work')).toEqual([]);
+ expect(launches).toEqual([]);
+ await scouts.stop();
+});
+
 test('a calling place that names another channel by its turn in the queue refuses the scout',async()=>{
  const asked:(string|undefined)[]=[];
  const {scouts,config}=fixture(true,{place:(_h,_p,place)=>{asked.push(place);return asked.length===1

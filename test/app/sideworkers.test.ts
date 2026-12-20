@@ -464,6 +464,22 @@ test("a channel closed or dropped while the worktree is made refuses the worker 
   open.store.close(); saved.store.close();
 });
 
+test("a channel the saved config drops while admission waits on reservations refuses the worker, and nothing is announced", async () => {
+  let applied: Household | undefined, checks = 0;
+  const announced: string[] = [];
+  const f = fixture({ place: (h, p, place) => fakeSpawnPlace(() => applied!)(h, p, place),
+    // The second check is admission's: the saved config drops the channel while it waits; Chat still has it open.
+    // A new save is a new object: a read taken before the wait keeps the old one.
+    reserved: async () => { if (++checks > 1) f.config.houses = [{ ...f.config.houses[0]!, channels: [] }]; return false; },
+    announce: async (_worker, text) => { announced.push(text); return { place: "parent-place", ref: "post-1" as never }; } });
+  applied = structuredClone(f.config);
+  await expect(f.workers.spawn(parent, task)).rejects.toThrow("The calling conversation is no longer available; spawn the sideworker again");
+  expect(checks).toBe(2);
+  expect(f.workers.list("home")).toEqual([]);
+  expect(announced).toEqual([]);
+  f.store.close();
+});
+
 test("the worker's origin is checked again by the place it captured, not the bot's turn now", async () => {
   const asked: (string | undefined)[] = [];
   const f = fixture();
