@@ -3,13 +3,14 @@ import { gfmFromMarkdown } from "mdast-util-gfm";
 import { toString } from "mdast-util-to-string";
 import { gfm } from "micromark-extension-gfm";
 import { codeLanguage, isBlock, linkAllowed, mergedText as merged, type ChatNode } from "../src/core/chat-view";
+import { markHidden } from "../src/core/hidden-text";
 import { decodeEntities } from "../src/core/rich-text";
 
 type Root = ReturnType<typeof fromMarkdown>;
 type Node = Root | Root["children"][number];
 
 /** The most nodes a message's tree may have, and table cells in all; past either it shows as plain text. */
-export const MARKDOWN_BUDGET = { nodes: 20_000, cells: 5_000 };
+export const MARKDOWN_BUDGET = { nodes: 5_000, cells: 5_000 };
 /** How deep the tree is mapped; a deeper subtree is its plain text. */
 const MAX_TREE = 96;
 
@@ -22,7 +23,9 @@ export class MarkdownBudgetExceeded extends Error {}
  * to `b`/`i`/`s`, inline code to `code`, a code block to `pre` (its language only when a plain name, never its
  * meta), a link to `a` when `linkAllowed` (else its text), an image to its description (a placeholder: nothing is
  * loaded). Raw HTML is skipped. References and definitions stay text as written, never resolved. A node this does
- * not know is its plain text. Rows keep their own cells (never padded to the header's width).
+ * not know is its plain text. Rows keep their own cells (never padded to the header's width). Every string it emits
+ * shows its hidden characters (`markHidden`): the parser decodes character references (`&#x202E;`,
+ * `&ZeroWidthSpace;`), which the server's masking saw only as written; a link whose address hides one is its text.
  *
  * Throws `MarkdownBudgetExceeded` past `budget`; how long parsing may take is the caller's (`markdown-renderer.ts`).
  */
@@ -81,7 +84,22 @@ export function markdownTree(markdown: string, budget = MARKDOWN_BUDGET): ChatNo
       default: return made(unknown(node));
     }
   };
-  return blocks(map(tree, 0));
+  return blocks(map(tree, 0)).flatMap(shown);
+}
+
+/** A node with every string made to show its hidden characters; a link whose address hides one, its text. */
+function shown(node: ChatNode): ChatNode[] {
+  switch (node.t) {
+    case "text": case "code": return [{ t: node.t, v: markHidden(node.v) }];
+    case "pre": return [{ ...node, v: markHidden(node.v) }];
+    case "image": return [{ t: "image", alt: markHidden(node.alt) }];
+    case "a": {
+      const c = merged(node.c.flatMap(shown));
+      return markHidden(node.url) === node.url ? [{ t: "a", url: node.url, c }] : c;
+    }
+    case "br": case "hr": return [node];
+    default: return [{ ...node, c: merged(node.c.flatMap(shown)) }];
+  }
 }
 
 /** A node this mapper has no case for (an extension's, a future mdast's): its plain text. */

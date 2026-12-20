@@ -75,8 +75,19 @@ test("past its output budget the tree is refused: a wide sparse table, too many 
   expect(() => markdownNodes(`${"|a".repeat(7500)}\n${"|-".repeat(7500)}\n${"a\n".repeat(1990)}`)).toThrow(MarkdownBudgetExceeded);
   expect(() => markdownNodes("**a** ".repeat(10_001))).toThrow(MarkdownBudgetExceeded);
   // Rows keep their own cells: a wide header with short rows is no bigger than it is written.
-  const table = markdownNodes(`${"|a".repeat(1000)}\n${"|-".repeat(1000)}\n${"a\n".repeat(1000)}`);
+  const table = markdownNodes(`${"|a".repeat(500)}\n${"|-".repeat(500)}\n${"a\n".repeat(500)}`);
   const row = table[0]?.t === "table" ? table[0].c[1] : undefined;
   expect(row?.t === "row" ? row.c.length : 0).toBe(1);
   expect(() => markdownNodes("x", { nodes: 0, cells: 0 })).toThrow(MarkdownBudgetExceeded);
+});
+
+test("character references cannot bring back hidden or bidi characters: every string shows them by their code", () => {
+  const nodes = markdownNodes("invoice&#x202E;fdp.exe a&ZeroWidthSpace;b&shy;c &#xE0041; **x &zwj; y** [l&#x200B;ink](https://e.com/) ![a&#8238;lt](x) `c​ode`\n\n[r&#x202E;ef][d]\n\n[d]: https://e.com/&#x202E; \"t\"\n\n```\npre​x\n```");
+  const strings = JSON.stringify(nodes);
+  for (const code of ["202E", "200B", "00AD", "E0041", "200D"]) expect(strings).toContain(`⟨U+${code}⟩`);
+  expect(strings).not.toMatch(/[​-‍‪-‮­]|\u{E0041}/u);
+  // A link whose address hides a character is its text.
+  expect(markdownNodes("[x](https://e.com/a​b)")).toEqual([{ t: "p", c: [{ t: "text", v: "x" }] }]);
+  // Joiners that writing needs stay as they are.
+  expect(markdownNodes("👩&zwj;💻 می&zwnj;خواهم")).toEqual([{ t: "p", c: [{ t: "text", v: "👩‍💻 می‌خواهم" }] }]);
 });
