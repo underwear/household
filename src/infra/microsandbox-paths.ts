@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, type BigIntStats, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { msbCandidate } from "./release";
@@ -223,6 +223,12 @@ export function packageRoot(realExecutable: string, userHome: string = homedir()
   return dotFolder || ["/", "/usr", "/usr/local", "/opt/homebrew", "/opt", "/home", userHome].includes(root) ? undefined : root;
 }
 
+/**
+ * A file's identity: its device, inode and birth time. The inode alone is not enough: a file system may give a
+ * removed folder's inode number to the next one made (ext4 does, at once), and its birth time tells them apart.
+ */
+export const fileIdentity = (info: BigIntStats): string => `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+
 /** Where a path really is (links and `..` resolved over its longest existing part) and, when it is there, its identity. */
 interface Place { real: string; id?: string }
 function placeOf(path: string): Place {
@@ -233,7 +239,7 @@ function placeOf(path: string): Place {
       const full = rest ? `${real === "/" ? "" : real}/${rest}` : real;
       if (rest) return { real: full };
       const info = statSync(real, { bigint: true });
-      return { real, id: `${info.dev}:${info.ino}` };
+      return { real, id: fileIdentity(info) };
     } catch {
       const parent = parentOf(existing);
       if (parent === existing) return { real: path };
@@ -248,7 +254,7 @@ export const ESSENTIAL_FOLDERS = ["home", "sandboxes", "volumes", "db"] as const
 type Essential = typeof ESSENTIAL_FOLDERS[number];
 /** What pins an msb process: the home, and the frozen user config, validated at the start. */
 export interface MicrosandboxPin { MSB_HOME: string; MSB_CONFIG_PATH: string }
-/** Where an essential folder really is and, once it is there, its identity (device and inode). */
+/** Where an essential folder really is and, once it is there, its identity (`fileIdentity`). */
 export type FolderIdentities = Record<Essential, { real: string; id?: string }>;
 /** A running daemon's pin, with its snapshot's folder identities: what a command borrowing it holds them to. */
 export interface BorrowedPin extends MicrosandboxPin {

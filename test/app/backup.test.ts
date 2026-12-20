@@ -2,7 +2,7 @@ import { HouseSkills, houseSkillsRoot } from "../../src/infra/house-skills";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { dedicatedAuthRoot } from "../../src/app/codex-auth-backup";
 import { parseManifest, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
@@ -703,7 +703,10 @@ test("an archive whose install key a start would refuse is refused before anythi
   // A Household already here, with its own key.
   const here = await household();
   const key = installKey(installKeyFile(here.paths.stateDir));
-  const snapshot = () => [readFileSync(here.paths.configFile), readFileSync(here.paths.database), readFileSync(installKeyFile(here.paths.stateDir)), readdirSync(here.paths.stateDir).sort()];
+  // The database's `-wal` and `-shm` are SQLite's own, not something restored: reading the database (the sideworker
+  // check) makes them where SQLite does not keep them already (Linux; macOS's keeps them once the database was open).
+  const sqliteOwn = new Set([`${basename(here.paths.database)}-wal`, `${basename(here.paths.database)}-shm`]);
+  const snapshot = () => [readFileSync(here.paths.configFile), readFileSync(here.paths.database), readFileSync(installKeyFile(here.paths.stateDir)), readdirSync(here.paths.stateDir).filter((name) => !sqliteOwn.has(name)).sort()];
   const before = snapshot();
   const refused = await fails(importHousehold(here.deps, truncated, { force: true }));
   expect(refused).toContain("install.key is not a key (too short): nothing was restored");

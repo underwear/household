@@ -26,6 +26,11 @@ async function probe(args: string[], rows: Row[], { mount = 30, serials = {} as 
   writeFileSync(join(proc, "self", "mountinfo"), [root,
     ...rows.map((row) => `${row.id} 20 ${row.device ?? "0:40"} / ${row.at} rw,relatime shared:1 - ${row.kind} ${row.source} rw`)].join("\n") + "\n");
   let script = GUEST_METRICS.replaceAll("'/proc/", `'${proc}/`).replaceAll("'/sys/", `'${sys}/`).replaceAll("'/var/lib/docker'", `'${docker}'`);
+  // No image's services either: on a host with Docker installed (a CI runner) the probe would dial its socket and the
+  // guest's proxy address, each up to half a second, in every run.
+  const services = "shutil.which('dockerd') is not None";
+  expect(script).toContain(services);
+  script = script.replace(services, "False");
   if (slow) script = script.replace("home_room.append(", `__import__('time').sleep(${HOME_STATFS_SECONDS + 3}) or home_room.append(`);
   const started = Date.now();
   const child = Bun.spawn(["python3", "-c", script, ...args], { stdout: "pipe", stderr: "pipe" });

@@ -468,7 +468,7 @@ test("a command borrowing the daemon's pin holds the essential folders to the da
   mkdirSync(join(home, "sandboxes"));
   const daemon = new MicrosandboxStorageWatch({ env: { MSB_HOME: home }, options: none, pinDir: state });
   const pin = { ...daemon.msbEnv!, identities: daemon.identities()!, executable: "/bin/true", reach: { roots: [] } };
-  expect(pin.identities.sandboxes).toEqual({ real: join(home, "sandboxes"), id: expect.stringMatching(/^\d+:\d+$/) });
+  expect(pin.identities.sandboxes).toEqual({ real: join(home, "sandboxes"), id: expect.stringMatching(/^\d+:\d+:\d+$/) });
   expect(new MicrosandboxStorageWatch({ env: {}, options: none, pinned: pin }).moved()).toBeUndefined();
   // Replaced after the daemon started, before the command: the command does not take the new folder as its own.
   rmSync(join(home, "sandboxes"), { recursive: true }); mkdirSync(join(home, "sandboxes"));

@@ -11,7 +11,7 @@ import type { ContainerInfo, ContainerSpec, ImageBuilder, PetRuntime } from "./r
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript, type EnvironmentSetupResult } from "./environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "./guest-services";
 import { containedFile, folderSize, freeAt, imageUse, type FolderSize, type MsbDirs } from "./host-storage";
-import { MicrosandboxStorageWatch, touchPin, type FolderIdentities, type MicrosandboxSnapshot } from "./microsandbox-paths";
+import { fileIdentity, MicrosandboxStorageWatch, touchPin, type FolderIdentities, type MicrosandboxSnapshot } from "./microsandbox-paths";
 import type { MsbReach } from "./microsandbox-isolation";
 import { HouseholdError } from "../core/errors";
 import type { DiskUse, HostFree } from "../core/metrics";
@@ -500,7 +500,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     const dirs = this.storageDirs();
     const folder = dirs ? await ownFolder(dirs.sandboxes, name) : undefined;
     const info = folder ? await lstat(folder, { bigint: true }).catch(() => undefined) : undefined;
-    return info ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : null;
+    return info ? fileIdentity(info) : null;
   }
 
   /**

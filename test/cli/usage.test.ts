@@ -17,6 +17,13 @@ async function house(...args: string[]) {
   return { code, out, err };
 }
 
+/**
+ * A test's timeout for `runs` runs of `house` at once. Each is a fresh Bun loading the whole CLI, about a third of a
+ * CPU-second, so many at once take as long as the runner's cores need to get through them all (a 3-core macOS runner:
+ * over 5 s for 27); the budget grows with the runs, never with how busy the runner happens to be.
+ */
+const forRuns = (runs: number) => Math.max(5_000, runs * 1_000);
+
 /** The words the entries of a usage start with: `house <word> …`. */
 const words = (usage: string) => new Set(usage.split("\n").flatMap((line) => /^ {2}house (\S+)/.exec(line)?.[1] ?? []));
 
@@ -30,26 +37,27 @@ test("house, house help, --help and -h: the whole usage on stdout, exit 0", asyn
   expect(new Set(runs.map((run) => run.out)).size).toBe(1);
 });
 
+const helpCases: [string[], string][] = [
+  [["scout", "--help"], "scout"], [["scouts", "-h"], "scout"], [["scout"], "scout"], [["help", "scout"], "scout"],
+  [["capability", "--help"], "capability"], [["capabilities"], "capability"],
+  [["features", "--help"], "features"], [["features"], "features"],
+  [["volume", "--help"], "volume"], [["volume"], "volume"],
+  [["migrate", "--help"], "migrate"],
+  [["bot", "--help"], "bot"], [["bot"], "bot"], [["pet", "--help"], "bot"], [["bot", "set", "--help"], "bot"],
+  [["workspace"], "workspace"], [["key"], "key"], [["secret"], "secret"], [["kept", "--help"], "kept"], [["logs", "--help"], "logs"],
+];
+
 test("a command's --help, house help <command>, and a command alone: that command's usage only, on stdout, exit 0", async () => {
-  const cases: [string[], string][] = [
-    [["scout", "--help"], "scout"], [["scouts", "-h"], "scout"], [["scout"], "scout"], [["help", "scout"], "scout"],
-    [["capability", "--help"], "capability"], [["capabilities"], "capability"],
-    [["features", "--help"], "features"], [["features"], "features"],
-    [["volume", "--help"], "volume"], [["volume"], "volume"],
-    [["migrate", "--help"], "migrate"],
-    [["bot", "--help"], "bot"], [["bot"], "bot"], [["pet", "--help"], "bot"], [["bot", "set", "--help"], "bot"],
-    [["workspace"], "workspace"], [["key"], "key"], [["secret"], "secret"], [["kept", "--help"], "kept"], [["logs", "--help"], "logs"],
-  ];
-  const runs = await Promise.all(cases.map(([args]) => house(...args)));
+  const runs = await Promise.all(helpCases.map(([args]) => house(...args)));
   runs.forEach((run, index) => {
-    const [args, word] = cases[index]!;
+    const [args, word] = helpCases[index]!;
     expect({ args, code: run.code, err: run.err }).toEqual({ args, code: 0, err: "" });
     expect(run.out).toStartWith("usage:\n");
     expect([...words(run.out)]).toEqual([word]);
   });
   expect(runs[0]!.out).toContain("house scout run <workspace> <name>");
-  expect(runs.find((_, index) => cases[index]![1] === "bot")!.out).toContain("house bot memory <workspace> <bot>"); // its lines in the others' part of the usage too
-});
+  expect(runs.find((_, index) => helpCases[index]![1] === "bot")!.out).toContain("house bot memory <workspace> <bot>"); // its lines in the others' part of the usage too
+}, forRuns(helpCases.length));
 
 test("an unknown command, its --help too: one line on stderr naming house --help, exit 2", async () => {
   const runs = await Promise.all([house("frobnicate"), house("frobnicate", "work", "--json"), house("frobnicate", "--help"), house("frobnicate", "-h"), house("help", "frobnicate")]);
@@ -58,46 +66,47 @@ test("an unknown command, its --help too: one line on stderr naming house --help
   }
 });
 
+const errorCases: [string[], string][] = [
+  [["bot", "set", "work", "owl", "--cpus", "lots"], "--cpus takes a number\nsee `house bot --help`\n"],
+  [["bot", "set", "work", "owl", "--setting", "nokey"], "--setting takes key=value\nsee `house bot --help`\n"],
+  [["bot", "frobnicate", "work", "owl"], "unknown command or missing arguments: house bot …\nsee `house bot --help`\n"],
+  [["key", "add", "k"], "unknown command or missing arguments: house key add …\nsee `house key --help`\n"],
+  [["key", "set", "k", "--allow-overage", "maybe"], "--allow-overage on|off\nsee `house key --help`\n"],
+  [["secret", "ls"], "`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token `house channel add --token`\nsee `house secret --help`\n"],
+  [["owner", "rm", "work", "telegram", "1", "--note", "x"], "--note is for `owner add`\nsee `house owner --help`\n"],
+  [["logs", "-n", "many"], "-n takes a number of lines\nsee `house logs --help`\n"],
+  [["logs", "--kind", "everything"], "--kind: daemon, agent, network\nsee `house logs --help`\n"],
+  [["scout", "ls"], "unknown command or missing arguments: house scout ls\nsee `house scout --help`\n"],
+  [["scouts", "draft", "approve", "work", "d1"], "unknown command or missing arguments: house scout draft …\nsee `house scout --help`\n"],
+  [["capability", "ls"], "unknown command or missing arguments: house capability ls\nsee `house capability --help`\n"],
+  [["volume", "add", "work", "notes"], "--path is required\nsee `house volume --help`\n"],
+  [["volume", "frobnicate", "work"], "unknown command or missing arguments: house volume …\nsee `house volume --help`\n"],
+  [["migrate", "frobnicate"], "unknown command or missing arguments: house migrate …\nsee `house migrate --help`\n"],
+  [["workspace", "show"], "unknown command or missing arguments: house workspace show\nsee `house workspace --help`\n"],
+  [["status", "now"], "unknown command or missing arguments: house status …\nsee `house status --help`\n"],
+  // A command alone with an option is no command alone: an import needs its archive.
+  [["import", "--force"], "unknown command or missing arguments: house import\nsee `house import --help`\n"],
+  // An empty --value is a mistake on the command line, not a failure running it.
+  [["key", "add", "k", "--provider", "anthropic", "--value", ""], "--value is empty: give the value, or leave --value out to give it on stdin\nsee `house key --help`\n"],
+  [["capability", "key", "add", "work", "media", "yt", "--via", "vm", "--host", "x", "--env", "X", "--value", " "], "--value is empty: give the key's value, or leave --value out to give it on stdin\nsee `house capability --help`\n"],
+  // A wrong -n is said before the daemon is asked for anything.
+  [["scout", "logs", "work", "scout-1", "-n", "many"], "-n takes a number of lines\nsee `house scout --help`\n"],
+  // The option parser's refusals, each one fixed line naming the option.
+  [["bot", "set", "work", "owl", "--cpus"], "--cpus needs a value\nsee `house bot --help`\n"],
+  [["logs", "-n", "-3"], "--lines needs a value (one starting with a dash: --lines=<value>)\nsee `house logs --help`\n"],
+  [["logs", "--follow=yes"], "--follow takes no value\nsee `house logs --help`\n"],
+  [["bot", "add", "work", "owl", "--frobnicate"], "unknown option --frobnicate\nsee `house bot --help`\n"],
+  [["--frobnicate=sk-ant-oat01-secret"], "unknown option --frobnicate\nsee `house --help`\n"],
+  [["--Sk-Ant-Oat01-Secret"], "an unknown option\nsee `house --help`\n"],
+];
+
 test("an argument or option error: the error and one line naming the command's --help, exit 2, never the whole usage", async () => {
-  const cases: [string[], string][] = [
-    [["bot", "set", "work", "owl", "--cpus", "lots"], "--cpus takes a number\nsee `house bot --help`\n"],
-    [["bot", "set", "work", "owl", "--setting", "nokey"], "--setting takes key=value\nsee `house bot --help`\n"],
-    [["bot", "frobnicate", "work", "owl"], "unknown command or missing arguments: house bot …\nsee `house bot --help`\n"],
-    [["key", "add", "k"], "unknown command or missing arguments: house key add …\nsee `house key --help`\n"],
-    [["key", "set", "k", "--allow-overage", "maybe"], "--allow-overage on|off\nsee `house key --help`\n"],
-    [["secret", "ls"], "`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token `house channel add --token`\nsee `house secret --help`\n"],
-    [["owner", "rm", "work", "telegram", "1", "--note", "x"], "--note is for `owner add`\nsee `house owner --help`\n"],
-    [["logs", "-n", "many"], "-n takes a number of lines\nsee `house logs --help`\n"],
-    [["logs", "--kind", "everything"], "--kind: daemon, agent, network\nsee `house logs --help`\n"],
-    [["scout", "ls"], "unknown command or missing arguments: house scout ls\nsee `house scout --help`\n"],
-    [["scouts", "draft", "approve", "work", "d1"], "unknown command or missing arguments: house scout draft …\nsee `house scout --help`\n"],
-    [["capability", "ls"], "unknown command or missing arguments: house capability ls\nsee `house capability --help`\n"],
-    [["volume", "add", "work", "notes"], "--path is required\nsee `house volume --help`\n"],
-    [["volume", "frobnicate", "work"], "unknown command or missing arguments: house volume …\nsee `house volume --help`\n"],
-    [["migrate", "frobnicate"], "unknown command or missing arguments: house migrate …\nsee `house migrate --help`\n"],
-    [["workspace", "show"], "unknown command or missing arguments: house workspace show\nsee `house workspace --help`\n"],
-    [["status", "now"], "unknown command or missing arguments: house status …\nsee `house status --help`\n"],
-    // A command alone with an option is no command alone: an import needs its archive.
-    [["import", "--force"], "unknown command or missing arguments: house import\nsee `house import --help`\n"],
-    // An empty --value is a mistake on the command line, not a failure running it.
-    [["key", "add", "k", "--provider", "anthropic", "--value", ""], "--value is empty: give the value, or leave --value out to give it on stdin\nsee `house key --help`\n"],
-    [["capability", "key", "add", "work", "media", "yt", "--via", "vm", "--host", "x", "--env", "X", "--value", " "], "--value is empty: give the key's value, or leave --value out to give it on stdin\nsee `house capability --help`\n"],
-    // A wrong -n is said before the daemon is asked for anything.
-    [["scout", "logs", "work", "scout-1", "-n", "many"], "-n takes a number of lines\nsee `house scout --help`\n"],
-    // The option parser's refusals, each one fixed line naming the option.
-    [["bot", "set", "work", "owl", "--cpus"], "--cpus needs a value\nsee `house bot --help`\n"],
-    [["logs", "-n", "-3"], "--lines needs a value (one starting with a dash: --lines=<value>)\nsee `house logs --help`\n"],
-    [["logs", "--follow=yes"], "--follow takes no value\nsee `house logs --help`\n"],
-    [["bot", "add", "work", "owl", "--frobnicate"], "unknown option --frobnicate\nsee `house bot --help`\n"],
-    [["--frobnicate=sk-ant-oat01-secret"], "unknown option --frobnicate\nsee `house --help`\n"],
-    [["--Sk-Ant-Oat01-Secret"], "an unknown option\nsee `house --help`\n"],
-  ];
-  const runs = await Promise.all(cases.map(([args]) => house(...args)));
+  const runs = await Promise.all(errorCases.map(([args]) => house(...args)));
   runs.forEach((run, index) => {
-    const [args, err] = cases[index]!;
+    const [args, err] = errorCases[index]!;
     expect({ args, ...run }).toEqual({ args, code: 2, out: "", err });
   });
-});
+}, forRuns(errorCases.length));
 
 test("whatever was typed, a usage error is two lines and an unknown command one: newlines and controls never get through", async () => {
   const runs = await Promise.all([house("fro\nbnicate"), house("\u001b[31mred"), house("x".repeat(80)), house("bot", "fro\nb", "work")]);
