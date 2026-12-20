@@ -38,9 +38,31 @@ export class HouseInboxes {
     private readonly history?: InboxEventStore,
     /** This install's own key (`infra/secrets.ts` `installKey`): what keys an inbox's alert ids (`alertScope`). */
     private readonly key: Uint8Array = new Uint8Array(),
+    /**
+     * Subscribers by incarnation (D-37): each subscriber's resolved as the config is taken (`setHouses`); an event's
+     * audience is only a subscriber whose incarnation then is live now. A bot being deleted (retired) is no audience
+     * from its deletion's start, and a bot made again under its name gets nothing of its predecessor's subscription
+     * until the next config names it. None: every subscriber.
+     */
+    private readonly incarnations?: { of(house: string, pet: string): string | undefined; live(id: string): boolean },
   ) {}
+  /** Each subscriber's incarnation as the config was last taken, by `house/pet`. */
+  private subscribed = new Map<string, string | undefined>();
+  /** Edits under way, by inbox: what `forgetBot` waits for. */
+  private readonly editing = new Map<string, Promise<unknown>>();
+  /** Whether the subscriber is an audience now: its incarnation as the config was taken, still live. */
+  private admits(house: string, pet: string): boolean {
+    if (!this.incarnations) return true;
+    const id = this.subscribed.get(`${house}/${pet}`);
+    return id !== undefined && this.incarnations.live(id);
+  }
+  /** The inbox's subscribers admitted now (`admits`). */
+  private audience(house: string, pets: readonly string[]): string[] { return pets.filter((pet) => this.admits(house, pet)); }
   setHouses(houses: House[]) {
     this.houses = houses;
+    // Bound to who they are now. A bot held back (its name's earlier deletion still under way) has no incarnation yet:
+    // what is polled meanwhile is not delivered to it (it gets the events that come after it is placed).
+    this.subscribed = new Map(houses.flatMap((house) => (house.inboxes ?? []).flatMap((inbox) => inbox.pets.map((pet) => [`${house.name}/${pet}`, this.incarnations?.of(house.name, pet)] as const))));
     for (const [key, controller] of this.active) {
       const found = houses.filter(h => houseFeatures(h).inboxes).flatMap(h => (h.inboxes ?? []).map(i => ({ key: stateKey(h.name, i.name), inbox: i }))).find(i => i.key === key);
       if (!found?.inbox.enabled) controller.abort();
@@ -87,13 +109,39 @@ export class HouseInboxes {
     const key = stateKey(house, name);
     if (this.blocked.has(key)) throw new HouseholdError("Inbox settings are being saved");
     this.blocked.add(key);
-    try {
+    const work = (async () => {
       this.active.get(key)?.abort();
       await this.finished.get(key);
       const result = await action();
       if (remove) this.store.delete(key);
       return result;
-    } finally { this.blocked.delete(key); }
+    })();
+    this.editing.set(key, work);
+    try { return await work; } finally { this.blocked.delete(key); if (this.editing.get(key) === work) this.editing.delete(key); }
+  }
+  /**
+   * A deleted bot is no longer an audience of the events its workspace's inboxes still have to deliver (`names`: the
+   * inboxes with state kept, configured or not): a bot made again under its name, subscribed anew, gets none of them.
+   * Each state is changed under its inbox's edit lock, so no check under way writes it back.
+   */
+  async forgetBot(house: string, pet: string, names: readonly string[]): Promise<void> {
+    const listed = (raw: string | undefined) => {
+      const state = raw ? JSON.parse(raw) as Partial<InboxState> : undefined;
+      return [...(state?.pending ?? []), ...(state?.notifications ?? [])].some((entry) => entry.pets.includes(pet));
+    };
+    for (const name of names) {
+      const key = stateKey(house, name);
+      if (!listed(this.store.get(key))) continue;
+      // An edit of the inbox under way (its settings being saved) is waited for, never a reason to fail the deletion.
+      while (this.blocked.has(key)) await this.editing.get(key)?.catch(() => {});
+      await this.edit(house, name, async () => {
+        const raw = this.store.get(key);
+        if (!listed(raw)) return;
+        const state = JSON.parse(raw!) as InboxState;
+        for (const entry of [...state.pending, ...(state.notifications ?? [])]) entry.pets = entry.pets.filter((each) => each !== pet);
+        this.store.set(key, JSON.stringify(state));
+      });
+    }
   }
   assertChange(house: string, input: HouseInbox) {
     const old = this.config(house, input.name);
@@ -164,8 +212,9 @@ export class HouseInboxes {
         // Source IDs are opaque and never need to be shown to a VM.
         item.id = id;
         const received = this.now();
-        this.history?.record(house, inbox, item, received);
-        state.pending.push({ receivedAt: new Date(received).toISOString(), item, channel: inbox.channel, pets: [...inbox.pets], delivery: inbox.delivery, delivered: [] });
+        const pets = this.audience(house, inbox.pets);
+        this.history?.record(house, { ...inbox, pets }, item, received);
+        state.pending.push({ receivedAt: new Date(received).toISOString(), item, channel: inbox.channel, pets, delivery: inbox.delivery, delivered: [] });
         state.recent.unshift({ id, title: item.title, at: new Date(this.now()).toISOString(), status: "queued" });
       }
       state.seen = [...seen].slice(-5000);
@@ -175,7 +224,7 @@ export class HouseInboxes {
       state.lastSuccess = new Date(this.now()).toISOString();
       save();
       await this.drain(house, inbox, state, save, current);
-      if (state.incident) this.notifyProblem(inbox, state, "recovered");
+      if (state.incident) this.notifyProblem(house, inbox, state, "recovered");
       state.error = undefined;
       state.failures = 0;
       state.problemSince = undefined;
@@ -188,7 +237,7 @@ export class HouseInboxes {
         state.failures += 1;
         if (state.failures >= 3 && !state.incident) {
           state.incident = randomUUID();
-          this.notifyProblem(inbox, state, "failed");
+          this.notifyProblem(house, inbox, state, "failed");
         }
       }
     } finally {
@@ -211,7 +260,7 @@ export class HouseInboxes {
     }
     return this.list(house).find(v => v.inbox.name === name)!;
   }
-  private notifyProblem(inbox: HouseInbox, state: InboxState, status: "failed" | "recovered") {
+  private notifyProblem(house: string, inbox: HouseInbox, state: InboxState, status: "failed" | "recovered") {
     const at = new Date(this.now()).toISOString();
     const item: InboxItem = {
       id: `poller-status:${state.incident}:${status}`,
@@ -223,7 +272,7 @@ export class HouseInboxes {
       occurredAt: at,
       metadata: { kind: "poller_status", status, consecutiveFailures: state.failures, problemSince: state.problemSince ?? at },
     };
-    (state.notifications ??= []).push({ item, channel: inbox.channel, pets: [...inbox.pets], delivery: "silent", receivedAt: at, delivered: [] });
+    (state.notifications ??= []).push({ item, channel: inbox.channel, pets: this.audience(house, inbox.pets), delivery: "silent", receivedAt: at, delivered: [] });
   }
   private async drain(house: string, inbox: HouseInbox, state: InboxState, save: () => void, current: () => void) {
     while (state.pending.length) {
@@ -231,14 +280,14 @@ export class HouseInboxes {
       const pending = state.pending[0]!;
       // Explicit destination changes affect future events only. Never silently reroute an old message.
       if (pending.channel !== inbox.channel) throw new Error("Pending events belong to the previous channel");
-      this.history?.record(house, { ...inbox, pets: pending.pets, delivery: pending.delivery ?? "announce" }, pending.item, Date.parse(pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at ?? new Date(this.now()).toISOString()));
+      this.history?.record(house, { ...inbox, pets: this.audience(house, pending.pets), delivery: pending.delivery ?? "announce" }, pending.item, Date.parse(pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at ?? new Date(this.now()).toISOString()));
       if (!pending.posted) {
         await this.deliver.post(house, { ...inbox, delivery: pending.delivery ?? "announce" }, pending.item);
         pending.posted = true; save();
       }
       for (const pet of pending.pets) {
         current();
-        if (pending.delivered.includes(pet) || !inbox.pets.includes(pet)) continue;
+        if (pending.delivered.includes(pet) || !inbox.pets.includes(pet) || !this.admits(house, pet)) continue;
         // A quiet subscriber has the event in its history (recorded above) and is not woken for it.
         if (inbox.quiet?.includes(pet)) { pending.delivered.push(pet); save(); continue; }
         const configured = this.houses.find(h => h.name === house)?.pets.find(p => p.name === pet);

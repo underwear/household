@@ -1,5 +1,6 @@
 import type { EnvironmentPhase } from "../core/environment";
 import type { EnvironmentSetupResult } from "./environment-setup";
+import type { HomeVolume } from "../core/names";
 
 /** What Household does with a pet's VM and its storage (MicrosandboxRuntime, host home storage); faked in tests. */
 export interface ContainerRuntime {
@@ -109,7 +110,8 @@ export type PetRuntime = Pick<ContainerRuntime,
    */
   removeContainerIf?(name: string, expected: Readonly<Record<string, string>>): Promise<"removed" | "absent" | "mismatch" | "replaced">;
   /** Detach a native resume pointer in a persistent home, only while its VM is stopped. */
-  resetSession?(volume: string, file: string): Promise<void>;
+  /** `volume`: a bot's home as a handle hands it out (or the reload queue's placement), never a name built by hand. */
+  resetSession?(volume: HomeVolume, file: string): Promise<void>;
   stopContainer?(name: string): Promise<void>;
   /** Reruns user setup in the existing VM without restarting its agent. */
   runEnvironmentSetup?(name: string, setup?: string, phase?: EnvironmentPhase): Promise<EnvironmentSetupResult>;

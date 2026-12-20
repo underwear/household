@@ -1,6 +1,6 @@
 import { PROFILES, roleOf } from "./agent-profile";
 import { z } from "zod";
-import { NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "./names";
+import { botReference, NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "./names";
 
 /**
  * A volume: a folder of the host the owner shares with some of a workspace's bots, mounted in their VMs at
@@ -33,7 +33,7 @@ export const volumeTarget = (name: string) => `${VOLUMES_ROOT}/${name}`;
 export const volumeFieldsSchema = z.strictObject({
   path: z.string().trim().min(1, "a folder is required").max(1024),
   access: z.enum(VOLUME_ACCESS),
-  bots: z.array(z.string().regex(PET_NAME_PATTERN, PET_NAME_HINT)).max(64).nullish().transform((bots) => [...new Set(bots ?? [])]),
+  bots: z.array(botReference(z.string().regex(PET_NAME_PATTERN, PET_NAME_HINT))).max(64).nullish().transform((bots) => [...new Set(bots ?? [])]),
   note: z.string().trim().max(200).regex(/^[^\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]*$/u, "a note is plain text on one line").nullish().transform((note) => note || undefined),
 });
 export type VolumeFields = z.input<typeof volumeFieldsSchema>;

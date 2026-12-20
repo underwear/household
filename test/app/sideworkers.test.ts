@@ -725,3 +725,96 @@ test("a record change that cannot be written leaves memory as it was", async () 
   f.store.set = set;
   expect(JSON.parse(f.store.get("sideworkers.v1")!).map(({ name }: { name: string }) => name)).toEqual([task.name]);
 });
+
+test("a deleted bot's sideworker names are never handed back to a bot made again under its name (nor to any other)", async () => {
+  const f = fixture();
+  await spawned(f, parent, task);
+  await f.workers.close(parent, task.name);
+  expect(f.workers.formerOf("home", parent.pet)).toEqual([task.name]);
+  f.workers.forgetBot("home", parent.pet);
+  expect(f.workers.formerOf("home", parent.pet)).toEqual([]);
+  // The same name, by a bot made again under the parent's: refused, in this run and the next.
+  await expect(f.workers.spawn(parent, task)).rejects.toThrow("whose bot is not known");
+  await expect(new Sideworkers(f.deps).spawn(parent, task)).rejects.toThrow("whose bot is not known");
+  f.store.close();
+});
+
+test("a start that ends as the daemon stops (its mailbox closed) settles quietly: its parent's notice is logged as not delivered, nothing rejects", async () => {
+  const f = fixture({ send: () => { throw new Error("the database is closed"); } });
+  const worker = await f.workers.spawn(parent, task);
+  await f.workers.started(parent.house, worker.name);
+  expect(f.logs.some((line) => line.includes("sideworker notice to home/parent not delivered: the database is closed"))).toBe(true);
+  f.store.close();
+});
+
+test("a spawn is bound to the bot that asked: deleted and made again while the spawn prepares, no worker is published for the new one", async () => {
+  let identity: string | undefined = "first";
+  let preparing!: () => void;
+  const prepared = new Promise<void>((resolve) => { preparing = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const incarnated: string[] = [];
+  const f = fixture({
+    parentIdentity: () => identity,
+    resolveDirectory: async (_h, _p, cwd) => { preparing(); await held; return cwd; },
+    incarnate: (_house, name) => { incarnated.push(name); },
+  });
+  const spawning = f.workers.spawn(parent, task);
+  await prepared;
+  identity = "second"; // its bot deleted and made again meanwhile
+  release();
+  await expect(spawning).rejects.toThrow("Your bot was deleted or replaced while this sideworker was being prepared");
+  expect([f.workers.list("home"), incarnated]).toEqual([[], []]);
+  // A bot being deleted spawns nothing at all.
+  identity = undefined;
+  await expect(f.workers.spawn(parent, task)).rejects.toThrow("Your bot is being deleted");
+  f.store.close();
+});
+
+test("a spawn queued behind a slow one is bound to the bot as it asked: deleted and made again meanwhile, neither publishes a worker nor writes into the new one's home", async () => {
+  let identity: string | undefined = "first";
+  let preparing!: () => void;
+  const prepared = new Promise<void>((resolve) => { preparing = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let slow = true;
+  const worktrees: string[] = [];
+  const f = fixture({
+    parentIdentity: () => identity,
+    resolveDirectory: async (_h, _p, cwd) => { if (slow) { slow = false; preparing(); await held; } return cwd; },
+    makeWorktree: async (_house, _pet, _cwd, name) => { worktrees.push(name); return undefined; },
+  });
+  const first = f.workers.spawn(parent, task);
+  await prepared;
+  const second = f.workers.spawn(parent, { ...task, name: "sw-queued" }); // asked by the first bot, waits behind
+  identity = "second"; // that bot deleted and made again meanwhile
+  release();
+  await expect(first).rejects.toThrow("deleted");
+  await expect(second).rejects.toThrow("deleted");
+  expect([f.workers.list("home"), worktrees]).toEqual([[], []]);
+  f.store.close();
+});
+
+test("a name reused resets the session of its home as recorded when the spawn was asked: one taken since is not the one reset", async () => {
+  let owner = "former", gating = false;
+  const resets: (string | undefined)[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let preparing!: () => void;
+  const prepared = new Promise<void>((resolve) => { preparing = resolve; });
+  const f = fixture({
+    homeOwner: () => owner,
+    resolveDirectory: async (_h, _p, cwd) => { if (gating) { preparing(); await held; } return cwd; },
+    resetSession: async (_house, _name, _agent, recorded) => { resets.push(recorded); },
+  });
+  await spawned(f, parent, task);
+  await f.workers.close(parent, task.name); // the name is used: spawning it again reuses its home
+  gating = true;
+  const again = f.workers.spawn(parent, task);
+  await prepared;
+  owner = "another"; // its home taken since
+  release();
+  await again;
+  expect(resets).toEqual(["former"]);
+  f.store.close();
+});

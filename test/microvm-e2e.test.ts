@@ -18,7 +18,7 @@ import { HostNetworkPlane } from "../src/app/host-network-plane";
 import { importHousehold } from "../src/app/import";
 import { instanceId, PetPlane } from "../src/app/pet-plane";
 import { petContainer, petDockerDisk, petVolume } from "../src/core/names";
-import { homesDirectory } from "../src/app/runtime-services";
+import { homesRoot } from "../src/app/homes";
 import { openChannels } from "../src/app/channels";
 import type { AgentAdapter } from "../src/core/agent";
 import { ensureCertificates } from "../src/infra/certificates";
@@ -88,7 +88,7 @@ beforeAll(async () => {
   if (!process.env.HOUSEHOLD_QA_BASE_IMAGE) await new DockerCli().buildImage(baseImage, claudeCodeTmux.imageContext);
   const workload = `printf '%s\\n' '${house}' > /tmp/ready; echo $$ > /tmp/main.pid; exec sleep infinity`;
   writeFileSync(join(context, "Dockerfile"), `FROM ${baseImage}\nENTRYPOINT ${JSON.stringify(["sh", "-c", workload])}\n`);
-  runtime = new MicrosandboxRuntime({ msb: resolveMsbExecutable() ?? null, builder: new DockerCli(), homesDir: homesDirectory(paths), proxyPort: proxyPort!, relayPort: relayPort! });
+  runtime = new MicrosandboxRuntime({ msb: resolveMsbExecutable() ?? null, builder: new DockerCli(), homesDir: homesRoot(paths), proxyPort: proxyPort!, relayPort: relayPort! });
   const target = { host: "localhost", port: upstream.port! };
   const agent: AgentAdapter = {
     ...claudeCodeTmux, name: house, imageContext: context, models: ["fixture"], defaultModel: "fixture", dialogs: undefined,
@@ -139,7 +139,7 @@ afterAll(async () => {
 
 test.skipIf(!enabled)("the actual daemon delivers fake Telegram and MCP through a token-authenticated VM; only the host sees the fake API key", async () => {
   telegram!.push({ message: { message_id: 500, message_thread_id: 100, is_topic_message: true, chat: { id: 42 }, from: { id: 42, first_name: "Owner" }, text: "microVM message" } });
-  const inbox = join(homesDirectory(paths), petVolume(house, "probe"), "memory", "inbox");
+  const inbox = join(homesRoot(paths), petVolume(house, "probe"), "memory", "inbox");
   await waitFor(() => existsSync(inbox) && readFileSync(inbox, "utf8").includes("microVM message"), 15_000);
   const response = await mcp("reply", { text: "reply from the isolated VM" });
   expect(response.result.isError).not.toBe(true);
@@ -266,7 +266,7 @@ test.skipIf(!enabled)("a shared folder is mounted at /volumes/<name>, read-only 
   expect(readFileSync(join(folder, "vm.txt"), "utf8")).toBe("vm\n");
   const view = (await api("GET", at)).body as { volumes: { name: string; present: boolean }[]; homes: { bot: string; hostPath: string }[] };
   expect(view.volumes).toEqual([expect.objectContaining({ name: "shared", present: true })]);
-  expect(view.homes).toEqual([expect.objectContaining({ bot: "probe", hostPath: join(homesDirectory(paths), petVolume(house, "probe")) })]);
+  expect(view.homes).toEqual([expect.objectContaining({ bot: "probe", hostPath: join(homesRoot(paths), petVolume(house, "probe")) })]);
   // A bot cannot ask for Household's own folders: refused before any card.
   expect(JSON.parse((await mcp("volume_request", { name: "state", path: paths.stateDir, reason: "test" })).result.content[0].text)).toMatchObject({ status: "refused" });
   expect((await api("DELETE", `${at}/shared`)).status).toBeLessThan(300);
@@ -304,7 +304,7 @@ test.skipIf(!enabled)("production host backup pauses/resumes a real VM and resto
   await removeByName(runtime!, pet);
   const restored = resolvePaths({ HOUSEHOLD_CONFIG_DIR: join(root, "restored-config"), HOUSEHOLD_STATE_DIR: join(root, "restored-state") });
   await importHousehold({ paths: restored, runtime: backupRuntime(restored), log: () => {} }, archive);
-  const file = join(homesDirectory(restored), petVolume(house, "probe"), "memory", "portable");
+  const file = join(homesRoot(restored), petVolume(house, "probe"), "memory", "portable");
   expect(readFileSync(file, "utf8")).toBe("portable mémoire\n");
   expect(statSync(file).mode & 0o777).toBe(0o600);
   expect(readFileSync(join(restored.tlsDir, "ca.key")).equals(ca)).toBe(true);

@@ -92,7 +92,7 @@ test("the web API lists, adds, changes and removes secrets; secret hosts do not 
   const handler = webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
     checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
-    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
   });
   const call = async (method: string, path: string, body?: unknown) => {
@@ -195,7 +195,7 @@ test("keys and secrets carry when they were added and last replaced, as Househol
   const handler = webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
     checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
-    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     credentialTimes: times,
   });
@@ -248,7 +248,7 @@ test("a slow write's answer never erases what a newer write noted: views only re
   const handler = webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
     checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: () => gate, applyWaitMs: 60_000, petStates: async () => [], channelProblem: () => undefined,
-    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     credentialTimes: times, generatedTokens: tokens,
   });

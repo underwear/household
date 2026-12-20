@@ -354,3 +354,31 @@ describe("the baseline file", () => {
     expect(runCli([], withBaseline('{"//": "x", "rules": {"vendor-names": {"src/a.ts": 0}}}')).code).toBe(0);
   });
 });
+
+describe("home-paths", () => {
+  test("only app/homes.ts and core/names.ts name bots' homes: petVolume, homesDirectory, a `.home` template, a join with \"homes\" count elsewhere", () => {
+    const src = 'import { petVolume } from "../core/names";\nconst a = petVolume("w", "b");\nconst b = `household.${h}.${p}.home`;\nconst c = join(dir, "homes");\n';
+    expect(only("home-paths", checkFile("src/app/x.ts", src)).map((h) => `${h.line} ${h.detail}`)).toEqual(["1 uses petVolume", "2 uses petVolume", "3 builds a home's name", "4 builds the homes' folder"]);
+    expect(only("home-paths", checkFile("src/infra/x.ts", src))).toHaveLength(4);
+    expect(only("home-paths", checkFile("src/app/homes.ts", src))).toEqual([]);
+    expect(only("home-paths", checkFile("src/core/names.ts", src))).toEqual([]);
+  });
+
+  test("a new writer that takes a home by its name (homeVolume, homesRoot) or makes a HomeVolume by a cast is caught; the allowlisted readers are not", () => {
+    const src = 'import { homeVolume, homesRoot } from "./homes";\nawait files.save(homeVolume(house, pet) as HomeVolume, day, name, bytes);\nconst root = homesRoot(paths);\n';
+    expect(only("home-paths", checkFile("src/app/new-writer.ts", src)).map((h) => `${h.line} ${h.detail}`)).toEqual(["1 uses homeVolume", "1 uses homesRoot", "2 makes a HomeVolume by a cast", "2 uses homeVolume", "3 uses homesRoot"]);
+    // A file allowlisted (with its reason) may name a home, never make a HomeVolume by a cast.
+    expect(only("home-paths", checkFile("src/app/monitoring.ts", src)).map((h) => h.detail)).toEqual(["makes a HomeVolume by a cast"]);
+  });
+
+  test("scoutInbox and a home's path built by concatenation are caught; in the daemon, only a use on a line that says why passes", () => {
+    const probe = 'import { scoutInbox } from "./homes";\nconst inbox = scoutInbox({ homePath: "/state/" + "homes/" + run });\nconst name = "household." + house + "." + pet + ".home";\n';
+    expect(only("home-paths", checkFile("src/app/probe.ts", probe)).map((h) => `${h.line} ${h.detail}`)).toEqual(["1 uses scoutInbox", "2 uses scoutInbox", "2 builds a home's path by concatenation", "3 builds a home's path by concatenation"]);
+    const daemon = 'const a = homeVolume(house, pet); // home-paths: names a home to the owner\nconst b = homeVolume(house, pet);\n';
+    expect(only("home-paths", checkFile("src/app/daemon.ts", daemon)).map((h) => h.line)).toEqual([2]);
+  });
+
+  test("the homes' folder built with resolve is caught too", () => {
+    expect(only("home-paths", checkFile("src/app/x.ts", 'const root = resolve(stateDir, "homes");\n')).map((h) => h.detail)).toEqual(["builds the homes' folder"]);
+  });
+});

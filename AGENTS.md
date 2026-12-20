@@ -6,7 +6,7 @@ Setup and commands: [CONTRIBUTING.md](CONTRIBUTING.md). How the system fits toge
 
 ## Layers
 
-New production code under `src/` and `web/` follows these rules; tests and `scripts/` are exempt (a test may import an adapter directly). `bun run check:rules` checks the import rules, module loaders, vendor names and module state below against a per-file baseline of today's debt (`scripts/repo-rules-baseline.json`): no file may go above its count, and a new file starts at 0. Don't copy the debt. When you remove some, the check asks you to lock it in with `bun scripts/check-repo-rules.ts --write`; never raise the baseline to make a new violation pass.
+New production code under `src/` and `web/` follows these rules; tests and `scripts/` are exempt (a test may import an adapter directly). `bun run check:rules` checks the import rules, module loaders, vendor names, module state and home paths below against a per-file baseline of today's debt (`scripts/repo-rules-baseline.json`): no file may go above its count, and a new file starts at 0. Don't copy the debt. When you remove some, the check asks you to lock it in with `bun scripts/check-repo-rules.ts --write`; never raise the baseline to make a new violation pass.
 
 - `src/core`: domain types, schemas and pure logic. No IO (files, processes, sockets, network, YAML, SQLite). It may import only pure packages (`zod`, `tldts`, `node:url`).
 - `src/infra`: IO behind small interfaces. Never imports `app`, `cli` or the adapters.
@@ -16,6 +16,7 @@ New production code under `src/` and `web/` follows these rules; tests and `scri
 - Production code is ESM: import with a static `import` or `import()` with a literal specifier, never `require`, `module.require` or `node:module` loaders.
 - `web/` is its own package. It talks to the daemon only over `/api`; from `src/` it imports response types (`import type`) and IO-free helpers from `src/core`.
 - No module-level singletons or mutable module state: pass collaborators through constructors and parameters.
+- Bots' home folders are named only in `app/homes.ts`; anything that writes into a bot's home does it through a `HomeAccess` handle bound to the bot's incarnation at the operation's start, never by building the path.
 - Parse and validate at boundaries (household.yaml, API bodies, MCP arguments, provider and messenger responses, anything read from a VM), then pass typed values inside. Expected, user-facing failures are `HouseholdError`.
 
 ## Harnesses and messengers

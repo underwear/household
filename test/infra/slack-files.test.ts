@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tempDir } from "../helpers";
 import { PetInboxFiles } from "../../src/infra/pet-inbox";
 import type { SlackFetch } from "../../src/infra/slack/client";
+import type { HomeVolume } from "../../src/core/names";
 
 const signal = () => new AbortController().signal;
 const metadata = (url = "https://files.slack.com/files-pri/F123", extra = {}) => Response.json({ ok: true, file: { name: "photo.png", mimetype: "image/png", url_private_download: url, ...extra } });
@@ -114,7 +115,7 @@ test("download filenames, including hidden and multibyte names, work with the re
   for (const name of [".env", "𝒜".repeat(100) + ".png"]) {
     let calls = 0;
     const downloaded = await slackDownload(async () => ++calls === 1 ? metadata(undefined, { name }) : new Response("file content"), "secret", "F123", signal());
-    const path = await files.save(volume, "2026-11-14", downloaded.filename, downloaded.bytes);
+    const path = await files.save(volume as HomeVolume, "2026-11-14", downloaded.filename, downloaded.bytes);
     expect(readFileSync(join(homes, volume, path), "utf8")).toBe("file content");
     expect(Buffer.byteLength(downloaded.filename)).toBeLessThanOrEqual(200);
   }

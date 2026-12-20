@@ -12,9 +12,10 @@ import { SCHEMA_VERSION } from "../infra/sqlite-store";
 import { unpackFile } from "../infra/tarball";
 import { BACKUP, parseManifest, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
 import { instanceId, ownerOf } from "./pet-plane";
-import { petContainer, petVolume } from "../core/names";
+import { petContainer } from "../core/names";
 import { VERSION } from "./version";
 import { CODEX_AUTH_BACKUP, assertAuthDestination, copyDedicatedAuth, dedicatedAuthRoot, readDedicatedAuth, subscriptionAuthKeys } from "./codex-auth-backup";
+import { homeVolume } from "./homes";
 
 /** No backup of a few pets' homes comes near this; an archive that unpacks to more is refused. */
 export const MAX_UNPACKED_BYTES = 20 * 1024 ** 3;
@@ -81,7 +82,7 @@ export async function importHousehold(
     }
     sideworkerBackupStamp(database);
     const homes = household.houses.flatMap((house) =>
-      house.pets.map((pet) => ({ house: house.name, pet: pet.name, volume: petVolume(house.name, pet.name) })),
+      house.pets.map((pet) => ({ house: house.name, pet: pet.name, volume: homeVolume(house.name, pet.name) })),
     );
     for (const name of tars) {
       if (!homes.some(({ volume }) => `${volume}.tar` === name)) log(`ignored: ${BACKUP.volumes}/${name} (no such pet in the backup's config)`);

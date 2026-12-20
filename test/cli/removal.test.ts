@@ -4,6 +4,7 @@ import type { ApiCall } from "../../src/app/daemon";
 import { serveControl } from "../../src/infra/control-socket";
 import { resolvePaths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
+import { filesChoice, type Asking } from "../../src/cli/commands";
 
 const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
 
@@ -21,18 +22,50 @@ async function house(args: string[], answer?: (call: ApiCall) => { status: numbe
   }
 }
 
-test("`house bot remove` asks the daemon's API, never edits the config itself, and says when its VM could not be deleted yet", async () => {
-  const done = await house(["bot", "remove", "work", "chair"], () => ({ status: 200, body: {} }));
-  expect(done.calls).toEqual([{ method: "DELETE", path: "/api/houses/work/pets/chair" }]);
-  expect(done.out).toBe("bot 'chair' removed from workspace 'work' (its files stay on disk)\n");
-  const waiting = await house(["bot", "rm", "work", "chair"], () => ({ status: 200, body: { deleting: ["chair"] } }));
+test("`house bot remove` asks the daemon's API with the owner's choice for its files, never edits the config itself, and says when its VM could not be deleted yet", async () => {
+  const done = await house(["bot", "remove", "work", "chair", "--keep-files"], () => ({ status: 200, body: {} }));
+  expect(done.calls).toEqual([{ method: "DELETE", path: "/api/houses/work/pets/chair?files=keep" }]);
+  expect(done.out).toBe("bot 'chair' removed from workspace 'work'\n");
+  const archived = await house(["bot", "remove", "work", "chair", "--keep-files"], () => ({ status: 200, body: { outcomes: [{ pet: "chair", vm: "deleted", disk: "deleted", files: "archived", archive: "/state/homes/archived/work/chair-20261219T084218Z" }] } }));
+  expect(archived.out).toContain("work/chair: its VM was deleted, its Docker disk deleted; its home folder and memory are archived in /state/homes/archived/work/chair-20261219T084218Z");
+  const deleted = await house(["bot", "rm", "work", "chair", "--delete-files"], () => ({ status: 200, body: {} }));
+  expect(deleted.calls).toEqual([{ method: "DELETE", path: "/api/houses/work/pets/chair?files=delete" }]);
+  const waiting = await house(["bot", "rm", "work", "chair", "--delete-files"], () => ({ status: 200, body: { deleting: ["chair"] } }));
   expect(waiting.out).toContain("chair: VM not deleted yet; each reload tries again");
-  const refused = await house(["bot", "rm", "work", "nobody"], () => ({ status: 404, body: { error: "workspace 'work' has no bot 'nobody'" } }));
+  const refused = await house(["bot", "rm", "work", "nobody", "--keep-files"], () => ({ status: 404, body: { error: "workspace 'work' has no bot 'nobody'" } }));
   expect(refused.code).toBe(1);
   expect(refused.out).toContain("workspace 'work' has no bot 'nobody'");
-  const down = await house(["bot", "rm", "work", "chair"]);
+  const down = await house(["bot", "rm", "work", "chair", "--keep-files"]);
   expect(down.code).toBe(1);
   expect(down.out).toContain("daemon not running");
+});
+
+test("deleting a bot or a workspace without --keep-files or --delete-files, not on a terminal: refused, nothing asked of the daemon", async () => {
+  for (const args of [["bot", "rm", "work", "chair"], ["workspace", "delete", "work"]]) {
+    const run = await house(args, () => ({ status: 200, body: {} }));
+    expect(run.code).toBe(2);
+    expect(run.calls).toEqual([]);
+    expect(run.out).toContain("files: pass --keep-files (home folder archived, with its memory) or --delete-files");
+  }
+  const both = await house(["bot", "rm", "work", "chair", "--keep-files", "--delete-files"], () => ({ status: 200, body: {} }));
+  expect(both.code).toBe(2);
+  expect(both.calls).toEqual([]);
+  expect(both.out).toContain("--keep-files or --delete-files, not both");
+});
+
+test("on a terminal, the choice is asked: keeping the files is the default answer; anything but keep or delete removes nothing", async () => {
+  const asked: string[] = [];
+  const terminal = (answer: string): Asking => ({ interactive: true, ask: async (question) => { asked.push(question); return answer; } });
+  expect(await filesChoice({}, "its", terminal(""))).toBe("keep");
+  expect(await filesChoice({}, "its", terminal("Keep"))).toBe("keep");
+  expect(await filesChoice({}, "its", terminal(" d "))).toBe("delete");
+  expect(await filesChoice({}, "its", terminal("delete"))).toBe("delete");
+  await expect(filesChoice({}, "its", terminal("y"))).rejects.toThrow("nothing was removed: answer keep or delete");
+  expect(asked[0]).toContain("[K]eep/[d]elete");
+  // A flag given is the answer: nothing is asked.
+  expect(await filesChoice({ "delete-files": true }, "its", terminal("keep"))).toBe("delete");
+  expect(asked).toHaveLength(5);
+  await expect(filesChoice({}, "its", { interactive: false, ask: async () => "keep" })).rejects.toThrow("pass --keep-files");
 });
 
 test("`house kept rm` deletes the kept VM as listed now, by its identity", async () => {

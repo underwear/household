@@ -111,6 +111,9 @@ export class History {
     return { ...(id ? { id } : {}), name: sender.name, trust: meta?.interaction ? "automation" : conversation.trust(sender.ref) };
   }
 
+  /** A deleted bot's search allowance goes: a bot made again under its name starts with a full one. */
+  forgetBot(house: string, pet: string): void { this.budgets.delete(`${house}/${pet}`); }
+
   private budget(house: string, pet: string): TokenBucket {
     const name = `${house}/${pet}`;
     const { perMinute, burst } = this.limits;

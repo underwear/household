@@ -54,6 +54,7 @@
     "module-mutable-state": {
       "web/api.ts": 1
     },
-    "no-commonjs-loaders": {}
+    "no-commonjs-loaders": {},
+    "home-paths": {}
   }
 }

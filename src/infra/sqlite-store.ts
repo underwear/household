@@ -1,5 +1,6 @@
 import { InboxEventStore } from "./inbox-event-store";
 import { MemoryStore } from "./memory-store";
+import { IncarnationStore } from "./incarnation-store";
 import type { AgentEvent } from "../core/agent-events";
 import { CronStore } from "./cron-store";
 import { WhatsAppStore } from "./whatsapp/store";
@@ -30,6 +31,36 @@ export interface MessageStore {
   /** The ids of a pet's messages the security system refused after message `after`, oldest first. */
   rejectedAfter(house: string, pet: string, after: number): number[];
 }
+
+/**
+ * What a deleted bot leaves in the database, removed whole in one transaction (`forgetBot`) so that a bot made later
+ * under its name inherits none of it (`BOT_TABLES` says how, table by table). The workspace's chat records stay
+ * (`BOT_TABLES_KEPT`: other bots' journals and the owner's chat hold them).
+ */
+export interface BotRecords {
+  forgetBot(house: string, pet: string): void;
+  hasBotRecords(house: string, pet: string): boolean;
+  /** The names of the workspace that have something of a bot's in the records (`hasBotRecords`). */
+  botsWithRecords(house: string): string[];
+}
+
+/** Every table that holds a bot's rows, by its name or by reference to them, and what a bot's deletion does with them. */
+export const BOT_TABLES: Readonly<Record<string, string>> = {
+  messages: "its queue: those not answered or failed yet fail (never delivered to anyone); the rest stay as the workspace's record",
+  cron_jobs: "its scheduled tasks: deleted",
+  cron_runs: "its scheduled tasks' runs: deleted",
+  cron_events: "its scheduled tasks' events: deleted",
+  pet_memory: "its memory: deleted (its search index follows)",
+  pet_memory_history: "its memory's history: deleted",
+  chat_journal: "its journal, what its history tools read: deleted",
+  inbox_event_pets: "the inbox events it was an audience of: no longer its (the events stay the workspace's)",
+};
+/** Tables with a column that names a bot or its place, that a bot's deletion keeps, and why. */
+export const BOT_TABLES_KEPT: Readonly<Record<string, string>> = {
+  chat_messages: "the workspace's chat as the people saw it: who a message was to, and where; no bot reads it but through its journal",
+  home_owners: "whose each home is, by incarnation: a deletion releases its own as it moves them; another's stays",
+  incarnations: "the lives of names: a deletion retires the bot's (and its sideworkers'), never removes it, so what is bound to one stays bound to it",
+};
 
 /**
  * Messages of each house's chat, under Household's ids (`m<n>`, counted in each channel: a message is named by its
@@ -187,12 +218,13 @@ export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed,
 });
 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
-export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore {
+export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
   private readonly db: Database;
   readonly crons: CronStore;
   readonly memory: MemoryStore;
   readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
+  readonly incarnations: IncarnationStore;
 
   constructor(path: string) {
     this.db = new Database(path, { create: true, strict: true });
@@ -202,6 +234,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.memory = new MemoryStore(this.db);
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
+    this.incarnations = new IncarnationStore(this.db);
   }
 
   cronEvent(ids: number[], event: AgentEvent) { this.crons.event(ids,event); }
@@ -251,6 +284,28 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       .query<{ id: number }, [string, string, number]>("SELECT id FROM messages WHERE house = ? AND pet = ? AND status = 'rejected' AND origin != 'inbox' AND id > ? ORDER BY id")
       .all(house, pet, after)
       .map(({ id }) => id);
+  }
+
+  forgetBot(house: string, pet: string): void {
+    this.db.transaction(() => {
+      this.db.run("UPDATE messages SET status = 'failed', updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", [house, pet]);
+      this.crons.purge(house, pet);
+      this.memory.purge(house, pet);
+      this.db.run("DELETE FROM chat_journal WHERE house = ? AND pet = ?", [house, pet]);
+      this.db.run("DELETE FROM inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", [pet, house]);
+    }).immediate();
+  }
+
+  /** Whether the records hold anything of the bot's (`BOT_TABLES`), as a deleted bot that ran leaves until `forgetBot`. */
+  botsWithRecords(house: string): string[] {
+    return this.db.query<{ pet: string }, string[]>(`SELECT pet FROM messages WHERE house = ? AND status IN ('received', 'dispatching', 'delivered') UNION SELECT pet FROM cron_jobs WHERE house = ?
+      UNION SELECT pet FROM pet_memory WHERE house = ? UNION SELECT pet FROM chat_journal WHERE house = ?`).all(house, house, house, house).map((row) => row.pet);
+  }
+
+  hasBotRecords(house: string, pet: string): boolean {
+    const any = (sql: string, ...args: string[]) => this.db.query<{ one: number }, string[]>(`SELECT 1 AS one FROM ${sql} LIMIT 1`).get(...args) !== null;
+    return any("messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", house, pet) || any("cron_jobs WHERE house = ? AND pet = ?", house, pet)
+      || any("pet_memory WHERE house = ? AND pet = ?", house, pet) || any("chat_journal WHERE house = ? AND pet = ?", house, pet);
   }
 
   remember(house: string, { refs, journals, ...record }: NewChatRecord): ChatRecord {

@@ -147,3 +147,48 @@ test("workers read parent scripts and execute in their own VM without changing p
   await expect(environment.updateEnvironment("work", "sw-test", { setup: "oops" })).rejects.toThrow("inherit");
   expect((await environment.getEnvironment("work", "sibling")).setup).toBe("install-parent-tools");
 });
+
+test("a notified restart runs only for the bot it was asked for: deleted (and another made under its name) during the notice, nothing restarts", async () => {
+  const { config } = fixture();
+  const restarted: unknown[][] = [];
+  let current = "first";
+  let noticed!: () => void;
+  const notice = new Promise<void>((resolve) => { noticed = resolve; });
+  let finish!: () => void;
+  const environment = petEnvironment(config, {
+    environmentSetupResult: () => undefined,
+    runEnvironmentSetup: async () => { throw new Error("unused"); },
+  }, async (job) => job(), () => true,
+  async (...args) => { restarted.push(args); },
+  async () => { noticed(); await new Promise<void>((resolve) => { finish = resolve; }); return () => {}; },
+  undefined, undefined,
+  () => { const asked = current; return { valid: () => current === asked }; });
+  const restart = environment.restartEnvironment("work", "sibling", "notify");
+  await notice;
+  current = "second"; // the bot deleted and made again while it was being told
+  finish();
+  await expect(restart).rejects.toThrow("the bot was deleted (or another made under its name) while this waited");
+  expect(restarted).toEqual([]);
+});
+
+test("a notified disable runs only for the bot it was asked for: deleted (and another made under its name) during the notice, nothing is disabled", async () => {
+  const { config } = fixture();
+  const disabled: unknown[][] = [];
+  let current = "first";
+  let noticed!: () => void;
+  const notice = new Promise<void>((resolve) => { noticed = resolve; });
+  let finish!: () => void;
+  const environment = petEnvironment(config, {
+    environmentSetupResult: () => undefined,
+    runEnvironmentSetup: async () => { throw new Error("unused"); },
+  }, async (job) => job(), () => true, async () => {},
+  async () => { noticed(); await new Promise<void>((resolve) => { finish = resolve; }); return () => {}; },
+  async (...args) => { disabled.push(args); }, undefined,
+  () => { const asked = current; return { valid: () => current === asked }; });
+  const disabling = environment.disableEnvironment!("work", "sibling", "notify");
+  await notice;
+  current = "second";
+  finish();
+  await expect(disabling).rejects.toThrow("while this waited: nothing was done");
+  expect(disabled).toEqual([]);
+});

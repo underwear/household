@@ -363,6 +363,17 @@ export class Delivery {
     box.awaiting = box.awaiting.filter(message => message.origin !== "inbox");
   }
 
+  /**
+   * A deleted bot: its mailbox goes, with what it held (its queue in the store fails with it, `BotRecords.forgetBot`), so
+   * a bot placed again under its name, even in this reload, starts with an empty one.
+   */
+  forget(house: string, pet: string): void {
+    const name = key(house, pet);
+    this.boxes.get(name)?.close();
+    this.boxes.delete(name);
+    this.suspended.delete(name);
+  }
+
   stop(): void {
     for (const box of this.boxes.values()) box.close();
     this.boxes.clear();

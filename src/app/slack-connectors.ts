@@ -168,6 +168,17 @@ export class SlackConnectors {
     if (policy !== undefined) { c.writePolicy = connectorWritePolicySchema.parse(policy); c.allowWrite = policy !== "disabled" && SLACK_WRITE_SCOPES.some(scope => c.scopes.includes(scope)); }
     c.pets = allowed; this.write(items); if (lost || changed) this.abort(id); return this.view(c);
   }
+  /**
+   * A deleted bot is no longer bound to any connection of its workspace (an owner's edit binds a bot made again under
+   * its name anew); work under way for it is cancelled.
+   */
+  forgetBot(house: string, pet: string) {
+    const items = this.read();
+    const bound = items.filter(c => c.house === house && c.pets.includes(pet));
+    if (!bound.length) return;
+    for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); this.abort(c.id); }
+    this.write(items);
+  }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
   disconnect(house: string, id: string) {
     this.house(house);

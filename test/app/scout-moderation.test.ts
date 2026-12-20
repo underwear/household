@@ -3,12 +3,13 @@ import { Scouts } from "../../src/app/scouts";
 import type { ScoutDeps } from "../../src/app/scouts";
 import type { ScoutFile, ScoutRun } from "../../src/core/scouts";
 import { scoutDefinitionSchema } from "../../src/infra/config-schema";
+import { waitFor } from "../helpers";
 
 const definition = { ...scoutDefinitionSchema.parse({ name: "browser", title: "Browser", description: "Test" }), agent: "codex-app-server", key: "codex", resources: { cpus: 1, memoryMiB: 1024 } };
 const files: ScoutFile[] = [{ id: "file-1", type: "pdf", size: 184320, sha256: "aa" }, { id: "file-2", type: "html", size: 12288, sha256: "bb" }];
 
 /** A running scout whose owner cards are answered in order by `answers` (undefined: left open). */
-function fixture(answers: ("yes" | "no")[], names: Record<string, string> = { "file-1": "ticket.pdf", "file-2": "receipt.html" }) {
+function fixture(answers: ("yes" | "no")[], names: Record<string, string> = { "file-1": "ticket.pdf", "file-2": "receipt.html" }, overrides: Partial<ScoutDeps> = {}) {
   const values = new Map<string, string>(), sent: string[] = [], cards: string[] = [], passed: string[][] = [];
   const run: ScoutRun = { capabilities: [], id: "scout-test", house: "work", scout: "browser", parent: "sibling", task: "test", report: "pet", status: "running", createdAt: Date.now(), steps: 0, actions: [], secretRequests: [], files: [], definition };
   values.set("scouts.runs.v1", JSON.stringify([run]));
@@ -20,6 +21,7 @@ function fixture(answers: ("yes" | "no")[], names: Record<string, string> = { "f
     collect: async () => files, fileNames: async () => names,
     passFiles: async (_r, ids) => { passed.push(ids); return ids.map(id => `/home/agent/inbox/scout-${id}`); },
     title: (_h, pet) => pet === "sibling" ? "🤖 Sibling" : pet,
+    ...overrides,
   };
   const scouts = new Scouts(deps);
   scouts.run("work", "scout-test")!.status = "running";
@@ -77,4 +79,32 @@ test("a file's name on its card is shown as it reads: characters no one sees are
   await settle();
   expect(f.cards[1]).toContain("File: <code>ticketfdp.exe</code>");
   expect(f.cards[2]).toContain("File: <code>file-2</code>"); // nothing visible left: its handle
+});
+
+test("what the owner passes goes only to the bot the scout asked for: deleted (and another made under its name) while the cards wait, nothing is given", async () => {
+  let current = "first";
+  const logs: string[] = [];
+  const f = fixture([], undefined, {
+    parentOf: (run) => ({ valid: () => current === run.parentIncarnation, home: { house: "work", pet: "sibling", incarnation: run.parentIncarnation, run: () => Promise.reject(new Error("not this bot")) } }),
+    // The owner answers once the bot was deleted and made again.
+    choose: async () => { current = "second"; return "yes"; },
+    log: (text) => logs.push(text),
+  });
+  f.scouts.run("work", "scout-test")!.parentIncarnation = "first"; // as the run started
+  await f.scouts.parentSend(self, "Booked: seat 14", ["/work/out/ticket.pdf"]);
+  await waitFor(() => logs.filter((line) => line.includes("is not given to sibling")).length === 3); // the text, and each of its two files
+  expect([f.sent, f.passed]).toEqual([[], []]);
+});
+
+test("a scout run is bound to its bot as it started: deleted and made again while the run works, nothing the run sends reaches the new one", async () => {
+  const current = "second"; // the bot was deleted and made again since the run started (for "first")
+  const logs: string[] = [];
+  const f = fixture(["yes", "yes", "yes"], undefined, {
+    parentOf: (run) => ({ valid: () => current === run.parentIncarnation, home: { house: "work", pet: "sibling", incarnation: run.parentIncarnation, run: () => Promise.reject(new Error("not this bot")) } }),
+    log: (text) => logs.push(text),
+  });
+  f.scouts.run("work", "scout-test")!.parentIncarnation = "first";
+  await f.scouts.parentSend(self, "Booked: seat 14", ["/work/out/ticket.pdf"]);
+  await waitFor(() => logs.filter((line) => line.includes("is not given to sibling")).length === 3);
+  expect([f.sent, f.passed]).toEqual([[], []]);
 });

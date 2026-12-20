@@ -754,3 +754,58 @@ test('a run masks its values at any length: a 1- and a 2-character secret too',a
   expect(scouts.redact('work',id,'pin=7 code=Q9')).toBe('pin=[masked] code=[masked]');
   await scouts.stop();
 });
+
+test('a run is bound to its bot as it starts: deleted and made again while it runs, what the run says goes to none',async()=>{
+ let current='first';
+ const logs:string[]=[];
+ const {scouts,sent}=fixture(true,{
+  parentIdentity:()=>current,
+  parentOf:(run)=>({valid:()=>current===run.parentIncarnation,home:{house:'work',pet:'parent',incarnation:run.parentIncarnation,run:()=>Promise.reject(new Error('not this bot'))}}),
+  log:(text)=>logs.push(text),
+ });
+ const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',report:'pet'});
+ expect(scouts.run('work',id)!.parentIncarnation).toBe('first');
+ current='second'; // the bot deleted and made again while the run works
+ const before=sent.length;
+ expect(await scouts.finish({house:'work',pet:id},'success')).toMatchObject({outcome:'success'});
+ expect(sent.slice(before).filter(s=>s.pet==='parent')).toEqual([]);
+ expect(logs.some(line=>line.includes('not told to parent: that bot was deleted'))).toBe(true);
+ await scouts.stop();
+});
+
+test('a bot made again under its name is not the run\'s bot: it cannot refuse a secret of its predecessor\'s run',async()=>{
+ const {scouts}=fixture(true,{parentIdentity:()=>'first',parentOf:(run)=>({valid:()=>true,home:{house:'work',pet:'parent',incarnation:run.parentIncarnation,run:()=>Promise.reject(new Error('unused'))}})});
+ const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
+ await scouts.askSecret({house:'work',pet:id},'token');
+ expect(()=>scouts.refuseSecret({house:'work',pet:'parent',incarnation:'second'},id,'token')).toThrow('Only the calling bot may do this');
+ expect(scouts.run('work',id)!.secretRequests).toEqual([{key:'token',status:'pending'}]);
+ await scouts.stop();
+});
+
+test('a run from before runs were bound to their bot is bound at the start to its bot as it is then: a bot made later under the name is not its bot',async()=>{
+ // Recorded before: no parentIncarnation (no incarnations known then).
+ const before=fixture(true);
+ const {id}=await before.scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
+ await before.scouts.askSecret({house:'work',pet:id},'token');
+ expect(before.scouts.run('work',id)!.parentIncarnation).toBeUndefined();
+ // The start after the upgrade: its bot is "first" then; "second" is one made later under the name.
+ const after=fixture(true,{parentIdentity:()=>'first',parentOf:(run)=>({valid:()=>true,home:{house:'work',pet:'parent',incarnation:run.parentIncarnation,run:()=>Promise.reject(new Error('unused'))}})});
+ for(const [key,value] of before.state)after.state.set(key,value);
+ await before.scouts.stop();
+ const restarted=new Scouts({...(after.scouts as unknown as {deps:ScoutDeps}).deps});
+ restarted.stampParents(()=> 'first');
+ expect(restarted.run('work',id)!.parentIncarnation).toBe('first');
+ expect(()=>restarted.refuseSecret({house:'work',pet:'parent',incarnation:'second'},id,'token')).toThrow('Only the calling bot may do this');
+ // Its own bot is still its bot (the run itself ended with the restart: that is all it is told).
+ expect(()=>restarted.refuseSecret({house:'work',pet:'parent',incarnation:'first'},id,'token')).not.toThrow('Only the calling bot may do this');
+ await restarted.stop();await after.scouts.stop();
+});
+
+test('scout_cancel stays the workspace\'s: any bot of it may stop a run, one made again under its bot\'s name too',async()=>{
+ const {scouts}=fixture(true,{parentIdentity:()=>'first',parentOf:(run)=>({valid:()=>true,home:{house:'work',pet:'parent',incarnation:run.parentIncarnation,run:()=>Promise.reject(new Error('unused'))}})});
+ const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
+ const tool=scoutTools(scouts,()=>true).find(t=>t.name==='scout_cancel')!;
+ await tool.call({house:'work',pet:'parent',incarnation:'second'},{id});
+ expect(scouts.status(parent,id).status).toBe('cancelled');
+ await scouts.stop();
+});

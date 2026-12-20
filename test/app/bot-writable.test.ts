@@ -5,7 +5,8 @@ import { doctor } from "../../src/app/doctor";
 import { knownAgents } from "../../src/app/agents";
 import { messengerSetup } from "../../src/app/channel-fields";
 import { petMountPlan } from "../../src/app/pet-plane";
-import { botWritableHostPaths, homesDirectory, microvmRuntime } from "../../src/app/runtime-services";
+import { botWritableHostPaths, microvmRuntime } from "../../src/app/runtime-services";
+import { homesRoot } from "../../src/app/homes";
 import { ConfigStore } from "../../src/infra/config-store";
 import { BUILTIN_SKILLS, houseSkillsRoot } from "../../src/infra/house-skills";
 import { tlsFiles } from "../../src/infra/certificates";
@@ -43,7 +44,7 @@ async function household() {
 test("the folders bots can write to come from the one builder of VM mounts: every home, shared skills, scout run, shared folder", async () => {
   const { paths, shared } = await household();
   const writable = await botWritableHostPaths(paths);
-  for (const path of [homesDirectory(paths), houseSkillsRoot(paths.stateDir), scoutRunsRoot(paths.stateDir), shared]) expect(writable).toContain(path);
+  for (const path of [homesRoot(paths), houseSkillsRoot(paths.stateDir), scoutRunsRoot(paths.stateDir), shared]) expect(writable).toContain(path);
   // Every mount the builder makes that a bot could write through says where: a new one cannot slip past the inventory.
   for (const placed of [{ house: "work", pet: "a", volumes: [{ name: "v", path: "/v", access: "write" as const }] }, { house: "work", pet: "b", sideworker: { parent: "a", cwd: "/" } },
     { house: "work", pet: "c", scout: { homePath: "/s/home", skillsPath: "/s/skills" } as never }]) {
@@ -58,9 +59,9 @@ test("no msb runs on a file a bot can write to: msb under the homes root, libkru
   const { paths } = await household();
   const writable = await botWritableHostPaths(paths);
   // msb found on PATH inside the homes root: never taken.
-  const planted = fakeMsb(join(homesDirectory(paths), "household.work.sibling.home", "bin", "msb"));
+  const planted = fakeMsb(join(homesRoot(paths), "household.work.sibling.home", "bin", "msb"));
   expect(resolveMsbExecutable({ PATH: join(planted, "..") }, writable)).toBeUndefined();
-  await expect(microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: planted } }).listContainers("x")).rejects.toThrow(`microsandbox's msb ${planted} is in a folder bots can write to or that is shared (${homesDirectory(paths)})`);
+  await expect(microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: planted } }).listContainers("x")).rejects.toThrow(`microsandbox's msb ${planted} is in a folder bots can write to or that is shared (${homesRoot(paths)})`);
   // A fine msb, but its config points libkrunfw into a house's shared skills: refused right before the launch.
   const msb = fakeMsb(join(realpathSync(tempDir()), "bin", "msb"));
   writeFileSync(join(process.env.MSB_HOME!, "config.json"), JSON.stringify({ paths: { libkrunfw: join(houseSkillsRoot(paths.stateDir), "work", "libkrunfw.so.5.6.1") } }));
@@ -90,9 +91,9 @@ test("a managed config pointing agentd into a bot's home after the start is refu
   writeFileSync(managedFile, "{}", { mode: 0o600 });
   const runtime = microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: fakeMsb(join(realpathSync(tempDir()), "bin", "msb")) }, options: { managedFile, managedOwner: process.getuid!() } });
   expect(await runtime.listContainers("x")).toEqual([]);
-  const agentd = join(homesDirectory(paths), "household.work.sibling.home", "agentd");
+  const agentd = join(homesRoot(paths), "household.work.sibling.home", "agentd");
   writeFileSync(managedFile, JSON.stringify({ overrides: { paths: { agentd } } }), { mode: 0o600 });
-  await expect(runtime.listContainers("x")).rejects.toThrow(`microsandbox's agentd ${agentd} is in a folder bots can write to or that is shared (${homesDirectory(paths)})`);
+  await expect(runtime.listContainers("x")).rejects.toThrow(`microsandbox's agentd ${agentd} is in a folder bots can write to or that is shared (${homesRoot(paths)})`);
   writeFileSync(managedFile, "{}", { mode: 0o600 });
   expect(await runtime.listContainers("x")).toEqual([]); // put back: msb runs again
 });
@@ -140,9 +141,9 @@ test("a share overlapping msb withholds only its own bot: the other is placed, a
 
 test("msb under the homes root, which every bot reaches, blocks every placement and every launch, saying why", async () => {
   const { paths } = await household();
-  const planted = fakeMsb(join(homesDirectory(paths), "bin", "msb"));
+  const planted = fakeMsb(join(homesRoot(paths), "bin", "msb"));
   const runtime = microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: planted }, options: { managedFile: null } });
-  const why = `microsandbox's msb ${planted} is in a folder bots can write to or that is shared (${homesDirectory(paths)})`;
+  const why = `microsandbox's msb ${planted} is in a folder bots can write to or that is shared (${homesRoot(paths)})`;
   expect(runtime.msbIsolation([realpathSync(tempDir())])).toContain(why); // any placement, whatever its own shares
   await expect(runtime.listContainers("x")).rejects.toThrow(why);
 });
@@ -158,9 +159,9 @@ test("after a restart of Household, a share mounted in a VM still running counts
   const msbDir = realpathSync(tempDir());
   const executable = fakeMsb(join(msbDir, "bin", "msb"));
   // A VM left running by the Household before, mounting (read-only: reading msb's files is a breach too) the folder that holds msb.
-  vmMounting(process.env.MSB_HOME!, "household.work.owl", `home_agent_1:${homesDirectory(paths)}/x:uid=1000,gid=1000`, `volumes_nas_1:${msbDir}:ro,uid=1000,gid=1000`);
+  vmMounting(process.env.MSB_HOME!, "household.work.owl", `home_agent_1:${homesRoot(paths)}/x:uid=1000,gid=1000`, `volumes_nas_1:${msbDir}:ro,uid=1000,gid=1000`);
   const runtime = microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: executable }, options: { managedFile: null } });
-  expect(runtime.mountedShares()).toEqual({ shares: [{ path: `${homesDirectory(paths)}/x`, readOnly: false }, { path: msbDir, readOnly: true }] });
+  expect(runtime.mountedShares()).toEqual({ shares: [{ path: `${homesRoot(paths)}/x`, readOnly: false }, { path: msbDir, readOnly: true }] });
   // No plane yet (Household just started): every VM there is counts.
   await expect(runtime.listContainers("x")).rejects.toThrow(`is in a folder bots can write to or that is shared (${msbDir})`);
   // The plane knows its VMs: running, the share counts; stopped (confirmed), it does not.
@@ -190,7 +191,7 @@ test("read-only mounts count both ways: one inside msb's storage is refused; the
   const always = petMountPlan({ house: "work", pet: "owl" }, "/home/agent", join(houseSkillsRoot(paths.stateDir), "work"), "disk", { builtinSkills: BUILTIN_SKILLS, caCert: tlsFiles(paths.tlsDir).caCert })
     .flatMap(({ mount }) => (mount.type === "bind" && mount.readOnly ? [`${mount.target.replaceAll("/", "_")}:${mount.source}:ro,uid=1000,gid=1000`] : []));
   expect(always).toHaveLength(2);
-  vmMounting(msbHome, "household.work.owl", `home_agent_1:${homesDirectory(paths)}/x:uid=1000,gid=1000`, ...always);
+  vmMounting(msbHome, "household.work.owl", `home_agent_1:${homesRoot(paths)}/x:uid=1000,gid=1000`, ...always);
   expect(await runtime.listContainers("x")).toEqual([]);
   // A share read-only inside msb's storage (where it keeps its VMs): bots would read their disks.
   vmMounting(msbHome, "household.work.lark", `volumes_nas_1:${realpathSync(msbHome)}/sandboxes:ro,uid=1000,gid=1000`);
@@ -212,7 +213,7 @@ test("a live VM whose mounts cannot be read leaves what bots reach unknown: no p
   rmSync(join(msbHome, "sandboxes", "household.work.owl", "external-mounts.json"));
   await expect(runtime.listContainers("x")).rejects.toThrow(why);
   // Readable again: msb runs.
-  vmMounting(msbHome, "household.work.owl", `home_agent_1:${homesDirectory(paths)}/x:uid=1000,gid=1000`);
+  vmMounting(msbHome, "household.work.owl", `home_agent_1:${homesRoot(paths)}/x:uid=1000,gid=1000`);
   expect(await runtime.listContainers("x")).toEqual([]);
   // Gone (msb holds no VM of that name any more): it reaches nothing, so it is skipped.
   rmSync(join(msbHome, "sandboxes", "household.work.owl"), { recursive: true });
@@ -224,7 +225,7 @@ test("a VM folder that cannot be read, or a mount entry not understood, leaves w
   const { paths } = await household();
   const msbHome = process.env.MSB_HOME!;
   const runtime = microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: fakeMsb(join(realpathSync(tempDir()), "bin", "msb")) }, options: { managedFile: null } });
-  vmMounting(msbHome, "household.work.owl", `home_agent_1:${homesDirectory(paths)}/x:uid=1000,gid=1000`);
+  vmMounting(msbHome, "household.work.owl", `home_agent_1:${homesRoot(paths)}/x:uid=1000,gid=1000`);
   const sandboxes = join(msbHome, "sandboxes"), folder = join(sandboxes, "household.work.owl");
   // msb's VMs folder not open to Household (EACCES): a live VM's folder there can be neither found nor ruled out.
   chmodSync(sandboxes, 0o000);
@@ -246,8 +247,8 @@ test("a VM folder that cannot be read, or a mount entry not understood, leaves w
     await expect(runtime.listContainers("x")).rejects.toThrow("what bots can reach is not known: a mount of VM household.work.owl is not understood");
   }
   // Read as msb reads them: the tag to the first ':', the options from the last, a ':' in the host path kept.
-  vmMounting(msbHome, "household.work.owl", `etc_ca_1:${paths.tlsDir}/ca.crt:ro`, `home_agent_1:${homesDirectory(paths)}/x`, "volumes_nas_1:/data:ro:uid=1000,gid=1000,quota=4096", "volumes_x_1:/a:b: ro , uid=1000");
-  expect(runtime.mountedShares()).toEqual({ shares: [{ path: `${paths.tlsDir}/ca.crt`, readOnly: true }, { path: `${homesDirectory(paths)}/x`, readOnly: false },
+  vmMounting(msbHome, "household.work.owl", `etc_ca_1:${paths.tlsDir}/ca.crt:ro`, `home_agent_1:${homesRoot(paths)}/x`, "volumes_nas_1:/data:ro:uid=1000,gid=1000,quota=4096", "volumes_x_1:/a:b: ro , uid=1000");
+  expect(runtime.mountedShares()).toEqual({ shares: [{ path: `${paths.tlsDir}/ca.crt`, readOnly: true }, { path: `${homesRoot(paths)}/x`, readOnly: false },
     { path: "/data:ro", readOnly: false }, { path: "/a:b", readOnly: true }] });
 });
 

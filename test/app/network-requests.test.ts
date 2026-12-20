@@ -399,6 +399,27 @@ test("a domain that resolves off the public internet is refused without a card, 
 });
 
 
+test("a deleted bot's grants and pending requests go whatever the config says (added again under its name, it inherits none); others keep theirs", async () => {
+  const { service, cards, saved } = setup();
+  const granted = service.request("work", "sibling", "api.github.com", reason);
+  const housemate = service.request("work", "chair", "api.github.com", reason);
+  await settle(); // its domain screened, its card up
+  cards[0]!.answer(0);
+  cards[1]!.answer(0);
+  await Promise.all([granted, housemate]);
+  const pending = service.request("work", "sibling", "github.com", reason);
+  await settle();
+  service.forget("work", "sibling");
+  expect(service.active().map(({ pet }) => pet)).toEqual(["chair"]);
+  expect(JSON.parse(saved.get("network.temporary-grants.v1")!).map(({ pet }: { pet: string }) => pet)).toEqual(["chair"]);
+  expect(cards[2]!.signal.aborted).toBe(true);
+  expect((await pending).status).toBe("cancelled");
+  // Its config placement, unchanged since (the name is a bot again), brings none back.
+  service.setPets([{ house: "work", pet: "sibling" }, { house: "work", pet: "chair" }]);
+  expect(service.petGrants("work").map(({ pet }) => pet)).toEqual(["chair"]);
+  await service.stop();
+});
+
 test("closed scouts never resolve requested domains before owner Allow, including Deny and timeout", async () => {
   for (const choice of ["deny", "timeout", "cancel"] as const) {
     const env=setup(new Map(),fakeClock(),true);

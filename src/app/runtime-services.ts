@@ -20,8 +20,8 @@ import { z } from "zod";
 import { tlsFiles } from "../infra/certificates";
 import { gatewayPorts } from "../infra/gateway-ports";
 import { HostNetworkPlane } from "./host-network-plane";
+import { homesRoot } from "./homes";
 
-export const homesDirectory = (paths: Paths) => join(paths.stateDir, "homes");
 
 /**
  * Every host folder a bot can write to, links resolved: taken from the one builder of VM mounts (`petMountPlan`), for a
@@ -34,7 +34,7 @@ export function botWritableHostPathsSync(paths: Paths, { shares = true }: { shar
   if (shares) try { household = new ConfigStore(paths.configFile).loadSync(); } catch (error) {
     throw new HouseholdError(`can't tell which folders bots can write to: ${(error as Error).message}`);
   }
-  const areas = { homes: homesDirectory(paths), houseSkills: houseSkillsRoot(paths.stateDir), scoutRuns: scoutRunsRoot(paths.stateDir) };
+  const areas = { homes: homesRoot(paths), houseSkills: houseSkillsRoot(paths.stateDir), scoutRuns: scoutRunsRoot(paths.stateDir) };
   const sources = { builtinSkills: "/", caCert: "/" }; // read-only: not in the inventory
   const roots = new Set<string>();
   for (const house of [{ name: "any", volumes: [] as Volume[] }, ...household.houses]) {
@@ -102,7 +102,7 @@ export function standaloneMsbIsolation(paths: Paths, env: Record<string, string 
   let executable: string | undefined;
   try { executable = resolveMsbExecutable(env, botWritableHostPathsSync(paths)); } catch { /* `check` says why */ }
   const guard = new MsbIsolationGuard(paths, () => effectiveMsbFiles({ env, options, snapshot: storage.snapshot(), ...(executable ? { executable } : {}) }));
-  const runtime = new MicrosandboxRuntime({ msb: null, builder: { buildImage: async () => "", exportImage: async () => {}, cancel() {} }, homesDir: homesDirectory(paths), proxyPort: 1, relayPort: 1, storage });
+  const runtime = new MicrosandboxRuntime({ msb: null, builder: { buildImage: async () => "", exportImage: async () => {}, cancel() {} }, homesDir: homesRoot(paths), proxyPort: 1, relayPort: 1, storage });
   guard.track(() => liveMounts(runtime));
   return guard;
 }
@@ -171,7 +171,7 @@ export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: 
   const runtime = new MicrosandboxRuntime({
     msb: executable ?? null, ...(reachable instanceof Error ? { msbRefusal: `${reachable.message}: Household runs no msb command` } : {}),
     builder: new DockerCli(), released: (tag, contextDir) => releasedImageFor(tag, contextDir),
-    homesDir: homesDirectory(paths), proxyPort: ports.proxy, relayPort: ports.relay, storage, isolation: guard,
+    homesDir: homesRoot(paths), proxyPort: ports.proxy, relayPort: ports.relay, storage, isolation: guard,
   });
   guard.track(() => liveMounts(runtime));
   return runtime;
@@ -190,5 +190,5 @@ export function runtimeServices(paths: Paths) {
     host: runtime.host, proxyPort: ports.proxy, relayPort: ports.relay,
     tokenFor: (pet: { house: string; pet: string }) => tokens.tokenFor(pet),
   };
-  return { runtime, network, pets: new PetPlane(runtime, tlsFiles(paths.tlsDir).caCert, instanceId(paths.stateDir), 60_000, transport, new HouseSkills(houseSkillsRoot(paths.stateDir)), new PetInstructions(homesDirectory(paths))) };
+  return { runtime, network, pets: new PetPlane(runtime, tlsFiles(paths.tlsDir).caCert, instanceId(paths.stateDir), 60_000, transport, new HouseSkills(houseSkillsRoot(paths.stateDir)), new PetInstructions(homesRoot(paths))) };
 }

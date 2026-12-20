@@ -395,11 +395,15 @@ export class SecretRequests {
     this.options.log(`secret request ${status}: ${request.house}/${request.pet} ${request.name}`);
   }
   setPets(pets: { house: string; pet: string }[]): void {
-    const present = (house: string, pet: string) => pets.some(p => p.house === house && p.pet === pet);
-    for (const [house, change] of this.changes) if (!present(house, change.pet)) change.controller.abort();
-    for (const [house, pending] of this.rawConfirmations) if (!present(house, pending.pet)) { pending.value = ""; pending.controller.abort(); }
-    for (const request of this.pending.values()) if (!present(request.house, request.pet)) this.dropRequest(request);
-    for (const pending of this.confirmations.values()) if (pending.pet && !present(pending.house, pending.pet)) { pending.value = ""; pending.controller.abort(); }
+    this.drop((house, pet) => !pets.some(p => p.house === house && p.pet === pet));
+  }
+  /** A deleted bot's requests go, whatever the config says now (a bot made again under its name asked none of them). */
+  forget(house: string, pet: string): void { this.drop((h, p) => h === house && p === pet); }
+  private drop(gone: (house: string, pet: string) => boolean): void {
+    for (const [house, change] of this.changes) if (gone(house, change.pet)) change.controller.abort();
+    for (const [house, pending] of this.rawConfirmations) if (gone(house, pending.pet)) { pending.value = ""; pending.controller.abort(); }
+    for (const request of this.pending.values()) if (gone(request.house, request.pet)) this.dropRequest(request);
+    for (const pending of this.confirmations.values()) if (pending.pet && gone(pending.house, pending.pet)) { pending.value = ""; pending.controller.abort(); }
   }
   async stop(): Promise<void> {
     this.stopped = true;

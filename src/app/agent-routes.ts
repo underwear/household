@@ -163,7 +163,7 @@ export function toolFailureLog(failures: FailureLog) {
  * a token revoked meanwhile counts as revoked), decided before each tool's own conditions, which can only narrow it: a
  * caller with no profile gets no tool, listed or called by name. Tools get the caller's identity alone.
  */
-export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, profileOfCaller: (caller: RelayedPet) => AgentProfile | undefined, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void) {
+export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, profileOfCaller: (caller: RelayedPet) => AgentProfile | undefined, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void, incarnationOf?: (caller: RelayedPet) => string | undefined) {
   const tools = [replyTool(chat), reactTool(chat), historyTool(history), ...extraTools];
   if (chat.channelTools && chat.channelTool) {
     tools.push({
@@ -276,7 +276,8 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
   return async (pet: RelayedPet, request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     if (pathname === "/mcp") {
-      const caller: PetIdentity = { house: pet.house, pet: pet.pet };
+      const incarnation = incarnationOf?.(pet);
+      const caller: PetIdentity = { house: pet.house, pet: pet.pet, ...(incarnation ? { incarnation } : {}) };
       relayed.set(caller, pet);
       return mcp(caller, request);
     }

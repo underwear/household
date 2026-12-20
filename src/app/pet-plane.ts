@@ -18,7 +18,8 @@ import { HouseholdError } from "../core/errors";
 import { NO_MSB } from "../infra/microsandbox-runtime";
 import { mountable, overlapOf, protectedPaths, volumeOverlap, type ProtectedFolder } from "../infra/volume-folders";
 import { LifecycleProgress } from "./lifecycle-progress";
-import { petContainer, petDockerDisk, petScopedDisk, petVolume } from "../core/names";
+import { petContainer, petDockerDisk, petScopedDisk, type HomeVolume } from "../core/names";
+import { homeVolume, placementHome } from "./homes";
 
 export const agentImage = (agent: AgentAdapter) => `household-agent-${agent.name}`;
 
@@ -110,8 +111,8 @@ export function petMountPlan(placed: Pick<PlacedPet, "house" | "pet" | "scout" |
     ...(placed.scout ? [
       { mount: { type: "bind" as const, source: placed.scout.homePath, target: agentHome }, writable: { area: "scoutRuns" as const } },
       { mount: { type: "bind" as const, source: `${placed.scout.homePath}/../secrets`, target: "/run/household/secrets", readOnly: true } },
-    ] : [{ mount: { type: "volume" as const, source: petVolume(house, pet), target: effectivePetHome(placed, agentHome) }, writable: { area: "homes" as const } }]),
-    ...(placed.sideworker ? [{ mount: { type: "volume" as const, source: petVolume(house, placed.sideworker.parent), target: placed.sideworker.parentHome ?? agentHome }, writable: { area: "homes" as const } }] : []),
+    ] : [{ mount: { type: "volume" as const, source: homeVolume(house, pet), target: effectivePetHome(placed, agentHome) }, writable: { area: "homes" as const } }]),
+    ...(placed.sideworker ? [{ mount: { type: "volume" as const, source: homeVolume(house, placed.sideworker.parent), target: placed.sideworker.parentHome ?? agentHome }, writable: { area: "homes" as const } }] : []),
     ...(placed.volumes ?? []).map((volume) => ({ mount: { type: "bind" as const, source: volume.path, target: volumeTarget(volume.name), readOnly: volume.access === "read" }, volume, writable: { area: "volume" as const, path: volume.path } })),
     { mount: { type: "bind" as const, source: sources.caCert, target: PET_CA_CERT, readOnly: true } },
     { mount: { type: "disk" as const, source: disk, target: "/var/lib/docker", size: DOCKER_DISK_SIZE } },
@@ -263,7 +264,8 @@ const launchedPlacement = (labels: Record<string, string> | undefined) => {
  * `DeletionPhase` in app/deletions.ts). `mark` persists the next phase and throws when it cannot: then nothing more is
  * touched.
  */
-export interface VmDeletion { house: string; pet: string; vm?: string; phase: "asked" | "removing" | "vm-gone"; disk?: string }
+/** `vmOnly`: the VM alone, no disk (a deletion recorded before incarnations: what B5 asked of it, and nothing more). */
+export interface VmDeletion { house: string; pet: string; vm?: string; phase: "asked" | "removing" | "vm-gone"; disk?: string; vmOnly?: boolean }
 /**
  * What became of a deletion: carried out, saying what of it went (`vm`: removed now, or already absent; `disk`:
  * removed, or kept, with `diskKept` its name when it was one this run could not prove its own), or skipped, and why
@@ -423,7 +425,8 @@ export class PetPlane {
    * of another Household, or another VM of this one under the name (replaced since), is skipped and kept, disk and all.
    * Once its VM is found to be the one asked, `mark("removing")` is persisted before it goes: from then on the Docker
    * disk of its name is proven this intent's, and a crash resumes there; `mark("vm-gone")` once it went. A disk with
-   * no such proof is never removed: a deletion that covers no VM, or finds none, removes nothing. Throws on any failure
+   * no such proof is never removed: a deletion that covers no VM, or finds none, removes only the disk named for this
+   * instance, and only with no VM under the name (none uses it); one of a legacy name stays. Throws on any failure
    * (a mark that cannot be written included), leaving what it has not reached.
    */
   async deleteVm(deletion: VmDeletion, mark: (phase: "removing" | "vm-gone", disk?: string) => void): Promise<VmDeletionResult> {
@@ -435,10 +438,19 @@ export class PetPlane {
     } finally { await this.progress.run("refreshing VM inventory", () => this.refreshResources()).catch(() => {}); }
   }
 
-  private async deleteOne({ house, pet, vm, phase, disk: recordedDisk }: VmDeletion, mark: (phase: "removing" | "vm-gone", disk?: string) => void): Promise<VmDeletionResult> {
+  private async deleteOne({ house, pet, vm, phase, disk: recordedDisk, vmOnly }: VmDeletion, mark: (phase: "removing" | "vm-gone", disk?: string) => void): Promise<VmDeletionResult> {
     const name = petContainer(house, pet);
     const subject = { house, pet };
-    if (!vm) return { done: true, vm: "absent", disk: "kept" };
+    if (!vm) {
+      // A bot's deletion with no VM to cover (it had none when asked; nothing is placed under its name since): with no VM
+      // under the name now, the disk named for this instance is its own and none uses it: it goes, as for one gone by
+      // other means. Any VM there now (this Household's or another's) is not this deletion's: it is refused, nothing of
+      // the bot touched (no identity retired, no file removed), until that VM is gone.
+      const there = await this.progress.run("checking the VM to delete", () => this.runtime.container(name), subject);
+      if (there) return { skipped: ownerOf(there) === this.owner ? "a VM is under its name again: nothing of it is deleted while one is there; delete that VM first (house kept)" : "a VM of another Household has its name: nothing of it is deleted while one is there" };
+      await this.progress.run("removing deleted VM disk", async () => this.runtime.removeDisk?.(petScopedDisk(house, pet, this.owner)), subject);
+      return { done: true, vm: "absent", disk: "deleted" };
+    }
     /** Whether `live` is the VM asked; else why it is skipped. */
     const check = (live: ContainerInfo | undefined): string | undefined => {
       if (!live || (ownerOf(live) === this.owner && identityOf(live) === vm)) return undefined;
@@ -449,6 +461,7 @@ export class PetPlane {
     const skipped = check(first);
     if (skipped) return { skipped };
     if (!first && phase === "asked") {
+      if (vmOnly) return { done: true, vm: "absent", disk: "kept" };
       // Gone by other means (outside Household). A disk named for this instance is its own, and with no VM under the name
       // none uses it: it goes. One of a legacy name is not proven its: it stays.
       const scoped = petScopedDisk(house, pet, this.owner);
@@ -489,6 +502,7 @@ export class PetPlane {
       if (outcome === "removed") vmOutcome = "deleted";
     }
     if (phase !== "vm-gone") mark("vm-gone", disk);
+    if (vmOnly) return { done: true, vm: vmOutcome, disk: "kept" };
     disk ??= petDockerDisk(house, pet);
     // A disk named for this instance is its own; one of a legacy name only when this run removed the VM mounting it,
     // that exact VM, and saw it gone: after a crash, a failure or an unproven removal, nothing proves whose it is.
@@ -559,7 +573,7 @@ export class PetPlane {
         }
         if (current && placed.agent.sessionFile) {
           if (!this.runtime.resetSession) throw new Error("runtime cannot reset this harness’s session");
-          await this.progress.run("resetting disabled agent session", () => this.runtime.resetSession!(petVolume(placed.house, placed.pet), placed.agent.sessionFile!), placed);
+          await this.progress.run("resetting disabled agent session", () => this.runtime.resetSession!(placementHome(placed.house, placed.pet), placed.agent.sessionFile!), placed);
         }
         if (current) await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
         continue; // Retain the VM and disks; do not build or start disabled pets.
@@ -663,11 +677,14 @@ export class PetPlane {
     try { await this.progress.run("restarting VM and agent", () => this.restartVm(placed, onLeave, onStopped), placed); }
     finally { await this.progress.run("refreshing VM inventory", () => this.refreshResources()); }
   }
-  /** A home kept from an earlier VM of this name (a sideworker name used again) starts a new agent session. */
-  async resetSession(house: string, pet: string, agent: Pick<AgentAdapter, "sessionFile">): Promise<void> {
+  /**
+   * A home kept from an earlier VM of this name (a sideworker name used again) starts a new agent session: `volume` as
+   * its handle hands it out (bound to its recorded owner), never by its name.
+   */
+  async resetSession(volume: HomeVolume, agent: Pick<AgentAdapter, "sessionFile">): Promise<void> {
     if (!agent.sessionFile) return;
     if (!this.runtime.resetSession) throw new Error("runtime cannot reset this harness’s session");
-    await this.runtime.resetSession(petVolume(house, pet), agent.sessionFile);
+    await this.runtime.resetSession(volume, agent.sessionFile);
   }
 
   private async restartVm(placed: PlacedPet, onLeave: () => Promise<void> = async () => {}, onStopped: () => Promise<void> = async () => {}): Promise<void> {
@@ -689,13 +706,13 @@ export class PetPlane {
       const cleared = await this.removeIdentified(name, current);
       if (cleared === "mismatch" || cleared === "replaced") throw new Error("bot VM was replaced meanwhile; it is not restarted");
       if (!wasStopped) await onStopped();
-      if (placed.agent.sessionFile) await this.runtime.resetSession!(petVolume(placed.house, placed.pet), placed.agent.sessionFile);
+      if (placed.agent.sessionFile) await this.runtime.resetSession!(placementHome(placed.house, placed.pet), placed.agent.sessionFile);
       await this.runtime.runContainer(withLineage(vm.spec, current, placed));
       return;
     }
     await this.runtime.stopContainer(name);
     if (!wasStopped) await onStopped();
-    if (placed.agent.sessionFile) await this.runtime.resetSession!(petVolume(placed.house, placed.pet), placed.agent.sessionFile);
+    if (placed.agent.sessionFile) await this.runtime.resetSession!(placementHome(placed.house, placed.pet), placed.agent.sessionFile);
     await this.applyLaunch(name, current, vm);
     await this.runtime.configureResources?.(name, petResources(placed));
     await this.runtime.startContainer(name);
@@ -715,7 +732,7 @@ export class PetPlane {
     const overrides = (placed.agent.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`);
     const others = [...knownAgents().values()].flatMap(agent => [...(agent.formerInstructionsFiles ?? []), petInstructionsPath(agent)].filter(path => path !== undefined));
     try {
-      const { retired = [] } = await this.instructions.read(placed.house, placed.pet, target, overrides, [...new Set(others)]);
+      const { retired = [] } = await this.instructions.read(placementHome(placed.house, placed.pet), target, overrides, [...new Set(others)]);
       if (retired.length) {
         this.note("info", `bot ${placed.house}/${placed.pet}: instructions now linked at ~/${target}; retired ${retired.map(path => `~/${path}`).join(", ")}`);
         return () => this.instructionsMoved?.(placed.house, placed.pet, target, retired);
@@ -873,7 +890,7 @@ export class PetPlane {
       const placement = placementOf(profileOf(placed));
       const ours = !!info && ownerOf(info) === this.owner && launchedPlacement(info.labels) === placement && !!before && before === await folderId(container) && changes !== undefined && changes === this.settled(container);
       result.push({ house: placed.house, pet: placed.pet, agent: placed.agent.name, container, state, home: effectivePetHome(placed, placed.agent.home), placement, ...(ours ? { changes } : {}),
-        ...(placed.scout ? {} : { volume: petVolume(placed.house, placed.pet) }), ...(ours ? { disk: diskOf(info!, placed.house, placed.pet), vm: before!, ...(info!.root ? { root: info!.root } : {}) } : {}) });
+        ...(placed.scout ? {} : { volume: homeVolume(placed.house, placed.pet) }), ...(ours ? { disk: diskOf(info!, placed.house, placed.pet), vm: before!, ...(info!.root ? { root: info!.root } : {}) } : {}) });
     }
     const present = new Set(result.map((pet) => pet.container));
     for (const container of this.disabledVms.keys()) if (!present.has(container)) this.disabledVms.delete(container);

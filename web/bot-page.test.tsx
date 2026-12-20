@@ -7,7 +7,9 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { WorkspaceView, BotView } from "./api";
 import { BotChannels, placing } from "./components/bot-channels";
-import { BotDetailPage } from "./components/bot-detail";
+import { BotDetailPage, RemoveBotDialog } from "./components/bot-detail";
+import { DeleteWorkspaceDialog } from "./components/workspace";
+import { retryBody } from "./components/workspaces";
 import { botPath } from "./router";
 
 test("joining and leaving a channel: who stays the default", () => {
@@ -171,4 +173,27 @@ test("a bot's Lifecycle tab, after AGENTS.md: its schedule, notice and both mess
   expect(off).not.toContain("<textarea"); // its messages only while it is on
   expect(page.match(/<textarea/g)).toHaveLength(2);
   expect(routeOf("/workspaces/work/bots/owl/lifecycle")).toEqual({ page: "bot", workspace: "work", bot: "owl", tab: "lifecycle" });
+});
+
+test("removing a bot or deleting a workspace asks what becomes of the files, keeping them preselected", () => {
+  const checked = (html: string, value: string) => (html.match(/<input type="radio"[^>]*>/g) ?? []).some((input) => input.includes(`value="${value}"`) && input.includes(`checked=""`));
+  const bot = renderToStaticMarkup(<RemoveBotDialog house="work" pet={owl} onClose={() => {}} onRemoved={async () => {}} />);
+  const workspace = renderToStaticMarkup(<DeleteWorkspaceDialog house={house} onClose={() => {}} onDeleted={async () => {}} />);
+  for (const html of [bot, workspace]) {
+    expect(checked(html, "keep")).toBe(true);
+    expect(checked(html, "delete")).toBe(false);
+    expect(html).toContain("Keep the files");
+    expect(html).toContain("Delete the files");
+    expect(html).toContain("memory.md");
+  }
+  expect(bot).toContain("Remove 🦉 Owl?");
+  expect(workspace).toContain("Delete workspace work?");
+  expect(workspace).toContain("Deletes 🦉 Owl, 🐈 Cat");
+});
+
+test("confirming a removal that took a bot's files says its files go too", () => {
+  const vm = { house: "work", pet: "owl", state: "stopped", vm: "id:o" };
+  expect(retryBody({ ...vm, deletion: { state: "needs-owner", files: "keep" } })).toContain("with the bot's memory, scheduled tasks and queued messages; its home folder is archived");
+  expect(retryBody({ ...vm, deletion: { state: "needs-owner", files: "delete" } })).toContain("its home folder is deleted");
+  expect(retryBody({ ...vm, deletion: { state: "needs-owner" } })).not.toContain("home folder");
 });

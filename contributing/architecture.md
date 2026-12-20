@@ -138,6 +138,83 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   behind a reload under way, that it waits (202). Reconcile never deletes: a VM of the instance no reload places is
   stopped and kept (no token), listed by `/status`, doctor and `/api/kept-vms`. Records that cannot be read are kept
   as they are; unreadable at all, every change is refused.
+- **Incarnations (D-37).** A name is reused; an incarnation never (`infra/incarnation-store.ts`, table
+  `incarnations`). Live, dormant or retired. Made only at events: a one-shot backfill (state migration 13: configured
+  bots, running sideworkers), a bot added (a reload finds a configured bot with no live one whose name is not held:
+  its dormant one is revived, else a new one, unless the home under the name is not to be its), a sideworker's spawn
+  (bound to its bot's). Scout runs need none: their ids are never reused. Nothing is placed without a live incarnation
+  of its role: the reload leaves it out and logs why. A name is held by a deletion in force, a running helper or scout
+  run, or an unresolved home; records not in force (skipped, waiting for the owner) hold nothing. The API refuses a
+  bot, and a spawn a sideworker, under a held name. A deletion records the incarnation it targets (the name's live or
+  dormant one of its role) and retires exactly that id, only once pass 1 confirmed its own VM gone (or none): a
+  skipped deletion leaves it as it was. One predicate says whether an agent is active (`activity`: live, no deletion
+  in force), and every way in checks it: a delivery's submission (again right before it), a scheduled task, an inbox's
+  events, the admin's home edits, a sideworker's spawn (its bot's incarnation checked again before the worker is
+  published), a tool call. An intent whose name is another incarnation's now is superseded first, before any access
+  changes. A deletion of a bot's files alone that finds any VM under the name refuses (skipped), touching nothing.
+  A helper's is retired once its VM is gone (a close that fails keeps it), a sideworker's before its record is
+  dropped with no deletion (a start that failed, a close); the next start drops a record left with no live
+  incarnation and retires a live sideworker one with no record, no VM and no deletion. Every teardown and purge step
+  first checks that the name still resolves to the intent's incarnation (dormant, live and being deleted, or retired
+  by it): if another one has it now, the intent is superseded, touches nothing and ends. An intent recorded before
+  incarnations (`legacy`, marked by state migration 13) keeps B5's meaning: its VM alone, no token, disk, file or
+  record, never bound to whoever has the name now; a files choice given on such a name is a deletion of its own
+  (`filesBeside`), bound to the name's bot now, run after the VM one. Every deferred action for a bot (D-39: a
+  scout's pass to its bot, a notified restart, a reused name's session reset, a spawn's steps) binds the bot's
+  incarnation when made and checks it when it runs; a scout run is bound to its bot when it starts
+  (`ScoutRun.parentIncarnation`), a folder share to its bots when asked, every environment action when asked. Only
+  `app/homes.ts` names homes (repo rule home-paths: an allowlist of reader files; in the daemon only lines marked
+  `home-paths: <reason>`; concatenated paths and `as HomeVolume` casts flagged); the stores, the runtime's session
+  reset and `send_file` take a `HomeVolume` only a handle hands out; every
+  write into a home (admin edits, attachments, connector and scout files, a spawn's worktree and session) goes
+  through a `HomeAccess` handle bound to the incarnation at the operation's entry (a tool call's as the request came
+  in), checked again under the home lock. A workspace's deletion also takes the files of its bots already gone from
+  the config (`leftNames` + `leftBehind`). While the homes are not attributed, a bot not placed before never starts
+  on a home with no owner. Homes are owned by record
+  (`home_owners`), never inferred. Pre-upgrade homes follow a conservative rule (D-38, `app/legacy-homes.ts`), after a
+  fresh VM inventory, at the start and at each reload until one pass completes (recorded: `homes.attributed.v1`;
+  until then nothing is archived, claimed or refused for whose a home is); state migration 13 claims none: a running sideworker's is its own; a
+  configured bot owns its home only if the name has no sideworker history (a record, `used-by`, `used-names`, a
+  `sideworker/…` placement); a bot taken out by hand only while its kept VM (placed as a bot) exists, recorded
+  dormant. Every other one is archived (`archived/<ws>/legacy-<name>-<time>`, nothing deleted); one any VM under the
+  name (any state) or its sideworkers' mounts, or that cannot be moved, is left (`/status` `unresolvedHomes`, doctor), holds its name, and each reload
+  tries to archive it again (never to give it to a bot configured since). Placement claims a home only when it is
+  its own or none is there; a new bot under a name whose home a retired incarnation owns gets that home archived
+  first (`requestFiles` bound to the retired id, `formerHome`). A deletion takes only homes its incarnation or its
+  sideworkers' own, and one that finds an unowned home under its name fails (in force, the name held) instead of
+  reporting it gone. The deletion's config edit removes every field marked `botReference`; for a bot already taken
+  out by hand that is the deletion's first step (`references: pending`, after its checks passed; a crash resumes it). Bound to the incarnation, not the
+  name: the admin's home edits (captured as the route resolves its target, rechecked under the home lock), connector
+  changes and mail sends (status and replay; the owner's record stays), inbox audiences (each subscriber's
+  incarnation as the config is taken; admitted while that one lives).
+- **A deleted bot's data.** The owner's removal of a bot (`bot remove`, a workspace's delete) carries the owner's
+  choice for its files (`files`: keep or delete; the API refuses a removal without it, the CLI asks on a terminal
+  and refuses otherwise) on its intent, which a bot of the config gets even with no VM, and so does a bot taken out
+  by hand whose VM is gone, when it left anything (`requestFiles`). Its sideworkers' VMs, which mount its home, are
+  asked with it (`parent`). A kept VM's deletion from the list (`removeKeptVm`) and a helper's own end take no files.
+  A second files deletion of a name while one is in force is refused; one with files never comes into force (Retry)
+  while a bot of its name is in the config. A reload first revokes the snapshot's tokens for good
+  (`HostNetworkPlane.revoke`: the registry written, recorded as `revoked`, after a restart too) and takes their names
+  out of chat routing; deletes every VM (a no-VM intent removes the instance's disk when no VM is under the name); then
+  for each bot with `files`, only once its VM and disk are dealt with (`purging`, with `teardown`), keeping checked again
+  before its VM goes, and with no VM left under its name or of its sideworkers (inventory read afresh), holding its home
+  lock (`HomeLocks`: the admin's instructions and skills edits take it too, and recheck under it): (3) keeping: an
+  archive named (`archive`, recorded before anything is made there) and its memory exported (`memory.md`); (4) its
+  home and its sideworkers' private homes moved into `homes/archived/<workspace>/<bot>-<time>/` (`home`,
+  `sideworkers/<name>`), or set aside in `homes/.deleting/<intent>[-sw-<name>]`, one rename each (another file system
+  refused, at the removal already, on the workspace's archive folder itself), recorded as `homeMoved`; (5) everything
+  the name keeps forgotten through one registry (`BotScopes`, built in the daemon: the records' tables in one
+  transaction, `BOT_TABLES`, then every live service in order; test/app/bot-scoped.test.ts scans the schema, and the
+  end-to-end test the records, for anything missed); a home made again meanwhile set aside too; (6) the intent done.
+  `.deleting` is emptied in the background, off the reload queue, descriptor by descriptor (`home-remove.py`: never
+  through a link, every folder moved up first, so no path grows with the tree; a `.deleting` that is a link or on another
+  device is refused, and so is a mount point inside); only what the records list as set aside (`deletions.aside.v1`,
+  written before each rename, marked moved once the move is recorded; only those, or those of a deletion that is over,
+  are swept; nothing when the records cannot be read; the host's mount table is read before each removal, and a tree
+  with a mount point inside is left); what cannot be is a leftover, swept after every reload, shown by doctor, never
+  holding the name. A daemon stopping kills a sweep under way (it resumes at the next start). Every key of the records' key-value store is declared in
+  `app/kv-catalog.ts` with its scope and what a deletion does with it; a test scans the source for undeclared ones. Before `homeMoved`, 3 and 4 run again
+  whole after a crash; after it only 5, so a memory gone is never exported over the one saved.
 - **msb's storage.** msb resolves where it keeps VMs and disks from its environment and config files on every call
   (`infra/microsandbox-paths.ts` ports that resolution). The daemon reads that config once at its start into one
   validated snapshot (`MicrosandboxStorageWatch`): the storage it resolves to and where that really is (links

@@ -1,0 +1,46 @@
+/**
+ * Every key the records' key-value store is written under, by its prefix, in one place: what it is kept for (`scope`:
+ * the whole Household, a workspace, a bot by its name, or a bot's incarnation), and what a bot's deletion does with
+ * it (`forget`: the `BotScopes` scope that forgets the bot in it, or why it is kept). test/app/bot-deletion.test.ts
+ * scans the source for keys built and fails on one this catalog does not declare, so a new store of a bot's cannot slip
+ * past a deletion because no test happened to write it.
+ */
+export interface KvEntry {
+  /** The key, or the start of every key, it declares (the longest that matches a key wins). */
+  prefix: string;
+  scope: "global" | "workspace" | "bot" | "incarnation";
+  /** A `BotScopes` scope (`forgets`), or why nothing of a bot is to forget in it (`kept`). */
+  forget: { forgets: string } | { kept: string };
+}
+
+const kept = (why: string) => ({ kept: why });
+const forgets = (scope: string) => ({ forgets: scope });
+
+export const KV_CATALOG: readonly KvEntry[] = [
+  { prefix: "agents.last-placement.", scope: "bot", forget: forgets("placement record") },
+  { prefix: "capabilities.drafts.v1.", scope: "workspace", forget: forgets("capability drafts") },
+  { prefix: "capabilities.revisions.v1.", scope: "workspace", forget: kept("the owner's history of a capability: names the bot whose draft the owner applied; no bot reads it") },
+  { prefix: "capabilities.tests.v1.", scope: "workspace", forget: kept("a capability's test results (from before v2, migrated)") },
+  { prefix: "capabilities.tests.v2.", scope: "workspace", forget: kept("a capability's test results: no bot's") },
+  { prefix: "chat.last-place.", scope: "bot", forget: forgets("chat places") },
+  { prefix: "chat.message-floor.", scope: "workspace", forget: kept("where a workspace's message ids start: no bot's") },
+  { prefix: "credentials.", scope: "global", forget: kept("when keys and tokens changed, and which Household made: no bot's") },
+  { prefix: "cron.timezone", scope: "global", forget: kept("the scheduled tasks' timezone") },
+  { prefix: "deletions.", scope: "global", forget: kept("the deletions themselves: each ends with what it deletes") },
+  { prefix: "homes.attributed.v1", scope: "global", forget: kept("whether the homes from before owners were recorded were attributed (D-38): no bot's") },
+  { prefix: "house.connectors.", scope: "workspace", forget: forgets("connector bindings") },
+  { prefix: "house.connectors.mail.sends.", scope: "incarnation", forget: forgets("connector bindings") },
+  { prefix: "house.connectors.mail.used.", scope: "incarnation", forget: kept("hashed single-use request ids: say nothing, and a replacement's never match (they hash its own requests)") },
+  { prefix: "house.connectors.writes.v1", scope: "incarnation", forget: forgets("connector writes") },
+  { prefix: "house.connectors.writes.used.", scope: "incarnation", forget: kept("hashed single-use request ids: say nothing, and a replacement's never match (they hash its own requests)") },
+  { prefix: "house.inboxes.v1.", scope: "workspace", forget: forgets("inbox audiences") },
+  { prefix: "household.migrations.v1", scope: "global", forget: kept("which migrations ran") },
+  { prefix: "inboxes.renames.v1", scope: "workspace", forget: kept("inboxes' former names: no bot's") },
+  { prefix: "network.temporary-grants.v1", scope: "bot", forget: forgets("network grants") },
+  { prefix: "scouts.drafts.v1.", scope: "workspace", forget: forgets("scout drafts") },
+  { prefix: "scouts.runs.v1", scope: "workspace", forget: kept("scout runs, by their own ids (never reused): each keeps its own cleanup (D-4)") },
+  { prefix: "sideworkers.v1", scope: "workspace", forget: forgets("sideworker names") },
+];
+
+/** Keys a channel adapter keeps (under its own prefix): its places and widgets in its chat, which are the channel's, not a bot's. */
+export const CHANNEL_STATE: KvEntry = { prefix: "", scope: "workspace", forget: kept("a channel's own places and widgets in its chat: a bot's thread there is the channel's place for its name") };

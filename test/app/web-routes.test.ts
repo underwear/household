@@ -1,4 +1,6 @@
 import { metricGap } from "../../src/core/metrics";
+import { HomeAccess } from "../../src/app/homes";
+import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
 import { diskStatusTool } from "../../src/app/storage-tools";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { GoogleConnectors } from "../../src/app/google-connectors";
@@ -31,6 +33,7 @@ import { fakeTelegram } from "../fake-telegram";
 import { Onboarding } from "../../src/app/onboarding";
 import { tempDir } from "../helpers";
 import { describeCredential, keyCredentialKind } from "../../src/app/credentials";
+import type { HomeVolume } from "../../src/core/names";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const ASSETS: WebAssets = new Map([
@@ -112,9 +115,9 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       currentBoot,
       crons,
       memory,
-      instructions: new PetInstructions(join(dir, "homes")),
+      instructions: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).instructions,
       skills: new HouseSkills(join(dir, "house-skills")),
-      petSkills: new PetSkills(join(dir, "homes")),
+      petSkills: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).skills,
       skillAdded: (house, pet, name) => added.push(`${house}/${pet ?? "*"}:${name}`),
       networkRequests,
       modelCatalog,
@@ -137,7 +140,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
         return [{ house: "work", pet: "sibling", agent: "claude-code-tmux", container: "household.work.sibling", state: "running" }];
       },
       channelProblem: (house, key) => problems.get(`${house}/${key}`),
-      removal: { deletions, kept: () => kept, vm: (house, pet) => { const found = kept.find((vm) => vm.house === house && vm.pet === pet); return found?.vm ? { vm: found.vm } : undefined; }, vms: (house) => kept.filter((vm) => vm.house === house).map((vm) => vm.pet), heldByHelper: () => false, roleOf: () => "bot",
+      removal: { deletions, kept: () => kept, vm: (house, pet) => { const found = kept.find((vm) => vm.house === house && vm.pet === pet); return found?.vm ? { vm: found.vm } : undefined; }, vms: (house) => kept.filter((vm) => vm.house === house).map((vm) => vm.pet), heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined,
         exclusive: async (job) => { await removalQueue.hold; return job(); }, busy: () => removalQueue.busy,
         outcome: (id, pet) => outcomeOf(pet, deletions.all().find((intent) => intent.id === id), undefined) },
       state: () => "running",
@@ -320,7 +323,7 @@ test("create a house, add and remove hosts, delete it: in household.yaml with it
   expect(yaml).toContain("# the rich house"); // the yaml library moves it below its key
   expect(yaml).toContain("allow: [ github.com, pypi.org, example.org ] # keep me");
 
-  const deleted = await call("DELETE", "/api/houses/lab");
+  const deleted = await call("DELETE", "/api/houses/lab?files=keep");
   expect(await deleted.json()).toEqual({});
   expect(await text()).not.toContain("lab");
   expect(applied).toHaveLength(5);
@@ -375,8 +378,8 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["PATCH", "/api/houses/work/pets/sibling", { aliases: ["a, b"] }, 400, "an alias has no , : or line break"],
     ["PATCH", "/api/houses/work/pets/sibling", { emoji: "🦉🦉" }, 400, "must be one emoji"],
     ["PATCH", "/api/houses/work/pets/nobody", { title: "X" }, 404, "workspace 'work' has no bot 'nobody'"],
-    ["DELETE", "/api/houses/work/pets/nobody", undefined, 404, "workspace 'work' has no bot 'nobody'"],
-    ["DELETE", "/api/houses/home", undefined, 404, "unknown workspace 'home'"],
+    ["DELETE", "/api/houses/work/pets/nobody?files=keep", undefined, 404, "workspace 'work' has no bot 'nobody'"],
+    ["DELETE", "/api/houses/home?files=keep", undefined, 404, "unknown workspace 'home'"],
     ["GET", "/api/houses/%E0%A4%A", undefined, 404, "not found"],
     ["DELETE", "/api/houses/work/allow/%E0%A4%A", undefined, 404, "not found"],
     ["PUT", "/api/houses/work", {}, 405, "method not allowed"],
@@ -492,7 +495,7 @@ test("channels, owners and pets: added, changed and removed in household.yaml (c
   expect(((await plainDm.json()) as { error: string }).error).toContain("forwarding General is only for");
 
   // Removing chair, the default of a channel that keeps one pet: it leaves that channel, sibling is its default now.
-  const removed = await house(await call("DELETE", "/api/houses/work/pets/chair"));
+  const removed = await house(await call("DELETE", "/api/houses/work/pets/chair?files=keep"));
   expect(removed.pets.map((pet) => pet.name)).toEqual(["sibling"]);
   expect(removed.channels[1]).toMatchObject({ pets: ["sibling"], default: "sibling" });
   expect((await house(await call("DELETE", "/api/houses/work/channels/555"))).channels).toHaveLength(1);
@@ -510,13 +513,13 @@ test("a pet that is the default of a channel keeping two pets or more is not rem
   const { call, signIn, text, applied } = setup(config);
   await signIn();
   const before = await text();
-  const refused = await call("DELETE", "/api/houses/work/pets/chair");
+  const refused = await call("DELETE", "/api/houses/work/pets/chair?files=keep");
   expect(refused.status).toBe(400);
   expect(((await refused.json()) as { error: string }).error).toBe("chair is the default of channel DM (chat 100200300), which has other bots: make another one its default first");
   expect(await text()).toBe(before);
   expect(applied).toEqual([]);
   // Not the default: it just leaves the channel.
-  const removed = (await (await call("DELETE", "/api/houses/work/pets/desk")).json()) as WriteView;
+  const removed = (await (await call("DELETE", "/api/houses/work/pets/desk?files=keep")).json()) as WriteView;
   expect(removed.house!.channels[0]).toMatchObject({ pets: ["sibling", "chair"], default: "chair" });
 });
 
@@ -526,10 +529,18 @@ test("removing a bot or a workspace asks for their VMs' deletion; a kept VM is d
   kept.push({ house: "work", pet: "old", state: "stopped", vm: "id:o" }, { house: "gone", pet: "older", state: "stopped", vm: "id:g" }, { house: "work", pet: "desk", state: "stopped", vm: "id:d" });
   expect(await (await call("GET", "/api/kept-vms")).json()).toEqual(kept);
   const before = await text();
-  // Kept: only its deletion is asked; the config does not change.
-  expect((await call("DELETE", "/api/houses/work/pets/old")).status).toBe(200);
+  // What becomes of the files is never assumed: without the owner's choice, refused before anything is asked or edited.
+  for (const path of ["/api/houses/work/pets/sibling", "/api/houses/work/pets/old?files=archive", "/api/houses/work"]) {
+    const refused = await call("DELETE", path);
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error: string }).error).toContain("files=keep (its home folder archived, with its memory) or files=delete");
+  }
   expect(await text()).toBe(before);
-  expect((await call("DELETE", "/api/houses/gone")).status).toBe(200);
+  expect(deletions.all()).toEqual([]);
+  // Kept: only its deletion is asked; the config does not change.
+  expect((await call("DELETE", "/api/houses/work/pets/old?files=keep")).status).toBe(200);
+  expect(await text()).toBe(before);
+  expect((await call("DELETE", "/api/houses/gone?files=keep")).status).toBe(200);
   // The kept VM route: the one listed, by its identity; refused for a bot of the config or another VM.
   const refusedBot = await call("DELETE", "/api/kept-vms/work/sibling?vm=id:s");
   expect(refusedBot.status).toBe(409);
@@ -538,14 +549,16 @@ test("removing a bot or a workspace asks for their VMs' deletion; a kept VM is d
   expect((await call("DELETE", "/api/kept-vms/work/desk")).status).toBe(400);
   expect((await call("DELETE", "/api/kept-vms/work/desk?vm=id:d")).status).toBe(200);
   expect(await text()).toBe(before);
-  // In the config: it leaves it (no VM of it is known here, so nothing is asked).
-  expect((await call("DELETE", "/api/houses/work/pets/sibling")).status).toBe(200);
+  // In the config: it leaves it (no VM of it is known here: its intent covers none, and its files go).
+  expect((await call("DELETE", "/api/houses/work/pets/sibling?files=keep")).status).toBe(200);
   expect(await text()).not.toContain("sibling:");
-  expect(deletions.active().map(({ house, pet, reason, vm }) => `${house}/${pet} (${reason}) ${vm}`)).toEqual(["work/old (bot) id:o", "gone/older (workspace) id:g", "work/desk (bot) id:d"]);
+  expect(deletions.active().map(({ house, pet, reason, vm }) => `${house}/${pet} (${reason}) ${vm}`)).toEqual(["work/old (bot) id:o", "gone/older (workspace) id:g", "work/desk (bot) id:d", "work/sibling (bot) undefined"]);
   // Neither: refused, nothing asked.
-  expect((await call("DELETE", "/api/houses/work/pets/nobody")).status).toBe(404);
-  expect((await call("DELETE", "/api/houses/nowhere")).status).toBe(404);
-  expect(deletions.active()).toHaveLength(3);
+  expect((await call("DELETE", "/api/houses/work/pets/nobody?files=keep")).status).toBe(404);
+  expect((await call("DELETE", "/api/houses/nowhere?files=keep")).status).toBe(404);
+  expect(deletions.active()).toHaveLength(4);
+  // The owner's choice goes with each bot's deletion; a kept VM's deletion from its own route takes no files.
+  expect(deletions.active().map(({ pet, files }) => `${pet}: ${files ?? "VM only"}`)).toEqual(["old: keep", "older: keep", "desk: VM only", "sibling: keep"]);
 });
 
 test("a removal behind a reload under way answers that it waits (202), then runs; one not behind a reload answers what it did", async () => {
@@ -555,7 +568,7 @@ test("a removal behind a reload under way answers that it waits (202), then runs
   let release!: () => void;
   removalQueue.busy = true;
   removalQueue.hold = new Promise<void>((resolve) => { release = resolve; });
-  const waiting = await call("DELETE", "/api/houses/work/pets/old");
+  const waiting = await call("DELETE", "/api/houses/work/pets/old?files=keep");
   expect(waiting.status).toBe(202);
   expect(await waiting.json()).toEqual({ queued: true });
   expect(deletions.active()).toEqual([]);
@@ -567,7 +580,7 @@ test("a removal behind a reload under way answers that it waits (202), then runs
   removalQueue.busy = false;
   const before = await text();
   kept.push({ house: "work", pet: "desk", state: "stopped", vm: "id:d" });
-  expect(await (await call("DELETE", "/api/houses/work/pets/desk")).json()).toMatchObject({ outcomes: [{ pet: "desk", vm: "pending", disk: "pending" }], deleting: ["desk"] });
+  expect(await (await call("DELETE", "/api/houses/work/pets/desk?files=keep")).json()).toMatchObject({ outcomes: [{ pet: "desk", vm: "pending", disk: "pending" }], deleting: ["desk"] });
   expect(await text()).toBe(before);
 });
 
@@ -577,7 +590,7 @@ test("a removal whose config edit landed but whose record of it could not be kep
   kept.push({ house: "work", pet: "sibling", state: "running", vm: "id:s" });
   const written = deletions.written.bind(deletions);
   deletions.written = () => { throw new Error("database is locked"); };
-  const answer = await call("DELETE", "/api/houses/work/pets/sibling");
+  const answer = await call("DELETE", "/api/houses/work/pets/sibling?files=keep");
   deletions.written = written;
   expect(answer.status).toBe(200);
   expect(await answer.json()).toMatchObject({ unconfirmed: ["sibling"], outcomes: [{ pet: "sibling", vm: "needs-owner", disk: "kept" }] });
@@ -1168,7 +1181,7 @@ test("worker views are readable without becoming configured pets and their skill
   const skills = "/api/houses/work/pets/sw-test/skills";
   expect(await (await env.call("GET", skills)).json()).toEqual({ path: "/home/agent/projects/demo/.claude/skills", entries: [] });
   expect((await env.call("PUT", skills + "/file", { path: "review/SKILL.md", content: "# Project review", revision: null })).status).toBe(200);
-  const parent = new PetSkills(join(env.configFile, "..", "homes")).at("work", "sibling", "projects/demo/.claude/skills");
+  const parent = new PetSkills(join(env.configFile, "..", "homes")).at("household.work.sibling.home" as HomeVolume, "projects/demo/.claude/skills");
   expect((await parent.read("review/SKILL.md")).content).toBe("# Project review");
   expect((await env.call("PATCH", "/api/houses/work/pets/sw-test", { title: "Not configurable" })).status).toBe(404);
   expect((await env.call("DELETE", endpoint + "/sw-test")).status).toBe(200);

@@ -19,7 +19,7 @@ export interface HostNetworkPlaneOptions {
   tlsDir: string;
   gatewaySecretsDir: string;
   /** Shared with pet creation: raw tokens stay outside the policy; only their hashes are published. */
-  tokens: Pick<PetTokenRegistry, "stage">;
+  tokens: Pick<PetTokenRegistry, "stage" | "revoke">;
   host?: string;
   /** This instance's own ports (`gatewayPorts`), the ones its pets' VMs may reach; 0 (tests): any free one. */
   proxyPort: number;
@@ -202,6 +202,20 @@ export class HostNetworkPlane {
     }
     if (before.interceptor && before.interceptor !== interceptor) this.retire(before.interceptor);
     return { subjects, tokens: structuredClone(policy.tokens) };
+  }
+
+  /**
+   * The identities' tokens revoked for good: gone from the registry (written first) and from the policy published, and
+   * their open tunnels closed. A deletion does this before its VM goes, whether or not a policy was published yet.
+   */
+  revoke(identities: readonly PetIdentity[]): void {
+    this.options.tokens.revoke(identities);
+    const gone = (entry: PetIdentity) => identities.some((each) => each.house === entry.house && each.pet === entry.pet);
+    const tokens = this.snapshot.policy.tokens ?? [];
+    if (!tokens.some(gone)) return;
+    this.snapshot = { ...this.snapshot, policy: { ...this.snapshot.policy, tokens: tokens.filter((entry) => !gone(entry)) } };
+    const allowed = new Set(this.snapshot.policy.tokens!.map(({ sha256 }) => sha256));
+    for (const [socket, tunnel] of this.capabilities) if (!allowed.has(tunnel.hash)) socket.destroy();
   }
 
   /** Deny new work before closing listeners and tunnels. Credential files persist for the daemon's refresher. */

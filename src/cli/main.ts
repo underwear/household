@@ -21,7 +21,7 @@ import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
-import { api, MORE_USAGE, removalLines, runMore } from "./commands";
+import { api, filesChoice, MORE_USAGE, removalLines, runMore } from "./commands";
 import type { WriteView } from "../app/web-views";
 import { keptLines, subjectLine, storageLines } from "./status";
 import { connectCodex } from "../app/codex-login";
@@ -103,8 +103,11 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  model, reasoning effort, mode or harness setting restarts it;
                                  CPUs (1 up to this host's, 2 by default) and memory in GiB (0.5 up to this host's, in
                                  0.125 steps, 1 by default) apply on its next restart
-  house bot rm|remove <workspace> <bot>  remove a bot, also from its channels: its VM and Docker disk go, its files stay
-                                 on disk; also deletes a VM kept since its bot was taken out of the config by hand
+  house bot rm|remove <workspace> <bot> --keep-files|--delete-files
+                                 delete a bot, also from its channels: its VM, Docker disk, memory, scheduled tasks,
+                                 queued messages and pending approvals go; its home folder is archived with its memory
+                                 (--keep-files) or deleted (--delete-files); asked on a terminal when neither is given;
+                                 also deletes a bot taken out of the config by hand whose VM is kept
   house bot attach <workspace> <bot> open the bot's harness session (detach: Ctrl-b d)
   house bot send <workspace> <bot> <text>  queue a message for the bot (delivered when no dialog is open)
   house export [file]            back up the config (keys and tokens in it), the database and the bots' homes into one .tar.gz
@@ -360,6 +363,8 @@ const OPTIONS = {
   path: { type: "string" },
   access: { type: "string" },
   yes: { type: "boolean", short: "y" },
+  "keep-files": { type: "boolean" },
+  "delete-files": { type: "boolean" },
 } as const;
 
 async function main(argv: string[]): Promise<void> {
@@ -534,8 +539,9 @@ async function main(argv: string[]): Promise<void> {
   }
   // The daemon's: the bot leaves the config, and its VM and Docker disk are deleted (also one kept since it left by hand).
   if (command === "pet" && (args[0] === "rm" || args[0] === "remove") && args.length === 3) {
-    const answer = await api<WriteView>(paths, "DELETE", `/api/houses/${encodeURIComponent(args[1]!)}/pets/${encodeURIComponent(args[2]!)}`);
-    for (const line of removalLines(`bot '${args[2]}' removed from workspace '${args[1]}' (its files stay on disk)`, args[1]!, answer)) console.log(line);
+    const files = await filesChoice(values, "its");
+    const answer = await api<WriteView>(paths, "DELETE", `/api/houses/${encodeURIComponent(args[1]!)}/pets/${encodeURIComponent(args[2]!)}?files=${files}`);
+    for (const line of removalLines(`bot '${args[2]}' removed from workspace '${args[1]}'`, args[1]!, answer)) console.log(line);
     return;
   }
   if (command === "pet" && args[0] === "send" && args.length >= 4) {

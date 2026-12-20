@@ -16,6 +16,7 @@ import type { MsbReach } from "./microsandbox-isolation";
 import { HouseholdError } from "../core/errors";
 import type { DiskUse, HostFree } from "../core/metrics";
 import { collectCommand } from "./process";
+import type { HomeVolume } from "../core/names";
 
 export const MICROSANDBOX_VERSION = "0.7.13";
 export const ACTIVE_RESOURCES_LABEL = "household.active-resources";
@@ -520,7 +521,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     } catch { return null; }
   }
 
-  async resetSession(volume: string, file: string): Promise<void> {
+  async resetSession(volume: HomeVolume, file: string): Promise<void> {
     if (!/^\.[a-zA-Z0-9_-]+$/.test(file)) throw new Error("invalid session pointer filename");
     const home = await this.homePath(volume);
     try { await rename(join(home, file), join(home, `${file}.before-restart`)); }

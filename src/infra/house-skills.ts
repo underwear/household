@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertName, assertPetName } from "../core/names";
+import { assertName, HOME_VOLUME, type HomeVolume } from "../core/names";
 import { runCommand } from "./process";
 import { readFileSync, mkdirSync, lstatSync, realpathSync, readdirSync, existsSync } from "node:fs";
 import helper from "./skills-files.py" with { type: "text" };
@@ -90,12 +90,13 @@ export class HouseSkills {
 export class PetSkills {
   private readonly files = new SkillFiles();
   constructor(private readonly homes: string) {}
-  at(house: string, pet: string, target: string) {
-    assertName("house", house); assertPetName(pet);
+  /** `volume`: the bot's home, by its name under the homes' folder (app/homes.ts names it, a handle hands it out). */
+  at(volume: HomeVolume, target: string) {
+    if (!HOME_VOLUME.test(volume)) throw new SkillFileError("Invalid home", 400);
     if (!target || target.startsWith("/") || target.split("/").some(part => !part || part === "." || part === "..")) throw new SkillFileError("Invalid workspace skills directory", 400);
     mkdirSync(this.homes, { recursive: true, mode: 0o700 });
     if (!lstatSync(this.homes).isDirectory()) throw new SkillFileError("Unsafe homes root", 400);
-    const root = join(realpathSync(this.homes), `household.${house}.${pet}.home`, target);
+    const root = join(realpathSync(this.homes), volume, target);
     return {
       list: () => this.files.list(root),
       read: (path: string) => this.files.read(root, path),

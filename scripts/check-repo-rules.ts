@@ -35,6 +35,11 @@
 //   or a template with whitespace anywhere in its text, JSX text), comments and module specifiers don't count; the
 //   code inside a template's substitutions does. Homes, where a vendor may be named:
 //   the adapter folders, the four registries, and a folder or a file named after the vendor or `<vendor>-connector…`.
+// - home-paths counts, outside src/app/homes.ts and src/core/names.ts (where they are defined), every reference to
+//   `petVolume` or `homesDirectory` (and the homes module's names outside its allowlist and marked daemon lines),
+//   every template or concatenation ending in `.home` or into `homes/`, every `join(…)` or `resolve(…)` with a literal
+//   "homes", and every `as HomeVolume` cast. It catches honest mistakes; deliberate evasions (an array's `join`, a
+//   generic brand helper, raw `fs` calls on a computed path) are left to code review.
 // - module-mutable-state counts top-level `let`/`var`, any `var` outside a function or namespace (it lands in
 //   module scope), and a top-level `const x = new Map/Set/WeakMap/WeakSet` that the module changes (`x.set(…)`,
 //   `x["add"](…)`, …); a `let` collection already counts as a `let`.
@@ -58,6 +63,7 @@ export const RULES = {
   "vendor-names": "Vendor names (telegram, slack, whatsapp, claude, codex, anthropic, openai) and vendor packages belong in the adapters, the registries and modules named after that vendor. Ask the adapter or registry for what differs instead of naming the vendor (AGENTS.md, Layers; Harnesses and messengers).",
   "module-mutable-state": "No mutable module state: no top-level let/var and no module-level Map/Set that code changes. Keep the state in an object and pass it through constructors and parameters (AGENTS.md, Layers).",
   "no-commonjs-loaders": "Use a static `import` or `import()` with a literal specifier; module loaders bypass the layer rules (AGENTS.md, Layers).",
+  "home-paths": "Bots' home folders are named only in src/app/homes.ts. Write into a bot's home only through a HomeAccess handle bound to its incarnation (it hands out the HomeVolume the stores take); homeVolume/homesRoot are for the files listed in HOME_NAME_ALLOWED, each with its reason (AGENTS.md, Layers).",
 } as const;
 export type RuleId = keyof typeof RULES;
 const RULE_IDS = Object.keys(RULES) as RuleId[];
@@ -396,6 +402,55 @@ function loaderHits(program: AstNode, sites: ImportSite[], src: string, hit: (ru
   visit(program);
 }
 
+/** The files that name bots' homes (home-paths): where each is defined. */
+const HOME_PATH_OWNERS = new Set(["src/app/homes.ts", "src/core/names.ts"]);
+/**
+ * Where a home's name or the homes' folder may be used without a handle (home-paths), each for a reason that writes
+ * into no bot's home outside its placement or deletion. Everything else writes through a `HomeHandle`.
+ */
+export const HOME_NAME_ALLOWED: Readonly<Record<string, string>> = {
+  "src/app/pet-plane.ts": "the VMs' mounts, and a placement's own files, on the reload queue",
+  "src/app/bot-data.ts": "a deletion's purge, on the reload queue under the home's lock",
+  "src/app/runtime-services.ts": "the folder the runtime mounts homes from",
+  "src/app/backup-runtime.ts": "a backup of the homes, the owner's, with the bots paused",
+  "src/app/export.ts": "an export reads the homes",
+  "src/app/import.ts": "an import restores the homes, the daemon stopped",
+  "src/app/monitoring.ts": "reads how big a home is",
+  "src/app/web-routes.ts": "shows the owner where a home is",
+};
+/** The path builders whose literal "homes" argument names the homes' folder by hand (home-paths). */
+const PATH_BUILDERS = new Set(["join", "resolve"]);
+const HOME_NAMES = new Set(["petVolume", "homesDirectory", "homeVolume", "homesRoot", "placementHome", "scoutInbox"]);
+/**
+ * Files allowed a home's name only on the lines that say why (a `home-paths: <reason>` comment on the line, or a
+ * comment line just before): the composition root, where a new writer must not hide among the readers.
+ */
+export const HOME_NAME_MARKED: ReadonlySet<string> = new Set(["src/app/daemon.ts"]);
+
+function homePathHits(file: string, program: AstNode, src: string, hit: (rule: RuleId, line: number, detail: string) => void) {
+  if (HOME_PATH_OWNERS.has(file)) return;
+  const lines = src.split("\n");
+  const marked = (line: number) => HOME_NAME_MARKED.has(file) && (!!lines[line - 1]?.includes("home-paths:") || (!!lines[line - 2]?.trim().startsWith("//") && !!lines[line - 2]?.includes("home-paths:")));
+  const allowed = (node: AstNode) => file in HOME_NAME_ALLOWED || marked(lineAt(src, node.start));
+  const counted = new Set<string>(); // an import's `{ x }` is one name twice (imported and local)
+  const visit = (node: AstNode) => {
+    const named = node.type === "Identifier" && HOME_NAMES.has(node.name) && (!allowed(node) || node.name === "petVolume" || node.name === "homesDirectory");
+    if (named && !counted.has(`${node.start}:${node.end}`)) {
+      counted.add(`${node.start}:${node.end}`);
+      hit("home-paths", lineAt(src, node.start), `uses ${node.name}`);
+    }
+    // A home made by a cast: only a handle hands one out.
+    if ((node.type === "TSAsExpression" || node.type === "TSTypeAssertion" || node.type === "TSSatisfiesExpression") && node.typeAnnotation?.type === "TSTypeReference" && node.typeAnnotation.typeName?.name === "HomeVolume") hit("home-paths", lineAt(src, node.start), "makes a HomeVolume by a cast");
+    if (node.type === "TemplateLiteral" && String((node.quasis as AstNode[]).at(-1)?.value?.raw ?? "").endsWith(".home")) hit("home-paths", lineAt(src, node.start), "builds a home's name");
+    // By concatenation too: "household." + house + "." + pet + ".home", or a path into "homes/".
+    if (node.type === "BinaryExpression" && node.operator === "+" && [node.left, node.right].some((side: AstNode) => (side.type === "Literal" || side.type === "StringLiteral") && typeof side.value === "string" && (side.value.endsWith(".home") || side.value.includes("homes/") || side.value.endsWith("/homes")))) hit("home-paths", lineAt(src, node.start), "builds a home's path by concatenation");
+    if (node.type === "CallExpression" && ((node.callee.type === "Identifier" && PATH_BUILDERS.has(node.callee.name)) || (node.callee.type === "MemberExpression" && PATH_BUILDERS.has(node.callee.property?.name)))
+      && (node.arguments as AstNode[]).some((arg) => (arg.type === "Literal" || arg.type === "StringLiteral") && arg.value === "homes")) hit("home-paths", lineAt(src, node.start), "builds the homes' folder");
+    for (const child of children(node)) visit(child);
+  };
+  visit(program);
+}
+
 /** Hits of every rule in one file; `file` is relative to the repository root with `/` separators. */
 export function checkFile(file: string, src: string): Hit[] {
   const hits: Hit[] = [];
@@ -406,6 +461,7 @@ export function checkFile(file: string, src: string): Hit[] {
   vendorHits(file, program, specifiers, src, hit);
   stateHits(program, src, hit);
   loaderHits(program, sites, src, hit);
+  homePathHits(file, program, src, hit);
   return hits.sort((a, b) => a.line - b.line || RULE_IDS.indexOf(a.rule) - RULE_IDS.indexOf(b.rule));
 }
 

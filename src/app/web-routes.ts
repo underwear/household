@@ -18,8 +18,9 @@ import { MemoryError, memoryWrite, memoryDelete } from "../core/memory";
 import { householdTimezone, validTimezone } from "../core/timezone";
 import type { Crons } from "./crons";
 import { CronError, cronFields } from "../core/cron";
-import { PetInstructions, InstructionFileError } from "../infra/pet-instructions";
-import { HouseSkills, PetSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSkillPath, PERSONAL_SKILLS } from "../infra/house-skills";
+import { InstructionFileError } from "../infra/pet-instructions";
+import type { HomeInstructions, HomeSkills } from "./home-locks";
+import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSkillPath, PERSONAL_SKILLS } from "../infra/house-skills";
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
@@ -59,10 +60,10 @@ import { DEFAULT_LIFECYCLE, lifecycleSchema } from "../core/lifecycle";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumeTarget, type Volume } from "../core/volumes";
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { ensureFolder, inspectFolder, mountable } from "../infra/volume-folders";
-import { petVolume } from "../core/names";
 import { join } from "node:path";
 import type { VolumesView } from "./web-views";
-import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type Removal, type RemovalDeps } from "./deletions";
+import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type FilesChoice, type Removal, type RemovalDeps } from "./deletions";
+import { homeVolume } from "./homes";
 
 const RESERVED_SKILL = "Names starting with household- are Household's own skills";
 /** The skill a newly written file starts, when it is a skill's SKILL.md. */
@@ -76,10 +77,12 @@ export interface WebRoutesDeps {
   sideworkers?: Pick<Sideworkers, "list" | "closeForOwner" | "expanded">;
   auth: WebAuth;
   skills?: HouseSkills;
-  petSkills?: PetSkills;
+  /** A bot's own skills, in its home (under its home's lock, `guardedHomes`). */
+  petSkills?: HomeSkills;
   /** The owner made a new skill (its SKILL.md): a house's shared one (no `pet`) or a pet's own. Tells the pets. */
   skillAdded?(house: string, pet: string | undefined, name: string): void;
-  instructions?: PetInstructions;
+  /** A bot's instructions, in its home (under its home's lock, `guardedHomes`). */
+  instructions?: HomeInstructions;
   crons?: Crons;
   houseInboxes?: HouseInboxes;
   memory?: PetMemory;
@@ -433,16 +436,33 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const pending = state.applying ? deleting : outcomes.filter((outcome) => outcome.vm === "pending" || outcome.vm === "failed").map((outcome) => outcome.pet);
     return json({ house: await viewOf(household, name), ...state, ...(pending.length ? { deleting: pending } : {}), ...(outcomes.length ? { outcomes } : {}), ...(unconfirmed.length ? { unconfirmed } : {}) } satisfies WriteView);
   };
+  /**
+   * What becomes of the files of the bots a removal deletes, as the owner chose (`?files=keep|delete`): never assumed,
+   * as either way their memory, scheduled tasks and queue go.
+   */
+  const filesChoice = (request: Request): FilesChoice => {
+    const files = new URL(request.url).searchParams.get("files");
+    if (files === "keep" || files === "delete") return files;
+    throw new HouseholdError("say what becomes of the bot's files: files=keep (its home folder archived, with its memory) or files=delete");
+  };
+  /**
+   * A bot's home while a deletion of its name is still to be carried out is the deleted bot's, about to be archived or
+   * deleted: never written through the admin meanwhile (a bot added again under the name gets a new, empty home once it is).
+   */
+  const homeHeld = (house: string, pet: string) => {
+    if (deps.removal.deletions.has(house, pet)) throw new StaleRemovalError(`the earlier deletion of ${house}/${pet} is still being carried out: its files are not editable until it is done (\`house kept\` shows how it goes)`);
+  };
   /** A route under one house's path, e.g. `at("/pets/([^/]+)")`. */
   const at = (path: string) => new RegExp(`^/api/houses/([^/]+)${path}$`);
 
   const instructionTarget = async (house: string, pet: string) => {
     const configured = findHouse(await loadEffective(), house)?.pets.find(item => item.name === pet);
     if (!configured) throw new NotFoundError("bot not found");
+    homeHeld(house, pet);
     const adapter = deps.agents.get(configured.agent ?? DEFAULT_AGENT);
     const path = adapter && petInstructionsPath(adapter);
     if (!adapter || !path || !deps.instructions) throw new InstructionFileError("Instructions are unavailable for this adapter", 503);
-    return { store: deps.instructions, path, overrides: (adapter.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`) };
+    return { store: deps.instructions.at(house, pet), path, overrides: (adapter.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`) };
   };
   const skills = async (house: string) => {
     if (!findHouse(await config.load(), house)) throw new NotFoundError("workspace not found");
@@ -454,6 +474,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (!configured) throw new NotFoundError("bot not found");
     const adapter = deps.agents.get(configured.agent ?? DEFAULT_AGENT);
     if (!adapter?.workspaceSkillsDirectory || !deps.petSkills) throw new SkillFileError("Workspace skills are unavailable for this adapter", 503);
+    homeHeld(house, configured.sideworker?.parent ?? pet);
     const home = configured.sideworker?.parentHome ?? adapter.home;
     const cwd = configured.sideworker?.cwd ?? `${home}/work`;
     if (cwd !== home && !cwd.startsWith(`${home}/`)) throw new SkillFileError("The skills editor is available for working directories in the shared bot home", 409);
@@ -657,7 +678,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         homes: house.pets.filter(pet => roleOf(pet) !== "scout").map(pet => ({
           bot: pet.name,
           parent: pet.sideworker?.parent ?? null,
-          hostPath: deps.homesDir ? join(deps.homesDir, petVolume(house.name, pet.name)) : petVolume(house.name, pet.name),
+          hostPath: deps.homesDir ? join(deps.homesDir, homeVolume(house.name, pet.name)) : homeVolume(house.name, pet.name),
           guestPath: homeOf(pet),
           sharedWith: house.pets.filter(other => other.sideworker?.parent === pet.name).map(other => ({ bot: other.name, at: other.sideworker!.parentHome ?? deps.agents.get(pet.agent ?? DEFAULT_AGENT)?.home ?? "/home/agent" })),
         })),
@@ -803,7 +824,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const view = await viewOf(await config.load(), name!);
       return view ? json(view) : failure(404, `unknown house '${name}'`);
     }],
-    ["DELETE", /^\/api\/houses\/([^/]+)$/, async ({ params: [name] }) => removed(() => removeWorkspace({ config, ...deps.removal }, name!), name!, "deleted")],
+    ["DELETE", /^\/api\/houses\/([^/]+)$/, async ({ request, params: [name] }) => {
+      const files = filesChoice(request);
+      return removed(() => removeWorkspace({ config, ...deps.removal }, name!, files), name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`);
+    }],
     // The VMs of this Household kept, stopped, since their bots left the config by hand, and what is left of those being
     // deleted: each to delete (the route below) or put back.
     ["GET", /^\/api\/kept-vms$/, async () => json(deps.removal.kept())],
@@ -906,12 +930,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       written(await config.removeOwner(name!, platform!, id!), name!, `no longer has owner ${platform} ${id}`)],
     ["GET", at("/pets/([^/]+)/instructions"), async ({ params: [house, pet] }) => {
       const { store, path, overrides } = await instructionTarget(house!, pet!);
-      return json(await store.read(house!, pet!, path, overrides));
+      return json(await store.read(path, overrides));
     }],
     ["PUT", at("/pets/([^/]+)/instructions"), async ({ request, params: [house, pet] }) => {
       const { store, path, overrides } = await instructionTarget(house!, pet!);
       const body = await bodyOf(request, z.strictObject({ content: z.string().max(32768), revision: z.string() }));
-      return json(await store.write(house!, pet!, path, overrides, body.content, body.revision));
+      return json(await store.write(path, overrides, body.content, body.revision));
     }],
     ["GET", at("/metrics"), async ({ params: [house] }) => {
       const configured = findHouse(await loadEffective(), house!);
@@ -1106,11 +1130,17 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", at("/pets"), async ({ request, params: [name] }) => {
       const { name: pet, channels, ...fields } = await bodyOf(request, newPetBody);
+      // One owner per name (D-37): never a bot under a helper's name, nor one whose earlier deletion is recorded.
+      const inUse = deps.removal.nameInUse(name!, pet);
+      if (inUse) throw new StaleRemovalError(`'${pet}': ${inUse}`);
       return written(await config.addPet(name!, pet, { lifecycle: DEFAULT_LIFECYCLE, ...fields }, channels), name!, `has pet ${pet}${channels?.length ? ` in chat ${channels.join(", ")}` : ""}`, 201);
     }],
     ["PATCH", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) =>
       written(await config.updatePet(name!, pet!, await bodyOf(request, petBody)), name!, `changed pet ${pet}`)],
-    ["DELETE", at("/pets/([^/]+)"), async ({ params: [name, pet] }) => removed(() => removeBot({ config, ...deps.removal }, name!, pet!), name!, `no longer has pet ${pet}`)],
+    ["DELETE", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) => {
+      const files = filesChoice(request);
+      return removed(() => removeBot({ config, ...deps.removal }, name!, pet!, files), name!, `no longer has pet ${pet} (its files ${files === "keep" ? "archived" : "deleted"})`);
+    }],
   ];
 
   async function api(request: Request, path: string): Promise<Response> {

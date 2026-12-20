@@ -257,6 +257,11 @@ export interface ScoutRun {
    */
   secretRequests: { key: string; status: "pending" | "delivering" | "given" | "refused" }[];
   files: ScoutFile[]; definition: ScoutRunDefinition; reportText?: string;
+  /**
+   * Its bot's incarnation as the run started (D-39): what the run gives its bot later (a message, a card's outcome, a
+   * file) goes only to that one; deleted (and another made under its name) meanwhile, nothing does.
+   */
+  parentIncarnation?: string;
   /** Started by the owner (`house scout run`), not called by a pet: no Run card, its result is the owner's, and its pet hears nothing of it. */
   byOwner?: boolean;
   /**

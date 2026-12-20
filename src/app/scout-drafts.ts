@@ -165,6 +165,11 @@ export class ScoutDrafts {
     return kept;
   }
   async list(house: string): Promise<ScoutDraft[]> { return this.standing(await this.house(house)); }
+  /** A deleted bot's drafts go, whatever the config says now: a bot made again under its name drafted none of them. */
+  forget(house: string, pet: string) {
+    const all = this.stored(house);
+    if (all.some(draft => draft.pet === pet)) this.setDrafts(house, all.filter(draft => draft.pet !== pet));
+  }
   /** The daemon applies a config: drafts of bots, scouts and workspaces gone from it go now, not when next read. */
   prune(household: Household) {
     for (const name of this.houses()) if (!household.houses.some(house => house.name === name)) this.setDrafts(name, []);

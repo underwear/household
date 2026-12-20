@@ -3,6 +3,7 @@ import type { FolderSize } from "../infra/host-storage";
 import { GUEST_METRICS } from "../infra/guest-metrics";
 import { MetricsStore } from "../infra/metrics-store";
 import type { MonitoredPet } from "./pet-plane";
+import { homeVolume } from "./homes";
 
 export const METRICS_INTERVAL_MS = 60_000;
 /** How often a running bot's home is measured on the host at most: walking a big home is slow, so its size is kept between. */
@@ -65,6 +66,16 @@ export class Monitoring {
     if (this.pending) return this.pending;
     this.pending = this.collect().catch(() => { this.previous.clear(); }).finally(() => { this.pending = undefined; });
     return this.pending;
+  }
+  /**
+   * A deleted bot: its samples and what is kept between ticks go (after a tick under way, which could write one more),
+   * so a bot made again under its name starts unmeasured, with no history.
+   */
+  async forgetBot(house: string, pet: string): Promise<void> {
+    await this.pending?.catch(() => {});
+    this.previous.delete(`${house}/${pet}`);
+    for (const key of this.homes.keys()) if ((JSON.parse(key) as unknown[])[0] === homeVolume(house, pet)) this.homes.delete(key);
+    this.store.forget(house, pet);
   }
   /** Resolves once no tick and no home walk is running. */
   async idle(): Promise<void> {

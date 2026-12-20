@@ -1,3 +1,4 @@
+import type { z } from "zod";
 import { HouseholdError } from "./errors";
 
 /** House, key and agent names use the original DNS-safe alphabet. */
@@ -6,6 +7,14 @@ export const NAME_PATTERN = /^[a-z][a-z0-9-]{0,30}$/;
 /** Pet identifiers also allow underscores in container, home and routing names. */
 export const PET_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,30}$/;
 export const PET_NAME_HINT = "a–z, 0–9, _ and -; starts with a letter, up to 31.";
+
+/**
+ * The mark of every household.yaml field that names a bot (a reference to one, not its own entry): a bot's deletion
+ * clears each one (`ConfigStore.removePet`), and test/infra/bot-references.test.ts walks the schema for them, so a new
+ * field that names bots is marked here or fails it.
+ */
+export const BOT_REFERENCE = "household: names a bot";
+export const botReference = <T extends z.ZodType>(schema: T): T => schema.describe(BOT_REFERENCE);
 
 export function assertPetName(name: string): void {
   if (!PET_NAME_PATTERN.test(name)) {
@@ -23,6 +32,13 @@ export function assertName(what: string, name: string): void {
 export const petContainer = (house: string, pet: string) => `household.${house}.${pet}`;
 /** The pet's `$HOME`: its memory, kept when its container goes. */
 export const petVolume = (house: string, pet: string) => `${petContainer(house, pet)}.home`;
+/**
+ * A bot's home as a writer takes it: only `app/homes.ts` makes one (a `HomeHandle` hands it out under the home's lock,
+ * bound to the bot's incarnation), so nothing writes into a home by building its name (repo rule home-paths).
+ */
+export type HomeVolume = string & { readonly __homeVolume: true };
+/** What a bot's home volume name is (`petVolume`'s): checked where one is handed in. */
+export const HOME_VOLUME = /^household\.[a-z][a-z0-9-]{0,30}\.[a-z][a-z0-9_-]{0,30}\.home$/;
 /**
  * The pet's Docker disk (images, containers, named volumes) as VMs made before disks were named per instance mount it:
  * kept when its VM is recreated. Disk names are global to the machine, so this one does not say whose it is.

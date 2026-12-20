@@ -1,7 +1,10 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { MemoryError, memoryKey, memoryWrite, memoryDelete, memoryQuery, parseMemory, type MemoryEntry, type MemoryPage, type MemorySummary } from "../core/memory";
 
-/** Current entries retain tombstones; revisions never repeat, including after delete/recreate. */
+/**
+ * Current entries retain tombstones; revisions never repeat, including after delete/recreate, as long as the bot is
+ * not deleted: a deleted bot's memory goes whole (`purge`), and one made later under its name starts afresh.
+ */
 export class MemoryStore {
   constructor(private readonly db: Database) {}
   get(house: string, pet: string, key: string): MemoryEntry {
@@ -43,6 +46,15 @@ export class MemoryStore {
       this.db.run("INSERT INTO pet_memory_history(house,pet,key,value,revision,updated,actor) VALUES(?,?,?,?,?,?,?)",[house,pet,key,value,entry.revision,entry.updated,actor]);
       return entry;
     }).immediate();
+  }
+  /** Every entry of the pet's that is not deleted, by key: what the archive of a deleted bot keeps. */
+  entries(house: string, pet: string): MemoryEntry[] {
+    return this.db.query<MemoryEntry, [string,string]>("SELECT key,value,revision,updated,actor FROM pet_memory WHERE house=? AND pet=? AND value IS NOT NULL ORDER BY key").all(house,pet);
+  }
+  /** The pet's memory gone, entries, tombstones and history (its search index follows by trigger). */
+  purge(house: string, pet: string): void {
+    this.db.run("DELETE FROM pet_memory WHERE house=? AND pet=?",[house,pet]);
+    this.db.run("DELETE FROM pet_memory_history WHERE house=? AND pet=?",[house,pet]);
   }
   history(house: string, pet: string, key: string, before = Number.MAX_SAFE_INTEGER): MemoryEntry[] {
     parseMemory(memoryKey,key);

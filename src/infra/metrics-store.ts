@@ -18,6 +18,8 @@ export class MetricsStore {
     const row = this.db.query("SELECT payload FROM samples WHERE house=? AND pet=? ORDER BY at DESC LIMIT 1").get(house, pet) as {payload: string} | null;
     return row ? JSON.parse(row.payload) : null;
   }
+  /** A deleted bot's samples: a bot made again under its name starts with no history. */
+  forget(house: string, pet: string) { this.db.query("DELETE FROM samples WHERE house=? AND pet=?").run(house, pet); }
   prune(now: number) { this.db.query("DELETE FROM samples WHERE at < ?").run(now - METRICS_RETENTION_MS); }
   history(house: string, pet: string, from: number, to: number): MetricSample[] {
     return (this.db.query("SELECT payload FROM samples WHERE house=? AND pet=? AND at>=? AND at<=? ORDER BY at").all(house, pet, from, to) as { payload: string }[]).map(row => JSON.parse(row.payload));

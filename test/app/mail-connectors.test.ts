@@ -8,7 +8,12 @@ import { mailConnectionSchema } from "../../src/core/mail-connectors";
 import { MailTransportError, type MailDriver } from "../../src/infra/mail/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
-import { waitFor } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
+import { mkdirSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { HomeLocks } from "../../src/app/home-locks";
+import { HomeAccess } from "../../src/app/homes";
+import { PetInboxFiles } from "../../src/infra/pet-inbox";
 
 const caller = { house: "home", pet: "alice" };
 test("the mail approval mode covers IMAP changes as well as SMTP sends", async () => {
@@ -286,4 +291,52 @@ test("send IDs survive bounded history and expiry; pending approvals stay ahead 
   const restarted = new MailConnectors(s.store, s.files, undefined, s.driver); restarted.setHouses([s.house]);
   await expect(restarted.sendMessage(caller, id, message("many-104"))).rejects.toThrow("already used");
   expect(s.calls.filter(c => c.op === "send")).toHaveLength(105);
+});
+
+test("a send is its bot's incarnation's: a bot made again under the name sees none of the deleted one's, nor replays them; the owner's record stays", async () => {
+  const store = new SqliteStore(":memory:");
+  let incarnation = "first";
+  const files = { read: async () => Buffer.from("bytes"), save: async () => ".household/inbox/x" };
+  const driver: MailDriver = async (_c, op) => op === "compose" ? { raw: "fixed" } : op === "send" ? { delivery: "sent" } : { ok: true };
+  const service = new MailConnectors(store, files, undefined, driver, undefined, new ConnectorWrites(store), (c) => (c.pet === "alice" ? incarnation : "bob-1"));
+  const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
+  service.setHouses([house]);
+  const id = (await service.save("home", config("auto"))).id;
+  expect((await service.sendMessage(caller, id, message())).state).toBe("sent");
+  expect(service.sendStatus(caller)).toHaveLength(1);
+  service.forgetBot("home", "alice", "first");
+  incarnation = "second";
+  // The new bot, bound again by its owner.
+  await service.save("home", config("auto"), id);
+  expect(service.sendStatus(caller)).toEqual([]);
+  await expect(service.sendMessage(caller, id, message())).rejects.toThrow("clientRequestId was already used; choose a new ID");
+  // The owner's list keeps it.
+  expect(service.list("home").sends.map(({ state, pet }) => `${pet}:${state}`)).toEqual(["alice:sent"]);
+});
+
+test("an attachment download held past its bot's deletion and a new bot made under the name saves nothing into the new one's home (the save every connector shares)", async () => {
+  const homes = tempDir();
+  mkdirSync(join(homes, "household.home.alice.home"), { recursive: true }); // the new one's home
+  // Who the name is: the bot that asked, then (deleted, made again) another; a handle checks it again under the home's lock.
+  let current = "first";
+  const access = new HomeAccess(new HomeLocks(), () => current, async (_house, _pet, admitted) => { if (admitted !== current) throw new Error("bot not found: it was deleted since this was asked"); });
+  const s = setup();
+  const service = new MailConnectors(s.store, { read: async () => Buffer.from(""), save: access.inboxSaver(new PetInboxFiles(homes)) }, undefined, s.driver, undefined, s.writes);
+  service.setHouses([s.house]);
+  const id = (await service.save("home", config())).id;
+  const ref = (await service.request(caller, id, "messages.search", {})).data.items[0].ref;
+  let downloading!: () => void;
+  const started = new Promise<void>((resolve) => { downloading = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  s.behavior(async (_config, op) => {
+    if (op === "attachments.download") { downloading(); await held; return { filename: "report.txt", contentType: "text/plain", data: Buffer.from("hello").toString("base64") }; }
+    return { ok: true };
+  });
+  const download = service.request({ ...caller, incarnation: "first" }, id, "attachments.download", { ref, attachment: "1" });
+  await started;
+  current = "second";
+  release();
+  await expect(download).rejects.toThrow();
+  expect(readdirSync(join(homes, "household.home.alice.home"))).toEqual([]);
 });

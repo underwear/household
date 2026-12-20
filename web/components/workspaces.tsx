@@ -8,6 +8,7 @@ import { PlatformIcon } from "./icon";
 import { ownBots, petState } from "./bot-state";
 import { Link } from "./link";
 import { written } from "./section";
+import { DeleteWithFilesDialog } from "./delete-dialog";
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
@@ -52,6 +53,12 @@ export function keptVmState(vm: KeptVmView): string {
   return vm.state;
 }
 
+/** What confirming a removal Household could not tell went through deletes: its VM, and for a bot's removal, its files too. */
+export function retryBody(vm: KeptVmView): string {
+  const files = vm.deletion?.files;
+  return `Household cannot tell whether this removal went through. Deleting removes the VM it was asked for, and its Docker disk, for good${files ? `, with the bot's memory, scheduled tasks and queued messages; its home folder is ${files === "keep" ? "archived" : "deleted"}` : ""}; a bot of that name now gets a new VM.`;
+}
+
 /**
  * The VMs of bots taken out of household.yaml by hand: stopped, each with its Docker disk, until the owner deletes it
  * here (the VM listed, never a bot of the config) or puts the bot back under its name; and those being deleted, with
@@ -61,6 +68,8 @@ export function KeptVms() {
   const dialog = useDialog();
   const [kept, setKept] = useState<KeptVmView[]>([]);
   const [error, setError] = useState<string>();
+  /** A bot whose kept VM is listed, being deleted whole (with the choice for its files). */
+  const [deletingBot, setDeletingBot] = useState<KeptVmView>();
   const load = useCallback(async () => {
     try { setKept(await api.keptVms()); setError(undefined); } catch (e) { setError((e as Error).message); }
   }, []);
@@ -75,7 +84,7 @@ export function KeptVms() {
   };
   const remove = (vm: KeptVmView) => dialog.open({
     title: `Delete the VM of ${vm.pet}?`,
-    body: "Its VM and Docker disk go for good. Its files stay on disk.",
+    body: "Its VM and Docker disk go for good. Its home folder, memory and scheduled tasks stay (Delete bot deletes them too).",
     confirmLabel: "Delete VM",
     danger: true,
     onConfirm: () => act(vm),
@@ -87,14 +96,19 @@ export function KeptVms() {
     if (vm.deletion?.state === "skipped" || vm.deletion?.state === "disk-kept") return <button type="button" className="btn small" onClick={() => void act(vm, "forget")}>Forget</button>;
     if (vm.deletion?.state === "needs-owner") return (
       <>
-        <button type="button" className="btn small danger" onClick={() => dialog.open({ title: `Delete the VM of ${vm.pet}?`, body: "Household cannot tell whether this removal went through. Deleting removes the VM it was asked for, and its Docker disk, for good; a bot of that name now gets a new VM.", confirmLabel: "Delete VM", danger: true, onConfirm: () => act(vm, "retry") })}>Retry…</button>
+        <button type="button" className="btn small danger" onClick={() => dialog.open({ title: vm.deletion?.files ? `Delete the bot ${vm.pet}?` : `Delete the VM of ${vm.pet}?`, body: retryBody(vm), confirmLabel: vm.deletion?.files ? "Delete bot" : "Delete VM", danger: true, onConfirm: () => act(vm, "retry") })}>Retry…</button>
         <button type="button" className="btn small" onClick={() => void act(vm, "forget")}>Forget</button>
       </>
     );
-    return <button type="button" className="btn small danger" onClick={() => remove(vm)}>Delete…</button>;
+    return (
+      <>
+        <button type="button" className="btn small danger" onClick={() => remove(vm)}>Delete VM…</button>
+        <button type="button" className="btn small danger" onClick={() => setDeletingBot(vm)}>Delete bot…</button>
+      </>
+    );
   };
   return (
-    <Section title="Kept VMs" hint="Bots taken out of household.yaml by hand. Each VM is stopped and keeps its Docker disk: delete it, or add the bot back under the same name to run it again.">
+    <Section title="Kept VMs" hint="Bots taken out of household.yaml by hand. Each VM is stopped and keeps its Docker disk, and the bot its files and memory: delete the VM, delete the whole bot, or add the bot back under the same name to run it again.">
       {error && <p className="error" role="alert">{error}</p>}
       <List columns="minmax(0, 1fr) minmax(0, 1fr) auto" head={["Bot", "State", ""]}>
         {kept.map((vm) => (
@@ -105,6 +119,17 @@ export function KeptVms() {
         ))}
       </List>
       {dialog.element}
+      {deletingBot && <DeleteWithFilesDialog
+        title={`Delete the bot ${deletingBot.pet}?`}
+        body="Its VM and Docker disk are deleted, and so are its memory, scheduled tasks, queued messages and pending approvals, so a bot added later under its name starts empty."
+        confirmLabel="Delete bot"
+        onClose={() => setDeletingBot(undefined)}
+        onConfirm={async (files) => {
+          const warning = await written(api.removeBot(deletingBot.house, deletingBot.pet, files));
+          await load();
+          if (warning) setError(warning);
+        }}
+      />}
     </Section>
   );
 }

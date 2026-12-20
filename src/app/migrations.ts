@@ -6,12 +6,16 @@ import { createHmac } from "node:crypto";
 import { isMap, isSeq } from "yaml";
 import { archivedInboxRename, CONFIG_MIGRATIONS, CONFIG_VERSION, inboxRenames, type ConfigMigration } from "../infra/config-migrations";
 import { alertScope, INBOX_RENAMES_KEY } from "./house-inboxes";
+import { DELETIONS_KEY } from "./deletions";
 import { inboxSuppression } from "./inbox-masking";
 import { upgradeAlertCursor } from "../infra/inbox-pollers";
 import type { ConfigStore } from "../infra/config-store";
 import { snapshotDatabase } from "../infra/db-snapshot";
 import type { Paths } from "../infra/paths";
 import type { InboxRenaming, KeyListing, KeyValueStore } from "../infra/sqlite-store";
+import type { IncarnationStore } from "../infra/incarnation-store";
+import { roleOf } from "../core/agent-profile";
+import { SIDEWORKER_STATE_KEY } from "./sideworkers";
 import { SCHEMA_VERSION } from "../infra/sqlite-store";
 import { configVersionOf } from "../infra/yaml-doc";
 import { VERSION } from "./version";
@@ -31,7 +35,7 @@ import { VERSION } from "./version";
  */
 
 export interface StateContext {
-  records: KeyValueStore & KeyListing & InboxRenaming;
+  records: KeyValueStore & KeyListing & InboxRenaming & { readonly incarnations: IncarnationStore };
   /** For a step that reads the config or changes it with the database (`upgradeInboxes`). */
   config: Pick<ConfigStore, "document" | "renameInbox" | "load">;
   /** This install's own key (`infra/secrets.ts` `installKey`): for what a step notes of a URL, never the URL itself. */
@@ -55,7 +59,36 @@ export type Migration = ConfigMigration | StateMigration;
 export const STATE_MIGRATIONS: readonly StateMigration[] = [
   { id: 11, store: "state", name: "capability test logs kept from before they were masked are removed (their outcome went with them)", run: dropUnmaskedTestLogs },
   { id: 12, store: "state", name: "inbox ids made from what they watch are renamed (history, state, queued deliveries with them); the text inboxes brought before is hidden where it is kept", run: upgradeInboxes },
+  { id: 13, store: "state", name: "every bot and running sideworker gets its incarnation", run: backfillIncarnations },
 ];
+
+/**
+ * Incarnations (D-37) for what was there before they were kept, once: a bot of the config its live incarnation; a
+ * running sideworker its own, bound to its bot's. No home is claimed here: whose each one is comes from the
+ * conservative rule (D-38, `ownLegacyHomes`), run at each start after a fresh VM inventory. Safe to run again.
+ */
+export async function backfillIncarnations({ records, config }: StateContext): Promise<void> {
+  const household = await config.load();
+  const store = records.incarnations;
+  const workers = JSON.parse(records.get(SIDEWORKER_STATE_KEY) ?? "[]") as { house: string; name: string; parent: string }[];
+  const running = (house: string, name: string) => workers.some((worker) => worker.house === house && worker.name === name);
+  for (const house of household.houses) for (const pet of house.pets) {
+    if (roleOf(pet) !== "bot" || running(house.name, pet.name)) continue;
+    store.ensure(house.name, pet.name, "bot");
+  }
+  for (const worker of workers) store.ensure(worker.house, worker.name, "sideworker", store.current(worker.house, worker.parent)?.id);
+  // The deletions recorded before incarnations keep B5's meaning (`DeletionIntent.legacy`): none is bound to anyone.
+  // Records that cannot be read are left as they are (nothing is deleted for them anyway).
+  const raw = records.get(DELETIONS_KEY);
+  let intents: unknown;
+  try { intents = raw ? JSON.parse(raw) : undefined; } catch { intents = undefined; }
+  if (Array.isArray(intents)) {
+    const own = (intent: unknown): intent is Record<string, unknown> => !!intent && typeof intent === "object" && !Array.isArray(intent);
+    if (intents.some((intent) => own(intent) && intent.incarnation === undefined && intent.legacy === undefined)) {
+      records.set(DELETIONS_KEY, JSON.stringify(intents.map((intent) => (own(intent) && intent.incarnation === undefined ? { ...intent, legacy: true } : intent))));
+    }
+  }
+}
 
 /**
  * Inboxes as bots see them from this version on: never their address, nor anything made of it. Two steps, in order:
@@ -175,7 +208,7 @@ export function pendingOf(migrations: readonly Migration[], configVersion: numbe
  */
 export async function migrateHousehold({ config, records, key, migrations = MIGRATIONS, log = () => {} }: {
   config: Pick<ConfigStore, "version" | "applyMigration" | "document" | "renameInbox" | "load">;
-  records: KeyValueStore & KeyListing & InboxRenaming;
+  records: StateContext["records"];
   /** This install's own key (`StateContext.key`). */
   key: Uint8Array;
   migrations?: readonly Migration[];

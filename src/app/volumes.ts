@@ -27,7 +27,12 @@ export interface VolumeRequestOptions {
   /** The isolation predicate at share time (`PetPlane.msbIsolation` with the folder to share); none: not checked. */
   msbShareCheck?: (share: string) => string | undefined;
   /** Writes the volume (`undefined`: removes it), refused when it is no longer `expected`. */
-  write(house: string, name: string, volume: Volume | undefined, expected: Volume | null): Promise<void>;
+  write(house: string, name: string, volume: Volume | undefined, expected: Volume | null, verify?: () => void): Promise<void>;
+  /**
+   * The bots' incarnations now (D-39), by name: a share is bound to its bots as it was asked, and refused at its write
+   * when one was deleted (and another made under its name) since. None: not bound.
+   */
+  identities?(house: string, bots: readonly string[]): Record<string, string | undefined>;
   /** The running VMs (the bots and their sideworkers) a change to these bots' mounts restarts. */
   affected(house: string, bots: string[]): Promise<string[]>;
   /** Asks a bot to finish its turn before its VM restarts; the returned function lets delivery go on. */
@@ -86,6 +91,8 @@ export class VolumeRequests {
     const bots = args.bots === undefined ? (existing?.bots ?? [pet]) : [...new Set(args.bots as string[])];
     const unknown = bots.filter(bot => !configured.pets.some(p => p.name === bot && profileOf(p).volumes === "own"));
     if (unknown.length) return { status: "refused", message: `Unknown bots: ${unknown.join(", ")}.` };
+    // Its bots as it comes in (D-39), before any wait: checked again inside its write.
+    const asked = action === "delete" ? undefined : this.options.identities?.(house, bots);
     if (this.pending.has(house)) return { status: "busy", message: "This workspace already has a folder request waiting for its owner. Wait for its outcome." };
     const recent = (this.rate.get(house) ?? []).filter(time => time > this.clock.now() - HOUR);
     if (recent.length >= MAX_REQUESTS) return { status: "busy", message: "This workspace has reached its hourly limit of folder requests." };
@@ -131,7 +138,7 @@ export class VolumeRequests {
           return;
         }
         cancelTimer();
-        await this.apply(house, pet, action, name, after, snapshot);
+        await this.apply(house, pet, action, name, after, snapshot, asked);
       } catch (error) {
         const reason = this.botErrors.text(error, { house, pet, what: `folder request ${action} ${name}` });
         this.notify(house, pet, `Household: your folder request (${action} ${name}) could not be applied: ${reason}. Nothing changed; your human can check the workspace's Volumes page.`);
@@ -184,7 +191,7 @@ export class VolumeRequests {
   }
 
   /** Lets the touched bots finish their turns, writes the change and reloads, then tells the asking bot. */
-  private async apply(house: string, pet: string, action: Action, name: string, after: Volume | undefined, snapshot: Volume | null): Promise<void> {
+  private async apply(house: string, pet: string, action: Action, name: string, after: Volume | undefined, snapshot: Volume | null, asked?: Record<string, string | undefined>): Promise<void> {
     const current = await this.options.current(house);
     if (!current?.pets.some(p => p.name === pet)) throw new HouseholdError("the bot is gone");
     if (JSON.stringify(current.volumes?.find(volume => volume.name === name) ?? null) !== JSON.stringify(snapshot)) throw new HouseholdError("the volume changed while waiting for approval");
@@ -203,7 +210,14 @@ export class VolumeRequests {
         : `Household: your human changed the shared folders of your workspace (${name}). Household will restart your VM to apply it. Save what you need to Household memory now, then finish this turn; do not start new work. Your home stays. You have at most three minutes.`)));
       for (const result of done) if (result.status === "fulfilled") releases.push(result.value);
       if (this.stopped) throw new HouseholdError("Household stopped before it could apply it");
-      await this.options.write(house, name, after, snapshot);
+      // Its bots as it was asked: one deleted (and another made under its name) since gets no share of it. Checked by
+      // the write itself, under the config's lock.
+      const verify = asked && after ? () => {
+        const now = this.options.identities!(house, Object.keys(asked));
+        const replaced = after.bots.filter((bot) => !(bot in asked) || now[bot] !== asked[bot]);
+        if (replaced.length) throw new HouseholdError(`${replaced.join(", ")} was deleted (or another bot made under its name) since this was asked: the folder is not shared`);
+      } : undefined;
+      await this.options.write(house, name, after, snapshot, verify);
     } finally {
       for (const release of releases) release();
     }
@@ -219,7 +233,12 @@ export class VolumeRequests {
 
   /** Drops the requests of bots that left the config. */
   setPets(pets: { house: string; pet: string }[]): void {
-    for (const [house, pending] of this.pending) if (!pets.some(p => p.house === house && p.pet === pending.pet)) pending.controller.abort();
+    this.drop((house, pet) => !pets.some(p => p.house === house && p.pet === pet));
+  }
+  /** A deleted bot's requests go, whatever the config says now (a bot made again under its name asked none of them). */
+  forget(house: string, pet: string): void { this.drop((h, p) => h === house && p === pet); }
+  private drop(gone: (house: string, pet: string) => boolean): void {
+    for (const [house, pending] of this.pending) if (gone(house, pending.pet)) pending.controller.abort();
   }
 
   async stop(): Promise<void> {

@@ -358,6 +358,15 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     });
   }
 
+  /** A bot being deleted: no message is routed to it any more (`ChatChannels.withdraw`). */
+  unroute(house: string, pet: string): void { this.channels.withdraw(house, pet); }
+
+  /** A deleted bot: where its turn answers and where it was last written to go, so a bot made again under its name starts afresh. */
+  forget(house: string, pet: string): void {
+    this.turnPlaces.delete(`${house}/${pet}`);
+    this.channels.forgetLast(house, pet);
+  }
+
   places(house: string, pet: string) {
     return this.channels.spotsOf(house, pet).spots.flatMap(spot => {
       const config = this.channels.house(house)!.channels.find(c => channelKey(c) === spot.key)!;
