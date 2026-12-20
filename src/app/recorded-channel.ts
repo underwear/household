@@ -43,9 +43,11 @@ export function recorded(channel: Channel, record: LookRecorder, initial: Initia
     post: (...args) => after(channel.post(...args), (refs) => first(refs, args[2] ? { choices: args[2] } : {})),
     setChoices: (...args) => after(channel.setChoices(...args), () => {
       const [ref, choices, note, replacement] = args;
-      record(ref, { choices, note, link: replacement?.link, ...(replacement ? { text: replacement.text, format: replacement.format ?? "plain" } : {}) });
+      // A replacement is the whole post: an outcome shown under the text before goes with it.
+      record(ref, { choices, note, link: replacement?.link, ...(replacement ? { text: replacement.text, format: replacement.format ?? "plain", outcome: undefined } : {}) });
     }),
-    resolve: (...args) => after(channel.resolve(...args), () => record(args[0], { outcome: args[1], choices: [] })),
+    // Its keyboard goes, a link button too.
+    resolve: (...args) => after(channel.resolve(...args), () => record(args[0], { outcome: args[1], choices: [], link: undefined })),
     react: (...args) => after(channel.react(...args), () => record(args[0], { reaction: args[1] })),
     // Asked for only when the channel has it (below). The keyboard it is edited with is all of it: none left, none shown.
     editPost: (...args) => after(channel.editPost!(...args), () => record(args[1], { choices: args[3] ?? [] })),

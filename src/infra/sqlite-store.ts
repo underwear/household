@@ -214,6 +214,17 @@ export interface ChatRow {
 /** A look as the column keeps it: NULL when it says nothing. */
 const lookColumn = (look: PostLook | undefined): string | null => (look && Object.keys(look).length > 0 ? JSON.stringify(look) : null);
 
+/** The look the column holds: none when it holds none, or nothing readable (a look never stops a record being read). */
+function lookOf(column: string | null | undefined): PostLook | undefined {
+  if (!column) return undefined;
+  try {
+    const look: unknown = JSON.parse(column);
+    return look !== null && typeof look === "object" && !Array.isArray(look) ? (look as PostLook) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed, facts, resolved, outgoing, created, look }: ChatRow): ChatRecord => ({
   id: makeId("message", seq),
   ref: ref as ChatRecord["ref"],
@@ -226,7 +237,7 @@ export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed,
   ...(facts === null ? {} : { facts: JSON.parse(facts) as ChannelFacts }),
   ...(resolved ? { resolved: true as const } : {}),
   ...(outgoing ? { outgoing: JSON.parse(outgoing) as ChatRecord["outgoing"] } : {}),
-  ...(look ? { look: JSON.parse(look) as PostLook } : {}),
+  ...(lookOf(look) ? { look: lookOf(look) } : {}),
   at: created,
 });
 
@@ -375,7 +386,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       if (key === undefined) return;
       const row = this.db.query<{ look: string | null }, [number]>("SELECT look FROM chat_messages WHERE id = ?").get(key);
       if (!row) return;
-      const look = changedLook(row.look ? (JSON.parse(row.look) as PostLook) : {}, change);
+      const look = changedLook(lookOf(row.look) ?? {}, change);
       this.db.run("UPDATE chat_messages SET look = ? WHERE id = ?", [lookColumn(look), key]);
     })();
   }

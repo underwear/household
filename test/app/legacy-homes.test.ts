@@ -56,3 +56,14 @@ test("a home a running VM uses, or one that cannot be moved, is left in place an
     expect([store.incarnations.owner("work", "sibling"), archived]).toEqual([owner, ["busy"]]);
   } finally { store.close(); }
 });
+
+test("a configured bot given its pre-upgrade home starts its chat history at 0, unless its name had a life before: then from now, never a predecessor's", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const { incarnations } = store;
+    store.remember("work", { refs: ["t.1.1"], place: "pet:sibling@telegram-private:1", pet: "sibling", journals: ["sibling"], sender: { kind: "pet", name: "sibling" }, text: "hi", excerpt: "hi" });
+    incarnations.retire(incarnations.ensure("work", "desk", "bot")!.id); // desk had a life, deleted
+    expect(await ownLegacyHomes([home("sibling"), home("desk")], facts(store, { bots: ["sibling", "desk"] }, []))).toEqual([]);
+    expect([incarnations.current("work", "sibling")?.historyFloor, incarnations.current("work", "desk")?.historyFloor]).toEqual([0, 1]);
+  } finally { store.close(); }
+});

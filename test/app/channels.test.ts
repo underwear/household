@@ -463,8 +463,9 @@ test("Telegram does exactly the same whether a post's look is recorded or the re
     await chat.setHouses([house]);
     const sent = chat.ownerCard("work", "sibling", card(), new AbortController().signal);
     await waitFor(() => api.messages.length === 1);
-    await Bun.sleep(20);
     const posted = api.messages[0]!;
+    const cardRef = `telegram.${TOKEN.split(":")[0]}.${OLEG}.${posted.message_id}`;
+    await waitFor(() => records.recordByRef("work", cardRef) !== undefined); // recorded, and so followed: it takes presses
     /** The owner presses the first button the card shows now (its keyboard as last sent). */
     const press = async (id: string) => {
       const edits = api.calls.filter((call) => call.method.startsWith("editMessage") && call.params.message_id === posted.message_id);
@@ -479,10 +480,10 @@ test("Telegram does exactly the same whether a post's look is recorded or the re
     await waitFor(() => api.sent("editMessageText").some((edit) => String(edit.text).endsWith("Sent")));
     const live = await chat.liveNotice("work", "sibling", "<b>Scout started</b>");
     await chat.editLiveNotice(live!, "<b>Scout finished</b>");
-    await Bun.sleep(50);
+    await waitFor(() => api.sent("editMessageText").some((edit) => String(edit.text).includes("Scout finished")));
     const shown = api.calls.filter((call) => ["sendMessage", "editMessageText", "editMessageReplyMarkup", "answerCallbackQuery", "setMessageReaction"].includes(call.method))
       .map(({ method, params }) => ({ method, params }));
-    return { answer, shown, recorded: records.recordByRef("work", `telegram.${TOKEN.split(":")[0]}.${OLEG}.${posted.message_id}`), lines };
+    return { answer, shown, recorded: records.recordByRef("work", cardRef), lines };
   };
   const kept = await run(false);
   const failed = await run(true);

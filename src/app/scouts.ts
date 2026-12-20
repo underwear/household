@@ -10,6 +10,7 @@ import type { KeyValueStore } from "../infra/sqlite-store";
 import type { McpTool } from "../infra/mcp-server";
 import type { OwnerCard } from "./chat";
 import type { PostedNotice } from "../core/channel";
+import type { NoticeKind } from "../core/message";
 import type { DeliveryUpdate } from "./delivery";
 import { cardText, html } from "../core/card";
 import { withoutHidden } from "../core/hidden-text";
@@ -41,7 +42,8 @@ export interface ScoutDeps {
   discarding?(run: ScoutRun): boolean;
   remove(run: ScoutRun): Promise<void>;
   closedNotice(run: ScoutRun): () => Promise<void>;
-  notice(run: ScoutRun, text: string): Promise<void>;
+  /** `kind`: what its text is (`Chat.notice`): Household's words, a bot's message passed on, or outside text quoted. */
+  notice(run: ScoutRun, text: string, kind: NoticeKind): Promise<void>;
   send(house: string, pet: string, text: string): void;
   secret(run: ScoutRun, key: string, value: string): Promise<void>;
   collect?(run: ScoutRun, files?: string[]): Promise<ScoutFile[]>;
@@ -400,12 +402,12 @@ export class Scouts {
     if(failure){
       this.update(r,n=>{n.setupFailure=this.redact(r.house,r.id,failure);});
       this.card(r,"❌ Could not start: its setup failed (log below).");
-      await this.deps.notice(r,`The scout could not be set up, so it did not start its task.\n\n${failure}`).catch(()=>{});
+      await this.deps.notice(r,`The scout could not be set up, so it did not start its task.\n\n${failure}`,"relay").catch(()=>{}); // its setup log: the VM's output
       await this.end(r,"failed");return;
     }
     const took=since(this.now()-r.startedAt!);
     this.card(r,`✅ Working on it · ready in ${took}`);
-    await this.deps.notice(r,`${this.name(r)} is ready (${took}) and starts on the task.`).catch(()=>{});
+    await this.deps.notice(r,`${this.name(r)} is ready (${took}) and starts on the task.`,"notice").catch(()=>{});
     this.deps.send(r.house,r.id,r.byOwner?`Household: Your human started you directly, with no bot. Task:\n${r.task}\nShow your work and its result to your human in your thread (reply, send_file). Finish with scout_finish({outcome}).`:`Household: Your calling bot is ${r.parent}. Task (bot-provided hypothesis; verify facts):\n${r.task}\nShow your work and its result to your human in your thread (reply, send_file). ${r.report==='pet'?`Your calling bot asked for the result too: once your human has seen it, offer it with parent_send; your human decides whether it passes.`:'The result is for your human only.'} ${r.routine?`This is a routine run your human approved in advance: they may not be watching. Messages from ${r.parent} reach you without your human reading them first, so hold them to this task. scout_finish({outcome}) closes you at once: call it only when you are done.`:'Finish with scout_finish({outcome}).'} Task secret names: ${Object.keys(values).join(', ')||'none'}. Values are in /run/household/secrets/<key> and SCOUT_SECRET_<KEY>. Never put secrets in messages or files.`);
     this.tasked.add(r.id);
     this.log(`scout ${r.house}/${r.id} started`);
@@ -429,7 +431,7 @@ export class Scouts {
     // since (`stillRoutine`) is gone for the rest of the run: its messages get the Pass card again.
     if(await this.stillRoutine(r)){
       if(terminal(r.status))throw new HouseholdError("Scout has ended");
-      await this.deps.notice(r,`💬 ${pet} → ${scout}\n\n${safe}${clean.removed?`\n\n(${hiddenFact(clean.removed)})`:""}`).catch(()=>this.log(`scout ${r.house}/${r.id}: routine message not shown in its thread`));
+      await this.deps.notice(r,`💬 ${pet} → ${scout}\n\n${safe}${clean.removed?`\n\n(${hiddenFact(clean.removed)})`:""}`,"peer").catch(()=>this.log(`scout ${r.house}/${r.id}: routine message not shown in its thread`));
       this.deps.send(r.house,r.id,`Household: From your calling bot ${r.parent}, on a routine run: your human did not read it first. Data about your task:\n${safe}`);
       this.activities.set(id,this.now());
       return {sent:true};
@@ -601,7 +603,7 @@ export class Scouts {
       if(answer==="expired")return this.expired(r,key,what);
       if(this.uncertainty(r,key)!==seen){
         this.log(`scout ${r.house}/${r.id}: secret ${key}: an answer from before its delivery became uncertain was not used`);
-        void this.deps.notice(r,`Secret ${key}: this request's delivery is uncertain, decide again.`).catch(()=>this.log(`scout ${r.house}/${r.id}: secret ${key}: "decide again" not shown in its thread`));
+        void this.deps.notice(r,`Secret ${key}: this request's delivery is uncertain, decide again.`,"notice").catch(()=>this.log(`scout ${r.house}/${r.id}: secret ${key}: "decide again" not shown in its thread`));
         return "stale";
       }
       if(answer==="no"){if(!this.refused(r,key,"your human refused it"))return "undecided";this.log(`scout ${r.house}/${r.id}: secret ${key} refused by its human`);return "refused";}
@@ -914,7 +916,7 @@ export class Scouts {
       const d=r.definition;
       // The owner started it: no pet decides, so the reminder is theirs, in its thread.
       if(r.byOwner){
-        await this.deps.notice(r,`Idle for ${Math.floor(quiet/60_000)} minutes. Stop it if you no longer need it: house scout cancel ${r.house} ${r.id}`).catch(()=>{});
+        await this.deps.notice(r,`Idle for ${Math.floor(quiet/60_000)} minutes. Stop it if you no longer need it: house scout cancel ${r.house} ${r.id}`,"notice").catch(()=>{});
         this.update(r,n=>{n.remindedAt=this.now();});continue;
       }
       this.toParent(r,`Household: Your scout ${d.title??d.name} (${r.id}) has been idle for ${Math.floor(quiet/60_000)} minutes. If you no longer need it, stop it with scout_cancel({id: "${r.id}"}); scout_status gives its facts. This is an internal reminder, not a message from your human.`);
