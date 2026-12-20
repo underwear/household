@@ -5,9 +5,11 @@ import { HouseholdError } from "../core/errors";
 import type { HeaderChannel, Trust } from "../core/header";
 import { petPlace, trustOf, type House, type Pet } from "../core/household";
 import { expectId } from "../core/ids";
+import type { PostLook } from "../core/message";
 import type { EventLog } from "../infra/event-log";
-import type { ChatIds, KeyValueStore } from "../infra/sqlite-store";
+import type { ChatIds, ChatRecords, KeyValueStore } from "../infra/sqlite-store";
 import { knownChannelKinds } from "./kinds";
+import { recorded } from "./recorded-channel";
 
 /** A channel of a house's config as opened: the channel, or why it cannot be (logged). */
 export type Opened = { channel: Channel; problem?: undefined } | { channel?: undefined; problem: string };
@@ -41,19 +43,66 @@ export interface Spot {
  */
 export type Target = { spot: Spot; problem?: undefined } | { spot?: undefined; problem?: string };
 
+/** How many posts' first looks are kept for Chat to record (`initialLook`): the newest; one nobody records expires. */
+const INITIAL_LOOKS = 1000;
+
 /** Where a pet was last written to: persisted across daemon restarts. */
 const lastPlaceKey = (house: string, pet: string) => `chat.last-place.${house}/${pet}`;
 
 /** Configured channel connections and pet addressing; conversation state stays in Chat. */
 export class ChatChannels {
   private readonly lines = new Map<string, Line>();
+  /**
+   * Each opened channel's recording wrapper (`recorded`), made once: the same object on every reload while the
+   * channel goes on, so whatever is keyed by the channel (`accepts`, Chat's cards, live spots) keeps finding it.
+   */
+  private readonly wrappers = new WeakMap<Channel, Channel>();
+  /** Posts' first looks until Chat records them (`initialLook`), by `house` and ref; the newest INITIAL_LOOKS. */
+  private readonly initial = new Map<string, PostLook>();
 
   constructor(
     private readonly open: OpenChannels,
     private readonly events: EventLog,
-    private readonly records: ChatIds & KeyValueStore,
+    private readonly records: ChatIds & KeyValueStore & Pick<ChatRecords, "setLook">,
     private readonly stopWaitMs: number,
   ) {}
+
+  /** The channel `opened` for `house` as Chat uses it: its recording wrapper, the same one each time. */
+  private wrapped(house: string, opened: Channel): Channel {
+    const known = this.wrappers.get(opened);
+    if (known) return known;
+    const wrapper = recorded(opened, (ref, change) => this.recordLook(house, ref, change), {
+      put: (ref, look) => {
+        const key = `${house}\n${ref}`;
+        this.initial.delete(key);
+        this.initial.set(key, look);
+        if (this.initial.size > INITIAL_LOOKS) this.initial.delete(this.initial.keys().next().value!);
+      },
+    });
+    this.wrappers.set(opened, wrapper);
+    return wrapper;
+  }
+
+  /** A post's look changed: recorded, or logged (never with its text) when it cannot be. Never throws. */
+  private recordLook(house: string, ref: string, change: Partial<PostLook>): void {
+    try {
+      this.records.setLook(house, ref, change);
+    } catch (error) {
+      this.events.error(`workspace ${house}: how a post shows was not recorded (${(error as Error).message})`);
+    }
+  }
+
+  /** How the post of `refs` (just posted through one of `house`'s channels) first shows, taken: none when not known. */
+  initialLook(house: string, refs: readonly string[]): PostLook {
+    for (const ref of refs) {
+      const key = `${house}\n${ref}`;
+      const look = this.initial.get(key);
+      if (look === undefined) continue;
+      this.initial.delete(key);
+      return look;
+    }
+    return {};
+  }
 
   house(name: string): House | undefined {
     return this.lines.get(name)?.house;
@@ -123,10 +172,15 @@ export class ChatChannels {
       this.mintChannels(house);
       const before = this.lines.get(house.name)?.channels ?? new Map<string, Channel>();
       const line: Line = { house, channels: new Map(), problems: new Map() };
-      for (const [key, { channel, problem }] of opened.get(house.name) ?? []) {
-        if (problem !== undefined) line.problems.set(key, problem);
-        else line.channels.set(key, channel);
-        if (channel && before.get(key) !== channel) starting.push({ house: house.name, key, channel });
+      for (const [key, opening] of opened.get(house.name) ?? []) {
+        if (opening.problem !== undefined) {
+          line.problems.set(key, opening.problem);
+          continue;
+        }
+        // Chat sees only the recording wrapper: in this map, in the receiver, and so in whatever it keys by channel.
+        const channel = this.wrapped(house.name, opening.channel);
+        line.channels.set(key, channel);
+        if (before.get(key) !== channel) starting.push({ house: house.name, key, channel });
       }
       const gone = [...before].filter(([key, channel]) => line.channels.get(key) !== channel).map(([, channel]) => channel);
       stopping.push(...gone);

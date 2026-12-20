@@ -19,6 +19,8 @@ import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { packDir, unpackFile } from "../../src/infra/tarball";
 import { tarArchive, tempDir } from "../helpers";
 import { FakeRuntime } from "./fake-runtime";
+import { searchHistory } from "../../src/infra/history-store";
+import { v22Database } from "../infra/v22-database";
 
 const SIBLING = "household.work.sibling";
 const HOME = `${SIBLING}.home`;
@@ -214,6 +216,36 @@ test("round trip: import into an empty Household restores the config (600), the 
     `volume ${HOME}: restored`,
     NEXT,
   ]);
+});
+
+test("a database from before W1 (schema 22) goes out and back in as it is, chat history whole, and upgrades when opened; looks recorded since survive another round trip", async () => {
+  const setup = await household();
+  for (const suffix of ["", "-wal", "-shm"]) rmSync(`${setup.paths.database}${suffix}`, { force: true });
+  const before = v22Database(setup.paths.database);
+  const file = join(tempDir(), "backup.tar.gz");
+  await exportHousehold(setup.deps, file);
+  expect(setup.lines).toContain("database: snapshot, schema 22");
+  const { deps, paths, lines } = blank();
+  await importHousehold(deps, file);
+  expect(lines).toContain(`database: ${paths.database} (schema 22)`);
+  const store = new SqliteStore(paths.database); // opened: migrated to this Household's schema
+  expect(["m1", "m2", "m3", "m4"].map((id) => store.recordById("work", "c1", id))).toEqual(before);
+  expect(["t.1.7.1", "t.1.9", "house-inbox:mail:1"].map((each) => store.recordByRef("work", each)?.id)).toEqual(["m1", "m2", "m4"]);
+  expect(["m1", "m2", "m3", "m4"].map((id) => store.inJournal("work", "sibling", "c1", id))).toEqual([true, true, false, true]);
+  expect(store.unfinished("work", "sibling")).toMatchObject([{ text: "still queued" }]);
+  store.setLook("work", "t.1.9", { outcome: "Tall", choices: [] });
+  store.close();
+  expect(searchHistory(new Database(paths.database), { house: "work", pet: "sibling", channel: "c1", words: ["giraffe"], limit: 10 }).records.map(({ id }) => id)).toEqual(["m1"]);
+  // Upgraded, with a look: the next archive keeps it.
+  const again = join(tempDir(), "again.tar.gz");
+  await exportHousehold({ ...deps, log: () => {} }, again);
+  const last = blank();
+  await importHousehold(last.deps, again);
+  expect(last.lines).toContain(`database: ${last.paths.database} (schema ${SCHEMA_VERSION})`);
+  const restored = new SqliteStore(last.paths.database);
+  expect(restored.recordByRef("work", "t.1.8")?.look).toEqual({ outcome: "Tall", choices: [] });
+  expect(restored.recordById("work", "c1", "m1")).toEqual(before[0]!);
+  restored.close();
 });
 
 test("import refuses to replace a config, a database or a home with files unless --force, before any change; an empty home is fine", async () => {

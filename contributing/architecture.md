@@ -370,6 +370,17 @@ Household's own and opaque: `c<n>` channels, `p<n>` people, `m<n>` messages per 
 Each bot has a journal (the records it was given or wrote); `history` and `react` reach only that journal. Search is
 SQLite FTS5, run in the history process.
 
+**Looks.** Every chat record keeps how its post shows now (`PostLook`, `core/message.ts`; the `look` column, NULL as
+posted): its buttons, note, replaced text and its format, link button, outcome and Household's reaction. Chat never
+holds a raw channel: `ChatChannels` wraps each opened one once in a recording wrapper (`recorded`,
+`app/recorded-channel.ts`), kept by a `WeakMap` so a reload that leaves the channel as it is keeps the same object
+(what is keyed by channel, `accepts` and cards, goes on working). The wrapper records a change only after the channel's
+call succeeded, on the channel's own promise, and a recording that fails is logged (never the text) and changes
+nothing the messenger did or Chat believes. The first look of a new post (its format and buttons) waits in a bounded
+map until `Chat.posted` writes the record. Household's own records also say what kind they are (`HouseholdKind`):
+`notice` and `card` are Household's words; `peer` (a bot's message to another bot), `inbox` (an inbox's event) and
+`relay` (a notice that quotes a person's text) are content it passed on and are never to be shown as its own.
+
 Around a turn: `Live` (`app/live.ts`) keeps one status message per turn with a Stop button; `Dialogs`
 (`app/dialogs.ts`) turns harness questions, plan approvals and permission requests into owner cards. Their timers
 belong to Household, not to the harness, and the waits live in memory: a daemon restart ends them.

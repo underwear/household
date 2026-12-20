@@ -1,5 +1,5 @@
 import { attachmentsBlock, type Attachment } from "./attachment";
-import type { Choices, ReplyMode, External, MessageRef, PostRef, SenderRef } from "./channel";
+import type { Choices, LinkButton, ReplyMode, External, MessageRef, PostRef, SenderRef } from "./channel";
 import { renderHeader, type Header, type NewMessage } from "./header";
 import { BATCH_TAG, block, CONTENT_TAG, MESSAGE_TAG, INTERNAL_TAG, tagFreeJson } from "./tags";
 
@@ -16,6 +16,45 @@ export type MessageOrigin = "cli" | "chat" | "cron" | "internal" | "inbox";
 /** Who wrote a message of the chat: a person (as the channel names them), a pet, or Household itself (a notice, a card). */
 export type ChatSender = { kind: "person"; ref: SenderRef; name: string } | { kind: "pet"; name: string } | { kind: "household" };
 
+/**
+ * What a record of Household's is. `notice` and `card`: Household's own words (a card has choices to press).
+ * `peer`, `inbox` and `relay`: content from elsewhere it passed on (a bot's message to another bot, an inbox's
+ * event, a notice that quotes a person's text), never to be shown as Household's own words.
+ */
+export type HouseholdKind = "notice" | "card" | "peer" | "inbox" | "relay";
+
+/**
+ * How a post shows now, as Household last made it show through its channel (the recording wrapper,
+ * `app/recorded-channel.ts`); a record without one shows as posted. `kind`: Household's records only, set when
+ * recorded. `format`: of Household's own text (absent: plain). `choices`: the buttons under it now; `note`: the
+ * line under its text that asks them; `text`: its whole text now, when Household replaced it; `link`: the one
+ * button that opens an address; `outcome`: what its choices gave way to; `reaction`: Household's one reaction on it.
+ */
+export interface PostLook {
+  kind?: HouseholdKind;
+  format?: "plain" | "html";
+  choices?: Choices;
+  note?: string;
+  text?: string;
+  link?: LinkButton;
+  outcome?: string;
+  reaction?: string;
+}
+
+/**
+ * `look` with `change` made: a field given as undefined goes. New choices replace the note too: one not given with
+ * them goes, as the channel takes it away (`Channel.setChoices`).
+ */
+export function changedLook(look: PostLook, change: Partial<PostLook>): PostLook {
+  const next: Record<string, unknown> = { ...look };
+  if ("choices" in change && !("note" in change)) delete next.note;
+  for (const [field, value] of Object.entries(change)) {
+    if (value === undefined) delete next[field];
+    else next[field] = value;
+  }
+  return next as PostLook;
+}
+
 /** A person's message's facts from its channel, as the channel split them: `shown` to the pet (`meta`), all `kept`. */
 export interface ChannelFacts {
   shown?: External;
@@ -31,7 +70,8 @@ export interface ChannelFacts {
  * not this. `excerpt`: what headers show of it, how it begins and ends (`headAndTail`; older records: how it
  * begins). `text`: all of it, its latest version (some records before C2 have none). `relayed`: content the
  * sender passed on. `facts`: a person's message's channel facts, of its latest version (none for posts and
- * records whose queue kept no header). `resolved`: its choices are made.
+ * records whose queue kept no header). `resolved`: its choices are made. `look`: how it shows now, as Household
+ * made it show (none: as posted, or recorded before W1). `at`: when it was recorded (ISO).
  */
 export interface ChatRecord {
   id: string;
@@ -44,6 +84,8 @@ export interface ChatRecord {
   relayed?: true;
   facts?: ChannelFacts;
   resolved?: true;
+  look?: PostLook;
+  at: string;
   /** Durable editing contract, only for pet text replies sent by this version. */
   outgoing?: { format: ReplyMode; parts: number; buttons?: Choices };
 }

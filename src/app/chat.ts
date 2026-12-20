@@ -12,7 +12,7 @@ import { headAndTail } from "../core/excerpt";
 import type { Header, HeaderEvent } from "../core/header";
 import { petDisplay, petPlace, petTitle, type House, type Pet } from "../core/household";
 import { expectId } from "../core/ids";
-import { batchable, type ChannelFacts, type ChatRecord, type ChatSender, type Message, type NewChatMessage } from "../core/message";
+import { batchable, type ChannelFacts, type ChatRecord, type ChatSender, type HouseholdKind, type Message, type NewChatMessage } from "../core/message";
 import { addressee, routedPet } from "../core/routing";
 import { carriesHouseholdTag } from "../core/tags";
 import type { EventLog } from "../infra/event-log";
@@ -216,7 +216,7 @@ export class Chat {
     // A one-way channel (the bot has no other) shows it to nobody unless a request happens to wait: no chat either.
     if (problem || !spot?.channel || spot.channel.oneWay) throw new HouseholdError("No chat is available for secret entry");
     const refs = await spot.channel.notice(spot.place, text, undefined, "html");
-    this.posted(house, pet, spot.place, refs, { kind: "household" }, text);
+    this.posted(house, pet, spot.place, refs, { kind: "household" }, text, "notice");
   }
   /** Messages of the inbox whose notes (where they went) are posted, by `house/channel/id`: none twice. */
   private readonly noted = new Set<string>();
@@ -239,7 +239,7 @@ export class Chat {
   /** Posts whose choice is made or given up on: a later press (one more before the buttons went) is ignored. */
   private readonly resolved = new Set<PostRef>();
   /** Where each owner card went (its channel and place), by its last post: its result line can always be given. */
-  private readonly ownerCards = new Map<PostRef, { channel: Channel; place: Place; format?: "plain" | "html"; headline: string; split: boolean; start: PostRef }>();
+  private readonly ownerCards = new Map<PostRef, { channel: Channel; pet: string; place: Place; format?: "plain" | "html"; headline: string; split: boolean; start: PostRef }>();
   /** The last owner card reference given (`Card 3`). */
   private cardNumber = 0;
   /** Each owner card's edits, in the order asked (`editCard`). */
@@ -357,7 +357,7 @@ ${item.text}${item.url ? "\n\n" + item.url : ""}`;
 ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "html");
     // Its inbox's facts as a delivery's header shows them (`deliverInbox`): the history a bot reads names the inbox the same way.
     const shown = { inbox: inbox.name, source: inbox.source.kind, inboxTitle: inbox.title, eventTitle: item.title, ...(item.occurredAt ? { occurredAt: item.occurredAt } : {}) };
-    this.records.remember(house, { refs: [...refs, ref], place: place.id, pet: inbox.pets[0] ?? "", journals: [...inbox.pets], sender: { kind: "household" }, text, excerpt: headAndTail(text), relayed: true, facts: { shown } });
+    this.records.remember(house, { refs: [...refs, ref], place: place.id, pet: inbox.pets[0] ?? "", journals: [...inbox.pets], sender: { kind: "household" }, text, excerpt: headAndTail(text), relayed: true, facts: { shown }, look: { ...this.channels.initialLook(house, refs), kind: "inbox" } });
   }
 
   deliverInbox(house: string, inbox: HouseInbox, pet: string, item: InboxItem, receivedAt?: string): void {
@@ -470,8 +470,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         const line = outcome ?? (replacement === undefined ? "Request closed" : undefined);
         const text = replacement === undefined ? undefined : line === undefined ? replacement : `${replacement}\n\n${card.format === "html" ? html(line) : line}`;
         const at = ref;
-        if (text !== undefined && split) void this.editCard(at, () => this.cardLine(house, channel, spot.place, at, line ?? "Request closed", headline, start));
-        else if (text !== undefined) void this.editCard(at, () => channel.setChoices(at, [], undefined, { text, format: card.format }).catch(() => this.cardLine(house, channel, spot.place, at, line ?? "Request closed", headline, start)));
+        if (text !== undefined && split) void this.editCard(at, () => this.cardLine(house, pet, channel, spot.place, at, line ?? "Request closed", headline, start));
+        else if (text !== undefined) void this.editCard(at, () => channel.setChoices(at, [], undefined, { text, format: card.format }).catch(() => this.cardLine(house, pet, channel, spot.place, at, line ?? "Request closed", headline, start)));
         else void this.editCard(at, () => this.resolve(house, channel, at, line ?? "Request closed"));
       }
     };
@@ -483,12 +483,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const live = this.live.turnOf(house, pet);
     void channel.notice(spot.place, posting, first.choices, card.format).then((refs) => {
       this.live.replied(live, { channel, place: spot.place });
-      this.posted(house, pet, spot.place, refs, { kind: "household" }, posting);
+      this.posted(house, pet, spot.place, refs, { kind: "household" }, posting, "card");
       const posted = refs.at(-1)!;
       ref = posted;
       start = refs[0];
       split = refs.length > 1;
-      keep(this.ownerCards, posted, () => this.ownerCards.set(posted, { channel, place: spot.place, format: card.format, headline, split, start: refs[0]! }));
+      keep(this.ownerCards, posted, () => this.ownerCards.set(posted, { channel, pet, place: spot.place, format: card.format, headline, split, start: refs[0]! }));
       try { card.posted?.({ place: spot.place.id, ref: posted }); } catch { /* the card goes on without it */ }
       // Cancellation or a reload may win while Telegram is posting the card.
       if (settled || !this.channels.accepts(house, spot.key, channel)) {
@@ -751,7 +751,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       const refs = spot.channel.quote
         ? await spot.channel.quote(spot.place, heading, text)
         : await spot.channel.post(spot.place, shown);
-      this.posted(house, pet, spot.place, refs, { kind: "household" }, shown);
+      this.posted(house, pet, spot.place, refs, { kind: "household" }, shown, "peer");
     }));
     if (results.some(result => result.status === "rejected")) {
       this.events.error(`bot ${house}/${from}: peer message chat copy to ${to} failed`);
@@ -772,7 +772,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!spot?.channel) return undefined;
     try {
       const refs = await spot.channel.notice(spot.place, text, undefined, "html");
-      this.posted(house, pet, spot.place, refs, { kind: "household" }, text);
+      this.posted(house, pet, spot.place, refs, { kind: "household" }, text, "notice");
       return { channel: spot.channel, ref: refs.at(-1)! };
     } catch (error) {
       this.events.error(`bot ${house}/${pet}: notice not sent (${(error as Error).message})`);
@@ -838,7 +838,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!spot?.channel) return undefined;
     try {
       const refs = await spot.channel.notice(spot.place, text, undefined, "html");
-      this.posted(house, pet, spot.place, refs, { kind: "household" }, text);
+      this.posted(house, pet, spot.place, refs, { kind: "household" }, text, "notice");
       const notice = { place: spot.place.id, ref: refs.at(-1)! };
       if (linkTo !== undefined) await this.rewrite(house, notice, text, linkTo);
       return notice;
@@ -860,11 +860,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     keep(this.endedCards, notice.ref, () => this.endedCards.add(notice.ref));
     await this.editCard(notice.ref, async () => {
       // A card posted in pieces: its result in a notice of its own, never its whole text in its last piece.
-      if (card?.split) return this.cardLine(house, channel, card.place, notice.ref, line, card.headline, card.start);
+      if (card?.split) return this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start);
       try {
         await channel.setChoices(notice.ref, [], undefined, { text, format: card?.format ?? "html" });
       } catch {
-        if (card) await this.cardLine(house, channel, card.place, notice.ref, line, card.headline, card.start);
+        if (card) await this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start);
       }
     });
   }
@@ -882,11 +882,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /**
    * A card's line in a short notice of its own, under its headline (with its reference, a long card's), its buttons
    * gone: for a card too long to be edited whole. A reply to the card's first post where the channel can reply.
+   * Recorded in the conversation of the card's pet.
    */
-  private async cardLine(house: string, channel: Channel, place: Place, ref: PostRef, line: string, headline?: string, start?: PostRef): Promise<void> {
+  private async cardLine(house: string, pet: string, channel: Channel, place: Place, ref: PostRef, line: string, headline?: string, start?: PostRef): Promise<void> {
     await channel.setChoices(ref, []).catch(() => {});
     const text = `→ ${headline ? `${headline}: ` : ""}${line}`;
-    await (start && channel.noticeReply ? channel.noticeReply(place, text, start) : channel.notice(place, text)).catch((error) => this.events.error(`workspace ${house}: a card's result was not posted (${(error as Error).message})`));
+    const refs = await (start && channel.noticeReply ? channel.noticeReply(place, text, start) : channel.notice(place, text)).catch((error: Error) => {
+      this.events.error(`workspace ${house}: a card's result was not posted (${error.message})`);
+      return undefined;
+    });
+    if (refs) this.posted(house, pet, place, refs, { kind: "household" }, text, "notice");
   }
 
   /**
@@ -971,7 +976,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
           ? `Household restarted while answering ${what}. No reply will come: write again.`
           : `${what} not sent: the agent seems to be in a dialog. ${this.terminalHint(house, pet, "`house bot attach`")}`;
       // Where the batch came from (never another channel); else where the pet was last written to.
-      void this.noticeTo(house, pet, first.place === undefined ? this.currentTarget(house, pet) : this.channels.spotOfMessage(house, pet, first.place), text, [first, ...more].flatMap((message) => message.ref ? [message.ref] : []));
+      void this.noticeTo(house, pet, first.place === undefined ? this.currentTarget(house, pet) : this.channels.spotOfMessage(house, pet, first.place), text, [first, ...more].flatMap((message) => message.ref ? [message.ref] : []), "relay");
       return;
     }
     const fromChat = messages.filter((message) => message.origin === "chat");
@@ -1041,7 +1046,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (status !== "stopped") return status;
     // Its live message says so; one that showed nothing yet, a notice does.
     if (!(turn && this.live.halt(turn))) void this.notice(house, pet, `${title} stopped`);
-    if (leftover) void this.notice(house, pet, `${quote(leftover)} was left unsent in ${title}'s input: \`house bot attach\``);
+    if (leftover) void this.noticeTo(house, pet, this.interactiveTarget(house, pet), `${quote(leftover)} was left unsent in ${title}'s input: \`house bot attach\``, undefined, "relay");
     return status;
   }
 
@@ -1129,7 +1134,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       },
       notice: async text => {
         const refs = await channel.notice(place, text);
-        this.posted(house, pet?.name ?? "", place, refs, { kind: "household" }, text);
+        this.posted(house, pet?.name ?? "", place, refs, { kind: "household" }, text, "notice");
       },
       choose: (card, signal) => this.ownerCardAt(house, pet?.name ?? "", { key, channel, place }, card, signal),
     })) { message.text = ""; return; }
@@ -1215,7 +1220,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       await channel.forward!(message.ref, own.place);
     } catch (error) {
       this.events.error(`workspace ${house}: a message of ${channel.inbox} was not forwarded to ${own.place.title}: ${(error as Error).message}`);
-      await this.noticeIn(house, pet, own, `From ${channel.inbox}: "${headAndTail(withFiles(message.text, message.attachments))}"`);
+      await this.noticeIn(house, pet, own, `From ${channel.inbox}: "${headAndTail(withFiles(message.text, message.attachments))}"`, undefined, "relay");
       return;
     }
     const name = `${house}/${own.place.id}/${message.from.ref}`;
@@ -1290,7 +1295,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const more = batch.length - 1;
     const count = more === 0 ? "" : ` ${messageCount(batch.length)}`;
     await this.noticeIn(house, pet, { channel: at.channel, place: this.channels.inbox(at.key, at.channel) }, `Passed${count} to the thread "${own.place.title}"`);
-    await this.noticeIn(house, pet, own, `From ${at.channel.inbox}: "${headAndTail(withFiles(first.text, first.attachments))}"${more === 0 ? "" : ` and ${more} more`}`);
+    await this.noticeIn(house, pet, own, `From ${at.channel.inbox}: "${headAndTail(withFiles(first.text, first.attachments))}"${more === 0 ? "" : ` and ${more} more`}`, undefined, "relay");
   }
 
   /**
@@ -1329,36 +1334,43 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
 
   /**
    * What Household or a pet posted, under Household's id (all its pieces; the first is what reactions target): a
-   * pet's own words go into its journal; Household's notices and cards into none (a pet cannot reach them).
+   * pet's own words go into its journal; Household's records into none (a pet cannot reach them), each with what kind
+   * of record it is. Its look is how it first showed (`ChatChannels.initialLook`).
    */
-  private posted(house: string, pet: string, place: Place, refs: PostRef[], sender: ChatSender, text: string, outgoing?: ChatRecord["outgoing"]): ChatRecord {
+  private posted(house: string, pet: string, place: Place, refs: PostRef[], sender: { kind: "household" }, text: string, kind: HouseholdKind): ChatRecord;
+  private posted(house: string, pet: string, place: Place, refs: PostRef[], sender: Extract<ChatSender, { kind: "pet" }>, text: string, outgoing?: ChatRecord["outgoing"]): ChatRecord;
+  private posted(house: string, pet: string, place: Place, refs: PostRef[], sender: ChatSender, text: string, more?: HouseholdKind | ChatRecord["outgoing"]): ChatRecord {
     const journals = sender.kind === "pet" ? [pet] : [];
-    return this.records.remember(house, { refs, place: place.id, pet, journals, sender, text, excerpt: headAndTail(text), ...(outgoing ? { outgoing } : {}) });
+    const initial = this.channels.initialLook(house, refs);
+    const look = typeof more === "string" ? { ...initial, kind: more } : initial;
+    const outgoing = typeof more === "object" ? { outgoing: more } : {};
+    return this.records.remember(house, { refs, place: place.id, pet, journals, sender, text, excerpt: headAndTail(text), look, ...outgoing });
   }
 
   /**
    * A notice from Household where the pet's words go (`target`); when that is a channel the pet cannot be reached
    * in now, only the log gets it, saying why. Never throws.
    */
-  private noticeTo(house: string, pet: string, target: Target, text: string, about?: readonly MessageRef[]): Promise<void> {
+  private noticeTo(house: string, pet: string, target: Target, text: string, about?: readonly MessageRef[], kind: "notice" | "relay" = "notice"): Promise<void> {
     if (target.problem) {
       this.events.error(`bot ${house}/${pet}: notice dropped (${target.problem}): ${text}`);
       return Promise.resolve();
     }
-    return this.noticeIn(house, pet, target.spot, text, about);
+    return this.noticeIn(house, pet, target.spot, text, about, kind);
   }
 
   /**
    * A notice from Household in a place, in pet's conversation; the log gets it when the chat cannot. Never throws.
    * `about`: the person's messages it is about (a one-way channel shows it only to the request of one of them).
+   * `kind`: `relay` for one that quotes a person's text.
    */
-  private async noticeIn(house: string, pet: string, spot: { channel?: Channel; place: Place } | undefined, text: string, about?: readonly MessageRef[]): Promise<void> {
+  private async noticeIn(house: string, pet: string, spot: { channel?: Channel; place: Place } | undefined, text: string, about?: readonly MessageRef[], kind: "notice" | "relay" = "notice"): Promise<void> {
     if (!spot?.channel) return this.events.info(`bot ${house}/${pet}: notice (no chat): ${text}`);
     try {
       const live = this.live.turnOf(house, pet);
       const refs = await spot.channel.notice(spot.place, text, undefined, undefined, about);
       this.live.replied(live, { channel: spot.channel, place: spot.place });
-      this.posted(house, pet, spot.place, refs, { kind: "household" }, text);
+      this.posted(house, pet, spot.place, refs, { kind: "household" }, text, kind);
     } catch (error) {
       this.events.error(`bot ${house}/${pet}: notice not sent (${(error as Error).message}): ${text}`);
     }
@@ -1439,7 +1451,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         const live = this.live.turnOf(house, pet);
         const refs = await spot.channel.notice(spot.place, text, choices);
         this.live.replied(live, { channel: spot.channel, place: spot.place });
-        this.posted(house, pet, spot.place, refs, { kind: "household" }, text);
+        this.posted(house, pet, spot.place, refs, { kind: "household" }, text, "card");
         const card = refs.at(-1)!; // the piece with the choices
         posted.set(card, spot.channel);
         const asking = this.asking.get(spot.channel) ?? this.asking.set(spot.channel, new Set()).get(spot.channel)!;
