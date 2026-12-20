@@ -1175,7 +1175,7 @@ test("worker views are readable without becoming configured pets and their skill
   const record = { house: "work", name: "sw-test", parent: "sibling", cwd: "/home/agent/projects/demo", createdAt: 1, cpus: 1, memoryMiB: 512 };
   db.set("sideworkers.v1", JSON.stringify([record]));
   let reloaded = 0;
-  const workers = new Sideworkers({ store: db, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => { reloaded++; }, resolveDirectory: async (_house, _pet, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  const workers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => { reloaded++; }, resolveDirectory: async (_house, _pet, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
   const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, workers);
   const endpoint = "/api/houses/work/sideworkers";
   expect((await env.call("DELETE", endpoint + "/sw-test")).status).toBe(401);
@@ -1218,7 +1218,7 @@ test("active worker snapshot protects its credential after the profile is remove
   const db = new SqliteStore(":memory:");
   db.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-snapshot", parent: "sibling", parentHome: "/home/agent", cwd: "/home/agent/work", createdAt: 1, cpus: 1, memoryMiB: 512,
     profile: "removed-profile", launch: { agent: "codex-app-server", key: "worker-only", model: "gpt-6.1-terra", mode: "auto" } }]));
-  const workers = new Sideworkers({ agents: knownAgents(), store: db, configured: async () => { throw new Error("unused"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  const workers = new Sideworkers({ place: () => { throw new Error("not called"); }, agents: knownAgents(), store: db, configured: async () => { throw new Error("unused"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
   const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, workers);
   await env.store.addKey("worker-only", { provider: "openai", value: "sk-household-worker-test-key" });
   await env.signIn();
@@ -1232,7 +1232,7 @@ test("active worker snapshot protects its credential after the profile is remove
 test("a Claude worker in the parent's work directory edits canonical personal skills without following its harness symlink", async () => {
   const db = new SqliteStore(":memory:");
   db.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-personal", parent: "sibling", parentHome: "/home/agent", cwd: "/home/agent/work", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
-  const workers = new Sideworkers({ store: db, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_house, _pet, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  const workers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_house, _pet, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
   const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, workers);
   await env.signIn();
   const parentSkills = "/api/houses/work/pets/sibling/skills";

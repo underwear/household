@@ -83,7 +83,11 @@ export const SIDEWORKER_STATE_KEY = "sideworkers.v1";
 const STATE_KEY = SIDEWORKER_STATE_KEY;
 export interface SideworkerDeps {
   otherAllocations?(house: string): ResourceAllocation[];
-  place?(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string };
+  /**
+   * Where a worker's parent is, as Chat validated it (`Chat.spawnPlace`): the channel, the place it is in and that
+   * place's public id. Throws when there is none it may spawn from.
+   */
+  place(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string };
   store: KeyValueStore;
   agents: Agents;
   /**
@@ -305,11 +309,21 @@ export class Sideworkers {
     return { inherited: this.launch(config, house.name, parent).launch,
       profiles: (house.sideworkerProfiles ?? []).map(profile => ({ name: profile.name, ...this.launch(config, house.name, profile).launch })) };
   }
+  /**
+   * Chat still resolves the captured origin (by its public id, so not the bot's later turns) to the same channel: one
+   * removed or closed meanwhile makes `place` throw.
+   */
+  private stillThere(caller: PetIdentity, captured: { channel: string; publicOrigin: string }): boolean {
+    try { return this.deps.place(caller.house, caller.pet, captured.publicOrigin).channel === captured.channel; }
+    catch { return false; }
+  }
   spawn(caller: PetIdentity, input: { cpus?: number; memoryMiB?: number; cwd: string; task: string; name?: string; profile?: string; worktree?: boolean; place?: string; placement?: "same" | "thread" }): Promise<SideworkerRecord> {
     if (input.place !== undefined && typeof input.place !== "string") return Promise.reject(new HouseholdError("place must be a place.id"));
     if (input.placement !== undefined && !["same", "thread"].includes(input.placement)) return Promise.reject(new HouseholdError("placement must be same or thread"));
-    const destination = this.deps.place?.(caller.house, caller.pet, input.place);
-    if (input.place !== undefined && !destination) return Promise.reject(new HouseholdError("Explicit place routing is unavailable"));
+    // The calling conversation, captured as the call came in: later turns of the bot do not move it.
+    let destination: ReturnType<SideworkerDeps["place"]>;
+    try { destination = this.deps.place(caller.house, caller.pet, input.place); }
+    catch (error) { return Promise.reject(error); }
     // The bot's identity as it asked, before any wait (the queue, the config's read): checked again before the worker is
     // published, and before its worktree is made (in the bot's own VM: outside the home's lock, never holding the
     // bot's own saves while git works).
@@ -344,11 +358,9 @@ export class Sideworkers {
       if (input.cpus === undefined || input.memoryMiB === undefined) throw new HouseholdError("Choose cpus and memoryMiB for the sideworker's VM: workspace_resources shows what is free");
       const resources = requestedResources({ cpus: input.cpus, memoryMiB: input.memoryMiB });
       assertWorkspaceCapacity(house, [...this.allocations(caller.house), ...this.deps.otherAllocations?.(caller.house) ?? []], resources);
-      if (!house.channels.some(channel => channel.pets.includes(caller.pet))) throw new HouseholdError("Attach your bot to a channel before spawning a sideworker");
       if (typeof input.cwd !== "string" || !input.cwd.startsWith("/") || /[\x00-\x1f]/.test(input.cwd) || input.cwd.length > 4096) throw new HouseholdError("cwd must be an absolute guest directory path");
-      const channels = house.channels.filter(channel => channel.pets.includes(caller.pet));
-      const originChannel = destination?.channel ?? (channels.length === 1 ? channelKey(channels[0]!) : undefined);
-      if (!originChannel || !channels.some(channel => channelKey(channel) === originChannel)) throw new HouseholdError("Choose an explicit place for this sideworker");
+      // Still there once its turn in the queue comes: a channel removed or closed meanwhile spawns nothing.
+      if (!this.stillThere(caller, destination)) throw new HouseholdError("The calling conversation is no longer available; spawn the sideworker again");
       const requestedCwd = posix.normalize(input.cwd);
       if (typeof input.task !== "string" || !input.task.trim() || input.task.length > 32_000) throw new HouseholdError("task must contain 1–32000 characters");
       if (input.worktree !== undefined && typeof input.worktree !== "boolean") throw new HouseholdError("worktree must be true or false");
@@ -385,7 +397,7 @@ export class Sideworkers {
         throw new HouseholdError("The git worktree resolves outside the parent's shared home; keep the repository and .worktrees directory inside it, or use worktree: false.");
       }
       const cwd = worktreeCwd ?? resolved;
-      const record: SideworkerRecord = { channel: originChannel, originPlace: destination?.origin ?? petPlaceKey(caller.pet, originChannel), placement: input.placement ?? "thread", ...(destination ? { place: input.placement === "same" ? destination.publicOrigin : petPlaceKey(name, parsePlaceKey(destination.publicOrigin)!.channel) } : {}), house: caller.house, name, parent: caller.pet, parentHome, ...(input.profile === undefined ? {} : { profile: input.profile }), launch, cwd, ...(worktree ? { worktree: { branch: worktree.branch, base: worktree.base } } : {}), createdAt: this.now(), ...resources };
+      const record: SideworkerRecord = { channel: destination.channel, originPlace: destination.origin, placement: input.placement ?? "thread", place: input.placement === "same" ? destination.publicOrigin : petPlaceKey(name, parsePlaceKey(destination.publicOrigin)!.channel), house: caller.house, name, parent: caller.pet, parentHome, ...(input.profile === undefined ? {} : { profile: input.profile }), launch, cwd, ...(worktree ? { worktree: { branch: worktree.branch, base: worktree.base } } : {}), createdAt: this.now(), ...resources };
       // A home recorded as the former worker's gets a new session; with none recorded (gone with a deletion since)
       // there is no session to reset: the worker starts in a new home.
       if (reused && (formerHome !== undefined || !this.deps.homeOwner)) { stillAsked(); await this.deps.resetSession?.(caller.house, name, launch.agent, formerHome); }

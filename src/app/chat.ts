@@ -439,8 +439,6 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return { channel: target.spot.key, origin: target.spot.place.id, publicOrigin: this.channels.publicPlace(house, target.spot.place).id };
   }
 
-  targetChannel(house: string, pet: string): string | undefined { return this.currentTarget(house, pet).spot?.key; }
-
   ownerCard<S>(house: string, pet: string, card: OwnerCard<S>, signal: AbortSignal, channelKey?: string, origin?: string): Promise<S | undefined> {
     const spot = origin ? this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: origin, kind: "pet-thread", title: pet }).id) : channelKey === undefined ? this.interactiveTarget(house, pet).spot : this.channels.spotsOf(house, pet).spots.find(spot => spot.key === channelKey);
     if (signal.aborted || !this.channels.spotsOf(house, pet).found || !spot?.channel) return Promise.resolve(undefined);

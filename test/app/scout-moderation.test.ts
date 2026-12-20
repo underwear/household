@@ -15,7 +15,7 @@ function fixture(answers: ("yes" | "no")[], names: Record<string, string> = { "f
   values.set("scouts.runs.v1", JSON.stringify([run]));
   const deps: ScoutDeps = {
     store: { get: key => values.get(key), set: (key, value) => { values.set(key, value); }, delete: key => { values.delete(key); } }, configured: async () => ({ daemon: {}, keys: [], secrets: [], houses: [] }),
-    choose: async (_caller, card) => { cards.push(card.text); return answers.shift(); },
+    place: () => { throw new Error("not called"); }, choose: async (_caller, card) => { cards.push(card.text); return answers.shift(); },
     prepare: async () => undefined, launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {},
     send: (_h, _p, text) => { sent.push(text); }, secret: async () => {}, log: () => {},
     collect: async () => files, fileNames: async () => names,

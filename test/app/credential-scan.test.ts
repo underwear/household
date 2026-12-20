@@ -91,7 +91,7 @@ function fixture() {
   const kept: KeptVm[] = [{ house: "work", pet: "old", state: "stopped", vm: "id:o" }];
   const deletions = new Deletions(new SqliteStore(":memory:"));
   db.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-scan", parent: "sibling", cwd: "/home/agent/projects/demo", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
-  const sideworkers = new Sideworkers({ store: db, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  const sideworkers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
   const onboarding = new Onboarding({
     watch: messengerSetup(telegram.url).watch,
     checkGroup: messengerSetup(telegram.url).checkGroup,
