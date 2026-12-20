@@ -3,7 +3,7 @@ import { SecretRequests } from "../../src/app/secret-requests";
 import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { Chat, type Opened, type OwnerCard } from "../../src/app/chat";
+import { Chat, OPEN_PLACE, type Opened, type OwnerCard } from "../../src/app/chat";
 import { networkCard } from "../../src/app/network-requests";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
@@ -2457,5 +2457,218 @@ test("a card whose end is written elsewhere, cancelled while it is being posted,
   post();
   await waitFor(() => channel.replaced.length > 0);
   expect(channel.replaced.map((edit) => edit.text)).toEqual(["<b>Send it?</b>\n\nNot sent: the request closed"]);
+  await chat.stop();
+});
+
+/** A card in three steps (its second asks with a note, its third without), then sent: its state counts the presses. */
+const steps = (): OwnerCard<number> => ({
+  text: "<b>Send it?</b>", format: "html", start: 0, press: (state) => state + 1,
+  view: (state) => state === 0 ? { choices: [["Send"], ["Don't send"]] } : state === 1 ? { choices: [["Yes, send"]], note: "Sure?" }
+    : state === 2 ? { choices: [["Really send"]] } : { outcome: "Sent", text: "<b>Send it?</b>" },
+});
+
+test("the recording wrapper: a card's steps, note and end, a dialog's board, a live notice, a rewrite's link, a reaction, a reply's buttons, press and edit are each post's look", async () => {
+  const { chat, opened, records } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const look = (ref: string) => records.recordByRef("work", ref)?.look;
+  /** The post a call of the fake channel made (`post-<n>`: n counts its calls). */
+  const postOf = (match: (call: string) => boolean) => `post-${channel.calls.findIndex(match) + 1}`;
+  // An owner card: how it first shows, each step's buttons and note (a step without one takes it away), its end.
+  const sent = chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
+  await waitFor(() => look("post-1") !== undefined);
+  await Bun.sleep(0);
+  expect(look("post-1")).toEqual({ kind: "card", format: "html", choices: [["Send"], ["Don't send"]] });
+  await channel.press("post-1", 0, "Send", { place: SIBLING });
+  expect(look("post-1")).toEqual({ kind: "card", format: "html", choices: [["Yes, send"]], note: "Sure?" });
+  await channel.press("post-1", 0, "Yes, send", { place: SIBLING });
+  expect(look("post-1")).toEqual({ kind: "card", format: "html", choices: [["Really send"]] });
+  await channel.press("post-1", 0, "Really send", { place: SIBLING });
+  expect(await sent).toBe(3);
+  await waitFor(() => look("post-1")?.text !== undefined);
+  expect(look("post-1")).toEqual({ kind: "card", format: "html", choices: [], text: "<b>Send it?</b>\n\nSent" });
+  // A dialog's card (the board): its buttons, then what was chosen.
+  const asked = chat.ask("work", "sibling", color);
+  await waitFor(() => channel.calls.some((call) => call.includes("asks:")));
+  await Bun.sleep(1);
+  const question = postOf((call) => call.includes("asks:"));
+  expect(look(question)).toEqual({ kind: "card", format: "plain", choices: [["Red"], ["Green"]] });
+  await channel.press(question, 0, "Red", { place: SIBLING });
+  await asked;
+  expect(look(question)).toMatchObject({ kind: "card", choices: [], outcome: expect.any(String) });
+  // A live notice rewritten; an announcement given a link to another bot's place.
+  const live = await chat.liveNotice("work", "sibling", "<b>Scout qa started</b>");
+  expect(look(live!.ref)).toEqual({ kind: "notice", format: "html" });
+  await chat.editLiveNotice(live!, "<b>Scout qa finished</b>");
+  expect(look(live!.ref)).toEqual({ kind: "notice", format: "html", choices: [], text: "<b>Scout qa finished</b>" });
+  const spawned = await chat.announce("work", "sibling", "<b>Spawned chair</b>", "chair");
+  expect(look(spawned!.ref)).toEqual({ kind: "notice", format: "html", choices: [], text: "<b>Spawned chair</b>", link: { label: OPEN_PLACE, url: `https://chat.example/${encodeURIComponent(CHAIR)}` } });
+  // A bot's reaction on a person's message, then taken away.
+  await channel.say(text("look at this", { place: SIBLING }));
+  const said = records.recordByRef("work", "look at this")!;
+  await chat.react("work", "sibling", "c1", said.id, "👍");
+  expect(look("look at this")).toEqual({ reaction: "👍" });
+  await chat.react("work", "sibling", "c1", said.id, "");
+  expect(look("look at this")).toBeUndefined();
+  // A bot's reply: its buttons, then the press; another edited (its keyboard, none).
+  const reply = await chat.reply("work", "sibling", "Which one?", [["Tall", "Short"]]);
+  const replied = records.recordById("work", reply.channel, reply.id)!.ref;
+  expect(look(replied)).toEqual({ choices: [["Tall", "Short"]] });
+  await channel.press(replied, 0, "Tall", { place: SIBLING });
+  expect(look(replied)).toEqual({ choices: [], outcome: "Tall" });
+  const plain = await chat.reply("work", "sibling", "a draft");
+  const drafted = records.recordById("work", plain.channel, plain.id)!.ref;
+  expect(look(drafted)).toBeUndefined();
+  Object.assign(channel, { editPost: async () => {} });
+  await chat.editReply("work", "sibling", plain.channel, plain.id, "the text");
+  expect(look(drafted)).toEqual({ choices: [] });
+  await chat.stop();
+});
+
+test("a recording that fails changes nothing the channel does or Chat believes: the card moves on, no rollback, no second outcome notice; logged without its text", async () => {
+  const run = async (failing: boolean) => {
+    const records = new SqliteStore(":memory:");
+    if (failing) records.setLook = () => { throw new Error("disk I/O error"); };
+    const { chat, opened, lines } = setup({ records });
+    await chat.setHouses([work()]);
+    const channel = opened[0]!;
+    const sent = chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
+    await waitFor(() => channel.calls.length === 1);
+    await Bun.sleep(0);
+    // Each press is on the buttons the card shows now: one rolled back would ignore the next.
+    await channel.press("post-1", 0, "Send", { place: SIBLING });
+    await channel.press("post-1", 0, "Yes, send", { place: SIBLING });
+    await channel.press("post-1", 0, "Really send", { place: SIBLING });
+    const answer = await sent;
+    await waitFor(() => channel.replaced.length === 1);
+    await Bun.sleep(10);
+    await chat.stop();
+    return { answer, calls: channel.calls, replaced: channel.replaced, lines };
+  };
+  const [kept, failed] = [await run(false), await run(true)];
+  expect(failed.answer).toBe(3);
+  expect(failed.calls).toEqual(kept.calls);
+  expect(failed.replaced).toEqual(kept.replaced);
+  expect(failed.calls.filter((call) => call.includes("→"))).toEqual([]); // no notice of its result beside it
+  const logged = failed.lines.filter((line) => line.includes("how a post shows was not recorded"));
+  expect(logged).toHaveLength(3);
+  expect(logged.join("\n")).toContain("disk I/O error");
+  expect(logged.join("\n")).not.toContain("Send");
+  expect(kept.lines.some((line) => line.includes("not recorded"))).toBe(false);
+});
+
+test("an unchanged reload keeps each channel's recording wrapper: an open card is still pressed, and its look still recorded", async () => {
+  const { chat, opened, records } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const sent = chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
+  await waitFor(() => channel.calls.length === 1);
+  await Bun.sleep(0);
+  const before = await chat.liveNotice("work", "sibling", "before");
+  await chat.setHouses([work()]);
+  const after = await chat.liveNotice("work", "sibling", "after");
+  expect(opened).toHaveLength(1); // the same channel, not reopened
+  expect(after!.channel).toBe(before!.channel); // and the same wrapper of it
+  await channel.press("post-1", 0, "Send", { place: SIBLING });
+  expect(records.recordByRef("work", "post-1")?.look).toMatchObject({ choices: [["Yes, send"]], note: "Sure?" });
+  await channel.press("post-1", 0, "Yes, send", { place: SIBLING });
+  await channel.press("post-1", 0, "Really send", { place: SIBLING });
+  expect(await sent).toBe(3);
+  await chat.stop();
+});
+
+test("a card's result in a notice of its own (split card, an edit refused) is recorded in the conversation of the card's bot", async () => {
+  const { chat, opened, records } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  channel.splitNotices = 40;
+  let notice: PostedNotice | undefined;
+  const card: OwnerCard<number> = {
+    text: "<b>Send it?</b>\n\n<blockquote>a long message</blockquote>", format: "html", start: -1,
+    view: (state) => (state < 0 ? { choices: [["Send"], ["Don't send"]] } : { outcome: "Sending…", text: "<b>Send it?</b>" }),
+    press: (_, index) => index, posted: (posted) => { notice = posted; },
+  };
+  const pending = chat.ownerCard("work", "chair", card, new AbortController().signal);
+  await waitFor(() => notice !== undefined);
+  await Bun.sleep(0);
+  await channel.press(notice!.ref, 0, "Send", { place: CHAIR });
+  await pending;
+  await chat.endCard("work", notice!, "<b>Send it?</b>\n\nSent ✓ 09:41", "Sent ✓ 09:41");
+  const results = channel.calls.flatMap((call, i) => call.startsWith("reply ") ? [records.recordByRef("work", `post-${i + 1}`)] : []);
+  expect(results.map((record) => [record?.pet, record?.sender, record?.text, record?.look])).toEqual([
+    ["chair", { kind: "household" }, "→ Card 1 · Send it?: Sending…", { kind: "notice" }],
+    ["chair", { kind: "household" }, "→ Card 1 · Send it?: Sent ✓ 09:41", { kind: "notice" }],
+  ]);
+  // The card's buttons went: recorded on its last piece.
+  expect(records.recordByRef("work", notice!.ref)?.look).toEqual({ kind: "card", format: "html", choices: [] });
+  // A card its channel refuses to edit whole: the result notice too (by `notice` here: no reply to a first piece).
+  channel.splitNotices = undefined;
+  Object.assign(channel, { noticeReply: undefined });
+  let other: PostedNotice | undefined;
+  const second = chat.ownerCard("work", "chair", { ...card, posted: (posted) => { other = posted; } }, new AbortController().signal);
+  await waitFor(() => other !== undefined);
+  await Bun.sleep(0);
+  channel.editFailure = "Replacement notice is too long";
+  await channel.press(other!.ref, 1, "Don't send", { place: CHAIR });
+  await second;
+  await waitFor(() => channel.calls.some((call) => call.endsWith(": → Send it?: Sending…")));
+  const line = records.recordByRef("work", `post-${channel.calls.findIndex((call) => call.endsWith(": → Send it?: Sending…")) + 1}`);
+  expect([line?.pet, line?.look]).toEqual(["chair", { kind: "notice", format: "plain" }]);
+  channel.editFailure = undefined;
+  await chat.stop();
+});
+
+test("each record of Household's says what kind it is, set by what posted it: notices, cards, peer copies, inbox events, and notices quoting a person's text", async () => {
+  const { chat, opened, records, stops } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  /** Household's records so far, as `kind: how its first line begins`. */
+  const kinds = () => channel.calls.flatMap((_, i) => {
+    const record = records.recordByRef("work", `post-${i + 1}`);
+    return record?.sender.kind === "household" ? [`${record.look?.kind}: ${record.text?.split("\n")[0]!.slice(0, 20)}`] : [];
+  });
+  await chat.notice("work", "sibling", "Sibling started.");
+  await chat.secretNotice("work", "sibling", "<b>Secret qa</b> asked");
+  await chat.peerMessage("work", "sibling", "chair", "hello chair");
+  const inbox = { name: "alerts", title: "Alerts", enabled: true, initial: "new" as const, delivery: "announce" as const, intervalSeconds: 60, channel: DM.chat, pets: ["sibling"], quiet: [], source: { kind: "http" as const, url: "https://example.com", headers: {} } };
+  await chat.postInbox("work", inbox, { id: "e1", title: "CPU", text: "high" });
+  expect(records.recordByRef("work", "house-inbox:alerts:e1")?.look).toEqual({ kind: "inbox", format: "html" });
+  // Delivered from General: where it went (Household's words), and what it said (a person's).
+  chat.onDelivery({ kind: "delivered", house: "work", pet: "chair", messages: [message({ text: "milk please" }, INBOX)] });
+  await waitFor(() => channel.calls.some((call) => call.includes("From General")));
+  chat.onDelivery({ kind: "failed", house: "work", pet: "sibling", messages: [message({ text: "buy milk" })], why: "interrupted" });
+  await waitFor(() => channel.calls.some((call) => call.includes("restarted while answering")));
+  stops.push({ status: "stopped", leftover: "half typed" });
+  await channel.say(text("/stop", { ref: ref("s1"), place: SIBLING, external: {} }));
+  await waitFor(() => channel.calls.some((call) => call.includes("left unsent")));
+  // A dialog's card; an owner card.
+  void chat.ask("work", "sibling", color);
+  await waitFor(() => channel.calls.some((call) => call.includes("asks:")));
+  void chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
+  await waitFor(() => channel.calls.some((call) => call.includes("{Send}")));
+  // Receive's own notice (a secret that could not be deleted); a copy of General's message that failed, said instead.
+  chat.setSecretRequests(new SecretRequests({ house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
+  await channel.say(text("/secret QA ghp_SYNTHETIC_ONLY", { ref: ref("secret"), place: SIBLING }));
+  await waitFor(() => channel.calls.some((call) => call.includes("Could not delete")));
+  Object.assign(channel, { forwardsInbox: true, forward: async () => { throw new Error("not enough rights"); }, answer: async () => [] });
+  await channel.say(text("in General"));
+  await waitFor(() => channel.calls.some((call) => call.includes('From General: "in General"')));
+  await Bun.sleep(5);
+  expect(kinds()).toEqual([
+    "notice: Sibling started.",
+    "notice: <b>Secret qa</b> ask",
+    "peer: 💬 Sibling → Chair:",
+    "peer: 💬 Sibling → Chair:",
+    "inbox: Alerts · CPU",
+    "notice: Passed to the thread",
+    'relay: From General: "milk ',
+    "relay: Household restarted ",
+    "notice: Sibling stopped",
+    'relay: "half typed" was lef',
+    "card: 🤖 Sibling asks:",
+    "card: <b>Send it?</b>",
+    "notice: Could not delete tha",
+    'relay: From General: "in Ge',
+  ]);
   await chat.stop();
 });

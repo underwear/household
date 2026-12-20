@@ -10,7 +10,7 @@ import type { External, MessageRef, SenderRef } from "../core/channel";
 import { parsePlaceKey } from "../core/channels";
 import type { Header } from "../core/header";
 import { makeId, parseId } from "../core/ids";
-import type { ChannelFacts, ChatRecord, ChatSender, Message, MessageDraft, MessageStatus } from "../core/message";
+import { changedLook, type ChannelFacts, type ChatRecord, type ChatSender, type Message, type MessageDraft, type MessageStatus, type PostLook } from "../core/message";
 import { factsColumn, floorKey, migrate, mint } from "./sqlite-schema";
 
 export { SCHEMA_VERSION } from "./sqlite-schema";
@@ -82,13 +82,18 @@ export interface ChatRecords {
   inJournal(house: string, pet: string, channel: string, id: string): boolean;
   /** The choices of the message one of whose pieces is `ref` are made: a later press on it is answered, not taken. */
   markResolved(house: string, ref: string): void;
+  /**
+   * What the message one of whose pieces is `ref` shows now: `change` made to its look (`changedLook`). Nothing for a
+   * ref no record has (a status post, a notice never recorded).
+   */
+  setLook(house: string, ref: string, change: Partial<PostLook>): void;
   /** Message `id` of channel `channel` (Household's ids). */
   recordById(house: string, channel: string, id: string): ChatRecord | undefined;
   /** The message one of whose pieces (or versions) is `ref`. */
   recordByRef(house: string, ref: string): ChatRecord | undefined;
 }
 
-export type NewChatRecord = Omit<ChatRecord, "id" | "ref" | "text" | "resolved"> & { refs: string[]; text: string; journals: string[] };
+export type NewChatRecord = Omit<ChatRecord, "id" | "ref" | "text" | "resolved" | "at"> & { refs: string[]; text: string; journals: string[] };
 
 /**
  * Household's ids of each house's channels and people (`c<n>`, `p<n>`), minted on first sight and kept for good;
@@ -201,9 +206,15 @@ export interface ChatRow {
   facts: string | null;
   resolved: number;
   outgoing?: string | null;
+  created: string;
+  /** JSON, `PostLook`: how it shows now (migration 23); NULL as posted. */
+  look?: string | null;
 }
 
-export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed, facts, resolved, outgoing }: ChatRow): ChatRecord => ({
+/** A look as the column keeps it: NULL when it says nothing. */
+const lookColumn = (look: PostLook | undefined): string | null => (look && Object.keys(look).length > 0 ? JSON.stringify(look) : null);
+
+export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed, facts, resolved, outgoing, created, look }: ChatRow): ChatRecord => ({
   id: makeId("message", seq),
   ref: ref as ChatRecord["ref"],
   place,
@@ -215,6 +226,8 @@ export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed,
   ...(facts === null ? {} : { facts: JSON.parse(facts) as ChannelFacts }),
   ...(resolved ? { resolved: true as const } : {}),
   ...(outgoing ? { outgoing: JSON.parse(outgoing) as ChatRecord["outgoing"] } : {}),
+  ...(look ? { look: JSON.parse(look) as PostLook } : {}),
+  at: created,
 });
 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
@@ -321,8 +334,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
         )
         .get(house, channel, floorKey(house))!;
       const key = Number(
-        this.db.run("INSERT INTO chat_messages (house, channel_id, seq, ref, place, pet, sender, excerpt, text, relayed, facts, outgoing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
-          house, channel, seq, refs[0]!, record.place, record.pet, JSON.stringify(record.sender), record.excerpt, record.text, record.relayed ? 1 : 0, factsColumn(record.facts), record.outgoing ? JSON.stringify(record.outgoing) : null,
+        this.db.run("INSERT INTO chat_messages (house, channel_id, seq, ref, place, pet, sender, excerpt, text, relayed, facts, outgoing, look) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+          house, channel, seq, refs[0]!, record.place, record.pet, JSON.stringify(record.sender), record.excerpt, record.text, record.relayed ? 1 : 0, factsColumn(record.facts), record.outgoing ? JSON.stringify(record.outgoing) : null, lookColumn(record.look),
         ]).lastInsertRowid,
       );
       for (const ref of refs) this.db.run("INSERT OR IGNORE INTO chat_refs (house, ref, record) VALUES (?, ?, ?)", [house, ref, key]);
@@ -354,6 +367,17 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   markResolved(house: string, ref: string): void {
     const key = this.keyOf(house, ref);
     if (key !== undefined) this.db.run("UPDATE chat_messages SET resolved = 1 WHERE id = ?", [key]);
+  }
+
+  setLook(house: string, ref: string, change: Partial<PostLook>): void {
+    this.db.transaction(() => {
+      const key = this.keyOf(house, ref);
+      if (key === undefined) return;
+      const row = this.db.query<{ look: string | null }, [number]>("SELECT look FROM chat_messages WHERE id = ?").get(key);
+      if (!row) return;
+      const look = changedLook(row.look ? (JSON.parse(row.look) as PostLook) : {}, change);
+      this.db.run("UPDATE chat_messages SET look = ? WHERE id = ?", [lookColumn(look), key]);
+    })();
   }
 
   recordById(house: string, channel: string, id: string): ChatRecord | undefined {

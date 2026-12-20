@@ -464,6 +464,10 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   // A dormant incarnation: a bot from before incarnations that the config no longer has (taken out by hand), its home
   // its own; revived when it is put back, retired when it is deleted. Neither live nor retired, it holds its name.
   `ALTER TABLE incarnations ADD COLUMN dormant INTEGER NOT NULL DEFAULT 0;`,
+  // How a post shows now and what kind of Household record it is (W1): JSON, `PostLook`, recorded as Household changes
+  // it through any channel; NULL as posted (and every record before W1). A bot's records in a channel, by the index.
+  `ALTER TABLE chat_messages ADD COLUMN look TEXT;
+  CREATE INDEX chat_messages_by_pet ON chat_messages (house, pet, channel_id, id);`,
 ];
 
 /** The schema version this code migrates databases to; a database with a newer one is not opened. */

@@ -8,6 +8,7 @@ import { searchHistory } from "../../src/infra/history-store";
 import type { NewChatRecord } from "../../src/infra/sqlite-store";
 import { ref } from "../app/fake-channel";
 import { tempDir } from "../helpers";
+import { V22_SIBLING, v22Database } from "./v22-database";
 
 test("messages keep their status, text and ref across reopening; unfinished ones come back in order", () => {
   const path = join(tempDir(), "household.db");
@@ -78,7 +79,7 @@ test("the schema is versioned: an M3 database gets the new columns and its threa
   store.close();
   expect(new SqliteStore(fresh).unfinished("work", "sibling")[0]).toMatchObject({ edits: "7", header, place: DM_SIBLING, facts }); // read back whole
   const db = new Database(fresh);
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 22 });
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
   db.run("PRAGMA user_version = 99");
   db.close();
   expect(() => new SqliteStore(fresh)).toThrow("newer than this Household knows");
@@ -108,7 +109,7 @@ test("a v2 database (what the live daemon has) gets the meta column and keeps it
   expect(store.get("telegram.1.offset")).toBe("42");
   store.close();
   const raw = new Database(path);
-  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 22 });
+  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
   raw.close();
   expect(new SqliteStore(path).remember("work", { refs: [ref("7")], place: DM_SIBLING, pet: "sibling", journals: ["sibling"], sender: oleg, text: "kept", excerpt: "kept" }).id).toBe("m1"); // the chat tables came
 });
@@ -127,7 +128,7 @@ test("chat records: ids per channel (of their place), every piece's ref, a repla
     refs, place: DM_SIBLING, pet: "sibling", journals: ["sibling"], sender: oleg, text: "x", excerpt: "x", ...fields,
   });
   const first = store.remember("work", said(["t.1.7"], { text: "Buy an elephant?", excerpt: "Buy an elephant?" }));
-  expect(first).toEqual({ id: "m1", ref: ref("t.1.7"), place: DM_SIBLING, pet: "sibling", sender: oleg, text: "Buy an elephant?", excerpt: "Buy an elephant?" });
+  expect(first).toEqual({ id: "m1", ref: ref("t.1.7"), place: DM_SIBLING, pet: "sibling", sender: oleg, text: "Buy an elephant?", excerpt: "Buy an elephant?", at: expect.any(String) });
   expect(store.channelKeyOf("work", "c1")).toBe(DM); // minted for the place's channel
   // A replay is the record as it was: its journals too.
   expect(store.remember("work", said(["t.1.7"], { place: DM_INBOX, pet: "x", journals: ["chair"], sender: { kind: "household" }, text: "again" }))).toEqual(first);
@@ -343,7 +344,7 @@ test("Oleg's v12 database migrates (K2): places by key (the thread stays his), t
     ["m2", { username: "inkerfu" }], // Telegram's numbers are kept only
   ]);
   const raw = new Database(path);
-  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 22 });
+  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
   expect(raw.query("SELECT count(*) AS n FROM chat_ids WHERE kind = 'place'").get()).toEqual({ n: 0 });
   raw.close();
 });
@@ -359,4 +360,63 @@ test("a v12 database with a record whose place names no channel (K1 never ran) i
   expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
   expect(raw.query("SELECT value FROM state WHERE key = ?").get(`${OLEG_CHAT}.thread.c1`)).toEqual({ value: "21837" });
   raw.close();
+});
+
+test("a v22 database upgrades (W1): every record gets an empty look and the bot index; history, search, journals, refs and the queue stay whole", () => {
+  const path = join(tempDir(), "household.db");
+  const before = v22Database(path);
+  const old = new Database(path);
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 22 });
+  expect(old.query<{ name: string }, []>("PRAGMA table_info(chat_messages)").all().map(({ name }) => name)).not.toContain("look");
+  old.close();
+  const store = new SqliteStore(path);
+  // Each record reads as it did, with no look (as posted); found by every piece and version.
+  expect(["m1", "m2", "m3", "m4"].map((id) => store.recordById("work", "c1", id))).toEqual(before);
+  expect(["t.1.7.1", "t.1.9", "house-inbox:mail:1"].map((each) => store.recordByRef("work", each)?.id)).toEqual(["m1", "m2", "m4"]);
+  expect(before.every((record) => record.at.length > 0)).toBe(true);
+  expect(["m1", "m2", "m3", "m4"].map((id) => store.inJournal("work", "sibling", "c1", id))).toEqual([true, true, false, true]);
+  expect(store.unfinished("work", "sibling")).toMatchObject([{ text: "still queued", place: V22_SIBLING }]);
+  expect(store.get("chat.last-place.work/sibling")).toBe(V22_SIBLING);
+  // A look can be recorded on an old record; the next record counts on.
+  store.setLook("work", "t.1.10", { reaction: "👍" });
+  expect(store.recordById("work", "c1", "m3")?.look).toEqual({ reaction: "👍" });
+  expect(store.remember("work", { refs: ["t.1.12"], place: V22_SIBLING, pet: "sibling", journals: ["sibling"], sender: { kind: "pet", name: "sibling" }, text: "a giraffe it is", excerpt: "a giraffe it is" }).id).toBe("m5");
+  store.close();
+  const raw = new Database(path);
+  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
+  expect(raw.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'chat_messages_by_pet'").get()).toEqual({ name: "chat_messages_by_pet" });
+  raw.close();
+  // The search index still follows the records: old texts, edits and new ones.
+  const search = (words: string[]) => searchHistory(new Database(path), { house: "work", pet: "sibling", channel: "c1", words, limit: 10 }).records.map(({ id }) => id);
+  expect([search(["giraffe"]), search(["elephant"]), search(["tall"]), search(["invoice"])]).toEqual([["m5", "m1"], [], ["m2"], ["m4"]]);
+});
+
+test("looks: recorded with a record, read back with it; a change merges by any of its refs, a field given as undefined goes, new choices take the note away", () => {
+  const store = new SqliteStore(":memory:");
+  const notice = store.remember("work", {
+    refs: ["t.1.1", "t.1.2"], place: DM_SIBLING, pet: "sibling", journals: [], sender: { kind: "household" }, text: "Send it?", excerpt: "Send it?",
+    look: { kind: "card", format: "html", choices: [["Send"], ["Don't send"]] },
+  });
+  expect(notice.look).toEqual({ kind: "card", format: "html", choices: [["Send"], ["Don't send"]] });
+  expect(notice.at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  store.setLook("work", "t.1.1", { choices: [["Yes, send"]], note: "Sure?" }); // by its first piece
+  expect(store.recordByRef("work", "t.1.2")?.look).toEqual({ kind: "card", format: "html", choices: [["Yes, send"]], note: "Sure?" });
+  store.setLook("work", "t.1.2", { choices: [["Really send"]] }); // no note with them: the one before goes
+  expect(store.recordById("work", "c1", notice.id)?.look).toEqual({ kind: "card", format: "html", choices: [["Really send"]] });
+  store.setLook("work", "t.1.2", { choices: [["Again"]], note: "Last chance" });
+  store.setLook("work", "t.1.2", { reaction: "👀" }); // no choices: the note stays
+  store.setLook("work", "t.1.2", { choices: [], note: undefined, text: "Send it?\n\nSent", format: "plain", link: undefined });
+  expect(store.recordByRef("work", "t.1.1")?.look).toEqual({ kind: "card", format: "plain", choices: [], text: "Send it?\n\nSent", reaction: "👀" });
+  store.setLook("work", "t.1.1", { reaction: undefined });
+  store.setLook("work", "t.9.9", { outcome: "nobody's" }); // a ref no record has: nothing
+  expect(store.recordByRef("work", "t.1.1")?.look).toEqual({ kind: "card", format: "plain", choices: [], text: "Send it?\n\nSent" });
+  // A record with nothing to say keeps none: as posted.
+  const said = store.remember("work", { refs: ["t.1.3"], place: DM_SIBLING, pet: "sibling", journals: ["sibling"], sender: oleg, text: "hi", excerpt: "hi", look: {} });
+  expect(said.look).toBeUndefined();
+  store.setLook("work", "t.1.3", { reaction: "👍" });
+  store.setLook("work", "t.1.3", { reaction: undefined });
+  expect(store.recordByRef("work", "t.1.3")?.look).toBeUndefined();
+  expect(store.recordByRef("home", "t.1.1")).toBeUndefined(); // another house's refs are its own
+  store.setLook("home", "t.1.1", { outcome: "elsewhere" });
+  expect(store.recordByRef("work", "t.1.1")?.look?.outcome).toBeUndefined();
 });

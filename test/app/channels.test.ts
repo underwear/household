@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { openChannels } from "../../src/app/channels";
-import { Chat } from "../../src/app/chat";
+import { Chat, type OwnerCard } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
 import type { SenderRef } from "../../src/core/channel";
 import { channelKey, petPlaceKey, type ChannelConfig } from "../../src/core/channels";
@@ -440,6 +440,58 @@ test("ordinary DM Stop buttons and /stop target the default, including replies t
   await waitFor(() => interrupted.length === 3);
   expect(interrupted).toEqual(["sibling", "chair", "sibling"]);
   expect(drafts).toHaveLength(1);
+});
+
+test("Telegram does exactly the same whether a post's look is recorded or the recording fails: a card's steps, its end, a live notice", async () => {
+  const card = (): OwnerCard<number> => ({
+    text: "Send it?", start: 0, press: (state) => state + 1,
+    view: (state) => state === 0 ? { choices: [["Send"], ["Don't send"]] } : state === 1 ? { choices: [["Yes, send"]], note: "Sure?" }
+      : state === 2 ? { choices: [["Really send"]] } : { outcome: "Sent", text: "Send it?" },
+  });
+  const run = async (failing: boolean) => {
+    const records = new SqliteStore(":memory:"); stops.push(() => records.close());
+    if (failing) records.setLook = () => { throw new Error("disk I/O error"); };
+    const api = fakeTelegram(TOKEN); stops.push(api.stop);
+    const lines: string[] = [];
+    const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
+    const delivery = { send: () => ({ activity: "idle" as const, queued: 1 }), answered: () => {}, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
+    const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
+    stops.push(() => chat.stop());
+    const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }],
+      people: { owners: [{ platform: "telegram", id: String(OLEG) }] },
+      channels: [{ kind: "telegram-dm", token: TOKEN, chat: String(OLEG), pets: ["sibling"], default: "sibling" }] };
+    await chat.setHouses([house]);
+    const sent = chat.ownerCard("work", "sibling", card(), new AbortController().signal);
+    await waitFor(() => api.messages.length === 1);
+    await Bun.sleep(20);
+    const posted = api.messages[0]!;
+    /** The owner presses the first button the card shows now (its keyboard as last sent). */
+    const press = async (id: string) => {
+      const edits = api.calls.filter((call) => call.method.startsWith("editMessage") && call.params.message_id === posted.message_id);
+      const reply_markup = edits.at(-1)?.params.reply_markup ?? posted.reply_markup;
+      api.push({ callback_query: { id, from: { id: OLEG, first_name: "Oleg" }, message: { chat: { id: OLEG }, message_id: posted.message_id, text: "Send it?", reply_markup }, data: "0" } });
+      await waitFor(() => api.sent("answerCallbackQuery").some((answer) => answer.callback_query_id === id));
+    };
+    await press("first");
+    await press("second");
+    await press("third");
+    const answer = await sent;
+    await waitFor(() => api.sent("editMessageText").some((edit) => String(edit.text).endsWith("Sent")));
+    const live = await chat.liveNotice("work", "sibling", "<b>Scout started</b>");
+    await chat.editLiveNotice(live!, "<b>Scout finished</b>");
+    await Bun.sleep(50);
+    const shown = api.calls.filter((call) => ["sendMessage", "editMessageText", "editMessageReplyMarkup", "answerCallbackQuery", "setMessageReaction"].includes(call.method))
+      .map(({ method, params }) => ({ method, params }));
+    return { answer, shown, recorded: records.recordByRef("work", `telegram.${TOKEN.split(":")[0]}.${OLEG}.${posted.message_id}`), lines };
+  };
+  const kept = await run(false);
+  const failed = await run(true);
+  expect(failed.answer).toBe(3);
+  expect(failed.shown).toEqual(kept.shown);
+  expect(kept.shown.filter((call) => call.method === "sendMessage")).toHaveLength(2); // the card and the live notice: no result notice beside the card
+  expect(failed.lines.filter((line) => line.includes("how a post shows was not recorded"))).toHaveLength(4);
+  expect(failed.lines.join("\n")).not.toContain("Send it?");
+  expect(kept.recorded?.look).toMatchObject({ kind: "card", choices: [], text: expect.stringContaining("Sent") });
 });
 
 /** A port nothing listens on now (the system's pick, given back). */
