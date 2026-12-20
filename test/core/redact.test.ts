@@ -238,3 +238,29 @@ test("an inbox header is a credential by its name, or by a token's shape; dates,
   const redact = valuesRedactor(chatSecrets(household));
   for (const text of ["Released on 2022-11-28 and 2022-06-28.", "Household is running", "Prefer return=representation", "household-feed-2024"]) expect(redact(text)).toBe(text);
 });
+
+test("credential shapes and names, as the web chat reads them: settings, timestamps and look-alike names stay shown", () => {
+  const household = {
+    keys: [], houses: [{
+      name: "work", network: { allow: [] }, pets: [], people: { owners: [] }, channels: [],
+      inboxes: [
+        { source: { kind: "json", url: "https://api.example.com/v1/forecast?timezone=UTC%2B01%3A00&since=2024-01-01T00:00:00Z&q=when:24h%20news&sort_key=published_date" } },
+        { source: { kind: "json", url: "https://api.example.com/feed?accessToken=Q7mZ2xP9kL4vT8nR&clientSecret=cs_9f8e7d6c5b4a3921" } },
+        { source: { kind: "rss", url: "https://ghp_Ab12Cd34Ef56Gh78Ij90Kl12@raw.githubusercontent.com/o/r/main/feed.xml" } },
+        { source: { kind: "json", url: "https://sk_live_51Hx9Kd2Lm8Pq4Rs:@api.stripe.example/v1/events" } },
+        { source: { kind: "rss", url: "https://plainhandle@feeds.example.com/rss" } },
+        { source: { kind: "json", url: "https://api.github.com/notifications", headers: {
+          Accept: "application/vnd.github.v3+json", "X-Monkey": "banana split forever", "X-Auth-Email": "owner@example.com", "X-Session-Timezone": "Europe/Madrid",
+          "X-Request-Id": "Bearer r3qu35t1d0000000",
+        } } },
+      ],
+    }],
+  } as unknown as Household;
+  const secrets = chatSecrets(household);
+  expect(secrets.sort()).toEqual(["Bearer r3qu35t1d0000000", "Q7mZ2xP9kL4vT8nR", "cs_9f8e7d6c5b4a3921", "ghp_Ab12Cd34Ef56Gh78Ij90Kl12", "r3qu35t1d0000000", "sk_live_51Hx9Kd2Lm8Pq4Rs"].sort());
+  const redact = valuesRedactor(secrets);
+  for (const text of [
+    "Meeting at 10:00 UTC+01:00, since 2024-01-01T00:00:00Z", "search when:24h news, sorted by published_date",
+    "Accept application/vnd.github.v3+json", "owner@example.com in Europe/Madrid", "thanks, plainhandle", "banana split forever",
+  ]) expect(redact(text)).toBe(text);
+});
