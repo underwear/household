@@ -225,7 +225,10 @@ export function packageRoot(realExecutable: string, userHome: string = homedir()
 
 /**
  * A file's identity: its device, inode and birth time. The inode alone is not enough: a file system may give a
- * removed folder's inode number to the next one made (ext4 does, at once), and its birth time tells them apart.
+ * removed folder's inode number to the next one made (ext4 does, at once), and its birth time tells them apart. Birth
+ * time resolves only to the file system's clock tick (ext4: a few milliseconds), so a folder removed and made again
+ * within one tick, by the owner's own scripts, can still look the same. Accepted: the fence is a safety net against
+ * trusted operators' mistakes; bots cannot reach these folders.
  */
 export const fileIdentity = (info: BigIntStats): string => `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 

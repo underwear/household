@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MicrosandboxStorageWatch, absolute, pinProblem, removeStalePins, resolveMsbExecutable, adjacentLibraries, defaultMicrosandboxPaths, managedConfigFile, microsandboxPaths, microsandboxRuntimeFiles, packageRoot, relocatedMicrosandboxPaths } from "../../src/infra/microsandbox-paths";
 import { inspectFolder, linksOnTheWay } from "../../src/infra/volume-folders";
@@ -7,6 +7,14 @@ import { effectiveMsbFiles, msbIsolation, msbIsolationEntries, physicalPath } fr
 import type { MicrosandboxPathOptions, MicrosandboxSnapshot } from "../../src/infra/microsandbox-paths";
 import { microsandboxStorage } from "../../src/app/doctor";
 import { tempDir } from "../helpers";
+
+/**
+ * `path` made again as another folder: the new one is made while the old one still holds its inode, so the file system
+ * cannot hand the new one the same inode number (ext4 would), nor, within one clock tick, the same birth time.
+ */
+function replaceFolder(path: string): void {
+  renameSync(path, `${path}.old`); mkdirSync(path); rmSync(`${path}.old`, { recursive: true });
+}
 
 /** A managed file as msb accepts it in a test: owned by this user (root in production), not group or world writable. */
 function managed(content: object) {
@@ -276,7 +284,7 @@ test("the snapshot is of where folders really are: a link retargeted later canno
   expect(watch.moved()).toBeUndefined(); // msb still uses `first`
   expect(msbPathsOf(env, none, watch.snapshot())).toContain(first);
   // The essential folder itself replaced, or gone: fenced.
-  rmSync(first, { recursive: true }); mkdirSync(first);
+  replaceFolder(first);
   expect(watch.moved()).toContain(`volumes ${first} is another folder now`);
   rmSync(first, { recursive: true });
   expect(watch.moved()).toContain(`volumes ${first} is gone`);
@@ -302,9 +310,9 @@ test("only the essential folders are held to their identity: made once if absent
   mkdirSync(join(msbHome, "cache"));
   expect(watch.moved()).toBeUndefined();
   // A plain folder recreated: fine for the cache, a move for an essential one.
-  rmSync(join(msbHome, "cache"), { recursive: true }); mkdirSync(join(msbHome, "cache"));
+  replaceFolder(join(msbHome, "cache"));
   expect(watch.moved()).toBeUndefined();
-  rmSync(join(msbHome, "sandboxes"), { recursive: true }); mkdirSync(join(msbHome, "sandboxes"));
+  replaceFolder(join(msbHome, "sandboxes"));
   expect(watch.moved()).toContain(`sandboxes ${join(msbHome, "sandboxes")} is another folder now`);
   // There at the start and gone: a move; the logs folder gone: nothing.
   mkdirSync(join(msbHome, "logs"));
@@ -471,7 +479,7 @@ test("a command borrowing the daemon's pin holds the essential folders to the da
   expect(pin.identities.sandboxes).toEqual({ real: join(home, "sandboxes"), id: expect.stringMatching(/^\d+:\d+:\d+$/) });
   expect(new MicrosandboxStorageWatch({ env: {}, options: none, pinned: pin }).moved()).toBeUndefined();
   // Replaced after the daemon started, before the command: the command does not take the new folder as its own.
-  rmSync(join(home, "sandboxes"), { recursive: true }); mkdirSync(join(home, "sandboxes"));
+  replaceFolder(join(home, "sandboxes"));
   const borrowed = new MicrosandboxStorageWatch({ env: {}, options: none, pinned: pin });
   expect(borrowed.atStart).toBeNull();
   expect(borrowed.moved()).toContain(`its sandboxes folder is not the daemon's (${join(home, "sandboxes")})`);
