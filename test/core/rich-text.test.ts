@@ -78,3 +78,14 @@ test("attributes read in one pass: a long run of spaces in a tag stays fast", ()
     expect(performance.now() - started).toBeLessThan(200);
   }
 });
+
+test("tags are found in one scan: an unterminated tag with a long name or many quotes stays fast, and stays text", () => {
+  for (const input of [`<${"a".repeat(60_000)}`, `<a${"b1".repeat(30_000)} `, `<a x="${"y".repeat(60_000)}`, '<a x="'.repeat(10_000)]) {
+    const started = performance.now();
+    expect(richNodes(input)).toEqual([{ t: "text", v: input }]);
+    expect(performance.now() - started).toBeLessThan(200);
+  }
+  // A quoted `>` stays inside its tag; a `<` never does.
+  expect(richNodes('<a href="https://e.com/?q=>">x</a>')).toEqual([{ t: "a", url: "https://e.com/?q=>", c: [{ t: "text", v: "x" }] }]);
+  expect(richNodes('<a href="x<y">z</a>')).toEqual([{ t: "text", v: '<a href="x<y">z</a>' }]);
+});
