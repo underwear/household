@@ -301,17 +301,22 @@ export function inboxUrlUnits(text: string, base = false): UrlUnits {
 
 /**
  * The credentials of an inbox's URL, and nothing else of it (for the web chat, which masks only credentials): its
- * user and password (`user:password` too), the values of query parameters whose names say credential (`key=…`,
- * `token=…`, not a switch such as `auth=true`), and path segments shaped as a token that mix letters and digits.
- * Never a host, a slug, a fragment or an ordinary query (`q=…`, `timezone=…`, `sort=…`). Each as written and decoded.
+ * `user:password` and password (a user name alone is a handle), the values of query parameters whose names say
+ * credential (`key=…`, `feed_token=…`, `api-key=…`, `appid=…`; not a switch such as `auth=true`), and path segments
+ * and query values shaped as a token that mix letters and digits (`?feed=<hex>`). Never a host, a slug, a fragment
+ * or an ordinary query (`q=…`, `timezone=…`, `sort=…`). Each as written and decoded.
  */
 export function inboxUrlCredentials(text: string): string[] {
   let url: URL;
   try { url = new URL(text.trim()); } catch { return []; }
   const decoded = (part: string) => { try { return [part, decodeURIComponent(part.replace(/\+/g, " "))]; } catch { return [part]; } };
-  const user = url.username ? [url.username, ...(url.password ? [url.password, `${url.username}:${url.password}`] : [])] : url.password ? [url.password] : [];
-  const queries = [...url.searchParams.entries()].filter(([name, value]) => value && CREDENTIAL_NAME.test(name) && !/^(?:true|false|yes|no|on|off)$/i.test(value)).map(([, value]) => value);
-  const segments = url.pathname.split("/").filter((segment) => segment && tokenSegment(segment) && /[A-Za-z]/.test(segment) && /\d/.test(segment));
+  const tokenLike = (part: string) => tokenSegment(part) && /[A-Za-z]/.test(part) && /\d/.test(part);
+  const user = url.password ? [url.password, `${url.username}:${url.password}`] : [];
+  const named = (name: string) => CREDENTIAL_NAME.test(name) || /^app_?id$/i.test(name) || CREDENTIAL_NAME.test(name.split(/[-_.]/).at(-1) ?? "");
+  const queries = [...url.searchParams.entries()]
+    .filter(([name, value]) => value && ((named(name) && !/^(?:true|false|yes|no|on|off)$/i.test(value)) || tokenLike(value)))
+    .map(([, value]) => value);
+  const segments = url.pathname.split("/").filter((segment) => segment && tokenLike(segment));
   return [...new Set([...user, ...segments].flatMap(decoded).concat(queries))].filter(Boolean);
 }
 

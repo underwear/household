@@ -12,21 +12,33 @@ export function householdSecrets(household: Pick<Household, "keys" | "houses">):
 
 /** The shortest value the web chat masks: shorter ones (`1234`, `the`) would garble ordinary words and numbers. */
 export const MIN_CHAT_SECRET = 8;
-/** Request headers that carry settings, never a credential: everything else an inbox sends counts as one. */
-const SETTING_HEADER = /^(?:user-agent|accept(?:-[a-z-]+)?|content-(?:type|language|encoding)|cache-control|pragma|connection|dnt|referer|origin|if-(?:none-match|modified-since|match|unmodified-since)|x-requested-with|range|te|upgrade-insecure-requests)$/i;
+/**
+ * A part of a header's name (split at `-`, `_` and `.`) that says it carries a credential: `Authorization`, `Cookie`,
+ * `X-Api-Key`, `X-Auth-Token`, `X-Amz-Signature`, `X-Passcode`, `X-JWT-Assertion`… (never `X-Author`).
+ */
+const CREDENTIAL_HEADER_PART = /^(?:authorization|authentication|auth|oauth|cookie|jwt|assertion|sig|pat|credentials?|pass(?:word|wd|code|phrase)?|session(?:id)?|signature|secret|[a-z]*token|[a-z]*key)$/i;
+/**
+ * A header's value shaped as a token: 16 characters or more, no spaces, and a part (between `-`, `_`, `.`, `:`)
+ * that mixes letters and digits. Not a date or a version (no letters), not a slug with a number (`feed-2024`).
+ */
+const tokenValue = (value: string) => /^\S{16,}$/.test(value) && value.split(/[-_.:]/).some((part) => /[A-Za-z]/.test(part) && /\d/.test(part));
+
+/** Whether an inbox header's value is a credential: by its name, else by its shape. */
+const credentialHeader = (name: string, value: string) => name.trim().split(/[-_.]/).some((part) => CREDENTIAL_HEADER_PART.test(part)) || tokenValue(value.trim());
 
 /**
  * What the web chat masks, as display hygiene (it is the owner's own view): credentials only, 8 characters or more
- * (`MIN_CHAT_SECRET`). Agent keys, workspace secrets, channel tokens, inbox tokens and passwords, inbox headers but
- * those that carry settings (a `User-Agent: Household` must not hide every "Household"), an inbox URL's credentials
- * only (`inboxUrlCredentials`: never `q=…`, a slug or a fragment), and `more` (a scout's values, sign-in tokens).
+ * (`MIN_CHAT_SECRET`). Agent keys, workspace secrets, channel tokens, inbox tokens and passwords, an inbox header's
+ * value when its name says credential or the value is token-shaped (`credentialHeader`: a `User-Agent: Household`
+ * or an `X-Api-Version: 2022-11-28` must not hide every "Household" and that date), an inbox URL's credentials only
+ * (`inboxUrlCredentials`: never `q=…`, a slug or a fragment), and `more` (a scout's values, sign-in tokens).
  */
 export function chatSecrets(household: Pick<Household, "keys" | "houses">, more: Iterable<string> = []): string[] {
-  const values = secretsOf(household, { header: (name) => !SETTING_HEADER.test(name.trim()), url: inboxUrlCredentials });
+  const values = secretsOf(household, { header: credentialHeader, url: inboxUrlCredentials });
   return [...new Set([...values, ...more])].filter((value) => value.length >= MIN_CHAT_SECRET);
 }
 
-function secretsOf(household: Pick<Household, "keys" | "houses">, take: { header: (name: string) => boolean; url: (url: string) => string[] }): string[] {
+function secretsOf(household: Pick<Household, "keys" | "houses">, take: { header: (name: string, value: string) => boolean; url: (url: string) => string[] }): string[] {
   const values: string[] = household.keys.map((key) => key.value);
   for (const house of household.houses) {
     for (const secret of house.secrets ?? []) values.push(secret.value);
@@ -35,7 +47,7 @@ function secretsOf(household: Pick<Household, "keys" | "houses">, take: { header
       if ("token" in source) values.push(source.token);
       if ("password" in source) values.push(source.password, ...("username" in source ? [`${source.username}:${source.password}`] : []));
       // A header's value as is, and its credential alone (`Bearer …`).
-      if ("headers" in source) for (const [name, value] of Object.entries(source.headers)) if (take.header(name)) values.push(value, value.replace(/^(Bearer|Basic|token) /i, ""));
+      if ("headers" in source) for (const [name, value] of Object.entries(source.headers)) if (take.header(name, value)) values.push(value, value.replace(/^(Bearer|Basic|token) /i, ""));
       // Its URL's credentials (the log's inventory: its user and password, token-shaped segments, each query pair; the
       // owner's log keeps its host and path; bots never get any of it).
       if ("url" in source) values.push(...take.url(source.url));
@@ -86,10 +98,10 @@ export function redactValues(text: string, values: Iterable<string>, marker = "[
  * same: at the earliest place any form matches, the longest one there, once; then on from its end. A form too long
  * for any pattern is searched as plain text. Never throws on the size of `values`.
  */
-export function valuesRedactor(values: Iterable<string>, marker = "[redacted]", min = MIN_SECRET): (text: string) => string {
+export function valuesRedactor(values: Iterable<string>, marker = "[redacted]", min = MIN_SECRET, maxPattern = MAX_PATTERN): (text: string) => string {
   const forms = [...new Set([...values].filter((value) => value.length >= min).flatMap(encodedForms).filter((form) => form.length >= min))].sort((a, b) => b.length - a.length);
   if (forms.length === 0) return (text) => text;
-  const searches = formSearches(forms);
+  const searches = formSearches(forms, maxPattern);
   // One pass over the text as given, the longest form first at each place: a marker put in is never looked into, and
   // one the text brought itself is text like any other.
   if (searches.length === 1 && searches[0] instanceof RegExp) {
@@ -113,20 +125,20 @@ export function valuesRedactor(values: Iterable<string>, marker = "[redacted]", 
   };
 }
 
-/** The most pattern source one search holds: well under what the engine accepts. */
-const MAX_PATTERN = 256 * 1024;
+/** The most pattern source one search holds by default (`valuesRedactor`'s `maxPattern`): well under what the engine accepts. */
+export const MAX_PATTERN = 256 * 1024;
 
 const escaped = (form: string) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** The forms (longest first) as patterns of bounded size, in that order; a form too long for one, as itself. */
-function formSearches(forms: string[]): (RegExp | string)[] {
+function formSearches(forms: string[], maxPattern: number): (RegExp | string)[] {
   const out: (RegExp | string)[] = [];
   let group: string[] = [], size = 0;
   const flush = () => { if (group.length) out.push(new RegExp(group.join("|"), "g")); group = []; size = 0; };
   for (const form of forms) {
     const source = escaped(form);
-    if (source.length > MAX_PATTERN) { flush(); out.push(form); continue; }
-    if (size + source.length + 1 > MAX_PATTERN) flush();
+    if (source.length > maxPattern) { flush(); out.push(form); continue; }
+    if (size + source.length + 1 > maxPattern) flush();
     group.push(source);
     size += source.length + 1;
   }

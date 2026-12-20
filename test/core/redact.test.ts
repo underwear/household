@@ -189,7 +189,7 @@ test("redactValues takes any number of values of any size", () => {
   expect(redactValues("xabcdex", ["abc", "bcde", "abcd"], "#", 1)).toBe("x#ex");
 });
 
-test("the web chat masks an inbox URL's credentials only: never a search, a setting, a sort, a slug or a fragment", () => {
+test("the web chat masks an inbox URL's credentials only: never a search, a setting, a sort, a slug, a fragment or a user name", () => {
   const household = {
     keys: [], houses: [{
       name: "work", network: { allow: [] }, pets: [], people: { owners: [] }, channels: [],
@@ -199,16 +199,42 @@ test("the web chat masks an inbox URL's credentials only: never a search, a sett
         { source: { kind: "json", url: "https://api.example.com/v1/items?sort=created_at&since=2024-01-01&region=us-east-1" } },
         { source: { kind: "rss", url: "https://blog.example.com/blog/my-long-article-category-feed/rss.xml#latest-posts" } },
         { source: { kind: "json", url: "https://feeduser:feedpass99@feeds.example.com/u/a8f3k2m9q7x1z5w4v6b0/items?api_key=Zk81mQpL02xx&page=2&auth=true" } },
-        { source: { kind: "rss", url: "https://f.example/rss", headers: { "User-Agent": "Household feed reader", Accept: "application/rss+xml", "Cache-Control": "no-cache", "X-Passcode": "pc-77881234", "X-JWT-Assertion": "eyJhbGciOiJIUzI1NiJ9.e30.abc12345", "X-Author": "Someone Named" } } },
+        { source: { kind: "rss", url: "https://handle-only-user@feeds.example.com/rss" } },
+        { source: { kind: "rss", url: "https://gitlab.example.com/group/project.atom?feed_token=glft-Ab12Cd34Ef56Gh78" } },
+        { source: { kind: "rss", url: "https://www.reddit.com/.rss?feed=0a1b2c3d4e5f60718293a4b5c6d7e8f9&user=someone" } },
+        { source: { kind: "json", url: "https://api.openweathermap.org/data/2.5/weather?q=Madrid&appid=9f8e7d6c5b4a39281706f5e4d3c2b1a0" } },
+        { source: { kind: "rss", url: "https://api.pinboard.in/v1/posts/recent?auth_token=someone:A1B2C3D4E5F6A7B8C9D0" } },
+        { source: { kind: "json", url: "https://s3.example.com/bucket/feed.json?access_key=AKIAIOSFODNN7EXAMPLE" } },
+        { source: { kind: "json", url: "https://api.nytimes.example/svc/topstories.json?api-key=nyT1meskey2024" } },
       ],
     }],
   } as unknown as Household;
   const secrets = chatSecrets(household);
-  expect(secrets.sort()).toEqual(["Someone Named", "Zk81mQpL02xx", "a8f3k2m9q7x1z5w4v6b0", "eyJhbGciOiJIUzI1NiJ9.e30.abc12345", "feeduser", "feeduser:feedpass99", "feedpass99", "pc-77881234"].sort());
+  expect(secrets.sort()).toEqual([
+    "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "9f8e7d6c5b4a39281706f5e4d3c2b1a0", "AKIAIOSFODNN7EXAMPLE", "Zk81mQpL02xx", "a8f3k2m9q7x1z5w4v6b0",
+    "feeduser:feedpass99", "feedpass99", "glft-Ab12Cd34Ef56Gh78", "nyT1meskey2024", "someone:A1B2C3D4E5F6A7B8C9D0",
+  ].sort());
   const redact = valuesRedactor(secrets);
   for (const text of [
     "HN about machine-learning; 12°C in Europe/Madrid; deploy to us-east-1 since 2024-01-01",
-    "order by created_at; read my-long-article-category-feed and #latest-posts", "page=2 and points=100",
+    "order by created_at; read my-long-article-category-feed and #latest-posts", "page=2 and points=100", "thanks, feeduser and handle-only-user",
   ]) expect(redact(text)).toBe(text);
-  expect(redact("key Zk81mQpL02xx, pass feedpass99, path a8f3k2m9q7x1z5w4v6b0")).toBe("key [redacted], pass [redacted], path [redacted]");
+  expect(redact("key Zk81mQpL02xx, pass feedpass99, path a8f3k2m9q7x1z5w4v6b0, glft-Ab12Cd34Ef56Gh78")).toBe("key [redacted], pass [redacted], path [redacted], [redacted]");
+});
+
+test("an inbox header is a credential by its name, or by a token's shape; dates, versions and names stay shown", () => {
+  const household = {
+    keys: [], houses: [{
+      name: "work", network: { allow: [] }, pets: [], people: { owners: [] }, channels: [],
+      inboxes: [{ source: { kind: "json", url: "https://api.example.com/feed", headers: {
+        "User-Agent": "Household feed reader", "X-GitHub-Api-Version": "2022-11-28", "Notion-Version": "2022-06-28", Prefer: "return=representation",
+        "X-Client-Name": "Household", "X-Request-Source": "household-feed-2024",
+        "X-Passcode": "pc-77881234", "X-JWT-Assertion": "eyJhbGciOiJIUzI1NiJ9.e30.abc12345", "X-Amz-Signature": "a1b2c3d4e5f6a7b8", Cookie: "session=s3ss10nvalue",
+        "X-Custom": "Zq8Wv3Lx9Pk2Mn7Rt4",
+      } } }],
+    }],
+  } as unknown as Household;
+  expect(chatSecrets(household).sort()).toEqual(["Zq8Wv3Lx9Pk2Mn7Rt4", "a1b2c3d4e5f6a7b8", "eyJhbGciOiJIUzI1NiJ9.e30.abc12345", "pc-77881234", "session=s3ss10nvalue"].sort());
+  const redact = valuesRedactor(chatSecrets(household));
+  for (const text of ["Released on 2022-11-28 and 2022-06-28.", "Household is running", "Prefer return=representation", "household-feed-2024"]) expect(redact(text)).toBe(text);
 });
