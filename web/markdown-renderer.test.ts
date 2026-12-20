@@ -56,31 +56,38 @@ test("one message at a time once the worker is ready, newest first; answers kept
   expect(ports[0]!.sent).toHaveLength(3);
 });
 
-test("the deadline: at 150 ms the worker is stopped and the message is plain text, not kept; tried once more when idle", async () => {
+test("the deadline: at 150 ms the worker is stopped; the message is retried once when idle, and only then answered", async () => {
   const { ports, spawn, clock, elapse } = fakes();
   const renderer = new MarkdownRenderer(spawn, clock, OPTIONS);
-  const slow = renderer.render("m1", "slow");
+  const slow = renderer.render("m1", "slow"), other = renderer.render("m2", "other");
   ports[0]!.answer({ ready: true });
+  expect(ports[0]!.sent).toEqual([{ id: 1, text: "other" }]); // newest first
+  ports[0]!.answer({ id: 1, nodes: tree("other") });
+  await other;
+  expect(ports[0]!.sent.at(-1)).toEqual({ id: 2, text: "slow" });
   elapse(149);
   expect(await settled(slow)).toBe("pending");
   elapse(1);
-  expect(await slow).toEqual({ plain: true });
   expect(ports[0]!.terminated).toBe(true);
-  ports[0]!.answer({ id: 1, nodes: tree("late") });
-  expect(renderer.cached("m1", "slow")).toBeUndefined();
-  // While something else waits it is not tried again.
-  const other = renderer.render("m2", "other");
-  expect(await renderer.render("m1", "slow")).toEqual({ plain: true });
+  ports[0]!.answer({ id: 2, nodes: tree("late") }); // a stopped worker's answer changes nothing
+  expect(await settled(slow)).toBe("pending");
+  // Something new goes first; the retry follows once nothing else waits.
+  const fresh = renderer.render("m3", "fresh");
   ports[1]!.answer({ ready: true });
-  ports[1]!.answer({ id: 2, nodes: tree("other") });
-  await other;
-  // Idle: once more; slow again, it stays plain for good.
-  const retry = renderer.render("m1", "slow");
-  expect(ports[1]!.sent.at(-1)).toEqual({ id: 3, text: "slow" });
+  expect(ports[1]!.sent).toEqual([{ id: 3, text: "fresh" }]);
+  ports[1]!.answer({ id: 3, nodes: tree("fresh") });
+  await fresh;
+  expect(ports[1]!.sent.at(-1)).toEqual({ id: 4, text: "slow" });
+  // In time now: the entry gets its tree without asking again.
+  ports[1]!.answer({ id: 4, nodes: tree("slow") });
+  expect(await slow).toEqual(rendered("slow"));
+  // Slow twice: plain for good.
+  const twice = renderer.render("m4", "twice");
   elapse(150);
-  expect(await retry).toEqual({ plain: true });
-  expect(await renderer.render("m1", "slow")).toEqual({ plain: true });
-  expect(renderer.cached("m1", "slow")).toEqual({ plain: true });
+  ports[2]!.answer({ ready: true });
+  elapse(150);
+  expect(await twice).toEqual({ plain: true });
+  expect(renderer.cached("m4", "twice")).toEqual({ plain: true });
 });
 
 test("dispose in the middle of a parse answers it with plain text, and the renderer takes no more work", async () => {
@@ -138,17 +145,76 @@ test("text over 64 KB is never hashed or sent; the cache keeps the newest by mes
   expect(["a", "b", "c", "d"].map((id) => renderer.cached(id, id) !== undefined)).toEqual([false, false, true, true]);
 });
 
-test("the page shows at most so many nodes as trees; what does not fit is plain until room is released", () => {
+test("page budget: a warm remount grants the newest entries, whatever order they join in", () => {
   const { spawn, clock } = fakes();
   const renderer = new MarkdownRenderer(spawn, clock, { ...OPTIONS, pageNodes: 100 });
-  const first = renderer.mount(60)!;
-  expect(first).toBeFunction();
-  expect(renderer.mount(50)).toBeUndefined();
-  const second = renderer.mount(40)!;
-  first();
-  first();
-  expect(renderer.mount(60)).toBeFunction();
-  second();
+  const grants = new Map<number, boolean>();
+  // Mounted oldest first (as the page lays them out), each with its size known at once (cached).
+  const entries = [4, 3, 2, 1, 0].map((recency) => {
+    const entry = renderer.register(recency, (granted) => grants.set(recency, granted));
+    entry.resize(30);
+    return entry;
+  });
+  expect([0, 1, 2, 3, 4].map((recency) => grants.get(recency) ?? false)).toEqual([true, true, true, false, false]);
+  for (const entry of entries) entry.release();
+});
+
+test("page budget: room that frees up goes to the newest waiting entries, and they are told", () => {
+  const { spawn, clock } = fakes();
+  const renderer = new MarkdownRenderer(spawn, clock, { ...OPTIONS, pageNodes: 100 });
+  const grants = new Map<string, boolean[]>();
+  const join = (name: string, recency: number, size?: number) => {
+    const entry = renderer.register(recency, (granted) => grants.set(name, [...grants.get(name) ?? [], granted]));
+    if (size !== undefined) entry.resize(size);
+    return entry;
+  };
+  const newest = join("newest", 0, 60), newer = join("newer", 1, 30);
+  const waiting = join("waiting", 2, 40), older = join("older", 3, 10);
+  expect(Object.fromEntries(grants)).toEqual({ newest: [true], newer: [true] });
+  // A full budget keeps an older entry plain, even a small one, until room frees.
+  newer.release();
+  expect(grants.get("waiting")).toEqual([true]);
+  expect(grants.get("older")).toBeUndefined();
+  // Dropping entries (the page pages them out) upgrades what waits behind them.
+  newest.release();
+  expect(grants.get("older")).toEqual([true]);
+  // A newer message arriving takes its room back from older ones.
+  const arrived = join("arrived", 0, 90);
+  waiting.reorder(1);
+  older.reorder(2);
+  expect(grants.get("arrived")).toEqual([true]);
+  expect(grants.get("waiting")).toEqual([true, false]);
+  expect(grants.get("older")).toEqual([true, false]);
+  // A size not yet known waits without blocking anyone.
+  const pending = join("pending", 0);
+  expect(grants.get("pending")).toBeUndefined();
+  expect(grants.get("arrived")).toEqual([true]);
+  for (const entry of [arrived, waiting, older, pending]) entry.release();
+});
+
+test("the failure count resets only once a worker finished a message: workers that start and then error trip the breaker", async () => {
+  const { ports, spawn, clock } = fakes();
+  const renderer = new MarkdownRenderer(spawn, clock, OPTIONS);
+  for (let round = 0; round < 4; round++) {
+    const done = renderer.render(`m${round}`, `text ${round}`);
+    if (ports[round]) { ports[round]!.answer({ ready: true }); ports[round]!.onmessageerror?.(new Error("bad message")); }
+    expect(await done).toEqual({ plain: true });
+  }
+  expect(ports).toHaveLength(2);
+});
+
+test("a cache hit is the exact text, never another of the same length and hash", async () => {
+  const { ports, spawn, clock } = fakes();
+  const renderer = new MarkdownRenderer(spawn, clock, OPTIONS);
+  const done = renderer.render("m1", "abc");
+  ports[0]!.answer({ ready: true });
+  ports[0]!.answer({ id: 1, nodes: tree("abc") });
+  await done;
+  expect(renderer.cached("m1", "abc")).toEqual(rendered("abc"));
+  // Forced: the same key for another text.
+  const kept = (renderer as unknown as { cache: Map<string, { text: string }> }).cache;
+  kept.get(markdownKey("m1", "abc")!)!.text = "abd";
+  expect(renderer.cached("m1", "abc")).toBeUndefined();
 });
 
 // The real worker (markdown-worker.ts), as the page runs it.
