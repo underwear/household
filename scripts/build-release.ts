@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { buildWebBundle, writeWebBundle } from "../src/infra/web-bundle";
 import pkg from "../package.json" with { type: "json" };
 import { MICROSANDBOX_VERSION } from "../src/infra/microsandbox-runtime";
+import { RELEASE_BUILD_ENV, RELEASE_BUILD_FLAGS } from "./release-build-flags";
 
 const TARGETS: Record<string, { bun: string; codex: string; msb: string; msbSha256: string }> = {
   "darwin-arm64": { bun: "bun-darwin-arm64", codex: "aarch64-apple-darwin", msb: "darwin-aarch64", msbSha256: "5eb53ca1d6beb36caa64d19602284b9ce37872eff340a8db0542ab91b5808c96" },
@@ -31,13 +32,13 @@ const out = join(dist, name);
 rmSync(out, { recursive: true, force: true });
 mkdirSync(join(out, "bin"), { recursive: true });
 
-const run = (command: string[], cwd = root) => {
-  const result = Bun.spawnSync(command, { cwd, stdout: "inherit", stderr: "inherit" });
+const run = (command: string[], cwd = root, env: Record<string, string | undefined> = process.env) => {
+  const result = Bun.spawnSync(command, { cwd, env, stdout: "inherit", stderr: "inherit" });
   if (result.exitCode !== 0) throw new Error(`${command[0]} failed (${result.exitCode})`);
 };
 
 console.log(`house for ${platform}`);
-run(["bun", "build", "--compile", `--target=${target.bun}`, "--minify", "--define", `HOUSEHOLD_BUNDLED_GOOGLE_SECRET=${JSON.stringify(process.env.HOUSEHOLD_GOOGLE_CLIENT_SECRET ?? "")}`, "src/cli/main.ts", "--outfile", join(out, "bin", "house")]);
+run(["bun", "build", "--compile", `--target=${target.bun}`, ...RELEASE_BUILD_FLAGS, "--define", `HOUSEHOLD_BUNDLED_GOOGLE_SECRET=${JSON.stringify(process.env.HOUSEHOLD_GOOGLE_CLIENT_SECRET ?? "")}`, "src/cli/main.ts", "--outfile", join(out, "bin", "house")], root, { ...process.env, ...RELEASE_BUILD_ENV });
 
 console.log("codex");
 const codexVersion = pkg.dependencies["@openai/codex"];
