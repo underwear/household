@@ -22,7 +22,8 @@ import { http, httpEndpoint } from "../../src/channel-adapters/http";
 import { slack, slackPrivate } from "../../src/channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../../src/channel-adapters/telegram";
 import { WebAuth } from "../../src/app/web-auth";
-import { webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
+import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
+import { houseInboxSchema } from "../../src/core/house-inboxes";
 import type { HouseView, KeysView, KeyView, WriteView } from "../../src/app/web-views";
 import { ConfigStore } from "../../src/infra/config-store";
 import { HouseholdError } from "../../src/core/errors";
@@ -1545,4 +1546,15 @@ test("an HTTP endpoint's owner is explicit and goes with it: asked for when it i
   expect(await owners()).toEqual([]);
   // `owner` is an endpoint's only.
   expect(((await (await call("POST", "/api/houses/work/channels", { kind: "telegram-private", chat: "5", token: "1:x", owner: true })).json()) as { error: string }).error).toContain("owner is only for an HTTP endpoint");
+});
+
+test("a refusal names the schema's fields in the owner's words, and a key someone gave (a header's name) as they wrote it", () => {
+  const parsed = houseInboxSchema.safeParse({ name: "feed", title: "Feed", channel: "100", source: { kind: "http", url: "https://example.org/events", headers: { pet: 5, constructor: 6 } } });
+  expect(parsed.success).toBe(false);
+  const said = fieldErrors(parsed.error!, houseInboxSchema);
+  expect(said).toContain("→ at bots");
+  expect(said).toContain("→ at source.headers.pet");
+  expect(said).toContain("→ at source.headers.constructor");
+  expect(said).not.toContain("[undefined]");
+  expect(said).not.toMatch(/\bpets\b|headers\.bot\b/);
 });

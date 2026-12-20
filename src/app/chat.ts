@@ -138,12 +138,18 @@ export interface OwnerCard<S> {
   text: string;
   format?: "plain" | "html";
   start: S;
-  view(state: S): { choices: Choices; note?: string; text?: string } | { outcome: string; text?: string };
+  /** Its look in `state`: choices to press, or its answer (`interim`: one it still works on, as «Sending…»). */
+  view(state: S): { choices: Choices; note?: string; text?: string } | { outcome: string; text?: string; interim?: boolean };
   press(state: S, index: number): S;
   /** Optional asynchronous action after an owner press (e.g. opening an approved preview). */
   act?(state: S, index: number): Promise<S>;
   /** Whole-card replacement when cancelled or timed out. */
   cancelledText?(): string;
+  /**
+   * Its end is written by `endCard`, however it ends (an approval's result): a cancel, a time-out or a final answer
+   * leaves the card to that, so it is edited once, straight to how it ended; only an interim answer shows at once.
+   */
+  endedElsewhere?: boolean;
   /** The card is up: its handle, to rewrite it later (`rewrite`), after it is answered. */
   posted?(notice: PostedNotice): void;
 }
@@ -238,6 +244,8 @@ export class Chat {
   private cardNumber = 0;
   /** Each owner card's edits, in the order asked (`editCard`). */
   private readonly cardEdits = new Map<PostRef, Promise<void>>();
+  /** Cards whose end `endCard` has written (or is writing): a card posted after its request ended is not ended twice. */
+  private readonly endedCards = new Set<PostRef>();
   /** Each pet's turn as it goes, in one status post (the live message). */
   private readonly live: Live;
 
@@ -448,13 +456,14 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     let split = false;
     let settled = false;
     let pressing = false;
-    const finish = (outcome?: string, replacement?: string) => {
+    const finish = (outcome?: string, replacement?: string, interim = false) => {
       if (settled) return;
       settled = true;
       this.ownerChoices.get(channel)?.delete(abort);
       if (this.ownerChoices.get(channel)?.size === 0) this.ownerChoices.delete(channel);
       signal.removeEventListener("abort", abort);
       resolve(outcome === undefined ? undefined : state);
+      if (ref && card.endedElsewhere && !interim) return; // `endCard` writes its end: one edit, never a passing one before
       if (ref) {
         // A card replaced by its answer ends with it; one that cannot hold it (split over several posts) gets it in a
         // short notice of its own, its buttons gone: the answer is never lost.
@@ -484,7 +493,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       // Cancellation or a reload may win while Telegram is posting the card.
       if (settled || !this.channels.accepts(house, spot.key, channel)) {
         finish();
-        void this.resolve(house, channel, ref, "Request closed");
+        if (!card.endedElsewhere) void this.resolve(house, channel, ref, "Request closed");
+        // One whose end is written elsewhere still ends, buttons gone, unless that end already came (`posted` above).
+        else if (!this.endedCards.has(posted)) {
+          const text = card.cancelledText?.();
+          void this.editCard(posted, () => (text === undefined || split ? this.resolve(house, channel, posted, "Request closed") : channel.setChoices(posted, [], undefined, { text, format: card.format }).catch(() => this.resolve(house, channel, posted, "Request closed"))));
+        }
         return;
       }
       this.follow(posted, {
@@ -500,7 +514,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
             state = changed;
           } finally { pressing = false; }
           const next = card.view(state);
-          if ("outcome" in next) return finish(next.outcome, next.text);
+          if ("outcome" in next) return finish(next.outcome, next.text, next.interim);
           shown = next;
           await channel.setChoices(posted, next.choices, next.note, next.text === undefined ? undefined : { text: next.text, format: card.format }).catch((error) => {
             // The buttons shown stay the ones that answer.
@@ -843,6 +857,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const card = this.ownerCards.get(notice.ref);
     const channel = card?.channel ?? this.channels.spotAt(house, notice.place)?.channel;
     if (!channel) return;
+    keep(this.endedCards, notice.ref, () => this.endedCards.add(notice.ref));
     await this.editCard(notice.ref, async () => {
       // A card posted in pieces: its result in a notice of its own, never its whole text in its last piece.
       if (card?.split) return this.cardLine(house, channel, card.place, notice.ref, line, card.headline, card.start);

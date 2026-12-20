@@ -56,6 +56,8 @@ Its **Setup** script runs once per new VM, **On start** on every boot; failures 
 
 **Restart** gives a fresh session; **Disable** stops the VM and keeps everything; **Remove** deletes the bot.
 
+A feature you toggle while a bot works restarts it between its turns. A new model, permission mode or key restarts it at once, with notice: the restart starts immediately, and the notice to save its work comes when its current turn ends, waited for up to 3 minutes, so a tool call that runs longer is restarted without it.
+
 ### Removing, disabling, taking out by hand
 
 - **Disable** (or turning off a harness, a plugin or a channel) never deletes anything: the bot comes back as it was.

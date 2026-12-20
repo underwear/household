@@ -22,7 +22,7 @@ export function mailApprovalCard(send: MailSendView, now = Date.now(), posted?: 
   const card = cardOf(send, now);
   return {
     text: card.text, format: "html", start: "pending",
-    view: state => state === "pending" ? { choices: [[card.approve], [card.deny]], text: card.text } : { outcome: state === "approved" ? card.working : card.outcome("denied"), text: card.body },
+    view: state => state === "pending" ? { choices: [[card.approve], [card.deny]], text: card.text } : (state === "approved" ? { outcome: card.working, text: card.body, interim: true } : { outcome: card.outcome("denied"), text: card.body }),
     press: (state, index) => state !== "pending" ? state : index === 0 ? "approved" : index === 1 ? "denied" : state,
     cancelledText: () => `${card.body}\n\n${html(card.outcome("closed"))}`,
     ...(posted ? { posted } : {}),

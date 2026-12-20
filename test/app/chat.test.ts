@@ -16,6 +16,9 @@ import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir, waitFor } from "../helpers";
 import { FakeChannel, OWNER, ref, text } from "./fake-channel";
+import { approvalCards } from "../../src/app/approval-cards";
+import { ConnectorWrites } from "../../src/app/connector-writes";
+import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
 
 /** work's private chat with its bot: both pets in it, sibling gets General. */
 const DM: ChannelConfig = { kind: "telegram-private", token: "telegram-work", chat: "1", pets: ["sibling", "chair"], default: "sibling" };
@@ -2377,5 +2380,82 @@ test("Household's notice about a message goes to a one-way channel with that mes
   chat.onDelivery({ kind: "failed", house: "work", pet: "sibling", messages: [failed], why: "interrupted" });
   await waitFor(() => endpoint.calls.some((call) => call.startsWith("notice")));
   expect(endpoint.noticesAbout).toEqual([[ref("lights")]]);
+  await chat.stop();
+});
+
+test("an approval card is edited once, straight to how it ended: denied, «Not sent» once; expired, «Expired» without a passing «the request closed»", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  let now = Date.parse("2026-12-20T08:41:00Z");
+  const posted: PostedNotice[] = [];
+  const cards = approvalCards({ ownerCard: (house, pet, card, signal) => chat.ownerCard(house, pet, { ...card, posted: (notice) => { posted.push(notice); card.posted?.(notice); } }, signal), endCard: (...args) => chat.endCard(...args) }, () => "UTC", () => now);
+  const writes = new ConnectorWrites(new SqliteStore(":memory:"), cards.connector, () => now);
+  const input = { caller: { house: "work", pet: "sibling" }, provider: "whatsapp" as const, connection: "c1", account: "Igor", operation: "messages.send", params: { to: "+34600111222", text: "On my way" }, preview: (reviewed: unknown) => whatsappApprovalPreview("messages.send", reviewed), validate: () => {}, execute: async () => ({ sent: true }) };
+  // Denied: one edit, its result.
+  const denied = writes.run({ ...input, clientRequestId: "denied", signal: new AbortController().signal });
+  await waitFor(() => posted.length === 1);
+  await channel.press(posted[0]!.ref, 1, "Don't send", { place: SIBLING });
+  await expect(denied).rejects.toThrow();
+  await waitFor(() => channel.replaced.length > 0);
+  await chat.endCard("work", posted[0]!, "", "").catch(() => {}); // the edits so far are all in
+  expect(channel.replaced.filter((edit) => edit.ref === posted[0]!.ref).map((edit) => edit.text.split("\n").at(-1))).toEqual(["Not sent", ""]);
+  // Expired unanswered (its time over when it is cancelled): one edit, «Expired».
+  const cancel = new AbortController();
+  const expired = writes.run({ ...input, clientRequestId: "expired", signal: cancel.signal });
+  await waitFor(() => posted.length === 2);
+  now += 600_000;
+  cancel.abort();
+  await expired.catch(() => {});
+  await waitFor(() => channel.replaced.some((edit) => edit.ref === posted[1]!.ref));
+  await chat.endCard("work", posted[1]!, "", "").catch(() => {});
+  expect(channel.replaced.filter((edit) => edit.ref === posted[1]!.ref).map((edit) => edit.text.split("\n").at(-1))).toEqual(["Expired: not sent", ""]);
+  await chat.stop();
+});
+
+test("an approval cancelled while its card is still being posted still ends that card, and keeps no handle of it", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const now = Date.parse("2026-12-20T08:41:00Z");
+  const cards = approvalCards(chat, () => "UTC", () => now);
+  const writes = new ConnectorWrites(new SqliteStore(":memory:"), cards.connector, () => now);
+  const input = { caller: { house: "work", pet: "sibling" }, provider: "whatsapp" as const, connection: "c1", account: "Igor", operation: "messages.send", params: { to: "+34600111222", text: "On my way" }, preview: (reviewed: unknown) => whatsappApprovalPreview("messages.send", reviewed), validate: () => {}, execute: async () => ({ sent: true }) };
+  for (const when of ["before", "after"] as const) {
+    const { promise: slow, resolve: post } = Promise.withResolvers<void>();
+    channel.noticeGate = slow;
+    const cancel = new AbortController();
+    const run = writes.run({ ...input, clientRequestId: `slow-${when}`, signal: cancel.signal });
+    await waitFor(() => channel.noticing);
+    cancel.abort(); // the bot gives up while the card is being posted
+    if (when === "before") await run.catch(() => {}); // its end (settled) comes before the card is up
+    post();
+    if (when === "after") await run.catch(() => {});
+    await waitFor(() => channel.replaced.length > 0 && cards.open() === 0);
+    const ref = channel.replaced.at(-1)!.ref;
+    await chat.endCard("work", { place: "", ref }, "", "").catch(() => {}); // every edit asked so far is in
+    // Its buttons replaced by how it ended (a replacement has none), and its handle not kept.
+    const edits = channel.replaced.filter((edit) => edit.ref === ref && edit.text);
+    expect([when, edits.at(-1)?.text.split("\n").at(-1), cards.open()]).toEqual([when, "Not sent: the request closed", 0]);
+    channel.replaced.length = 0;
+  }
+  await chat.stop();
+});
+
+test("a card whose end is written elsewhere, cancelled while it is being posted, still ends: its cancelled text, its buttons gone", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const { promise: slow, resolve: post } = Promise.withResolvers<void>();
+  channel.noticeGate = slow;
+  const cancel = new AbortController();
+  const card: OwnerCard<number> = { text: "<b>Send it?</b>", format: "html", start: -1, view: () => ({ choices: [["Send"]] }), press: (_, index) => index, cancelledText: () => "<b>Send it?</b>\n\nNot sent: the request closed", endedElsewhere: true };
+  const answer = chat.ownerCard("work", "sibling", card, cancel.signal);
+  await waitFor(() => channel.noticing);
+  cancel.abort();
+  expect(await answer).toBeUndefined();
+  post();
+  await waitFor(() => channel.replaced.length > 0);
+  expect(channel.replaced.map((edit) => edit.text)).toEqual(["<b>Send it?</b>\n\nNot sent: the request closed"]);
   await chat.stop();
 });

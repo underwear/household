@@ -73,6 +73,9 @@ const errorCases: [string[], string][] = [
   [["bot", "frobnicate", "work", "owl"], "unknown command or missing arguments: house bot …\nsee `house bot --help`\n"],
   [["key", "add", "k"], "unknown command or missing arguments: house key add …\nsee `house key --help`\n"],
   [["key", "set", "k", "--allow-overage", "maybe"], "--allow-overage on|off\nsee `house key --help`\n"],
+  // A budget's memory is checked in the GiB it is given in, before the daemon is asked.
+  [["workspace", "budget", "work", "--memory", "0.1"], "--memory is at least 0.5 GiB, in 0.125 steps\nsee `house workspace --help`\n"],
+  [["workspace", "budget", "work", "--memory", "1.3"], "--memory is at least 0.5 GiB, in 0.125 steps\nsee `house workspace --help`\n"],
   [["secret", "ls"], "`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token `house channel add --token`\nsee `house secret --help`\n"],
   [["owner", "rm", "work", "telegram", "1", "--note", "x"], "--note is for `owner add`\nsee `house owner --help`\n"],
   [["logs", "-n", "many"], "-n takes a number of lines\nsee `house logs --help`\n"],

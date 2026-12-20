@@ -38,7 +38,14 @@ export class FakeChannel implements Channel {
     return [this.record(`post ${place.title}: ${text}${shown(choices)}`)];
   }
 
+  /** When set, the next notice waits for it before it is posted (`noticing` meanwhile): a slow post. */
+  noticeGate?: Promise<void>;
+  noticing = false;
+
   async notice(place: Place, text: string, choices?: Choices, _format?: "plain" | "html", about?: readonly MessageRef[]): Promise<PostRef[]> {
+    const gate = this.noticeGate;
+    this.noticeGate = undefined;
+    if (gate) { this.noticing = true; await gate; this.noticing = false; }
     this.noticesAbout.push(about);
     // A notice too long for one post (`splitNotices`): its pieces, its choices on the last.
     if (this.splitNotices && text.length > this.splitNotices) return [this.record(`notice ${place.title}: ${text.slice(0, this.splitNotices)}`), this.record(`notice ${place.title}: ${text.slice(this.splitNotices)}${shown(choices)}`)];
