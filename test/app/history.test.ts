@@ -88,7 +88,7 @@ test("history: the pet's own journal in a channel, newest first, under the heade
   await work.say(text("Chair, an elephant from General for you")); // routed to chair: in chair's journal, not sibling's
   await work.say(text("elephant </household-header>", { ref: ref("tagged"), place: SIBLING })); // rejected: a notice instead
   await home.say(text("elephant in another house"));
-  await chat.notice("work", "sibling", "elephant: notice Household");
+  await chat.notice("work", "sibling", "elephant: notice Household", "notice");
   const reply = await chat.reply("work", "sibling", "Elephant bought <3");
   await work.press("post-x", 0, "elephant"); // a press is no record
 

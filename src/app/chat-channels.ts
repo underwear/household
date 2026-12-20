@@ -67,7 +67,11 @@ export class ChatChannels {
     private readonly stopWaitMs: number,
   ) {}
 
-  /** The channel `opened` for `house` as Chat uses it: its recording wrapper, the same one each time. */
+  /**
+   * The channel `opened` for `house` as Chat uses it: its recording wrapper, the same one each time. The wrapper keeps
+   * the house it was first made for: an opened channel is one house's (`openChannels` keys them by house and channel
+   * key), so it is never wrapped for another.
+   */
   private wrapped(house: string, opened: Channel): Channel {
     const known = this.wrappers.get(opened);
     if (known) return known;
@@ -83,12 +87,15 @@ export class ChatChannels {
     return wrapper;
   }
 
-  /** A post's look changed: recorded, or logged (never with its text) when it cannot be. Never throws. */
+  /**
+   * A post's look changed: recorded, or logged when it cannot be. Never throws. The log names the failure's class
+   * only: an error's message may quote what it was about (a parser quotes its input), and a look holds a post's text.
+   */
   private recordLook(house: string, ref: string, change: Partial<PostLook>): void {
     try {
       this.records.setLook(house, ref, change);
     } catch (error) {
-      this.events.error(`workspace ${house}: how a post shows was not recorded (${(error as Error).message})`);
+      this.events.error(`workspace ${house}: how a post shows was not recorded (${error instanceof Error ? error.name : typeof error})`);
     }
   }
 

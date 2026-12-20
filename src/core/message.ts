@@ -22,13 +22,19 @@ export type ChatSender = { kind: "person"; ref: SenderRef; name: string } | { ki
  * event, a notice that quotes a person's text), never to be shown as Household's own words.
  */
 export type HouseholdKind = "notice" | "card" | "peer" | "inbox" | "relay";
+/** The kinds a plain notice can be: Household's words, a bot's message passed on, or a notice that quotes outside text. */
+export type NoticeKind = Extract<HouseholdKind, "notice" | "peer" | "relay">;
 
 /**
  * How a post shows now, as Household last made it show through its channel (the recording wrapper,
- * `app/recorded-channel.ts`); a record without one shows as posted. `kind`: Household's records only, set when
- * recorded. `format`: of Household's own text (absent: plain). `choices`: the buttons under it now; `note`: the
- * line under its text that asks them; `text`: its whole text now, when Household replaced it; `link`: the one
- * button that opens an address; `outcome`: what its choices gave way to; `reaction`: Household's one reaction on it.
+ * `app/recorded-channel.ts`); a record without one shows as posted. It is Household's intent, what it asked the
+ * channel for: a channel may show less (Telegram drops a note or an outcome on a post whose text it no longer knows),
+ * and Household's 👀 of `delivered` is not in it. `kind`: Household's records only, set when recorded. `format`: of
+ * Household's own text (absent: plain). `choices`: the buttons under it now; `note`: the line under its text that asks
+ * them; `text`: its whole text now, when Household replaced it; `link`: the one button that opens an address;
+ * `outcome`: what its choices gave way to; `reaction`: Household's one reaction on it. `unrouted`: kept for the
+ * transcript only (a card's result in a notice of its own, recorded since W1): a reply or reaction to it is routed as
+ * if Household kept no record of it, as before.
  */
 export interface PostLook {
   kind?: HouseholdKind;
@@ -39,6 +45,7 @@ export interface PostLook {
   link?: LinkButton;
   outcome?: string;
   reaction?: string;
+  unrouted?: true;
 }
 
 /**

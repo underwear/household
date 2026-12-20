@@ -5,7 +5,7 @@ export interface HomeName { house: string; name: string }
 
 /** What the conservative rule (D-38) reads of a name now: the config, the records and a VM inventory read just before. */
 export interface HomeFacts {
-  incarnations: Pick<IncarnationStore, "owner" | "held" | "ensure" | "claim" | "recordDormant">;
+  incarnations: Pick<IncarnationStore, "owner" | "held" | "ensure" | "claim" | "recordDormant" | "hasRetired">;
   /** Whether the name is a bot of the config. */
   configuredBot: (house: string, name: string) => boolean;
   /** Whether a running sideworker's record has the name (its incarnation is made by state migration 13 or its spawn). */
@@ -41,8 +41,9 @@ export async function ownLegacyHomes(homes: readonly HomeName[], facts: HomeFact
       if (held?.role === "sideworker") { incarnations.claim(house, name, held.id); continue; }
     } else if (facts.configuredBot(house, name)) {
       if (!facts.sideworkerHistory(house, name)) {
-        // The bot from before incarnations whose home it is: its chat history all its own.
-        const own = held?.role === "bot" ? held : incarnations.ensure(house, name, "bot", undefined, "all");
+        // The bot from before incarnations whose home it is: its chat history all its own, unless the name had a life
+        // before (then only from now: never a predecessor's).
+        const own = held?.role === "bot" ? held : incarnations.ensure(house, name, "bot", undefined, incarnations.hasRetired(house, name) ? "now" : "all");
         if (own) { incarnations.claim(house, name, own.id); continue; }
       }
     } else if (facts.vm(house, name)?.bot) {

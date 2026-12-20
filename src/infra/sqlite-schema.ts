@@ -469,8 +469,13 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   `ALTER TABLE chat_messages ADD COLUMN look TEXT;
   CREATE INDEX chat_messages_by_pet ON chat_messages (house, pet, channel_id, id);`,
   // Where each incarnation's chat history starts (W1): the newest chat record's key when it was made, so a name used
-  // again never reads its predecessor's; 0 (no cut) for every one made before, and for those the backfill makes.
-  `ALTER TABLE incarnations ADD COLUMN history_floor INTEGER NOT NULL DEFAULT 0;`,
+  // again never reads its predecessor's. Keys are never reused (no chat record is ever deleted; a test guards it), so
+  // a floor never hides a later record. One made before: a name's first life 0 (no cut; the backfill's too); a later
+  // life of a name (one retired before it) starts after the records made by its own start, by their times.
+  `ALTER TABLE incarnations ADD COLUMN history_floor INTEGER NOT NULL DEFAULT 0;
+  UPDATE incarnations SET history_floor = COALESCE((SELECT MAX(id) FROM chat_messages WHERE created <= incarnations.created), 0)
+    WHERE EXISTS (SELECT 1 FROM incarnations earlier WHERE earlier.house = incarnations.house AND earlier.name = incarnations.name
+      AND earlier.retired IS NOT NULL AND earlier.created < incarnations.created);`,
 ];
 
 /** The schema version this code migrates databases to; a database with a newer one is not opened. */

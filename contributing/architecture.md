@@ -379,7 +379,11 @@ call succeeded, on the channel's own promise, and a recording that fails is logg
 nothing the messenger did or Chat believes. The first look of a new post (its format and buttons) waits in a bounded
 map until `Chat.posted` writes the record. Household's own records also say what kind they are (`HouseholdKind`):
 `notice` and `card` are Household's words; `peer` (a bot's message to another bot), `inbox` (an inbox's event) and
-`relay` (a notice that quotes a person's text) are content it passed on and are never to be shown as its own.
+`relay` (a notice that quotes outside text: a person's words, a VM's output, a harness's message) are content it
+passed on and are never to be shown as its own; `Chat.notice` takes the kind from its caller. A post is recorded for
+the incarnation its bot had when the post started: one replaced meanwhile gets none of it (no journal, pet `''`). A
+card's result in a notice of its own is in the transcript only (`look.unrouted`): replies and reactions to it are
+routed as if it had no record.
 
 Around a turn: `Live` (`app/live.ts`) keeps one status message per turn with a Stop button; `Dialogs`
 (`app/dialogs.ts`) turns harness questions, plan approvals and permission requests into owner cards. Their timers

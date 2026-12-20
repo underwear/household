@@ -8,6 +8,7 @@ export type IncarnationRole = "bot" | "sideworker";
  * One life of an agent under a name: what binds what it owns (a home, a sideworker, a pending change) to it, not to the
  * name. `historyFloor`: where its chat history starts, the key (`chat_messages.id`) of the newest chat record when it
  * was made; only records after it are its own. 0: all of them (one from before incarnations, or the backfill's).
+ * Sound because chat record keys are never reused: no chat record is ever deleted (test/infra/sqlite-store.test.ts).
  */
 export interface Incarnation { id: string; house: string; name: string; role: IncarnationRole; parent?: string; created: string; retired?: string; dormant?: true; historyFloor: number }
 

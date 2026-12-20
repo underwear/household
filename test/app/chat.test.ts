@@ -536,9 +536,9 @@ test("failed messages become notices; a notice that cannot be sent goes to the l
     'notice 🤖 Sibling: Household restarted while answering "one" and 1 more. No reply will come: write again.',
   ]);
   channel.failure = "chat not found";
-  await chat.notice("work", "sibling", "container restarted");
+  await chat.notice("work", "sibling", "container restarted", "notice");
   expect(lines.at(-1)).toContain("ERROR bot work/sibling: notice not sent (chat not found): container restarted");
-  await chat.notice("home", "cat", "no such house");
+  await chat.notice("home", "cat", "no such house", "notice");
   expect(lines.at(-1)).toContain("bot home/cat: notice (no chat): no such house");
   await chat.stop();
 });
@@ -742,7 +742,7 @@ test("every message of the chat gets Household's id: the person's in their heade
   await channel.say(text("hello", { place: CHAIR, external: { message: 5 } }));
   expect(calls[0]).toBe(`send work/chair hello: {"event":{"kind":"message","id":"m1"},${FROM},"channel":{"id":"c1","kind":"telegram-private","name":"Telegram Bot DM (threaded)","audience":"private","meta":{"message":5}}}\n\nhello`);
   expect(await chat.reply("work", "chair", "hello to you too")).toMatchObject({ id: "m2", channel: "c1" });
-  await chat.notice("work", "chair", "container restarted");
+  await chat.notice("work", "chair", "container restarted", "notice");
   expect(records.recordById("work", "c1", "m3")).toMatchObject({ ref: "post-2", place: CHAIR, pet: "chair", sender: { kind: "household" }, excerpt: "container restarted" });
   await channel.say(text("hello", { place: CHAIR, external: { message: 5 } })); // replayed
   await channel.say(text("hello!", { ref: ref("hello.1"), edits: ref("hello"), place: CHAIR, external: {} }));
@@ -773,7 +773,7 @@ test("the person's reactions go to the pet whose conversation the message is, sa
   await channel.say(reaction("post-1", ["👍"], ["👎"]));
   await channel.say(text("in General"));
   await channel.say(reaction("in General", ["🔥"], [], "r2")); // the person's own message, in the inbox: sent to the first pet
-  await chat.notice("work", "chair", "container restarted");
+  await chat.notice("work", "chair", "container restarted", "notice");
   await channel.say(reaction(`post-${channel.calls.length}`, ["👀"], [], "r3"));
   await channel.say(reaction("telegram.unknown", ["custom emoji"], [], "r4"));
   const meta = '"channel":{"id":"c1","kind":"telegram-private","name":"Telegram Bot DM (threaded)","audience":"private","meta":{"user":1}}}';
@@ -794,7 +794,7 @@ test("a pet reacts only within its own journal, in a channel it is in: what it g
   await channel!.say(text("in General")); // m2: the inbox, sent to sibling (the default)
   const { id: mine } = await chat.reply("work", "sibling", "will do"); // m3
   const { id: chairs } = await chat.reply("work", "chair", "and I won't"); // m4
-  await chat.notice("work", "sibling", "container restarted"); // m5
+  await chat.notice("work", "sibling", "container restarted", "notice"); // m5
   await other!.say(text("someone else's")); // home's m1
   expect(await chat.react("work", "sibling", "c1", "m1", "👍")).toEqual({ id: "m1", reaction: "👍" });
   await chat.react("work", "sibling", "c1", "m2", "👌");
@@ -1172,7 +1172,7 @@ test("never another channel silently: a failed batch's notice for a channel the 
     kind: "refused",
     message: "Household could not put this to your human: you were last written to in channel c2, which you are no longer in: pass channel (yours: c1). Ask with the reply tool instead, naming one of your channels.",
   });
-  await chat.notice("work", "sibling", "container restarted");
+  await chat.notice("work", "sibling", "container restarted", "notice");
   expect(lines.at(-1)).toContain("notice dropped (you were last written to in channel c2");
   expect([...dm!.calls, ...family!.calls].filter((call) => call.includes("stuck") || call.includes(" asks") || call.includes("restarted"))).toEqual([]);
   await chat.stop();
@@ -1533,7 +1533,7 @@ for (const kind of ["reply", "notice", "owner card", "dialog card"] as const) {
     const controller = new AbortController();
     let pending: Promise<unknown> | undefined;
     if (kind === "reply") await chat.reply("work", "sibling", "Message");
-    if (kind === "notice") await chat.notice("work", "sibling", "Message");
+    if (kind === "notice") await chat.notice("work", "sibling", "Message", "notice");
     if (kind === "owner card") pending = chat.ownerCard("work", "sibling", oneStep("Message", [["Yes", "No"]]), controller.signal);
     if (kind === "dialog card") pending = chat.ask("work", "sibling", { kind: "permission", tool: "Bash", detail: "Message" }, controller.signal);
     await waitFor(() => channel.statuses.at(-1) === "drop status-1");
@@ -1560,7 +1560,7 @@ test("a failed reply or successful reply in another channel keeps current progre
   await waitFor(() => channel.statuses.length === 1);
   channel.failure = "offline";
   await expect(chat.reply("work", "sibling", "failed")).rejects.toThrow("offline");
-  await chat.notice("work", "sibling", "failed notice");
+  await chat.notice("work", "sibling", "failed notice", "notice");
   channel.failure = undefined;
   await chat.reply("work", "sibling", "elsewhere", undefined, "c2");
   await Bun.sleep(40);
@@ -1670,7 +1670,7 @@ test("sideworker permissions use the same owner-approved VM-scoped Household car
   expect(channel.calls.some(call => call.startsWith("resolve"))).toBe(false);
   await channel.press("post-1", 0, "Yes");
   expect(await asked).toEqual({ kind: "allow" });
-  await chat.notice("work", "chair", "Chair stopped.");
+  await chat.notice("work", "chair", "Chair stopped.", "notice");
   expect(channel.calls.at(-1)).toBe("notice 🤖 Chair: Chair stopped.");
   await chat.stop();
 });
@@ -2231,7 +2231,7 @@ test("a one-way channel gets the pet's words of a turn it started; its cards, qu
   const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
   const dm = byKey.get(`work/${KEY}`)!;
   endpoint.oneWay = true;
-  await chat.notice("work", "sibling", "Hello");
+  await chat.notice("work", "sibling", "Hello", "notice");
   expect(dm.calls).toEqual(["notice 🤖 Sibling: Hello"]);
   await endpoint.say(text("lights on", { place: ASKED }));
   const asked = message({ ref: ref("lights on"), text: "lights on" }, ASKED);
@@ -2244,7 +2244,7 @@ test("a one-way channel gets the pet's words of a turn it started; its cards, qu
   expect(() => chat.spawnPlace("work", "sibling", "pet:sibling@c1")).toThrow("one-way channel"); // the endpoint, named
   const answer = chat.ask("work", "sibling", color);
   await waitFor(() => dm.calls.some((call) => call.includes("Sibling asks")));
-  await chat.notice("work", "sibling", "Something to know");
+  await chat.notice("work", "sibling", "Something to know", "notice");
   expect(dm.calls.at(-1)).toBe("notice 🤖 Sibling: Something to know");
   // Words through the endpoint are a message, never the answer to the question waiting.
   await endpoint.say(text("Red", { place: ASKED }));
@@ -2256,7 +2256,7 @@ test("a one-way channel gets the pet's words of a turn it started; its cards, qu
   // After the turn, Household's notices still go where the pet was last written to in a channel that can answer.
   await endpoint.say(text("later", { place: ASKED }));
   chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [message({ ref: ref("later"), text: "later" }, ASKED)] });
-  await chat.notice("work", "sibling", "Done for today");
+  await chat.notice("work", "sibling", "Done for today", "notice");
   expect(dm.calls.at(-1)).toBe("notice 🤖 Sibling: Done for today");
   expect(endpoint.calls).toEqual(["seen lights on", "post 🤖 Sibling: On it.", "seen later"]);
   await chat.stop();
@@ -2332,7 +2332,7 @@ test("a one-way channel's waiting request is answered with its turn's closing wo
 
 test("Household's own notice or card during the turn is not the pet's answer: its closing words still are", async () => {
   const { chat, dm, turn } = await closingWordsSetup();
-  expect(await turn("t1", "Noted.", { during: () => chat.notice("work", "sibling", "Something to know") })).toEqual(["typing", "post 🤖 Sibling: Noted.", "typing ends"]);
+  expect(await turn("t1", "Noted.", { during: () => chat.notice("work", "sibling", "Something to know", "notice") })).toEqual(["typing", "post 🤖 Sibling: Noted.", "typing ends"]);
   expect(dm.calls).toContain("notice 🤖 Sibling: Something to know");
   const question = chat.ask("work", "sibling", color);
   expect(await turn("t2", "Asked you in the chat.", { during: () => waitFor(() => dm.calls.some((call) => call.includes("Sibling asks"))) })).toEqual(["typing", "post 🤖 Sibling: Asked you in the chat.", "typing ends"]);
@@ -2528,7 +2528,8 @@ test("the recording wrapper: a card's steps, note and end, a dialog's board, a l
 test("a recording that fails changes nothing the channel does or Chat believes: the card moves on, no rollback, no second outcome notice; logged without its text", async () => {
   const run = async (failing: boolean) => {
     const records = new SqliteStore(":memory:");
-    if (failing) records.setLook = () => { throw new Error("disk I/O error"); };
+    // Its message quotes what it was about, as a parser's may: the log names the failure's class only.
+    if (failing) records.setLook = () => { throw new TypeError("disk I/O error near \"Send it?\""); };
     const { chat, opened, lines } = setup({ records });
     await chat.setHouses([work()]);
     const channel = opened[0]!;
@@ -2552,8 +2553,7 @@ test("a recording that fails changes nothing the channel does or Chat believes: 
   expect(failed.calls.filter((call) => call.includes("→"))).toEqual([]); // no notice of its result beside it
   const logged = failed.lines.filter((line) => line.includes("how a post shows was not recorded"));
   expect(logged).toHaveLength(3);
-  expect(logged.join("\n")).toContain("disk I/O error");
-  expect(logged.join("\n")).not.toContain("Send");
+  expect(logged.map((line) => line.slice(line.indexOf("workspace")))).toEqual(Array(3).fill("workspace work: how a post shows was not recorded (TypeError)"));
   expect(kept.lines.some((line) => line.includes("not recorded"))).toBe(false);
 });
 
@@ -2596,8 +2596,8 @@ test("a card's result in a notice of its own (split card, an edit refused) is re
   await chat.endCard("work", notice!, "<b>Send it?</b>\n\nSent ✓ 09:41", "Sent ✓ 09:41");
   const results = channel.calls.flatMap((call, i) => call.startsWith("reply ") ? [records.recordByRef("work", `post-${i + 1}`)] : []);
   expect(results.map((record) => [record?.pet, record?.sender, record?.text, record?.look])).toEqual([
-    ["chair", { kind: "household" }, "→ Card 1 · Send it?: Sending…", { kind: "notice" }],
-    ["chair", { kind: "household" }, "→ Card 1 · Send it?: Sent ✓ 09:41", { kind: "notice" }],
+    ["chair", { kind: "household" }, "→ Card 1 · Send it?: Sending…", { kind: "notice", unrouted: true }],
+    ["chair", { kind: "household" }, "→ Card 1 · Send it?: Sent ✓ 09:41", { kind: "notice", unrouted: true }],
   ]);
   // The card's buttons went: recorded on its last piece.
   expect(records.recordByRef("work", notice!.ref)?.look).toEqual({ kind: "card", format: "html", choices: [] });
@@ -2613,7 +2613,7 @@ test("a card's result in a notice of its own (split card, an edit refused) is re
   await second;
   await waitFor(() => channel.calls.some((call) => call.endsWith(": → Send it?: Sending…")));
   const line = records.recordByRef("work", `post-${channel.calls.findIndex((call) => call.endsWith(": → Send it?: Sending…")) + 1}`);
-  expect([line?.pet, line?.look]).toEqual(["chair", { kind: "notice", format: "plain" }]);
+  expect([line?.pet, line?.look]).toEqual(["chair", { kind: "notice", format: "plain", unrouted: true }]);
   channel.editFailure = undefined;
   await chat.stop();
 });
@@ -2627,7 +2627,7 @@ test("each record of Household's says what kind it is, set by what posted it: no
     const record = records.recordByRef("work", `post-${i + 1}`);
     return record?.sender.kind === "household" ? [`${record.look?.kind}: ${record.text?.split("\n")[0]!.slice(0, 20)}`] : [];
   });
-  await chat.notice("work", "sibling", "Sibling started.");
+  await chat.notice("work", "sibling", "Sibling started.", "notice");
   await chat.secretNotice("work", "sibling", "<b>Secret qa</b> asked");
   await chat.peerMessage("work", "sibling", "chair", "hello chair");
   const inbox = { name: "alerts", title: "Alerts", enabled: true, initial: "new" as const, delivery: "announce" as const, intervalSeconds: 60, channel: DM.chat, pets: ["sibling"], quiet: [], source: { kind: "http" as const, url: "https://example.com", headers: {} } };
@@ -2653,6 +2653,13 @@ test("each record of Household's says what kind it is, set by what posted it: no
   Object.assign(channel, { forwardsInbox: true, forward: async () => { throw new Error("not enough rights"); }, answer: async () => [] });
   await channel.say(text("in General"));
   await waitFor(() => channel.calls.some((call) => call.includes('From General: "in General"')));
+  // A harness's own message; a live notice quoting a bot's words (a scout's secret request); a scout's notices
+  // (`Scouts` says which kind each is: test/app/scouts.test.ts).
+  chat.onDelivery({ kind: "notification", house: "work", pet: "sibling", text: "Claude needs your permission" });
+  await waitFor(() => channel.calls.some((call) => call.includes("Claude needs your permission")));
+  await chat.liveNotice("work", "sibling", "<b>A scout asks</b>\nWhy: its reason", "relay");
+  await chat.notice("work", "sibling", "💬 sibling → 🧭 helper #1\n\nthe reading", "peer");
+  await chat.notice("work", "sibling", "The scout could not be set up\n\nE: nope", "relay");
   await Bun.sleep(5);
   expect(kinds()).toEqual([
     "notice: Sibling started.",
@@ -2669,6 +2676,80 @@ test("each record of Household's says what kind it is, set by what posted it: no
     "card: <b>Send it?</b>",
     "notice: Could not delete tha",
     'relay: From General: "in Ge',
+    "relay: Claude needs your pe",
+    "relay: <b>A scout asks</b>",
+    "peer: 💬 sibling → 🧭 help",
+    "relay: The scout could not ",
   ]);
+  await chat.stop();
+});
+
+test("a reply or a reaction to a card's result in a notice of its own is routed as before W1 (two bots in a group): never to the card's bot through its record", async () => {
+  const GROUP: ChannelConfig = { kind: "telegram-plain-group", token: "telegram-work", chat: "-5560911573", pets: ["sibling", "chair"], default: "sibling" };
+  const { chat, opened, calls, records } = setup();
+  await chat.setHouses([work([GROUP])]);
+  const channel = opened[0]!;
+  channel.splitNotices = 40;
+  let notice: PostedNotice | undefined;
+  const pending = chat.ownerCard("work", "chair", {
+    text: "<b>Send it?</b>\n\n<blockquote>a long message</blockquote>", format: "html", start: -1,
+    view: (state) => (state < 0 ? { choices: [["Send"], ["Don't send"]] } : { outcome: "Sending…", text: "<b>Send it?</b>" }),
+    press: (_, index) => index, posted: (posted) => { notice = posted; },
+  }, new AbortController().signal);
+  await waitFor(() => notice !== undefined);
+  await Bun.sleep(0);
+  await channel.press(notice!.ref, 0, "Send");
+  await pending;
+  await waitFor(() => channel.calls.some((call) => call.endsWith("→ Card 1 · Send it?: Sending…")));
+  const result = `post-${channel.calls.findIndex((call) => call.endsWith("→ Card 1 · Send it?: Sending…")) + 1}`;
+  expect(records.recordByRef("work", result)?.pet).toBe("chair"); // in the transcript, as chair's
+  await channel.say(text("ok, thanks", { replyTo: ref(result) }));
+  await channel.say({ kind: "reaction", ref: ref("r1"), from: { ref: OWNER, name: "Oleg" }, external: {}, on: ref(result), added: ["👍"], removed: [] });
+  // Both to the group's default bot, as when Household kept no record of the result.
+  expect(calls.filter((call) => call.startsWith("send ")).map((call) => call.split(":")[0])).toEqual(["send work/sibling ok, thanks", "send work/sibling r1"]);
+  await chat.stop();
+});
+
+test("a post that went out while its bot was replaced is recorded for the life that sent it: in no journal, nobody's conversation; one not replaced, as always", async () => {
+  const { chat, opened, records } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const { incarnations } = records;
+  const first = incarnations.ensure("work", "sibling", "bot")!;
+  /** The next post of the channel waits until `open` is called. */
+  const gated = () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const post = channel.post.bind(channel);
+    Object.assign(channel, { post: async (...args: Parameters<FakeChannel["post"]>) => { await gate; Object.assign(channel, { post }); return post(...args); } });
+    channel.noticeGate = gate;
+    return open;
+  };
+  // Not replaced meanwhile: the reply is sibling's, in its journal.
+  let open = gated();
+  const kept = chat.reply("work", "sibling", "kept words");
+  await Bun.sleep(5);
+  open();
+  const reply = await kept;
+  expect(records.inJournal("work", "sibling", reply.channel, reply.id)).toBe(true);
+  expect(records.recordById("work", reply.channel, reply.id)?.pet).toBe("sibling");
+  // Replaced while its reply and a notice for it were on their way: the new sibling gets neither.
+  open = gated();
+  const late = chat.reply("work", "sibling", "the old bot's words");
+  const notice = chat.notice("work", "sibling", "Sibling stopped.", "notice");
+  await waitFor(() => channel.noticing);
+  incarnations.retire(first.id);
+  const second = incarnations.ensure("work", "sibling", "bot")!;
+  open();
+  const stale = await late;
+  await notice;
+  const staleReply = records.recordById("work", stale.channel, stale.id)!;
+  expect([staleReply.pet, staleReply.sender, records.inJournal("work", "sibling", stale.channel, stale.id)]).toEqual(["", { kind: "pet", name: "sibling" }, false]);
+  const staleNotice = records.recordByRef("work", `post-${channel.calls.findIndex((call) => call.endsWith("Sibling stopped.")) + 1}`)!;
+  expect([staleNotice.pet, staleNotice.look?.kind]).toEqual(["", "notice"]);
+  // The new life's own posts are its own.
+  const fresh = await chat.reply("work", "sibling", "new words");
+  expect(records.inJournal("work", "sibling", fresh.channel, fresh.id)).toBe(true);
+  expect(incarnations.current("work", "sibling")?.id).toBe(second.id);
   await chat.stop();
 });

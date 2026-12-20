@@ -453,19 +453,60 @@ test("an incarnation's chat history starts after the newest chat record when it 
   store.close();
 });
 
-test("a v23 database upgrades (W1): every incarnation it has starts its chat history at 0, whenever it was made", () => {
+test("a v23 database upgrades (W1): a name's first life starts its chat history at 0; a later one (a life retired before it) after the records made by its start", () => {
   const path = join(tempDir(), "household.db");
   const store = new SqliteStore(path);
-  store.remember("work", { refs: ["t.1.1"], place: DM_SIBLING, pet: "sibling", journals: ["sibling"], sender: oleg, text: "hi", excerpt: "hi" });
-  const ids = [store.incarnations.ensure("work", "sibling", "bot")!.id, store.incarnations.recordRetired("work", "sw-old", "sideworker").id];
+  const said = (ref: string) => store.remember("work", { refs: [ref], place: DM_SIBLING, pet: "sibling", journals: ["sibling"], sender: oleg, text: ref, excerpt: ref });
+  const first = store.incarnations.ensure("work", "sibling", "bot")!;
+  const chair = store.incarnations.ensure("work", "chair", "bot")!;
+  said("t.1.1");
+  store.incarnations.retire(first.id);
+  said("t.1.2");
+  const second = store.incarnations.ensure("work", "sibling", "bot")!;
+  said("t.1.3");
+  const worker = store.incarnations.recordRetired("work", "sw-one", "sideworker");
+  const again = store.incarnations.ensure("work", "sw-one", "sideworker", second.id)!;
   store.close();
+  // As v23 had them: no floors; times as they were (one each, in order: a millisecond is too fine to rely on).
   const v23 = new Database(path);
   v23.run("ALTER TABLE incarnations DROP COLUMN history_floor");
   v23.run("PRAGMA user_version = 23");
+  const at = (day: number) => `2026-01-${String(day).padStart(2, "0")}T00:00:00.000Z`;
+  for (const [id, day] of [[first.id, 1], [chair.id, 1], [second.id, 4], [worker.id, 5], [again.id, 7]] as const) v23.run("UPDATE incarnations SET created = ? WHERE id = ?", [at(day), id]);
+  for (const [ref, day] of [["t.1.1", 2], ["t.1.2", 3], ["t.1.3", 6]] as const) v23.run("UPDATE chat_messages SET created = ? WHERE id = (SELECT record FROM chat_refs WHERE ref = ?)", [at(day), ref]);
+  const key = (ref: string) => v23.query<{ record: number }, [string]>("SELECT record FROM chat_refs WHERE ref = ?").get(ref)!.record;
+  const keys = { before: key("t.1.2"), after: key("t.1.3") };
   v23.close();
-  const again = new SqliteStore(path);
-  expect(ids.map((id) => again.incarnations.byId(id)?.historyFloor)).toEqual([0, 0]);
-  expect(again.incarnations.current("work", "sibling")).toMatchObject({ id: ids[0], historyFloor: 0 });
-  expect(again.incarnations.hasRetired("work", "sw-old")).toBe(true);
-  again.close();
+  const upgraded = new SqliteStore(path);
+  const floor = (id: string) => upgraded.incarnations.byId(id)?.historyFloor;
+  // First lives: no cut. Later lives: after the newest record made by their start (sibling: t.1.2; sw-one: t.1.3).
+  expect([floor(first.id), floor(chair.id), floor(worker.id)]).toEqual([0, 0, 0]);
+  expect([floor(second.id), floor(again.id)]).toEqual([keys.before, keys.after]);
+  expect(upgraded.incarnations.current("work", "sibling")?.historyFloor).toBe(keys.before);
+  upgraded.close();
+});
+
+test("a look the column cannot give back (not JSON, not an object) is no look: the record still reads, and the next change starts afresh", () => {
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path);
+  store.remember("work", { refs: ["t.1.1"], place: DM_SIBLING, pet: "sibling", journals: [], sender: { kind: "household" }, text: "Send it?", excerpt: "Send it?", look: { kind: "card" } });
+  store.remember("work", { refs: ["t.1.2"], place: DM_SIBLING, pet: "sibling", journals: [], sender: { kind: "household" }, text: "Sent", excerpt: "Sent", look: { kind: "notice" } });
+  const raw = new Database(path);
+  raw.run(`UPDATE chat_messages SET look = '{"kind": "card", "text": "Send it?' WHERE id = (SELECT record FROM chat_refs WHERE ref = 't.1.1')`);
+  raw.run("UPDATE chat_messages SET look = '[1, 2]' WHERE id = (SELECT record FROM chat_refs WHERE ref = 't.1.2')");
+  raw.close();
+  expect([store.recordByRef("work", "t.1.1"), store.recordByRef("work", "t.1.2")]).toMatchObject([{ id: "m1", text: "Send it?" }, { id: "m2" }]);
+  expect([store.recordByRef("work", "t.1.1")?.look, store.recordById("work", "c1", "m2")?.look]).toEqual([undefined, undefined]);
+  store.setLook("work", "t.1.1", { outcome: "Sent" });
+  expect(store.recordByRef("work", "t.1.1")?.look).toEqual({ outcome: "Sent" });
+  store.close();
+});
+
+test("no chat record is ever deleted, so a record's key is never given to another: what incarnations' history floors rely on", async () => {
+  const { Glob } = await import("bun");
+  const deletes: string[] = [];
+  for await (const file of new Glob("src/**/*.ts").scan(".")) {
+    if (/DELETE\s+FROM\s+chat_messages\b/i.test(await Bun.file(file).text())) deletes.push(file);
+  }
+  expect(deletes).toEqual([]);
 });
