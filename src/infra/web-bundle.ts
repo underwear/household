@@ -15,8 +15,10 @@ const MARKDOWN_WORKER = "markdown-worker.ts";
  */
 export async function buildWebBundle(entry: string): Promise<WebAssets> {
   const assets: WebAssets = new Map();
-  // The worker named by its content, as the page's chunks are (they are served as immutable).
-  const worker = await bundle(join(dirname(entry), MARKDOWN_WORKER), assets, { entry: "[name]-[hash].[ext]" });
+  // The worker named by its content, as the page's chunks are (they are served as immutable), and built for a worker:
+  // under the plain browser condition a package may pick a build that needs `document` (decode-named-character-reference
+  // does), which a worker has not.
+  const worker = await bundle(join(dirname(entry), MARKDOWN_WORKER), assets, { naming: { entry: "[name]-[hash].[ext]" }, conditions: ["worker"] });
   await bundle(entry, assets);
   const page = assets.get("/index.html");
   if (!page || worker.length !== 1) throw new HouseholdError("the web UI did not build: no page, or no single Markdown worker script");
@@ -26,13 +28,14 @@ export async function buildWebBundle(entry: string): Promise<WebAssets> {
 }
 
 /** Bundles `entry` into `assets`; the paths of its scripts. */
-async function bundle(entry: string, assets: WebAssets, naming?: { entry: string }): Promise<string[]> {
+async function bundle(entry: string, assets: WebAssets, options: { naming?: { entry: string }; conditions?: string[] } = {}): Promise<string[]> {
   const result = await Bun.build({
     entrypoints: [entry],
     target: "browser",
     minify: true,
     publicPath: "/",
-    ...(naming ? { naming } : {}),
+    ...(options.naming ? { naming: options.naming } : {}),
+    ...(options.conditions ? { conditions: options.conditions } : {}),
     define: { "process.env.NODE_ENV": JSON.stringify("production") },
     throw: false,
   });
