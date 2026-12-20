@@ -72,3 +72,17 @@ test("a node the mapper does not know is its plain text, with nothing else of it
   ] } as unknown as Parameters<typeof mdastNodes>[0];
   expect(mdastNodes(tree)).toEqual([{ t: "p", c: [{ t: "text", v: "inside" }] }, { t: "p", c: [{ t: "text", v: "a 1 + 1 b" }] }]);
 });
+
+test("an ordered list keeps its first number when it is not 1", () => {
+  const item = (v: string): ChatNode => ({ t: "li", c: [{ t: "p", c: [{ t: "text", v }] }] });
+  expect(markdownNodes("3. three\n4. four")).toEqual([{ t: "ol", start: 3, c: [item("three"), item("four")] }]);
+  expect(markdownNodes("0. zero")).toEqual([{ t: "ol", start: 0, c: [item("zero")] }]);
+  expect(markdownNodes("1. one")).toEqual([{ t: "ol", c: [item("one")] }]);
+  expect(markdownNodes("- a")).toEqual([{ t: "ul", c: [item("a")] }]);
+});
+
+test("a parser that throws leaves the text as one plain paragraph", () => {
+  const broken = () => { throw new Error("assertion"); };
+  expect(markdownNodes("**a** [b](javascript:x)\n\nc", broken)).toEqual([{ t: "p", c: [{ t: "text", v: "**a** [b](javascript:x)\n\nc" }] }]);
+  expect(markdownNodes("", broken)).toEqual([]);
+});

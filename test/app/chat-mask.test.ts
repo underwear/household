@@ -136,3 +136,14 @@ test("encoded forms of a value are masked too, and no secrets mask nothing", () 
   expect(chatMasker(SECRETS).text(`b64 ${btoa(KEY)}`)).toBe(`b64 ${R}`);
   expect(chatMasker([]).nodes(markdownNodes(`plain ${KEY}`))).toEqual([{ t: "p", c: [{ t: "text", v: `plain ${KEY}` }] }]);
 });
+
+test("an ordered list's start survives masking", () => {
+  expect(maskNodes(markdownNodes(`5. ${KEY}`), SECRETS)).toEqual([{ t: "ol", start: 5, c: [{ t: "li", c: [{ t: "p", c: [{ t: "text", v: R }] }] }] }]);
+});
+
+test("when the parser throws, the plain paragraph is masked all the same", () => {
+  const broken = () => { throw new Error("assertion"); };
+  expect(maskNodes(markdownNodes(`key ${KEY}\u{200B} **b**`, broken), SECRETS)).toEqual([{ t: "p", c: [{ t: "text", v: `key ${R}⟨U+200B⟩ **b**` }] }]);
+  // Written escaped, it is read for the block's check.
+  expect(maskNodes(markdownNodes("key sk\\-live\\-4f9a2b7c", broken), SECRETS)).toEqual([{ t: "p", c: [{ t: "text", v: `key ${R}` }] }]);
+});
