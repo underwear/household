@@ -56,11 +56,17 @@ function encodedForms(value: string): string[] {
  * inbox redactor always did.
  */
 export function redactValues(text: string, values: Iterable<string>, marker = "[redacted]", min = MIN_SECRET): string {
+  return valuesRedactor(values, marker, min)(text);
+}
+
+/** `redactValues` for many texts against the same values: their forms gathered once. */
+export function valuesRedactor(values: Iterable<string>, marker = "[redacted]", min = MIN_SECRET): (text: string) => string {
   const forms = [...new Set([...values].filter((value) => value.length >= min).flatMap(encodedForms).filter((form) => form.length >= min))].sort((a, b) => b.length - a.length);
-  if (forms.length === 0) return text;
+  if (forms.length === 0) return (text) => text;
   // One pass over the text as given, the longest form first at each place: a marker put in is never looked into, and
   // one the text brought itself is text like any other.
-  return text.replace(new RegExp(forms.map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), () => marker);
+  const pattern = new RegExp(forms.map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+  return (text) => text.replace(pattern, () => marker);
 }
 
 /**

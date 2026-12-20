@@ -1,0 +1,126 @@
+import { codeLanguage, isBlock, linkAllowed, mergedText as merged, type ChatNode } from "./chat-view";
+
+/**
+ * Household's own HTML (its notices and cards recorded with format `html`, Telegram's dialect) as a `ChatNode`
+ * tree, for clients that never take markup. A hand-written allowlist: `b`/`strong`, `i`/`em`, `u`/`ins`,
+ * `s`/`strike`/`del`, `code`, `pre` (a `code class="language-…"` inside names its language), `blockquote`,
+ * `a href`, `br`; a spoiler (`span class="tg-spoiler"`, `tg-spoiler`) is its text. Any other tag, a closing tag that
+ * closes nothing open, and a tag left open are text as written. Entities are decoded once (`&amp;lt;` is `&lt;`);
+ * one that is not an entity (`&&`, `&nosuch;`) is text. A link keeps its address only when `linkAllowed` (with the
+ * admin's relative paths); otherwise it is its text.
+ */
+export function richNodes(html: string): ChatNode[] {
+  const root: Open = { tag: "", nodes: [], source: "" };
+  const stack: Open[] = [root];
+  const top = () => stack[stack.length - 1]!;
+  let at = 0;
+  for (const match of html.matchAll(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g)) {
+    text(top(), html.slice(at, match.index));
+    at = match.index + match[0].length;
+    const [source, closing, name, rest] = [match[0], match[1], match[2]!.toLowerCase(), match[3]!];
+    if (closing) {
+      // Closing an element closes what is still open inside it; inside code, only the code itself (and a `pre`'s `code`).
+      const index = stack.findLastIndex((open) => open.tag === name);
+      const closes = index > 0 && !rest.trim() && (!inCode(stack, stack.length) || stack.slice(index + 1).every((open) => open.inPre));
+      if (closes) while (stack.length > index) close(stack);
+      else text(top(), source);
+      continue;
+    }
+    const attrs = attributes(rest);
+    if (inCode(stack, stack.length)) {
+      // Inside code, only a `pre`'s `code` is markup; anything else is code text as written.
+      if (name === "code" && top().tag === "pre" && attrs) {
+        top().lang = codeLanguage(/^language-(.+)$/.exec(attrs.class ?? "")?.[1]);
+        stack.push({ tag: name, nodes: [], source, inPre: true });
+      } else text(top(), source);
+      continue;
+    }
+    if (name === "br" && attrs) { top().nodes.push({ t: "br" }); continue; }
+    const spoiler = name === "tg-spoiler" || (name === "span" && attrs?.class === "tg-spoiler");
+    if (attrs && (INLINE.has(name) || name === "blockquote" || name === "pre" || (name === "a" && attrs.href !== undefined) || spoiler))
+      stack.push({ tag: name, nodes: [], source, href: name === "a" ? attrs.href : undefined });
+    else text(top(), source);
+  }
+  text(top(), html.slice(at));
+  while (stack.length > 1) unclosed(stack);
+  return merged(root.nodes);
+}
+
+/** The text of `nodes` (or of Household HTML): leaves joined, blocks on lines of their own, a row's cells by tabs. */
+export function richText(input: ChatNode[] | string): string {
+  const nodes = typeof input === "string" ? richNodes(input) : input;
+  // A block owes a line break to what follows it; a text that starts with one pays it.
+  let out = "", owed = false;
+  const put = (text: string) => {
+    if (owed && text) { if (!text.startsWith("\n")) out += "\n"; owed = false; }
+    out += text;
+  };
+  const write = (node: ChatNode) => {
+    if (isBlock(node) && !owed && out && !out.endsWith("\n")) out += "\n";
+    switch (node.t) {
+      case "text": case "code": case "pre": put(node.v); break;
+      case "br": put("\n"); break;
+      case "hr": put("---"); break;
+      case "image": put(node.alt); break;
+      case "row": node.c.forEach((cell, index) => { if (index) put("\t"); for (const child of cell.t === "cell" ? cell.c : [cell]) write(child); }); break;
+      default: for (const child of node.c) write(child);
+    }
+    if (isBlock(node)) owed = true;
+  };
+  for (const node of nodes) write(node);
+  return out;
+}
+
+/** `&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`, `&nbsp;` and numeric references decoded once; anything else as written. */
+export function decodeEntities(text: string): string {
+  return text.replace(/&(#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z]+);/g, (whole, name: string) => {
+    if (name.startsWith("#")) {
+      const code = /^#x/i.test(name) ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+      return code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF) ? String.fromCodePoint(code) : whole;
+    }
+    return Object.hasOwn(NAMED, name) ? NAMED[name]! : whole;
+  });
+}
+
+const NAMED: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'", nbsp: " " };
+const INLINE: ReadonlySet<string> = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code"]);
+const MARKS: Record<string, "b" | "i" | "u" | "s"> = { b: "b", strong: "b", i: "i", em: "i", u: "u", ins: "u", s: "s", strike: "s", del: "s" };
+
+/** An element being read: its tag, what it holds so far, and how it was written (for when it is never closed). */
+interface Open { tag: string; nodes: ChatNode[]; source: string; href?: string; lang?: string; inPre?: boolean }
+
+/** Whether the element at `index` of the stack sits inside code (`code` or `pre` below it). */
+const inCode = (stack: Open[], index: number) => stack.slice(1, index).some((open) => open.tag === "code" || open.tag === "pre");
+
+/** A tag's attributes by name (values decoded), or undefined when they are not plain `name="value"` pairs. */
+function attributes(rest: string): Record<string, string> | undefined {
+  const found: Record<string, string> = {};
+  const unparsed = rest.replace(/\s+([a-zA-Z-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/g, (_whole, name: string, double?: string, single?: string) => {
+    found[name.toLowerCase()] = decodeEntities(double ?? single ?? "");
+    return "";
+  });
+  return unparsed.trim() === "" || unparsed.trim() === "/" ? found : undefined;
+}
+
+function text(into: Open, raw: string) {
+  if (raw) into.nodes.push({ t: "text", v: decodeEntities(raw) });
+}
+
+/** The top element closed: made its node and added to its parent. */
+function close(stack: Open[]) {
+  const open = stack.pop()!, parent = stack[stack.length - 1]!, children = merged(open.nodes);
+  const flat = () => richText(children);
+  if (open.tag === "pre") parent.nodes.push({ t: "pre", v: flat(), ...(open.lang ? { lang: open.lang } : {}) });
+  else if (open.tag === "code" && open.inPre) parent.nodes.push(...children);
+  else if (open.tag === "code") parent.nodes.push({ t: "code", v: flat() });
+  else if (open.tag === "blockquote") parent.nodes.push({ t: "quote", c: children });
+  else if (open.tag === "a" && open.href !== undefined && linkAllowed(open.href, true)) parent.nodes.push({ t: "a", url: open.href, c: children });
+  else if (Object.hasOwn(MARKS, open.tag)) parent.nodes.push({ t: MARKS[open.tag]!, c: children });
+  else parent.nodes.push(...children); // a spoiler, a link that may not open
+}
+
+/** The top element never closed: its tag is text as written, its content stays. */
+function unclosed(stack: Open[]) {
+  const open = stack.pop()!, parent = stack[stack.length - 1]!;
+  parent.nodes.push({ t: "text", v: open.source }, ...open.nodes);
+}
