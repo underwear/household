@@ -30,6 +30,9 @@ import { runConnectors } from "../../src/cli/connectors";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
+/** The machine the daemon bounds budgets and bot sizes by: the same on every runner, whatever its own size. */
+const HOST = { cpus: 8, memoryMiB: 16384 };
+
 /** The test Household's one key: every pet runs on it (the only one that fits). */
 const KEY = "sk-ant-oat01-daemon-test-key";
 const BOT = "777:token-of-a-bot-for-the-daemon-tests";
@@ -59,6 +62,7 @@ function setup() {
     paths,
     config,
     agents,
+    host: HOST,
     network: network(),
     pets: services.pets,
     events: new EventLog(paths.eventLog, (line) => lines.push(line)),
@@ -961,6 +965,9 @@ test("the CLI's budget, HTTP endpoint, inbox and connector commands go through t
     await runMore(paths, "workspace", ["budget", "work"], {});
     expect(said).toContain("bots                    2 vCPU, 1 GiB");
     await runMore(paths, "workspace", ["budget", "work"], { memory: "3" });
+    expect((await house()).resources).toEqual({ cpus: 8, memoryMiB: 3072 });
+    // Never past the host's: the daemon's own bound, the host it was given.
+    await expect(runMore(paths, "workspace", ["budget", "work"], { cpus: String(HOST.cpus + 1) })).rejects.toThrow(`${HOST.cpus + 1} vCPU, more than this host's ${HOST.cpus}`);
     expect((await house()).resources).toEqual({ cpus: 8, memoryMiB: 3072 });
     // An endpoint: the kind's defaults, a token made by the daemon and said once, its owner explicit.
     said.length = 0;
