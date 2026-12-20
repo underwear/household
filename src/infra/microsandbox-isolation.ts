@@ -2,7 +2,7 @@ import { closeSync, lstatSync, openSync, readlinkSync, readSync, realpathSync } 
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 import {
-  absolute, adjacentLibraries, defaultMicrosandboxPaths, locateMsb, managedConfigFile, microsandboxConfigFiles, microsandboxPaths,
+  absolute, adjacentLibraries, defaultMicrosandboxPaths, fileIdentity, locateMsb, managedConfigFile, microsandboxConfigFiles, microsandboxPaths,
   microsandboxRuntimeFiles, packageRoot, type MicrosandboxPathOptions, type MicrosandboxPaths, type MicrosandboxSnapshot,
 } from "./microsandbox-paths";
 
@@ -163,10 +163,10 @@ export { managedConfigFile };
 /** The folders bots can reach as an isolation check saw them (each with its identity, when there), and its verdict. */
 export interface MsbReach { roots: { path: string; id?: string }[]; verdict?: string }
 
-/** `roots` with each one's place and identity now (`dev:inode`, when it is there). */
+/** `roots` with each one's place and identity now (`fileIdentity`, when it is there). */
 export function reachOf(roots: readonly string[], verdict?: string): MsbReach {
   return { roots: [...new Set(roots.map(physicalPath))].map((path) => {
     const info = lstatSync(path, { throwIfNoEntry: false, bigint: true });
-    return { path, ...(info ? { id: `${info.dev}:${info.ino}` } : {}) };
+    return { path, ...(info ? { id: fileIdentity(info) } : {}) };
   }), ...(verdict ? { verdict } : {}) };
 }
