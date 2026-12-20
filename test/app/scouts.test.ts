@@ -203,7 +203,7 @@ test("the scout's thread opens with its task and a live status: booting, install
   expect(posts[0]).toContain("🖥 Booting its VM… 0 s");
   const tick = () => (scouts as unknown as { show(run: unknown): Promise<void> }).show(scouts.run("work", id));
   progress = "Setting up ffmpeg (7:5.1.6) <ok>"; await tick();
-  expect(edits.at(-1)).toContain("📦 Setting up… 0 s\n<code>Setting up ffmpeg (7:5.1.6) &lt;ok&gt;</code>");
+  expect(edits.at(-1)).toContain("📦 Setting up… 0 s\n<blockquote>Setting up ffmpeg (7:5.1.6) &lt;ok&gt;</blockquote>");
   boot(); await settle();
   expect(edits.at(-1)).toContain("✅ Working on it · ready in");
   expect(notices.at(-1)).toMatch(/^🧭 helper #1 is ready \(\d+ s\) and starts on the task\.$/); // a new message lifts the thread

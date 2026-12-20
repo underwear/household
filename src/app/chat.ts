@@ -791,7 +791,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * A Household notice that changes as it goes (a scout's start, then its outcome): posted where the pet is now and
    * rewritten in place later. None while the pet has no chat place (yet). Never throws.
    */
-  async liveNotice(house: string, pet: string, text: string, kind: NoticeKind = "notice"): Promise<LiveNotice | undefined> {
+  async liveNotice(house: string, pet: string, text: string, kind: NoticeKind): Promise<LiveNotice | undefined> {
     const { spot } = this.interactiveTarget(house, pet);
     if (!spot?.channel) return undefined;
     try {
@@ -1065,16 +1065,18 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * Stops the pet's turn (its stop button, `/stop`): the agent is interrupted, and its live message collapses as
    * stopped (no agent reports an interruption). False when it is in no turn; a failure is told in its place.
    */
-  private async stopPet(house: string, pet: string): Promise<"stopped" | "idle" | "failed"> {
+  private async stopPet(house: string, pet: string, who = this.bind(house, pet)): Promise<"stopped" | "idle" | "failed"> {
     const turn = this.live.turnOf(house, pet); // the turn being stopped: not one that starts meanwhile
     const { status, leftover } = await this.delivery.interrupt(house, pet, () => this.dialogs.halt(`${house}/${pet}`));
     const title = petTitle(this.channels.spotsOf(house, pet).found ?? { name: pet });
-    if (status === "failed") void this.notice(house, pet, `${title} did not stop: \`house bot attach\``, "notice");
+    // Its notices are for the pet that was stopped (`who`, bound before the wait): never for one replaced meanwhile.
+    const tell = (text: string, kind: NoticeKind) => void this.noticeTo(house, who, this.interactiveTarget(house, pet), text, undefined, kind);
+    if (status === "failed") tell(`${title} did not stop: \`house bot attach\``, "notice");
     if (status === "idle" && turn) this.live.ended(turn); // it was over already (stopped in its terminal, say)
     if (status !== "stopped") return status;
     // Its live message says so; one that showed nothing yet, a notice does.
-    if (!(turn && this.live.halt(turn))) void this.notice(house, pet, `${title} stopped`, "notice");
-    if (leftover) void this.notice(house, pet, `${quote(leftover)} was left unsent in ${title}'s input: \`house bot attach\``, "relay");
+    if (!(turn && this.live.halt(turn))) tell(`${title} stopped`, "notice");
+    if (leftover) tell(`${quote(leftover)} was left unsent in ${title}'s input: \`house bot attach\``, "relay");
     return status;
   }
 
@@ -1145,6 +1147,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const trust = message.kind === "text" && message.interaction ? "automation" : this.channels.trust(house, message.from.ref);
     const incomingRef = message.ref;
     const rawEnvelope = message.kind === "text" ? { ...message, text: "" } : undefined;
+    // Household's notices of the secret handling are for the pet as it is now, before any of it is awaited.
+    const secretFor = this.bind(house, pet?.name ?? "");
     if (!rawApproved && message.kind === "text" && !message.interaction && this.secretRequests && await this.secretRequests.handle({
       house, pet: pet?.name, text: message.text, owner: trust === "owner", edited: message.edits !== undefined,
       relayed: !!message.relayed,
@@ -1161,9 +1165,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         await channel.removeMessage(incomingRef);
       },
       notice: async text => {
-        const who = this.bind(house, pet?.name ?? "");
         const refs = await channel.notice(place, text);
-        this.posted(house, who, place, refs, { kind: "household" }, text, "notice");
+        this.posted(house, secretFor, place, refs, { kind: "household" }, text, "notice");
       },
       choose: (card, signal) => this.ownerCardAt(house, pet?.name ?? "", { key, channel, place }, card, signal),
     })) { message.text = ""; return; }
@@ -1204,9 +1207,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       const sender: ChatSender = { kind: "person", ref: message.from.ref, name: message.from.name };
       this.records.remember(house, { refs: [message.ref], place: place.id, pet: stopping.name, journals: [], sender, text: message.text, excerpt: message.text });
       const at = { channel, place };
-      if (trust !== "owner") return this.noticeIn(house, stopping.name, at, "Only the owner can stop it", [message.ref]);
+      const who = this.bind(house, stopping.name);
+      if (trust !== "owner") return this.noticeIn(house, who, at, "Only the owner can stop it", [message.ref]);
       this.seen(house, channel, message.ref);
-      if ((await this.stopPet(house, stopping.name)) === "idle") await this.noticeIn(house, stopping.name, at, `${petTitle(stopping)} is not doing anything right now`, [message.ref]);
+      if ((await this.stopPet(house, stopping.name, who)) === "idle") await this.noticeIn(house, who, at, `${petTitle(stopping)} is not doing anything right now`, [message.ref]);
       return;
     }
     // A replay of a message already taken (the poller after a crash): forwarded once only.
@@ -1245,11 +1249,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * instead, as an excerpt. Never throws.
    */
   private async forwarded(house: string, pet: string, channel: Channel, own: { channel: Channel; place: Place }, message: InboundMessage & { kind: "text" }): Promise<void> {
+    const who = this.bind(house, pet); // before the forward is awaited: its fallback is for this pet only
     try {
       await channel.forward!(message.ref, own.place);
     } catch (error) {
       this.events.error(`workspace ${house}: a message of ${channel.inbox} was not forwarded to ${own.place.title}: ${(error as Error).message}`);
-      await this.noticeIn(house, pet, own, `From ${channel.inbox}: "${headAndTail(withFiles(message.text, message.attachments))}"`, undefined, "relay");
+      await this.noticeIn(house, who, own, `From ${channel.inbox}: "${headAndTail(withFiles(message.text, message.attachments))}"`, undefined, "relay");
       return;
     }
     const name = `${house}/${own.place.id}/${message.from.ref}`;
@@ -1323,8 +1328,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     for (const message of batch) keep(this.noted, noted(message), () => this.noted.add(noted(message)));
     const more = batch.length - 1;
     const count = more === 0 ? "" : ` ${messageCount(batch.length)}`;
-    await this.noticeIn(house, pet, { channel: at.channel, place: this.channels.inbox(at.key, at.channel) }, `Passed${count} to the thread "${own.place.title}"`);
-    await this.noticeIn(house, pet, own, `From ${at.channel.inbox}: "${headAndTail(withFiles(first.text, first.attachments))}"${more === 0 ? "" : ` and ${more} more`}`, undefined, "relay");
+    // Both notes are for the pet the messages went to, bound once before the first is sent.
+    const who = this.bind(house, pet);
+    await this.noticeIn(house, who, { channel: at.channel, place: this.channels.inbox(at.key, at.channel) }, `Passed${count} to the thread "${own.place.title}"`);
+    await this.noticeIn(house, who, own, `From ${at.channel.inbox}: "${headAndTail(withFiles(first.text, first.attachments))}"${more === 0 ? "" : ` and ${more} more`}`, undefined, "relay");
   }
 
   /**
@@ -1388,11 +1395,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
 
   /**
    * A notice from Household where the pet's words go (`target`); when that is a channel the pet cannot be reached
-   * in now, only the log gets it, saying why. Never throws.
+   * in now, only the log gets it, saying why. Never throws. `pet`: its name, or the pet as bound when the operation the
+   * notice belongs to began (`bind`).
    */
-  private noticeTo(house: string, pet: string, target: Target, text: string, about?: readonly MessageRef[], kind: NoticeKind = "notice"): Promise<void> {
+  private noticeTo(house: string, pet: string | Bound, target: Target, text: string, about?: readonly MessageRef[], kind: NoticeKind = "notice"): Promise<void> {
     if (target.problem) {
-      this.events.error(`bot ${house}/${pet}: notice dropped (${target.problem}): ${text}`);
+      this.events.error(`bot ${house}/${typeof pet === "string" ? pet : pet.name}: notice dropped (${target.problem}): ${text}`);
       return Promise.resolve();
     }
     return this.noticeIn(house, pet, target.spot, text, about, kind);
@@ -1401,13 +1409,14 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /**
    * A notice from Household in a place, in pet's conversation; the log gets it when the chat cannot. Never throws.
    * `about`: the person's messages it is about (a one-way channel shows it only to the request of one of them).
-   * `kind`: as for `notice`.
+   * `kind`: as for `notice`. `pet`: its name (bound now), or the pet as bound when the operation began.
    */
-  private async noticeIn(house: string, pet: string, spot: { channel?: Channel; place: Place } | undefined, text: string, about?: readonly MessageRef[], kind: NoticeKind = "notice"): Promise<void> {
+  private async noticeIn(house: string, bound: string | Bound, spot: { channel?: Channel; place: Place } | undefined, text: string, about?: readonly MessageRef[], kind: NoticeKind = "notice"): Promise<void> {
+    const who = typeof bound === "string" ? this.bind(house, bound) : bound;
+    const pet = who.name;
     if (!spot?.channel) return this.events.info(`bot ${house}/${pet}: notice (no chat): ${text}`);
     try {
       const live = this.live.turnOf(house, pet);
-      const who = this.bind(house, pet);
       const refs = await spot.channel.notice(spot.place, text, undefined, undefined, about);
       this.live.replied(live, { channel: spot.channel, place: spot.place });
       this.posted(house, who, spot.place, refs, { kind: "household" }, text, kind);

@@ -654,7 +654,7 @@ export async function startDaemon(deps: DaemonDeps) {
     status: async (run,text,handle)=>{
       const shown=scouts.redact(run.house,run.id,text);
       if(handle){await chat.editLiveNotice(handle as LiveNotice,shown);return handle;}
-      return chat.liveNotice(run.house,run.id,shown);
+      return chat.liveNotice(run.house,run.id,shown,"notice"); // its card: Household's, the bot's task and the VM's log line quoted
     },
     send: (house,pet,text)=>{delivery.send(house,pet,{origin:"internal",text});},
     rewrite: (run,notice,text,link)=>chat.rewrite(run.house,notice,scouts.redact(run.house,run.id,text),link && run.placement !== "same" ? run.id : undefined),

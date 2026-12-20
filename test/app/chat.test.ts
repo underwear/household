@@ -2497,7 +2497,7 @@ test("the recording wrapper: a card's steps, note and end, a dialog's board, a l
   await asked;
   expect(look(question)).toMatchObject({ kind: "card", choices: [], outcome: expect.any(String) });
   // A live notice rewritten; an announcement given a link to another bot's place.
-  const live = await chat.liveNotice("work", "sibling", "<b>Scout qa started</b>");
+  const live = await chat.liveNotice("work", "sibling", "<b>Scout qa started</b>", "notice");
   expect(look(live!.ref)).toEqual({ kind: "notice", format: "html" });
   await chat.editLiveNotice(live!, "<b>Scout qa finished</b>");
   expect(look(live!.ref)).toEqual({ kind: "notice", format: "html", choices: [], text: "<b>Scout qa finished</b>" });
@@ -2564,9 +2564,9 @@ test("an unchanged reload keeps each channel's recording wrapper: an open card i
   const sent = chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
   await waitFor(() => channel.calls.length === 1);
   await Bun.sleep(0);
-  const before = await chat.liveNotice("work", "sibling", "before");
+  const before = await chat.liveNotice("work", "sibling", "before", "notice");
   await chat.setHouses([work()]);
-  const after = await chat.liveNotice("work", "sibling", "after");
+  const after = await chat.liveNotice("work", "sibling", "after", "notice");
   expect(opened).toHaveLength(1); // the same channel, not reopened
   expect(after!.channel).toBe(before!.channel); // and the same wrapper of it
   await channel.press("post-1", 0, "Send", { place: SIBLING });
@@ -2751,5 +2751,39 @@ test("a post that went out while its bot was replaced is recorded for the life t
   const fresh = await chat.reply("work", "sibling", "new words");
   expect(records.inJournal("work", "sibling", fresh.channel, fresh.id)).toBe(true);
   expect(incarnations.current("work", "sibling")?.id).toBe(second.id);
+  await chat.stop();
+});
+
+test("notices passed on for a bot replaced while they went out stay its predecessor's: General's two notes, a failed forward's fallback", async () => {
+  const { chat, opened, records } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const { incarnations } = records;
+  const replace = () => { incarnations.retire(incarnations.current("work", "chair")!.id); incarnations.ensure("work", "chair", "bot"); };
+  incarnations.ensure("work", "chair", "bot");
+  /** Household's records of these notices, as [pet, kind, how its text begins]. */
+  const notes = (match: (call: string) => boolean) => channel.calls.flatMap((call, i) => {
+    const record = match(call) ? records.recordByRef("work", `post-${i + 1}`) : undefined;
+    return record ? [[record.pet, record.look?.kind, record.text?.slice(0, 16)]] : [];
+  });
+  // Delivered from General: the first note ("Passed…") is held; chair is replaced meanwhile; then both go out.
+  let open!: () => void;
+  channel.noticeGate = new Promise<void>((resolve) => { open = resolve; });
+  chat.onDelivery({ kind: "delivered", house: "work", pet: "chair", messages: [message({ text: "a guest's words" }, INBOX)] });
+  await waitFor(() => channel.noticing);
+  replace();
+  open();
+  await waitFor(() => channel.calls.some((call) => call.includes("From General")));
+  expect(notes((call) => call.includes("Passed") || call.includes("From General"))).toEqual([["", "notice", "Passed to the th"], ["", "relay", 'From General: "a']]);
+  // A forward of General's message that fails after chair was replaced while it was tried: its fallback is not the new chair's.
+  let fail!: (error: Error) => void;
+  Object.assign(channel, { forwardsInbox: true, forward: () => new Promise((_, reject) => { fail = reject; }), answer: async () => [] });
+  await chat.setHouses([work([{ ...DM, default: "chair" }])]);
+  void channel.say(text("in General"));
+  await waitFor(() => fail !== undefined);
+  replace();
+  fail(new Error("not enough rights"));
+  await waitFor(() => channel.calls.some((call) => call.includes('From General: "in General"')));
+  expect(notes((call) => call.includes('"in General"'))).toEqual([["", "relay", 'From General: "i']]);
   await chat.stop();
 });
