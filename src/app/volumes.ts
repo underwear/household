@@ -241,10 +241,17 @@ export class VolumeRequests {
     for (const [house, pending] of this.pending) if (gone(house, pending.pet)) pending.controller.abort();
   }
 
+  /**
+   * Resolves once every request already registered when it is called has ended (its owner's answer applied or not, its
+   * bot told), including those still waiting for their owner: with a card open, it waits until the card is decided or
+   * expires. A `request()` that has not returned yet may not be covered.
+   */
+  async idle(): Promise<void> { await Promise.allSettled([...this.tasks]); }
+
   async stop(): Promise<void> {
     this.stopped = true;
     for (const pending of this.pending.values()) pending.controller.abort();
-    await Promise.allSettled(this.tasks);
+    await this.idle();
   }
 }
 
