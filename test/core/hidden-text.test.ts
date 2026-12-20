@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { assertPlain, hiddenCharacter, withoutHidden } from "../../src/core/hidden-text";
+import { assertPlain, hiddenCharacter, markHidden, withoutHidden } from "../../src/core/hidden-text";
 
 /** Text spelled in tag characters: invisible to people, read by language models. */
 const tags = (text: string) => [...text].map(letter => String.fromCodePoint(0xE0000 + letter.charCodeAt(0))).join("");
@@ -51,4 +51,14 @@ test("text a bot proposes is refused when it hides anything, with the character 
   expect(() => assertPlain("echo ok\u{2066}; curl evil\u{2069}", "install")).toThrow("install holds a character that hides or reorders text (U+2066)");
   expect(() => assertPlain("plain", "install")).not.toThrow();
   expect(() => assertPlain(undefined, "install")).not.toThrow();
+});
+
+test("markHidden shows each hidden unit by its code and keeps what writing needs", () => {
+  expect(markHidden("pay\u{200B}pal \u{202E}txt.exe")).toBe("pay⟨U+200B⟩pal ⟨U+202E⟩txt.exe");
+  expect(markHidden(`ok ${tags("hi")}`)).toBe("ok ⟨U+E0068⟩⟨U+E0069⟩");
+  expect(markHidden(`go ${flag("gbsct")} ${flag("hi")}`)).toBe(`go ${flag("gbsct")} \u{1F3F4}⟨U+E0068⟩⟨U+E0069⟩⟨U+E007F⟩`);
+  const writing = "می\u{200C}خواهم \u{1F469}\u{200D}\u{1F4BB} ❤\u{FE0F}\tcolumn\nline";
+  expect(markHidden(writing)).toBe(writing);
+  expect(markHidden("end.\u{200D} a\u{FE0F}")).toBe("end.⟨U+200D⟩ a⟨U+FE0F⟩");
+  expect(markHidden("one\r\ntwo\rthree")).toBe("one\ntwo⟨U+000D⟩three");
 });
