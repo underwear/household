@@ -4,8 +4,8 @@ import type { Trust } from "./header";
 /**
  * What the web chat shows, as data: the admin and the CLI draw these, never markup. A message's text is a tree of
  * `ChatNode`s, built on the server from the bot's Markdown (`app/chat-markdown.ts`), Household's own HTML
- * (`core/rich-text.ts`) or plain text, then masked (`app/chat-mask.ts`). Only these fields: no positions, titles
- * or other metadata a client could be talked into showing.
+ * (`core/rich-text.ts`) or plain text, then put through the secret guard (`app/chat-mask.ts`). Only these fields:
+ * no positions, titles or other metadata a client could be talked into showing.
  *
  * Blocks: `p`, `h` (`level` 1–6), `quote`, `ul` and `ol` (`start`: its first number, when not 1) of `li`, `table` of `row` of `cell`, `pre` (code as
  * written, `lang` only when it is a plain language name, `codeLanguage`), `hr`. Inline: `text`, `b`, `i`, `s`,
@@ -44,12 +44,26 @@ export function codeLanguage(lang: string | null | undefined): string | undefine
 }
 
 /**
- * Whether a link may open `url`: `https:`, `http:` or `mailto:`; with `relative`, also a path of the admin's own
- * (`/workspaces/…`, never `//host`). Checked as written: a leading space or a split scheme (`java\tscript:`) is
- * no link.
+ * Whether a link in a message (`a`) may open `url`: `https:`, `http:` or `mailto:`, never a relative address.
+ * Checked as written: a leading space or a split scheme (`java\tscript:`) is no link.
  */
-export function linkAllowed(url: string, relative = false): boolean {
-  return /^(?:https?:|mailto:)/i.test(url) || (relative && /^\/workspaces\//.test(url));
+export function linkAllowed(url: string): boolean {
+  return /^(?:https?:|mailto:)/i.test(url);
+}
+
+/**
+ * Whether an entry's link button (Household's own, `ChatEntryView.link`) may open `url`: `https:`, or a path of the
+ * admin's own under `/workspaces/`, as it resolves on the same origin, written with no `..`, `%2e` or backslash.
+ */
+export function entryLinkAllowed(url: string): boolean {
+  if (/^https:/i.test(url)) return true;
+  if (!url.startsWith("/") || url.startsWith("//") || /\.\.|%2e|\\/i.test(url)) return false;
+  try {
+    const parsed = new URL(url, "http://x");
+    return parsed.origin === "http://x" && parsed.pathname.startsWith("/workspaces/");
+  } catch {
+    return false;
+  }
 }
 
 /** A bot, sideworker or scout of a workspace, as the chat lists them. */
@@ -71,7 +85,10 @@ export type ChatAuthor =
   | { kind: "household"; as: "notice" | "card" | "earlier" }
   | { kind: "quoted"; source: "peer" | "inbox" | "relay"; name: string };
 
-/** One message of the chat as the client shows it: masked, its hidden characters made visible. */
+/**
+ * One message of the chat as the client shows it, through the secret guard (`app/chat-mask.ts`): its hidden
+ * characters made visible; or, `withheld`, only who it is from and a fixed line, because it held a stored secret.
+ */
 export interface ChatEntryView {
   id: string;
   at: string;
@@ -83,6 +100,7 @@ export interface ChatEntryView {
   outcome?: string;
   link?: LinkButton;
   reaction?: string;
+  withheld?: true;
 }
 
 /** What the chat shows live under the newest entry: the turn's status post, and whether the bot is typing. */

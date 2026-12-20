@@ -33,10 +33,12 @@ test("entities are decoded once; what is not one stays as written", () => {
   expect(decodeEntities("&#0; &#xD800; &#x110000;")).toBe("&#0; &#xD800; &#x110000;");
 });
 
-test("a link keeps its address only for http(s), mailto or the admin's own paths", () => {
+test("a link keeps its address only for http(s) and mailto, its first href counting", () => {
   expect(richNodes('<a href="https://example.com/a?b=1&amp;c=2">site</a>')).toEqual([{ t: "a", url: "https://example.com/a?b=1&c=2", c: [{ t: "text", v: "site" }] }]);
   expect(richNodes('<a href="mailto:me@example.com">mail</a>')).toEqual([{ t: "a", url: "mailto:me@example.com", c: [{ t: "text", v: "mail" }] }]);
-  expect(richNodes("<a href='/workspaces/home/bots/sib'>bot</a>")).toEqual([{ t: "a", url: "/workspaces/home/bots/sib", c: [{ t: "text", v: "bot" }] }]);
+  expect(richNodes("<a href='/workspaces/home/bots/sib'>bot</a>")).toEqual([{ t: "text", v: "bot" }]);
+  expect(richNodes('<a href="https://first.example" href="javascript:x">x</a>')).toEqual([{ t: "a", url: "https://first.example", c: [{ t: "text", v: "x" }] }]);
+  expect(richNodes('<a href="javascript:x" href="https://second.example">x</a>')).toEqual([{ t: "text", v: "x" }]);
   for (const href of ["javascript:alert(1)", "JaVaScRiPt:alert(1)", "data:text/html,x", " https://e.com", "java&#9;script:x", "//evil.example/x", "tg://resolve", "/other"])
     expect(richNodes(`<a href="${href}">go <b>there</b></a>`)).toEqual([{ t: "text", v: "go " }, { t: "b", c: [{ t: "text", v: "there" }] }]);
   expect(richNodes("<a>no address</a>")).toEqual([{ t: "text", v: "<a>no address</a>" }]);
@@ -46,4 +48,25 @@ test("richText: the leaves, each block on its own line", () => {
   expect(richText("Done:\n<blockquote>a <b>b</b></blockquote>\nnext <code>c</code>")).toBe("Done:\na b\nnext c");
   expect(richText([{ t: "p", c: [{ t: "text", v: "one" }] }, { t: "table", c: [{ t: "row", c: [{ t: "cell", c: [{ t: "text", v: "a" }] }, { t: "cell", c: [{ t: "text", v: "b" }] }] }] }, { t: "hr" }, { t: "p", c: [{ t: "image", alt: "pic" }, { t: "br" }, { t: "text", v: "two" }] }]))
     .toBe("one\na\tb\n---\npic\ntwo");
+});
+
+test("what an outer closing tag passes over unwinds as text, never as formatting", () => {
+  expect(richNodes("<b>bold <i>open</b> after")).toEqual([{ t: "b", c: [{ t: "text", v: "bold <i>open" }] }, { t: "text", v: " after" }]);
+  expect(richNodes("<blockquote><a href=\"https://e.com\">x</blockquote>")).toEqual([{ t: "quote", c: [{ t: "text", v: '<a href="https://e.com">x' }] }]);
+  // A pre's own code closes with it.
+  expect(richNodes('<pre><code class="language-ts">x</pre>')).toEqual([{ t: "pre", v: "x", lang: "ts" }]);
+  // An unclosed tag's source is decoded like every other text.
+  expect(richNodes('<b title="&amp;lt;">x')).toEqual([{ t: "text", v: '<b title="&lt;">x' }]);
+});
+
+test("bounded: long input is text as written, deep nesting is text, unterminated tags stay linear", () => {
+  const long = "<b>x</b>".repeat(9000);
+  expect(richNodes(long)).toEqual([{ t: "text", v: long }]);
+  const deep = richNodes("<b>".repeat(40) + "x" + "</b>".repeat(40));
+  expect(JSON.stringify(deep)).toContain("<b>");
+  for (const input of ["<a ".repeat(20000), '<a href="'.repeat(7000), "<b>".repeat(20000)]) {
+    const started = performance.now();
+    richNodes(input);
+    expect(performance.now() - started).toBeLessThan(200);
+  }
 });

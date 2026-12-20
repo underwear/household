@@ -86,3 +86,31 @@ test("a parser that throws leaves the text as one plain paragraph", () => {
   expect(markdownNodes("**a** [b](javascript:x)\n\nc", broken)).toEqual([{ t: "p", c: [{ t: "text", v: "**a** [b](javascript:x)\n\nc" }] }]);
   expect(markdownNodes("", broken)).toEqual([]);
 });
+
+test("input the parser could stall or overflow on is one plain paragraph, fast", () => {
+  const inputs = [
+    "- ".repeat(6000) + "x", ">".repeat(100000) + " x", "x".repeat(64 * 1024 + 1),
+    "a_ ".repeat(20000), "]\n".repeat(30000), "a <?".repeat(15000), "[".repeat(30000) + "a" + "](b)".repeat(5000),
+    Array.from({ length: 250 }, (_, i) => " ".repeat(i * 2) + "- a").join("\n"),
+  ];
+  for (const input of inputs) {
+    const started = performance.now();
+    expect(markdownNodes(input)).toEqual([{ t: "p", c: [{ t: "text", v: input }] }]);
+    expect(performance.now() - started).toBeLessThan(200);
+  }
+  // Within the bounds, Markdown is Markdown.
+  expect(markdownNodes("> - 1. deep enough")).toEqual([{ t: "quote", c: [{ t: "ul", c: [{ t: "li", c: [{ t: "ol", c: [{ t: "li", c: [{ t: "p", c: [{ t: "text", v: "deep enough" }] }] }] }] }] }] }]);
+});
+
+test("a tree deeper than the mapper goes is its text there; one that overflows is the plain paragraph", () => {
+  type Tree = Parameters<typeof mdastNodes>[0];
+  const nested = (depth: number) => {
+    let node: unknown = { type: "text", value: "deep" };
+    for (let level = 0; level < depth; level++) node = { type: "blockquote", children: [node] };
+    return { type: "root", children: [node] } as unknown as Tree;
+  };
+  const shallow = JSON.stringify(mdastNodes(nested(200)));
+  expect(shallow).toContain('"v":"deep"');
+  expect(shallow.split('"quote"').length - 1).toBeLessThan(100);
+  expect(markdownNodes("whatever", () => nested(200000))).toEqual([{ t: "p", c: [{ t: "text", v: "whatever" }] }]);
+});
