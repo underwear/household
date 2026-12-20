@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { SqliteStore } from "../../src/infra/sqlite-store";
+import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import type { SenderRef } from "../../src/core/channel";
 import type { Header } from "../../src/core/header";
 import { searchHistory } from "../../src/infra/history-store";
@@ -79,7 +79,7 @@ test("the schema is versioned: an M3 database gets the new columns and its threa
   store.close();
   expect(new SqliteStore(fresh).unfinished("work", "sibling")[0]).toMatchObject({ edits: "7", header, place: DM_SIBLING, facts }); // read back whole
   const db = new Database(fresh);
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 24 });
   db.run("PRAGMA user_version = 99");
   db.close();
   expect(() => new SqliteStore(fresh)).toThrow("newer than this Household knows");
@@ -109,7 +109,7 @@ test("a v2 database (what the live daemon has) gets the meta column and keeps it
   expect(store.get("telegram.1.offset")).toBe("42");
   store.close();
   const raw = new Database(path);
-  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
+  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 24 });
   raw.close();
   expect(new SqliteStore(path).remember("work", { refs: [ref("7")], place: DM_SIBLING, pet: "sibling", journals: ["sibling"], sender: oleg, text: "kept", excerpt: "kept" }).id).toBe("m1"); // the chat tables came
 });
@@ -344,7 +344,7 @@ test("Oleg's v12 database migrates (K2): places by key (the thread stays his), t
     ["m2", { username: "inkerfu" }], // Telegram's numbers are kept only
   ]);
   const raw = new Database(path);
-  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
+  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 24 });
   expect(raw.query("SELECT count(*) AS n FROM chat_ids WHERE kind = 'place'").get()).toEqual({ n: 0 });
   raw.close();
 });
@@ -377,13 +377,14 @@ test("a v22 database upgrades (W1): every record gets an empty look and the bot 
   expect(["m1", "m2", "m3", "m4"].map((id) => store.inJournal("work", "sibling", "c1", id))).toEqual([true, true, false, true]);
   expect(store.unfinished("work", "sibling")).toMatchObject([{ text: "still queued", place: V22_SIBLING }]);
   expect(store.get("chat.last-place.work/sibling")).toBe(V22_SIBLING);
+  expect(store.incarnations.current("work", "sibling")?.historyFloor).toBe(0); // made before: all its history its own
   // A look can be recorded on an old record; the next record counts on.
   store.setLook("work", "t.1.10", { reaction: "👍" });
   expect(store.recordById("work", "c1", "m3")?.look).toEqual({ reaction: "👍" });
   expect(store.remember("work", { refs: ["t.1.12"], place: V22_SIBLING, pet: "sibling", journals: ["sibling"], sender: { kind: "pet", name: "sibling" }, text: "a giraffe it is", excerpt: "a giraffe it is" }).id).toBe("m5");
   store.close();
   const raw = new Database(path);
-  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
+  expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
   expect(raw.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'chat_messages_by_pet'").get()).toEqual({ name: "chat_messages_by_pet" });
   raw.close();
   // The search index still follows the records: old texts, edits and new ones.
@@ -419,4 +420,52 @@ test("looks: recorded with a record, read back with it; a change merges by any o
   expect(store.recordByRef("home", "t.1.1")).toBeUndefined(); // another house's refs are its own
   store.setLook("home", "t.1.1", { outcome: "elsewhere" });
   expect(store.recordByRef("work", "t.1.1")?.look?.outcome).toBeUndefined();
+});
+
+test("an incarnation's chat history starts after the newest chat record when it is made (of any workspace); one made for what was there before starts at 0", () => {
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path);
+  const { incarnations } = store;
+  const said = (house: string, refs: string[]) => store.remember(house, { refs, place: DM_SIBLING, pet: "sibling", journals: ["sibling"], sender: oleg, text: "hi", excerpt: "hi" });
+  expect(incarnations.ensure("work", "first", "bot")?.historyFloor).toBe(0); // no records yet
+  said("work", ["t.1.1"]);
+  said("home", ["t.2.1"]);
+  /** The key (`chat_messages.id`) of a house's record, as the database has it. */
+  const key = (house: string, ref: string) => {
+    const raw = new Database(path);
+    try { return raw.query<{ record: number }, [string, string]>("SELECT record FROM chat_refs WHERE house = ? AND ref = ?").get(house, ref)!.record; } finally { raw.close(); }
+  };
+  const sibling = incarnations.ensure("work", "sibling", "bot")!;
+  expect(sibling.historyFloor).toBe(key("home", "t.2.1")); // the newest record's key, another workspace's too
+  said("work", ["t.1.2"]);
+  expect(incarnations.ensure("work", "sibling", "bot")?.historyFloor).toBe(sibling.historyFloor); // the live one: as it was
+  expect(incarnations.current("work", "sibling")?.historyFloor).toBe(sibling.historyFloor);
+  const helper = incarnations.ensure("work", "sw-one", "sideworker", sibling.id)!;
+  expect(helper.historyFloor).toBe(key("work", "t.1.2"));
+  expect(incarnations.ensure("work", "old", "bot", undefined, "all")?.historyFloor).toBe(0); // the backfill's: no cut
+  expect([incarnations.recordDormant("work", "kept").historyFloor, incarnations.recordRetired("work", "closed", "sideworker").historyFloor]).toEqual([0, 0]);
+  // Whether a name had a life before this one.
+  expect([incarnations.hasRetired("work", "sw-one"), incarnations.hasRetired("work", "closed"), incarnations.hasRetired("home", "closed")]).toEqual([false, true, false]);
+  incarnations.retire(helper.id);
+  said("work", ["t.1.3"]);
+  const again = incarnations.ensure("work", "sw-one", "sideworker", sibling.id)!;
+  expect([incarnations.hasRetired("work", "sw-one"), again.historyFloor, incarnations.byId(helper.id)?.historyFloor]).toEqual([true, key("work", "t.1.3"), helper.historyFloor]);
+  store.close();
+});
+
+test("a v23 database upgrades (W1): every incarnation it has starts its chat history at 0, whenever it was made", () => {
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path);
+  store.remember("work", { refs: ["t.1.1"], place: DM_SIBLING, pet: "sibling", journals: ["sibling"], sender: oleg, text: "hi", excerpt: "hi" });
+  const ids = [store.incarnations.ensure("work", "sibling", "bot")!.id, store.incarnations.recordRetired("work", "sw-old", "sideworker").id];
+  store.close();
+  const v23 = new Database(path);
+  v23.run("ALTER TABLE incarnations DROP COLUMN history_floor");
+  v23.run("PRAGMA user_version = 23");
+  v23.close();
+  const again = new SqliteStore(path);
+  expect(ids.map((id) => again.incarnations.byId(id)?.historyFloor)).toEqual([0, 0]);
+  expect(again.incarnations.current("work", "sibling")).toMatchObject({ id: ids[0], historyFloor: 0 });
+  expect(again.incarnations.hasRetired("work", "sw-old")).toBe(true);
+  again.close();
 });
