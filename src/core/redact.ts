@@ -1,5 +1,5 @@
 import type { Household } from "./household";
-import { inboxUrlUnits } from "./house-inboxes";
+import { inboxUrlCredentials, inboxUrlUnits } from "./house-inboxes";
 
 /**
  * The credentials household.yaml holds: agent keys, workspace secrets, channel tokens and what the inboxes poll
@@ -7,25 +7,26 @@ import { inboxUrlUnits } from "./house-inboxes";
  * against them (`redactSecrets`) before it is written.
  */
 export function householdSecrets(household: Pick<Household, "keys" | "houses">): string[] {
-  return secretsOf(household, () => true);
+  return secretsOf(household, { header: () => true, url: (url) => { const units = inboxUrlUnits(url); return [...units.values, ...units.bounded.filter(({ query }) => query).map(({ unit }) => unit)]; } });
 }
 
 /** The shortest value the web chat masks: shorter ones (`1234`, `the`) would garble ordinary words and numbers. */
 export const MIN_CHAT_SECRET = 8;
-/** A request header whose value is a credential (`Authorization`, `X-Api-Key`, `Cookie`…), not a setting (`User-Agent`, `Accept`). */
-const CREDENTIAL_HEADER = /authori[sz]ation|cookie|token|key|secret|passw|auth|session|signature|credential/i;
+/** Request headers that carry settings, never a credential: everything else an inbox sends counts as one. */
+const SETTING_HEADER = /^(?:user-agent|accept(?:-[a-z-]+)?|content-(?:type|language|encoding)|cache-control|pragma|connection|dnt|referer|origin|if-(?:none-match|modified-since|match|unmodified-since)|x-requested-with|range|te|upgrade-insecure-requests)$/i;
 
 /**
- * What the web chat masks, as display hygiene (it is the owner's own view): the credentials of `householdSecrets`
- * and of `more` (a scout's approved values, sign-in tokens), but only credential-like ones: no value under
- * `MIN_CHAT_SECRET` characters, and no inbox header that names no credential (a `User-Agent: Household` must not
- * hide every "Household").
+ * What the web chat masks, as display hygiene (it is the owner's own view): credentials only, 8 characters or more
+ * (`MIN_CHAT_SECRET`). Agent keys, workspace secrets, channel tokens, inbox tokens and passwords, inbox headers but
+ * those that carry settings (a `User-Agent: Household` must not hide every "Household"), an inbox URL's credentials
+ * only (`inboxUrlCredentials`: never `q=…`, a slug or a fragment), and `more` (a scout's values, sign-in tokens).
  */
 export function chatSecrets(household: Pick<Household, "keys" | "houses">, more: Iterable<string> = []): string[] {
-  return [...new Set([...secretsOf(household, (name) => CREDENTIAL_HEADER.test(name)), ...more])].filter((value) => value.length >= MIN_CHAT_SECRET);
+  const values = secretsOf(household, { header: (name) => !SETTING_HEADER.test(name.trim()), url: inboxUrlCredentials });
+  return [...new Set([...values, ...more])].filter((value) => value.length >= MIN_CHAT_SECRET);
 }
 
-function secretsOf(household: Pick<Household, "keys" | "houses">, header: (name: string) => boolean): string[] {
+function secretsOf(household: Pick<Household, "keys" | "houses">, take: { header: (name: string) => boolean; url: (url: string) => string[] }): string[] {
   const values: string[] = household.keys.map((key) => key.value);
   for (const house of household.houses) {
     for (const secret of house.secrets ?? []) values.push(secret.value);
@@ -34,10 +35,10 @@ function secretsOf(household: Pick<Household, "keys" | "houses">, header: (name:
       if ("token" in source) values.push(source.token);
       if ("password" in source) values.push(source.password, ...("username" in source ? [`${source.username}:${source.password}`] : []));
       // A header's value as is, and its credential alone (`Bearer …`).
-      if ("headers" in source) for (const [name, value] of Object.entries(source.headers)) if (header(name)) values.push(value, value.replace(/^(Bearer|Basic|token) /i, ""));
-      // Its URL's credentials: its user and password, token-shaped segments, each query pair (the owner's log keeps its
-      // host and path; bots never get any of it).
-      if ("url" in source) { const units = inboxUrlUnits(source.url); values.push(...units.values, ...units.bounded.filter(({ query }) => query).map(({ unit }) => unit)); }
+      if ("headers" in source) for (const [name, value] of Object.entries(source.headers)) if (take.header(name)) values.push(value, value.replace(/^(Bearer|Basic|token) /i, ""));
+      // Its URL's credentials (the log's inventory: its user and password, token-shaped segments, each query pair; the
+      // owner's log keeps its host and path; bots never get any of it).
+      if ("url" in source) values.push(...take.url(source.url));
     }
   }
   return values;
@@ -79,28 +80,71 @@ export function redactValues(text: string, values: Iterable<string>, marker = "[
 }
 
 /**
- * `redactValues` for many texts against the same values, their forms gathered once. A plain search, not one
- * pattern: any number of values of any size (a pattern of them all grows too large for the engine).
+ * `redactValues` for many texts against the same values, their forms gathered once. One pattern of the forms,
+ * longest first, as it always was; when they are too many or too long for one pattern (the engine refuses a
+ * pattern of about a million characters), patterns of bounded size, searched together so that the output is the
+ * same: at the earliest place any form matches, the longest one there, once; then on from its end. A form too long
+ * for any pattern is searched as plain text. Never throws on the size of `values`.
  */
 export function valuesRedactor(values: Iterable<string>, marker = "[redacted]", min = MIN_SECRET): (text: string) => string {
-  const forms = [...new Set([...values].filter((value) => value.length >= min).flatMap(encodedForms).filter((form) => form.length >= min))];
+  const forms = [...new Set([...values].filter((value) => value.length >= min).flatMap(encodedForms).filter((form) => form.length >= min))].sort((a, b) => b.length - a.length);
   if (forms.length === 0) return (text) => text;
+  const searches = formSearches(forms);
+  // One pass over the text as given, the longest form first at each place: a marker put in is never looked into, and
+  // one the text brought itself is text like any other.
+  if (searches.length === 1 && searches[0] instanceof RegExp) {
+    const pattern = searches[0];
+    return (text) => text.replace(pattern, () => marker);
+  }
   return (text) => {
-    // The longest form starting at each place; then one pass over the text as given, the earliest place first: a
-    // marker put in is never looked into, and one the text brought itself is text like any other.
-    const longest = new Map<number, number>();
-    for (const form of forms) {
-      for (let at = text.indexOf(form); at !== -1; at = text.indexOf(form, at + 1)) if ((longest.get(at) ?? 0) < form.length) longest.set(at, form.length);
-    }
-    if (longest.size === 0) return text;
+    const next = searches.map((search) => find(search, text, 0));
     let out = "", from = 0;
-    for (const at of [...longest.keys()].sort((a, b) => a - b)) {
-      if (at < from) continue;
-      out += text.slice(from, at) + marker;
-      from = at + longest.get(at)!;
+    for (;;) {
+      let best: Found | undefined;
+      for (const [index, search] of searches.entries()) {
+        if (next[index] && next[index].at < from) next[index] = find(search, text, from);
+        const found = next[index];
+        if (found && (!best || found.at < best.at || (found.at === best.at && found.length > best.length))) best = found;
+      }
+      if (!best) return out + text.slice(from);
+      out += text.slice(from, best.at) + marker;
+      from = best.at + best.length;
     }
-    return out + text.slice(from);
   };
+}
+
+/** The most pattern source one search holds: well under what the engine accepts. */
+const MAX_PATTERN = 256 * 1024;
+
+const escaped = (form: string) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** The forms (longest first) as patterns of bounded size, in that order; a form too long for one, as itself. */
+function formSearches(forms: string[]): (RegExp | string)[] {
+  const out: (RegExp | string)[] = [];
+  let group: string[] = [], size = 0;
+  const flush = () => { if (group.length) out.push(new RegExp(group.join("|"), "g")); group = []; size = 0; };
+  for (const form of forms) {
+    const source = escaped(form);
+    if (source.length > MAX_PATTERN) { flush(); out.push(form); continue; }
+    if (size + source.length + 1 > MAX_PATTERN) flush();
+    group.push(source);
+    size += source.length + 1;
+  }
+  flush();
+  return out;
+}
+
+interface Found { at: number; length: number }
+
+/** The earliest match of `search` from `from` (a pattern's: its longest form there). */
+function find(search: RegExp | string, text: string, from: number): Found | undefined {
+  if (typeof search === "string") {
+    const at = text.indexOf(search, from);
+    return at === -1 ? undefined : { at, length: search.length };
+  }
+  search.lastIndex = from;
+  const match = search.exec(text);
+  return match ? { at: match.index, length: match[0].length } : undefined;
 }
 
 /**
@@ -110,7 +154,18 @@ export function valuesRedactor(values: Iterable<string>, marker = "[redacted]", 
  * a value that happens to be part of those shapes (`https`, a `?`) cannot hide one from its rule.
  */
 export function redactSecrets(text: string, values: Iterable<string> = []): string {
-  const shapes = text
+  return secretsRedactor(values)(text);
+}
+
+/** `redactSecrets` for many texts against the same values, the values' forms gathered once. */
+export function secretsRedactor(values: Iterable<string> = []): (text: string) => string {
+  const redact = valuesRedactor(values);
+  return (text) => redact(shapesRedacted(text));
+}
+
+/** `text` with whatever has a credential's shape taken out (`redactSecrets`). */
+function shapesRedacted(text: string): string {
+  return text
     .replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/?#@]*@)?([^\s/?#]*)([^\s?#]*)(\?[^\s#]*)?(#\S*)?/gi,
       (_match, scheme: string, user: string | undefined, host: string, path: string, query: string | undefined, fragment: string | undefined) =>
         `${scheme}${user ? "[redacted]@" : ""}${host}${path}${query ? "?[redacted]" : ""}${fragment ? "#[redacted]" : ""}`)
@@ -125,7 +180,6 @@ export function redactSecrets(text: string, values: Iterable<string> = []): stri
     .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{16,}/g, "[redacted]")
     .replace(/\bx(?:ox[abposr]|app)-[A-Za-z0-9-]{10,}/g, "[redacted]")
     .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}/g, "[redacted]");
-  return redactValues(shapes, values);
 }
 
 /**

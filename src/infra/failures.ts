@@ -1,5 +1,5 @@
 import { HouseholdError, OwnerError } from "../core/errors";
-import { redactSecrets } from "../core/redact";
+import { secretsRedactor } from "../core/redact";
 import { errorRef } from "./mcp-server";
 
 /** An error as text, whatever was thrown (an object whose `toString` throws too). */
@@ -31,7 +31,8 @@ export function failureAnswer(error: unknown, what: string, sink?: FailureSink):
   // The ref goes in after, never through the redactor, so it always matches what the caller was told.
   let line: string;
   try {
-    const [head, details] = [redactSecrets(what, sink?.secrets() ?? []), redactSecrets(describeError(error), sink?.secrets() ?? [])];
+    const redact = secretsRedactor(sink?.secrets() ?? []);
+    const [head, details] = [redact(what), redact(describeError(error))];
     line = `${head} failed (ref ${ref}): ${details}`;
   }
   catch { line = `request failed (ref ${ref}): [details withheld: they could not be redacted]`; }

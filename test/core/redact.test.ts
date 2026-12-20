@@ -188,3 +188,27 @@ test("redactValues takes any number of values of any size", () => {
   // Overlapping values: the longest at the earliest place, once.
   expect(redactValues("xabcdex", ["abc", "bcde", "abcd"], "#", 1)).toBe("x#ex");
 });
+
+test("the web chat masks an inbox URL's credentials only: never a search, a setting, a sort, a slug or a fragment", () => {
+  const household = {
+    keys: [], houses: [{
+      name: "work", network: { allow: [] }, pets: [], people: { owners: [] }, channels: [],
+      inboxes: [
+        { source: { kind: "rss", url: "https://hnrss.org/newest?q=machine-learning&points=100" } },
+        { source: { kind: "json", url: "https://api.open-meteo.com/v1/forecast?latitude=41.39&longitude=2.17&timezone=Europe/Madrid&current=temperature_2m" } },
+        { source: { kind: "json", url: "https://api.example.com/v1/items?sort=created_at&since=2024-01-01&region=us-east-1" } },
+        { source: { kind: "rss", url: "https://blog.example.com/blog/my-long-article-category-feed/rss.xml#latest-posts" } },
+        { source: { kind: "json", url: "https://feeduser:feedpass99@feeds.example.com/u/a8f3k2m9q7x1z5w4v6b0/items?api_key=Zk81mQpL02xx&page=2&auth=true" } },
+        { source: { kind: "rss", url: "https://f.example/rss", headers: { "User-Agent": "Household feed reader", Accept: "application/rss+xml", "Cache-Control": "no-cache", "X-Passcode": "pc-77881234", "X-JWT-Assertion": "eyJhbGciOiJIUzI1NiJ9.e30.abc12345", "X-Author": "Someone Named" } } },
+      ],
+    }],
+  } as unknown as Household;
+  const secrets = chatSecrets(household);
+  expect(secrets.sort()).toEqual(["Someone Named", "Zk81mQpL02xx", "a8f3k2m9q7x1z5w4v6b0", "eyJhbGciOiJIUzI1NiJ9.e30.abc12345", "feeduser", "feeduser:feedpass99", "feedpass99", "pc-77881234"].sort());
+  const redact = valuesRedactor(secrets);
+  for (const text of [
+    "HN about machine-learning; 12°C in Europe/Madrid; deploy to us-east-1 since 2024-01-01",
+    "order by created_at; read my-long-article-category-feed and #latest-posts", "page=2 and points=100",
+  ]) expect(redact(text)).toBe(text);
+  expect(redact("key Zk81mQpL02xx, pass feedpass99, path a8f3k2m9q7x1z5w4v6b0")).toBe("key [redacted], pass [redacted], path [redacted]");
+});

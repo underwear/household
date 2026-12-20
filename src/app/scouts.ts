@@ -17,7 +17,7 @@ import { withoutHidden } from "../core/hidden-text";
 import { channelKey, parsePlaceKey, petPlaceKey } from "../core/channels";
 import { quietly } from "./quietly";
 import { HouseholdError } from "../core/errors";
-import { redactValues } from "../core/redact";
+import { valuesRedactor } from "../core/redact";
 import type { HomeHandle } from "./homes";
 
 export interface ScoutDeps {
@@ -163,6 +163,8 @@ export class Scouts {
   private runs: ScoutRun[];
   private launches = new Map<string, NonNullable<Pet["scout"]>>();
   private secrets = new Map<string, string[]>();
+  /** Each run's redactor (`redact`), for the list of values it was made for. */
+  private redactors = new Map<string, { values: string[]; redact: (text: string) => string }>();
   private controls = new Map<string, Set<AbortController>>();
   private activities = new Map<string, number>();
   private pending = new Map<string, number>();
@@ -266,7 +268,14 @@ export class Scouts {
    * `text` with the run's values masked, as they are and URL-encoded or in base64 (`redactValues`), at any length:
    * a secret of one character too (a run's own values; a garbled diagnostic is the price of a value that short).
    */
-  redact(_house:string,id:string,text:string): string { return redactValues(text,this.secrets.get(id)??[],"[masked]",1); }
+  redact(_house:string,id:string,text:string): string {
+    // One redactor per run while its values stay the same list (every change sets a new one).
+    const values=this.secrets.get(id)??[], kept=this.redactors.get(id);
+    if (kept?.values===values) return kept.redact(text);
+    const redact=valuesRedactor(values,"[masked]",1);
+    if (this.secrets.has(id)) this.redactors.set(id,{values,redact});
+    return redact(text);
+  }
   redactPayload(c:PetIdentity,value:unknown):unknown {
     if (!this.isScout(c)) return value;
     if(typeof value==="string") return this.redact(c.house,c.pet,value);
@@ -863,7 +872,7 @@ export class Scouts {
       await this.deps.launch();
       if(this.deps.discarding?.(r))throw new Error("Its VM is not removed yet");
       await this.deps.remove(r);
-      this.secrets.delete(r.id);this.tasked.delete(r.id);for(const id of this.uncertain.keys())if(id.startsWith(`${r.id}:`))this.uncertain.delete(id);
+      this.secrets.delete(r.id);this.redactors.delete(r.id);this.tasked.delete(r.id);for(const id of this.uncertain.keys())if(id.startsWith(`${r.id}:`))this.uncertain.delete(id);
       this.update(r,n=>{n.cleanupPending=false;});await notice().catch(()=>{});
       if(initial&&status!=="done"&&!r.probe&&!r.byOwner)this.toParent(r,`Household: scout ${r.id} ${status}.`);
       this.log(`scout ${r.house}/${r.id} ${r.status}`);
@@ -944,7 +953,7 @@ export class Scouts {
     }
   }
   start(){this.timer=setInterval(()=>void this.tick().catch(()=>this.log("scout lifecycle check failed")),30_000);}
-  async stop(){clearInterval(this.timer);for(const id of this.cards.keys())this.settle(id);for(const set of this.controls.values())for(const c of set)c.abort();for(const r of this.runs.filter(r=>!terminal(r.status)))await this.end(r,"cancelled").catch(()=>{});this.secrets.clear();}
+  async stop(){clearInterval(this.timer);for(const id of this.cards.keys())this.settle(id);for(const set of this.controls.values())for(const c of set)c.abort();for(const r of this.runs.filter(r=>!terminal(r.status)))await this.end(r,"cancelled").catch(()=>{});this.secrets.clear();this.redactors.clear();}
 }
 function mergeFiles(a:ScoutFile[],b:ScoutFile[]){return [...new Map([...a,...b].map(f=>[f.id,f])).values()];}
 
