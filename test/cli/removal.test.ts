@@ -89,3 +89,25 @@ test("`house kept retry` and `house kept rm` act on a deletion recorded for the 
   expect(forgotten.calls.at(-1)).toEqual({ method: "DELETE", path: "/api/kept-vms/work/sibling?vm=id%3Aold&action=forget" });
   expect(forgotten.out).toContain("the record of work/sibling is forgotten; nothing was deleted");
 });
+
+test("the service stopping while it handles a command is said in a line, exit 1, never a stack trace", async () => {
+  const { createServer } = await import("node:net");
+  for (const cut of ["before the answer", "halfway through the answer"]) {
+    const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
+    // A service that takes the request, then goes (killed): the connection closes under the CLI.
+    const server = createServer((socket) => socket.once("data", () => {
+      if (cut !== "before the answer") socket.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 200\r\n\r\n{\"result\":");
+      socket.destroy();
+    }));
+    await new Promise<void>((done) => server.listen(resolvePaths(dirs).socket, done));
+    try {
+      const proc = Bun.spawn([process.execPath, cli, "bot", "rm", "work", "chair", "--delete-files"], { env: { ...process.env, ...dirs }, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect([cut, code]).toEqual([cut, 1]);
+      expect(out).toBe("");
+      expect(err).toBe("the Household service stopped while it was handling this command, before it answered: part of it may be done; check `house status`\n");
+    } finally {
+      await new Promise<void>((done) => server.close(() => done()));
+    }
+  }
+});

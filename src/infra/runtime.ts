@@ -99,10 +99,10 @@ export type PetRuntime = Pick<ContainerRuntime,
   /** Sets labels on a VM, running or not, changing nothing else. */
   label?(name: string, labels: Record<string, string>): Promise<void>;
   /**
-   * Removes a named disk no VM mounts any more, and resolves only once it is gone; no-op when a listing that worked
-   * says there is none. A failed read is a failure, never absence.
+   * Removes a named disk no VM mounts any more, and resolves only once it is gone: "removed", or "absent" when a
+   * listing that worked says there was none. A failed read is a failure, never absence.
    */
-  removeDisk?(name: string): Promise<void>;
+  removeDisk?(name: string): Promise<"removed" | "absent">;
   /**
    * Removes the VM `name` only if it is there with every label `expected` has: "removed" once it is gone (checked),
    * "absent" when there was none, "mismatch" when the one there is another (nothing is touched), "replaced" when it
@@ -141,6 +141,8 @@ export type PetRuntime = Pick<ContainerRuntime,
   mountedShares?(names?: readonly string[]): { shares: import("./microsandbox-runtime").MountedShare[]; unknown?: string };
   /** Why these folders alone would reach the runtime's own files; none when they would not. */
   msbOverlap?(folders: readonly string[]): string | undefined;
+  /** Why a folder cannot be shared because it would put the runtime's own files in bots' reach, said of that share; none when it would not. */
+  msbShareRefusal?(folder: string): string | undefined;
   /** The isolation predicate's view now: the folders bots can reach (with identities) and its verdict. */
   msbReach?(): import("../infra/microsandbox-isolation").MsbReach;
   /** Tells the runtime where the shared folders mounted in placed VMs are (all the isolation check counts of shares). */

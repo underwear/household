@@ -18,6 +18,8 @@ const WORK = `${HOME}/work`;
  */
 const INTERNAL = ["ToolSearch", "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TaskOutput", "TaskStop", "BashOutput", "KillShell", "ListMcpResourcesTool", "ReadMcpResourceTool"];
 const HOUSEHOLD_TOOL = `mcp__${MCP_SERVER}__`;
+/** Whether `tool` is one of Household's own (its MCP server's). */
+export const isHouseholdTool = (tool: string) => tool.startsWith(HOUSEHOLD_TOOL);
 
 const text = (value: unknown): string => (typeof value === "string" ? value.toWellFormed().replace(/\s+/g, " ").trim() : "");
 

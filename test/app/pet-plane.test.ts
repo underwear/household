@@ -382,9 +382,10 @@ test("a deletion never touches another VM under the name, another Household's, n
   expect(await plane.deleteVm({ ...vm("home", "other"), vm: "id:same", phase: "asked" }, never)).toEqual({ skipped: "a VM of another Household has its name" });
   // Covering no VM, or finding none: only a disk named for this instance goes, with no VM under the name; one of a
   // legacy name stays (it may be another's). Covering no VM with one under the name now: refused, nothing touched.
-  runtime.disks.add("household.work.gone.docker");
+  runtime.disks.add("household.work.gone.docker").add("household.work.gone.me.docker");
   expect(await plane.deleteVm({ ...vm("work", "gone"), phase: "asked" }, never)).toEqual({ done: true, vm: "absent", disk: "deleted" });
-  expect(await plane.deleteVm({ ...vm("work", "gone"), vm: chair, phase: "asked" }, never)).toEqual({ done: true, vm: "absent", disk: "deleted" });
+  // Its disk was gone already the second time: said so, never "deleted".
+  expect(await plane.deleteVm({ ...vm("work", "gone"), vm: chair, phase: "asked" }, never)).toEqual({ done: true, vm: "absent", disk: "absent" });
   expect(await plane.deleteVm({ ...vm("home", "other"), phase: "asked" }, never)).toEqual({ skipped: "a VM of another Household has its name: nothing of it is deleted while one is there" });
   expect(runtime.calls.filter((call) => call.startsWith("rm"))).toEqual(["rm disk household.work.gone.me.docker", "rm disk household.work.gone.me.docker"]);
   expect([...runtime.disks].sort()).toEqual(["household.home.other.docker", "household.work.chair.me.docker", "household.work.gone.docker", "household.work.sibling.me.docker"]);

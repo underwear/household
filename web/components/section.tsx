@@ -44,7 +44,7 @@ function outcomeText({ pet, vm, disk, note, files }: NonNullable<WriteView["outc
   if (vm === "skipped") return `${pet}: its VM was not deleted${why}; nothing of it was removed.`;
   if (vm === "pending" || vm === "failed") return `${pet}: its VM is not deleted yet${why}; Household tries again on each reload.`;
   const pending = files === "pending" ? ` Its files are not removed yet${disk !== "kept" ? why : ""}; Household tries again on each reload.` : "";
-  return `${pet}: ${vm === "deleted" ? "its VM was deleted" : "its VM was gone already"}, its Docker disk ${disk === "deleted" ? "deleted" : disk === "pending" ? "not yet" : `kept${why}`}.${pending}`;
+  return `${pet}: ${vm === "deleted" ? "its VM was deleted" : "its VM was gone already"}, its Docker disk ${disk === "deleted" ? "deleted" : disk === "absent" ? "was gone already" : disk === "pending" ? "not yet" : `kept${why}`}.${pending}`;
 }
 
 /** Edit and Remove, at a row's end. */

@@ -25,6 +25,8 @@ export interface DiskStatusSource {
   /** Which boot its VM is in now, as the runtime records it on the host (`PetPlane.bootOf`); null when that cannot be told. */
   boot(house: string, pet: string): Promise<string | null>;
   now(): number;
+  /** When the next regular sample is due (`Monitoring.nextSampleAt`): read only, it makes none. */
+  nextSampleAt?(): number;
 }
 
 /**
@@ -40,7 +42,13 @@ function sampleOf(sample: MetricSample | null | undefined, placed: PlacedNow | u
  * plain text for a model. Read-only, for the caller's own VM: the identity is the relay's, never an argument.
  */
 export function diskStatusTool(source: DiskStatusSource): McpTool<PetIdentity> {
-  const noFigures = "No storage figures for you yet: Household measures every minute, and the first figures after a start take a minute or two. Try again shortly.";
+  // Not measured yet is a state, not a failure: an answer that says when to ask again, never a tool error.
+  const measuring = (now: number) => {
+    // The next regular sample, and a few seconds for it to be taken.
+    const next = source.nextSampleAt?.() ?? now + METRICS_INTERVAL_MS;
+    const seconds = Math.max(5, Math.ceil((next - now) / 1000) + 5);
+    return `No storage figures for you yet: Household measures every ${METRICS_INTERVAL_MS / 1000} s; try again in about ${seconds} s.`;
+  };
   return {
     name: DISK_STATUS_TOOL,
     description:
@@ -53,8 +61,10 @@ export function diskStatusTool(source: DiskStatusSource): McpTool<PetIdentity> {
       const last = source.last(house, pet);
       if (last === undefined) throw new HouseholdError("Storage figures are unavailable: Household's measurements are not running. Tell your human if you need them.");
       const placed = await source.placed(house, pet);
-      const own = sampleOf(last, placed), now = source.now();
-      if (!own) throw new HouseholdError(noFigures);
+      const own = sampleOf(last, placed);
+      const now = source.now();
+      // None of this VM yet (it has just started): it is measured with the next regular sample; nothing is asked here.
+      if (!own) return measuring(now);
       if (now - own.at > DISK_STATUS_LATE_MS) throw new HouseholdError(`Storage figures are late: the last sample was taken ${ago(own.at, now)}, and Household measures every minute. Try again in a few minutes; tell your human if they stay late.`);
       let parent: Parameters<typeof diskStatusText>[2];
       if (placed?.parent) {
@@ -64,7 +74,7 @@ export function diskStatusTool(source: DiskStatusSource): McpTool<PetIdentity> {
       // The room left in the home is the allowance of the boot it was measured in: a restart since starts a fresh one.
       const boot = own.status === "ok" ? await source.boot(house, pet).catch(() => null) : null;
       const text = diskStatusText(own, now, parent, own.status === "ok" ? roomBoot(own, boot) : undefined);
-      if (!text) throw new HouseholdError(noFigures);
+      if (!text) return measuring(now);
       return text;
     },
   };

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { SubscriptionKeys } from "../../src/app/subscription-keys";
 import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
 import { hostKeepers } from "../../src/app/agents";
+import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
 import type { KeeperOptions } from "../../src/app/subscription-keys";
 import type { PlacedPet } from "../../src/app/agents";
 import { keySecret } from "../../src/app/gateway";
@@ -58,4 +59,48 @@ test("the host keeper refreshes each key's dedicated store, beside the config, o
   const keeper = hostKeepers(join(dir, "config", "household.yaml"), { async refresh(home) { homes.push(home); throw new Error("no store"); } }).get(codexAppServer.name)!;
   await expect(keeper({ keys: [key], onToken() {} })).rejects.toThrow("authentication is unavailable or invalid");
   expect(homes).toEqual([join(dir, "config", "codex-auth", "codex")]);
+});
+
+test("keepers built through hostKeepers share their refresher's reservations and failures: one renewal of a store at a time, one backoff", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const config = join(tempDir(), "config");
+  const store = join(config, "codex-auth", "codex");
+  mkdirSync(store, { recursive: true });
+  // Valid two more hours: due, still usable.
+  const now = Date.now();
+  const claims = { iat: Math.floor((now - 8 * 3_600_000) / 1000), exp: Math.floor((now + 2 * 3_600_000) / 1000), "https://api.openai.com/auth": { chatgpt_account_id: "account-1" } };
+  writeFileSync(join(store, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "account-1", access_token: `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`, refresh_token: "refresh-test" } }));
+  const held: boolean[] = [];
+  // The store stays as it was: the renewal fails, a backoff is recorded.
+  const refresher: CodexRefresher = new CodexRefresher(async () => { held.push(refresher.reservations.has(store)); });
+  const keeper = hostKeepers(join(config, "household.yaml"), refresher).get(codexAppServer.name)!;
+  const subscription = { name: "codex", provider: "openai" as const, value: "codex-chatgpt:account-1" };
+  (await keeper({ keys: [subscription], onToken() {} })).stop();
+  // Its renewal was held in the refresher's own map, and its outcome recorded there.
+  expect(held).toEqual([true]);
+  expect(refresher.reservations.size).toBe(0);
+  expect(refresher.failures.get(store)?.count).toBe(1);
+  // A second keeper for the store sees that backoff: no exchange of its own.
+  (await keeper({ keys: [subscription], onToken() {} })).stop();
+  expect(held).toEqual([true]);
+});
+
+test("the live tokens the keepers publish are what a provider's error is checked against, current as they republish", async () => {
+  const { logSafeAgentEvent } = await import("../../src/app/scout-redaction");
+  let publish!: (token: string) => Promise<void>;
+  const keeper = async (options: KeeperOptions) => {
+    publish = async (token) => { await options.onToken("codex", token); };
+    await publish("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sigXtN9q");
+    return { stop() {} };
+  };
+  const manager = new SubscriptionKeys(join(tempDir(), "secrets"), () => {}, new Map([[codexAppServer.name, keeper]]));
+  (await manager.prepare([pet], [key])).commit();
+  // As the daemon redacts a failed turn: the marker from the config, and the keepers' live tokens.
+  const shown = (error: string) => logSafeAgentEvent({ kind: "turn-failed", error }, (text) => text, () => [key.value, ...manager.tokens()]);
+  const hidden = "The model provider refused the request (HTTP 401). Its message may have quoted part of a key, so it is not shown.";
+  expect(shown("status 401: token eyJhbG…tN9q expired")).toEqual({ kind: "turn-failed", error: hidden });
+  await publish("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIyIn0.sigZpW7k");
+  expect(manager.tokens()).toEqual(["eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIyIn0.sigZpW7k"]);
+  expect(shown("status 401: token …ZpW7k expired")).toEqual({ kind: "turn-failed", error: hidden });
+  expect(shown("status 401: token expired")).toEqual({ kind: "turn-failed", error: "status 401: token expired" });
 });

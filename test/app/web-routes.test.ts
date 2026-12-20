@@ -530,10 +530,15 @@ test("removing a bot or a workspace asks for their VMs' deletion; a kept VM is d
   expect(await (await call("GET", "/api/kept-vms")).json()).toEqual(kept);
   const before = await text();
   // What becomes of the files is never assumed: without the owner's choice, refused before anything is asked or edited.
-  for (const path of ["/api/houses/work/pets/sibling", "/api/houses/work/pets/old?files=archive", "/api/houses/work"]) {
-    const refused = await call("DELETE", path);
+  for (const [path, said] of [
+    ["/api/houses/work/pets/sibling", "say what becomes of the bot's files: files=keep (its home folder archived, with its memory) or files=delete"],
+    ["/api/houses/work/pets/old?files=archive", "say what becomes of the bot's files: files=keep (its home folder archived, with its memory) or files=delete"],
+    // A workspace's: its bots' files, each one's home.
+    ["/api/houses/work", "say what becomes of its bots' files: files=keep (each one's home folder archived, with its memory) or files=delete"],
+  ]) {
+    const refused = await call("DELETE", path!);
     expect(refused.status).toBe(400);
-    expect(((await refused.json()) as { error: string }).error).toContain("files=keep (its home folder archived, with its memory) or files=delete");
+    expect(((await refused.json()) as { error: string }).error).toBe(said!);
   }
   expect(await text()).toBe(before);
   expect(deletions.all()).toEqual([]);
@@ -1097,7 +1102,7 @@ test("an upgrade keeps a bot's charts: unbound samples from before stay in the a
   expect(await shown()).toEqual([1, 2, 3, 4]);
   // The bot itself never gets an unbound sample: its last, unbound, is no figure for disk_status.
   const tool = diskStatusTool({ last: () => legacy.at(-1)!, placed: async () => ({ placement: "bot", vm: "vm-1" }), boot: async () => null, now: () => 3 });
-  await expect(tool.call({ house: "work", pet: "sibling" }, {})).rejects.toThrow("No storage figures for you yet");
+  expect(await tool.call({ house: "work", pet: "sibling" }, {})).toStartWith("No storage figures for you yet");
   const bound = diskStatusTool({ last: () => samples.at(-1)!, placed: async () => ({ placement: "bot", vm: "vm-1" }), boot: async () => null, now: () => 5 });
   expect(await bound.call({ house: "work", pet: "sibling" }, {})).toContain("home (~): 4 B on the host");
 });

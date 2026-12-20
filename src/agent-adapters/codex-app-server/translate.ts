@@ -57,7 +57,7 @@ export function translatePacket(payload: unknown): AgentEvent[] {
     case "item/completed": {
       if (item.type === "contextCompaction") return [{ kind: "session-started", continues: true }];
       const tool = toolOf(item);
-      return tool ? [closed, { kind: "tool-finished", tool: tool.tool, ...turn, call: text(item.id), ...(typeof item.durationMs === "number" ? { ms: item.durationMs } : {}), ...((item.exitCode !== undefined && item.exitCode !== null && item.exitCode !== 0) || item.status === "failed" || item.error ? { failed: true } : {}) }] : [];
+      return tool ? [closed, { kind: "tool-finished", tool: tool.tool, ...turn, call: text(item.id), ...(typeof item.durationMs === "number" ? { ms: item.durationMs } : {}), ...((item.exitCode !== undefined && item.exitCode !== null && item.exitCode !== 0) || item.status === "failed" || item.error ? { failed: true } : {}), ...(item.type === "mcpToolCall" && item.server === "household" ? { household: true as const } : {}) }] : [];
     }
     case "turn/completed": {
       const completed = record(p.turn), id = text(completed.id);

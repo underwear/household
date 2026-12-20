@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AgentEvent, DialogIdentity } from "../../core/agent-events";
-import { actionOf, short as cut } from "./actions";
+import { actionOf, isHouseholdTool, short as cut } from "./actions";
 
 // Claude Code hook payloads → agent-neutral events. Payload shapes: test/agent-adapters/fixtures/.
 // Unknown hooks and malformed payloads give no events.
@@ -80,9 +80,9 @@ export function translateHook(payload: unknown): AgentEvent[] {
       return DIALOG_TOOLS.includes(tool) ? [started, dialogFor(tool, input, call)] : [started];
     }
     case "PostToolUse":
-      return [...(tool && hook.tool_input ? [{ kind: "dialog-closed" as const, input: fingerprint(tool, input), ...call }] : []), { kind: "tool-finished", tool, ...call, ...ms }];
+      return [...(tool && hook.tool_input ? [{ kind: "dialog-closed" as const, input: fingerprint(tool, input), ...call }] : []), { kind: "tool-finished", tool, ...call, ...ms, ...(isHouseholdTool(tool) ? { household: true as const } : {}) }];
     case "PostToolUseFailure":
-      return [...(tool && hook.tool_input ? [{ kind: "dialog-closed" as const, input: fingerprint(tool, input), ...call }] : []), { kind: "tool-finished", tool, ...call, ...ms, failed: true }];
+      return [...(tool && hook.tool_input ? [{ kind: "dialog-closed" as const, input: fingerprint(tool, input), ...call }] : []), { kind: "tool-finished", tool, ...call, ...ms, failed: true, ...(isHouseholdTool(tool) ? { household: true as const } : {}) }];
     case "PermissionRequest":
       return [dialogFor(tool, input, call)];
     case "PermissionDenied": {

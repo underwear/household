@@ -41,7 +41,7 @@ export type FilesChoice = "keep" | "delete";
 export const FILES_CHOICES: readonly FilesChoice[] = ["keep", "delete"];
 
 /** How an intent's VM and disk went, kept while what its bot leaves besides is removed (`purging`). */
-export interface Teardown { vm: "deleted" | "absent"; disk: "deleted" | "kept"; diskKept?: string }
+export interface Teardown { vm: "deleted" | "absent"; disk: "deleted" | "absent" | "kept"; diskKept?: string }
 
 /**
  * The owner's (or a helper's own) wish that one agent's VM and its Docker disk go: kept in the records until both are
@@ -130,7 +130,8 @@ export interface DeletionOutcome {
   pet: string;
   /** `superseded`: the name is another agent's now (one put in its place since): nothing of either was touched. */
   vm: "deleted" | "absent" | "skipped" | "pending" | "failed" | "needs-owner" | "superseded";
-  disk: "deleted" | "kept" | "pending";
+  /** `absent`: it was gone already. */
+  disk: "deleted" | "absent" | "kept" | "pending";
   note?: string;
   /**
    * A bot's deletion that takes its files: its home archived (`archive`: where, on the host) or deleted, with its memory,
@@ -167,7 +168,7 @@ export function outcomeLine(house: string, outcome: DeletionOutcome): string {
   if (vm === "superseded") return `${name}: not deleted: the name is another bot's now${why}; nothing was removed`;
   if (vm === "pending" || vm === "failed") return `${name}: its VM is ${vm === "failed" ? "not deleted yet" : "being deleted"}${why}; each reload tries again (\`house kept\` shows how it goes)`;
   const vmText = vm === "deleted" ? "its VM was deleted" : "its VM was gone already";
-  const diskText = disk === "deleted" ? "its Docker disk deleted" : disk === "pending" ? "its Docker disk not yet" : `its Docker disk kept${why}`;
+  const diskText = disk === "deleted" ? "its Docker disk deleted" : disk === "absent" ? "its Docker disk was gone already" : disk === "pending" ? "its Docker disk not yet" : `its Docker disk kept${why}`;
   return `${name}: ${vmText}, ${diskText}${filesText(outcome)}`;
 }
 
@@ -211,7 +212,7 @@ const intentSchema = z.object({
   needsOwner: z.string().optional(),
   diskKept: z.string().optional(),
   files: z.enum(["keep", "delete"]).optional(),
-  teardown: z.object({ vm: z.enum(["deleted", "absent"]), disk: z.enum(["deleted", "kept"]), diskKept: z.string().min(1).optional() }).optional(),
+  teardown: z.object({ vm: z.enum(["deleted", "absent"]), disk: z.enum(["deleted", "absent", "kept"]), diskKept: z.string().min(1).optional() }).optional(),
   archive: z.string().regex(ARCHIVE_NAME).optional(),
   homeMoved: z.literal(true).optional(),
   revoked: z.literal(true).optional(),

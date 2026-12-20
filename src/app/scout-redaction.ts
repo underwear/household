@@ -1,5 +1,6 @@
 import type { AgentEvent } from "../core/agent-events";
 import type { DialogAnswer, DialogQuestion, QuestionAnswer } from "../core/dialog";
+import { redactProviderText } from "../core/redact";
 
 /** Redact only human-visible fields. Protocol IDs and discriminants are never credential text. */
 export function redactAgentEvent(event: AgentEvent, redact: (text: string) => string): AgentEvent {
@@ -12,6 +13,16 @@ export function redactAgentEvent(event: AgentEvent, redact: (text: string) => st
     case "tool-started": return { ...event, summary: redact(event.summary), ...(event.action ? { action: { ...event.action, ...(event.action.target ? { target: redact(event.action.target) } : {}), ...(event.action.says ? { says: redact(event.action.says) } : {}) } } : {}) };
     default: return event;
   }
+}
+
+/**
+ * A bot's event as the owner's log and the chat get it: a scout's secrets masked (`scoutRedact`), and a failed turn's
+ * error, which is a provider's or a harness's own text (a refused key's 401 quotes the key's ends), with every
+ * credential shape and every piece of a stored credential (`credentials`) taken out.
+ */
+export function logSafeAgentEvent(event: AgentEvent, scoutRedact: (text: string) => string, credentials: () => Iterable<string>): AgentEvent {
+  const masked = redactAgentEvent(event, scoutRedact);
+  return masked.kind === "turn-failed" ? { ...masked, error: redactProviderText(masked.error, credentials()) } : masked;
 }
 
 /**

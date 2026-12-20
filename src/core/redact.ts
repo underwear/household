@@ -78,6 +78,10 @@ export function redactSecrets(text: string, values: Iterable<string> = []): stri
     .replace(/([?&#;](?:access_token|refresh_token|id_token|token|key|api_key|apikey|secret|client_secret|password|code|sig|signature)=)[^&#;\s]+/gi, "$1[redacted]")
     .replace(/(?<!\d)\d{5,}:[A-Za-z0-9_-]{30,}/g, "[redacted]")
     .replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*/g, "[redacted]")
+    // A key as providers print it back, masked in the middle (`sk-abc1****…1234`, `sk-proj-…wxyz`): its ends are still its
+    // own. Before the whole-key rule, which would take a long visible start alone and leave the end behind.
+    .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]*(?:[*•…]|\.{2,})(?:[A-Za-z0-9_*•…-]|\.(?=[A-Za-z0-9_*•….-]))*/g, "[redacted]")
+    .replace(/\b[A-Za-z0-9_-]*[A-Za-z0-9](?:\*{3,}|•{3,})[A-Za-z0-9][A-Za-z0-9_-]*/g, "[redacted]")
     .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{16,}/g, "[redacted]")
     .replace(/\bx(?:ox[abposr]|app)-[A-Za-z0-9-]{10,}/g, "[redacted]")
     .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}/g, "[redacted]");
@@ -91,4 +95,87 @@ export function redactSecrets(text: string, values: Iterable<string> = []): stri
 export function sanitizeDescription(text: string, max = 300): string {
   const flat = redactSecrets(text.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, " ").replace(/\s+/g, " ").trim());
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+/** The shortest credential part of a stored value (`credentialParts`) an echo is looked for of. */
+const MIN_CREDENTIAL = 8;
+
+/**
+ * The credential parts of a stored value, raw and percent-encoded: the value of each `name=value` pair (a query's), the
+ * password of `user:password`, the token after a scheme (`Bearer <token>`); a value with none of those whole. Never a
+ * label, a user name, a sign-in's marker (`word-word:<id>`) or a URL; nothing shorter than `MIN_CREDENTIAL`.
+ */
+function credentialParts(value: string): string[] {
+  if (value.includes("://") || /^[a-z]+(?:-[a-z]+)+:/.test(value)) return [];
+  const words = value.trim().split(/\s+/);
+  const token = words[words.length - 1]!.replace(/^\?/, "").replace(/@$/, "");
+  const parts = token.split("&").flatMap((pair) => {
+    const assigned = /^[A-Za-z_][A-Za-z0-9_.\-[\]]*=(.+)$/.exec(pair)?.[1];
+    if (assigned !== undefined) return [assigned];
+    const password = /^[^:/\s]+:(\S+)$/.exec(pair)?.[1];
+    return [password ?? pair];
+  });
+  // Its encoded form only where it has one (a lone surrogate has none): never a reason the raw form is not checked.
+  const encoded = (part: string) => { try { return [encodeURIComponent(part)]; } catch { return []; } };
+  return [...new Set(parts.filter((part) => part.length >= MIN_CREDENTIAL).flatMap((part) => [part, ...encoded(part)]))];
+}
+
+/** What providers mask the middle of an echoed key with. */
+const ECHO_MASKS = ["*", "•", "…", "..."];
+/** A whole key, or a key's prefix with its rest masked: the provider key shapes `redactSecrets` knows. */
+const KEY_SHAPES = [
+  /\b(?:sk|rk)-[A-Za-z0-9_-]{16,}/, /\b(?:sk|rk)-[A-Za-z0-9_-]*(?:\*{2,}|•|…|\.{3,})/, /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\./,
+  /(?<!\d)\d{5,}:[A-Za-z0-9_-]{30,}/, /\bx(?:ox[abposr]|app)-[A-Za-z0-9-]{10,}/, /\bgh[pousr]_[A-Za-z0-9]{20,}/,
+];
+/** The shortest piece of a credential (letters and digits both) that counts as an echo anywhere; its start or end beside a mask, `ECHO_END`. */
+const ECHO_PIECE = 6;
+const ECHO_END = 4;
+
+/**
+ * Whether a provider's text echoes one of the credentials Household stores or uses (`parts`: their credential parts,
+ * `credentialParts`; the one a provider echoes is one, as the gateway put it there): six characters of one in a row
+ * anywhere, letters and digits both; four or more of its start right before a mask, or of its end right after one
+ * (`AbCd****…`, `…W+X/9`); or a key's shape (`KEY_SHAPES`), which no error quotes for good. Plain substring scans, no
+ * splitting: `/`, `=` and `:` in a key are its characters.
+ */
+function echoesCredential(text: string, parts: readonly string[]): boolean {
+  for (const part of parts) {
+    for (let at = 0; at + ECHO_PIECE <= part.length; at++) {
+      const piece = part.slice(at, at + ECHO_PIECE);
+      if (/[A-Za-z]/.test(piece) && /[0-9]/.test(piece) && text.includes(piece)) return true;
+    }
+    for (let length = ECHO_END; length <= part.length; length++) {
+      const start = part.slice(0, length), end = part.slice(-length);
+      if (ECHO_MASKS.some((mask) => text.includes(start + mask) || text.includes(mask + end))) return true;
+    }
+  }
+  return KEY_SHAPES.some((shape) => shape.test(text));
+}
+
+/**
+ * The error codes and types model providers document, the most telling first: the only words of a refused request's
+ * text its fixed sentence ever repeats.
+ */
+const PROVIDER_ERROR_CODES = [
+  "invalid_api_key", "insufficient_quota", "rate_limit_exceeded", "context_length_exceeded", "model_not_found",
+  "billing_hard_limit_reached", "billing_not_active", "account_deactivated", "invalid_organization", "unsupported_country_region_territory",
+  "insufficient_permissions", "string_above_max_length", "content_policy_violation", "request_too_large", "server_is_overloaded",
+  "authentication_error", "permission_error", "not_found_error", "rate_limit_error", "overloaded_error", "billing_error",
+  "invalid_request_error", "api_error", "server_error", "timeout_error",
+];
+
+/**
+ * A provider's or a harness's own error text (a refused key's 401) for the owner's log: as it is, but with whole
+ * stored values taken out (`redactSecrets`); or, when it echoes a credential in any part (`echoesCredential`), not
+ * at all: a fixed sentence in its place, with its HTTP status and error code when it gives them. Never masked in
+ * part: a part masked is a part left.
+ */
+export function redactProviderText(text: string, values: Iterable<string>): string {
+  const stored = [...values];
+  if (!echoesCredential(text, stored.flatMap(credentialParts))) return redactSecrets(text, stored);
+  const status = /\b(?:HTTP|status)\b\D{0,20}?\b([1-5]\d\d)\b/i.exec(text)?.[1];
+  // Never a word of the text itself: only a documented code it names.
+  const code = PROVIDER_ERROR_CODES.find((each) => new RegExp(`(?<![A-Za-z0-9_])${each}(?![A-Za-z0-9_])`).test(text));
+  const said = [status ? `HTTP ${status}` : undefined, code].filter(Boolean).join(", ");
+  return `The model provider refused the request${said ? ` (${said})` : ""}. Its message may have quoted part of a key, so it is not shown.`;
 }

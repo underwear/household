@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { householdSecrets, redactSecrets, redactValues, sanitizeDescription } from "../../src/core/redact";
+import { householdSecrets, redactProviderText, redactSecrets, redactValues, sanitizeDescription } from "../../src/core/redact";
 import type { Household } from "../../src/core/household";
 
 test("known values go, longest first, from 3 characters on, also URL-encoded and in base64", () => {
@@ -27,6 +27,11 @@ test("what has a credential's shape goes, wherever it came from", () => {
     ["key sk-ant-api03-abcdefghijklmnopqrst", "key [redacted]"],
     ["xoxb-1234567890-abcdefghij and xapp-1-A0B1C2D3E4", "[redacted] and [redacted]"],
     ["ghp_abcdefghijklmnopqrstuvwxyz0123", "[redacted]"],
+    // A key as a provider prints it back, masked in the middle.
+    ["Incorrect API key provided: sk-qa12f**********3333. You can find it", "Incorrect API key provided: [redacted]. You can find it"],
+    ["key sk-proj-…wxyz refused", "key [redacted] refused"],
+    ["key sk-abc...wxyz refused", "key [redacted] refused"],
+    ["token ab12****cd34 refused", "token [redacted] refused"],
   ];
   for (const [text, redacted] of cases) expect(redactSecrets(text)).toBe(redacted);
   // Ordinary error text is left as it is.
@@ -88,4 +93,70 @@ test("a value with lone surrogates is masked in its normalized form too, as is a
   const value = "pw\uD800tail", normalized = value.toWellFormed();
   expect(normalized).toBe("pw\uFFFDtail");
   expect(redactSecrets(`got ${normalized} and ${encodeURIComponent(normalized)} back`, [value])).toBe("got [redacted] and [redacted] back");
+});
+
+test("redactSecrets takes a masked key whole, before the whole-key rule could leave its end", () => {
+  expect(redactSecrets("key sk-proj-AbCdEfGhIjKlMnOp****_x-y9 refused")).toBe("key [redacted] refused");
+});
+
+const HIDDEN = "Its message may have quoted part of a key, so it is not shown.";
+
+test("a provider's text that echoes any part of a stored key, or a key's shape, is hidden whole; only a documented code is kept", () => {
+  // The keys each case echoes, stored as Household stores them.
+  const stored = ["sk-qa12fAbCdEfGhIjKlMnOpQrStUvWxYz3333", "sk-proj-AbCdEfGhIjKlMnOp12_x-y9", "zq81-ABCDEFGH-x7w2", "ab12EfGh5678Ij90cd34",
+    "AbCd1234EfGh5678W+X/9=", "Ab3dEf9hJkLm0123a_Z9", "AKIAIOSFODNN7EXAMPLE", "Zz9988Yy7766Xx55A1b:", "Qr5599887766Ef12/3456"];
+  const leaks = [
+    "unexpected status 401 Unauthorized: Incorrect API key provided: sk-qa12f**************************3333. You can find your API key at https://platform.openai.com/account/api-keys.",
+    "unexpected status 401 Unauthorized: invalid x-api-key qa12f…3333 (key refused)",
+    "Incorrect API key provided: sk-proj-AbCdEfGhIjKlMnOp************_x-y9.",
+    "invalid key zq81…x7w2", "key sk-proj-…wxyz refused", "key sk-abc...wxyz refused", "token ab12****cd34 refused",
+    "refused key AbCd…W+X/9 here", "and AbCd...W+X/9.", "key ending …8W+X/9= refused",
+    "key:AbCd…W+X/9: invalid", "key=Ab3dEf9h...a_Z9", "x-api-key:Ab3d…a_Z9", "credential:AKIAIOSFODNN7 rejected",
+    "GET https://x.example/v1/AKIAIOSFODNN7/foo refused", "https://example.test/AbCd****W+X/9", "AbCd****W+X/9", "…A1b:",
+    "key:AbCd…W+X/9:invalid", "key sk-proj-AbCd•••• refused", "Qr55****12/3456",
+  ];
+  for (const text of leaks) expect([text, redactProviderText(text, stored).endsWith(HIDDEN)]).toEqual([text, true]);
+  expect(redactProviderText(leaks[0]!, stored)).toBe(`The model provider refused the request (HTTP 401). ${HIDDEN}`);
+  expect(redactProviderText("Incorrect API key provided: sk-abc_de****wxyz (status 401, code invalid_api_key)", [])).toBe(`The model provider refused the request (HTTP 401, invalid_api_key). ${HIDDEN}`);
+  // Never a word of the text: one that is no documented code is left out.
+  const said = redactProviderText("status 401: key sk-ab12****cd34 for my_plain_secret, quiet_orchid", []);
+  expect(said).toBe(`The model provider refused the request (HTTP 401). ${HIDDEN}`);
+});
+
+test("a provider's text that echoes no stored key stays as it is, whole stored values still taken out", () => {
+  // Stored values none of these texts holds a piece of (a sign-in's marker is no credential-shaped value).
+  const stored = ["codex-chatgpt:4f1c2a9e-7b3d-4c11-9e2f-0a1b2c3d4e5f", "Qm7Xk2Lp9Wv4Rt8Zs1Bn", "AKIAIOSFODNN7EXAMPLE", "Bearer hdr-0123456789abcdef"];
+  const readable = [
+    "You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at 6:42 PM.",
+    "Model **GPT-4** is not available in this workspace", "Loading…done", "Connection reset...retrying",
+    "No files matched src/**/config.json", "Provider returned 429…retry-after=120", "**Error**: context_length_exceeded",
+    "status…401 Unauthorized", "Retrying...", "retry at 12:30:45.", "code=4096 returned", "model=gpt-5 is not available",
+  ];
+  for (const text of readable) expect(redactProviderText(text, stored)).toBe(text);
+  expect(redactProviderText("bad value secret-thing", ["secret-thing"])).toBe("bad value [redacted]");
+});
+
+test("pieces come only from a stored value's credential part, letters and digits both: never a query's name, a user name; an echo of the part still goes", () => {
+  const household = { keys: [], houses: [{ name: "work", channels: [], secrets: [], inboxes: [
+    { source: { kind: "rss", url: "https://feed.example/rss?access_token=a8f3k2m9q7w1e5r4" } },
+    { source: { kind: "imap", username: "support_team", password: "Xy7pQ2rT9wLm" } },
+  ] }] } as unknown as Household;
+  const stored = householdSecrets(household);
+  for (const text of ["status 403: You do not have access to the model gpt-5. code model_not_found", "Model gpt-5-codex not supported", "user support_team has no seat"]) {
+    expect(redactProviderText(text, stored)).toBe(text);
+  }
+  for (const text of ["status 401: invalid token a8f3k2m9…", "login rejected for Xy7pQ2rT9wLm", "bad token …q7w1e5r4", "wrong password Xy7p****"]) {
+    expect([text, redactProviderText(text, stored).endsWith(HIDDEN)]).toEqual([text, true]);
+  }
+});
+
+test("an echo of a stored key's percent-encoded form is found as well", () => {
+  expect(redactProviderText("rejected key=…W%2BX%2F9", ["AbCd1234EfGh5678W+X/9"])).toEndWith(HIDDEN);
+});
+
+test("a stored value with no percent-encoding (a lone surrogate) breaks nothing: other text is kept, an echo of another key still goes", () => {
+  const stored = ["pass\uD800word-12345678", "AbCd1234EfGh5678W+X/9"];
+  expect(redactProviderText("status 429: rate limit reached, try again later", stored)).toBe("status 429: rate limit reached, try again later");
+  expect(redactProviderText("status 401: key AbCd…W+X/9 rejected", stored)).toEndWith(HIDDEN);
+  expect(redactProviderText("status 401: password pass\uD800word-1234… rejected", stored)).toEndWith(HIDDEN);
 });

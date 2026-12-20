@@ -297,3 +297,21 @@ test("a deleted bot's samples go: a bot made again under its name starts with no
   expect(monitoring.history("work", "b", "1h").samples).toHaveLength(2);
   await monitoring.stop();
 });
+
+test("before the first regular sample, disk_status answers when the next one comes, never an error; 100 calls sample nothing", async () => {
+  const { diskStatusTool } = await import("../../src/app/storage-tools");
+  const now = 11_000_000;
+  const probes: string[] = [];
+  const monitoring = new Monitoring(new MetricsStore(join(tempDir(), "metrics.db")),
+    async () => [{ house: "work", pet: "a", agent: "fixture", container: "a", placement: "bot", state: "running", vm: "vm-a" }],
+    async (_house, pet) => { probes.push(pet); return { ok: true, output: JSON.stringify(snapshot()) }; }, () => now);
+  // As the daemon wires it.
+  const tool = diskStatusTool({ last: (house, pet) => monitoring.last(house, pet), placed: async () => ({ placement: "bot", vm: "vm-a" }), boot: async () => null, now: () => now,
+    nextSampleAt: () => monitoring.nextSampleAt() });
+  try {
+    for (let i = 0; i < 100; i++) expect(await tool.call({ house: "work", pet: "a" }, {})).toBe("No storage figures for you yet: Household measures every 60 s; try again in about 65 s.");
+    expect(probes).toEqual([]);
+  } finally {
+    await monitoring.stop();
+  }
+});

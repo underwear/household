@@ -287,3 +287,26 @@ test("the gateway's own 426 to a WebSocket is no problem (the client uses HTTPS 
   expect(logLine(refused as never)).toMatchObject({ level: "info", text: `GET api.openai.com:443/v1/responses → 426 — ${WEBSOCKET_REFUSED}` });
   expect(logLine({ ...request, status: 426 } as never)?.level).toBe("warn");
 });
+
+test("a bot's call of Household's own tools that was refused is no problem, in either harness; its other failed tools and Household's own errors are", async () => {
+  const { translatePacket } = await import("../../src/agent-adapters/codex-app-server/translate");
+  const { translateHook } = await import("../../src/agent-adapters/claude-code-tmux/translate");
+  const { failureLog } = await import("../../src/app/bot-errors");
+  const path = join(tempDir(), "events.jsonl");
+  const events = new EventLog(path, () => {});
+  const finished = (events: { kind: string }[]) => events.filter((event) => event.kind === "tool-finished");
+  // What each harness reports of a refused call (`isError` with the tool's own words), and of a failed command.
+  for (const event of [
+    ...finished(translatePacket({ method: "item/completed", params: { turnId: "t1", item: { type: "mcpToolCall", id: "c1", server: "household", tool: "house_send", status: "failed", error: { message: "Recipient is not in your workspace; use house_members" } } } }) as { kind: string }[]),
+    ...finished(translateHook({ hook_event_name: "PostToolUseFailure", tool_name: "mcp__household__disk_status", tool_use_id: "c2", tool_input: {}, prompt_id: "t2" }) as { kind: string }[]),
+    ...finished(translatePacket({ method: "item/completed", params: { turnId: "t1", item: { type: "commandExecution", id: "c3", command: "make", exitCode: 2 } } }) as { kind: string }[]),
+    ...finished(translateHook({ hook_event_name: "PostToolUseFailure", tool_name: "Bash", tool_use_id: "c4", tool_input: { command: "make" }, prompt_id: "t2" }) as { kind: string }[]),
+  ]) events.agent("work", "sibling", event as never);
+  // A Household tool that really failed: Household logs it itself, as an error.
+  failureLog((text) => events.error(text))({ house: "work", pet: "sibling", what: "tool house_send", ref: "e-1", error: new Error("database is locked") });
+  const problems = readLog(path, { limit: 50, filter: { problems: true } }).lines.map((line) => line.text);
+  expect(problems).toEqual(["tool command failed", "tool Bash failed", "bot work/sibling: tool house_send failed (ref e-1): Error: database is locked"].map((text) => expect.stringContaining(text)));
+  const all = readLog(path, { limit: 50, filter: {} }).lines.map((line) => `${line.level} ${line.text}`);
+  expect(all).toContain("info tool household.house_send failed");
+  expect(all).toContain("info tool mcp__household__disk_status failed");
+});

@@ -1494,6 +1494,29 @@ test("presentation redaction does not change inbox correlation or native event i
   } finally { delivery.stop(); }
 });
 
+test("a provider's 401 that echoes a refused key's ends reaches the owner's log without any piece of the key", async () => {
+  const { logSafeAgentEvent } = await import("../../src/app/scout-redaction");
+  const { translatePacket } = await import("../../src/agent-adapters/codex-app-server/translate");
+  const stored = "sk-qa12fAbCdEfGhIjKlMnOpQrStUvWxYz3333";
+  const { delivery, send, post, sent, lines } = setup({ sanitizeEvent: (_h, _p, event) => logSafeAgentEvent(event, text => text, () => [stored]) });
+  try {
+    for (const message of [
+      "unexpected status 401 Unauthorized: Incorrect API key provided: sk-qa12f**************************3333. You can find your API key at https://platform.openai.com/account/api-keys.",
+      "unexpected status 401 Unauthorized: invalid x-api-key qa12f…3333 (key refused)",
+    ]) {
+      send("Task");
+      await waitFor(() => sent.length > 0);
+      const prompt = sent.pop()!.text;
+      await post({ kind: "prompt-accepted", text: prompt, turn: "t1" });
+      for (const event of translatePacket({ method: "turn/completed", params: { turn: { id: "t1", status: "failed", error: { message } } } })) await post(event);
+    }
+    const failed = lines.filter((line) => line.includes("turn failed"));
+    expect(failed).toHaveLength(2);
+    for (const fragment of ["qa12f", "3333", "sk-qa"]) expect(failed.join("\n")).not.toContain(fragment);
+    expect(failed[0]).toContain("turn failed: The model provider refused the request (HTTP 401). Its message may have quoted part of a key, so it is not shown.");
+  } finally { delivery.stop(); }
+});
+
 function inboxEvent(n: number, inbox = 'alerts', place = 'pet:sibling@c1') {
   return {origin:'inbox' as const,ref:`inbox-${n}` as MessageRef,place,text:`FULL_EXTERNAL_BODY_${n}`,header:{...fromChat(n,true),from:{id:`source-${inbox}`,name:inbox,trust:'guest' as const},channel:{...fromChat(n).channel,meta:{inbox,inboxTitle:inbox,eventTitle:`Event ${n}`,receivedAt:new Date(Date.UTC(2026,10,9,12,0,n)).toISOString()}},place:{id:place,kind:'pet-thread',title:'Sibling'}}};
 }

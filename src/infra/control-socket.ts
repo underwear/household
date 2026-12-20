@@ -52,7 +52,16 @@ export async function serveControl(
   return { stop: () => server.stop() };
 }
 
-/** Calls a daemon route. Resolves to undefined when no daemon is listening (routes never return undefined). */
+/** How a connection the service had taken ends when the service stops (dies, is killed) before it answers. */
+const CUT_OFF = new Set(["ECONNRESET", "EPIPE", "ECONNABORTED"]);
+
+const stoppedWhileAnswering = () =>
+  new HouseholdError("the Household service stopped while it was handling this command, before it answered: part of it may be done; check `house status`");
+
+/**
+ * Calls a daemon route. Resolves to undefined when no daemon is listening (routes never return undefined); a daemon
+ * that stops before it has answered is a `HouseholdError` saying so.
+ */
 export async function callControl<T>(socketPath: string, route: string, body?: unknown): Promise<T | undefined> {
   let response: Response;
   try {
@@ -64,9 +73,14 @@ export async function callControl<T>(socketPath: string, route: string, body?: u
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ECONNREFUSED") return undefined;
+    if (code && CUT_OFF.has(code)) throw stoppedWhileAnswering();
     throw error;
   }
-  const answer = (await response.json()) as { result: T; error?: string };
+  let answer: { result: T; error?: string };
+  try { answer = (await response.json()) as { result: T; error?: string }; } catch (error) {
+    if (CUT_OFF.has((error as NodeJS.ErrnoException).code ?? "")) throw stoppedWhileAnswering();
+    throw error;
+  }
   if (!response.ok) throw new HouseholdError(`daemon: ${answer.error}`);
   return answer.result;
 }

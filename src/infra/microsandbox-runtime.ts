@@ -150,7 +150,7 @@ export interface MicrosandboxOptions {
   msbRefusal?: string;
   /** The isolation predicate (`msbIsolation`) with the folders bots can reach now: before each launch, and on demand. */
   isolation?: { beforeLaunch(): string | undefined; check(extra?: readonly string[]): string | undefined;
-    overlap(folders: readonly string[]): string | undefined; reach(): MsbReach; track(shares: () => { shares: readonly string[]; unknown?: string }): void };
+    overlap(folders: readonly string[]): string | undefined; shareRefusal?(folder: string): string | undefined; reach(): MsbReach; track(shares: () => { shares: readonly string[]; unknown?: string }): void };
 }
 
 const PULL_ATTEMPTS = 3;
@@ -199,6 +199,8 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
 
   /** Why msb is not kept from the bots now, also counting `extra` folders (one about to be shared); none when it is. */
   msbIsolation(extra: readonly string[] = []): string | undefined { return this.options.isolation?.check(extra); }
+  /** Why a folder cannot be shared because it would put msb's own files in bots' reach, in the owner's words (`msbShareRefusal`). */
+  msbShareRefusal(folder: string): string | undefined { return this.options.isolation?.shareRefusal?.(folder); }
   /** Why these folders alone would reach msb's files; none when they would not (`MsbIsolationGuard.overlap`). */
   msbOverlap(folders: readonly string[]): string | undefined { return this.options.isolation?.overlap(folders); }
   /** The folders bots can reach now and the isolation verdict (`MsbIsolationGuard.reach`). */
@@ -593,11 +595,12 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    * Removes a disk, and says so only once it is gone. Absence is only what a listing that worked says: a failed read is
    * a failure, never "no such disk" (a disk taken for gone would be mounted again, data and all, under its name).
    */
-  async removeDisk(name: string): Promise<void> {
+  async removeDisk(name: string): Promise<"removed" | "absent"> {
     if (!VOLUME_NAME.test(name)) throw new Error("invalid microsandbox disk");
-    if (!(await this.diskListed(name))) return;
+    if (!(await this.diskListed(name))) return "absent";
     await this.checked(["volume", "remove", name, "--quiet"]);
     if (await this.diskListed(name)) throw new Error("microsandbox disk still there after its removal");
+    return "removed";
   }
 
   /** Whether msb's listing of volumes (names only) has `name`; throws when it cannot be read. */

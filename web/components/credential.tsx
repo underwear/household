@@ -1,10 +1,10 @@
-import { credentialWords, type CredentialView } from "../../src/core/credentials";
+import { credentialDates as datesIn, credentialWords, type CredentialView } from "../../src/core/credentials";
 
 const day = (at: number) => new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 
 /** When a value was added and last replaced, in words («added 3 Dec 2026 · replaced 10 Dec 2026»); empty when not known. */
 export function credentialDates(createdAt: number | null, updatedAt: number | null): string {
-  return [createdAt === null ? undefined : `added ${day(createdAt)}`, updatedAt === null || updatedAt === createdAt ? undefined : `replaced ${day(updatedAt)}`].filter(Boolean).join(" · ");
+  return datesIn(createdAt, updatedAt, day);
 }
 
 /**
