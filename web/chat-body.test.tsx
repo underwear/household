@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatNode } from "../src/core/chat-view";
 import { ChatBodyView, ChatNodes } from "./components/chat-body";
-import { MarkdownRenderer } from "./markdown-renderer";
+import { MarkdownRenderer, type MarkdownAnswer, type MarkdownPort, type MarkdownRequest } from "./markdown-renderer";
 
 const idle = () => new MarkdownRenderer(() => { throw new Error("no worker in this test"); }, { setTimeout: () => 0, clearTimeout: () => {} });
 
@@ -30,4 +30,28 @@ test("a bot's Markdown shows as plain text until its tree is rendered; plain tex
     .toBe('<div class="chat-plain">**a**\n&lt;b&gt;x&lt;/b&gt;</div>');
   expect(renderToStaticMarkup(<ChatBodyView id="m2" body={{ markup: "plain", text: "line" }} renderer={renderer} />)).toBe('<div class="chat-plain">line</div>');
   expect(renderToStaticMarkup(<ChatBodyView id="m3" body={{ markup: "nodes", nodes: [{ t: "text", v: "n" }] }} renderer={renderer} />)).toBe('<div class="chat-rich">n</div>');
+});
+
+/** A renderer whose worker answers every message with one paragraph of its text, at once. */
+function echoing() {
+  return new MarkdownRenderer(() => {
+    const port: MarkdownPort = {
+      onmessage: null, onerror: null, onmessageerror: null, terminate() {},
+      postMessage({ id, text }: MarkdownRequest) { queueMicrotask(() => port.onmessage?.({ data: { id, nodes: [{ t: "p", c: [{ t: "b", c: [{ t: "text", v: text }] }] }] } as MarkdownAnswer })); },
+    };
+    queueMicrotask(() => port.onmessage?.({ data: { ready: true } }));
+    return port;
+  }, { setTimeout: () => 0, clearTimeout: () => {} });
+}
+
+test("a tree is shown only for the exact text it was made from: an edited message shows its new text, plain, until its tree comes", async () => {
+  const renderer = echoing();
+  await renderer.render("m1", "first");
+  expect(renderToStaticMarkup(<ChatBodyView id="m1" body={{ markup: "markdown", text: "first" }} renderer={renderer} />))
+    .toBe('<div class="chat-rich"><p><strong>first</strong></p></div>');
+  expect(renderToStaticMarkup(<ChatBodyView id="m1" body={{ markup: "markdown", text: "first, edited" }} renderer={renderer} />))
+    .toBe('<div class="chat-plain">first, edited</div>');
+  // Another message with the same text is another key.
+  expect(renderToStaticMarkup(<ChatBodyView id="m2" body={{ markup: "markdown", text: "first" }} renderer={renderer} />))
+    .toBe('<div class="chat-plain">first</div>');
 });

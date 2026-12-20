@@ -64,12 +64,16 @@ export function serveWeb({ port, assets, handle }: WebServerOptions): { port: nu
   return { port: server.port!, stop: () => server.stop(true) };
 }
 
-/** A file of the UI; any other path gets the page, which routes in the browser. */
+/**
+ * A file of the UI; any other path gets the page, which routes in the browser. A script that is not there (a tab
+ * open across an upgrade asks for its old hashed worker) is 404: a page in its place would fail as a script.
+ */
 function file(request: Request, assets: WebAssets, nonce: string): Response {
   if (!SAFE_METHODS.includes(request.method)) return Response.json({ error: "method not allowed" }, { status: 405 });
   const path = new URL(request.url).pathname;
   const asset = path === "/index.html" ? undefined : assets.get(path);
   if (asset) return new Response(asset.body, { headers: { "content-type": asset.type, "cache-control": "public, max-age=31536000, immutable" } });
+  if (/\.(?:js|mjs|css|map)$/i.test(path)) return new Response("not found\n", { status: 404, headers: { "content-type": "text/plain;charset=utf-8" } });
   const page = assets.get("/index.html");
   if (!page) return new Response("the web UI is not built: see the daemon's log\n", { status: 503 });
   const html = new TextDecoder().decode(page.body).replace("</head>", `<meta name="style-nonce" content="${nonce}"></head>`);
