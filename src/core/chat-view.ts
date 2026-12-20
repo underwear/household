@@ -7,12 +7,12 @@ import type { Trust } from "./header";
  * (`core/rich-text.ts`) or plain text, then masked (`app/chat-mask.ts`). Only these fields: no positions, titles
  * or other metadata a client could be talked into showing.
  *
- * Blocks: `p`, `h` (`level` 1–6), `quote`, `ul` and `ol` of `li`, `table` of `row` of `cell`, `pre` (code as
+ * Blocks: `p`, `h` (`level` 1–6), `quote`, `ul` and `ol` (`start`: its first number, when not 1) of `li`, `table` of `row` of `cell`, `pre` (code as
  * written, `lang` only when it is a plain language name, `codeLanguage`), `hr`. Inline: `text`, `b`, `i`, `s`,
  * `u`, `code`, `a` (only a `linkAllowed` address), `br`, `image` (its description only: no address is loaded).
  */
 export type ChatNode =
-  | { t: "p" | "h" | "quote" | "li" | "cell" | "row" | "table" | "ul" | "ol"; c: ChatNode[]; level?: number }
+  | { t: "p" | "h" | "quote" | "li" | "cell" | "row" | "table" | "ul" | "ol"; c: ChatNode[]; level?: number; start?: number }
   | { t: "text"; v: string }
   | { t: "b" | "i" | "s" | "u"; c: ChatNode[] }
   | { t: "code"; v: string }

@@ -15,10 +15,19 @@ type Node = Root | Root["children"][number];
  * `linkAllowed` (else its text), an image to its description. Raw HTML, references and definitions are text as
  * written: a reference is never resolved into a link. A node this mapper does not know is its plain text
  * (`mdast-util-to-string`). Only `ChatNode` fields come out: no positions, titles or data.
+ *
+ * Should the parser throw (a release bundle carries its development builds, whose assertions throw), the text is
+ * one plain paragraph as written, masked like any other. Nothing is logged: the caller may count it. `parse`: a seam
+ * for tests.
  */
-export function markdownNodes(markdown: string): ChatNode[] {
-  return mdastNodes(fromMarkdown(markdown, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] }));
+export function markdownNodes(markdown: string, parse: (markdown: string) => Root = gfmTree): ChatNode[] {
+  let tree: Root;
+  try { tree = parse(markdown); }
+  catch { return markdown ? [{ t: "p", c: [{ t: "text", v: markdown }] }] : []; }
+  return mdastNodes(tree);
 }
+
+const gfmTree = (markdown: string): Root => fromMarkdown(markdown, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
 
 /** An mdast tree as `ChatNode`s (`markdownNodes`). */
 export function mdastNodes(tree: Root): ChatNode[] {
@@ -32,7 +41,7 @@ function map(node: Node): ChatNode[] {
     case "heading": return [{ t: "h", level: node.depth, c: inline(node.children) }];
     case "thematicBreak": return [{ t: "hr" }];
     case "blockquote": return [{ t: "quote", c: blocks(node.children.flatMap(map)) }];
-    case "list": return [{ t: node.ordered ? "ol" : "ul", c: node.children.flatMap(map) }];
+    case "list": return [{ t: node.ordered ? "ol" : "ul", c: node.children.flatMap(map), ...(node.ordered && typeof node.start === "number" && node.start !== 1 ? { start: node.start } : {}) }];
     case "listItem": {
       const content = blocks(node.children.flatMap(map));
       if (typeof node.checked !== "boolean") return [{ t: "li", c: content }];

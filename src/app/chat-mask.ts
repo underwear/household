@@ -69,6 +69,9 @@ function status(view: StatusView, text: (value: string) => string): StatusView {
   return { state: "working", line: text(view.line), ...(view.stop !== undefined ? { stop: text(view.stop) } : {}) };
 }
 
+/** A block's numbers (a heading's level, an ordered list's start), as they are. */
+const numbers = (node: { level?: number; start?: number }) => ({ ...(node.level !== undefined ? { level: node.level } : {}), ...(node.start !== undefined ? { start: node.start } : {}) });
+
 /** Step one: each leaf field masked; a link whose address changed (or may not open) is its text; a language no longer a plain name goes. */
 function leaves(node: ChatNode, redact: Redact): ChatNode[] {
   switch (node.t) {
@@ -84,7 +87,7 @@ function leaves(node: ChatNode, redact: Redact): ChatNode[] {
     case "image": return [{ t: "image", alt: redact(node.alt) }];
     case "br": case "hr": return [{ t: node.t }];
     case "b": case "i": case "s": case "u": return [{ t: node.t, c: mergedText(node.c.flatMap((child) => leaves(child, redact))) }];
-    default: return [{ t: node.t, c: mergedText(node.c.flatMap((child) => leaves(child, redact))), ...(node.level !== undefined ? { level: node.level } : {}) }];
+    default: return [{ t: node.t, c: mergedText(node.c.flatMap((child) => leaves(child, redact))), ...numbers(node) }];
   }
 }
 
@@ -124,6 +127,6 @@ function shown(node: ChatNode): ChatNode {
     case "image": return { t: "image", alt: markHidden(node.alt) };
     case "br": case "hr": return { t: node.t };
     case "b": case "i": case "s": case "u": return { t: node.t, c: node.c.map(shown) };
-    default: return { t: node.t, c: node.c.map(shown), ...(node.level !== undefined ? { level: node.level } : {}) };
+    default: return { t: node.t, c: node.c.map(shown), ...numbers(node) };
   }
 }
