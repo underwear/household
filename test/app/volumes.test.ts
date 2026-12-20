@@ -11,8 +11,6 @@ import { botsTouched, volumesOf } from "../../src/core/volumes";
 import { countFiles, inspectFolder } from "../../src/infra/volume-folders";
 import { fakeClock, tempDir } from "../helpers";
 
-const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); await Bun.sleep(5); };
-
 function setup(volumes: Volume[] = [], protectedDirs: string[] = [], failWrite?: Error, identities?: (house: string, bots: readonly string[]) => Record<string, string | undefined>, inspecting?: () => void) {
   const clock = fakeClock();
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }, { name: "helper" }, { name: "w1", sideworker: { parent: "sibling", cwd: "/x" } }], people: { owners: [] }, channels: [], volumes };
@@ -51,7 +49,7 @@ test("a bot asks for a folder with files: the card says what is in it, approval 
   expect(s.card().text).toContain("restarts the VM of");
   expect(s.card().view("waiting")).toEqual({ choices: [["Approve"], ["Deny"]] });
   expect(await s.requests.request("work", "helper", { name: "other", path: folder, reason: "x" })).toMatchObject({ status: "busy" });
-  s.decide("approve"); await flush();
+  s.decide("approve"); await s.requests.idle();
   expect(s.prepared.sort()).toEqual(["sibling", "w1"]); // its sideworker sees its folders too
   expect(s.written).toEqual([["work", "photos", { name: "photos", path: folder, access: "write", bots: ["sibling"] }, null]]);
   expect(s.released.sort()).toEqual(["sibling", "w1"]);
@@ -64,12 +62,12 @@ test("a missing folder is created on approval; a denied request changes nothing"
   const s = setup();
   await s.requests.request("work", "sibling", { name: "inbox", path: missing, reason: "Drop zone" });
   expect(s.card().text).toContain("does not exist yet");
-  s.decide("deny"); await flush();
+  s.decide("deny"); await s.requests.idle();
   expect(s.written).toEqual([]);
   expect(existsSync(missing)).toBe(false);
   expect(s.notified.at(-1)).toContain("denied");
   await s.requests.request("work", "sibling", { name: "inbox", path: missing, reason: "Drop zone" });
-  s.decide("approve"); await flush();
+  s.decide("approve"); await s.requests.idle();
   expect(existsSync(missing)).toBe(true);
   expect(s.written[0]![2]).toMatchObject({ access: "read", bots: ["sibling"] });
 });
@@ -81,7 +79,7 @@ test("update and delete show before and after; delete only unmounts", async () =
   expect(await s.requests.request("work", "sibling", { action: "update", name: "docs", bots: ["sibling", "helper"], reason: "Helper needs them" })).toMatchObject({ restarts_vm_if_approved: false });
   expect(s.card().text).toContain("Before:");
   expect(s.card().text).toContain("After:");
-  s.decide("approve"); await flush();
+  s.decide("approve"); await s.requests.idle();
   expect(s.prepared).toEqual(["helper"]); // sibling's mounts did not change
   expect(s.written[0]).toEqual(["work", "docs", { name: "docs", path: dir, access: "read", bots: ["sibling", "helper"] }, volume]);
   await s.requests.request("work", "sibling", { action: "delete", name: "docs", reason: "Done" });
@@ -150,7 +148,7 @@ test("an approval checks the folder again; an unchanged path is never created", 
   const gone = join(dir, "unplugged");
   const s = setup([{ name: "nas", path: gone, access: "read", bots: ["sibling"] }]);
   await s.requests.request("work", "sibling", { action: "update", name: "nas", bots: ["sibling", "helper"], reason: "r" });
-  s.decide("approve"); await flush();
+  s.decide("approve"); await s.requests.idle();
   expect(existsSync(gone)).toBe(false);
   expect(s.written).toHaveLength(1);
   const folder = join(dir, "real");
@@ -160,7 +158,7 @@ test("an approval checks the folder again; an unchanged path is never created", 
   const { rm, symlink } = await import("node:fs/promises");
   await rm(folder, { recursive: true });
   await symlink(dir, folder);
-  t.decide("approve"); await flush();
+  t.decide("approve"); await t.requests.idle();
   expect(t.written).toEqual([]);
   expect(t.notified.at(-1)).toContain("no longer the one that was shown");
 });
@@ -169,7 +167,7 @@ test("an approved change that cannot be written tells the bot only a ref; the ow
   const folder = await realpath(tempDir());
   const s = setup([], [], new Error("EACCES: permission denied, open '/Users/someone/.config/household/household.yaml'"));
   await s.requests.request("work", "sibling", { name: "photos", path: folder, access: "read", reason: "Sort the photos" });
-  s.decide("approve"); await flush();
+  s.decide("approve"); await s.requests.idle();
   const told = s.notified.at(-1)!;
   expect(told).toMatch(/could not be applied: internal error \(ref [0-9a-f]{8}\)[^.]*\. Nothing changed/);
   expect(told).not.toContain("/Users/");
@@ -217,7 +215,7 @@ test("a share is bound to its bots as it was asked: one deleted (and another mad
   const s = setup([], [], undefined, (_house, bots) => Object.fromEntries(bots.map((bot) => [bot, bot === "helper" ? helper : "sibling-1"])));
   await s.requests.request("work", "sibling", { name: "photos", path: folder, access: "read", bots: ["sibling", "helper"], reason: "Share the photos" });
   helper = "second"; // helper deleted and made again while the card waits
-  s.decide("approve"); await flush();
+  s.decide("approve"); await s.requests.idle();
   expect(s.written).toEqual([]);
   expect(s.logs.some((line) => line.includes("helper was deleted (or another bot made under its name) since this was asked"))).toBe(true);
 });
@@ -229,7 +227,7 @@ test("a share's bots are taken as the request comes in, before its folder is loo
   // helper is deleted and made again while the folder is being looked at.
   const s = setup([], [], undefined, (_house, bots) => Object.fromEntries(bots.map((bot) => [bot, bot === "helper" ? helper : "sibling-1"])), () => { helper = "second"; });
   await s.requests.request("work", "sibling", { name: "photos", path: folder, access: "read", bots: ["sibling", "helper"], reason: "Share the photos" });
-  s.decide("approve"); await flush();
+  s.decide("approve"); await s.requests.idle();
   expect(s.written).toEqual([]);
   expect(s.logs.some((line) => line.includes("helper was deleted (or another bot made under its name) since this was asked"))).toBe(true);
 });
