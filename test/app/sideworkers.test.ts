@@ -2,7 +2,7 @@ import { knownAgents, agentCheck } from "../../src/app/agents";
 import { ConfigStore } from "../../src/infra/config-store";
 import { writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { tempDir } from "../helpers";
+import { fakeSpawnPlace, tempDir } from "../helpers";
 import { expect, test } from "bun:test";
 import { sideworkerTaskRef, Sideworkers, SIDEWORKER_IDLE_MS, sideworkerTools, type SideworkerDeps } from "../../src/app/sideworkers";
 import type { Household } from "../../src/core/household";
@@ -18,9 +18,10 @@ function fixture(overrides: Partial<SideworkerDeps> = {}) {
     channels: [{ kind: "telegram-private", token: "dummy", chat: "1", pets: ["parent"] }] }] };
   const sent: { house: string; pet: string; text: string }[] = [], logs: string[] = [];
   let reloads = 0, now = 100, idle = true;
-  const deps: SideworkerDeps = { store, agents: knownAgents(), configured: async () => config, reload: async () => { reloads++; }, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async (_caller, pet, text) => { sent.push({ house: "home", pet, text }); },
+  const deps: SideworkerDeps = { store, agents: knownAgents(), place: fakeSpawnPlace(() => workers.expanded(config)), configured: async () => config, reload: async () => { reloads++; }, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async (_caller, pet, text) => { sent.push({ house: "home", pet, text }); },
     isIdle: async () => idle, send: (house, pet, text) => { sent.push({ house, pet, text }); }, log: text => logs.push(text), now: () => now, ...overrides };
-  const workers = new Sideworkers(deps);
+  // Chat sees the houses with their workers in them (`expanded`), as the daemon gives it.
+  const workers: Sideworkers = new Sideworkers(deps);
   return { workers, config, store, sent, deps, logs, reloads: () => reloads, advance: (ms: number) => { now += ms; }, idle: (value: boolean) => { idle = value; } };
 }
 const parent = { house: "home", pet: "parent" };
@@ -424,6 +425,15 @@ test("a failed announcement or spawn: no handle kept; a worker that never came u
   f.store.close(); g.store.close();
 });
 
+test("a channel removed between the call and its turn in the queue refuses the worker", async () => {
+  const f = fixture();
+  const spawning = f.workers.spawn(parent, task);
+  f.config.houses[0]!.channels = []; // gone before the queue takes the call
+  await expect(spawning).rejects.toThrow("The calling conversation is no longer available; spawn the sideworker again");
+  expect(f.workers.list("home")).toEqual([]);
+  f.store.close();
+});
+
 test("worker placement is captured before asynchronous setup, stays in one channel, and survives reload", async () => {
   let selected = { channel: "slack-private:T:D", origin: "inbox@slack-private:T:D", publicOrigin: "inbox@c2" };
   const f = fixture({ place: () => ({ ...selected }), resolveDirectory: async (_h, _p, cwd) => { selected = { channel: "telegram-private:1", origin: "inbox@telegram-private:1", publicOrigin: "inbox@c1" }; return cwd; } });
@@ -490,7 +500,7 @@ test("simultaneous scout and sideworker spawns cannot spend the same remaining C
   house.scoutAgent = { agent: "codex-app-server", key: "openai" };
   house.scouts = [{ name: "helper", description: "QA", instructions: "", capabilities: [] }];
   const scouts = new Scouts({
-    store: f.store, configured: f.deps.configured, otherAllocations: name => f.workers.allocations(name),
+    store: f.store, place: f.deps.place, configured: f.deps.configured, otherAllocations: name => f.workers.allocations(name),
     choose: async () => "yes", prepare: async run => ({ definition: run.scout, parent: run.parent, homePath: "/tmp/test", instructions: "", network: { kind: "allowlist", allow: [] } }),
     launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {}, send: () => {}, secret: async () => {}, log: () => {},
   });
@@ -592,7 +602,7 @@ test("a scout spawned while a reused name's old session is reset cannot spend th
   await spawned(f, parent, { ...task, cpus: 2, memoryMiB: 1024 });
   await f.workers.close(parent, task.name);
   scouts = new Scouts({
-    store: f.store, configured: f.deps.configured, otherAllocations: name => f.workers.allocations(name),
+    store: f.store, place: f.deps.place, configured: f.deps.configured, otherAllocations: name => f.workers.allocations(name),
     choose: async () => "yes", prepare: async run => ({ definition: run.scout, parent: run.parent, homePath: "/tmp/test", instructions: "", network: { kind: "allowlist", allow: [] } }),
     launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {}, send: () => {}, secret: async () => {}, log: () => {},
   });

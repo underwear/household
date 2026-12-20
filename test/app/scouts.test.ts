@@ -2,13 +2,15 @@ import {test,expect} from 'bun:test';
 import {Scouts,scoutTools,type ScoutDeps} from '../../src/app/scouts';
 import {scoutDefinitionSchema} from '../../src/infra/config-schema';
 import type {Household} from '../../src/core/household';
+import {fakeSpawnPlace} from '../helpers';
+import {HouseholdError} from '../../src/core/errors';
 import {mayUseTool,PROFILES} from '../../src/core/agent-profile';
 const def=scoutDefinitionSchema.parse({name:'helper',description:'QA'});
 /** `run`: the owner presses Run on every launch card at once (its cards are kept in `launches`, not `cards`). */
 function fixture(run=true,extra:Partial<ScoutDeps>={}){
  const state=new Map<string,string>(),sent:{pet:string;text:string}[]=[],cards:{pet:string;text:string;resolve:(s:any)=>void}[]=[],launches:{pet:string;text:string;resolve:(s:any)=>void}[]=[];
  const config:Household={daemon:{},keys:[],houses:[{name:'work',network:{kind:'allowlist',allow:[]},features:{scouts:true},scoutAgent:{agent:'codex-app-server',key:'codex'},pets:[{name:'parent'},{name:'other'}],people:{owners:[]},channels:[{kind:'telegram',pets:['parent'],token:'x'} as any],scouts:[def]}]};
- const deps:ScoutDeps={store:{get:(k:string)=>state.get(k),delete:(k:string)=>{state.delete(k);},set:(k:string,v:string)=>{state.set(k,v);}} as any,configured:async()=>config,choose:async(c,card,signal)=>new Promise(resolve=>{const launch=card.text.includes(' wants to run ');if(launch&&run){launches.push({pet:c.pet,text:card.text,resolve});resolve('yes');return;}(launch?launches:cards).push({pet:c.pet,text:card.text,resolve});signal.addEventListener('abort',()=>resolve(undefined));}),prepare:async r=>({definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}}),launch:async()=>{},ready:async()=>true,remove:async()=>{},closedNotice:()=>async()=>{},notice:async()=>{},send:(_h,pet,text)=>{sent.push({pet,text});},secret:async()=>{},log:()=>{},...extra};
+ const deps:ScoutDeps={place:fakeSpawnPlace(()=>config),store:{get:(k:string)=>state.get(k),delete:(k:string)=>{state.delete(k);},set:(k:string,v:string)=>{state.set(k,v);}} as any,configured:async()=>config,choose:async(c,card,signal)=>new Promise(resolve=>{const launch=card.text.includes(' wants to run ');if(launch&&run){launches.push({pet:c.pet,text:card.text,resolve});resolve('yes');return;}(launch?launches:cards).push({pet:c.pet,text:card.text,resolve});signal.addEventListener('abort',()=>resolve(undefined));}),prepare:async r=>({definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}}),launch:async()=>{},ready:async()=>true,remove:async()=>{},closedNotice:()=>async()=>{},notice:async()=>{},send:(_h,pet,text)=>{sent.push({pet,text});},secret:async()=>{},log:()=>{},...extra};
  const scouts=new Scouts(deps);return {scouts,config,sent,cards,launches,state};
 }
 const parent={house:'work',pet:'parent'};
@@ -227,7 +229,7 @@ test("the owner starts a scout themself: no Run card, the pet hears nothing of i
   expect(notices.at(-1)).toContain(`house scout cancel work ${id}`);
   await scouts.cancel({ house: "work", pet: "owner" }, id);
   expect(sent.some((s) => s.pet === "parent")).toBe(false); // not told it was cancelled either
-  await expect(scouts.ownerSpawn("work", "helper", { task: "x", pet: "other" })).rejects.toThrow("A channel is required"); // its thread needs the pet's channel
+  await expect(scouts.ownerSpawn("work", "helper", { task: "x", pet: "other" })).rejects.toThrow("The requested place is not open"); // its thread needs the pet's channel
   await expect(scouts.ownerSpawn("work", "missing", { task: "x" })).rejects.toThrow("Unknown scout");
   await scouts.stop();
 });
@@ -294,7 +296,7 @@ test('a Slack-launched scout stays in its origin channel, including owner cards 
  let current='slack-private:TTEST:DTEST';
  const chosen:string[]=[];
  const {scouts,config,state}=fixture(true,{
-  channel:()=>current,
+  place:()=>({channel:current,origin:`pet:parent@${current}`,publicOrigin:`pet:parent@${current.startsWith('slack')?'c2':'c1'}`}),
   choose:async(_caller,card,_signal,channel)=>{chosen.push(channel!);card.posted?.({place:`pet:parent@${channel}`,ref:'launch-card' as any});return 'yes';},
  });
  config.houses[0]!.channels=[
@@ -318,8 +320,46 @@ test('a Slack-launched scout stays in its origin channel, including owner cards 
 });
 
 test('a scout refuses a missing calling conversation instead of silently using the first channel',async()=>{
- const {scouts}=fixture(true,{channel:()=>undefined});
- await expect(scouts.spawn(parent,{scout:'helper',task:'Test'})).rejects.toThrow('calling conversation');
+ const {scouts}=fixture(true,{place:()=>{throw new HouseholdError('The requested place is not open');}});
+ await expect(scouts.spawn(parent,{scout:'helper',task:'Test'})).rejects.toThrow('The requested place is not open');
+ expect(scouts.list('work')).toEqual([]);
+ await scouts.stop();
+});
+
+test('a channel removed between the call and its turn in the queue refuses the scout',async()=>{
+ const {scouts,config}=fixture();
+ const spawning=scouts.spawn(parent,{scout:'helper',task:'Test'});
+ config.houses[0]!.channels=[]; // gone before the queue takes the call
+ await expect(spawning).rejects.toThrow('The calling conversation is no longer available; start the scout again');
+ expect(scouts.list('work')).toEqual([]);
+ await scouts.stop();
+});
+
+test('a calling place that names another channel by its turn in the queue refuses the scout',async()=>{
+ const asked:(string|undefined)[]=[];
+ const {scouts}=fixture(true,{place:(_h,_p,place)=>{asked.push(place);return asked.length===1
+  ?{channel:'slack-private:T:D',origin:'pet:parent@slack-private:T:D',publicOrigin:'pet:parent@c2'}
+  :{channel:'telegram-private:1',origin:'pet:parent@telegram-private:1',publicOrigin:'pet:parent@c2'};}});
+ await expect(scouts.spawn(parent,{scout:'helper',task:'Test'})).rejects.toThrow('The calling conversation is no longer available');
+ expect(asked).toEqual([undefined,'pet:parent@c2']); // checked again by the place it captured, not the pet's turn now
+ expect(scouts.list('work')).toEqual([]);
+ await scouts.stop();
+});
+
+test('a launch card that lands in another channel keeps the run\'s origin: the card\'s place is the announcement\'s',async()=>{
+ const {scouts,config}=fixture(true,{
+  place:()=>({channel:'slack-private:T:D',origin:'pet:parent@slack-private:T:D',publicOrigin:'pet:parent@c2'}),
+  choose:async(_caller,card)=>{card.posted?.({place:'pet:parent@telegram-private:1',ref:'launch-card' as any});return 'yes';},
+ });
+ config.houses[0]!.channels=[
+  {kind:'telegram-private',chat:'1',token:'test',pets:['parent']},
+  {kind:'slack-private',chat:'T:D',token:'test',appToken:'test',pets:['parent']},
+ ];
+ const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
+ expect(scouts.run('work',id)).toMatchObject({channel:'slack-private:T:D',originPlace:'pet:parent@slack-private:T:D',announcement:{place:'pet:parent@telegram-private:1',ref:'launch-card'}});
+ const channels=scouts.expanded(config).houses[0]!.channels;
+ expect(channels[0]!.pets).toEqual(['parent']);
+ expect(channels[1]!.pets).toEqual(['parent',id]);
  await scouts.stop();
 });
 

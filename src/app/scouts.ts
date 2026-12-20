@@ -23,8 +23,11 @@ import type { HomeHandle } from "./homes";
 export interface ScoutDeps {
   otherAllocations?(house: string): ResourceAllocation[];
   store: KeyValueStore; configured(): Promise<Household>;
-  place?(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string };
-  channel?(house: string, pet: string): string | undefined;
+  /**
+   * Where a run's caller is, as Chat validated it (`Chat.spawnPlace`): the channel, the place it is in and that place's
+   * public id. Throws when there is none it may spawn from.
+   */
+  place(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string };
   choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal, channel?: string, origin?: string): Promise<Decision | undefined>;
   /**
    * Prepares the run's VM. `inVm`: told the values that go into it (keys with `via: "vm"`), read from the very config
@@ -306,9 +309,8 @@ export class Scouts {
   async spawn(c:PetIdentity,input:{cpus?:unknown;memoryMiB?:unknown;blueprint?:unknown;template?:unknown;scout?:unknown;capabilities?:unknown;task?:unknown;secrets?:unknown;report?:unknown;place?:unknown;placement?:unknown},byOwner=false) {
     if (input.place !== undefined && typeof input.place !== "string") throw new HouseholdError("place must be a place.id from the header or places");
     if (input.placement !== undefined && input.placement !== "same" && input.placement !== "thread") throw new HouseholdError("placement must be same or thread");
-    const destination = this.deps.place?.(c.house, c.pet, input.place as string | undefined);
-    if (input.place !== undefined && !destination) throw new HouseholdError("Explicit place routing is unavailable");
-    const capturedChannel = destination?.channel ?? this.deps.channel?.(c.house,c.pet);
+    // The calling conversation, captured as the call came in: later turns of the pet do not move it.
+    const destination = this.deps.place(c.house, c.pet, input.place as string | undefined);
     const values=secretValues(input.secrets);
     const blueprint=input.blueprint??input.template??input.scout;
     const run=await this.serial(async()=>{
@@ -320,9 +322,9 @@ export class Scouts {
       // A pet's task is read on the Run card before anything starts; the owner's own is theirs already.
       if(byOwner?task.length>16000:task.length>1000||task.split("\n").length>10)throw new HouseholdError(byOwner?"Task is too long: at most 16000 characters":"Task is too long: at most 10 lines and 1000 characters (your human reads it before the scout starts)");
       if(input.report!==undefined&&!['pet','owner'].includes(String(input.report)))throw new HouseholdError("report must be 'pet' (your bot) or 'owner'");
-      if(!house.channels.some(ch=>ch.pets.includes(c.pet)))throw new HouseholdError("A channel is required for scouts");
-      const origin = capturedChannel ?? (!this.deps.channel && !this.deps.place && house.channels.filter(ch=>ch.pets.includes(c.pet)).length === 1 ? channelKey(house.channels.find(ch=>ch.pets.includes(c.pet))!) : undefined);
-      if(!origin || !house.channels.some(ch=>channelKey(ch)===origin && ch.pets.includes(c.pet)))throw new HouseholdError("The calling conversation is no longer available; start the scout from an attached channel");
+      // Still there once its turn in the queue comes: a channel removed or closed meanwhile spawns nothing.
+      if(!this.stillThere(c,destination))throw new HouseholdError("The calling conversation is no longer available; start the scout again");
+      const origin=destination.channel;
 
       if(input.capabilities!==undefined)throw new HouseholdError("Call a scout by name (scout); bots no longer assemble one from capabilities. Use scouts for the list");
       if(typeof blueprint!=="string"||!blueprint)throw new HouseholdError("scout: a name from the scouts tool");
@@ -346,13 +348,21 @@ export class Scouts {
       const number=1+this.runs.filter(each=>each.house===c.house&&each.blueprint===base.name).reduce((most,each)=>Math.max(most,each.number??0),0);
       const r:ScoutRun={...(runtimeWords?{runtime:runtimeWords}:{}),number,id:`scout-${randomBytes(5).toString('hex')}`,house:c.house,scout:base.name,blueprint:base.name,parent:c.pet,...(this.deps.parentIdentity?.(c.house,c.pet)?{parentIncarnation:this.deps.parentIdentity(c.house,c.pet)}:{}),task,report:byOwner?"owner":(input.report as "pet"|"owner"|undefined)??"owner",...(byOwner?{byOwner:true}:{}),...(routine?{routine:true}:{}),status:"waiting_approval",createdAt:this.now(),steps:0,actions:[],secretRequests:[],files:[],definition,capabilities:structuredClone(used),...(stripped.removed?{taskHidden:stripped.removed}:{})};
       r.channel=origin;
-      r.originPlace=destination?.origin ?? petPlaceKey(c.pet, origin);
+      r.originPlace=destination.origin;
       r.placement=(input.placement as "same" | "thread" | undefined) ?? "thread";
-      if (destination) r.place=r.placement === "same" ? destination.publicOrigin : petPlaceKey(r.id,parsePlaceKey(destination.publicOrigin)!.channel);
+      r.place=r.placement === "same" ? destination.publicOrigin : petPlaceKey(r.id,parsePlaceKey(destination.publicOrigin)!.channel);
       this.secrets.set(r.id,Object.values(values));r.task=this.redact(r.house,r.id,r.task);this.add(r);return r;
     });
     void this.begin(run,values).catch(()=>this.end(run,"failed")).catch(()=>this.log(`scout ${run.house}/${run.id}: cleanup failed`));
     return {id:run.id,status:run.status,...(run.routine?{routine:true}:{}),...(run.place ? {place:run.place} : {})};
+  }
+  /**
+   * Chat still resolves the captured origin (by its public id, so not the pet's later turns) to the same channel: one
+   * removed or closed meanwhile makes `place` throw.
+   */
+  private stillThere(c:PetIdentity,captured:{channel:string;publicOrigin:string}) {
+    try { return this.deps.place(c.house,c.pet,captured.publicOrigin).channel===captured.channel; }
+    catch { return false; }
   }
   /**
    * The owner starts a scout themself (`house scout run`): no Run card, it is their decision already. Its thread
@@ -374,7 +384,9 @@ export class Scouts {
     if(!r.byOwner){
       const text=launchCard({pet:this.title(r),scout:`${d.emoji??"🧭"} ${d.title??d.name}`,task:r.task,report:r.report,capabilities:r.capabilities.map(capability=>({name:capability.name,own:capability.owner===d.name})),network:scoutNetwork(d,r.capabilities),installs:scoutInstallHosts(d,r.capabilities),
         keysInVm:r.capabilities.flatMap(capability=>capability.keys.flatMap(key=>key.via==="vm"?[key.env]:[])),secrets:Object.keys(values),...(r.runtime?{runtime:r.runtime}:{}),...(r.taskHidden?{hidden:r.taskHidden}:{})});
-      const posted=(notice:PostedNotice,shown=text)=>{this.update(r,n=>{n.announcement={...notice,text:shown};n.channel=parsePlaceKey(notice.place)?.channel??n.channel;});};
+      // Where the card landed is the announcement's own (`announcement.place`): the run's origin (`channel`) stays
+      // where it was called from, wherever its card went.
+      const posted=(notice:PostedNotice,shown=text)=>{this.update(r,n=>{n.announcement={...notice,text:shown};});};
       // Routine: the owner approved it in advance, so the same card goes up as a notice, saying so; nothing waits on it.
       if(r.routine){
         const shown=`${text}\n\n<b>▶ Started as routine: no approval asked.</b>`;

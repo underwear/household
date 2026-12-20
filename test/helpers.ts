@@ -2,7 +2,10 @@ import { afterAll } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { channelKey, petPlaceKey } from "../src/core/channels";
 import type { Clock } from "../src/core/clock";
+import { HouseholdError } from "../src/core/errors";
+import type { Household } from "../src/core/household";
 import { MicrosandboxStorageWatch } from "../src/infra/microsandbox-paths";
 
 // Tests must not see the environment of the machine running them: inside a Household bot's VM, its proxy
@@ -85,4 +88,18 @@ export function tarArchive(files: { name: string; content: string }[]): Uint8Arr
 /** msb's storage where nothing is (a runtime test's): no managed file, no user config; it never moves. */
 export function fixedStorage() {
   return new MicrosandboxStorageWatch({ env: { MSB_HOME: join(root, "msb-fixed") }, options: { managedFile: null } });
+}
+
+/**
+ * A stand-in for `Chat.spawnPlace` over a config read at each call: the bot's own place in the first channel it is in
+ * (what Chat resolves for a bot in one channel), with the channel's public id `c<n>`; none throws, as Chat does.
+ */
+export function fakeSpawnPlace(config: () => Household) {
+  return (house: string, pet: string): { channel: string; origin: string; publicOrigin: string } => {
+    const channels = config().houses.find(item => item.name === house)?.channels ?? [];
+    const index = channels.findIndex(channel => channel.pets.includes(pet));
+    if (index < 0) throw new HouseholdError("The requested place is not open");
+    const key = channelKey(channels[index]!);
+    return { channel: key, origin: petPlaceKey(pet, key), publicOrigin: petPlaceKey(pet, `c${index + 1}`) };
+  };
 }
