@@ -44,6 +44,20 @@ test("the same output as before: fuzzed values, overlaps, markers, short and lon
   }
 });
 
+test("the same output with the forms split over patterns of any size, down to one form each", () => {
+  const { next, pick, word } = random(13);
+  const alphabets = ["ab", "abc", "ab=%+/", "aZ09-_.*?()[]\\|"];
+  for (const limit of [1, 4, 8, 16, 40]) {
+    for (let run = 0; run < 2000; run++) {
+      const alphabet = pick(alphabets), min = pick([1, 3]), marker = pick(["[redacted]", "", "a"]);
+      const values = Array.from({ length: 1 + Math.floor(next() * 12) }, () => word(alphabet, 1 + Math.floor(next() * 8)));
+      const pieces = [...values, ...values.flatMap(encodedForms), word(alphabet, 3), " "];
+      const text = Array.from({ length: Math.floor(next() * 20) }, () => pick(pieces)).join("");
+      expect(valuesRedactor(values, marker, min, limit)(text)).toBe(oldRedactValues(text, values, marker, min));
+    }
+  }
+});
+
 test("the same output when the forms are split over several patterns", () => {
   const { next, pick, word } = random(11);
   // About 400 KB of pattern: one pattern before (under the engine's limit), several now.
