@@ -7,6 +7,25 @@ import { inboxUrlUnits } from "./house-inboxes";
  * against them (`redactSecrets`) before it is written.
  */
 export function householdSecrets(household: Pick<Household, "keys" | "houses">): string[] {
+  return secretsOf(household, () => true);
+}
+
+/** The shortest value the web chat masks: shorter ones (`1234`, `the`) would garble ordinary words and numbers. */
+export const MIN_CHAT_SECRET = 8;
+/** A request header whose value is a credential (`Authorization`, `X-Api-Key`, `Cookie`…), not a setting (`User-Agent`, `Accept`). */
+const CREDENTIAL_HEADER = /authori[sz]ation|cookie|token|key|secret|passw|auth|session|signature|credential/i;
+
+/**
+ * What the web chat masks, as display hygiene (it is the owner's own view): the credentials of `householdSecrets`
+ * and of `more` (a scout's approved values, sign-in tokens), but only credential-like ones: no value under
+ * `MIN_CHAT_SECRET` characters, and no inbox header that names no credential (a `User-Agent: Household` must not
+ * hide every "Household").
+ */
+export function chatSecrets(household: Pick<Household, "keys" | "houses">, more: Iterable<string> = []): string[] {
+  return [...new Set([...secretsOf(household, (name) => CREDENTIAL_HEADER.test(name)), ...more])].filter((value) => value.length >= MIN_CHAT_SECRET);
+}
+
+function secretsOf(household: Pick<Household, "keys" | "houses">, header: (name: string) => boolean): string[] {
   const values: string[] = household.keys.map((key) => key.value);
   for (const house of household.houses) {
     for (const secret of house.secrets ?? []) values.push(secret.value);
@@ -15,7 +34,7 @@ export function householdSecrets(household: Pick<Household, "keys" | "houses">):
       if ("token" in source) values.push(source.token);
       if ("password" in source) values.push(source.password, ...("username" in source ? [`${source.username}:${source.password}`] : []));
       // A header's value as is, and its credential alone (`Bearer …`).
-      if ("headers" in source) for (const value of Object.values(source.headers)) values.push(value, value.replace(/^(Bearer|Basic|token) /i, ""));
+      if ("headers" in source) for (const [name, value] of Object.entries(source.headers)) if (header(name)) values.push(value, value.replace(/^(Bearer|Basic|token) /i, ""));
       // Its URL's credentials: its user and password, token-shaped segments, each query pair (the owner's log keeps its
       // host and path; bots never get any of it).
       if ("url" in source) { const units = inboxUrlUnits(source.url); values.push(...units.values, ...units.bounded.filter(({ query }) => query).map(({ unit }) => unit)); }
@@ -56,21 +75,32 @@ function encodedForms(value: string): string[] {
  * inbox redactor always did.
  */
 export function redactValues(text: string, values: Iterable<string>, marker = "[redacted]", min = MIN_SECRET): string {
-  const pattern = valuesPattern(values, min, "g");
-  // One pass over the text as given, the longest form first at each place: a marker put in is never looked into, and
-  // one the text brought itself is text like any other.
-  return pattern ? text.replace(pattern, () => marker) : text;
+  return valuesRedactor(values, marker, min)(text);
 }
 
-/** Whether a text holds any of `values` in any of their forms (`redactValues`'s), gathered once. */
-export function valuesFinder(values: Iterable<string>, min = MIN_SECRET): (text: string) => boolean {
-  const pattern = valuesPattern(values, min, "");
-  return pattern ? (text) => pattern.test(text) : () => false;
-}
-
-function valuesPattern(values: Iterable<string>, min: number, flags: string): RegExp | undefined {
-  const forms = [...new Set([...values].filter((value) => value.length >= min).flatMap(encodedForms).filter((form) => form.length >= min))].sort((a, b) => b.length - a.length);
-  return forms.length ? new RegExp(forms.map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), flags) : undefined;
+/**
+ * `redactValues` for many texts against the same values, their forms gathered once. A plain search, not one
+ * pattern: any number of values of any size (a pattern of them all grows too large for the engine).
+ */
+export function valuesRedactor(values: Iterable<string>, marker = "[redacted]", min = MIN_SECRET): (text: string) => string {
+  const forms = [...new Set([...values].filter((value) => value.length >= min).flatMap(encodedForms).filter((form) => form.length >= min))];
+  if (forms.length === 0) return (text) => text;
+  return (text) => {
+    // The longest form starting at each place; then one pass over the text as given, the earliest place first: a
+    // marker put in is never looked into, and one the text brought itself is text like any other.
+    const longest = new Map<number, number>();
+    for (const form of forms) {
+      for (let at = text.indexOf(form); at !== -1; at = text.indexOf(form, at + 1)) if ((longest.get(at) ?? 0) < form.length) longest.set(at, form.length);
+    }
+    if (longest.size === 0) return text;
+    let out = "", from = 0;
+    for (const at of [...longest.keys()].sort((a, b) => a - b)) {
+      if (at < from) continue;
+      out += text.slice(from, at) + marker;
+      from = at + longest.get(at)!;
+    }
+    return out + text.slice(from);
+  };
 }
 
 /**

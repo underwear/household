@@ -70,3 +70,11 @@ test("bounded: long input is text as written, deep nesting is text, unterminated
     expect(performance.now() - started).toBeLessThan(200);
   }
 });
+
+test("attributes read in one pass: a long run of spaces in a tag stays fast", () => {
+  for (const input of [`<b${" ".repeat(60_000)}!>`, `<b${" a".repeat(30_000)}!>`, `<a${" href='x'".repeat(6000)}>x</a>`]) {
+    const started = performance.now();
+    richNodes(input);
+    expect(performance.now() - started).toBeLessThan(200);
+  }
+});

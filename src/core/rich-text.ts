@@ -105,12 +105,17 @@ const inCode = (stack: Open[], index: number) => stack.slice(1, index).some((ope
 /** A tag's attributes by name (values decoded), or undefined when they are not plain `name="value"` pairs. */
 function attributes(rest: string): Record<string, string> | undefined {
   const found: Record<string, string> = {};
-  const unparsed = rest.replace(/\s+([a-zA-Z-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/g, (_whole, name: string, double?: string, single?: string) => {
+  // Pair after pair from where the last ended, never retried from each place (a long run of spaces stays linear).
+  const pair = /\s+([a-zA-Z-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/y;
+  let at = 0;
+  for (let match = pair.exec(rest); match; match = pair.exec(rest)) {
+    const name = match[1]!.toLowerCase();
     // The first of a repeated attribute counts, as in a browser.
-    if (!Object.hasOwn(found, name.toLowerCase())) found[name.toLowerCase()] = decodeEntities(double ?? single ?? "");
-    return "";
-  });
-  return unparsed.trim() === "" || unparsed.trim() === "/" ? found : undefined;
+    if (!Object.hasOwn(found, name)) found[name] = decodeEntities(match[2] ?? match[3] ?? "");
+    at = pair.lastIndex;
+  }
+  const left = rest.slice(at).trim();
+  return left === "" || left === "/" ? found : undefined;
 }
 
 function text(into: Open, raw: string) {
