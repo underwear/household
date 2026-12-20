@@ -1,5 +1,5 @@
 import type { Household } from "./household";
-import { inboxUrlCredentials, inboxUrlUnits } from "./house-inboxes";
+import { credentialName, credentialShaped, inboxUrlCredentials, inboxUrlUnits } from "./house-inboxes";
 
 /**
  * The credentials household.yaml holds: agent keys, workspace secrets, channel tokens and what the inboxes poll
@@ -12,24 +12,17 @@ export function householdSecrets(household: Pick<Household, "keys" | "houses">):
 
 /** The shortest value the web chat masks: shorter ones (`1234`, `the`) would garble ordinary words and numbers. */
 export const MIN_CHAT_SECRET = 8;
-/**
- * A part of a header's name (split at `-`, `_` and `.`) that says it carries a credential: `Authorization`, `Cookie`,
- * `X-Api-Key`, `X-Auth-Token`, `X-Amz-Signature`, `X-Passcode`, `X-JWT-Assertion`… (never `X-Author`).
- */
-const CREDENTIAL_HEADER_PART = /^(?:authorization|authentication|auth|oauth|cookie|jwt|assertion|sig|pat|credentials?|pass(?:word|wd|code|phrase)?|session(?:id)?|signature|secret|[a-z]*token|[a-z]*key)$/i;
-/**
- * A header's value shaped as a token: 16 characters or more, no spaces, and a part (between `-`, `_`, `.`, `:`)
- * that mixes letters and digits. Not a date or a version (no letters), not a slug with a number (`feed-2024`).
- */
-const tokenValue = (value: string) => /^\S{16,}$/.test(value) && value.split(/[-_.:]/).some((part) => /[A-Za-z]/.test(part) && /\d/.test(part));
+/** Request headers that carry settings: their values are never taken for their shape (`Accept: application/vnd.github.v3+json`). */
+const SETTING_HEADER = /^(?:user-agent|accept(?:-[a-z-]+)?|content-(?:type|language|encoding|length)|cache-control|pragma|connection|dnt|referer|origin|prefer|if-(?:none-match|modified-since|match|unmodified-since)|x-requested-with|range|te|upgrade-insecure-requests|x-github-api-version|notion-version)$/i;
 
-/** Whether an inbox header's value is a credential: by its name, else by its shape. */
-const credentialHeader = (name: string, value: string) => name.trim().split(/[-_.]/).some((part) => CREDENTIAL_HEADER_PART.test(part)) || tokenValue(value.trim());
+/** Whether an inbox header's value is a credential: by its name (`credentialName`), else by its shape (`credentialShaped`), never a setting header's. */
+const credentialHeader = (name: string, value: string) =>
+  credentialName(name) || (!SETTING_HEADER.test(name.trim()) && credentialShaped(value.trim().replace(/^(?:Bearer|Basic|Token)\s+/i, "")));
 
 /**
  * What the web chat masks, as display hygiene (it is the owner's own view): credentials only, 8 characters or more
  * (`MIN_CHAT_SECRET`). Agent keys, workspace secrets, channel tokens, inbox tokens and passwords, an inbox header's
- * value when its name says credential or the value is token-shaped (`credentialHeader`: a `User-Agent: Household`
+ * value when its name says credential or the value is shaped as one (`credentialHeader`: a `User-Agent: Household`
  * or an `X-Api-Version: 2022-11-28` must not hide every "Household" and that date), an inbox URL's credentials only
  * (`inboxUrlCredentials`: never `q=…`, a slug or a fragment), and `more` (a scout's values, sign-in tokens).
  */
