@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { HouseholdError } from "../../core/errors";
+import type { ApprovalFact, ApprovalPreview } from "../../core/approvals";
 
 const channel = z.string().regex(/^[CDG][A-Z0-9]+$/);
 const file = z.string().regex(/^F[A-Z0-9]+$/);
@@ -45,4 +46,31 @@ export function slackHasScope(spec: Operation, scopes: string[]) {
 }
 export function slackCatalog(scopes: string[], allowWrite = false) {
   return Object.entries(SLACK_OPERATIONS).filter(([, s]) => (!s.write || allowWrite) && slackHasScope(s, scopes)).map(([name, s]) => ({ name, description: s.description, parameters: z.toJSONSchema(s.schema), readOnly: !s.write }));
+}
+
+/**
+ * A change's card, showing every parameter it carries (`shown`): a post or a file shared is a message to the
+ * conversation; an edit, a deletion, a reaction or opening a conversation is a change.
+ */
+export function slackApprovalPreview(operation: string, reviewed: unknown): ApprovalPreview | undefined {
+  const r = (reviewed ?? {}) as Record<string, unknown>;
+  const said = (value: unknown) => (typeof value === "string" ? value : value === undefined || value === null ? "" : JSON.stringify(value));
+  /** Given: shown (an empty one as «none»); not given: left out. */
+  const fact = (label: string, value: unknown, quote = false): ApprovalFact[] => (value === undefined || value === null ? [] : [{ label, value: said(value) || "none", quote: quote && !!said(value) }]);
+  const where = (id: unknown) => `conversation ${said(id) || "?"}`;
+  const file = (r.file ?? {}) as { size?: unknown; sha256?: unknown };
+  if (operation === "chat.postMessage") return { kind: "message", what: "a Slack message", to: where(r.channel), text: said(r.text), facts: [...fact("In the thread of message", r.thread_ts), { label: "Link previews", value: "off" }], shown: ["channel", "text", "thread_ts", "unfurl_links", "unfurl_media"] };
+  if (operation === "files.upload") {
+    const facts = [...fact("File", r.path), ...fact("Shown as", r.filename), ...fact("Title", r.title), ...fact("Size", file.size === undefined ? undefined : `${said(file.size)} bytes`), ...fact("sha256", file.sha256), ...fact("In the thread of message", r.thread_ts), ...fact("Image description", r.alt_txt, true)];
+    const shown = ["path", "filename", "title", "file", "channel_id", "thread_ts", "initial_comment", "alt_txt"];
+    return r.channel_id
+      ? { kind: "message", what: "a file on Slack", to: where(r.channel_id), text: said(r.initial_comment), facts, shown }
+      : { kind: "change", where: "Slack", action: "Upload a file, shared with nobody", facts, shown };
+  }
+  if (operation === "chat.update") return { kind: "change", where: "Slack", action: "Edit your message", facts: [{ label: "In", value: where(r.channel) }, ...fact("Message", r.ts), ...fact("New text", r.text, true)], shown: ["channel", "ts", "text"] };
+  if (operation === "chat.delete") return { kind: "change", where: "Slack", action: "Delete your message", facts: [{ label: "In", value: where(r.channel) }, ...fact("Message", r.ts)], shown: ["channel", "ts"] };
+  if (operation === "reactions.add" || operation === "reactions.remove") return { kind: "change", where: "Slack", action: operation === "reactions.add" ? "Add your reaction" : "Remove your reaction", facts: [...fact("Reaction", said(r.name) && `:${said(r.name)}:`), { label: "In", value: where(r.channel) }, ...fact("On message", r.timestamp)], shown: ["name", "channel", "timestamp"] };
+  if (operation === "conversations.open") return { kind: "change", where: "Slack", action: "Open a direct conversation", facts: [...fact("With", r.users), ...fact("Returns the conversation", r.return_im === undefined ? undefined : r.return_im ? "yes" : "no")], shown: ["users", "return_im"] };
+  if (operation === "conversations.mark") return { kind: "change", where: "Slack", action: "Mark a conversation read", facts: [{ label: "In", value: where(r.channel) }, ...fact("Up to message", r.ts)], shown: ["channel", "ts"] };
+  return undefined;
 }

@@ -13,7 +13,8 @@ import { BotEnvironment } from "./bot-environment";
 import { BotVolumes } from "./volumes";
 import { BotMemory } from "./bot-memory";
 import { CalendarClock, Gauge, MessagesSquare, Pickaxe } from "lucide-react";
-import { BotCrons, relative, scheduledCount, useBotCrons, type Run } from "./bot-crons";
+import { BotCrons, relative, scheduledCount, useBotCrons } from "./bot-crons";
+import { runOutcome } from "../../src/core/cron";
 import { BotChannels } from "./bot-channels";
 import { BotInboxes, useWorkspaceInboxes } from "./workspace-inboxes";
 import { Stat } from "./workspace-overview";
@@ -33,8 +34,6 @@ import { DeleteWithFilesDialog } from "./delete-dialog";
 /** The tabs a sideworker's page has. */
 const WORKER_TABS: BotTab[] = ["overview", "skills", "memory", "resources"];
 
-/** How a scheduled task's last run went, in a word, on the overview's tile. */
-const RUN_WORDS: Record<Run["status"], string> = { received: "queued", dispatching: "sending", delivered: "running", answered: "replied", failed: "failed" };
 
 export interface BotDetailPageProps {
   house: WorkspaceView;
@@ -177,7 +176,7 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
               sub={!crons.view ? "…" : (
                 <>
                   <span className="stat-line">{next ? `next ${relative(next.at, crons.now)} · ${next.name}` : "nothing scheduled"}</span>
-                  {last && <span className={last.status === "failed" ? "stat-line error" : "stat-line"}>last {relative(last.queued, crons.now)} · {last.name} · {RUN_WORDS[last.status]}</span>}
+                  {last && <span className={runOutcome(last).tone === "danger" ? "stat-line error" : "stat-line"}>last {relative(last.queued, crons.now)} · {last.name} · {runOutcome(last).label.toLowerCase()}</span>}
                 </>
               )} />}
             {!worker && <Stat href={workspacePath(house.name, "sideworkers")} icon={Pickaxe} label="Sideworkers" value={workers.length} sub={workerStates || "none running"} />}

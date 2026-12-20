@@ -192,10 +192,10 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       return JSON.stringify(await chat.editReply!(house, pet, idArg("channel", channel), idArg("id", id), text));
     },
   });
-  if (chat.places) tools.push({ name: "places", description: "List your available chat places and supported helper placement modes. Use their id in reply, send_file, scout_spawn and sideworker_spawn. No vendor ids or credentials.", inputSchema: { type: "object", properties: {}, additionalProperties: false }, call: async ({ house, pet }) => JSON.stringify(chat.places!(house, pet)) });
+  if (chat.places) tools.push({ name: "places", description: "List your available chat places and supported sideworker and scout placement modes. Use their id in reply, send_file, scout_spawn and sideworker_spawn. No vendor ids or credentials.", inputSchema: { type: "object", properties: {}, additionalProperties: false }, call: async ({ house, pet }) => JSON.stringify(chat.places!(house, pet)) });
   if (chat.createPlace) tools.push({
     name: "place_create",
-    description: "Create a shared topic in a channel supporting this capability (see places.canCreatePlace). Messages there go to the channel's default bot. Only the channel default bot can create or access these topics; helpers cannot use them. Returns its place.id for reply. Without place, uses the current request channel.",
+    description: "Create a shared topic in a channel supporting this capability (see places.canCreatePlace). Messages there go to the channel's default bot. Only the channel default bot can create or access these topics; sideworkers and scouts cannot use them. Returns its place.id for reply. Without place, uses the current request channel.",
     inputSchema: { type: "object", properties: { title: { type: "string", minLength: 1, maxLength: 128 }, place: { type: "string", description: "An existing place.id selecting the channel" } }, required: ["title"], additionalProperties: false },
     call: async ({house,pet},args) => {
       if (Object.keys(args).some(key => !["title","place"].includes(key))) throw new HouseholdError("Unknown argument");

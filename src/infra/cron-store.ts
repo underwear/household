@@ -263,6 +263,11 @@ export class CronStore {
           event.error.slice(0, 4000),
           id,
         ]);
+      } else if (event.kind === "tool-finished" && event.failed) {
+        // The run goes on, but what the step was for may not have happened (a reply that reached nobody): said on it.
+        const note = `${event.tool.slice(0, 200)} failed`;
+        this.db.run("UPDATE cron_runs SET error=substr(CASE WHEN error IS NULL OR error='' THEN ? ELSE error || '; ' || ? END,1,4000) WHERE message=?", [note, note, id]);
+        this.db.run("INSERT INTO cron_events (job,at,kind,detail) SELECT job,strftime('%Y-%m-%dT%H:%M:%fZ'),'tool-failed',? FROM cron_runs WHERE message=?", [note, id]);
       }
     }
   }

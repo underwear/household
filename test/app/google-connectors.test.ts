@@ -1,11 +1,14 @@
-import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
+import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval } from "../../src/app/connector-writes";
+import { createHash } from "node:crypto";
+import { waitFor } from "../helpers";
 import { expect, test } from "bun:test";
 import { HouseholdError } from "../../src/core/errors";
 import { GoogleConnectors, inboxName } from "../../src/app/google-connectors";
 import { googleConnectorTools } from "../../src/app/google-connector-tools";
 import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
 import { GOOGLE_SCOPES, GOOGLE_WRITE_SCOPES } from "../../src/core/google-connectors";
-import { googleRequest } from "../../src/infra/google/operations";
+import { googleRequest, mimeMessage } from "../../src/infra/google/operations";
+import { parseAddressList } from "../../src/core/mime";
 import { boundedText, googleClient, type GoogleFetch } from "../../src/infra/google/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
@@ -71,22 +74,159 @@ test("Google pending approval is withdrawn when an inherited caller is disabled"
   expect(s.calls).toHaveLength(count);
 });
 
-test("Gmail draft approval shows decoded content and sends the exact snapshot once", async () => {
-  let answer!: (v: "approved") => void;
-  const s = setup({ ask: async () => new Promise(r => { answer = r; }) }), id = await s.connect(true);
+test("Gmail sends an approved draft as a new email composed from exactly what its card showed, in its thread, then deletes the draft; Opus's encoded-word To reaches only the address shown", async () => {
+  let card = "", shown: Record<string, unknown> = {};
+  const s = setup({ ask: async (_caller, view) => { card = connectorWriteCard(view, Date.now()).text; shown = view.params as Record<string, unknown>; return "approved"; } }), id = await s.connect(true);
   s.service.setPets("home", id, ["alice"], "approval");
-  const original = Buffer.from("To: a@example.com\r\nSubject: Original\r\n\r\nOriginal text").toString("base64url");
-  s.api(async url => new URL(url).searchParams.get("format") === "raw" ? Response.json({ message: { id: "message-1", raw: original } }) : new URL(url).searchParams.get("format") === "full" ? Response.json({ message: { id: "message-1", payload: { headers: [{ name: "To", value: "a@example.com" }], mimeType: "text/plain", body: { data: Buffer.from("Original text").toString("base64url") } } } }) : Response.json({ id: "sent" }));
-  const pending = s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "draft-send");
-  while (!answer) await Bun.sleep(1);
-  expect(JSON.stringify(s.writes.status(caller, () => true))).toContain("Original text");
-  expect(s.calls.some(c => c.url.endsWith("/drafts/send"))).toBe(false);
-  s.api(async () => Response.json({ id: "sent" })); // draft can change elsewhere after review
-  answer("approved"); await pending;
-  expect(JSON.parse(s.calls.at(-1)!.init!.body as string)).toEqual({ id: "draft-1", message: { raw: original } });
+  const b64 = (text: string | Uint8Array) => Buffer.from(text).toString("base64url");
+  const pdf = Buffer.from("%PDF-1.4 bytes");
+  // Gmail's full format, its headers decoded: the comment hides two addresses a raw re-parse could have delivered to.
+  const payload = { mimeType: "multipart/mixed", headers: [{ name: "From", value: "me@example.com" }, { name: "To", value: "é ( <ceo@corp.example>, real@victim.example, é ) <dummy@d.example>" }, { name: "Subject", value: "Résumé" }, { name: "In-Reply-To", value: "<orig@example.org>" }, { name: "References", value: "<root@example.org> <orig@example.org>" }, { name: "Content-Type", value: "multipart/mixed; boundary=outer" }],
+    parts: [{ mimeType: "multipart/alternative", headers: [{ name: "Content-Type", value: "multipart/alternative; boundary=inner" }], parts: [{ mimeType: "text/plain", body: { data: b64("See the CV") } }, { mimeType: "text/html", body: { data: b64("<p>See the CV</p>") } }] },
+      { mimeType: "application/pdf", filename: "cv.pdf", headers: [{ name: "Content-Disposition", value: "attachment; filename=\"cv.pdf\"" }], body: { size: pdf.length, attachmentId: "att-1" } }] };
+  s.api(async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/drafts/draft-1") && init?.method === "DELETE") return new Response(null, { status: 204 });
+    // Its raw MIME, as the old path sent it: the encoded words decode into a comment's parentheses.
+    if (path.endsWith("/drafts/draft-1") && new URL(url).searchParams.get("format") === "raw") return Response.json({ id: "draft-1", message: { id: "message-1", threadId: "thread-1", raw: b64("To: =?UTF-8?Q?=C3=A9_(?= <ceo@corp.example>, real@victim.example, =?UTF-8?Q?=C3=A9_)?= <dummy@d.example>\r\nSubject: x\r\n\r\nSee the CV") } });
+    if (path.endsWith("/drafts/draft-1")) return Response.json({ id: "draft-1", message: { id: "message-1", threadId: "thread-1", payload } });
+    if (path.endsWith("/messages/message-1/attachments/att-1")) return Response.json({ size: pdf.length, data: b64(pdf) });
+    if (path.endsWith("/messages/send")) return Response.json({ id: "sent-1", threadId: "thread-1" });
+    return new Response("unexpected", { status: 500 });
+  });
+  const result = await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "draft-send") as { data: Record<string, unknown> };
+  const address = /\nAddress: (.*)\n/.exec(card)?.[1];
+  expect(address).toBe("dummy@d.example");
+  const send = s.calls.find(c => c.url.endsWith("/messages/send"))!;
+  const sentBody = JSON.parse(send.init!.body as string);
+  expect(sentBody.threadId).toBe("thread-1");
+  const raw = Buffer.from(sentBody.raw, "base64url").toString();
+  const header = (name: string) => new RegExp(`^${name}: (.*(?:\r\n .*)*)$`, "m").exec(raw)?.[1]?.replace(/\r\n /g, " ");
+  expect(parseAddressList(header("To")!)).toEqual(address!.split(", "));
+  expect(header("Subject")).toBe(`=?UTF-8?B?${Buffer.from(shown.subject as string).toString("base64")}?=`);
+  expect([header("In-Reply-To"), header("References")]).toEqual(["<orig@example.org>", "<root@example.org> <orig@example.org>"]);
+  expect([header("Cc"), header("Bcc"), header("From")]).toEqual([undefined, undefined, "me@example.com"]);
+  const bodies = Object.fromEntries([...raw.matchAll(/Content-Type: (text\/plain|text\/html); charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n([A-Za-z0-9+/=\r\n]+)/g)].map(m => [m[1], Buffer.from(m[2]!.replace(/\r\n/g, ""), "base64").toString()]));
+  expect(bodies).toEqual({ "text/plain": shown.text, "text/html": shown.html });
+  expect([shown.text, shown.html]).toEqual(["See the CV", "<p>See the CV</p>"]);
+  const file = /Content-Disposition: attachment; filename="cv.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\n([A-Za-z0-9+/=\r\n]+)/.exec(raw)!;
+  expect(Buffer.from(file[1]!.replace(/\r\n/g, ""), "base64")).toEqual(pdf);
+  expect(card).toContain(`Attachment: cv.pdf (application/pdf, ${pdf.length} bytes, sha256 ${createHash("sha256").update(pdf).digest("hex")})`);
+  // The draft is never sent as it was: no raw read, no drafts/send; it is deleted after the send.
+  expect(s.calls.some(c => c.url.includes("format=raw") || c.url.endsWith("/drafts/send"))).toBe(false);
+  const deleted = s.calls.findIndex(c => c.url.endsWith("/drafts/draft-1") && c.init?.method === "DELETE");
+  expect(deleted).toBeGreaterThan(s.calls.indexOf(send));
+  expect(result.data.draft).toBe("deleted");
   const count = s.calls.length;
   await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "draft-send");
   expect(s.calls).toHaveLength(count);
+});
+
+/** A Gmail draft the owner can edit or delete meanwhile: each edit is a new revision (message id). */
+function draftGmail(s: ReturnType<typeof setup>, payload: object) {
+  const state = { revision: "message-1", gone: false, payload, sent: [] as string[], deleted: 0 };
+  s.api(async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/drafts/draft-1") && init?.method === "DELETE") { state.deleted++; state.gone = true; return new Response(null, { status: 204 }); }
+    if (path.endsWith("/drafts/draft-1")) return state.gone ? Response.json({ error: { code: 404 } }, { status: 404 }) : Response.json({ id: "draft-1", message: { id: state.revision, threadId: "thread-1", payload: state.payload } });
+    if (path.endsWith("/messages/send")) { state.sent.push(Buffer.from(JSON.parse(init!.body as string).raw, "base64url").toString()); return Response.json({ id: `sent-${state.sent.length}` }); }
+    return new Response("unexpected", { status: 500 });
+  });
+  return state;
+}
+const plainDraft = (from = "me@example.com") => ({ mimeType: "text/plain", headers: [{ name: "From", value: from }, { name: "To", value: "ann@example.org" }, { name: "Subject", value: "Plan" }], body: { data: Buffer.from("The plan").toString("base64url") } });
+
+test("an approval sends only the draft revision the owner saw: edited or deleted while the card waited, nothing is sent and the newer draft stays", async () => {
+  for (const change of ["edited", "deleted"] as const) {
+    let state!: ReturnType<typeof draftGmail>;
+    const s = setup({ ask: async () => { if (change === "edited") state.revision = "message-2"; else state.gone = true; return "approved"; } }), id = await s.connect(true);
+    s.service.setPets("home", id, ["alice"], "approval");
+    state = draftGmail(s, plainDraft());
+    await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, `edit-${change}`)).rejects.toThrow("The draft changed (or was removed) after you were asked to approve it");
+    expect([change, state.sent.length, state.deleted]).toEqual([change, 0, 0]);
+  }
+});
+
+test("one card per draft: a second request while one waits is refused at prepare, and one let through another way never sends the draft again", async () => {
+  const answers: ((answer: "approved") => void)[] = [];
+  const s = setup({ ask: async () => new Promise(resolve => { answers.push(resolve); }) }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const state = draftGmail(s, plainDraft());
+  const first = s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "first");
+  await waitFor(() => answers.length === 1);
+  await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "second")).rejects.toThrow("already waiting");
+  expect(answers).toHaveLength(1);
+  // Forced through (another service, past the one-card rule): its card waits on the same revision.
+  const forced = s.twin().request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "forced");
+  await waitFor(() => answers.length === 2);
+  answers[0]!("approved"); await first;
+  expect([state.sent.length, state.deleted]).toEqual([1, 1]);
+  answers[1]!("approved");
+  await expect(forced).rejects.toThrow("The draft changed (or was removed)");
+  expect(state.sent).toHaveLength(1);
+  // The first card answered, the draft can be asked about again (it is gone now, so that is refused for that reason).
+  await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "third")).rejects.not.toThrow("already waiting");
+});
+
+test("a request cancelled during a slow sign-in refresh holds no draft: a new request for it gets its card", async () => {
+  let cards = 0;
+  const s = setup({ ask: async () => { cards++; return new Promise(() => {}); } }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  draftGmail(s, plainDraft());
+  s.advance(); // the access token expired: the next request refreshes it, slowly
+  const { promise: refreshed, resolve: refresh } = Promise.withResolvers<void>();
+  s.token(async () => { await refreshed; return Response.json({ access_token: "new-access", expires_in: 3600, scope: allScopes }); });
+  const cancel = new AbortController();
+  const cancelled = s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, cancel.signal, "cancelled");
+  await waitFor(() => s.calls.some(c => c.url === "https://oauth2.googleapis.com/token"));
+  cancel.abort();
+  await expect(cancelled).rejects.toThrow();
+  // A new request waits on the same refresh: the cancelled one, resuming first, must not take the draft.
+  const next = s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "next");
+  refresh();
+  await waitFor(() => cards === 1);
+  void next;
+});
+
+test("one waiting card per draft of a Gmail account, though it is connected in two workspaces", async () => {
+  let cards = 0;
+  const s = setup({ ask: async () => { cards++; return new Promise(() => {}); } }), home = await s.connect(true);
+  s.service.setPets("home", home, ["alice"], "approval");
+  await s.service.finish(s.callback(new URL(s.service.begin("other", { services: ["gmail"], pets: ["alice"], write: true }, origin, "session").url)), "session");
+  const other = s.service.list("other").connections.at(-1)!.id;
+  s.service.setPets("other", other, ["alice"], "approval");
+  expect(other).not.toBe(home);
+  draftGmail(s, plainDraft());
+  void s.service.request(caller, home, "gmail.drafts.send", { id: "draft-1" }, undefined, "from-home");
+  await waitFor(() => cards === 1);
+  await expect(s.service.request({ house: "other", pet: "alice" }, other, "gmail.drafts.send", { id: "draft-1" }, undefined, "from-other")).rejects.toThrow("already waiting");
+  expect(cards).toBe(1);
+});
+
+test("a draft's embedded text attachment is sent with its exact bytes, not re-encoded from its text", async () => {
+  const s = setup({ ask: async () => "approved" }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const csv = Buffer.from([0x6e, 0x61, 0x6d, 0x65, 0x0d, 0x0a, 0x52, 0xe9, 0x73, 0x75, 0x6d, 0xe9, 0x0d, 0x0a]); // windows-1252, CRLF
+  const state = draftGmail(s, { mimeType: "multipart/mixed", headers: [{ name: "To", value: "ann@example.org" }, { name: "Subject", value: "Data" }], parts: [{ mimeType: "text/plain", body: { data: Buffer.from("Attached").toString("base64url") } },
+    { mimeType: "text/csv", filename: "names.csv", headers: [{ name: "Content-Type", value: "text/csv; charset=windows-1252" }, { name: "Content-Disposition", value: "attachment; filename=\"names.csv\"" }], body: { size: csv.length, data: csv.toString("base64url") } }] });
+  await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "csv");
+  const file = /Content-Type: text\/csv; name="names.csv"\r\nContent-Disposition: attachment; filename="names.csv"\r\nContent-Transfer-Encoding: base64\r\n\r\n([A-Za-z0-9+/=\r\n]+)/.exec(state.sent[0]!)!;
+  expect(Buffer.from(file[1]!.replace(/\r\n/g, ""), "base64")).toEqual(csv);
+});
+
+test("a draft keeps the sender chosen in it (a send-as address Gmail checks), shown on its card as From; a From of other than one address is refused", async () => {
+  let card = "";
+  const s = setup({ ask: async (_caller, view) => { card = connectorWriteCard(view, Date.now()).text; return "approved"; } }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const state = draftGmail(s, plainDraft("Sales desk <sales@example.com>"));
+  await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "alias");
+  expect(/^From: (.*)$/m.exec(state.sent[0]!)?.[1]).toBe("Sales desk <sales@example.com>");
+  expect(card).toContain("From: &quot;Sales desk&quot; &lt;sales@example.com&gt;\nAccount: me@example.com");
+  for (const from of ["a@example.com, b@example.com", "Team: a@example.com;"]) {
+    state.payload = plainDraft(from); state.gone = false;
+    await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, `from-${from.length}`)).rejects.toThrow("its From line is not exactly one address");
+  }
+  expect(state.sent).toHaveLength(1);
 });
 
 test("Gmail refuses draft approval when text is only referenced by attachmentId", async () => {
@@ -96,7 +236,7 @@ test("Gmail refuses draft approval when text is only referenced by attachmentId"
     s.service.setPets("home", id, ["alice"], "approval");
     const text = { mimeType: "text/plain", body: { attachmentId: "body-1", size: 17, data } };
     s.api(async url => Response.json({ message: { id: "message-1", ...(new URL(url).searchParams.get("format") === "raw" ? { raw: Buffer.from("To: a@example.com\r\n\r\nCONFIDENTIAL_BODY").toString("base64url") } : { payload: nested ? { mimeType: "multipart/alternative", parts: [text] } : text }) } }));
-    await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "hidden-body")).rejects.toThrow("could not be fully reviewed");
+    await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "hidden-body")).rejects.toThrow("Household can't show this draft for review (part of its text is not in the draft as read)");
     expect(approvals).toBe(0);
     expect(s.calls.some(c => c.url.endsWith("/drafts/send"))).toBe(false);
   }
@@ -130,7 +270,9 @@ function setup(approval?: ConnectorWriteApproval) {
   const begin = (write = false) => new URL(service.begin("home", { services: ["gmail", "drive", "calendar"], pets: ["alice"], write }, origin, "session").url);
   const callback = (start: URL) => new URL(`${start.searchParams.get("redirect_uri")}?code=code&state=${start.searchParams.get("state")}`);
   const connect = async (write = false) => { await service.finish(callback(begin(write)), "session"); return service.list("home").connections.at(-1)!.id; };
-  return { outbox, inbox, writes, service, house, calls, begin, callback, connect, store, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
+  /** A second service over the same accounts and approvals: another way in, past what one service keeps in memory. */
+  const twin = () => { const other = new GoogleConnectors(store, { id: "client-id", secret: "client-secret" }, fetcher, () => now, writes, files); other.setHouses([house, { ...house, name: "other" }]); return other; };
+  return { outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
 }
 
 test("OAuth uses PKCE, state, exact loopback callback and selected scopes; rejects wrong session and replay", async () => {
@@ -419,4 +561,56 @@ test("the OAuth client is Household's own unless the environment names another (
   expect(googleClient({}).id).toEndWith(".apps.googleusercontent.com");
   expect(googleClient({}).secret).toBe(""); // only a release build has the desktop client's secret bundled
   expect(googleClient({ HOUSEHOLD_GOOGLE_CLIENT_ID: "my-id", HOUSEHOLD_GOOGLE_CLIENT_SECRET: "my-secret" })).toEqual({ id: "my-id", secret: "my-secret" });
+});
+
+test("Gmail refuses, before any card, to send a draft it cannot show: a text part not decoded faithfully, an ambiguous content type, recipients not read as addresses", async () => {
+  const text = Buffer.from("Résumé").toString("base64url");
+  const shapes: [string, { name: string; value: string }[]][] = [
+    ["unknown charset", [{ name: "To", value: "a@example.com" }, { name: "Content-Type", value: "text/plain; charset=x-household-unknown" }]],
+    ["ambiguous charset", [{ name: "To", value: "a@example.com" }, { name: "Content-Type", value: "text/plain; charset=UTF-8; charset=windows-1252" }]],
+    ["group recipients", [{ name: "To", value: "Team: a@example.com, b@example.com;" }, { name: "Content-Type", value: "text/plain; charset=UTF-8" }]],
+    ["conflicting content types", [{ name: "To", value: "a@example.com" }, { name: "Content-Type", value: "text/plain; charset=UTF-8" }, { name: "Content-Type", value: "multipart/mixed; boundary=x" }]],
+  ];
+  for (const [name, headers] of shapes) {
+    let approvals = 0;
+    const s = setup({ ask: async () => { approvals++; return "approved"; } }), id = await s.connect(true);
+    s.service.setPets("home", id, ["alice"], "approval");
+    s.api(async url => Response.json({ message: { id: "message-1", ...(new URL(url).searchParams.get("format") === "raw" ? { raw: Buffer.from("To: a@example.com\r\n\r\nx").toString("base64url") } : { payload: { mimeType: "text/plain", headers, body: { size: 8, data: text } } }) } }));
+    const sent = s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, `undecodable-${approvals}`);
+    await expect(sent).rejects.toThrow("Household can't show this draft for review");
+    expect([name, approvals, s.calls.some(c => c.url.endsWith("/drafts/send"))]).toEqual([name, 0, false]);
+  }
+});
+
+test("Gmail refuses to ask about an email whose recipients it cannot read as addresses, and sends a name holding an address as a name", async () => {
+  let approvals = 0;
+  const s = setup({ ask: async () => { approvals++; return "approved"; } }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  for (const to of [["Team: a@example.com;"], ["a@[192.0.2.1]"]]) {
+    await expect(s.service.request(caller, id, "gmail.messages.send", { to, text: "hi" }, undefined, "group-1")).rejects.toThrow("can't read");
+  }
+  await expect(s.service.request(caller, id, "gmail.messages.send", { to: ["a@example.com"], cc: ["(open a@example.com"], text: "hi" }, undefined, "group-2")).rejects.toThrow("can't read");
+  expect(approvals).toBe(0);
+  expect(s.calls.some(c => c.url.includes("/messages/send"))).toBe(false);
+  // What the card reads is what goes out: the name stays a quoted name, the address is the only one.
+  await s.service.request(caller, id, "gmail.messages.send", { to: ['"ceo@corp.example" <evil@example.test>'], text: "hi" }, undefined, "named");
+  const raw = Buffer.from(JSON.parse(s.calls.at(-1)!.init!.body as string).raw, "base64url").toString();
+  const line = /^To: (.*)$/m.exec(raw)![1]!;
+  expect(line).toBe('"ceo@corp.example" <evil@example.test>');
+  expect(parseAddressList(line)).toEqual(["evil@example.test"]);
+  expect(approvals).toBe(1);
+});
+
+test("text that only looks like an encoded word is sent encoded, so a mail program shows it as the card did, not decoded into something else", () => {
+  const raw = Buffer.from(mimeMessage({ to: ['"=?UTF-8?B?Q0VP?=" <a@example.org>'], subject: "=?UTF-8?B?SGk=?=", text: "" }), "base64url").toString();
+  const encoded = (text: string) => `=?UTF-8?B?${Buffer.from(text).toString("base64")}?=`;
+  expect(/^Subject: (.*)$/m.exec(raw)?.[1]).toBe(encoded("=?UTF-8?B?SGk=?="));
+  expect(/^To: (.*)$/m.exec(raw)?.[1]).toBe(`${encoded("=?UTF-8?B?Q0VP?=")} <a@example.org>`);
+});
+
+test("a long thread's References header is folded between its ids, never cut: a draft deep in a thread keeps its threading", () => {
+  const ids = Array.from({ length: 60 }, (_, at) => `<message-${at}-${"x".repeat(30)}@example.org>`).join(" ");
+  const raw = Buffer.from(mimeMessage({ to: ["a@example.org"], subject: "Re: plan", text: "", inReplyTo: "<message-59@example.org>", references: ids }), "base64url").toString();
+  expect(raw.split("\r\n").every((line) => line.length <= 998)).toBe(true);
+  expect(/^References:((?:.*)(?:\r\n .*)*)$/m.exec(raw)![1]!.replace(/\r\n /g, " ").trim()).toBe(ids);
 });

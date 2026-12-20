@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { runOutcome } from "../../src/core/cron";
 import { join } from "node:path";
 import type { AgentAdapter, ScreenDialog, SendResult } from "../../src/core/agent";
 import type { AgentEvent } from "../../src/core/agent-events";
@@ -938,6 +939,26 @@ test("scheduled prompts wait for idle, persist results and do not finish on an e
   } finally {delivery.stop();store.close();}
 });
 
+test("a scheduled run whose reply (a Household tool) failed is done with a failed step, not replied; another tool's failure is the bot's own", async () => {
+  const {delivery,post,sent,store}=setup();
+  try {
+    const now=Date.now();
+    const job=store.crons.create("work","sibling",{name:"timer",body:"reply OK",at:new Date(now+1000).toISOString().slice(0,-1)},now);
+    const message=store.crons.fire(job,now+1000)!;
+    delivery.acceptScheduled("work","sibling",message);
+    await waitFor(()=>sent.length===1);
+    await post({kind:"prompt-accepted",text:message.text,turn:"cron-turn"});
+    await post({kind:"tool-finished",tool:"Bash",turn:"cron-turn",failed:true});
+    await post({kind:"tool-finished",tool:"household.reply",turn:"cron-turn",failed:true,household:true});
+    await post({kind:"turn-finished",text:"Tried to reply OK, but it reached nobody",turn:"cron-turn"});
+    const run=store.crons.view("work","sibling").runs[0]!;
+    expect([run.status,run.error]).toEqual(["answered","household.reply failed"]);
+    expect(runOutcome(run)).toEqual({label:"Done, a step failed",tone:"danger"});
+    expect(store.crons.view("work","sibling").events.map(event=>event.kind)).toContain("tool-failed");
+    expect(runOutcome({status:"answered",error:null})).toEqual({label:"Done",tone:"idle"});
+  } finally {delivery.stop();store.close();}
+});
+
 test("scheduled errors are recorded; queued tasks recover, dispatched tasks never replay", async () => {
   const {delivery,post,sent,store}=setup();
   const now=Date.now();
@@ -1397,6 +1418,9 @@ test("restart notice waits for idle, matches its own turn and holds incoming mes
   clock.tick(250);
   await waitFor(() => sent.length === 1);
   expect(sent[0]!.text).toContain("Save your work");
+  // Whatever messengers the bot is in (an HTTP endpoint, Slack, none): the notice names none of them.
+  expect(sent[0]!.text).toContain("Do not start new work or send messages.");
+  expect(sent[0]!.text).not.toMatch(/Telegram|Slack|WhatsApp/);
   await post({ kind: "turn-finished", text: "done", turn: "old" });
   expect(released).toBeUndefined();
   await post({ kind: "prompt-accepted", text: sent[0]!.text, turn: "shutdown" });
@@ -1408,6 +1432,53 @@ test("restart notice waits for idle, matches its own turn and holds incoming mes
   released!();
   await waitFor(() => sent.length === 2);
   expect(sent[1]!.text).toContain("message during restart");
+  delivery.stop();
+});
+
+test("a relaunch waiting for idle holds nothing while the bot works; at idle it is held for until released; a restart with notice supersedes it", async () => {
+  const { delivery, sent, post, send, clock } = setup();
+  await post({ kind: "prompt-accepted", text: "old work", turn: "old" });
+  let idle = 0;
+  const waiting = delivery.atIdle("work", "sibling", () => { idle++; });
+  send("steer while busy");
+  await waitFor(() => sent.length === 1); // a busy bot still gets messages
+  expect(idle).toBe(0);
+  await post({ kind: "prompt-accepted", text: sent[0]!.text, turn: "steer" });
+  await post({ kind: "turn-finished", text: "done", turn: "steer" });
+  expect(idle).toBe(1); // idle: told once, and held from now
+  send("after the relaunch");
+  clock.tick(250);
+  await Bun.sleep(20);
+  expect(sent).toHaveLength(1);
+  waiting.release();
+  await waitFor(() => sent.length === 2);
+  // A restart with notice while one waits: not refused; the notice goes, the wait is over.
+  const again = delivery.atIdle("work", "sibling", () => { idle++; });
+  void again;
+  await post({ kind: "prompt-accepted", text: sent[1]!.text, turn: "next" });
+  const preparing = delivery.prepareRestart("work", "sibling", 1000);
+  await post({ kind: "turn-finished", text: "done", turn: "next" });
+  clock.tick(250);
+  await waitFor(() => sent.length === 3);
+  expect(sent[2]!.text).toContain("Save your work");
+  expect(idle).toBe(1);
+  await post({ kind: "prompt-accepted", text: sent[2]!.text, turn: "shutdown" });
+  await post({ kind: "turn-finished", text: "done", turn: "shutdown" });
+  (await preparing)();
+  delivery.stop();
+});
+
+test("a restart's notice wait ends at once when Restart now or a stop supersede it (endNotice)", async () => {
+  const { delivery, post } = setup();
+  await post({ kind: "prompt-accepted", text: "long work", turn: "busy" }); // never idle in this test
+  let released: (() => void) | undefined;
+  const preparing = delivery.prepareRestart("work", "sibling", 180_000).then((release) => { released = release; });
+  await Bun.sleep(10);
+  expect(released).toBeUndefined();
+  delivery.endNotice("work", "sibling");
+  await preparing;
+  expect(released).toBeDefined();
+  released!();
   delivery.stop();
 });
 

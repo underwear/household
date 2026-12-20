@@ -7,7 +7,7 @@ import { Chat, type Opened, type OwnerCard } from "../../src/app/chat";
 import { networkCard } from "../../src/app/network-requests";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
-import { DownloadRefused, type MessageRef, type Place, type PostRef, type SenderRef } from "../../src/core/channel";
+import { DownloadRefused, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
 import { type Platform, channelKey, inboxKey, petPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { headAndTail, oneLine } from "../../src/core/excerpt";
 import type { House } from "../../src/core/household";
@@ -225,7 +225,7 @@ test("General's notes: once a batch from the inbox is delivered, one pair (where
   await waitFor(() => channel.calls.filter((call) => call.startsWith("notice")).length === 5);
   await Bun.sleep(20);
   expect(channel.calls.filter((call) => call.startsWith("notice"))).toEqual([
-    'notice 🤖 Chair: "did not arrive" not sent: the agent seems to be in a dialog. `house pet attach`', // where it came from: chair's place there
+    'notice 🤖 Chair: "did not arrive" not sent: the agent seems to be in a dialog. `house bot attach`', // where it came from: chair's place there
     'notice General: Passed 3 messages to the thread "🤖 Chair"',
     'notice 🤖 Chair: From General: "one" and 2 more',
     'notice General: Passed to the thread "🤖 Chair"',
@@ -529,7 +529,7 @@ test("failed messages become notices; a notice that cannot be sent goes to the l
   chat.onDelivery({ kind: "failed", house: "work", pet: "sibling", messages: two, why: "interrupted" });
   await waitFor(() => channel.calls.length === 4);
   expect(channel.calls.slice(2)).toEqual([
-    'notice 🤖 Sibling: "one" and 1 more not sent: the agent seems to be in a dialog. `house pet attach`',
+    'notice 🤖 Sibling: "one" and 1 more not sent: the agent seems to be in a dialog. `house bot attach`',
     'notice 🤖 Sibling: Household restarted while answering "one" and 1 more. No reply will come: write again.',
   ]);
   channel.failure = "chat not found";
@@ -672,7 +672,7 @@ test("permissions are not counted with dialogs: an agent that asks often still g
   // A dialog seen only on screen (after a restart, or asked without the hook): the person is told where to answer.
   chat.onDelivery({ kind: "dialog", house: "work", pet: "sibling", dialog: "unknown" });
   await waitFor(() => channel.calls.some((call) => call.includes("is waiting for an answer in the terminal")));
-  expect(channel.calls.at(-1)).toBe("notice 🤖 Sibling: Sibling is waiting for an answer in the terminal. Send /stop here to cancel the request, or open `house bot attach work sibling`. Messages are kept in the queue until this request is resolved.");
+  expect(channel.calls.at(-1)).toBe("notice 🤖 Sibling: Sibling is waiting for an answer in the terminal. Send `/stop` here to cancel the request, or open `house bot attach work sibling`. Messages are kept in the queue until this request is resolved.");
   await chat.stop();
 });
 
@@ -1288,6 +1288,134 @@ test("a stop that finds the agent idle (it stopped in its terminal, no hook said
 /** A card its first press decides: its state is the index pressed (-1 before). */
 const oneStep = (text: string, choices: string[][]): OwnerCard<number> => ({
   text, start: -1, view: (state) => (state < 0 ? { choices } : { outcome: choices.flat()[state]! }), press: (_, index) => index,
+});
+
+test("an answered card ends with its answer; one its channel cannot edit whole (split over posts) gets the answer, and later its result, in a short notice", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  let notice: PostedNotice | undefined;
+  const card = (): OwnerCard<number> => ({
+    text: "<b>Send it?</b>", format: "html", start: -1,
+    view: (state) => (state < 0 ? { choices: [["Send"], ["Don't send"]] } : { outcome: state === 0 ? "Sending…" : "Not sent", text: "<b>Send it?</b>" }),
+    press: (_, index) => index, posted: (posted) => { notice = posted; },
+  });
+  const first = chat.ownerCard("work", "sibling", card(), new AbortController().signal);
+  await waitFor(() => channel.calls.some((line) => line.startsWith("notice ")));
+  await Bun.sleep(0);
+  await channel.press("post-1", 1, "Don't send", { place: SIBLING });
+  expect(await first).toBe(1);
+  await waitFor(() => channel.replaced.length === 1);
+  expect(channel.replaced[0]).toMatchObject({ ref: "post-1", text: "<b>Send it?</b>\n\nNot sent" });
+  // A card too long to be edited whole: the answer, then the result, each as a short notice beside it.
+  const second = chat.ownerCard("work", "sibling", card(), new AbortController().signal);
+  await waitFor(() => channel.calls.filter((line) => line.startsWith("notice ")).length === 2);
+  await Bun.sleep(0);
+  channel.editFailure = "Replacement notice is too long";
+  await channel.press(notice!.ref, 0, "Send", { place: SIBLING });
+  expect(await second).toBe(0);
+  await waitFor(() => channel.calls.some((line) => line.endsWith(": → Send it?: Sending…")));
+  await chat.endCard("work", notice!, "<b>Send it?</b>\n\nSent ✓ 09:41", "Sent ✓ 09:41");
+  expect(channel.calls.filter((line) => line.startsWith("notice ") || line.startsWith("reply ")).at(-1)).toEndWith(": → Send it?: Sent ✓ 09:41"); // which card it is
+  channel.editFailure = undefined;
+  await chat.stop();
+});
+
+test("a card posted in pieces gets its answer and its result in short notices: its whole text never goes into its last piece; a short card its channel splits still gets a reference", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  channel.splitNotices = 40;
+  let notice: PostedNotice | undefined;
+  const card: OwnerCard<number> = {
+    text: "<b>Send it?</b>\n\n<blockquote>a long message</blockquote>", format: "html", start: -1,
+    view: (state) => (state < 0 ? { choices: [["Send"], ["Don't send"]] } : { outcome: "Sending…", text: "<b>Send it?</b>\n\n<blockquote>a long message</blockquote>" }),
+    press: (_, index) => index, posted: (posted) => { notice = posted; },
+  };
+  const pending = chat.ownerCard("work", "sibling", card, new AbortController().signal);
+  await waitFor(() => notice !== undefined);
+  await Bun.sleep(0);
+  await channel.press(notice!.ref, 0, "Send", { place: SIBLING });
+  await pending;
+  await chat.endCard("work", notice!, "<b>Send it?</b>\n\n<blockquote>a long message</blockquote>\n\nSent ✓ 09:41", "Sent ✓ 09:41");
+  // Short, but split by its channel: the reference follows the posts, not a length.
+  await waitFor(() => channel.calls.some((line) => line.endsWith(": → Card 1 · Send it?: Sent ✓ 09:41")));
+  expect(channel.replaced).toEqual([]); // the pieces stay as posted
+  expect(channel.calls.filter((line) => line.includes(": → Card 1 · Send it?: "))).toHaveLength(2);
+  expect(channel.calls.filter((line) => line.startsWith("reply post-"))).toHaveLength(2); // each a reply to the card's first post
+  await chat.stop();
+});
+
+test("two long cards to one person are told apart: each shows a reference of its own, and its answer and result repeat it", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  channel.splitNotices = 2000;
+  const notices: PostedNotice[] = [];
+  const long = `<b>Send it?</b>\n\n<blockquote>${"x".repeat(3000)}</blockquote>`;
+  const card = (): OwnerCard<number> => ({
+    text: long, format: "html", start: -1,
+    view: (state) => (state < 0 ? { choices: [["Send"], ["Don't send"]] } : { outcome: "Sending…", text: long }),
+    press: (_, index) => index, posted: (posted) => { notices.push(posted); },
+  });
+  const first = chat.ownerCard("work", "sibling", card(), new AbortController().signal);
+  const second = chat.ownerCard("work", "sibling", card(), new AbortController().signal);
+  await waitFor(() => notices.length === 2);
+  await Bun.sleep(0);
+  expect(channel.calls.filter((line) => line.startsWith("notice ") && line.includes("{Send}")).map((line) => /<i>(Card \d+)<\/i>/.exec(line)?.[1])).toEqual(["Card 1", "Card 2"]);
+  for (const notice of notices) await channel.press(notice.ref, 0, "Send", { place: SIBLING });
+  await Promise.all([first, second]);
+  await chat.endCard("work", notices[0]!, long, "Sent ✓ 09:41");
+  await chat.endCard("work", notices[1]!, long, "Sent ✓ 09:42");
+  await waitFor(() => channel.calls.filter((line) => line.startsWith("reply ")).length === 4);
+  const results = channel.calls.filter((line) => line.startsWith("reply ") && line.includes("Sent ✓")).map((line) => line.slice(line.indexOf("→")));
+  expect(results).toEqual(["→ Card 1 · Send it?: Sent ✓ 09:41", "→ Card 2 · Send it?: Sent ✓ 09:42"]);
+  await chat.stop();
+});
+
+test("a long card its channel posts whole gets no reference: it is edited whole, as any card", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  let notice: PostedNotice | undefined;
+  const long = `<b>Send it?</b>\n\n<blockquote>${"x".repeat(3000)}</blockquote>`;
+  const card: OwnerCard<number> = {
+    text: long, format: "html", start: -1,
+    view: (state) => (state < 0 ? { choices: [["Send"], ["Don't send"]] } : { outcome: "Sending…", text: long }),
+    press: (_, index) => index, posted: (posted) => { notice = posted; },
+  };
+  const pending = chat.ownerCard("work", "sibling", card, new AbortController().signal);
+  await waitFor(() => notice !== undefined);
+  await Bun.sleep(0);
+  expect(channel.calls.filter((line) => line.startsWith("notice "))).toEqual([`notice 🤖 Sibling: ${long} {Send}{Don't send}`]);
+  await channel.press(notice!.ref, 0, "Send", { place: SIBLING });
+  await pending;
+  await chat.stop();
+});
+
+test("a card's edits go in the order asked: a slow answer edit never lands after its result", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  let notice: PostedNotice | undefined;
+  const card: OwnerCard<number> = {
+    text: "<b>Send it?</b>", format: "html", start: -1,
+    view: (state) => (state < 0 ? { choices: [["Send"], ["Don't send"]] } : { outcome: "Sending…", text: "<b>Send it?</b>" }),
+    press: (_, index) => index, posted: (posted) => { notice = posted; },
+  };
+  const pending = chat.ownerCard("work", "sibling", card, new AbortController().signal);
+  await waitFor(() => notice !== undefined);
+  await Bun.sleep(0);
+  let open!: () => void;
+  channel.editGate = new Promise<void>((resolve) => { open = resolve; });
+  await channel.press(notice!.ref, 0, "Send", { place: SIBLING });
+  await pending;
+  const ended = chat.endCard("work", notice!, "<b>Send it?</b>\n\nSent ✓ 09:41", "Sent ✓ 09:41");
+  await Bun.sleep(10);
+  open();
+  await ended;
+  expect(channel.replaced.map((each) => each.text)).toEqual(["<b>Send it?</b>\n\nSending…", "<b>Send it?</b>\n\nSent ✓ 09:41"]);
+  await chat.stop();
 });
 
 test("House-owned network cards have three buttons: guests and free text cannot approve; owner presses resolve once", async () => {

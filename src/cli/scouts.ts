@@ -11,9 +11,11 @@ import { noSuchForm, UsageError } from "./usage";
  * its agent's screen). `--json` prints what the API answered, for scripts and agents.
  */
 
-export const FEATURES_USAGE = `  house features <workspace> [scouts|preview|sideworkers|inboxes=on|off …]
+export const FEATURES_USAGE = `  house features <workspace> [scouts|preview|sideworkers|inboxes|httpChannels=on|off …]
                                  the workspace's features: show them, or turn some on or off (scouts on for the first
-                                 time: the capabilities browser, media, dev and the General scout made of them)`;
+                                 time: the capabilities browser, media, dev and the General scout made of them;
+                                 httpChannels: HTTP endpoints, beta). Bots are told which are on: a change restarts
+                                 the running bots, each once it is next idle (within 10 minutes)`;
 
 export const CAPABILITY_USAGE = `  house capability ls <workspace>    shared capabilities (kind, network, which scouts use them, last test) and bots' drafts
   house capability templates <workspace>  the built-in capabilities a new one can start from
@@ -239,7 +241,7 @@ export async function runScouts(paths: Paths, command: string | undefined, args:
 async function features(paths: Paths, args: string[], values: ScoutValues): Promise<boolean> {
   const [name, ...changes] = args;
   if (!name) return false;
-  const view = await api<{ features: Record<string, boolean>; preview: unknown }>(paths, "GET", house(name));
+  const view = await api<{ features: Record<string, boolean>; preview: unknown; pets?: { state: string }[] }>(paths, "GET", house(name));
   if (changes.length === 0) return out(values, view.features, () => Object.entries(view.features).forEach(([feature, on]) => console.log(`${feature.padEnd(12)} ${on ? "on" : "off"}`)));
   const wanted = { ...view.features };
   for (const change of changes) {
@@ -248,7 +250,13 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
     wanted[feature] = state === "on";
   }
   await api(paths, "PUT", `${house(name)}/features`, { features: wanted, preview: view.preview });
-  return out(values, wanted, () => console.log(`workspace '${name}': ${Object.entries(wanted).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`));
+  // Their instructions change with them: the running bots restart, never mid-turn.
+  const running = (view.pets ?? []).filter((pet) => pet.state === "running" || pet.state === "restarting").length;
+  const restarts = running > 0 && Object.keys(wanted).some((feature) => wanted[feature] !== view.features[feature]);
+  return out(values, wanted, () => {
+    console.log(`workspace '${name}': ${Object.entries(wanted).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`);
+    if (restarts) console.log(`its running bots (${running}) restart to be told, each once it is next idle (within 10 minutes)`);
+  });
 }
 
 async function capability(paths: Paths, args: string[], values: ScoutValues): Promise<boolean> {

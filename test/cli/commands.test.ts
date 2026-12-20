@@ -191,3 +191,11 @@ test("house bot show says the room left in the home only of the VM's current boo
     await daemon.stop();
   }
 }, 20_000);
+
+test("a task's recent runs are in the timezone their header names", async () => {
+  const { paths, said } = await daemon({
+    "GET /api/houses/work/pets/sibling/crons": { body: { timezone: "Europe/Madrid", jobs: [], runs: [{ id: 1, job: "j1", name: "Digest", body: "", scheduled: "2026-12-19T00:04:00.000Z", queued: "2026-12-19T00:04:00.450Z", message: 3, status: "answered", started: null, delivered: null, error: null }, { id: 2, job: "j1", name: "Digest", body: "", scheduled: "2026-12-18T00:04:00.000Z", queued: "2026-12-18T00:04:00.450Z", message: 2, status: "answered", started: null, delivered: null, error: "household.reply failed" }] } },
+  });
+  await runMore(paths, "bot", ["tasks", "work", "sibling"], {});
+  expect(said).toEqual(["no scheduled tasks", "\nrecent runs (Europe/Madrid):", "  2026-12-19 01:04  Done                 Digest", "  2026-12-18 01:04  Done, a step failed  Digest  (household.reply failed)"]);
+});

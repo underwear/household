@@ -6,12 +6,12 @@ import { isPetLogSource, PET_LOG_SOURCES, type PetLogView } from "../app/pet-log
 import type { HouseView, KeyView, SecretView } from "../app/web-views";
 import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
 import type { WriteView } from "../app/web-views";
-import type { CronJob, CronRun } from "../core/cron";
+import { runOutcome, type CronJob, type CronRun } from "../core/cron";
 import { credentialDates } from "../core/credentials";
 import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../core/memory";
 import { storageRows, type MetricSample } from "../core/metrics";
-import { petResources } from "../core/resources";
+import { petResources, type PetResources, type WorkspaceBudget } from "../core/resources";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { UsageError } from "./usage";
@@ -27,6 +27,9 @@ export const MORE_USAGE = `  house workspace show <workspace>             a work
                                  delete a workspace and its bots, as \`house bot remove\` does each (one choice for
                                  all their files); asked on a terminal when neither is given
   house workspace revoke <workspace> <host[:port]>  end a bot's temporary access to a host
+  house workspace budget <workspace> [--cpus <n>] [--memory <GiB>]
+                                 its CPU and memory for all its VMs: what its bots reserve, what sideworkers and scouts
+                                 use now, what is free; with --cpus or --memory, set it (up to this computer's)
   house kept                     VMs of bots taken out of household.yaml by hand (stopped, kept), and those being deleted
   house kept rm <workspace> <bot>    delete the kept VM listed under that name (never a bot of the config): its VM and
                                  Docker disk go, its files, memory and tasks stay; forgets a deletion set aside (skipped,
@@ -90,6 +93,8 @@ export interface MoreValues {
   problems?: boolean;
   "keep-files"?: boolean;
   "delete-files"?: boolean;
+  cpus?: string;
+  memory?: string;
 }
 
 /** How the CLI asks a question on a terminal; `interactive` false when it is not one (a script, a pipe). */
@@ -209,6 +214,27 @@ async function showHouse(paths: Paths, house: string): Promise<void> {
   for (const grant of view.temporary ?? []) console.log(`  temporary: ${JSON.stringify(grant)}`);
 }
 
+/** «4 vCPU, 8 GiB». */
+const sized = ({ cpus, memoryMiB }: PetResources) => `${cpus} vCPU, ${memoryMiB / 1024} GiB`;
+
+/** A workspace's budget, as its Resources page shows it; with --cpus or --memory, set (the other kept as it is). */
+async function budget(paths: Paths, house: string, values: Pick<MoreValues, "cpus" | "memory">): Promise<void> {
+  const at = `${housePath(house)}/resources`;
+  let view = await api<WorkspaceBudget>(paths, "GET", at);
+  if (values.cpus !== undefined || values.memory !== undefined) {
+    const number = (flag: string, text: string) => {
+      const value = Number(text);
+      if (!text.trim() || !Number.isFinite(value)) throw new UsageError(`${flag} takes a number`);
+      return value;
+    };
+    const wanted = { cpus: values.cpus === undefined ? view.total.cpus : number("--cpus", values.cpus), memoryMiB: values.memory === undefined ? view.total.memoryMiB : Math.round(number("--memory", values.memory) * 1024) };
+    await api(paths, "PUT", at, wanted);
+    view = await api<WorkspaceBudget>(paths, "GET", at);
+    console.log(`workspace '${house}' budget set to ${sized(view.total)}`);
+  }
+  for (const [label, value] of [["budget", view.total], ["bots", view.reserved], ["sideworkers and scouts", view.helpers], ["free", view.available]] as const) console.log(`${label.padEnd(23)} ${sized(value)}`);
+}
+
 /** The guest services a sample saw down: Household restarts them, the owner should know meanwhile. */
 const down = (sample: MetricSample) =>
   [sample.services?.docker === "down" ? "  Docker down" : "", sample.services?.proxy === "down" ? "  Docker proxy down" : ""].join("");
@@ -252,13 +278,17 @@ async function showEnvironment(paths: Paths, house: string, pet: string): Promis
   }
 }
 
+/** An instant as the header says the times are: in `timezone`, to the minute (2026-12-19 01:04). */
+const timeIn = (at: string, timezone: string) =>
+  new Intl.DateTimeFormat("sv-SE", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(at));
+
 async function showTasks(paths: Paths, house: string, pet: string): Promise<void> {
   const view = await api<{ timezone: string; jobs: CronJob[]; runs: CronRun[] }>(paths, "GET", `${petPath(house, pet)}/crons`);
   const live = view.jobs.filter((job) => job.state !== "deleted");
   if (live.length === 0) console.log("no scheduled tasks");
   for (const job of live) console.log(`${job.id}  ${job.state.padEnd(9)}  ${job.cron ? `cron ${job.cron}` : `at ${job.localAt ?? job.at}`}  ${job.name}`);
   if (view.runs.length) console.log(`\nrecent runs (${view.timezone}):`);
-  for (const run of view.runs.slice(0, 10)) console.log(`  ${run.queued}  ${run.status.padEnd(11)}  ${run.name}`);
+  for (const run of view.runs.slice(0, 10)) console.log(`  ${timeIn(run.queued, view.timezone)}  ${runOutcome(run).label.padEnd(19)}  ${run.name}${run.error ? `  (${run.error})` : ""}`);
 }
 
 async function memoryEntry(paths: Paths, house: string, pet: string, key: string): Promise<MemoryEntry | undefined> {
@@ -329,6 +359,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     return true;
   }
   if (command === "show" && args.length === 1) return showHouse(paths, a!).then(() => true);
+  if (command === "workspace" && a === "budget" && args.length === 2) return budget(paths, b!, values).then(() => true);
   if (command === "delete" && args.length === 1) {
     const files = await filesChoice(values, `its bots'`);
     const answer = await api<WriteView>(paths, "DELETE", `${housePath(a!)}?files=${files}`);

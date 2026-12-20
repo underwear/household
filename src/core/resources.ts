@@ -86,5 +86,5 @@ export function assertWorkspaceCapacity(house: Parameters<typeof workspaceBudget
   workspaceResourcesSchema.parse(requested);
   const budget = workspaceBudget(house, helpers);
   if (requested.cpus > budget.available.cpus || requested.memoryMiB > budget.available.memoryMiB)
-    throw new HouseholdError(`Workspace resource budget exceeded: requested ${requested.cpus} vCPU / ${gib(requested.memoryMiB)}; available ${budget.available.cpus} vCPU / ${gib(budget.available.memoryMiB)}. Choose a smaller VM or close a helper; use workspace_resources for allocations.`);
+    throw new HouseholdError(`Workspace resource budget exceeded: requested ${requested.cpus} vCPU / ${gib(requested.memoryMiB)}; available ${budget.available.cpus} vCPU / ${gib(budget.available.memoryMiB)}. Choose a smaller VM or close a sideworker or scout; use workspace_resources for allocations.`);
 }

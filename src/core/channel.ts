@@ -188,6 +188,10 @@ export interface Channel {
    * `about`: the person's messages it is about, if any (a one-way channel shows it only to the request of one of them).
    */
   notice(place: Place, text: string, choices?: Choices, format?: "plain" | "html", about?: readonly MessageRef[]): Promise<PostRef[]>;
+  /** How many posts `notice` would split `text` over (left out: always one). */
+  noticePosts?(text: string, format?: "plain" | "html"): number;
+  /** A short plain notice of Household's as a reply to one of its own posts (`to`: a card's first post), where it can reply. */
+  noticeReply?(place: Place, text: string, to: PostRef): Promise<PostRef[]>;
   /**
    * New choices on a notice (one of Household's cards), e.g. the marks of a multi-select so far, or the next step
    * of a card; `note` is a line under its text that asks them (left out, a note shown before goes). A `replacement`

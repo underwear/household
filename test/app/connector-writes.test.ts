@@ -105,7 +105,10 @@ test("snapshot preparation is deduplicated and approval displays escaped exact p
   const first = s.writes.run(input), second = s.writes.run(input);
   await Promise.resolve(); await Promise.resolve();
   const write = s.writes.status(caller, accessible)[0]!, card = connectorWriteCard(write);
-  expect(card.text).toContain("&lt;b&gt;not markup&lt;/b&gt;"); expect(card.text).toContain("\n\nExpires in");
+  expect(card.text).toContain("&lt;b&gt;not markup&lt;/b&gt;"); expect(card.text).toContain("\n\n<i>Expires in 10 min</i>");
+  // No words from the connector for it: a change, its parameters listed, the change's buttons.
+  expect(card.text).toStartWith("<b>Make this change in Team?</b>");
+  expect(card.view("pending")).toMatchObject({ choices: [["Approve change"], ["Don't change"]] });
   expect(card.text).not.toContain(write.id);
   s.answer("approved"); await first; await second; await s.writes.run(input);
   expect(prepared).toBe(1); expect(s.executions()).toBe(1);

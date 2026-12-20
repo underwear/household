@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MemoryTree, memoryTree } from "./components/bot-memory";
+import { actorWord, MemoryTree, memoryTree } from "./components/bot-memory";
 import { SkillPreview } from "./components/skills";
 import { routeOf, botPath } from "./router";
 
@@ -22,4 +22,8 @@ test("memory preview preserves arbitrary frontmatter and cannot load remote imag
   expect(html).toContain("important: keep me");
   expect(html).not.toContain("<img");
   expect(html).not.toContain("<script");
+});
+
+test("a memory revision's author in the owner's words: you, or the bot (its records say pet)", () => {
+  expect([actorWord("owner"), actorWord("pet")]).toEqual(["you", "the bot"]);
 });

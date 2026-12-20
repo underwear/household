@@ -215,15 +215,21 @@ export async function migrateHousehold({ config, records, key, migrations = MIGR
   log?: (text: string) => void;
 }): Promise<Migration[]> {
   const pending = pendingOf(migrations, await config.version(), appliedMigrations(records));
+  // Only what changed something is news: a new database's records start empty (each step runs there too, finding
+  // nothing), and a config migration that left the file as it was (one written without a version) only stamps it.
+  const fresh = appliedMigrations(records).length === 0 && records.keysWithPrefix("").length === 0;
   const ran: Migration[] = [];
   for (const migration of pending) {
+    let news = !fresh;
     if (migration.store === "config") {
-      if (!(await config.applyMigration(migration))) continue;
+      const applied = await config.applyMigration(migration);
+      if (!applied) continue;
+      news = applied === "changed";
     } else {
       await migration.run({ records, config, key });
       records.set(APPLIED_KEY, JSON.stringify([...appliedMigrations(records), { id: migration.id, name: migration.name, at: new Date().toISOString(), by: VERSION }]));
     }
-    log(`migration ${migration.id} (${migration.store}): ${migration.name}`);
+    if (news) log(`migration ${migration.id} (${migration.store}): ${migration.name}`);
     ran.push(migration);
   }
   return ran;
@@ -271,6 +277,9 @@ export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">,
   return { config, database, pending };
 }
 
+/** A moment as backups are named: readable, in UTC, to the second (20261219T000400Z). */
+export const backupStamp = (at: Date): string => at.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+
 export const backupsDir = (paths: Pick<Paths, "stateDir">) => join(paths.stateDir, "backups");
 const BACKUP_PREFIX = "pre-migrate-";
 /** How many migration backups are kept: the oldest go. */
@@ -285,7 +294,7 @@ export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "databas
   const root = backupsDir(paths);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
-  const dir = join(root, `${BACKUP_PREFIX}${now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`);
+  const dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}`);
   mkdirSync(dir, { mode: 0o700 });
   try {
     const report = inspectMigrations(paths, dir, migrations);
@@ -322,7 +331,7 @@ export function listBackups(paths: Pick<Paths, "stateDir">): { name: string; at:
 export function restoreBackup(paths: Pick<Paths, "configFile" | "database" | "stateDir">, name: string, now = new Date()): string {
   const source = join(backupsDir(paths), name);
   if (!name.startsWith(BACKUP_PREFIX) || name.includes("/") || !existsSync(source)) throw new Error(`no migration backup '${name}' (house migrate backups lists them)`);
-  const aside = join(backupsDir(paths), `replaced-${now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`);
+  const aside = join(backupsDir(paths), `replaced-${backupStamp(now)}`);
   mkdirSync(aside, { mode: 0o700 });
   const files: [string, string][] = [["household.yaml", paths.configFile], ["household.db", paths.database]];
   for (const [file, current] of files) {

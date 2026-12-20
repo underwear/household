@@ -46,7 +46,7 @@ const TOKEN = /(?:^|[^\p{L}\p{N}_])(?:ghp_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9
 const WAIT_MS = 10 * 60_000;
 const HOUR = 60 * 60_000;
 const MAX_REQUESTS = 10;
-const USAGE = "Usage: /secret <name> <value> <domain>[,<domain>…]: the value in one word or in quotes, the exact domains it is for.";
+const USAGE = "Usage: `/secret <name> <value> <domain>[,<domain>…]`: the value in one word or in quotes, the exact domains it is for.";
 /** Each opening quote and the marks that close it: straight quotes, and the curly or angle ones phones and keyboards put in their place. */
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "“": "”“", "„": "“”", "‘": "’", "«": "»" };
 
@@ -132,7 +132,7 @@ export class SecretRequests {
         title: `${html(safeText(member.title ?? member.name))} asks for a secret`,
         quote: { label: "Why", text: request.reason },
         facts: [`Secret: <code>${name}</code>`, `For: ${hostList(hosts)}`, `In: <code>$${env}</code>`, `Header: <code>${header}</code>`, "Expires in: 10 minutes"],
-        note: "Reply <code>/secret &lt;value&gt;</code>. The pet never sees the value. Household removes your message where supported; otherwise delete it yourself.",
+        note: "Reply <code>/secret &lt;value&gt;</code>. The bot never sees the value. Household removes your message where supported; otherwise delete it yourself.",
       });
       if (this.options.choose) {
         const task = this.options.choose(house, pet, {
@@ -248,7 +248,7 @@ export class SecretRequests {
       return true;
     }
     if (!input.owner || input.edited || input.relayed) {
-      await input.notice("Only the house's owner adds a secret, with a new /secret message. Nothing saved.").catch(() => {});
+      await input.notice("Only the workspace's owner adds a secret, with a new `/secret` message. Nothing saved.").catch(() => {});
       return true;
     }
     const fields = commandFields(raw) ?? [];
@@ -263,7 +263,7 @@ export class SecretRequests {
       await input.notice(`No secret request is open. Nothing saved. ${USAGE}`).catch(() => {}); return true;
     }
     if (!short && active) {
-      await input.notice("A secret request is open: answer it with /secret <value>, or cancel it first.").catch(() => {}); return true;
+      await input.notice("A secret request is open: answer it with `/secret <value>`, or cancel it first.").catch(() => {}); return true;
     }
     const name = request?.name ?? fields[1]!;
     if (!validName(name)) { await input.notice(USAGE).catch(() => {}); return true; }
@@ -276,20 +276,20 @@ export class SecretRequests {
     const hosts = [...new Set(parsed.map(h => formatHosts([h as { host: string; port: number }])[0]!))];
     const house = this.options.house(input.house);
     if (this.stopped || !house || house.network.allow.some(isWholeInternet)) {
-      await input.notice("Secrets work only in a house with a network allowlist. Nothing saved.").catch(() => {}); return true;
+      await input.notice("Secrets work only in a workspace with a network allowlist. Nothing saved.").catch(() => {}); return true;
     }
     if (this.options.secrets(input.house).some(s => s.name === name)) {
-      await input.notice("A secret by that name exists: change it on the admin's Secrets page. /secret never overwrites.").catch(() => {}); return true;
+      await input.notice("A secret by that name exists: change it on the admin's Secrets page. `/secret` never overwrites.").catch(() => {}); return true;
     }
     if (this.changes.has(input.house) || this.confirmations.has(input.house)) {
       await input.notice("Another secret is waiting for your answer: finish it first.").catch(() => {}); return true;
     }
     if (this.options.secrets(input.house).some(s => s.env === env)) {
-      await input.notice("That variable is taken in this house. Nothing saved.").catch(() => {}); return true;
+      await input.notice("That variable is taken in this workspace. Nothing saved.").catch(() => {}); return true;
     }
     const pet = request?.pet ?? input.pet;
     if (pet && !house.pets.some(p => p.name === pet)) {
-      await input.notice("The requesting pet is no longer in this house.").catch(() => {}); return true;
+      await input.notice("The requesting bot is no longer in this workspace.").catch(() => {}); return true;
     }
     if (request) this.dropRequest(request);
     const pending: Confirmation = { house: input.house, pet, name, env, header: request?.header ?? DEFAULT_SECRET_HEADER, value, controller: new AbortController(), cancelTimer: () => {} };

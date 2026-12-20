@@ -69,7 +69,7 @@ test("the channel's chat arrives; any other chat is ignored, one log line for ea
   const first = listen(open());
   await waitFor(() => received.length === 1);
   await waitFor(() => api.sent("answerCallbackQuery").length === 1); // a press elsewhere is still answered
-  expect(lines.filter((line) => line.includes("chat 666 is no channel of this house: its updates are ignored"))).toHaveLength(1);
+  expect(lines.filter((line) => line.includes("chat 666 is no channel of this workspace: its updates are ignored"))).toHaveLength(1);
   await first.stop();
   expect(received).toEqual([{ kind: "text", ref: ref(7), ...owner, ...facts(7), text: "hello" }]);
 
@@ -766,7 +766,7 @@ test("a person's reaction changes arrive as reactions on the message they are on
     expect.objectContaining({ kind: "reaction", from: { ref: "telegram.user.666", name: "Eve" }, on, added: ["👍"] }),
   ]);
   for (const who of ["a bot", "a chat"]) expect(lines.some((line) => line.includes(`skipped (a reaction from ${who}, not a person)`))).toBe(true);
-  expect(lines.filter((line) => line.includes("chat -100 is no channel of this house"))).toHaveLength(1);
+  expect(lines.filter((line) => line.includes("chat -100 is no channel of this workspace"))).toHaveLength(1);
   await open().delivered(received[0]!.ref); // a reaction is no message to mark as seen
   expect(api.sent("setMessageReaction")).toEqual([]);
 });
@@ -1536,4 +1536,26 @@ test("all managed-secret request templates render in Telegram with approval and 
     await channel.resolve(posted!, "Cancelled");
     expect(api.sent("editMessageText").at(-1)!.text).toContain("→ Cancelled");
   }
+});
+
+test("a split card's answer and result reply to the card's first post", async () => {
+  const { api, open } = setup();
+  const channel = open();
+  const pieces = await channel.notice(sibling, `<b>Send it?</b>\n\n<blockquote>${"x ".repeat(3000)}</blockquote>`, [["Send"]], "html");
+  expect(pieces.length).toBeGreaterThan(1);
+  await channel.noticeReply!(sibling, "→ Card 1 · Send it?: Sent ✓ 09:41", pieces[0]!);
+  const reply = api.sent("sendMessage").at(-1)!;
+  expect(reply.text).toContain("→ Card 1 · Send it?: Sent ✓ 09:41");
+  expect(reply.reply_parameters).toMatchObject({ message_id: Number(pieces[0]!.split(".").at(-1)) });
+  expect(pieces[0]).not.toBe(pieces.at(-1));
+});
+
+test("Telegram says how many posts a notice takes, as notice posts it: HTML or plain, one or split", async () => {
+  const { open } = setup();
+  const channel = open();
+  for (const [text, format] of [["<b>Send it?</b>\n\n<blockquote>short</blockquote>", "html"], [`<b>Send it?</b>\n\n<blockquote>${"ok\n".repeat(2500)}</blockquote>`, "html"], ["short", "plain"], ["word ".repeat(1500), "plain"]] as const) {
+    const posts = await channel.notice(sibling, text, [["Send"]], format);
+    expect([text.length, format, channel.noticePosts(text, format)]).toEqual([text.length, format, posts.length]);
+  }
+  expect(channel.noticePosts(`<b>Send it?</b>\n\n<blockquote>${"ok\n".repeat(2500)}</blockquote>`, "html")).toBe(2);
 });

@@ -31,7 +31,9 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
   const remove = (channel: ChannelView) =>
     ask({
       title: `Remove ${channelLabel(channel)}?`,
-      body: `${house.name} leaves this chat.`,
+      body: channel.kind === "http-endpoint"
+        ? `The endpoint stops answering${house.owners.some((owner) => owner.platform === "http" && owner.id === channel.chat) ? `, and its callers' owner http ${channel.chat} goes with it` : ""}.`
+        : `${house.name} leaves this chat.`,
       confirmLabel: "Remove",
       danger: true,
       onConfirm: () => save(api.removeChannel(house.name, channel.chat), `Channel ${channel.name} removed`),
@@ -131,6 +133,45 @@ function endpointSummary(channel: ChannelView): string {
 }
 
 
+/**
+ * Beside an endpoint's token field: Generate one, and Copy the token in the field (one typed or generated here, the
+ * only time it is seen: a saved token is never shown, its field starts empty).
+ */
+export function EndpointTokenActions({ token, generate }: { token: string; generate: () => void }) {
+  const [copied, setCopied] = useState<"yes" | "failed">();
+  return (
+    <div className="cluster gap-2">
+      <button type="button" className="btn small" onClick={() => { setCopied(undefined); generate(); }}>
+        Generate token
+      </button>
+      {token.trim() && (
+        <button type="button" className="btn small" onClick={() => void navigator.clipboard.writeText(token.trim()).then(() => setCopied("yes"), () => setCopied("failed"))}>
+          {copied === "yes" ? "Copied" : "Copy"}
+        </button>
+      )}
+      {copied === "failed" && <span className="hint">Select the token and copy it yourself.</span>}
+    </div>
+  );
+}
+
+/**
+ * Whom a new endpoint's callers are, chosen, never assumed: an owner (`http <path>` under Owners, added with the
+ * endpoint and removed with it), or guests the bot does not take orders from. Nothing is chosen at first.
+ */
+export function EndpointCaller({ owner, onChange, path }: { owner: boolean | undefined; onChange: (owner: boolean) => void; path: string }) {
+  return (
+    <ChoiceList
+      label="Callers speak as"
+      value={owner === undefined ? "" : owner ? "owner" : "guest"}
+      onChange={(value) => onChange(value === "owner")}
+      options={[
+        { value: "owner", label: "You (an owner)", description: `Whoever holds the token speaks to the bot as you: Owners gets http ${path || "<path>"}, and it goes when you remove this endpoint.` },
+        { value: "guest", label: "A guest", description: "The bot answers, but does not take orders from the caller." },
+      ]}
+    />
+  );
+}
+
 /** What a kind's form starts with: its fields' defaults. */
 const initialFields = (spec: ChannelKindView | undefined) => Object.fromEntries((spec?.fields ?? []).flatMap((field) => (field.initial === undefined ? [] : [[field.key, field.initial]])));
 
@@ -170,6 +211,8 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
   const [pets, setBots] = useState(channel?.pets ?? []);
   const [first, setFirst] = useState(channel?.default ?? "");
   const [forwardGeneral, setForwardGeneral] = useState(channel?.forwardGeneral ?? false);
+  /** A new endpoint's callers: an owner (whoever holds the token speaks as you) or a guest. Said here, never assumed. */
+  const [callerOwns, setCallerOwns] = useState<boolean>();
   const toggle = (pet: string) => setBots(pets.includes(pet) ? pets.filter((other) => other !== pet) : [...pets, pet]);
   // The channel's own order (who was there first), new ones at the end.
   const chosen = pets.flatMap((name) => house.pets.filter((pet) => pet.name === name));
@@ -212,6 +255,8 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
         title: channel ? `Edit ${channelLabel(channel)}` : `Add ${spec.label}`,
         step: "fields",
         confirmLabel: channel ? "Save" : "Add channel",
+        // A new endpoint is added once its callers' trust is chosen.
+        confirmDisabled: !channel && spec.kind === "http-endpoint" && callerOwns === undefined,
         ...(channel ? {} : { back: () => setKind(undefined) }),
         onConfirm: () =>
           save(spec.kind, {
@@ -224,6 +269,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
             // Only with two bots or more: one is the default anyway.
             default: chosen.length > 1 && pets.includes(first) ? first : null,
             ...(spec.forwardsGeneral ? { forwardGeneral } : {}),
+            ...(!channel && spec.kind === "http-endpoint" && callerOwns !== undefined ? { owner: callerOwns } : {}),
           }),
         children: (
           <>
@@ -231,7 +277,8 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
               <p className="hint">You can add an owner later under Owners. Until then, everyone on this platform is a guest.</p>
             )}
             {spec.kind === "telegram-private" && <p className="hint">{betaTag}{" "}Threaded Mode is in beta. Topic behavior may vary between Telegram clients.</p>}
-            {spec.kind === "http-endpoint" && <p className="hint">{betaTag}{" "}Whoever holds the token speaks to the bot as you. Keep the endpoint on your network, or behind HTTPS at your router.</p>}
+            {spec.kind === "http-endpoint" && <p className="hint">{betaTag}{" "}Keep the endpoint on your network, or behind HTTPS at your router.</p>}
+            {spec.kind === "http-endpoint" && !channel && <EndpointCaller owner={callerOwns} onChange={setCallerOwns} path={chat.trim()} />}
             {spec.fields
               .filter((field) => field.wide)
               .map((field) => (
@@ -248,11 +295,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                     onChange={(value) => setOwn({ ...own, [field.key]: value })}
                   />
                   {spec.kind === "http-endpoint" && field.key === "token" && (
-                    <div>
-                      <button type="button" className="btn small" onClick={() => void api.endpointToken().then(({ token }) => { setGenerated(token); setOwn({ ...own, token }); })}>
-                        Generate token
-                      </button>
-                    </div>
+                    <EndpointTokenActions token={own[field.key] ?? ""} generate={() => void api.endpointToken().then(({ token }) => { setGenerated(token); setOwn({ ...own, token }); })} />
                   )}
                 </Fragment>
               ))}

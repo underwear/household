@@ -28,6 +28,12 @@ test("workspace features: a switch each, with a line on what it does; one that i
   expect(on).toContain('href="/workspaces/work/previews" class="text-link">Preview settings</a>');
 });
 
+test("workspace features warn before saving: a change restarts the running bots, each between its turns", () => {
+  const html = settings({ ...house, pets: [{ name: "owl", title: "Owl", ownTitle: "Owl", display: "🦉 Owl", emoji: "🦉", ownEmoji: "🦉", aliases: [], agent: "claude-code-tmux", model: "opus", settings: {}, mode: null, key: "claude", problem: null, state: "running" }], features: { scouts: false, preview: false, sideworkers: true, inboxes: false, httpChannels: false } });
+  expect(html).toContain("Saving a change restarts this workspace&#x27;s running bots (1), each once it is next idle (within 10 minutes)");
+  expect(html).toContain("Messages still reach them meanwhile; they show as restarting.");
+});
+
 test("preview reach: this computer only by default, addresses only for another one", () => {
   const reach = (view: WorkspaceView) => renderToStaticMarkup(<PreviewReachSettings house={view} refresh={async () => {}} notify={() => {}} />);
   const local = reach({ ...house, features: { scouts: false, preview: true, sideworkers: true, inboxes: false, httpChannels: false } });

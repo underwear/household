@@ -21,6 +21,7 @@ const groups: { title: string; pages: { slug: string; source: string; title: str
   ] },
   { title: "Talking to bots", pages: [
     { slug: "channels", source: "docs/channels.md", title: "Channels", heading: "Channels", description: "Connect a messenger to a workspace, choose who may talk to its bots, and put bots in it." },
+    { slug: "http-endpoints", source: "docs/http-endpoints.md", title: "HTTP endpoints", heading: "HTTP endpoints", description: "Let a voice shortcut, a script or a home automation send a bot text and get its answer back, with a token, as an owner or a guest." },
   ] },
   { title: "What bots can reach", pages: [
     { slug: "connectors", source: "docs/connectors.md", title: "Connectors", heading: "Connectors", description: "Let bots use your accounts (mail, documents, calendars, chats, tasks) with the access you choose for each account and each bot." },

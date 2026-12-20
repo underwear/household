@@ -553,7 +553,7 @@ test("a config error said to the bot carries no path of the owner's; an owner's 
     { path: ["houses", "work", "capabilities", 2, "network", "allow", 0], message: "Invalid host" },
     { path: ["houses", "work", "scouts", 1, "description"], message: "another scout's issue" },
     { path: ["houses", "work", "secrets", "api", "hosts", 0], message: "'https://user:pw@leak.example' is not a host" },
-    { path: [], message: "workspace 'work': pet reservations exceed the CPU/RAM budget" },
+    { path: [], message: "workspace 'work': bot reservations exceed the CPU/RAM budget" },
   ];
   spyOn(f.config, "putScout").mockImplementation(async () => { throw new ConfigInvalid("/Users/someone/.household/household.yaml", "(the owner's text)", list, "edit", touched); });
   const error = await f.drafts.draft(sibling, meter()).catch(e => e as Error);
@@ -677,7 +677,7 @@ test("the config store marks a schema failure its own edit caused, with what the
   expect(error).toBeInstanceOf(ConfigInvalid);
   expect(error.stage).toBe("edit");
   expect(error.touched).toEqual([["houses", "work", "scouts", 0], ["houses", "work", "capabilities", 0]]);
-  expect(draftIssues(error)).toBe("✖ capability 'work/meter' key 'nope' must be a secret restricted to this capability and house\n  → at setup");
+  expect(draftIssues(error)).toBe("✖ capability 'work/meter' key 'nope' must be a secret restricted to this capability and workspace\n  → at setup");
 });
 
 test("a deleted bot's drafts go, whatever the config says: a bot made again under its name (still configured) sees none of them; another's stay", async () => {

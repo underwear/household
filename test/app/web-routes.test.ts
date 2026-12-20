@@ -299,7 +299,7 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
   expect(await (await call("GET", "/api/houses/work")).json()).toEqual(work);
   const unknown = await call("GET", "/api/houses/home");
   expect(unknown.status).toBe(404);
-  expect(await unknown.json()).toEqual({ error: "unknown house 'home'" });
+  expect(await unknown.json()).toEqual({ error: "unknown workspace 'home'" });
 });
 
 test("create a house, add and remove hosts, delete it: in household.yaml with its comments, each reloaded", async () => {
@@ -857,7 +857,7 @@ test("terminal reports unavailable VM without returning guest output", async () 
   const response = await env.call("GET", "/api/houses/work/pets/sibling/terminal");
   expect(response.status).toBe(409);
   expect(response.headers.get("cache-control")).toBe("no-store");
-  expect(await response.json()).toEqual({ error: "pet terminal is unavailable; its VM must be running" });
+  expect(await response.json()).toEqual({ error: "the bot's terminal is unavailable; its VM must be running" });
 });
 
 
@@ -1496,11 +1496,11 @@ test("a write answers once its reload is done, or after a short wait that it is 
   release();
 });
 
-test("an HTTP endpoint is added only with its beta on; its caller becomes an owner; its token is never sent back, and an edit without one keeps it", async () => {
+test("an HTTP endpoint is added only with its beta on; its caller is an owner when the owner says so; its token is never sent back, and an edit without one keeps it", async () => {
   const { call, signIn, store } = setup();
   await signIn();
   const TOKEN_VALUE = "endpoint-token-0123456789";
-  const fields = { kind: "http-endpoint", chat: "homepod", name: "HomePod", token: TOKEN_VALUE, port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: ["sibling"] };
+  const fields = { kind: "http-endpoint", chat: "homepod", name: "HomePod", token: TOKEN_VALUE, port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: ["sibling"], owner: true };
   const off = await call("POST", "/api/houses/work/channels", fields);
   expect(off.status).toBe(400);
   expect(((await off.json()) as { error: string }).error).toContain("HTTP channels are off");
@@ -1518,4 +1518,31 @@ test("an HTTP endpoint is added only with its beta on; its caller becomes an own
   expect((await call("PATCH", "/api/houses/work/channels/homepod", { token: "", replyText: "On it.", waitSeconds: "0" })).status).toBe(200);
   expect((await store.load()).houses[0]!.channels.at(-1)).toMatchObject({ token: TOKEN_VALUE, replyText: "On it.", waitSeconds: 0 });
   expect(((await (await call("PATCH", "/api/houses/work/channels/homepod", { waitSeconds: "121" })).json()) as { error: string }).error).toContain("waiting is 0 to 120");
+});
+
+test("an HTTP endpoint's owner is explicit and goes with it: asked for when it is added, never given unasked, removed with the endpoint", async () => {
+  const { call, signIn, store } = setup();
+  await signIn();
+  expect((await call("PUT", "/api/houses/work/features", { features: { httpChannels: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
+  const fields = { kind: "http-endpoint", chat: "homepod", token: "endpoint-token-0123456789", port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: ["sibling"] };
+  const owners = async () => (await store.load()).houses[0]!.people.owners.filter((owner) => owner.platform === "http");
+  // Not said: refused, nothing added.
+  const unsaid = await call("POST", "/api/houses/work/channels", fields);
+  expect(unsaid.status).toBe(400);
+  expect(((await unsaid.json()) as { error: string }).error).toContain("speaks as an owner (owner: true) or as a guest (owner: false)");
+  // A guest's endpoint: no owner.
+  expect((await call("POST", "/api/houses/work/channels", { ...fields, owner: false })).status).toBe(201);
+  expect(await owners()).toEqual([]);
+  expect((await call("DELETE", "/api/houses/work/channels/homepod")).status).toBe(200);
+  // An owner's: the owner is added with it, and removed with it.
+  expect((await call("POST", "/api/houses/work/channels", { ...fields, owner: true })).status).toBe(201);
+  expect(await owners()).toEqual([{ platform: "http", id: "homepod" }]);
+  expect((await call("DELETE", "/api/houses/work/channels/homepod")).status).toBe(200);
+  expect(await owners()).toEqual([]);
+  // A guest endpoint at a path an owner entry was left for (by an older Household): it does not inherit it.
+  await store.addOwner("work", "http", "homepod");
+  expect((await call("POST", "/api/houses/work/channels", { ...fields, owner: false })).status).toBe(201);
+  expect(await owners()).toEqual([]);
+  // `owner` is an endpoint's only.
+  expect(((await (await call("POST", "/api/houses/work/channels", { kind: "telegram-private", chat: "5", token: "1:x", owner: true })).json()) as { error: string }).error).toContain("owner is only for an HTTP endpoint");
 });

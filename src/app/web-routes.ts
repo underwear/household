@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import type { ConnectorSummary } from "../core/connectors";
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { currentRoom, ownerSamples } from "../core/metrics";
 import { googleOAuthCookieName } from "./google-connector-routes";
@@ -24,7 +25,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { channelKey, channelName, defaultPet } from "../core/channels";
+import { callerOwner, channelKey, channelName, defaultPet } from "../core/channels";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
 import { PET_NAME_PATTERN } from "../core/names";
@@ -72,6 +73,8 @@ const newSkill = (path: string) => /^([^/]+)\/SKILL\.md$/.exec(path)?.[1];
 export interface WebRoutesDeps {
   resourceAllocations?(house: string): ResourceAllocation[];
   connectorRoutes?: (request: Request) => Promise<Response | undefined>;
+  /** Every kind of connector and its accounts in a workspace, in the same words (the CLI's list, the admin's). */
+  connectorSummaries?: (house: string) => ConnectorSummary[];
   scoutRoutes?: (request:Request)=>Promise<Response|undefined>;
   previews?: Pick<Previews, "list" | "close">;
   sideworkers?: Pick<Sideworkers, "list" | "closeForOwner" | "expanded">;
@@ -208,7 +211,8 @@ const petBody = z.strictObject(petFields);
 // channel); its kind's own (token, …) are strings, checked against the kind's descriptor (`ownFields`), then by
 // the config's rules.
 const commonChannel = { name: optional, note: optional, pets: z.array(z.string()).optional(), default: optional, forwardGeneral: z.boolean().nullish() };
-const newChannelBody = z.object({ kind: z.string(), chat: z.string(), slackMember: z.string().optional(), ...commonChannel }).catchall(z.string());
+/** `owner`: an HTTP endpoint's only, and required there: whether whoever holds its token speaks as an owner (true) or a guest. */
+const newChannelBody = z.object({ kind: z.string(), chat: z.string(), slackMember: z.string().optional(), owner: z.boolean().optional(), ...commonChannel }).catchall(z.string());
 const NO_NEW_CHAT = "a channel's chat names it: another chat is another channel (remove this one, add that one)";
 const channelBody = z.object({ chat: z.never({ error: NO_NEW_CHAT }).optional(), ...commonChannel }).catchall(z.string());
 
@@ -648,7 +652,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", /^\/api\/onboarding\/setup$/, async ({ request }) => json(...await setUp(await bodyOf(request, setupBody)))],
     ["PUT", at("/features"), async ({ request, params: [house] }) => {
       const settings = await bodyOf(request, houseFeatureSettingsSchema);
-      return written(await config.setHouseFeatures(house!, settings), house!, "house features changed");
+      return written(await config.setHouseFeatures(house!, settings), house!, "features changed");
     }],
     ["GET", at("/sideworkers"), async ({ params: [house] }) => {
       if (!findHouse(await config.load(), house!)) throw new NotFoundError("workspace not found");
@@ -715,6 +719,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return written(await config.putVolume(house!, name!, { ...fields, path }), house!, `volume ${name} changed`);
     }],
     ["DELETE", at("/volumes/([^/]+)"), async ({ params: [house, name] }) => written(await config.removeVolume(house!, name!), house!, `volume ${name} removed (its folder stays)`)],
+    ["GET", at("/connectors"), async ({ params: [name] }) => {
+      if (!findHouse(await config.load(), name!)) throw new NotFoundError("workspace not found");
+      return json(deps.connectorSummaries?.(name!) ?? []);
+    }],
     ["GET", at("/resources"), async ({ params: [name] }) => {
       const house = findHouse(await config.load(), name!);
       if (!house) throw new NotFoundError("workspace not found");
@@ -724,7 +732,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const resources = await bodyOf(request, workspaceResourcesSchema);
       const problems = beyondHost(resources, host);
       if (problems.length) throw new HouseholdError(problems.join("; "));
-      return written(await config.setWorkspaceResources(name!, resources), name!, "workspace resource budget changed");
+      return written(await config.setWorkspaceResources(name!, resources), name!, "resource budget changed");
     }],
     ["GET", /^\/api\/timezone$/, async () => json({ timezone: householdTimezone((await config.load()).timezone) })],
     ["PUT", /^\/api\/timezone$/, async ({ request }) => {
@@ -824,7 +832,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["GET", /^\/api\/houses\/([^/]+)$/, async ({ params: [name] }) => {
       const view = await viewOf(await config.load(), name!);
-      return view ? json(view) : failure(404, `unknown house '${name}'`);
+      return view ? json(view) : failure(404, `unknown workspace '${name}'`);
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)$/, async ({ request, params: [name] }) => {
       const files = filesChoice(request, "workspace");
@@ -880,7 +888,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json(await deps.messengers.memberDm(token.trim(), member));
     }],
     ["POST", at("/channels"), async ({ request, params: [name] }) => {
-      const { kind, chat, slackMember, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, newChannelBody);
+      const { kind, chat, slackMember, owner: callerOwns, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, newChannelBody);
       if (slackMember !== undefined && kind !== "slack-private") throw new HouseholdError("Slack member is only for Slack channels.");
       generalForwarding(deps.channelKinds, kind, forwardGeneral);
       ownFields(kind, own, { chat });
@@ -889,15 +897,19 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!house) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
       const endpoint = kind === "http-endpoint";
       if (endpoint && !houseFeatures(house).httpChannels) throw new HouseholdError("HTTP channels are off in this workspace: turn on the beta under Settings → Features.");
+      // Owner trust for whoever holds the token is the owner's choice, said with the endpoint, never added unasked.
+      if (endpoint && callerOwns === undefined) throw new HouseholdError("Say whether whoever holds the endpoint's token speaks as an owner (owner: true) or as a guest (owner: false).");
+      if (!endpoint && callerOwns !== undefined) throw new HouseholdError("owner is only for an HTTP endpoint: add owners under Owners.");
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name! });
       const destination = slackMember === undefined ? undefined : await deps.messengers.memberDm(kept.token!, slackMember);
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
-      // An endpoint's caller is its owner: whoever holds its token (removing that owner makes the caller a guest).
-      const owner = destination ? { platform: "slack", id: destination.owner } : endpoint ? { platform: "http", id: chat.trim() } : undefined;
-      const after = await config.addChannel(name!, channel, also, owner);
+      // An endpoint's caller is an owner when the owner said so: whoever holds its token (it goes with the endpoint).
+      const owner = destination ? { platform: "slack", id: destination.owner } : callerOwns ? callerOwner({ kind, chat }) : undefined;
+      // A guest endpoint never inherits an owner entry its path has (one an older Household left behind).
+      const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner({ kind, chat }) : undefined);
       if (kept.token) deps.onboarding?.release(kept.token); // a setup's wait on this bot would take the daemon's updates
-      return written(after, name!, `is in a ${kind} chat`, 201);
+      return written(after, name!, `is in a ${kind} chat${endpoint ? (callerOwns ? `, its callers owner http ${chat.trim()}` : ", its callers guests") : ""}`, 201);
     }],
     ["PATCH", at("/channels/([^/]+)"), async ({ request, params: [name, chat] }) => {
       const { chat: _, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, channelBody);
@@ -918,8 +930,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (also.length > 0) events.info(`web: workspace ${name}: its bot's new token also went to its channels of chat ${also.map((other) => other.chat).join(", ")}`);
       return written(after, name!, `changed its channel of chat ${chat}`);
     }],
-    ["DELETE", at("/channels/([^/]+)"), async ({ params: [name, chat] }) =>
-      written((await config.removeChannel(name!, chat!)).household, name!, `is no longer in chat ${chat}`)],
+    ["DELETE", at("/channels/([^/]+)"), async ({ params: [name, chat] }) => {
+      // An endpoint's owner was given with it and goes with it: a later endpoint of the same path starts with no trust.
+      const { household, ownerRemoved } = await config.removeChannel(name!, chat!, callerOwner);
+      return written(household, name!, `is no longer in chat ${chat}${ownerRemoved ? `, nor has owner ${ownerRemoved.platform} ${ownerRemoved.id}` : ""}`);
+    }],
     ["POST", at("/owners"), async ({ request, params: [name] }) => {
       const { platform, id, note } = await bodyOf(request, ownerBody);
       return written(await config.addOwner(name!, platform, id, note), name!, `has owner ${platform} ${id.trim()}`, 201);
@@ -941,7 +956,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["GET", at("/metrics"), async ({ params: [house] }) => {
       const configured = findHouse(await loadEffective(), house!);
-      if (!configured) return failure(404, "house not found");
+      if (!configured) return failure(404, "workspace not found");
       // A disabled bot's too: no guest figures, but its home and kept disks as they are on the host. Only a sample of
       // the agent placed under the name now (or one from before samples were bound, none newer): never one of another
       // that had it before (a closed sideworker's).
@@ -954,7 +969,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["GET", at("/pets/([^/]+)/metrics"), async ({ request, params: [house, pet] }) => {
       const configured = findHouse(await loadEffective(), house!)?.pets.find(item => item.name === pet);
-      if (!configured) return failure(404, "pet not found");
+      if (!configured) return failure(404, "bot not found");
       const range = new URL(request.url).searchParams.get("range") ?? "1h";
       if (range !== "1h" && range !== "24h" && range !== "7d") return failure(400, "range must be 1h, 24h or 7d");
       if (!deps.monitoring) return failure(503, "monitoring unavailable");
@@ -966,7 +981,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json({ ...view, samples });
     }],
     ["GET", at("/pets/([^/]+)/previews"), async ({ params: [house, pet] }) => {
-      if (!findHouse(await loadEffective(), house!)?.pets.some(p => p.name === pet)) return failure(404, "pet not found");
+      if (!findHouse(await loadEffective(), house!)?.pets.some(p => p.name === pet)) return failure(404, "bot not found");
       return json(deps.previews?.list({ house: house!, pet: pet! }) ?? []);
     }],
     ["DELETE", at("/pets/([^/]+)/previews/([^/]+)"), async ({ params: [house, pet, id] }) => {
@@ -977,12 +992,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["GET", at("/pets/([^/]+)/terminal"), async ({ params: [house, pet] }) => {
       const household = await loadEffective();
       const configured = findHouse(household, house!)?.pets.find((item) => item.name === pet);
-      if (!configured) return failure(404, "pet not found");
+      if (!configured) return failure(404, "bot not found");
       const agent = agentOf(deps.agents, configured, household.keys, house!);
-      if ("problem" in agent || !agent.agent.terminalSnapshot) return failure(400, "this pet has no terminal screen");
+      if ("problem" in agent || !agent.agent.terminalSnapshot) return failure(400, "this bot's harness has no terminal screen");
       if (!deps.terminalSnapshot) return failure(503, "terminal screen is unavailable");
       const snapshot = await deps.terminalSnapshot(house!, pet!, agent.agent.name);
-      return snapshot ? json(snapshot) : failure(409, "pet terminal is unavailable; its VM must be running");
+      return snapshot ? json(snapshot) : failure(409, "the bot's terminal is unavailable; its VM must be running");
     }],
     ["GET", /^\/api\/logs$/, async ({ request }) => {
       if (!deps.eventLog) return failure(503, "the Household log is unavailable");
@@ -996,13 +1011,13 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       }));
     }],
     ["GET", at("/pets/([^/]+)/logs"), async ({ request, params: [house, pet] }) => {
-      if (!findHouse(await loadEffective(), house!)?.pets.some((item) => item.name === pet)) return failure(404, "pet not found");
+      if (!findHouse(await loadEffective(), house!)?.pets.some((item) => item.name === pet)) return failure(404, "bot not found");
       const query = new URL(request.url).searchParams;
       const source = query.get("source") ?? "setup";
       if (!isPetLogSource(source)) throw new HouseholdError(`source: ${Object.keys(PET_LOG_SOURCES).join(", ")}`);
-      if (!deps.petLog) return failure(503, "pet logs are unavailable");
+      if (!deps.petLog) return failure(503, "bot logs are unavailable");
       const view = await deps.petLog(house!, pet!, source, { lines: count(query, "lines"), after: query.get("after") ?? undefined });
-      return view ? json(view) : failure(409, "the pet's VM is not running");
+      return view ? json(view) : failure(409, "the bot's VM is not running");
     }],
     ["GET", at("/pets/([^/]+)/memory"), async ({ request, params: [house, pet] }) => {
       if (!deps.memory) return failure(503, "memory unavailable");
@@ -1114,7 +1129,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", at("/pets/([^/]+)/disable"), async ({ request, params: [house, pet] }) => {
       const { mode } = await bodyOf(request, z.strictObject({ mode: z.enum(["now", "notify"]) }));
-      if (!deps.environment?.disableEnvironment) return failure(503, "pet disable is unavailable");
+      if (!deps.environment?.disableEnvironment) return failure(503, "disabling a bot is unavailable");
       await deps.environment.disableEnvironment(house!, pet!, mode);
       return json({ ok: true });
     }],
@@ -1135,13 +1150,13 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // One owner per name (D-37): never a bot under a helper's name, nor one whose earlier deletion is recorded.
       const inUse = deps.removal.nameInUse(name!, pet);
       if (inUse) throw new StaleRemovalError(`'${pet}': ${inUse}`);
-      return written(await config.addPet(name!, pet, { lifecycle: DEFAULT_LIFECYCLE, ...fields }, channels), name!, `has pet ${pet}${channels?.length ? ` in chat ${channels.join(", ")}` : ""}`, 201);
+      return written(await config.addPet(name!, pet, { lifecycle: DEFAULT_LIFECYCLE, ...fields }, channels), name!, `has bot ${pet}${channels?.length ? ` in chat ${channels.join(", ")}` : ""}`, 201);
     }],
     ["PATCH", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) =>
-      written(await config.updatePet(name!, pet!, await bodyOf(request, petBody)), name!, `changed pet ${pet}`)],
+      written(await config.updatePet(name!, pet!, await bodyOf(request, petBody)), name!, `changed bot ${pet}`)],
     ["DELETE", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) => {
       const files = filesChoice(request, "bot");
-      return removed(() => removeBot({ config, ...deps.removal }, name!, pet!, files), name!, `no longer has pet ${pet} (its files ${files === "keep" ? "archived" : "deleted"})`);
+      return removed(() => removeBot({ config, ...deps.removal }, name!, pet!, files), name!, `no longer has bot ${pet} (its files ${files === "keep" ? "archived" : "deleted"})`);
     }],
   ];
 

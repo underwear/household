@@ -2,6 +2,7 @@
 import email
 import email.policy
 import email.utils
+import errno
 import datetime
 import html
 import imaplib
@@ -185,10 +186,15 @@ def pop_poll(source, cursor, initial):
             try: conn.close()
             except Exception: pass
 
+# The server being polled: whether a refused connection was this computer's (a local bridge not running).
+HOST = None
+
 def main():
+    global HOST
     socket.setdefaulttimeout(15)
     request = json.load(sys.stdin)
     source = request["source"]
+    HOST = source.get("host")
     cursor = json.loads(request["cursor"]) if request.get("cursor") else None
     result = (imap_poll if source["kind"] == "imap" else pop_poll)(source, cursor, request["initial"])
     print(json.dumps(result))
@@ -201,7 +207,12 @@ if __name__ == "__main__":
         if isinstance(error, MailError): code = str(error)
         elif isinstance(error, ssl.SSLCertVerificationError): code = "certificate"
         elif isinstance(error, ssl.SSLError): code = "tls"
-        elif isinstance(error, (ConnectionError, socket.gaierror)): code = "connection"
         elif isinstance(error, (TimeoutError, socket.timeout)): code = "timeout"
+        elif isinstance(error, socket.gaierror): code = "host-not-found"
+        elif isinstance(error, ConnectionRefusedError):
+            host = str(HOST or "").strip("[]").lower()
+            code = "refused-local" if host in ("127.0.0.1", "::1", "localhost") else "refused"
+        elif isinstance(error, OSError) and error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL): code = "unreachable"
+        elif isinstance(error, ConnectionError): code = "connection"
         print(json.dumps({"error": code}))
         sys.exit(1)

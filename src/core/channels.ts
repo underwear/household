@@ -7,6 +7,13 @@ import { petTitle } from "./household";
  * chat: a request in, its answer out, for one bot (beta).
  */
 export const CHANNEL_KINDS = ["telegram-private", "telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "http-endpoint"] as const;
+
+/**
+ * The owner a channel's caller is when the owner says so as it is added, and who goes with it when it is removed: an
+ * HTTP endpoint's (whoever holds its token, named by its path). None for a chat, whose people are owners of their own.
+ */
+export const callerOwner = (channel: { kind: string; chat: string }): { platform: string; id: string } | undefined =>
+  (channel.kind === "http-endpoint" ? { platform: "http", id: channel.chat.trim() } : undefined);
 export type ChannelKind = (typeof CHANNEL_KINDS)[number];
 
 /**

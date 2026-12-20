@@ -646,7 +646,7 @@ test('a task with hidden characters: the Run card shows it without them, says ho
  expect(tagFree(launches[0]!.text)).toBe(true);
  launches[0]!.resolve('yes');await settle();
  const task=sent.find(s=>s.pet===id)!.text;
- expect(task).toContain(`Task (pet-provided hypothesis; verify facts):\n${shownText}\n`);
+ expect(task).toContain(`Task (bot-provided hypothesis; verify facts):\n${shownText}\n`);
  expect(tagFree(task)).toBe(true);
  await scouts.stop();
 });

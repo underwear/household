@@ -46,11 +46,11 @@ test("all good: every check passes (the daemon may be down); each key with its p
   expect(await check()).toEqual([
     { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
     { ok: true, text: "microsandbox: 0.7.13, virtualization ready" },
-    { ok: true, text: "python3: file helpers ready (skills, instructions, inbox)" },
+    { ok: true, text: "python3: ready (skills, instructions and inbox files)" },
     { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },
-    { ok: true, text: `config: valid, houses: work, pets: 1 (${paths.configFile})` },
-    { ok: true, text: "key claude (subscription): pets work/sibling" },
-    { ok: true, text: "bot of house work, channel Telegram Bot DM (threaded): @fake_bot, threads on" },
+    { ok: true, text: `config: valid, workspaces: work, bots: 1 (${paths.configFile})` },
+    { ok: true, text: "key claude (subscription): bots work/sibling" },
+    { ok: true, text: "bot of workspace work, channel Telegram Bot DM (threaded): @fake_bot, threads on" },
     { ok: true, text: "daemon: not running; start it with `house start`" },
   ]);
   expect(telegram.calls.map((call) => call.method)).toEqual(["getMe"]); // the only network call
@@ -64,10 +64,10 @@ test("each problem is said in plain words: no docker or openssl, a config others
   expect(findings.filter((finding) => finding.ok === false).map((finding) => finding.text)).toEqual([
     "docker: not reachable (failed to connect to the docker API at unix:///x); start OrbStack (or Docker)",
     "microsandbox: requires 0.7.13; install the pinned runtime",
-    "python3: required for house skills, pet instructions and inbox files",
+    "python3: required for shared skills, bots' instructions and inbox files",
     "openssl: not found; Household makes its certificates with it, install it",
     `config: others can read it (mode 644), and it holds keys and bot tokens; chmod 600 ${paths.configFile}`,
-    "bot of house work, channel Telegram Bot DM (threaded): Telegram did not accept the token (Telegram getMe failed (401): Unauthorized)",
+    "bot of workspace work, channel Telegram Bot DM (threaded): Telegram did not accept the token (Telegram getMe failed (401): Unauthorized)",
   ]);
   expect(JSON.stringify(findings)).not.toContain("wrong"); // never the token
   expect(JSON.stringify(findings)).not.toContain("doctor-test"); // nor the key
@@ -83,7 +83,7 @@ test("a private chat without owners is a warning, not a config or reload failure
   await config.removeOwner("work", "telegram", "1");
   const findings = await check();
   expect(findings.filter((finding) => finding.warning)).toEqual([
-    { ok: true, warning: true, text: "channel Telegram Bot DM (threaded) of house work: its chat 2 is not among the owners, so its person is a guest there (`house owner add work telegram 2` if they are yours)" },
+    { ok: true, warning: true, text: "channel Telegram Bot DM (threaded) of workspace work: its chat 2 is not among the owners, so its person is a guest there (`house owner add work telegram 2` if they are yours)" },
   ]);
   expect(findings.every((finding) => finding.ok)).toBe(true);
 });
@@ -101,7 +101,7 @@ test("a Telegram that does not answer is unreachable, not a refusal", async () =
   await house(config);
   const nowhere = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup("http://127.0.0.1:1"), msb });
   expect(nowhere.filter((finding) => finding.text.startsWith("bot"))).toEqual([
-    { ok: false, text: "bot of house work, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: unreachable)" },
+    { ok: false, text: "bot of workspace work, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: unreachable)" },
   ]);
 });
 
@@ -117,7 +117,7 @@ test("a token that is no bot token is a failure, and is never sent to Telegram",
   const { config, check } = await setup(healthy);
   await house(config, "sk-ant-not-a-bot-token");
   const before = telegram.calls.length;
-  expect(await check()).toContainEqual({ ok: false, text: "bot of house work, channel Telegram Bot DM (threaded): its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather); not sent to Telegram" });
+  expect(await check()).toContainEqual({ ok: false, text: "bot of workspace work, channel Telegram Bot DM (threaded): its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather); not sent to Telegram" });
   expect(telegram.calls.length).toBe(before);
 });
 
@@ -176,22 +176,22 @@ test("each bot once, Telegram's before Slack's, in plain words: threads on and o
     expect(findings).toEqual([
       { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
       { ok: true, text: "microsandbox: 0.7.13, virtualization ready" },
-      { ok: true, text: "python3: file helpers ready (skills, instructions, inbox)" },
+      { ok: true, text: "python3: ready (skills, instructions and inbox files)" },
       { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },
-      { ok: true, text: `config: valid, houses: work, home, pets: 2 (${paths.configFile})` },
-      { ok: true, warning: true, text: "channel Telegram Bot DM (threaded) of house home: its chat 2 is not among the owners, so its person is a guest there (`house owner add home telegram 2` if they are yours)" },
-      { ok: true, text: "key claude (subscription): pets work/sibling, home/sibling" },
-      { ok: true, text: "bot of house work, channel Telegram Bot DM (threaded): @on_bot, threads on" },
-      { ok: true, text: "bot of house work, channel Telegram Bot Group (topics): @group_bot, group bot" },
-      { ok: false, text: "bot of house work, channel Telegram Bot DM: its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather); not sent to Telegram" },
-      { ok: false, text: "bot of house home, channel Telegram Bot DM (threaded): @off_bot has threads off; turn on Threaded Mode in BotFather (Bot Settings → Threads Settings)" },
-      { ok: false, text: "bot of house home, channel Telegram Bot Group: Telegram did not accept the token (Telegram getMe failed (401): Unauthorized)" },
-      { ok: false, text: "bot of house home, channel Telegram Bot DM: Telegram unreachable (Telegram getMe failed (502): Bad Gateway)" },
-      { ok: false, text: "bot of house home, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: no answer in time)" },
-      { ok: false, text: "house work, Slack channel Malformed: needs bot and Socket Mode app tokens" },
-      { ok: true, text: "house work, Slack channel Inbox: bot and private conversation verified; Socket Mode connects at daemon start" },
-      { ok: false, text: "house home, Slack channel TTEST:DTWO: not a bot DM" },
-      { ok: false, text: "house home, Slack channel TTEST:DTHREE: bot or DM could not be verified; check token, workspace and scopes" },
+      { ok: true, text: `config: valid, workspaces: work, home, bots: 2 (${paths.configFile})` },
+      { ok: true, warning: true, text: "channel Telegram Bot DM (threaded) of workspace home: its chat 2 is not among the owners, so its person is a guest there (`house owner add home telegram 2` if they are yours)" },
+      { ok: true, text: "key claude (subscription): bots work/sibling, home/sibling" },
+      { ok: true, text: "bot of workspace work, channel Telegram Bot DM (threaded): @on_bot, threads on" },
+      { ok: true, text: "bot of workspace work, channel Telegram Bot Group (topics): @group_bot, group bot" },
+      { ok: false, text: "bot of workspace work, channel Telegram Bot DM: its token is not a bot token (one looks like 123456789:AAH4x…, from @BotFather); not sent to Telegram" },
+      { ok: false, text: "bot of workspace home, channel Telegram Bot DM (threaded): @off_bot has threads off; turn on Threaded Mode in BotFather (Bot Settings → Threads Settings)" },
+      { ok: false, text: "bot of workspace home, channel Telegram Bot Group: Telegram did not accept the token (Telegram getMe failed (401): Unauthorized)" },
+      { ok: false, text: "bot of workspace home, channel Telegram Bot DM: Telegram unreachable (Telegram getMe failed (502): Bad Gateway)" },
+      { ok: false, text: "bot of workspace home, channel Telegram Bot DM (threaded): Telegram unreachable (Telegram getMe failed: no answer in time)" },
+      { ok: false, text: "workspace work, Slack channel Malformed: needs bot and Socket Mode app tokens" },
+      { ok: true, text: "workspace work, Slack channel Inbox: bot and private conversation verified; Socket Mode connects at daemon start" },
+      { ok: false, text: "workspace home, Slack channel TTEST:DTWO: not a bot DM" },
+      { ok: false, text: "workspace home, Slack channel TTEST:DTHREE: bot or DM could not be verified; check token, workspace and scopes" },
       { ok: true, text: "daemon: not running; start it with `house start`" },
     ]);
   } finally {

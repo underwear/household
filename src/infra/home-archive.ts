@@ -183,7 +183,7 @@ export class HomeArchive {
     const root = await this.root();
     if (!root) return { removed: [], left: [], absent: [...operation.names] };
     const result = await runCommand(["python3", "-c", remover, JSON.stringify({ ...operation, root, mounts: await this.mounts() })], { timeoutMs: 30 * 60_000, ...(signal ? { signal } : {}) });
-    if (!result.ok) throw new HouseholdError("Household's homes could not be cleaned up: its helper failed");
+    if (!result.ok) throw new HouseholdError("Household's homes could not be cleaned up: its cleanup program failed");
     const value = JSON.parse(result.stdout) as { removed: string[]; left: AsideLeft[]; absent: string[] } | { error: string };
     if ("error" in value) throw new HouseholdError(value.error === "unsafe"
       ? `${join(this.homesDir, ASIDE_HOMES)} is not a plain folder of Household's homes (a link, or another file system): nothing in it is removed until it is looked at`

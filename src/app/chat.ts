@@ -1,3 +1,4 @@
+import { html } from "../core/card";
 import { profileOf, roleOf } from "../core/agent-profile";
 import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
@@ -147,6 +148,13 @@ export interface OwnerCard<S> {
   posted?(notice: PostedNotice): void;
 }
 
+/** A card's first line as plain text (its title): what a notice of its result is headed with. */
+function headlineOf(text: string, format?: "plain" | "html"): string {
+  const first = text.split("\n").find((line) => line.trim()) ?? "";
+  const plain = format === "html" ? first.replace(/<[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&") : first;
+  return plain.trim().slice(0, 200);
+}
+
 /** The label of the button that opens a pet's own place (its thread). */
 export const OPEN_PLACE = "Open thread";
 
@@ -224,6 +232,12 @@ export class Chat {
   private readonly asking = new Map<Channel, Set<Board>>();
   /** Posts whose choice is made or given up on: a later press (one more before the buttons went) is ignored. */
   private readonly resolved = new Set<PostRef>();
+  /** Where each owner card went (its channel and place), by its last post: its result line can always be given. */
+  private readonly ownerCards = new Map<PostRef, { channel: Channel; place: Place; format?: "plain" | "html"; headline: string; split: boolean; start: PostRef }>();
+  /** The last owner card reference given (`Card 3`). */
+  private cardNumber = 0;
+  /** Each owner card's edits, in the order asked (`editCard`). */
+  private readonly cardEdits = new Map<PostRef, Promise<void>>();
   /** Each pet's turn as it goes, in one status post (the live message). */
   private readonly live: Live;
 
@@ -396,10 +410,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const asked = this.destination(house, pet, undefined, place);
     const target = place === undefined && asked.spot?.channel?.oneWay ? this.channels.target(house, pet) : asked;
     if (!target.spot?.channel) throw new HouseholdError(target.problem ?? "The requested place is not open");
-    if (target.spot.channel.oneWay) throw new HouseholdError("Helpers cannot be placed in a one-way channel (an HTTP endpoint); pick a place in another channel");
-    if (target.spot.place.kind === "topic") throw new HouseholdError("Helpers cannot use default bot topics; select your own bot place");
+    if (target.spot.channel.oneWay) throw new HouseholdError("Sideworkers and scouts cannot be placed in a one-way channel (an HTTP endpoint); pick a place in another channel");
+    if (target.spot.place.kind === "topic") throw new HouseholdError("Sideworkers and scouts cannot use default bot topics; select your own bot place");
     const own = this.channels.spotsOf(house, pet).spots.find(spot => spot.key === target.spot!.key);
-    if (parsePlaceKey(target.spot.place.id)?.pet && own?.place.id !== target.spot.place.id) throw new HouseholdError("Spawn in your own place or the inbox, not another helper’s temporary place");
+    if (parsePlaceKey(target.spot.place.id)?.pet && own?.place.id !== target.spot.place.id) throw new HouseholdError("Spawn in your own place or the inbox, not another sideworker’s or scout’s temporary place");
     return { channel: target.spot.key, origin: target.spot.place.id, publicOrigin: this.channels.publicPlace(house, target.spot.place).id };
   }
 
@@ -422,6 +436,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     let shown = first;
     const { promise, resolve } = Promise.withResolvers<S | undefined>();
     let ref: PostRef | undefined;
+    /** The post a split card starts with: its answer and result reply to it, where a channel can reply. */
+    let start: PostRef | undefined;
+    // A card its channel splits over posts gets a short reference of its own (`Card 3`), shown on it and repeated by
+    // its answer and result: two long cards to one person are told apart. The channel says how it splits it.
+    const referenced = (reference: string) => `${card.text}\n\n${card.format === "html" ? `<i>${reference}</i>` : reference}`;
+    const reference = (channel.noticePosts?.(referenced(`Card ${this.cardNumber + 1}`), card.format) ?? 1) > 1 ? `Card ${++this.cardNumber}` : undefined;
+    const posting = reference ? referenced(reference) : card.text;
+    const headline = `${reference ? `${reference} · ` : ""}${headlineOf(card.text, card.format)}`;
+    /** Posted in several pieces: its whole text never goes into its last one (that would repeat the others). */
+    let split = false;
     let settled = false;
     let pressing = false;
     const finish = (outcome?: string, replacement?: string) => {
@@ -432,8 +456,14 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       signal.removeEventListener("abort", abort);
       resolve(outcome === undefined ? undefined : state);
       if (ref) {
-        if (replacement !== undefined) void channel.setChoices(ref, [], undefined, { text: replacement, format: card.format }).catch(() => this.resolve(house, channel, ref!, outcome ?? "Request closed"));
-        else void this.resolve(house, channel, ref, outcome ?? "Request closed");
+        // A card replaced by its answer ends with it; one that cannot hold it (split over several posts) gets it in a
+        // short notice of its own, its buttons gone: the answer is never lost.
+        const line = outcome ?? (replacement === undefined ? "Request closed" : undefined);
+        const text = replacement === undefined ? undefined : line === undefined ? replacement : `${replacement}\n\n${card.format === "html" ? html(line) : line}`;
+        const at = ref;
+        if (text !== undefined && split) void this.editCard(at, () => this.cardLine(house, channel, spot.place, at, line ?? "Request closed", headline, start));
+        else if (text !== undefined) void this.editCard(at, () => channel.setChoices(at, [], undefined, { text, format: card.format }).catch(() => this.cardLine(house, channel, spot.place, at, line ?? "Request closed", headline, start)));
+        else void this.editCard(at, () => this.resolve(house, channel, at, line ?? "Request closed"));
       }
     };
     const abort = () => finish(undefined, card.cancelledText?.());
@@ -442,11 +472,14 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     this.ownerChoices.set(channel, waiting);
     signal.addEventListener("abort", abort, { once: true });
     const live = this.live.turnOf(house, pet);
-    void channel.notice(spot.place, card.text, first.choices, card.format).then((refs) => {
+    void channel.notice(spot.place, posting, first.choices, card.format).then((refs) => {
       this.live.replied(live, { channel, place: spot.place });
-      this.posted(house, pet, spot.place, refs, { kind: "household" }, card.text);
+      this.posted(house, pet, spot.place, refs, { kind: "household" }, posting);
       const posted = refs.at(-1)!;
       ref = posted;
+      start = refs[0];
+      split = refs.length > 1;
+      keep(this.ownerCards, posted, () => this.ownerCards.set(posted, { channel, place: spot.place, format: card.format, headline, split, start: refs[0]! }));
       try { card.posted?.({ place: spot.place.id, ref: posted }); } catch { /* the card goes on without it */ }
       // Cancellation or a reload may win while Telegram is posting the card.
       if (settled || !this.channels.accepts(house, spot.key, channel)) {
@@ -650,7 +683,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!permission && !this.budget("dialogs", house, pet).take()) {
       this.events.error(`bot ${name}: a dialog stays in the terminal (too many dialogs)`);
       if (this.budget("terminal notices", house, pet).take()) {
-        void this.notice(house, pet, `Too many questions in a row. ${this.terminalHint(house, pet, "Answer in the terminal: `house pet attach`")}`);
+        void this.notice(house, pet, `Too many questions in a row. ${this.terminalHint(house, pet, "Answer in the terminal: `house bot attach`")}`);
       }
       return undefined;
     }
@@ -675,7 +708,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /** Where a person answers what waits in the pet's terminal: its session (`pets`), or /stop for a scout, which has none to open. */
   private terminalHint(house: string, pet: string, pets: string): string {
     const found = this.channels.spotsOf(house, pet).found;
-    return found && !profileOf(found).attachHint ? "Send /stop here to cancel it." : pets;
+    return found && !profileOf(found).attachHint ? "Send `/stop` here to cancel it." : pets;
   }
 
   /** A notice from Household where the pet was last written to; the log gets it when the chat cannot. Never throws. */
@@ -802,6 +835,46 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   }
 
   /**
+   * An owner card's end: its whole text with its result line (`text`), or, when the card cannot take it (it was split
+   * over several posts, or its channel refuses the edit), `line` in a short notice beside it, under the card's
+   * headline. After every earlier edit of the card (`editCard`): the end is the last thing on it. Never lost.
+   */
+  async endCard(house: string, notice: PostedNotice, text: string, line: string): Promise<void> {
+    const card = this.ownerCards.get(notice.ref);
+    const channel = card?.channel ?? this.channels.spotAt(house, notice.place)?.channel;
+    if (!channel) return;
+    await this.editCard(notice.ref, async () => {
+      // A card posted in pieces: its result in a notice of its own, never its whole text in its last piece.
+      if (card?.split) return this.cardLine(house, channel, card.place, notice.ref, line, card.headline, card.start);
+      try {
+        await channel.setChoices(notice.ref, [], undefined, { text, format: card?.format ?? "html" });
+      } catch {
+        if (card) await this.cardLine(house, channel, card.place, notice.ref, line, card.headline, card.start);
+      }
+    });
+  }
+
+  /**
+   * Runs `edit` of card `ref` after every edit of it asked before (each one's failure ends only itself): an answer
+   * («Sending…») never lands after the result («Sent ✓»).
+   */
+  private editCard(ref: PostRef, edit: () => Promise<void>): Promise<void> {
+    const next = (this.cardEdits.get(ref) ?? Promise.resolve()).then(edit).catch(() => {});
+    keep(this.cardEdits, ref, () => this.cardEdits.set(ref, next));
+    return next;
+  }
+
+  /**
+   * A card's line in a short notice of its own, under its headline (with its reference, a long card's), its buttons
+   * gone: for a card too long to be edited whole. A reply to the card's first post where the channel can reply.
+   */
+  private async cardLine(house: string, channel: Channel, place: Place, ref: PostRef, line: string, headline?: string, start?: PostRef): Promise<void> {
+    await channel.setChoices(ref, []).catch(() => {});
+    const text = `→ ${headline ? `${headline}: ` : ""}${line}`;
+    await (start && channel.noticeReply ? channel.noticeReply(place, text, start) : channel.notice(place, text)).catch((error) => this.events.error(`workspace ${house}: a card's result was not posted (${(error as Error).message})`));
+  }
+
+  /**
    * A notice of Household's (`announce`, an owner card once answered) says `text` now (HTML), with no buttons but
    * one that opens `linkTo`'s place, when given and its channel has such links. Never throws: a notice whose channel
    * is gone, or that cannot be edited any more, stays as it was.
@@ -862,7 +935,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if (update.dialog === "unknown" && !update.screen && found && this.budget("terminal notices", house, pet).take()) {
         // A scout has no session to attach to from the command line: /stop is the way out.
         const attach = !profileOf(found).attachHint ? "" : `, or open \`house bot attach ${house} ${pet}\``;
-        void this.notice(house, pet, `${petTitle(found)} is waiting for an answer in the terminal. Send /stop here to cancel the request${attach}. Messages are kept in the queue until this request is resolved.`);
+        void this.notice(house, pet, `${petTitle(found)} is waiting for an answer in the terminal. Send \`/stop\` here to cancel the request${attach}. Messages are kept in the queue until this request is resolved.`);
       }
       return update.dialog ? this.live.dialogOpened(house, pet, update.dialog, update.input) : this.live.dialogClosed(house, pet);
     }
@@ -881,7 +954,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       const text =
         update.why === "interrupted"
           ? `Household restarted while answering ${what}. No reply will come: write again.`
-          : `${what} not sent: the agent seems to be in a dialog. ${this.terminalHint(house, pet, "`house pet attach`")}`;
+          : `${what} not sent: the agent seems to be in a dialog. ${this.terminalHint(house, pet, "`house bot attach`")}`;
       // Where the batch came from (never another channel); else where the pet was last written to.
       void this.noticeTo(house, pet, first.place === undefined ? this.currentTarget(house, pet) : this.channels.spotOfMessage(house, pet, first.place), text, [first, ...more].flatMap((message) => message.ref ? [message.ref] : []));
       return;
@@ -948,12 +1021,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const turn = this.live.turnOf(house, pet); // the turn being stopped: not one that starts meanwhile
     const { status, leftover } = await this.delivery.interrupt(house, pet, () => this.dialogs.halt(`${house}/${pet}`));
     const title = petTitle(this.channels.spotsOf(house, pet).found ?? { name: pet });
-    if (status === "failed") void this.notice(house, pet, `${title} did not stop: \`house pet attach\``);
+    if (status === "failed") void this.notice(house, pet, `${title} did not stop: \`house bot attach\``);
     if (status === "idle" && turn) this.live.ended(turn); // it was over already (stopped in its terminal, say)
     if (status !== "stopped") return status;
     // Its live message says so; one that showed nothing yet, a notice does.
     if (!(turn && this.live.halt(turn))) void this.notice(house, pet, `${title} stopped`);
-    if (leftover) void this.notice(house, pet, `${quote(leftover)} was left unsent in ${title}'s input: \`house pet attach\``);
+    if (leftover) void this.notice(house, pet, `${quote(leftover)} was left unsent in ${title}'s input: \`house bot attach\``);
     return status;
   }
 

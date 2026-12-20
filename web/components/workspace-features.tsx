@@ -9,7 +9,7 @@ import { written } from "./section";
 
 /** What each feature does, for the owner (the harnesses get their own words), and its own page, where it has one. */
 const FEATURES: { value: keyof WorkspaceFeatures; label: string; description: string; page: WorkspaceTab; pageLabel: string }[] = [
-  { value: "sideworkers", label: "Sideworkers", description: "A bot can start helper harnesses in VMs of their own. Off pauses the running ones.", page: "sideworkers", pageLabel: "Sideworker settings" },
+  { value: "sideworkers", label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", page: "sideworkers", pageLabel: "Sideworker settings" },
   { value: "scouts", label: "Scouts", description: "Bots can call specialists with their own access. You review everything that passes between them.", page: "scouts", pageLabel: "Scout settings" },
   { value: "inboxes", label: "Inboxes", description: "Household watches mail, feeds, alerts and other sources, and brings new events to the bots you subscribe. Off stops checking; settings and undelivered events wait.", page: "inboxes", pageLabel: "Inboxes" },
   { value: "preview", label: "HTTP previews", description: "A bot can show you a web app from its VM by a link, for 15 minutes, once you approve it. Off closes open links.", page: "previews", pageLabel: "Preview settings" },
@@ -32,14 +32,19 @@ export function WorkspaceFeatureSettings({ house, refresh, notify }: { house: Wo
   const [error, setError] = useState<string>();
   const saved = houseFeatures(house);
   const changed = JSON.stringify(features) !== JSON.stringify(saved);
+  const running = house.pets.filter((pet) => pet.state === "running" || pet.state === "restarting").length;
   const save = async () => {
     setBusy(true); setError(undefined);
-    try { await saveFeatures(house, { features }, refresh, notify, "Workspace features saved"); }
+    try { await saveFeatures(house, { features }, refresh, notify, running > 0 ? "Workspace features saved: its bots restart once each is idle" : "Workspace features saved"); }
     catch (failure) { setError((failure as Error).message); }
     finally { setBusy(false); }
   };
   return (
     <Section width="narrow" title="Features" hint="Bots are told which ones are on. One that is off leaves the sidebar.">
+      {/* Their instructions change with them: a running bot restarts to get them, never mid-turn. */}
+      <p className="hint" role={changed && running > 0 ? "alert" : undefined}>
+        Saving a change restarts this workspace's running bots{running > 0 ? ` (${running})` : ""}, each once it is next idle (within 10 minutes), so they are told. Messages still reach them meanwhile; they show as restarting.
+      </p>
       <form className="stack gap-5" onSubmit={event => { event.preventDefault(); if (!busy) void save(); }}>
         <SwitchList
           label="Features"

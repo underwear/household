@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { MailConnectors, type MailApproval } from "../../src/app/mail-connectors";
 import { mailConnectorTools } from "../../src/app/mail-connector-tools";
 import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
-import { mailApprovalCard } from "../../src/app/mail-approval";
+import { mailApprovalCard, mailApprovalResult } from "../../src/app/mail-approval";
 import { mailConnectionSchema } from "../../src/core/mail-connectors";
 import { MailTransportError, type MailDriver } from "../../src/infra/mail/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -263,11 +263,16 @@ test("send tools use full connector prefix and approval escapes untrusted conten
   const card = mailApprovalCard(p, Date.parse(p.expiresAt) - 120_000);
   expect(card.text).toContain("&lt;b&gt;Approve me&lt;/b&gt; &amp; more");
   expect(card.text).not.toContain(p.id);
-  expect(card.text).toStartWith("<b>Approve outgoing email</b>\n\nFrom:");
-  expect(card.text).toEndWith("\n\nExpires in 2 min");
+  // An email is a message: asked as a send to its recipients, the text shown as the message, the expiry quiet.
+  expect(card.text).toStartWith("<b>Send an email to recipient@example.test?</b>\n\n<blockquote>");
+  expect(card.text).toContain("To: recipient@example.test\nSubject: A subject\nAttachments: none\nFrom: sender@example.test");
+  expect(card.view("pending")).toMatchObject({ choices: [["Send"], ["Don't send"]] });
+  expect(card.view("denied")).toMatchObject({ outcome: "Not sent" });
+  expect(card.text).toEndWith("\n\n<i>Expires in 2 min</i>");
   expect(card.text).not.toContain(p.expiresAt);
-  expect(mailApprovalCard(p, Date.parse(p.expiresAt) - 30_000).text).toEndWith("\n\nExpires in less than 1 min");
-  expect(mailApprovalCard(p, Date.parse(p.expiresAt)).text).toEndWith("\n\nExpired");
+  expect(mailApprovalCard(p, Date.parse(p.expiresAt) - 30_000).text).toEndWith("\n\n<i>Expires in less than 1 min</i>");
+  expect(mailApprovalCard(p, Date.parse(p.expiresAt)).text).toEndWith("\n\n<i>Expired</i>");
+  expect(mailApprovalResult({ ...p, state: "sent" }, new Date("2026-12-20T08:41:00Z"), "Europe/Madrid").text).toEndWith("\n\nSent ✓ 09:41");
   s.service.cancelSend(caller, p.id); await call;
 });
 
@@ -339,4 +344,30 @@ test("an attachment download held past its bot's deletion and a new bot made und
   release();
   await expect(download).rejects.toThrow();
   expect(readdirSync(join(homes, "household.home.alice.home"))).toEqual([]);
+});
+
+test("every end of a send the owner was asked about reaches its card: sent, denied, refused after approval, and cancelled while it waited", async () => {
+  const ends: { state: string; approved: boolean; line: string }[] = [];
+  let answer: "approved" | "denied" = "approved";
+  let during: (() => Promise<void>) | undefined;
+  const approval: MailApproval = {
+    ask: async () => { await during?.(); return answer; },
+    settled: (_caller, send, approved) => void ends.push({ state: send.state, approved, line: mailApprovalResult(send, new Date("2026-12-20T08:41:00Z"), "Europe/Madrid", approved).line }),
+  };
+  const s = setup(undefined, undefined, approval), id = await s.connect();
+  await s.service.sendMessage(caller, id, message("sent"));
+  answer = "denied";
+  await s.service.sendMessage(caller, id, message("denied"));
+  answer = "approved";
+  s.behavior(async (_c, op, params) => (op === "compose" ? { raw: Buffer.from(JSON.stringify(params)).toString("base64") } : op === "send" ? { delivery: "not-sent", error: "recipients-refused" } : { ok: true }));
+  await s.service.sendMessage(caller, id, message("refused"));
+  // The connection changes while the owner is asked: the send is cancelled, and its card says it was not sent.
+  during = async () => { await s.service.save("home", { ...config(), title: "Renamed" }, id); };
+  await s.service.sendMessage(caller, id, message("changed"));
+  expect(ends).toEqual([
+    { state: "sent", approved: true, line: "Sent ✓ 09:41" },
+    { state: "denied", approved: false, line: "Not sent" },
+    { state: "failed", approved: true, line: "Failed: SMTP refused one or more recipients. No message data was sent to any recipient." },
+    { state: "cancelled", approved: false, line: "Not sent: the request closed" },
+  ]);
 });

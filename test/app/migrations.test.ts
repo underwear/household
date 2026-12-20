@@ -40,7 +40,7 @@ test("a config from before versions runs every config migration once, then says 
   expect(text).toStartWith(`version: ${CONFIG_VERSION}\n`);
   expect(text).not.toContain("defaultScout");
   expect(text).not.toContain("timeoutMinutes");
-  expect(logged[0]).toBe("migration 1 (config): a house's default scout becomes the General scout");
+  expect(logged[0]).toBe("migration 1 (config): a workspace's default scout becomes the General scout");
   expect(await migrateHousehold({ config, records: store, key: KEY })).toEqual([]); // once only
   store.close();
 });
@@ -50,7 +50,7 @@ test("state migrations run in the sequence with the config's, each recorded; a f
   const store = new SqliteStore(paths.database);
   // The config's side as ConfigStore does it, past the real migrations' versions.
   let version = 0;
-  const config = { version: async () => version, applyMigration: async (each: { id: number; change: (doc: never) => void }) => { if (version >= each.id) return false; each.change(undefined as never); version = each.id; return true; },
+  const config = { version: async () => version, applyMigration: async (each: { id: number; change: (doc: never) => void }) => { if (version >= each.id) return false; each.change(undefined as never); version = each.id; return "changed" as const; },
     document: async () => { throw new Error("not read here"); }, renameInbox: async () => {}, load: async () => { throw new Error("not read here"); } };
   const order: string[] = [];
   let fail = true;
@@ -77,6 +77,58 @@ test("a new config is written at the latest version: nothing to migrate", async 
   expect(readFileSync(paths.configFile, "utf8")).toStartWith(`version: ${CONFIG_VERSION}\n`);
   expect(await config.version()).toBe(CONFIG_VERSION);
   expect((await config.load()).houses[0]!.name).toBe("work");
+});
+
+test("a first start is no news: a config written without a version and a new database run every step, quietly; a real upgrade still says what changed", async () => {
+  const paths = household();
+  writeFileSync(paths.configFile, "houses:\n  work:\n    network: { allow: [] }\n    resources: { cpus: 4, memoryMiB: 8192 }\n");
+  const config = new ConfigStore(paths.configFile);
+  expect(await config.version()).toBe(0);
+  const store = new SqliteStore(paths.database);
+  const logged: string[] = [];
+  expect((await migrateHousehold({ config, records: store, key: KEY, log: (text) => logged.push(text) })).map((each) => each.id)).toEqual(MIGRATIONS.map((each) => each.id));
+  expect(logged).toEqual([]);
+  expect(await config.version()).toBe(CONFIG_VERSION);
+  store.close();
+  // An old config with something to change, over records kept before: each change is said.
+  const old = household();
+  writeFileSync(old.configFile, OLD);
+  const kept = new SqliteStore(old.database);
+  kept.set("sideworkers.v1", "[]");
+  const said: string[] = [];
+  await migrateHousehold({ config: new ConfigStore(old.configFile), records: kept, key: KEY, log: (text) => said.push(text) });
+  expect(said).toContain("migration 1 (config): a workspace's default scout becomes the General scout");
+  expect(said).toContain(`migration 13 (state): ${MIGRATIONS.find((each) => each.id === 13)!.name}`);
+  kept.close();
+});
+
+test("migration 14: owners an HTTP endpoint left behind when it was removed go; an existing endpoint's owner, and other platforms' owners, stay", async () => {
+  const paths = household();
+  writeFileSync(paths.configFile, `version: 10
+houses:
+  work:
+    network: { allow: [] }
+    resources: { cpus: 4, memoryMiB: 8192 }
+    people:
+      owners:
+        telegram: [100200300]
+        http: [homepod, { id: gone, note: removed endpoint }]
+    channels:
+      - { kind: http-endpoint, chat: homepod, token: endpoint-token-0123456789, port: 8790, replyText: Got it., pets: [] }
+  home:
+    network: { allow: [] }
+    resources: { cpus: 4, memoryMiB: 8192 }
+    people:
+      owners:
+        http: old
+`);
+  const config = new ConfigStore(paths.configFile);
+  const store = new SqliteStore(paths.database);
+  await migrateHousehold({ config, records: store, key: KEY, migrations: MIGRATIONS.filter((each) => each.id === 14) });
+  const loaded = await config.load();
+  expect(loaded.houses.find((house) => house.name === "work")!.people.owners).toEqual([{ platform: "telegram", id: "100200300" }, { platform: "http", id: "homepod" }]);
+  expect(loaded.houses.find((house) => house.name === "home")!.people.owners).toEqual([]);
+  store.close();
 });
 
 test("a config from a newer Household is not read, nor migrated", async () => {
@@ -210,7 +262,7 @@ houses:
   expect(readFileSync(join(backup.dir!, "household.yaml"), "utf8")).toBe(old);
   const records = new SqliteStore(paths.database);
   try {
-    expect((await migrateHousehold({ config, records, key: KEY })).map(step => step.id)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12, 13]); // the incarnations last; the secrets, the resource budgets, sideworkers' default size, the inboxes switch, the templates' install hosts, Google's storage, the inbox names, the unmasked test logs, the inboxes' ids and stored text
+    expect((await migrateHousehold({ config, records, key: KEY })).map(step => step.id)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]); // the incarnations last; the secrets, the resource budgets, sideworkers' default size, the inboxes switch, the templates' install hosts, Google's storage, the inbox names, the unmasked test logs, the inboxes' ids and stored text
     const saved = readFileSync(paths.configFile, "utf8");
     expect(saved).not.toMatch(/^secrets:/m);
     expect(saved).toContain("# Owner configuration");
@@ -577,7 +629,7 @@ test("the upgrade, end to end: names made from what inboxes watch become names b
     const old = { name: OLD, title: "RSS / Atom · example.com/feeds/alice/rss", enabled: true, intervalSeconds: 60, channel: "100", pets: ["sibling"], quiet: [], delivery: "announce" as const, initial: "new" as const, source: { kind: "rss" as const, url: "https://example.com/feeds/alice/rss", headers: {} } };
     store.inboxEvents.record("work", old, { id: "e1", title: "New on example.com/feeds/alice/rss", text: "body" });
     store.add("work", "sibling", { text: 'External inbox event.\n{"title":"New on example.com/feeds/alice/rss"}', origin: "inbox", ref: `house-inbox:${OLD}:e1:sibling` as never });
-    expect((await migrateHousehold({ config, records: store, key: KEY })).map((step) => step.id)).toEqual([10, 11, 12, 13]);
+    expect((await migrateHousehold({ config, records: store, key: KEY })).map((step) => step.id)).toEqual([10, 11, 12, 13, 14]);
     const inboxes = (await config.load()).houses[0]!.inboxes!;
     expect(inboxes.map((each) => [each.name, each.title])).toEqual([["rss-feed-1-1a2b3c", "RSS feed 1"], ["mailbox-1-0f0f0f", "Mailbox 1"], ["mine", "Mine"], [expect.stringMatching(/^health-check-1-[0-9a-f]{6}$/), "Health check 1"]]);
     // The archived one renamed by its history; a bot's list of archives names only the new ids.

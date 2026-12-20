@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { keptLines, storageLines, subjectLine } from "../../src/cli/status";
 
 test("`house status` names each network subject, an agent by its role", () => {
-  expect(subjectLine({ kind: "house", name: "work" })).toBe("house work");
+  expect(subjectLine({ kind: "house", name: "work" })).toBe("workspace work");
   expect(subjectLine({ kind: "agent", house: "work", pet: "sc-1", role: "scout" })).toBe("agent (scout) work");
   expect(subjectLine({ kind: "agent", house: "household-auth", pet: "u-1", role: "utility" })).toBe("agent (utility) household-auth");
 });

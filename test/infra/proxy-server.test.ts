@@ -162,7 +162,7 @@ test("a denied host gets a fixed 403; the log says why", async () => {
   expect(response).toStartWith("HTTP/1.1 403 Forbidden\r\n");
   expect(response).toContain(`Content-Length: ${NOT_ALLOWED.length}\r\n`);
   expect(response).toEndWith(`\r\n\r\n${NOT_ALLOWED}`);
-  expect(logs).toMatchObject([{ verdict: "DENY", subject: work, target: "example.com:443", reason: "host example.com:443 is not allowed by Household for house 'work'", policy: true }]);
+  expect(logs).toMatchObject([{ verdict: "DENY", subject: work, target: "example.com:443", reason: "host example.com:443 is not allowed by Household for workspace 'work'", policy: true }]);
 });
 
 /** Rules of house work allowing exactly `allow` (allowlist entries, parsed), and its pets' `grants`. */
@@ -233,7 +233,7 @@ test("a grant is its pet's only: a housemate is refused it", async () => {
   pet = "chair";
   const response = await connect("flip.example.net:9").finally(() => (pet = "sibling"));
   expect(response).toEndWith(`\r\n\r\n${NOT_ALLOWED}`);
-  expect(logs).toMatchObject([{ verdict: "DENY", pet: "chair", reason: "host flip.example.net:9 is not allowed by Household for house 'work'" }]);
+  expect(logs).toMatchObject([{ verdict: "DENY", pet: "chair", reason: "host flip.example.net:9 is not allowed by Household for workspace 'work'" }]);
 });
 
 test("a resolver that does not answer in time: 502 and FAIL", async () => {
@@ -248,7 +248,7 @@ test("a reload while the host resolves applies: the CONNECT is judged again befo
   useEntries(["*"]);
   const response = await connect("reloaded.example.net:443");
   expect(response).toEndWith(`\r\n\r\n${NOT_ALLOWED}`);
-  expect(logs).toMatchObject([{ verdict: "DENY", target: "reloaded.example.net:443", reason: "host reloaded.example.net:443 is not allowed by Household for house 'work'" }]);
+  expect(logs).toMatchObject([{ verdict: "DENY", target: "reloaded.example.net:443", reason: "host reloaded.example.net:443 is not allowed by Household for workspace 'work'" }]);
 });
 
 test("a client that leaves while its host resolves is logged once, and nothing is opened", async () => {
@@ -297,8 +297,8 @@ test("a caller the identity seam does not know is denied at its CONNECT", async 
   const response = await request(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\nProxy-Authorization: Basic ${btoa("household:nope")}\r\n\r\n`).finally(() => (known = true));
   expect(response).toStartWith("HTTP/1.1 407 Proxy Authentication Required\r\n");
   expect(response).toContain('Proxy-Authenticate: Basic realm="Household"\r\n');
-  expect(response).toEndWith("\r\n\r\nHousehold: not a known pet\n");
-  expect(logs).toEqual([expect.objectContaining({ verdict: "DENY", source: "127.0.0.1", reason: "127.0.0.1 is not a known pet" })]);
+  expect(response).toEndWith("\r\n\r\nHousehold: not a known bot\n");
+  expect(logs).toEqual([expect.objectContaining({ verdict: "DENY", source: "127.0.0.1", reason: "127.0.0.1 is not a known bot" })]);
   expect(logs[0]).not.toHaveProperty("policy");
 });
 

@@ -14,6 +14,7 @@ import { BACKUP, parseManifest, sideworkerBackupStamp, TLS_FILES, volumeEntry, t
 import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { VERSION } from "./version";
+import { backupStamp } from "./migrations";
 import { CODEX_AUTH_BACKUP, assertAuthDestination, copyDedicatedAuth, dedicatedAuthRoot, readDedicatedAuth, subscriptionAuthKeys } from "./codex-auth-backup";
 import { homeVolume } from "./homes";
 
@@ -28,7 +29,7 @@ const databaseFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`];
  * the restored config's; their volumes are named here, never by the archive. Refuses a pet whose container is
  * running or is another Household's (names are global), and, unless `force`, anything it would replace: a
  * config, a database, a TLS dir, a pet's home with files. With `force` the config, the database and the TLS dir
- * are moved aside to `*.bak-<ms>` (the TLS dir whole, so no old leaf stays: the next start makes one for the
+ * are moved aside to `*.bak-<UTC time>` (the TLS dir whole, so no old leaf stays: the next start makes one for the
  * restored CA); nothing is deleted, and each home is replaced. Every refusal comes before any change. An archive of another
  * Household version is restored with a warning; one whose schema is newer, refused. Stops at the next step once
  * `signal` aborts; the unpacked archive (keys and tokens in plain form) is always removed.
@@ -85,7 +86,7 @@ export async function importHousehold(
       house.pets.map((pet) => ({ house: house.name, pet: pet.name, volume: homeVolume(house.name, pet.name) })),
     );
     for (const name of tars) {
-      if (!homes.some(({ volume }) => `${volume}.tar` === name)) log(`ignored: ${BACKUP.volumes}/${name} (no such pet in the backup's config)`);
+      if (!homes.some(({ volume }) => `${volume}.tar` === name)) log(`ignored: ${BACKUP.volumes}/${name} (no such bot in the backup's config)`);
     }
     const restore = homes.filter(({ volume }) => tars.has(`${volume}.tar`)).map((home) => ({ ...home, tar: entry(volumeEntry(home.volume)) }));
 
@@ -112,7 +113,7 @@ export async function importHousehold(
       const owner = ownerOf(info);
       if (owner !== mine) {
         const whose = owner ? `another Household's (instance ${owner})` : "not Household's";
-        blocked.push(`container ${info.name} is ${whose}: its home is not this Household's to replace`);
+        blocked.push(`the VM ${info.name} is ${whose}: its home is not this Household's to replace`);
       } else if (["running", "paused", "starting", "stopping", "unknown"].includes(info.state)) {
         // On its way up or down, or with an agent in a state the runtime cannot read, a VM may write its home too.
         blocked.push(`bot ${house}/${pet} is ${info.state}: stop it first (msb stop ${info.name})`);
@@ -125,7 +126,7 @@ export async function importHousehold(
     const usedSkills: string[] = [];
     for (const house of household.houses) if (await skillStorage.volumeHasFiles(house.name)) usedSkills.push(house.name);
     if (!force && (present.length > 0 || used.length > 0 || usedSkills.length > 0)) {
-      const what = [...present, ...used.map((volume) => `volume ${volume} (has files)`), ...usedSkills.map(house => `house ${house} skills (has files)`)];
+      const what = [...present, ...used.map((volume) => `volume ${volume} (has files)`), ...usedSkills.map(house => `workspace ${house}'s shared skills (has files)`)];
       throw new HouseholdError(
         `would replace:\n  ${what.join("\n  ")}\nrun again with --force: the config, the database${key ? ", TLS and this Household's own secret are" : " and TLS are"} moved aside to *.bak-<time>, the homes replaced`,
       );
@@ -134,7 +135,7 @@ export async function importHousehold(
     signal?.throwIfAborted();
     const restored: string[] = [];
     try {
-      const suffix = `.bak-${now().getTime()}`;
+      const suffix = `.bak-${backupStamp(now())}`;
       for (const path of present) {
         const to = asideName(path, paths.database, suffix);
         renameSync(path, to);
@@ -167,11 +168,14 @@ export async function importHousehold(
         log(`Codex subscription ${name}: dedicated authentication restored`);
       }
       // Preserve previous shared folders alongside restored state, including for old format-3 imports.
-      for (const house of usedSkills) renameSync(join(houseSkillsRoot(paths.stateDir), house), join(houseSkillsRoot(paths.stateDir), `${house}${suffix}`));
+      for (const house of usedSkills) {
+        renameSync(join(houseSkillsRoot(paths.stateDir), house), join(houseSkillsRoot(paths.stateDir), `${house}${suffix}`));
+        log(`moved aside: workspace ${house}'s shared skills → ${join(houseSkillsRoot(paths.stateDir), `${house}${suffix}`)}`);
+      }
       for (const {house, tar} of skillArchives) {
         signal?.throwIfAborted();
         await skillStorage.loadVolume(house, tar);
-        restored.push(`house ${house} skills`);
+        restored.push(`workspace ${house}'s shared skills`);
       }
       for (const { volume, tar } of restore) {
         signal?.throwIfAborted();
@@ -190,7 +194,7 @@ export async function importHousehold(
   }
 }
 
-/** `household.db-wal` goes aside as `household.db.bak-<ms>-wal`, where SQLite looks for the `.bak` database's WAL. */
+/** `household.db-wal` goes aside as `household.db.bak-<time>-wal`, where SQLite looks for the `.bak` database's WAL. */
 function asideName(path: string, database: string, suffix: string): string {
   return path.startsWith(`${database}-`) ? `${database}${suffix}${path.slice(database.length)}` : `${path}${suffix}`;
 }

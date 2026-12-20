@@ -294,3 +294,19 @@ test("a message with an ordinary large attachment (a 20 MiB scan) is read and it
     expect(Buffer.from(file.data, "base64").equals(scan)).toBe(true);
   } finally { await server.close(); }
 }, 30000);
+
+/** A local port nothing listens on: a server's own, closed again. */
+async function closedPort(): Promise<number> {
+  const server = netServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
+test("a failed connection says why, in users' words: a name not found, or nothing answering at a local port", async () => {
+  const endpoint = (host: string, port: number) => ({ host, port, security: "tls", username: "u", password: "p" });
+  await expect(mailDriver(config(endpoint("mail.household-test.invalid", 993)), "probe", {})).rejects.toThrow("The mail server's name could not be found. Check the server address.");
+  const port = await closedPort();
+  await expect(mailDriver(config(endpoint("127.0.0.1", port)), "probe", {})).rejects.toThrow("Nothing on this computer answers at that port. Check the port, and that the mail bridge (Proton Mail Bridge, for example) is running.");
+});

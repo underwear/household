@@ -62,6 +62,8 @@ export interface ChannelFields {
   default: string | null;
   /** General's messages forwarded to the default bot's thread (kinds with `forwardsGeneral` only). */
   forwardGeneral?: boolean;
+  /** A new HTTP endpoint's only: whoever holds its token speaks as an owner (true) or a guest (false). */
+  owner?: boolean;
 }
 
 /** A pet's settings as the forms send them: `title` null for its name's. */

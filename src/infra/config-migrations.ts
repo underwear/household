@@ -22,16 +22,17 @@ export interface ConfigMigration {
 }
 
 export const CONFIG_MIGRATIONS: readonly ConfigMigration[] = [
-  { id: 1, store: "config", name: "a house's default scout becomes the General scout", change: migrateDefaultScouts },
+  { id: 1, store: "config", name: "a workspace's default scout becomes the General scout", change: migrateDefaultScouts },
   { id: 2, store: "config", name: "scouts' maximum run time is dropped", change: (doc) => { for (const path of legacyTimeouts(doc)) doc.deleteIn(path); } },
   { id: 3, store: "config", name: "the browser and dev capabilities install Node.js 22", change: migrateNodeInstalls },
-  { id: 4, store: "config", name: "secrets belong to individual houses", change: migrateHouseSecrets },
-  { id: 5, store: "config", name: "workspace CPU/RAM budgets replace helper count limits", change: migrateResourceBudgets },
+  { id: 4, store: "config", name: "secrets belong to individual workspaces", change: migrateHouseSecrets },
+  { id: 5, store: "config", name: "workspace CPU/RAM budgets replace sideworker count limits", change: migrateResourceBudgets },
   { id: 6, store: "config", name: "sideworkers' default VM size is dropped: bots size each one", change: (doc) => { for (const house of houseNames(doc)) doc.deleteIn(["houses", house, "sideworkerLimits"]); } },
   { id: 7, store: "config", name: "inboxes become a workspace feature, on where a workspace has inboxes", change: migrateInboxesFeature },
   { id: 8, store: "config", name: "the browser, media and dev capabilities say where their install scripts download from", change: migrateInstallHosts },
   { id: 9, store: "config", name: "the browser capability downloads Chromium from Google's storage too", change: migrateBrowserStorage },
   { id: 10, store: "config", name: "inbox names made from what they watch (an address, a server, a bot) become a name by their kind", change: migrateInboxTitles },
+  { id: 14, store: "config", name: "owners left behind by removed HTTP endpoints are removed", change: migrateEndpointOwners },
 ];
 
 /** The houses the config names. */
@@ -127,7 +128,7 @@ export function migrateHouseSecrets(doc: Document): void {
     const named = isSeq(recipients) ? recipients.items.map(item => String((item as { value: unknown }).value)) : names;
     const targets = named.filter(house => names.includes(house));
     if (!targets.length)
-      throw new HouseholdError(`Secret '${name}' has no existing destination house; assign it before migrating`);
+      throw new HouseholdError(`Secret '${name}' has no existing destination workspace; assign it before migrating`);
     for (const house of new Set(targets)) {
       if (doc.hasIn(["houses", house, "secrets", name])) throw new HouseholdError(`Secret '${house}/${name}' already exists; resolve the legacy conflict before migrating`);
       const value = pair.value.clone() as YAMLMap;
@@ -326,4 +327,26 @@ export function inboxRenames(doc: Document, reserved: (house: string) => Set<str
 export function archivedInboxRename(kind: string | undefined, taken: ReadonlySet<string>): string {
   const kindName = formSlug((kind ? INBOX_KIND_NAMES[kind as PollSource["kind"]] : undefined) ?? "inbox");
   for (let n = 1; ; n++) if (!taken.has(`archived-${kindName}-${n}`)) return `archived-${kindName}-${n}`;
+}
+
+/**
+ * An HTTP endpoint's caller is an owner named by its path (`people.owners.http`); removing an endpoint left that owner
+ * behind before it went with it, and a later endpoint at the same path would have inherited owner trust. Owners of
+ * endpoints there now stay.
+ */
+export function migrateEndpointOwners(doc: Document): void {
+  for (const house of houseNames(doc)) {
+    const channels = doc.getIn(["houses", house, "channels"]);
+    const endpoints = new Set(isSeq(channels) ? channels.items.flatMap((item) => (isMap(item) && item.get("kind") === "http-endpoint" ? [String(item.get("chat")).trim()] : [])) : []);
+    const path = ["houses", house, "people", "owners", "http"];
+    const node = doc.getIn(path, true);
+    const idOf = (item: unknown) => {
+      const value = isMap(item) ? item.get("id") : isScalar(item) ? item.value : item;
+      return value === undefined || value === null ? "" : String(value).trim();
+    };
+    if (isSeq(node)) {
+      node.items = node.items.filter((item) => endpoints.has(idOf(item)));
+      if (node.items.length === 0) doc.deleteIn(path);
+    } else if (node !== undefined && node !== null && !(isScalar(node) && node.value === null) && !endpoints.has(idOf(node))) doc.deleteIn(path);
+  }
 }

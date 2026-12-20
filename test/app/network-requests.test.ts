@@ -117,7 +117,7 @@ test('the card: "Allow forever" asks again on the same card, "Cancel" goes back,
   expect(card.text).toBe("text");
   expect(card.view(card.start)).toEqual({ choices: NETWORK_CHOICES, text: "text" });
   const confirming = card.press(card.start, 1);
-  expect(card.view(confirming)).toEqual({ choices: CONFIRM_CHOICES, text: "<b>Allow api.github.com:443 for good?</b>\n\nEvery pet in the house can reach it until you remove it from the allowlist." });
+  expect(card.view(confirming)).toEqual({ choices: CONFIRM_CHOICES, text: "<b>Allow api.github.com:443 for good?</b>\n\nEvery bot in the workspace can reach it until you remove it from the allowlist." });
   expect(CONFIRM_CHOICES).toEqual([["Yes, forever"], ["Cancel"]]);
   expect(card.press(confirming, 1)).toEqual(card.start);
   expect(card.press(confirming, 0)).toEqual({ step: "resolved", decision: "permanent" });

@@ -823,7 +823,7 @@
   },
   {
    "name": "scouts",
-   "description": "List the scouts of your house (name, title, description, shared capabilities, network: open internet or only its hosts; routine: true when your human lets you run it without asking): pick the one whose description fits the task and call it with scout_spawn; when none fits, propose one with scout_draft. Read the household-scouts skill.",
+   "description": "List the scouts of your workspace (name, title, description, shared capabilities, network: open internet or only its hosts; routine: true when your human lets you run it without asking): pick the one whose description fits the task and call it with scout_spawn; when none fits, propose one with scout_draft. Read the household-scouts skill.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -833,7 +833,7 @@
   },
   {
    "name": "scouts_running",
-   "description": "House-generated facts about active scout runs. No scout text.",
+   "description": "Facts from Household about active scout runs. No scout text.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -940,7 +940,7 @@
   },
   {
    "name": "scout_cancel",
-   "description": "Stop any scout run in your own house immediately, at your discretion, without owner approval. Removes its VM but preserves its chat history. Thread deletion is a separate owner-approved request via scout_thread_delete.",
+   "description": "Stop any scout run in your own workspace immediately, at your discretion, without owner approval. Removes its VM but preserves its chat history. Thread deletion is a separate owner-approved request via scout_thread_delete.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -1184,7 +1184,7 @@
   },
   {
    "name": "workspace_resources",
-   "description": "Inspect this workspace's CPU/RAM budget, permanent pet reservations, active/pending helper allocations and free capacity. These are VM maxima, not measured utilization. Choose cpus and memoryMiB for scout_spawn or sideworker_spawn within available capacity; close helpers when finished. No count limit.",
+   "description": "Inspect this workspace's CPU/RAM budget, permanent bot reservations, active/pending sideworker and scout allocations and free capacity. These are VM maxima, not measured utilization. Choose cpus and memoryMiB for scout_spawn or sideworker_spawn within available capacity; close sideworkers when finished. No count limit.",
    "inputSchema": {
     "type": "object",
     "properties": {},
@@ -1432,7 +1432,7 @@
   },
   {
    "name": "places",
-   "description": "List your available chat places and supported helper placement modes. Use their id in reply, send_file, scout_spawn and sideworker_spawn. No vendor ids or credentials.",
+   "description": "List your available chat places and supported sideworker and scout placement modes. Use their id in reply, send_file, scout_spawn and sideworker_spawn. No vendor ids or credentials.",
    "inputSchema": {
     "type": "object",
     "properties": {},
@@ -1441,7 +1441,7 @@
   },
   {
    "name": "place_create",
-   "description": "Create a shared topic in a channel supporting this capability (see places.canCreatePlace). Messages there go to the channel's default bot. Only the channel default bot can create or access these topics; helpers cannot use them. Returns its place.id for reply. Without place, uses the current request channel.",
+   "description": "Create a shared topic in a channel supporting this capability (see places.canCreatePlace). Messages there go to the channel's default bot. Only the channel default bot can create or access these topics; sideworkers and scouts cannot use them. Returns its place.id for reply. Without place, uses the current request channel.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -2495,7 +2495,7 @@
   },
   {
    "name": "workspace_resources",
-   "description": "Inspect this workspace's CPU/RAM budget, permanent pet reservations, active/pending helper allocations and free capacity. These are VM maxima, not measured utilization. Choose cpus and memoryMiB for scout_spawn or sideworker_spawn within available capacity; close helpers when finished. No count limit.",
+   "description": "Inspect this workspace's CPU/RAM budget, permanent bot reservations, active/pending sideworker and scout allocations and free capacity. These are VM maxima, not measured utilization. Choose cpus and memoryMiB for scout_spawn or sideworker_spawn within available capacity; close sideworkers when finished. No count limit.",
    "inputSchema": {
     "type": "object",
     "properties": {},
@@ -2620,7 +2620,7 @@
   },
   {
    "name": "places",
-   "description": "List your available chat places and supported helper placement modes. Use their id in reply, send_file, scout_spawn and sideworker_spawn. No vendor ids or credentials.",
+   "description": "List your available chat places and supported sideworker and scout placement modes. Use their id in reply, send_file, scout_spawn and sideworker_spawn. No vendor ids or credentials.",
    "inputSchema": {
     "type": "object",
     "properties": {},
@@ -2629,7 +2629,7 @@
   },
   {
    "name": "place_create",
-   "description": "Create a shared topic in a channel supporting this capability (see places.canCreatePlace). Messages there go to the channel's default bot. Only the channel default bot can create or access these topics; helpers cannot use them. Returns its place.id for reply. Without place, uses the current request channel.",
+   "description": "Create a shared topic in a channel supporting this capability (see places.canCreatePlace). Messages there go to the channel's default bot. Only the channel default bot can create or access these topics; sideworkers and scouts cannot use them. Returns its place.id for reply. Without place, uses the current request channel.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -2958,7 +2958,7 @@
   },
   {
    "name": "parent_send",
-   "description": "Send text and optional /work/out file paths to your calling pet, only after owner Pass. Call before scout_finish for a report to pet.",
+   "description": "Send text and optional /work/out file paths to your calling bot, only after owner Pass. Call before scout_finish for a report to your bot.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -2980,7 +2980,7 @@
   },
   {
    "name": "secret_ask",
-   "description": "Ask your calling pet for one named secret, without commentary. It decides: gives it, refuses, or brings in your human. The only way to get a credential; never ask your human for one in chat.",
+   "description": "Ask your calling bot for one named secret, without commentary. It decides: gives it, refuses, or brings in your human. The only way to get a credential; never ask your human for one in chat.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -2996,7 +2996,7 @@
   },
   {
    "name": "scout_finish",
-   "description": "Tell your human you are done, with an outcome, once you have shown them your work. They get a card to close you (Close) or keep you (Keep); nothing ends until they press Close. On a routine run you are closed at once. The outcome reaches your calling pet at once, without text.",
+   "description": "Tell your human you are done, with an outcome, once you have shown them your work. They get a card to close you (Close) or keep you (Keep); nothing ends until they press Close. On a routine run you are closed at once. The outcome reaches your calling bot at once, without text.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -3085,7 +3085,7 @@
   },
   {
    "name": "places",
-   "description": "List your available chat places and supported helper placement modes. Use their id in reply, send_file, scout_spawn and sideworker_spawn. No vendor ids or credentials.",
+   "description": "List your available chat places and supported sideworker and scout placement modes. Use their id in reply, send_file, scout_spawn and sideworker_spawn. No vendor ids or credentials.",
    "inputSchema": {
     "type": "object",
     "properties": {},

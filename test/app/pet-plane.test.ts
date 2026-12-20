@@ -72,7 +72,7 @@ test("a failed VM launch clears its progress instead of leaving a stale starting
 test("missing pets are started: own image, labels, limits, home volume, CA, proxy, relay", async () => {
   const { runtime, plane } = setup();
   const result = await plane.reconcile({ wanted: pets });
-  expect(result).toEqual({ started: pets, stopped: [], failed: [] });
+  expect(result).toEqual({ started: pets, stopped: [], failed: [], deferred: [] });
   expect(await plane.awaitReady(result.started)).toEqual([
     { house: "work", pet: "sibling", ready: true },
     { house: "work", pet: "chair", ready: true },
@@ -188,6 +188,34 @@ test("a changed launch configuration restarts the same VM with it: model, mode, 
   expect(runtime.calls).toEqual(["launch household.work.chair", "start household.work.chair"]);
   expect(stopped).toEqual([]);
   expect(runtime.calls.some((call) => call.startsWith("rm") || call.startsWith("run"))).toBe(false);
+});
+
+test("a running bot mid-turn is relaunched between its turns: it runs on as it is, listed deferred, until its gate opens", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile({ wanted: pets });
+  let open = false;
+  const gateSaw: (readonly string[] | undefined)[] = [];
+  plane.onRelaunchGate((_, pet, changed) => { gateSaw.push(changed); return pet !== "chair" || open; });
+  const why: string[] = [];
+  plane.onRelaunch((_, pet) => why.push(pet));
+  const chair = runtime.containers.get("household.work.chair")!;
+  runtime.calls = [];
+  const busy = await plane.reconcile({ wanted: [pets[0]!, { ...pets[1]!, model: "big" }] });
+  expect(busy.deferred).toEqual([{ house: "work", pet: "chair", changed: ["MODEL"] }]);
+  expect(gateSaw.at(-1)).toEqual(["MODEL"]); // the gate is told what changed: the daemon decides how it restarts
+  expect(busy.started).toEqual([]);
+  expect(runtime.calls.filter((call) => call.endsWith("household.work.chair"))).toEqual([]); // not stopped, nothing applied
+  expect(chair.env!.MODEL).not.toBe("big");
+  expect(why).toEqual([]);
+  // Its turn over: the next reload relaunches it, saying what changed since what it runs with.
+  open = true;
+  const between = await plane.reconcile({ wanted: [pets[0]!, { ...pets[1]!, model: "big" }] });
+  expect([between.deferred, between.started.map((pet) => pet.pet), why]).toEqual([[], ["chair"], ["chair"]]);
+  expect(chair.env!.MODEL).toBe("big");
+  // A gate never holds back what it is not asked about: a stopped VM takes its new launch at its start.
+  open = false;
+  chair.state = "stopped";
+  expect((await plane.reconcile({ wanted: [pets[0]!, { ...pets[1]!, model: "small" }] })).deferred).toEqual([]);
 });
 
 test("a VM stopped to be relaunched keeps its shares counted through its start, a failed one too; only a final stop releases them", async () => {
@@ -490,7 +518,7 @@ test("a VM no longer wanted is stopped and kept with its disk, listed with its i
   runtime.containers.set("household.home.other", { state: "running", labels: { "household.owner": "you", "household.house": "home", "household.pet": "other" } });
   runtime.calls = [];
   const stopped: string[] = [];
-  expect(await plane.reconcile({ wanted: [pets[0]!] }, async ({ pet }) => { stopped.push(pet); })).toEqual({ started: [], stopped: [vm("work", "chair")], failed: [] });
+  expect(await plane.reconcile({ wanted: [pets[0]!] }, async ({ pet }) => { stopped.push(pet); })).toEqual({ started: [], stopped: [vm("work", "chair")], failed: [], deferred: [] });
   expect(runtime.calls).toEqual(["stop household.work.chair"]);
   expect(stopped).toEqual([]); // its chat is not told: it is no bot of the config
   expect(runtime.containers.get("household.home.other")?.state).toBe("running"); // another Household's: untouched

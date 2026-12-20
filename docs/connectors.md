@@ -17,7 +17,7 @@ A connector gives chosen bots one of your outside accounts, as you: a mailbox, a
 **Access: Read only, Ask me first or Full access.** One choice per account, made when you connect it and changed under **Bot access**:
 
 - **Read only**: bots look things up; nothing in the account changes.
-- **Ask me first**: every change (an email, an edited file, an event, a post, a task) comes to your chat with the bot as a card showing exactly what it will do. Approving applies exactly that; denying changes nothing. A card expires after ten minutes, and restarting Household or changing the account's access cancels the ones waiting. The bot must be in a [channel](../channels/) with you.
+- **Ask me first**: every change (an email, an edited file, an event, a post, a task) comes to your chat with the bot as a card showing exactly what it will do. Something sent as you (an email, a WhatsApp or Slack message) is shown as the message itself, with whom it goes to (the address on a line of its own, and any hidden character shown as a code), and asks Send or Don't send; sending a Gmail draft sends what its card shows, recomposed as a new email in the draft's thread (the draft is then deleted), never the draft as stored, and only if the draft wasn't edited while the card waited. A draft with inline images (a signature logo, say) can't be sent this way: an inline image is part of the HTML layout, which the card can't show as it would look, so send it from Gmail yourself or use an attachment. An email Household can't show faithfully, such as text in an unreadable encoding or recipients it can't read as addresses, is refused instead of sent. Any other change says what changes. Approving applies exactly that, and the card then says how it went (Sent ✓ and the time); denying changes nothing. A card expires after ten minutes, and restarting Household or changing the account's access cancels the ones waiting. The bot must be in a [channel](../channels/) with you.
 - **Full access**: bots make changes in your name without asking.
 
 Choose **Read only** unless changing things is the bot's job, and **Ask me first** for a bot that reads text from strangers. Household never repeats a change whose outcome is unclear: check the account before asking the bot again.
@@ -25,6 +25,10 @@ Choose **Read only** unless changing things is the bot's job, and **Ask me first
 **Household makes the calls, not the VM.** Sign-ins and passwords stay on your computer and in your [backups](../backup/), never in a VM. What a bot reads goes to its AI provider and may be quoted in its chat. See the [Privacy Policy](../../privacy/).
 
 ⚠️ **A connector that can change things is a way out the network allowlist doesn't cover.** A bot reading text from strangers can be tricked into sending what it knows to someone, as you. With **Ask me first** you see each change before it happens; with **Full access** you don't.
+
+## Google
+
+Google lets an app reach your Gmail, Drive and Calendar only through a sign-in client Google has reviewed. Household's comes with its official releases; a copy built from source has none, so it can't connect Google accounts. Install a release to connect Google. One sign-in can share several services, and you can connect several accounts, each with its own access and bots.
 
 ## WhatsApp
 

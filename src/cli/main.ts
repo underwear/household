@@ -14,7 +14,7 @@ import { backupRuntime } from "../app/backup-runtime";
 import { askDaemonMicrosandbox, microvmRuntime } from "../app/runtime-services";
 import { attachPet } from "../app/attach";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { channelName, defaultPet } from "../core/channels";
+import { callerOwner, channelName, defaultPet } from "../core/channels";
 import { findHouse, petDisplay } from "../core/household";
 import { formatEndpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
@@ -34,6 +34,9 @@ import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
+import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
+import { CONNECTOR_USAGE, runConnectors } from "./connectors";
+import { INBOX_USAGE, runInboxes } from "./inboxes";
 import { formatHosts } from "../core/secrets";
 import { credentialWords } from "../core/credentials";
 import { describeCredential, keyCredentialKind } from "../app/credentials";
@@ -115,6 +118,9 @@ const COMMANDS = `  house --version                Household's version (and the 
   house import <file> [--force]  restore a backup (daemon stopped); --force moves the config and the database
                                  aside and replaces the bots' homes
 ${MORE_USAGE}
+${ENDPOINT_USAGE}
+${CONNECTOR_USAGE}
+${INBOX_USAGE}
 ${VOLUME_USAGE}
 ${FEATURES_USAGE}
 ${CAPABILITY_USAGE}
@@ -371,6 +377,12 @@ const OPTIONS = {
   yes: { type: "boolean", short: "y" },
   "keep-files": { type: "boolean" },
   "delete-files": { type: "boolean" },
+  port: { type: "string" },
+  listen: { type: "string" },
+  "wait-seconds": { type: "string" },
+  reply: { type: "string" },
+  guest: { type: "boolean" },
+  owner: { type: "boolean" },
 } as const;
 
 async function main(argv: string[]): Promise<void> {
@@ -505,10 +517,10 @@ async function main(argv: string[]): Promise<void> {
   if (command === "channel" && args[0] === "add" && args.length === 2 && values.kind && values.chat) {
     const pets = values.pets?.split(",").map((pet) => pet.trim()).filter(Boolean);
     const { kind, chat, default: first, name } = values;
+    if (kind === "http-endpoint") throw new UsageError("an HTTP endpoint (beta) has its own commands: house endpoint add");
     const household = await config.load();
     if (!findHouse(household, args[1]!)) throw new HouseholdError(`unknown workspace '${args[1]}'`); // before Telegram is asked
     // The web's checks: the token's shape, then Telegram (the bot, Threaded Mode), one bot per house by its id.
-    if (kind === "http-endpoint") throw new HouseholdError("An HTTP endpoint (beta) is added in the admin: Channels → Add channel.");
     if (kind === "slack-private" && !values["app-token"]) throw new UsageError("Slack requires --app-token (xapp-…). You can also configure it through Channels in the admin.");
     const given = { token: values.token ?? (await readStdin()), ...(kind === "slack-private" ? { appToken: values["app-token"]! } : {}) };
     const { own, also } = await checkFields(knownChannelKinds(), channelChecks(process.env.HOUSEHOLD_TELEGRAM_API), kind, given, { household, house: args[1]! });
@@ -517,8 +529,8 @@ async function main(argv: string[]): Promise<void> {
     return notifyDaemon(paths);
   }
   if (command === "channel" && args[0] === "rm" && args.length === 3) {
-    const { removed } = await config.removeChannel(args[1]!, args[2]!);
-    console.log(`channel ${channelName(knownChannelKinds(), removed)} (chat ${removed.chat}) removed from workspace '${args[1]}'`);
+    const { removed, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, callerOwner);
+    console.log(`channel ${channelName(knownChannelKinds(), removed)} (chat ${removed.chat}) removed from workspace '${args[1]}'${ownerRemoved ? `, and its caller's owner ${ownerRemoved.platform} ${ownerRemoved.id} with it` : ""}`);
     return notifyDaemon(paths);
   }
   if (command === "owner" && args[0] === "rm" && values.note !== undefined) throw new UsageError("--note is for `owner add`");
@@ -538,7 +550,7 @@ async function main(argv: string[]): Promise<void> {
       body: change === "add" ? { name: pet, ...fields } : fields,
     });
     if (result) {
-      if (result.status >= 400) throw new HouseholdError(result.body.error ?? "pet could not be changed");
+      if (result.status >= 400) throw new HouseholdError(result.body.error ?? "bot could not be changed");
       console.log(`bot '${pet}' of workspace '${house}' ${change === "add" ? "added" : "changed"}`);
       if (result.body.warning) console.warn(result.body.warning);
       return;
@@ -575,6 +587,9 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
   if (command === "volume" && await runVolumes(paths, config, () => notifyDaemon(paths), args, values)) return;
+  if (await runEndpoints(paths, command, args, values)) return;
+  if (await runConnectors(paths, command, args, values)) return;
+  if (await runInboxes(paths, command, args)) return;
   if (await runScouts(paths, command, args, values)) return;
   if (await runMigrate(paths, command, args, values)) return;
   if (await runMore(paths, command, args, values)) return;

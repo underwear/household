@@ -8,7 +8,7 @@ import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { microsoftClient, MICROSOFT_AUTHORITY, microsoftJson, MicrosoftHttpError, type MicrosoftFetch } from "../infra/microsoft/client";
-import { microsoftCatalog, microsoftPage, microsoftRequest } from "../infra/microsoft/operations";
+import { microsoftCatalog, microsoftPage, microsoftRequest, microsoftApprovalPreview } from "../infra/microsoft/operations";
 import { TokenBucket } from "./token-bucket";
 
 const KEY = "house.connectors.microsoft.v1";
@@ -216,7 +216,7 @@ export class MicrosoftConnectors {
     };
     if (write && (connectorWritePolicy(c.writePolicy, c.writable) === "approval" || (clientRequestId !== undefined && this.writes))) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
-      return this.writes.run({ caller, provider: "microsoft", connection: id, account: c.account, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.writable) === "approval", params: review, clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
+      return this.writes.run({ caller, provider: "microsoft", connection: id, account: c.account, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.writable) === "approval", params: review, label: "Microsoft To Do", preview: (reviewed) => microsoftApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
     }
     return execute(signal);
   }

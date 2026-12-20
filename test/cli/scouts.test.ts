@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ApiCall } from "../../src/app/daemon";
-import { runScouts } from "../../src/cli/scouts";
+import { FEATURES_USAGE, runScouts } from "../../src/cli/scouts";
 import { serveControl } from "../../src/infra/control-socket";
 import type { Paths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
@@ -51,6 +51,15 @@ test("features: one changes, the others and the preview settings stay", async ()
   const typed = "ghp_pasted0123456789=on";
   const refused = await runScouts(paths, "features", ["work", typed], {}).catch((error: Error) => error);
   expect((refused as Error).message).not.toContain("ghp_");
+});
+
+test("features: a change says the running bots restart between their turns; httpChannels is one of them", async () => {
+  const { paths, said } = await daemon({ "GET /api/houses/work": { body: { features: { scouts: false, httpChannels: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, pets: [{ state: "running" }, { state: "missing" }] } } });
+  await runScouts(paths, "features", ["work", "httpChannels=on"], {});
+  expect(said.slice(-2)).toEqual(["workspace 'work': scouts off, httpChannels on", "its running bots (1) restart to be told, each once it is next idle (within 10 minutes)"]);
+  await runScouts(paths, "features", ["work", "httpChannels=off"], {}); // as it is: no restart
+  expect(said.at(-1)).toBe("workspace 'work': scouts off, httpChannels off");
+  expect(FEATURES_USAGE).toContain("httpChannels=on|off");
 });
 
 test("capability set keeps what is not given, its keys and owner; install from a file; test fails the command", async () => {

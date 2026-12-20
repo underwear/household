@@ -72,7 +72,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
   }
   findings.push(...microsandboxStorage(microsandbox.env, microsandbox));
   const python = await run(["python3", "--version"]);
-  findings.push({ ok: python.ok, text: python.ok ? "python3: file helpers ready (skills, instructions, inbox)" : "python3: required for house skills, pet instructions and inbox files" });
+  findings.push({ ok: python.ok, text: python.ok ? "python3: ready (skills, instructions and inbox files)" : "python3: required for shared skills, bots' instructions and inbox files" });
   const openssl = await run(["openssl", "version"]);
   findings.push(
     openssl.ok
@@ -88,12 +88,12 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     const pets = placePets(agents, household, knownChannelKinds());
     assertOwners(household.houses); // an owner the config names wrong is a config error
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
-    findings.push({ ok: true, text: `config: valid, houses: ${houses}, pets: ${pets.length} (${paths.configFile})` });
+    findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length} (${paths.configFile})` });
     for (const house of household.houses) {
       for (const channel of house.channels) {
         const platform = platformOf(knownChannelKinds(), channel.kind);
         if ((channel.kind !== "telegram-private" && channel.kind !== "telegram-dm") || !platform || house.people.owners.some((owner) => sameOwner(owner, { platform, id: channel.chat }))) continue;
-        const text = `channel ${channelName(knownChannelKinds(), channel)} of house ${house.name}: its chat ${channel.chat} is not among the owners, so its person is a guest there (\`house owner add ${house.name} ${platform} ${channel.chat}\` if they are yours)`;
+        const text = `channel ${channelName(knownChannelKinds(), channel)} of workspace ${house.name}: its chat ${channel.chat} is not among the owners, so its person is a guest there (\`house owner add ${house.name} ${platform} ${channel.chat}\` if they are yours)`;
         findings.push({ ok: true, warning: true, text });
       }
     }
@@ -107,7 +107,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
       const why = folder ? `overlaps ${folder.what} (${folder.path})` : msb && `reaches microsandbox's files (${msb})`;
       if (why) findings.push({ ok: false, text: `workspace ${house.name}: volume ${volume.name} (${volume.path}) ${why}: its bots (${volume.bots.join(", ") || "none"}) are not started; stop sharing that folder` });
     }
-    for (const { key, kind, pets: users } of keyUsers(pets)) findings.push({ ok: true, text: `key ${key} (${kind}): pets ${users.join(", ")}` });
+    for (const { key, kind, pets: users } of keyUsers(pets)) findings.push({ ok: true, text: `key ${key} (${kind}): bots ${users.join(", ")}` });
     findings.push(...await messengers.checkBots(household.houses));
   } catch (error) {
     findings.push({ ok: false, text: `config: ${(error as Error).message}` });
@@ -117,7 +117,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     const status = await callControl<StatusReport>(paths.socket, "/status");
     findings.push(
       status
-        ? { ok: true, text: `daemon: ${status.state}, ${status.pets.length} pets` }
+        ? { ok: true, text: `daemon: ${status.state}, ${status.pets.length} ${status.pets.length === 1 ? "bot" : "bots"}` }
         : { ok: true, text: "daemon: not running; start it with `house start`" },
     );
     if (status) findings.push(...vmFindings(status));

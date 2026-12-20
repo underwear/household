@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from "react";
-import { CRON_BODY_MAX, CRON_NAME_MAX } from "../../src/core/cron";
+import { CRON_BODY_MAX, CRON_NAME_MAX, runOutcome } from "../../src/core/cron";
 import { CalendarClock, Repeat } from "lucide-react";
 import { api, type CronJob, type CronView } from "../api";
 import { Dialog, useDialog } from "./dialog";
@@ -59,14 +59,6 @@ export function cronInWords(expression: string): string | null {
   return null;
 }
 
-/** A run's state as people read it, and its tone (the design's state colours). */
-export const RUN_STATES: Record<Run["status"], { label: string; tone: string }> = {
-  received: { label: "Queued", tone: "busy" },
-  dispatching: { label: "Sending", tone: "busy" },
-  delivered: { label: "Running", tone: "busy" },
-  answered: { label: "Replied", tone: "idle" },
-  failed: { label: "Failed", tone: "danger" },
-};
 
 /** A bot's scheduler state, polled every 5 s while its page is open (its Tasks tab and the tab's count share it). */
 export function useBotCrons(house: string, pet: string, enabled = true) {
@@ -197,7 +189,7 @@ export function BotCrons({ house, pet, crons: { view, error, now, refresh } }: {
         <Section title="Recent runs" hint="Failed runs are not retried.">
           <div className="runs">
             {view.runs.map((run) => {
-              const state = RUN_STATES[run.status];
+              const state = runOutcome(run);
               return (
                 <details key={run.id} className="run">
                   <summary>

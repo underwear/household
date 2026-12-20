@@ -315,6 +315,18 @@ export class TelegramChannel implements Channel, BotChat {
     return this.send(place, pieces, { quoteOffset: prefix.length });
   }
 
+  async noticeReply(place: Place, text: string, to: PostRef): Promise<PostRef[]> {
+    const id = messageIdOf(this.prefix, to);
+    const where = await this.where(place);
+    const sent = await this.sendPiece({
+      chat_id: this.chat, ...where, text: `${NOTICE} ${text}`.slice(0, MAX_TEXT),
+      entities: [{ type: "bold", offset: 0, length: NOTICE.length }],
+      ...(id === undefined ? {} : { reply_parameters: { message_id: id, allow_sending_without_reply: true } }),
+      ...NO_PREVIEW,
+    });
+    return [postRef(this.prefix, sent.message_id)];
+  }
+
   async answer(message: InboundMessage, text: string): Promise<PostRef[]> {
     const id = messageIdOf(this.prefix, message.ref);
     if (id === undefined) return [];
@@ -337,6 +349,10 @@ export class TelegramChannel implements Channel, BotChat {
     const text = inboxPostText(post.text);
     const pieces = splitFormatted(telegramHtml(`📥 <b>${escape(post.inbox)}</b>\n<b>${title}</b>${text ? `\n<blockquote expandable>${escape(text)}</blockquote>` : ""}`), MAX_TEXT);
     return this.send(place, pieces.map(piece => piece.text), { pieceEntities: pieces.map(piece => piece.entities), quiet: true });
+  }
+
+  noticePosts(text: string, format: "plain" | "html" = "plain"): number {
+    return format === "html" ? splitFormatted(telegramHtml(`<b>${CARD_HEADING}</b>\n\n${text}`), MAX_TEXT).length : splitText(`${NOTICE} ${text}`).length;
   }
 
   notice(place: Place, text: string, choices?: Choices, format: "plain" | "html" = "plain"): Promise<PostRef[]> {

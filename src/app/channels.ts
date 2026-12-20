@@ -90,7 +90,7 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
             continue;
           }
           const holder = slackHeld.get(config.token);
-          if (holder && holder !== house.name) { refuse(`its Slack bot is house ${holder}'s`); continue; }
+          if (holder && holder !== house.name) { refuse(`its Slack bot is workspace ${holder}'s`); continue; }
           slackHeld.set(config.token, house.name);
           const connection = `${config.token}:${config.appToken}`;
           // App-level sockets distribute events across all sockets of that app. This prototype supports
@@ -160,11 +160,11 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
           }
           const id = idOf(token);
           if (nextHeld.get(id) !== house.name) {
-            refuse(`its bot is house ${nextHeld.get(id)}'s, and a bot serves one house`);
+            refuse(`its bot is workspace ${nextHeld.get(id)}'s, and a bot serves one workspace`);
             continue;
           }
           if (tokens.has(id) && tokens.get(id) !== token) {
-            refuse("its token is another token of a bot this house already runs: one token per bot");
+            refuse("its token is another token of a bot this workspace already runs: one token per bot");
             continue;
           }
           const address = `${id}/${config.chat}`;
@@ -174,11 +174,11 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
           }
           telegramChats.add(address);
           tokens.set(id, token);
-          const bot = nextBots.get(token) ?? bots.get(token) ?? new TelegramBot({ name: `house ${house.name}`, token, state, log: events, apiBase: telegramApi });
+          const bot = nextBots.get(token) ?? bots.get(token) ?? new TelegramBot({ name: `workspace ${house.name}`, token, state, log: events, apiBase: telegramApi });
           nextBots.set(token, bot);
           const before = channels.get(name);
           // One channel per kind and chat in a house (the config's rule), so a chat is one bot's once.
-          const channel = before?.token === token ? before.channel : new TelegramChannel(bot, Number(config.chat), `house ${house.name} ${channelName(knownChannelKinds(), config)}`, config.kind === "telegram-group" ? "group" : config.kind === "telegram-plain-group" ? "group-chat" : config.kind === "telegram-dm" ? "dm" : "private");
+          const channel = before?.token === token ? before.channel : new TelegramChannel(bot, Number(config.chat), `workspace ${house.name} ${channelName(knownChannelKinds(), config)}`, config.kind === "telegram-group" ? "group" : config.kind === "telegram-plain-group" ? "group-chat" : config.kind === "telegram-dm" ? "dm" : "private");
           const primary = house.pets.filter(pet => config.pets.includes(pet.name) && profileOf(pet).listedInChannel);
           (channel as TelegramChannel).setSoloPlace(primary.length === 1 ? petPlaceKey(primary[0]!.name, key) : undefined);
           (channel as TelegramChannel).setForwardGeneral(config.forwardGeneral === true);

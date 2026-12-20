@@ -44,8 +44,8 @@ export const houseInboxSchema = z.strictObject({
   delivery: z.enum(["announce", "silent"]).default("announce"),
   initial: z.enum(["new", "latest"]).default("new"),
   source: pollSourceSchema,
-}).refine(v => v.delivery !== "silent" || v.pets.length > 0, "Silent delivery needs at least one subscribed pet")
-  .refine(v => v.quiet.every(pet => v.pets.includes(pet)), "Quiet pets must be subscribed");
+}).refine(v => v.delivery !== "silent" || v.pets.length > 0, "Silent delivery needs at least one subscribed bot")
+  .refine(v => v.quiet.every(pet => v.pets.includes(pet)), "Quiet bots must be subscribed");
 /** A pet's own switches for one inbox (its page's Inboxes tab). */
 export const inboxSubscriberSchema = z.strictObject({ subscribed: z.boolean(), quiet: z.boolean() });
 export const houseInboxesSchema = z.array(houseInboxSchema).max(30).refine(v => new Set(v.map(i => i.name)).size === v.length, "Inbox names must be unique");

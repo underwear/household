@@ -98,7 +98,7 @@ test("a plan is approved with its button, or sent back with what the person writ
   const revised = ask({ kind: "plan", plan: "x".repeat(10_000) });
   await Bun.sleep(0);
   expect(calls.at(-1)!.length).toBeLessThan(3200);
-  expect(calls.at(-1)).toContain("…\n(the rest is in `house pet attach`)");
+  expect(calls.at(-1)).toContain("…\n(the rest is in `house bot attach`)");
   await dialogs.text("work/sibling", "add tests");
   expect(await revised).toEqual({ kind: "revise", text: "add tests" });
   expect(calls.at(-1)).toBe('resolve card-2: Sent back: "add tests"');

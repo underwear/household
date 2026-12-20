@@ -11,7 +11,7 @@ const config = { houses: { work: { resources: { cpus: 8, memoryMiB: 8192 }, netw
 test("YAML budget validates pet reservations, including disabled pets", () => {
   expect(parseHousehold(config, "test").houses[0]!.resources).toEqual({ cpus: 8, memoryMiB: 8192 });
   const invalid = structuredClone(config); invalid.houses.work.resources.cpus = 1;
-  expect(() => parseHousehold(invalid, "test")).toThrow("pet reservations exceed");
+  expect(() => parseHousehold(invalid, "test")).toThrow("bot reservations exceed");
 });
 test("budget edits cannot consume active helper reservations and preserve YAML comments", async () => {
   const path = join(tempDir(), "household.yaml");
@@ -59,6 +59,6 @@ test("a helper admitted while an edit is written is not overcommitted: the old f
   // Before the write no helper runs; once the new file is on disk, one has taken 5 vCPU (admitted against the old one).
   store.resourceAllocations = () => (readFileSync(path, "utf8").includes("cpus: 4") ? [{ name: "sw-late", kind: "sideworker", cpus: 5, memoryMiB: 1024 }] : []);
   const before = await Bun.file(path).text();
-  await expect(store.updatePet("work", "sibling", { cpus: 4 })).rejects.toThrow("close helpers");
+  await expect(store.updatePet("work", "sibling", { cpus: 4 })).rejects.toThrow("close sideworkers or scouts");
   expect(await Bun.file(path).text()).toBe(before);
 });

@@ -11,6 +11,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeClock, tempDir, waitFor } from "../helpers";
+import type { HouseView } from "../../src/app/web-views";
 import { FakeChannel, text } from "./fake-channel";
 import { testServices } from "./test-services";
 import type { HostNetworkPlane } from "../../src/app/host-network-plane";
@@ -20,6 +21,12 @@ import type { House } from "../../src/core/household";
 import { decide, openUntil, subjectHouse } from "../../src/core/egress";
 import { identityOf } from "../../src/app/pet-plane";
 import { HIDDEN } from "../../src/app/inbox-masking";
+import { spyOn } from "bun:test";
+import { createServer } from "node:net";
+import { runMore } from "../../src/cli/commands";
+import { runEndpoints } from "../../src/cli/endpoints";
+import { runInboxes } from "../../src/cli/inboxes";
+import { runConnectors } from "../../src/cli/connectors";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
@@ -555,7 +562,7 @@ test("the gateway's connections land in the event log as they happen", async () 
     socket.write(`CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic ${btoa("household:made-up")}\r\n\r\n`);
     await waitFor(() => lines.some((line) => line.includes("DENY")));
     socket.end();
-    expect(lines.find((line) => line.includes("DENY"))).toMatch(/^\d\d:\d\d:\d\d DENY  unknown 127\.0\.0\.1(:\d+)? CONNECT example\.com:443 \(.* is not a known pet\)$/);
+    expect(lines.find((line) => line.includes("DENY"))).toMatch(/^\d\d:\d\d:\d\d DENY  unknown 127\.0\.0\.1(:\d+)? CONNECT example\.com:443 \(.* is not a known bot\)$/);
     const events = (await Bun.file(paths.eventLog).text()).trim().split("\n").map((line) => JSON.parse(line));
     expect(events.find((event) => event.type === "proxy")).toMatchObject({ type: "proxy", kind: "connect", verdict: "DENY", target: "example.com:443" });
     expect(existsSync(join(paths.stateDir, "gateway"))).toBe(false); // no gateway log file of its own
@@ -659,7 +666,7 @@ test("agent events reach the log; a send waits while a dialog is open and goes o
     expect(await (await postEvent(paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: "hi" })).json()).toEqual({});
     const question = { hook_event_name: "PermissionRequest", tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Red or green?" }] } };
     await postEvent(paths, "sibling", question);
-    expect(lines.some((line) => line.includes("PET   work/sibling dialog open (question): Red or green?"))).toBe(true);
+    expect(lines.some((line) => line.includes("BOT   work/sibling dialog open (question): Red or green?"))).toBe(true);
 
     runtime.execs = [];
     expect(await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "next" })).toEqual({
@@ -672,7 +679,7 @@ test("agent events reach the log; a send waits while a dialog is open and goes o
     await postEvent(paths, "sibling", { ...question, hook_event_name: "PostToolUse" });
     await waitFor(() => runtime.execs.some((exec) => exec.includes("send-keys")));
     expect(runtime.execs).toContain("household.work.sibling: tmux load-buffer -b household - < next");
-    expect(lines.some((line) => line.includes("PET   work/sibling dialog closed"))).toBe(true);
+    expect(lines.some((line) => line.includes("BOT   work/sibling dialog closed"))).toBe(true);
     const events = readFileSync(paths.eventLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
     expect(events.filter((e) => e.type === "agent").map((e) => e.event.kind)).toEqual([
       "prompt-accepted",
@@ -681,6 +688,248 @@ test("agent events reach the log; a send waits while a dialog is open and goes o
       "tool-finished",
     ]);
   } finally {
+    await daemon.stop();
+  }
+});
+
+/** A daemon with one Claude bot mid-turn, the calls its VM got since, and its state as the admin shows it. */
+async function busyBot(relaunchClock?: ReturnType<typeof fakeClock>) {
+  const { paths, config, runtime, lines, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  const daemon = await startDaemon({ ...deps, ...(relaunchClock ? { relaunchClock } : {}) });
+  const api = (method: string, path: string, body?: unknown) => callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) });
+  const state = async () => ((await api("GET", "/api/houses/work"))!.body as HouseView).pets.find((pet) => pet.name === "sibling")!.state;
+  const vmCalls = () => runtime.calls.filter((call) => call.endsWith(" household.work.sibling"));
+  const typed = (text: string) => runtime.execs.some((exec) => exec.includes(text));
+  /** What Household typed that holds `text`, as the harness's prompt hook gives it back. */
+  const prompt = (text: string) => runtime.execs.find((exec) => exec.includes("load-buffer") && exec.includes(text))!.split(" < ").slice(1).join(" < ");
+  await postEvent(paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: "long work" }); // mid-turn
+  runtime.calls = [];
+  runtime.execs = [];
+  const toggle = () => api("PUT", "/api/houses/work/features", { features: { preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  return { paths, lines, daemon, api, state, vmCalls, typed, prompt, toggle, runtime };
+}
+const RELAUNCHED = ["stop household.work.sibling", "launch household.work.sibling", "start household.work.sibling"];
+
+test("a feature toggled mid-turn relaunches the bot when it is next idle: messages reach the busy bot meanwhile, and it reads as restarting", async () => {
+  const bot = await busyBot();
+  try {
+    expect((await bot.toggle())!.status).toBe(200);
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts to apply changed its instructions once it is idle")));
+    expect(bot.vmCalls()).toEqual([]); // not stopped mid-turn
+    expect(await bot.state()).toBe("restarting");
+    // The owner can still steer it: a message goes to the busy bot at once, as ever.
+    await callControl(bot.paths.socket, "/send", { house: "work", pet: "sibling", text: "steer this way" });
+    await waitFor(() => bot.typed("steer this way") && bot.lines.some((line) => line.includes("bot work/sibling: message delivered")));
+    await postEvent(bot.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: bot.prompt("steer this way") });
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" }); // idle now
+    await waitFor(() => bot.vmCalls().includes("start household.work.sibling"));
+    expect(bot.vmCalls()).toEqual(RELAUNCHED);
+    expect(bot.lines.some((line) => line.includes("bot work/sibling: restarting to apply changed its instructions"))).toBe(true);
+    // Nothing is held once it runs again: the next message goes into the new session.
+    await callControl(bot.paths.socket, "/send", { house: "work", pet: "sibling", text: "after the restart" });
+    await waitFor(() => bot.typed("after the restart"));
+    expect(await bot.state()).toBe("running");
+  } finally { await bot.daemon.stop(); }
+});
+
+test("a permission mode changed mid-turn restarts the bot with notice at once: save your work, then restart", async () => {
+  const bot = await busyBot();
+  try {
+    expect((await bot.api("PATCH", "/api/houses/work/pets/sibling", { mode: "manual" }))!.status).toBe(200);
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply changed its permission mode, saving its work first")));
+    expect(await bot.state()).toBe("restarting");
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+    await waitFor(() => bot.typed("Save your work"));
+    await postEvent(bot.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: bot.prompt("Save your work") });
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+    await waitFor(() => bot.vmCalls().includes("start household.work.sibling"), 5000);
+    expect(bot.vmCalls().slice(0, 1)).toEqual(["stop household.work.sibling"]);
+  } finally { await bot.daemon.stop(); }
+});
+
+test("a message arriving while an idle bot's VM is being stopped for a relaunch is delivered into the new session, not failed", async () => {
+  const bot = await busyBot();
+  let unblock!: () => void;
+  try {
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" }); // idle
+    const stop = bot.runtime.stopContainer.bind(bot.runtime);
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    let stopping = false;
+    bot.runtime.stopContainer = async (name: string) => { stopping = true; await blocked; return stop(name); };
+    const toggled = bot.toggle();
+    await waitFor(() => stopping); // the relaunch is stopping the VM now
+    await callControl(bot.paths.socket, "/send", { house: "work", pet: "sibling", text: "during the stop" });
+    await Bun.sleep(50);
+    expect(bot.typed("during the stop")).toBe(false); // nothing typed into the VM going down
+    unblock();
+    await toggled;
+    await waitFor(() => bot.vmCalls().includes("start household.work.sibling"));
+    await waitFor(() => bot.typed("during the stop"));
+    expect(bot.lines.some((line) => line.includes("during the stop") && line.includes("failed"))).toBe(false);
+  } finally { unblock?.(); await bot.daemon.stop(); }
+});
+
+test("a message just typed to an idle bot (no event of it yet) keeps a feature toggle from relaunching it until it is answered", async () => {
+  const bot = await busyBot();
+  try {
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" }); // idle
+    await callControl(bot.paths.socket, "/send", { house: "work", pet: "sibling", text: "just typed" });
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: message delivered")));
+    await bot.toggle();
+    await waitFor(() => bot.lines.some((line) => line.includes("once it is idle")));
+    expect(bot.vmCalls()).toEqual([]); // not relaunched over the message it was just given
+    await postEvent(bot.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: bot.prompt("just typed") });
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+    await waitFor(() => bot.vmCalls().includes("start household.work.sibling"));
+  } finally { await bot.daemon.stop(); }
+});
+
+test("a permission mode changed while a relaunch waits for idle supersedes it: restarted with notice at once", async () => {
+  const bot = await busyBot();
+  try {
+    await bot.toggle();
+    await waitFor(() => bot.lines.some((line) => line.includes("once it is idle")));
+    expect((await bot.api("PATCH", "/api/houses/work/pets/sibling", { mode: "manual" }))!.status).toBe(200);
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply changed its instructions, its permission mode, saving its work first")));
+  } finally { await bot.daemon.stop(); }
+});
+
+test("a relaunch never strands a bot: a failed reload at idle lets messages go on and the next one relaunches it", async () => {
+  const bot = await busyBot();
+  try {
+    await bot.toggle();
+    await waitFor(() => bot.lines.some((line) => line.includes("once it is idle")));
+    // The config breaks before the bot is idle: the reload its idle asks for fails.
+    const config = readFileSync(bot.paths.configFile, "utf8");
+    writeFileSync(bot.paths.configFile, `${config}\n  : not yaml [`);
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: not restarted to apply changed its instructions, as the reload failed")));
+    expect(bot.vmCalls()).toEqual([]);
+    await callControl(bot.paths.socket, "/send", { house: "work", pet: "sibling", text: "still heard" });
+    await waitFor(() => bot.typed("still heard")); // not held
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: message delivered")));
+    await postEvent(bot.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: bot.prompt("still heard") });
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+    writeFileSync(bot.paths.configFile, config);
+    await callControl(bot.paths.socket, "/reload");
+    await waitFor(() => bot.vmCalls().includes("start household.work.sibling"));
+    expect(bot.vmCalls()).toEqual(RELAUNCHED);
+  } finally { await bot.daemon.stop(); }
+});
+
+test("a bot that stays busy past the deadline is restarted with notice; Restart now, a stop and a restart with notice each supersede a pending relaunch", async () => {
+  const clock = fakeClock();
+  const bot = await busyBot(clock);
+  try {
+    await bot.toggle();
+    await waitFor(() => bot.lines.some((line) => line.includes("once it is idle")));
+    clock.tick(10 * 60_000);
+    await waitFor(() => bot.lines.some((line) => line.includes("bot work/sibling: restarts now to apply changed its instructions, saving its work first")));
+    expect(await bot.state()).toBe("restarting");
+    expect(bot.vmCalls()).toEqual([]);
+    // It finishes its long turn: told to save its work, it does, and its VM restarts with its new instructions.
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+    await waitFor(() => bot.typed("Save your work"));
+    await postEvent(bot.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: bot.prompt("Save your work") });
+    await postEvent(bot.paths, "sibling", { hook_event_name: "Stop" });
+    await waitFor(() => bot.vmCalls().includes("start household.work.sibling"), 5000);
+    expect(bot.vmCalls()[0]).toBe("stop household.work.sibling");
+    expect(bot.lines.some((line) => line.includes("bot work/sibling started"))).toBe(true);
+  } finally { await bot.daemon.stop(); }
+  for (const how of ["now", "stop", "notify"] as const) {
+    const again = await busyBot();
+    try {
+      await again.toggle();
+      await waitFor(() => again.lines.some((line) => line.includes("once it is idle")));
+      if (how === "stop") {
+        expect((await again.api("POST", "/api/houses/work/pets/sibling/disable", { mode: "now" }))!.status).toBe(200);
+        expect((await again.api("PATCH", "/api/houses/work/pets/sibling", { enabled: true }))!.status).toBe(200);
+      } else {
+        const restart = again.api("POST", "/api/houses/work/pets/sibling/environment/restart", { mode: how });
+        if (how === "notify") {
+          // Superseded, not refused: the notice goes once the bot is idle, then the VM restarts.
+          await postEvent(again.paths, "sibling", { hook_event_name: "Stop" });
+          await waitFor(() => again.typed("Save your work"), 5000);
+          await postEvent(again.paths, "sibling", { hook_event_name: "UserPromptSubmit", prompt: again.prompt("Save your work") });
+          await postEvent(again.paths, "sibling", { hook_event_name: "Stop" });
+        }
+        expect((await restart)!.status).toBe(200);
+      }
+      // No relaunch left pending, nothing held: the bot runs, and a message reaches it.
+      await waitFor(() => again.lines.some((line) => line.includes("bot work/sibling started")) );
+      expect(await again.state()).toBe("running");
+      again.runtime.execs = [];
+      await callControl(again.paths.socket, "/send", { house: "work", pet: "sibling", text: `after ${how}` });
+      await waitFor(() => again.typed(`after ${how}`));
+    } finally { await again.daemon.stop(); }
+  }
+}, 30_000);
+
+test("the CLI's budget, HTTP endpoint, inbox and connector commands go through the daemon's own routes, with the admin's defaults", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.setHouseFeatures("work", { features: { httpChannels: true, inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  const free = createServer();
+  await new Promise<void>((resolve) => free.listen(0, "127.0.0.1", resolve));
+  const port = (free.address() as { port: number }).port;
+  await new Promise<void>((resolve) => free.close(() => resolve()));
+  const source = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ version: 1, items: [] }) });
+  const daemon = await startDaemon(deps);
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  const house = async () => (await config.load()).houses.find((each) => each.name === "work")!;
+  try {
+    // The budget: its Resources page's figures; set, the other one kept.
+    await runMore(paths, "workspace", ["budget", "work"], {});
+    expect(said).toContain("bots                    2 vCPU, 1 GiB");
+    await runMore(paths, "workspace", ["budget", "work"], { memory: "3" });
+    expect((await house()).resources).toEqual({ cpus: 8, memoryMiB: 3072 });
+    // An endpoint: the kind's defaults, a token made by the daemon and said once, its owner explicit.
+    said.length = 0;
+    expect(await runEndpoints(paths, "endpoint", ["add", "work", "homepod"], { pet: "sibling", port: String(port), owner: true })).toBe(true);
+    const endpoint = (await house()).channels.find((channel) => channel.chat === "homepod")!;
+    expect(endpoint).toMatchObject({ kind: "http-endpoint", port, bindAddress: "127.0.0.1", authHeader: "Authorization", waitSeconds: 20, replyText: "Got it.", pets: ["sibling"] });
+    expect(said).toEqual([`endpoint homepod of workspace 'work' added: POST http://127.0.0.1:${port}/homepod, bot sibling; callers speak as an owner (owner http homepod)`, `token (shown once: copy it now): ${(endpoint as { token: string }).token}`]);
+    expect((await house()).people.owners).toContainEqual({ platform: "http", id: "homepod" });
+    await runEndpoints(paths, "endpoint", ["ls", "work"], {});
+    expect(said.at(-1)).toContain(`homepod  POST http://127.0.0.1:${port}/homepod  bot: sibling  header Authorization  token set  waits 20 s  callers: owner`);
+    await runEndpoints(paths, "endpoint", ["token", "work", "homepod"], {});
+    const rotated = ((await house()).channels.find((channel) => channel.chat === "homepod") as { token: string }).token;
+    expect(rotated).not.toBe((endpoint as { token: string }).token);
+    expect(said.at(-1)).toBe(`token (shown once: copy it now): ${rotated}`);
+    // An inbox from the admin's form as JSON: named by its kind when given no name.
+    const form = join(tempDir(), "inbox.json");
+    writeFileSync(form, JSON.stringify({ source: { kind: "http", url: `http://127.0.0.1:${source.port}/events` }, channel: "homepod", pets: ["sibling"] }));
+    await runInboxes(paths, "inbox", ["add", "work", form]);
+    const inbox = (await house()).inboxes![0]!;
+    expect(inbox.title).toBe("HTTP source 1");
+    expect(said.at(-1)).toBe(`inbox ${inbox.name} ("HTTP source 1") added to workspace 'work'`);
+    writeFileSync(form, JSON.stringify({ ...inbox, intervalSeconds: 900 }));
+    await runInboxes(paths, "inbox", ["set", "work", inbox.name, form]);
+    expect((await house()).inboxes![0]!.intervalSeconds).toBe(900);
+    await runInboxes(paths, "inbox", ["run", "work", inbox.name]);
+    expect(said.at(-1)).toMatch(new RegExp(`^inbox ${inbox.name}: checked `));
+    await runInboxes(paths, "inbox", ["ls", "work"]);
+    expect(said.at(-1)).toStartWith(`${inbox.name}  "HTTP source 1"  http`);
+    await runInboxes(paths, "inbox", ["rm", "work", inbox.name]);
+    expect((await house()).inboxes ?? []).toEqual([]);
+    // The endpoint goes, its owner with it.
+    await runEndpoints(paths, "endpoint", ["rm", "work", "homepod"], {});
+    expect(said.at(-1)).toBe("endpoint homepod removed from workspace 'work', and its callers' owner http homepod with it");
+    expect((await house()).people.owners.some((owner) => owner.platform === "http")).toBe(false);
+    // Connectors: every kind the daemon has, each said how it connects; none connected.
+    said.length = 0;
+    await runConnectors(paths, "connector", ["ls", "work"], {});
+    expect(said).toContain("Email (mail)  connect: house connector add work mail");
+    expect(said.filter((line) => line === "  no accounts").length).toBe(said.filter((line) => !line.startsWith(" ")).length);
+  } finally {
+    log.mockRestore();
+    source.stop(true);
     await daemon.stop();
   }
 });
@@ -712,7 +961,7 @@ test("after a restart, a pet left with a dialog on screen holds its messages unt
   runtime.execs = [];
   const daemon = await startDaemon({ ...deps, network: network() });
   try {
-    expect(lines.some((line) => line.includes("PET   work/sibling dialog open (unknown): already on screen"))).toBe(true);
+    expect(lines.some((line) => line.includes("BOT   work/sibling dialog open (unknown): already on screen"))).toBe(true);
     expect(runtime.calls.filter((call) => call === "run household.work.sibling")).toHaveLength(1); // adopted
     await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "x" });
     await Bun.sleep(50);
@@ -963,7 +1212,7 @@ test("a bot serves one house, whatever its token", async () => {
   const telegramApi = "http://127.0.0.1:1"; // nothing answers: these channels only fail to poll
   const daemon = await startDaemon({ ...deps, openChannels: openChannels({ state, events: deps.events, telegramApi }) });
   try {
-    expect(lines.some((line) => line.includes("ERROR workspace home, channel Telegram Bot DM (threaded): its bot is house work's, and a bot serves one house; no chat there"))).toBe(true);
+    expect(lines.some((line) => line.includes("ERROR workspace home, channel Telegram Bot DM (threaded): its bot is workspace work's, and a bot serves one workspace; no chat there"))).toBe(true);
     expect((await status(paths.socket))!.subjects.map((s) => subjectHouse(s.subject))).toEqual(["work", "home"]);
   } finally {
     await daemon.stop();

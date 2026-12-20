@@ -19,6 +19,10 @@ export class FakeChannel implements Channel {
   stopped = false;
   /** When set, posts and notices fail with it. */
   failure?: string;
+  /** When set, edits of a post (`setChoices`) fail with it: a card too long to be edited whole. */
+  editFailure?: string;
+  /** When set, the next edit (`setChoices`) waits for it: a slow edit. */
+  editGate?: Promise<void>;
   private onMessage?: (message: InboundMessage) => Promise<string | void>;
   private presses = 0;
 
@@ -36,7 +40,21 @@ export class FakeChannel implements Channel {
 
   async notice(place: Place, text: string, choices?: Choices, _format?: "plain" | "html", about?: readonly MessageRef[]): Promise<PostRef[]> {
     this.noticesAbout.push(about);
+    // A notice too long for one post (`splitNotices`): its pieces, its choices on the last.
+    if (this.splitNotices && text.length > this.splitNotices) return [this.record(`notice ${place.title}: ${text.slice(0, this.splitNotices)}`), this.record(`notice ${place.title}: ${text.slice(this.splitNotices)}${shown(choices)}`)];
     return [this.record(`notice ${place.title}: ${text}${shown(choices)}`)];
+  }
+
+  /** When set, a notice longer than this is posted in two pieces. */
+  splitNotices?: number;
+
+  noticePosts(text: string): number {
+    return this.splitNotices && text.length > this.splitNotices ? 2 : 1;
+  }
+
+  /** Recorded as `reply <to> <title>: text`. */
+  async noticeReply(place: Place, text: string, to: PostRef): Promise<PostRef[]> {
+    return [this.record(`reply ${to} ${place.title}: ${text}`)];
   }
 
   /** The messages each notice was about (`Channel.notice`'s `about`), in turn. */
@@ -45,6 +63,10 @@ export class FakeChannel implements Channel {
   /** Recorded as `choices <ref>: {choices}`, with ` — <note>` when there is one; a replacement also in `replaced`. */
   async setChoices(ref: PostRef, choices: Choices, note?: string, replacement?: { text: string; link?: LinkButton }): Promise<void> {
     if (this.failure) throw new Error(this.failure);
+    if (this.editFailure) throw new Error(this.editFailure);
+    const gate = this.editGate;
+    this.editGate = undefined;
+    if (gate) await gate;
     this.calls.push(`choices ${ref}:${shown(choices)}${note === undefined ? "" : ` — ${note}`}`);
     if (replacement) this.replaced.push({ ref, text: replacement.text, ...(replacement.link ? { link: replacement.link } : {}) });
   }

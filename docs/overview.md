@@ -8,7 +8,7 @@ Household runs your own AI assistants on your Mac or Linux machine. Each bot is 
 - **DevOps engineer** — watches your alerts, digs into your servers when something breaks, and does the routine maintenance on a schedule.
 - **Coding partner** — works on your projects while you're away from your desk and sends you a link to try what it built.
 - **Researcher** — follows the news, feeds and pages you care about, and tells you only what changed.
-- **Family helper** — lives in the family chat: the shopping list, the weekend plans, everyone's questions.
+- **Family assistant** — lives in the family chat: the shopping list, the weekend plans, everyone's questions.
 
 Each is one bot with its own instructions and access. See [Bots](bots/).
 

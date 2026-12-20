@@ -31,7 +31,7 @@ describe("decide", () => {
   test("a caller of no house is denied", () => {
     expect(judge("nowhere", "api.anthropic.com:443")).toEqual({
       verdict: "deny",
-      reason: "the caller's house has no network policy",
+      reason: "the caller's workspace has no network policy",
     });
     expect(judge("", "api.anthropic.com:443").verdict).toBe("deny");
   });
@@ -40,7 +40,7 @@ describe("decide", () => {
     expect(judge("work", "example.com:443")).toEqual({
       verdict: "deny",
       subject: work,
-      reason: "host example.com:443 is not allowed by Household for house 'work'",
+      reason: "host example.com:443 is not allowed by Household for workspace 'work'",
     });
     expect(judge("work", "api.anthropic.com:80").verdict).toBe("deny");
   });
@@ -70,7 +70,7 @@ describe("decide, for what only a wildcard allows", () => {
     (target) => {
       const decision = judge("open", target);
       expect(decision).toMatchObject({ verdict: "deny", subject: open });
-      expect(decision.verdict === "deny" && decision.reason).toContain("only an exact entry the owner wrote reaches a private address; list it so in the allowlist of house 'open'");
+      expect(decision.verdict === "deny" && decision.reason).toContain("only an exact entry the owner wrote reaches a private address; list it so in the allowlist of workspace 'open'");
     },
   );
 
@@ -106,7 +106,7 @@ describe("grants from chat", () => {
 
   test("a grant is its pet's only: a housemate is denied it", () => {
     expect(at("api.github.com:443")).toEqual({ verdict: "allow", subject: work, intercept: false, reach: pinned });
-    expect(at("api.github.com:443", "chair")).toMatchObject({ verdict: "deny", reason: "host api.github.com:443 is not allowed by Household for house 'work'" });
+    expect(at("api.github.com:443", "chair")).toMatchObject({ verdict: "deny", reason: "host api.github.com:443 is not allowed by Household for workspace 'work'" });
     expect(petPolicy(granted[0]!, "chair").allow).not.toContainEqual(grant);
   });
 
@@ -181,7 +181,7 @@ describe("agent subjects", () => {
     expect(at("work", "sibling", "github.com:443")).toMatchObject({ verdict: "allow", subject: work });
     expect(at("work", "sibling", "omega.example.com:443").verdict).toBe("deny");
     expect(at("household-auth", "u-1", "api.anthropic.com:443")).toEqual({ verdict: "deny", subject: utility, reason: "host api.anthropic.com:443 is not allowed by Household for household 'household-auth'" });
-    expect(at("household-auth", "u-2", "platform.claude.com:443")).toEqual({ verdict: "deny", reason: "the caller's house has no network policy" });
+    expect(at("household-auth", "u-2", "platform.claude.com:443")).toEqual({ verdict: "deny", reason: "the caller's workspace has no network policy" });
   });
 
   test("an agent's rule is its own pet's: one of another house under the same name is not", () => {
@@ -189,7 +189,7 @@ describe("agent subjects", () => {
   });
 
   test("the log names subjects as it always has: a scout and a utility by their house", () => {
-    expect([work, scout, utility].map(describeSubject)).toEqual(["house 'work'", "scout 'work'", "household 'household-auth'"]);
+    expect([work, scout, utility].map(describeSubject)).toEqual(["workspace 'work'", "scout 'work'", "household 'household-auth'"]);
     expect([work, scout, utility].map(subjectHouse)).toEqual(["work", "work", "household-auth"]);
   });
 });

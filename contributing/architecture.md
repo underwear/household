@@ -100,7 +100,12 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   (`app/agent-images.ts`; `HOUSEHOLD_BUILD_IMAGES=1` forces a build).
 - **Identity and launch.** A VM carries two hashes. *Identity* (image, mounts, gateway host and ports) changing means
   a new VM (`recreate`); *launch* (environment: prompt, model, effort, mode, placeholders, token) changing means the
-  same VM restarts with the new environment (`relaunch`). `petChange()` decides; reconcile follows it only. Secret
+  same VM restarts with the new environment (`relaunch`). `petChange()` decides; reconcile follows it only. A running
+  bot whose launch changes is not stopped mid-turn (`onRelaunchGate`, listed `deferred`): one whose instructions alone
+  changed (a feature toggled) is relaunched by a reload the next time it is idle (`Delivery.atIdle`: nothing is held
+  while it works; delivery is held only from that idle moment until the relaunch), within 10 minutes, else with
+  notice; any other change (model, permission mode, effort, key) restarts it with notice at once. Restart now, a stop
+  or a restart with notice supersede a pending relaunch; meanwhile it reads as `restarting`. Secret
   variables are left out of the launch hash: a new or changed secret variable waits for the VM's next start, while
   the gateway uses a new value at once (`app/pet-plane.ts`).
 - **Storage.** The bot's home is a host directory under `<state>/homes/`, kept across VM recreation and included in
@@ -421,7 +426,12 @@ tools. Each provider has a client and an operation registry with zod schemas in 
 Each connection has an owner-chosen write policy (`core/connector-write-policy.ts`): read only, ask first, or full
 access. Every write goes through `ConnectorWrites` (`app/connector-writes.ts`): durable, single-use requests keyed by
 the bot's `clientRequestId` and fingerprinted by their parameters, an owner card when the policy asks, and no retry
-after a crash or an uncertain result (the request is marked `unknown` and the owner checks the account).
+after a crash or an uncertain result (the request is marked `unknown` and the owner checks the account). Every
+approval card comes from one builder (`core/approvals.ts`): each connector's prepare hook (`<provider>ApprovalPreview`
+in its `infra/<provider>/operations.ts`) says whether a change is a message sent as the owner (Send / Don't send,
+the message shown as itself, its recipient) or another change (said concretely); `app/approval-cards.ts` puts the card
+up and writes its result on it once the change is over. Every interface lists connectors the same way
+(`ConnectorSummary`, `GET /api/houses/<workspace>/connectors`, made by each routes module).
 
 ## Other subsystems
 

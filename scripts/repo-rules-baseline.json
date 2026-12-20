@@ -14,7 +14,7 @@
       "src/app/claude-signins.ts": 24,
       "src/app/codex-auth-backup.ts": 6,
       "src/app/codex-login.ts": 17,
-      "src/app/connector-writes.ts": 11,
+      "src/app/connector-writes.ts": 8,
       "src/app/daemon.ts": 70,
       "src/app/doctor.ts": 2,
       "src/app/export.ts": 2,
