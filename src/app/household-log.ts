@@ -82,7 +82,10 @@ export function logLine(event: HouseholdEvent): LogEvent | undefined {
     return { at: event.ts, kind: "daemon", level: event.level === "error" ? "error" : "info", ...(house ? { house } : {}), ...(pet ? { pet: pet[2] } : {}), text: escapeControls(event.message) };
   }
   if (event.type === "agent") {
-    const failed = event.event.kind === "turn-failed" || (event.event.kind === "tool-finished" && event.event.failed === true);
+    // A call of Household's own tools that failed is no problem of the bot's harness: a refusal is the bot's answer, and
+    // a real failure is in Household's own log already (an error, under the ref the bot was told). The marker comes in
+    // the events the bot's VM posts, as `failed` does: it can only lower the level of the bot's own reported failures.
+    const failed = event.event.kind === "turn-failed" || (event.event.kind === "tool-finished" && event.event.failed === true && !event.event.household);
     return { at: event.ts, kind: "agent", level: failed ? "warn" : "info", house: event.house, pet: event.pet, text: escapeControls(describeAgent(event.event)) };
   }
   if (event.type === "proxy") {

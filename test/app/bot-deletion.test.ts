@@ -625,7 +625,8 @@ test("`house bot remove` of a bot taken out by hand whose VM is gone still delet
     const cli = Bun.spawn([process.execPath, join(import.meta.dir, "..", "..", "src", "cli", "main.ts"), "bot", "remove", FIXTURE.house, FIXTURE.bot, "--keep-files"], { env: { ...process.env, HOUSEHOLD_CONFIG_DIR: dirname(f.paths.configFile), HOUSEHOLD_STATE_DIR: f.paths.stateDir }, stdout: "pipe", stderr: "pipe" });
     const [out, code] = await Promise.all([new Response(cli.stdout).text(), cli.exited]);
     expect(code).toBe(0);
-    expect(out).toContain(`${FIXTURE.house}/${FIXTURE.bot}: its VM was gone already, its Docker disk deleted; its home folder and memory are archived in`);
+    // Its disk went with its kept VM: said gone already, never deleted again.
+    expect(out).toContain(`${FIXTURE.house}/${FIXTURE.bot}: its VM was gone already, its Docker disk was gone already; its home folder and memory are archived in`);
     expectArchive(f);
     expect(held(f)).toEqual(NOTHING);
     expect(intents(f)).toEqual([]);

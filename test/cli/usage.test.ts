@@ -203,3 +203,25 @@ test("house secret set: a host added takes --value, or --keep-value to send the 
   expect(yaml).toContain("uploads.github.com");
   expect(yaml).not.toContain("evil.example.net");
 });
+
+test("house secret set with no option: the new value from piped stdin, never shown; nothing piped: refused, nothing changed", async () => {
+  const config = tempDir(), state = tempDir();
+  const file = join(config, "household.yaml");
+  writeFileSync(file, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: {allow: []}\n    secrets:\n      github: {value: ghp_cli-old-value-0123456789, hosts: [api.github.com], env: GITHUB_TOKEN}\n`);
+  const run = async (stdin: string) => {
+    const proc = Bun.spawn([process.execPath, cli, "secret", "set", "work", "github"], { env: { ...process.env, HOUSEHOLD_CONFIG_DIR: config, HOUSEHOLD_STATE_DIR: state }, stdin: new Blob([stdin]), stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    return { out, err, code };
+  };
+  const before = await Bun.file(file).text();
+  const empty = await run("");
+  expect(empty).toEqual({ code: 1, out: "", err: "nothing to change: no option given and no value on stdin; nothing saved\n" });
+  expect(await Bun.file(file).text()).toBe(before);
+  const piped = await run("ghp_cli-new-value-9876543210\n");
+  expect(piped.code).toBe(0);
+  expect(piped.out).toStartWith("secret 'work/github' changed\n");
+  expect(piped.out + piped.err).not.toContain("ghp_cli-new-value-9876543210");
+  const after = await Bun.file(file).text();
+  expect(after).toContain("ghp_cli-new-value-9876543210");
+  expect(after).not.toContain("ghp_cli-old-value-0123456789");
+});

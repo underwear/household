@@ -98,13 +98,24 @@ test("a managed config pointing agentd into a bot's home after the start is refu
   expect(await runtime.listContainers("x")).toEqual([]); // put back: msb runs again
 });
 
-test("a folder shared after the start that holds msb's files is refused at share time", async () => {
+test("a folder shared after the start that holds msb's files is refused at share time, said of that share: nothing is wrong now", async () => {
   const { paths } = await household();
   const msbDir = realpathSync(tempDir());
   const runtime = microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: fakeMsb(join(msbDir, "bin", "msb")) }, options: { managedFile: null } });
-  await expect(inspectFolder(msbDir, [], (share) => runtime.msbIsolation([share]))).rejects.toThrow(`That folder cannot be shared: microsandbox's msb ${join(msbDir, "bin", "msb")} is in a folder bots can write to or that is shared (${msbDir})`);
+  // The share check the daemon gives the volume routes and requests.
+  const { PetPlane } = await import("../../src/app/pet-plane");
+  const { HouseholdError } = await import("../../src/core/errors");
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, { host: "127.0.0.1", proxyPort: 3128, relayPort: 8080, tokenFor: () => "token" });
+  const msb = join(msbDir, "bin", "msb");
+  await expect(inspectFolder(msbDir, [], (share) => plane.msbShareCheck(share))).rejects.toThrow(new HouseholdError(`That folder cannot be shared: it holds microsandbox's msb (${msb}), which runs your bots' VMs, and a bot that could write there could get out of its VM. Share a folder that does not hold it.`));
+  await expect(inspectFolder(join(msbDir, "bin", "sub"), [], (share) => plane.msbShareCheck(share))).rejects.toThrow(`That folder cannot be shared: it is inside microsandbox's install (${join(msbDir, "bin")}), which runs your bots' VMs, and a bot that could write there could get out of its VM. Share a folder outside it.`);
+  // Nothing about it reads as if msb were in reach now, or as if Household had stopped anything.
+  const said = await inspectFolder(msbDir, [], (share) => plane.msbShareCheck(share)).catch((error: Error) => error.message);
+  expect(said).not.toContain("Household runs no msb command");
+  expect(said).not.toContain("bots can write to");
   const fine = realpathSync(tempDir());
-  expect((await inspectFolder(fine, [], (share) => runtime.msbIsolation([share]))).path).toBe(fine);
+  expect((await inspectFolder(fine, [], (share) => plane.msbShareCheck(share))).path).toBe(fine);
+  expect(await runtime.listContainers("x")).toEqual([]); // msb runs on
 });
 
 test("when the folders bots can write to cannot be told, nothing guesses: the inventory refuses, msb does not run, doctor says why", async () => {

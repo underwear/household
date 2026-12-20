@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { diskStatusTool, type PlacedNow } from "../../src/app/storage-tools";
-import { HouseholdError } from "../../src/core/errors";
 import { diskStatusNote, metricGap, storageRows, type HostStorage, type MetricSample } from "../../src/core/metrics";
 
 const GiB = 1024 ** 3, MiB = 1024 ** 2;
@@ -27,7 +26,8 @@ function call(samples: Record<string, MetricSample | null> | undefined, pet = "s
   const tool = diskStatusTool({ last: (_house, name) => samples === undefined ? undefined : samples[name] ?? null, placed: async (house, name) => house === "work" ? placed[name] : undefined, boot: async () => boot, now: () => now });
   return tool.call({ house: "work", pet }, {});
 }
-const noFigures = "No storage figures for you yet: Household measures every minute, and the first figures after a start take a minute or two. Try again shortly.";
+/** Not measured yet, with no way to measure now: an answer (never a tool error) that says when to ask again. */
+const noFigures = "No storage figures for you yet: Household measures every 60 s; try again in about 65 s.";
 
 test("a full sample: the rows of house bot show, the home's measurement age, the room as an estimate, then what df cannot tell", async () => {
   expect(await call({ sibling: of("sibling", full) })).toBe([
@@ -73,11 +73,11 @@ test("figures from the host only: a VM that could not be measured, a home too la
   expect(await call({ sibling: of("sibling", { ...hostOnly, storage: { ...hostOnly.storage!, homeTooLarge: null } }) })).toContain("home (~): size not measured yet\n");
 });
 
-test("no figures: no sample yet, a sample with nothing measured, or no measurements at all, each a clear error", async () => {
-  await expect(call({})).rejects.toThrow(new HouseholdError(noFigures));
-  await expect(call({ sibling: of("sibling", metricGap(at, "unavailable")) })).rejects.toThrow(noFigures);
+test("no figures: no sample yet or a sample with nothing measured is said as a state, not an error; no measurements at all is one", async () => {
+  expect(await call({})).toBe(noFigures);
+  expect(await call({ sibling: of("sibling", metricGap(at, "unavailable")) })).toBe(noFigures);
   // Right after a start: the host's side is read, but the home is not walked yet and no disk is known.
-  await expect(call({ sibling: of("sibling", metricGap(at, "stopped", { home: null, homeTooLarge: null, homeFree: null, system: null, docker: null, free: null })) })).rejects.toThrow(noFigures);
+  expect(await call({ sibling: of("sibling", metricGap(at, "stopped", { home: null, homeTooLarge: null, homeFree: null, system: null, docker: null, free: null })) })).toBe(noFigures);
   await expect(call(undefined)).rejects.toThrow("Storage figures are unavailable: Household's measurements are not running.");
 });
 
@@ -89,14 +89,14 @@ test("late figures: a sample of this VM that monitoring has not followed up says
 
 test("a sample is the caller's only while its placement and VM still match: never a predecessor's, nor an earlier VM's", async () => {
   // A bot took the name of a closed sideworker: the sideworker's last sample is not the bot's.
-  await expect(call({ sibling: { ...full, placement: "sideworker/other", vm: "vm-sibling" } })).rejects.toThrow(noFigures);
+  expect(await call({ sibling: { ...full, placement: "sideworker/other", vm: "vm-sibling" } })).toBe(noFigures);
   // Its VM was made again: the old incarnation's sample is not this VM's.
-  await expect(call({ sibling: { ...full, placement: "bot", vm: "vm-before" } })).rejects.toThrow(noFigures);
+  expect(await call({ sibling: { ...full, placement: "bot", vm: "vm-before" } })).toBe(noFigures);
   // A sample from before samples were bound, and a VM Household cannot tell now, are no match either.
-  await expect(call({ sibling: full })).rejects.toThrow(noFigures);
-  await expect(call({ sibling: of("sibling", full) }, "sibling", { sibling: { placement: "bot", vm: null } })).rejects.toThrow(noFigures);
+  expect(await call({ sibling: full })).toBe(noFigures);
+  expect(await call({ sibling: of("sibling", full) }, "sibling", { sibling: { placement: "bot", vm: null } })).toBe(noFigures);
   // A name not placed now (a caller the directory let through a moment ago) gets none.
-  await expect(call({ sibling: of("sibling", full) }, "sibling", {})).rejects.toThrow(noFigures);
+  expect(await call({ sibling: of("sibling", full) }, "sibling", {})).toBe(noFigures);
 });
 
 test("what the note says of the system follows what holds it: a fixed disk, memory lost on restart, or nothing when unknown", async () => {

@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { lstat, mkdtemp, readFile, readlink, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { codexAuthEnvironment, CodexRefresher, readLocalCodexAuth, runCodexAuthServer, startCodexRefresh } from "../../src/agent-adapters/codex-app-server/host-auth";
+import { codexAuthEnvironment, CodexRefresher, readLocalCodexAuth, runCodexAuthServer, startCodexRefresh, type RefreshFailures } from "../../src/agent-adapters/codex-app-server/host-auth";
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -108,28 +108,37 @@ test("initial refresh completes before token publication; failed readiness revok
   };
   const broker = await startCodexRefresh({ keys: [key], onToken(name, token) { calls.push("publish"); callbacks.push([name, token]); } }, deps);
   broker.stop();
-  expect(calls).toEqual(["refresh", "account-1", "publish"]);
+  // A token with an hour left is due: the store is refreshed and read again before anything is published.
+  expect(calls).toEqual(["account-1", "refresh", "account-1", "publish"]);
   expect(callbacks).toEqual([["codex", "access-test-token"]]);
   callbacks.length = 0;
   await expect(startCodexRefresh({ keys: [key], onToken(name, token) { callbacks.push([name, token]); } }, { refresh: async () => { throw new Error("secret failure"); } })).rejects.toThrow("authentication is unavailable or invalid");
   expect(callbacks).toEqual([["codex", undefined]]);
 });
 
-test("background refresh failure revokes; stopped watchers never publish a late refreshed token", async () => {
+test("a failed background refresh keeps a still-valid token, revokes an unusable one; stopped watchers never publish a late refreshed token", async () => {
   const published: unknown[] = [];
   const logs: string[] = [];
   let count = 0;
-  let refreshed!: () => void;
-  const background = new Promise<void>((done) => { refreshed = done; });
-  const broker = await startCodexRefresh({ keys: [key], onToken(_name, token) { published.push(token); }, log(text) { logs.push(text); refreshed(); } }, {
-    intervalMs: 10,
-    refresh: async () => { if (++count > 1) throw new Error("secret failure"); },
-    read: async (accountId) => ({ accountId, accessToken: "first", expiresAt: Date.now() + 3_600_000 }),
+  const clock = fakeClock(Date.now());
+  let expiresAt = clock.now() + 10 * 86_400_000;
+  const broker = await startCodexRefresh({ keys: [key], onToken(_name, token) { published.push(token); }, log(text) { logs.push(text); } }, {
+    refresh: async () => { count++; throw new Error("secret failure"); },
+    read: async (accountId) => ({ accountId, accessToken: "first", expiresAt }),
+    now: clock.now, after: clock.after,
   });
-  await background;
+  expect([count, published]).toEqual([0, ["first"]]);
+  expiresAt = clock.now() + 3_600_000; // now due
+  await clock.advance(60_000);
+  expect([count, published]).toEqual([1, ["first"]]);
+  expect(logs).toEqual(["Codex subscription refresh failed; its current token stays in use, next try in 30 s"]);
+  expiresAt = clock.now();
+  await clock.advance(30_000);
   broker.stop();
-  expect(published).toEqual(["first", undefined]);
-  expect(logs).toEqual(["Codex subscription refresh failed; its gateway credential was revoked"]);
+  expect([count, published]).toEqual([2, ["first", undefined]]);
+  expect(logs.at(-1)).toBe("Codex subscription refresh failed; its gateway credential was revoked");
+  await clock.advance(3_600_000);
+  expect(count).toBe(2);
 
   published.length = 0;
   count = 0;
@@ -137,18 +146,121 @@ test("background refresh failure revokes; stopped watchers never publish a late 
   let entered!: () => void;
   const started = new Promise<void>((done) => { entered = done; });
   const held = new Promise<void>((done) => { release = done; });
+  const lateClock = fakeClock(Date.now());
+  const firstExpiry = lateClock.now() + 1.5 * 86_400_000;
   const late = await startCodexRefresh({ keys: [key], onToken(_name, token) { published.push(token); } }, {
-    intervalMs: 10,
-    refresh: async () => { if (++count > 1) { entered(); await held; } },
-    read: async (accountId) => ({ accountId, accessToken: "token", expiresAt: Date.now() + 3_600_000 }),
+    refresh: async () => { count++; entered(); await held; },
+    read: async (accountId) => ({ accountId, accessToken: `token-${count}`, expiresAt: count ? lateClock.now() + 10 * 86_400_000 : firstExpiry }),
+    now: lateClock.now, after: lateClock.after,
   });
+  const running = lateClock.advance(13 * 3_600_000); // past the point a day before its expiry
   await started;
   late.stop();
   release();
-  await Bun.sleep(20);
-  expect(published).toEqual(["token"]);
+  await running;
+  expect(published).toEqual(["token-0"]);
 });
 
+/** A fake Codex app-server that counts refreshes: each `account/read {refreshToken: true}` rotates the store as Codex does. */
+async function countingCodex(dir: string, lifetimeMs = 10 * 86_400_000) {
+  const counter = join(dir, "refreshes");
+  const script = join(dir, "counting-codex");
+  await writeFile(script, `#!${process.execPath}
+import {createInterface} from 'node:readline';
+import {appendFileSync, readFileSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+createInterface({input:process.stdin}).on('line', line => {
+  const packet=JSON.parse(line);
+  if (packet.id===1) console.log(JSON.stringify({id:1,result:{}}));
+  if (packet.id===2) {
+    if (packet.params?.refreshToken) {
+      appendFileSync(${JSON.stringify(counter)}, 'x');
+      const store=join(process.env.CODEX_HOME,'auth.json');
+      const auth=JSON.parse(readFileSync(store,'utf8'));
+      const now=Date.now();
+      const claims={iat:Math.floor(now/1000),exp:Math.floor((now+${lifetimeMs})/1000),'https://api.openai.com/auth':{chatgpt_account_id:auth.tokens.account_id}};
+      auth.tokens.access_token='e30.'+Buffer.from(JSON.stringify(claims)).toString('base64url')+'.rotated';
+      auth.tokens.refresh_token='refresh-rotated-'+now;
+      auth.last_refresh=new Date(now).toISOString();
+      writeFileSync(store, JSON.stringify(auth));
+    }
+    console.log(JSON.stringify({id:2,result:{account:{type:'chatgpt'}}}));
+  }
+});`, { mode: 0o700 });
+  return { script, refreshes: async () => (await readFile(counter, "utf8").catch(() => "")).length };
+}
+
+/** A clock of the test's own and the timers the keeper sets on it: `advance` runs each one that comes due, in order. */
+function fakeClock(start: number) {
+  let clock = start;
+  const timers: { at: number; run: () => Promise<void> }[] = [];
+  return {
+    now: () => clock,
+    after: (ms: number, run: () => Promise<void>) => {
+      const timer = { at: clock + ms, run };
+      timers.push(timer);
+      return () => { timers.splice(timers.indexOf(timer) >>> 0, 1); };
+    },
+    async advance(ms: number) {
+      const until = clock + ms;
+      for (;;) {
+        timers.sort((a, b) => a.at - b.at);
+        const next = timers[0];
+        if (!next || next.at > until) break;
+        timers.shift();
+        clock = next.at;
+        await next.run();
+      }
+      clock = until;
+    },
+  };
+}
+
+const claimsToken = (claims: Record<string, unknown>) => `e30.${Buffer.from(JSON.stringify({ ...claims, "https://api.openai.com/auth": { chatgpt_account_id: "account-1" } })).toString("base64url")}.test-signature`;
+
+test("an hour on a fresh token exchanges nothing; a token near its expiry is refreshed exactly once", async () => {
+  for (const [label, left, expected] of [["fresh", 10 * 86_400_000, 0], ["near expiry", 2 * 3_600_000, 1]] as const) {
+    const dir = await home();
+    const store = join(dir, "store");
+    await mkdir(store);
+    const start = Date.now();
+    const token = claimsToken({ iat: Math.floor((start - 8 * 3_600_000) / 1000), exp: Math.floor((start + left) / 1000) });
+    await writeFile(join(store, "auth.json"), JSON.stringify({ ...auth(token), last_refresh: new Date(start - 8 * 3_600_000).toISOString() }));
+    const codex = await countingCodex(dir);
+    const clock = fakeClock(start);
+    const refresher = new CodexRefresher((tempHome, cwd) => runCodexAuthServer(tempHome, cwd, codex.script, 5000));
+    const published: unknown[] = [];
+    const keeper = await startCodexRefresh({ keys: [{ ...key, home: store }], onToken(_name, value) { published.push(value); } }, {
+      refresh: (path) => refresher.refresh(path), now: clock.now, after: clock.after,
+    });
+    await clock.advance(3_600_000);
+    keeper.stop();
+    expect([label, await codex.refreshes()]).toEqual([label, expected]);
+    const now = (await readLocalCodexAuth("account-1", { home: store })).accessToken;
+    expect(published).toEqual(expected === 0 ? [token] : [now]);
+    if (expected) expect(now).not.toBe(token);
+  }
+});
+
+test("a store past Codex's own refresh age is refreshed; a refresh that leaves it due backs off instead of retrying every minute", async () => {
+  const start = Date.now();
+  const clock = fakeClock(start);
+  const stale = { accountId: "account-1", accessToken: "stale", expiresAt: start + 30 * 86_400_000, lastRefreshAt: start - 9 * 86_400_000 };
+  let refreshes = 0;
+  const logs: string[] = [];
+  const keeper = await startCodexRefresh({ keys: [key], onToken() {}, log(text) { logs.push(text); } }, {
+    // Codex answers account/read even when its refresh failed: the store stays as it was.
+    refresh: async () => { refreshes++; },
+    read: async () => stale,
+    now: clock.now, after: clock.after,
+  });
+  await clock.advance(3_600_000);
+  keeper.stop();
+  // At start, then 30 s, 1, 2, 4, 8 and 16 min later; the next would be 32 min after that, past the hour.
+  expect(refreshes).toBe(7);
+  expect(logs).toHaveLength(7);
+  expect(logs.at(-1)).toBe("Codex subscription refresh failed; its current token stays in use, next try in 30 min");
+});
 
 test("auth-only child sends only initialization and refresh RPCs and rejects non-subscription auth", async () => {
   const dir = await home();
@@ -203,4 +315,114 @@ test("dedicated homes support distinct portable subscriptions without consulting
   broker.stop();
   expect(homes).toEqual(["/dedicated/auth-1", "/dedicated/auth-2"]);
   expect(tokens).toEqual([["codex", "/dedicated/auth-1"], ["second", "/dedicated/auth-2"]]);
+});
+
+test("a store fixed from outside while its refresh backs off is read at the usual pace again, never once a second", async () => {
+  const start = Date.now();
+  const clock = fakeClock(start);
+  let fixed = false, reads = 0, refreshes = 0;
+  const keeper = await startCodexRefresh({ keys: [key], onToken() {} }, {
+    refresh: async () => { refreshes++; }, // Codex answers, the store stays as it was
+    read: async (accountId) => {
+      reads++;
+      return fixed ? { accountId, accessToken: "fresh", expiresAt: clock.now() + 10 * 86_400_000, lastRefreshAt: clock.now() }
+        : { accountId, accessToken: "stale", expiresAt: start + 30 * 86_400_000, lastRefreshAt: start - 9 * 86_400_000 };
+    },
+    now: clock.now, after: clock.after,
+  });
+  expect(refreshes).toBe(1); // failed: it backs off
+  fixed = true; // renewed by another process
+  reads = 0;
+  await clock.advance(10 * 60_000);
+  keeper.stop();
+  expect(refreshes).toBe(1);
+  expect(reads).toBeLessThanOrEqual(11); // a read a minute
+});
+
+test("a keeper started again (a reload) while its store's refresh backs off does not retry at once", async () => {
+  const { hostKeepers } = await import("../../src/app/agents");
+  const { codexAppServer } = await import("../../src/agent-adapters/codex-app-server");
+  const config = await home();
+  const store = join(config, "codex-auth", "codex");
+  await mkdir(store, { recursive: true });
+  // Valid for two more hours: due, and still usable while the refresh fails.
+  const now = Date.now();
+  await writeFile(join(store, "auth.json"), JSON.stringify(auth(claimsToken({ iat: Math.floor((now - 8 * 3_600_000) / 1000), exp: Math.floor((now + 2 * 3_600_000) / 1000) }))));
+  let refreshes = 0;
+  const refresher = new CodexRefresher(async () => { refreshes++; });
+  const keeper = hostKeepers(join(config, "household.yaml"), refresher).get(codexAppServer.name)!;
+  const keys = [{ name: "codex", provider: "openai" as const, value: key.value }];
+  const first = await keeper({ keys, onToken() {} });
+  first.stop();
+  expect(refreshes).toBe(1);
+  const again = await keeper({ keys, onToken() {} });
+  again.stop();
+  expect(refreshes).toBe(1);
+});
+
+test("keepers rebuilt during a backoff on a store whose token expired try nothing more; the running keeper's retry still comes", async () => {
+  const clock = fakeClock(Date.now());
+  const failures: RefreshFailures = new Map();
+  let refreshes = 0, expiresAt = clock.now() + 3_600_000; // due, still usable
+  const deps = {
+    refresh: async () => { refreshes++; }, // the store stays as it was
+    read: async (accountId: string) => ({ accountId, accessToken: "token", expiresAt, lastRefreshAt: clock.now() - 86_400_000 }),
+    now: clock.now, after: clock.after, failures, retryMs: 5 * 60_000,
+  };
+  const running = await startCodexRefresh({ keys: [key], onToken() {} }, deps);
+  expect(refreshes).toBe(1); // failed: five minutes' backoff
+  expiresAt = clock.now() + 30_000; // now expired for the keepers that start
+  for (let i = 0; i < 3; i++) {
+    await clock.advance(40_000);
+    await expect(startCodexRefresh({ keys: [key], onToken() {} }, deps)).rejects.toThrow("authentication is unavailable or invalid");
+  }
+  expect(refreshes).toBe(1);
+  await clock.advance(5 * 60_000);
+  running.stop();
+  expect(refreshes).toBe(2);
+});
+
+test("a keeper started between a refresh and its recorded outcome waits for that outcome: one exchange, not two", async () => {
+  const clock = fakeClock(Date.now());
+  let refreshes = 0, gated = false;
+  let entered!: () => void, release!: () => void;
+  const inGap = new Promise<void>((done) => { entered = done; });
+  const gate = new Promise<void>((done) => { release = done; });
+  const deps = {
+    // Codex answers, the store stays as it was (still due): the outcome is a backoff.
+    refresh: async () => { refreshes++; },
+    read: async (accountId: string) => {
+      // The renewing keeper's read of the store after its refresh: held, so a reload lands in that gap.
+      if (refreshes === 1 && !gated) { gated = true; entered(); await gate; }
+      return { accountId, accessToken: "token", expiresAt: clock.now() + 3_600_000, lastRefreshAt: clock.now() - 86_400_000 };
+    },
+    now: clock.now, after: clock.after, failures: new Map(), reservations: new Map(),
+  };
+  const first = startCodexRefresh({ keys: [key], onToken() {} }, deps);
+  await inGap;
+  const second = startCodexRefresh({ keys: [key], onToken() {} }, deps);
+  release();
+  (await first).stop();
+  (await second).stop();
+  expect(refreshes).toBe(1);
+  expect(deps.failures.get(key.home)?.count).toBe(1);
+});
+
+test("a reload that would read the store while another keeper checks it waits for that check: it never reads the token being exchanged", async () => {
+  const clock = fakeClock(Date.now());
+  let refreshes = 0, fresh = false;
+  const token = (accountId: string, isFresh: boolean) => isFresh
+    ? { accountId, accessToken: "new", expiresAt: clock.now() + 10 * 86_400_000, lastRefreshAt: clock.now() }
+    : { accountId, accessToken: "old", expiresAt: clock.now() + 3_600_000, lastRefreshAt: clock.now() - 86_400_000 };
+  const shared = { now: clock.now, after: clock.after, failures: new Map(), reservations: new Map(),
+    refresh: async () => { refreshes++; fresh = true; } }; // the exchange works: a new token
+  const running = startCodexRefresh({ keys: [key], onToken() {} }, { ...shared, read: async (accountId: string) => token(accountId, fresh) });
+  // The reload's read: what the store holds when it reads, handed back only once the other keeper is done.
+  let release!: () => void;
+  const gate = new Promise<void>((done) => { release = done; });
+  const reload = startCodexRefresh({ keys: [key], onToken() {} }, { ...shared, read: async (accountId: string) => { const seen = fresh; await gate; return token(accountId, seen); } });
+  (await running).stop();
+  release();
+  (await reload).stop();
+  expect(refreshes).toBe(1);
 });

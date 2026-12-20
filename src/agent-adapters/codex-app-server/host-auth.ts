@@ -10,6 +10,10 @@ export interface LocalCodexAuth {
   accessToken: string;
   /** Epoch milliseconds. */
   expiresAt: number;
+  /** When the access token was issued (its `iat`), epoch milliseconds; absent when it doesn't say. */
+  issuedAt?: number;
+  /** When Codex last renewed the store (auth.json's `last_refresh`), epoch milliseconds; absent when unknown. */
+  lastRefreshAt?: number;
 }
 
 const invalid = () => new Error("Codex ChatGPT authentication is unavailable or invalid; sign in to Codex again");
@@ -30,7 +34,13 @@ export async function readLocalCodexAuth(accountId?: string, options: { home?: s
     if (typeof claims.exp !== "number" || !Number.isFinite(expiresAt) || expiresAt <= (options.now ?? Date.now())) throw invalid();
     const claimedAccount = claims["https://api.openai.com/auth"]?.chatgpt_account_id;
     if (claimedAccount !== undefined && claimedAccount !== auth.tokens.account_id) throw invalid();
-    return { accountId: auth.tokens.account_id, accessToken, expiresAt };
+    const issuedAt = typeof claims.iat === "number" && Number.isFinite(claims.iat) ? claims.iat * 1000 : undefined;
+    const lastRefreshAt = typeof auth.last_refresh === "string" ? Date.parse(auth.last_refresh) : Number.NaN;
+    return {
+      accountId: auth.tokens.account_id, accessToken, expiresAt,
+      ...(issuedAt !== undefined ? { issuedAt } : {}),
+      ...(Number.isFinite(lastRefreshAt) ? { lastRefreshAt } : {}),
+    };
   } catch {
     // JSON parse errors can quote token contents; filesystem and protocol errors can expose host paths.
     throw invalid();
@@ -54,6 +64,10 @@ export function codexAuthEnvironment(home: string, source: NodeJS.ProcessEnv = p
  */
 export class CodexRefresher {
   private readonly running = new Map<string, Promise<void>>();
+  /** The refreshes of each store that failed in a row: kept here, so a keeper started again (a reload) waits on as well. */
+  readonly failures: RefreshFailures = new Map();
+  /** Each store a keeper is renewing (`RefreshReservations`): shared, so a keeper started meanwhile waits for its outcome. */
+  readonly reservations: RefreshReservations = new Map();
 
   constructor(private readonly run: (home: string, cwd: string) => Promise<void> = runCodexAuthServer) {}
 
@@ -155,17 +169,60 @@ export interface CodexRefreshOptions {
   log?: (text: string) => void;
 }
 
+/** By store (its home): refreshes that failed in a row, and when the next may run. */
+export type RefreshFailures = Map<string, { count: number; retryAt: number }>;
+/**
+ * By store (its home): a keeper's renewal under way, from its refresh to the outcome recorded (the store read again,
+ * success or the next backoff). Settles once that outcome is there to read.
+ */
+export type RefreshReservations = Map<string, Promise<void>>;
+
 export interface CodexRefreshDependencies {
   read?: (accountId: string, home: string) => Promise<LocalCodexAuth>;
   /** Refreshes a store: a `CodexRefresher` shared with every other refresh of the same stores. */
   refresh: (home: string) => Promise<void>;
   now?: () => number;
-  /** Maximum time between managed-store checks. */
+  /** Maximum time between reads of the stores (a read is a file read: it starts no process and exchanges nothing). */
   intervalMs?: number;
+  /** The first wait after a failed refresh; it doubles with each failure in a row, up to `maxRetryMs`. */
   retryMs?: number;
+  maxRetryMs?: number;
+  /** Runs `run` after `ms` (tests drive a clock of their own); returns its cancel. */
+  after?: (ms: number, run: () => Promise<void>) => () => void;
+  /** Shared by every keeper of the same stores (`CodexRefresher.failures`), so a reload does not retry at once. */
+  failures?: RefreshFailures;
+  /** Shared too (`CodexRefresher.reservations`): one renewal of a store at a time, its outcome recorded before another. */
+  reservations?: RefreshReservations;
 }
 
-/** Initial credentials are ready before resolving; stop prevents any subsequent publication. */
+const DAY_MS = 24 * 60 * 60_000;
+/**
+ * Codex's own age of a store that gets a scheduled refresh (`TOKEN_REFRESH_INTERVAL`, 8 days, in
+ * codex-rs/login/src/auth/manager.rs). Codex itself refreshes a managed store only when its access token is within
+ * 5 minutes of expiry or, for a token without an expiry, when `last_refresh` is older than that.
+ */
+const CODEX_REFRESH_AGE_MS = 8 * DAY_MS;
+/** A token this close to its expiry is not handed out any more. */
+const USABLE_MARGIN_MS = 30_000;
+
+/**
+ * When a store is due for a refresh: a day before its access token expires (half its lifetime for a token that
+ * lives less than two days), or once Codex's own refresh age has passed since its last refresh, whichever is first.
+ * `account/read {refreshToken: true}` exchanges the refresh token unconditionally (a forced refresh, which rotates
+ * it), so the keeper asks for one only when this has come.
+ */
+export function refreshDueAt(auth: LocalCodexAuth): number {
+  const since = auth.issuedAt ?? auth.lastRefreshAt;
+  const lifetime = since !== undefined && since < auth.expiresAt ? auth.expiresAt - since : undefined;
+  const due = auth.expiresAt - Math.min(DAY_MS, lifetime === undefined ? DAY_MS : lifetime / 2);
+  return auth.lastRefreshAt === undefined ? due : Math.min(due, auth.lastRefreshAt + CODEX_REFRESH_AGE_MS);
+}
+
+/**
+ * Initial credentials are ready before resolving; stop prevents any subsequent publication. A store is refreshed only
+ * when it is due (`refreshDueAt`) or unusable; a refresh that fails, or leaves the store still due, waits longer each
+ * time before the next. A token that is still valid stays published meanwhile; one that is not is revoked.
+ */
 export async function startCodexRefresh(options: CodexRefreshOptions, deps: CodexRefreshDependencies): Promise<{ stop(): void }> {
   if (options.keys.length === 0) return { stop() {} };
   const keys = options.keys.map(({ name, value, home }) => {
@@ -173,51 +230,105 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
     if (!accountId || !home) throw invalid();
     return { name, accountId, home };
   });
-  const read = deps.read ?? ((accountId, home) => readLocalCodexAuth(accountId, { home }));
-  const refresh = deps.refresh;
   const now = deps.now ?? Date.now;
+  const read = deps.read ?? ((accountId, home) => readLocalCodexAuth(accountId, { home, now: now() }));
+  const refresh = deps.refresh;
+  const intervalMs = deps.intervalMs ?? 60_000;
+  const retryMs = deps.retryMs ?? 30_000;
+  const maxRetryMs = deps.maxRetryMs ?? 30 * 60_000;
+  const after = deps.after ?? ((ms, run) => {
+    const timer = setTimeout(() => { void run(); }, ms);
+    timer.unref?.();
+    return () => clearTimeout(timer);
+  });
   let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const publish = async (token: string | undefined) => {
-    for (const { name } of keys) {
-      if (stopped) return;
-      await options.onToken(name, token);
+  let cancel: (() => void) | undefined;
+  const failures: RefreshFailures = deps.failures ?? new Map();
+  const reservations: RefreshReservations = deps.reservations ?? new Map();
+  const published = new Map<string, string | undefined>();
+  const publish = async (name: string, token: string | undefined) => {
+    if (stopped || (published.has(name) && published.get(name) === token)) return;
+    await options.onToken(name, token);
+    published.set(name, token);
+  };
+  /** The key's usable token, or undefined: never an error, which could quote the store. */
+  const current = async (accountId: string, home: string): Promise<LocalCodexAuth | undefined> => {
+    try {
+      const auth = await read(accountId, home);
+      return auth.accountId === accountId && auth.expiresAt > now() + USABLE_MARGIN_MS ? auth : undefined;
+    } catch {
+      return undefined;
     }
   };
   const schedule = (ms: number) => {
     if (stopped) return;
-    timer = setTimeout(() => { void update(false).catch(() => options.log?.("Codex credential publication failed")); }, ms);
-    timer.unref?.();
+    cancel = after(Math.max(1000, ms), () => update(false).catch(() => {
+      options.log?.("Codex credential publication failed");
+      schedule(retryMs);
+    }));
   };
   const update = async (initial: boolean): Promise<void> => {
-    try {
-      const prepared: { name: string; auth: LocalCodexAuth }[] = [];
-      const refreshedHomes = new Set<string>();
-      for (const { name, home, accountId } of keys) {
-        if (!refreshedHomes.has(home)) {
-          await refresh(home);
-          refreshedHomes.add(home);
+    const tokens = new Map<string, LocalCodexAuth | undefined>();
+    let wake = now() + intervalMs;
+    for (const home of new Set(keys.map((key) => key.home))) {
+      const own = keys.filter((key) => key.home === home);
+      const readAll = async () => { for (const { name, accountId } of own) tokens.set(name, await current(accountId, home)); };
+      const due = () => own.some(({ name }) => { const auth = tokens.get(name); return !auth || now() >= refreshDueAt(auth); });
+      // One check of a store at a time, from its first read to its outcome recorded: a keeper that finds another's
+      // (a reload landed meanwhile) waits for it and starts its own from the beginning, so it never reads a token the
+      // other is exchanging and never starts a second exchange of the same refresh token.
+      for (let held = reservations.get(home); held; held = reservations.get(home)) {
+        await held;
+        if (stopped) return;
+      }
+      let release!: () => void;
+      reservations.set(home, new Promise<void>((done) => { release = done; }));
+      try {
+        await readAll();
+        if (stopped) return;
+        // Not due (renewed by another process, signed in anew): nothing failing to wait on any more.
+        if (!due()) failures.delete(home);
+        const failed = failures.get(home);
+        // A keeper started during a backoff (a reload) waits for it as well, whatever its store holds.
+        if (due() && (!failed || now() >= failed.retryAt)) {
+          // Codex's account/read can answer even when its refresh failed: whether the store is still due tells.
+          try { await refresh(home); } catch { /* judged by the store below */ }
+          if (stopped) return;
+          await readAll();
+          if (stopped) return;
+          if (due()) {
+            const count = (failed?.count ?? 0) + 1;
+            const wait = Math.min(maxRetryMs, retryMs * 2 ** (count - 1));
+            failures.set(home, { count, retryAt: now() + wait });
+            const kept = own.every(({ name }) => tokens.get(name));
+            options.log?.(kept
+              ? `Codex subscription refresh failed; its current token stays in use, next try in ${wait < 60_000 ? `${Math.ceil(wait / 1000)} s` : `${Math.ceil(wait / 60_000)} min`}`
+              : "Codex subscription refresh failed; its gateway credential was revoked");
+          } else {
+            failures.delete(home);
+          }
         }
-        if (stopped) return;
-        const auth = await read(accountId, home);
-        if (stopped) return;
-        if (auth.accountId !== accountId || auth.expiresAt <= now() + 30_000) throw invalid();
-        prepared.push({ name, auth });
+      } finally {
+        reservations.delete(home);
+        release();
       }
-      for (const { name, auth } of prepared) {
-        if (stopped) return;
-        await options.onToken(name, auth.accessToken);
+      const failing = failures.get(home);
+      if (failing) wake = Math.min(wake, failing.retryAt);
+      for (const { name } of own) {
+        const auth = tokens.get(name);
+        if (!auth) continue;
+        // A failing store is retried on its own clock; any token is let go before it expires.
+        if (!failing) wake = Math.min(wake, refreshDueAt(auth));
+        wake = Math.min(wake, auth.expiresAt - USABLE_MARGIN_MS);
       }
-      const expiresAt = Math.min(...prepared.map(({ auth }) => auth.expiresAt));
-      schedule(Math.max(1000, Math.min(deps.intervalMs ?? 60_000, expiresAt - now() - 5 * 60_000)));
-    } catch {
-      if (stopped) return;
-      await publish(undefined);
-      if (initial) throw invalid();
-      options.log?.("Codex subscription refresh failed; its gateway credential was revoked");
-      schedule(deps.retryMs ?? 30_000);
     }
+    if (initial && keys.some(({ name }) => !tokens.get(name))) {
+      for (const { name } of keys) await publish(name, undefined);
+      throw invalid();
+    }
+    for (const { name } of keys) await publish(name, tokens.get(name)?.accessToken);
+    schedule(wake - now());
   };
   await update(true);
-  return { stop() { stopped = true; clearTimeout(timer); } };
+  return { stop() { stopped = true; cancel?.(); } };
 }

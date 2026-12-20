@@ -30,3 +30,11 @@ export function credentialLength(length: number): string {
 export function credentialWords(view: CredentialView): string {
   return [view.last4 === null ? undefined : `…${view.last4}`, view.length === null ? undefined : `${view.length} characters`, view.fingerprint === null ? undefined : `sha256 ${view.fingerprint}`].filter(Boolean).join(" · ") || "set";
 }
+
+/**
+ * When a value was added and last replaced, in words («added 3 Dec 2026 · replaced 10 Dec 2026»), each date as `day`
+ * writes it; empty when not known (saved before Household kept times).
+ */
+export function credentialDates(createdAt: number | null, updatedAt: number | null, day: (at: number) => string): string {
+  return [createdAt === null ? undefined : `added ${day(createdAt)}`, updatedAt === null || updatedAt === createdAt ? undefined : `replaced ${day(updatedAt)}`].filter(Boolean).join(" · ");
+}

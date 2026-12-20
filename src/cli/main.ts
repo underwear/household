@@ -21,7 +21,7 @@ import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
-import { api, filesChoice, MORE_USAGE, removalLines, runMore } from "./commands";
+import { api, credentialDatesFor, filesChoice, MORE_USAGE, removalLines, runMore } from "./commands";
 import type { WriteView } from "../app/web-views";
 import { keptLines, subjectLine, storageLines } from "./status";
 import { connectCodex } from "../app/codex-login";
@@ -74,7 +74,8 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  (exact hosts; the value from stdin when --value is left out)
   house secret set <workspace> <name> [--host …] [--env …] [--header …] [--value …] [--note …]  ("" removes)
                                  a host added takes the value again (--value), or --keep-value to send the saved
-                                 one there too; removing a host, or any other change, keeps it
+                                 one there too; removing a host, or any other change, keeps it. With no option, the
+                                 new value from stdin (piped in; nothing piped: nothing changes)
   house secret rm <workspace> <name>         remove a secret
   house workspace create <workspace>           add a workspace
   house workspace allow|disallow <workspace> <host>
@@ -223,10 +224,10 @@ async function readStdin(): Promise<string> {
  * Runs an export or import so that Ctrl-C or SIGTERM (once or more) stops it at its next step and kills the docker
  * call running: a paused pet is unpaused, the staging dir (secrets in plain form) removed.
  */
-async function interruptible<T>(paths: Paths, run: (runtime: ReturnType<typeof backupRuntime>, signal: AbortSignal) => Promise<T>): Promise<T> {
+async function interruptible<T>(paths: Paths, run: (runtime: ReturnType<typeof backupRuntime>, signal: AbortSignal) => Promise<T>, { outside = false } = {}): Promise<T> {
   // With a daemon running, its validated msb storage; refused while it is fenced or cannot say.
   const daemon = await askDaemonMicrosandbox(paths);
-  const runtime = backupRuntime(paths, daemon.running ? { pinned: daemon.pin } : {});
+  const runtime = backupRuntime(paths, daemon.running ? { pinned: daemon.pin } : { outside });
   const stop = new AbortController();
   const interrupt = () => {
     if (stop.signal.aborted) return; // cleaning up already
@@ -238,6 +239,7 @@ async function interruptible<T>(paths: Paths, run: (runtime: ReturnType<typeof b
     return await run(runtime, stop.signal);
   } finally {
     process.off("SIGINT", interrupt).off("SIGTERM", interrupt);
+    runtime.close();
   }
 }
 
@@ -250,15 +252,19 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
   if ((await callControl(paths.socket, "/status")) !== undefined) {
     throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then import");
   }
-  await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: console.log }, file, { force, signal }));
+  // Nothing goes in the state dir before the import has checked everything (a refusal leaves it as it was).
+  await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: console.log }, file, { force, signal }), { outside: true });
 }
 
 async function list(paths: Paths): Promise<void> {
   const household = await new ConfigStore(paths.configFile).load();
   const { houses } = household;
+  // When each was added and replaced: the running Household's (what the admin shows); none while it is stopped.
+  const dates = await credentialDatesFor(paths, houses.filter((house) => house.secrets?.length).map((house) => house.name));
+  const dated = (scope: string) => (dates.get(scope) ? `  ${dates.get(scope)}` : "");
   // Values are write-only: each shows only what tells it apart (last four, length, fingerprint).
-  for (const key of household.keys) console.log(`key ${key.name}  ${key.provider}  ${keyKind(knownAgents(), key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, keyCredentialKind(key.value)))}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}`);
-  for (const house of household.houses) for (const secret of house.secrets ?? []) console.log(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${credentialWords(describeCredential(secret.value, "opaque"))}${secret.note ? `  (${secret.note})` : ""}`);
+  for (const key of household.keys) console.log(`key ${key.name}  ${key.provider}  ${keyKind(knownAgents(), key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, keyCredentialKind(key.value)))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}`);
+  for (const house of household.houses) for (const secret of house.secrets ?? []) console.log(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${credentialWords(describeCredential(secret.value, "opaque"))}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
   if (houses.length === 0) console.log("no workspaces");
   for (const house of houses) {
     const allow = house.network.allow.map((entry) => `${formatEndpoint(entry)}${entry.reach ? " (granted in chat)" : ""}`).join(", ");
@@ -450,8 +456,17 @@ async function main(argv: string[]): Promise<void> {
   if (command === "secret" && args[0] === "set" && args.length === 3) {
     const blank = (text: string | undefined) => (text === "" ? null : text);
     if (values["keep-value"] && values.value !== undefined) throw new UsageError("--keep-value keeps the saved value: leave out --value, or --keep-value");
+    // Nothing given: the new value comes on stdin, as `secret add` and `key set` take it; never read from a terminal
+    // here, and never "changed" for nothing.
+    const asked = [values.value, values.host, values.env, values.header, values.note, values["keep-value"]].some((given) => given !== undefined);
+    let value = values.value;
+    if (!asked) {
+      if (process.stdin.isTTY) throw new UsageError("nothing to change: give --value, --host, --env, --header or --note, or pipe the new value in");
+      value = (await Bun.stdin.text()).trim();
+      if (!value) throw new HouseholdError("nothing to change: no option given and no value on stdin; nothing saved");
+    }
     // A host added takes the value again (--value), or the owner's word that the saved one goes there too (--keep-value).
-    await config.updateSecret(args[1]!, args[2]!, { value: values.value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) }, values["keep-value"] ? { keptFor: "command line" } : {});
+    await config.updateSecret(args[1]!, args[2]!, { value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) }, values["keep-value"] ? { keptFor: "command line" } : {});
     console.log(`secret '${args[1]}/${args[2]}' changed`);
     return notifyDaemon(paths);
   }

@@ -73,9 +73,9 @@ export class FakeRuntime implements ContainerRuntime {
   /** Named disks, by name: they outlive the VMs that mount them. */
   disks = new Set<string>();
 
-  async removeDisk(name: string): Promise<void> {
+  async removeDisk(name: string): Promise<"removed" | "absent"> {
     this.calls.push(`rm disk ${name}`);
-    this.disks.delete(name);
+    return this.disks.delete(name) ? "removed" : "absent";
   }
 
   async removeContainer(name: string): Promise<void> {

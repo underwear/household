@@ -52,11 +52,14 @@ export class Monitoring {
   private walking?: Promise<void>;
   private stopped = false;
   private readonly stopping = new AbortController();
+  /** When the regular ticks began (`start`). */
+  private startedAt?: number;
   constructor(private readonly store: MetricsStore, private readonly states: () => Promise<MonitoredPet[]>,
     private readonly probe: (house: string, pet: string, command: string[]) => Promise<{ ok: boolean; output: string }>,
     private readonly now: () => number = Date.now, private readonly storage?: HostStorageReader) {}
   start() {
     if (this.timer || this.stopped) return;
+    this.startedAt = this.now();
     void this.tick();
     this.timer = setInterval(() => { void this.tick(); }, METRICS_INTERVAL_MS);
     this.timer.unref();
@@ -76,6 +79,11 @@ export class Monitoring {
     this.previous.delete(`${house}/${pet}`);
     for (const key of this.homes.keys()) if ((JSON.parse(key) as unknown[])[0] === homeVolume(house, pet)) this.homes.delete(key);
     this.store.forget(house, pet);
+  }
+  /** When the next regular sample is due (epoch ms). Read only: it makes none. */
+  nextSampleAt(): number {
+    const now = this.now(), from = this.startedAt ?? now;
+    return from + Math.max(1, Math.ceil((now - from) / METRICS_INTERVAL_MS)) * METRICS_INTERVAL_MS;
   }
   /** Resolves once no tick and no home walk is running. */
   async idle(): Promise<void> {

@@ -391,8 +391,9 @@ test("a Docker disk is created once, outlives the VM, and goes only when asked; 
   await env.runtime.runContainer({ name: "pet", image: "image", mounts: [disk] });
   expect(env.calls.filter(({ command }) => command[1] === "volume" && command[2] === "create")).toHaveLength(1);
   expect([...env.volumes]).toEqual(["household.work.sibling.docker"]);
-  await env.runtime.removeDisk("household.work.sibling.docker");
-  await env.runtime.removeDisk("household.work.sibling.docker");
+  // Removed, then gone already: each said as it is.
+  expect(await env.runtime.removeDisk("household.work.sibling.docker")).toBe("removed");
+  expect(await env.runtime.removeDisk("household.work.sibling.docker")).toBe("absent");
   expect(env.volumes.size).toBe(0);
   expect(env.calls.filter(({ command }) => command[1] === "volume" && command[2] === "remove")).toHaveLength(1);
   await expect(env.runtime.runContainer({ name: "other", image: "image", mounts: [{ ...disk, source: "../escape" }] })).rejects.toThrow("invalid microsandbox disk");

@@ -21,7 +21,7 @@ import { googleConnectorRoutes } from "./google-connector-routes";
 import type { Poller } from "../infra/inbox-pollers";
 import { HouseInboxes } from "./house-inboxes";
 import type { LiveNotice } from "./chat";
-import { askRedactedDialog, redactAgentEvent } from "./scout-redaction";
+import { askRedactedDialog, logSafeAgentEvent } from "./scout-redaction";
 import { ScoutSecretRequests } from "./scout-secrets";
 import { workspaceBudget } from "../core/resources";
 import { Scouts, scoutTools } from "./scouts";
@@ -48,7 +48,7 @@ import { HouseMessages, houseMessageTools } from "./house-messages";
 import { SIDEWORKER_STATE_KEY, sideworkerTaskRef, Sideworkers, sideworkerTools } from "./sideworkers";
 import { ownLegacyHomes, type HomeName } from "./legacy-homes";
 import { makeWorktree } from "./sideworker-workspace";
-import { Monitoring } from "./monitoring";
+import { METRICS_INTERVAL_MS, Monitoring } from "./monitoring";
 import { MetricsStore } from "../infra/metrics-store";
 import { PetInstructions } from "../infra/pet-instructions";
 import { PetInboxFiles } from "../infra/pet-inbox";
@@ -572,6 +572,8 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   const memory = deps.memory ? new PetMemory(deps.memory, (house, pet) => placed.some(item => item.house === house && item.pet === pet), memoryOwner) : undefined;
   const inboxes = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
+  // The sign-ins' live tokens the gateway puts in (`SubscriptionKeys.tokens`), once the keepers exist below.
+  let liveSubscriptionTokens: () => string[] = () => [];
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
   const delivery = new Delivery(
     events,
@@ -597,7 +599,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const scout = placed.find(p => p.house === house && p.pet === pet)?.scout;
       return scout ? scoutInbox(scout) : undefined; // home-paths: a scout run's own storage, no bot's home
     }, botError, (house, pet) => homeAccess.capture(house, pet)),
-    (house, pet, event) => redactAgentEvent(event, text => scouts.redact(house, pet, text)),
+    (house, pet, event) => logSafeAgentEvent(event, text => scouts.redact(house, pet, text), () => [...appliedHousehold ? householdSecrets(appliedHousehold) : [], ...scouts.secretValues(house, pet), ...liveSubscriptionTokens()]),
     (house, pet) => {
       const worker = sideworkers.worker(house, pet);
       // Checked again right before each submission: nothing goes to an agent being deleted.
@@ -742,6 +744,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const signinKeeper: Keeper = (options) => startClaudeRefresh(options, { store: signinStore, state: signinState, launch: () => launchSigninVm("renew") });
   const keepers = new Map([...(signinAgent ? [[signinAgent.name, signinKeeper] as const] : []), ...hostKeepers(paths.configFile, hostLoginRefresher())]);
   const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers);
+  liveSubscriptionTokens = () => subscriptionKeys.tokens();
   const claudeSignins = new ClaudeSignins({
     store: signinStore,
     state: signinState,
@@ -994,7 +997,7 @@ export async function startDaemon(deps: DaemonDeps) {
     current: async name => (await config.load()).houses.find(house => house.name === name),
     volumes: () => (appliedHousehold?.houses ?? []).flatMap(house => (house.volumes ?? []).map(volume => ({ ...volume, house: house.name }))),
     protectedDirs: () => protectedFolders(paths),
-    msbShareCheck: (share) => pets.msbIsolation([share]),
+    msbShareCheck: (share) => pets.msbShareCheck(share),
     write: async (house, name, volume, expected, verify) => {
       if (volume) await config.putVolume(house, name, { path: volume.path, access: volume.access, bots: volume.bots, note: volume.note }, { create: expected === null, expected, ...(verify ? { verify } : {}) });
       else await config.removeVolume(house, name, expected ?? undefined);
@@ -1346,7 +1349,7 @@ export async function startDaemon(deps: DaemonDeps) {
       carriedOut.push(intent);
       const filesText = !files ? " (its home volume stays)" : files.files === "archived" ? `; its home and memory archived in ${files.archive}, its memory, scheduled tasks and queue cleared` : "; its home deleted, its memory, scheduled tasks and queue cleared";
       if (teardown.vm === "deleted" && teardown.disk === "deleted") events.info(`removed ${petContainer(intent.house, intent.pet)} and its Docker disk, as asked${filesText}`);
-      else if (!teardown.diskKept) events.info(`${what}: its VM ${teardown.vm === "deleted" ? "was deleted" : "was gone already"}; its Docker disk ${teardown.disk === "deleted" ? "deleted" : "kept: not proven its"}${files ? filesText : ""}`);
+      else if (!teardown.diskKept) events.info(`${what}: its VM ${teardown.vm === "deleted" ? "was deleted" : "was gone already"}; its Docker disk ${teardown.disk === "deleted" ? "deleted" : teardown.disk === "absent" ? "was gone already" : "kept: not proven its"}${files ? filesText : ""}`);
       else if (files) events.info(`${what}${filesText}`);
     };
     /** A bot's deletion that takes its files, its VM confirmed gone: exactly the incarnation it was bound to is retired. */
@@ -1707,7 +1710,7 @@ export async function startDaemon(deps: DaemonDeps) {
         onboarding,
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
-        msbShareCheck: (share) => pets.msbIsolation([share]),
+        msbShareCheck: (share) => pets.msbShareCheck(share),
         resourceAllocations: house => [...sideworkers.allocations(house), ...scouts.allocations(house), ...pets.resourceAllocations(house)],
         connectorRoutes: async request => await googleRoutes(request) ?? await slackRoutes(request) ?? await microsoftRoutes(request) ?? await mailRoutes(request) ?? await whatsappRoutes(request),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
@@ -1824,7 +1827,7 @@ export async function startDaemon(deps: DaemonDeps) {
         // A scout's home is in its run's storage, not among the pets' homes.
         const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
         return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
-      }, (caller)=>homeAccess.bound(caller.house,caller.pet,caller.incarnation)), diskStatusTool({ last: (house, pet) => monitoring?.last(house, pet), now: Date.now, boot: (house, pet) => pets.bootOf(house, pet), placed: async (house, pet) => {
+      }, (caller)=>homeAccess.bound(caller.house,caller.pet,caller.incarnation)), diskStatusTool({ last: (house, pet) => monitoring?.last(house, pet), now: Date.now, boot: (house, pet) => pets.bootOf(house, pet), nextSampleAt: () => monitoring?.nextSampleAt() ?? Date.now() + METRICS_INTERVAL_MS, placed: async (house, pet) => {
         // Who is placed under the name now, in which VM; a sideworker works in its parent's home, mounted where Household placed it.
         const agent = placed.find(p => p.house === house && p.pet === pet);
         if (!agent) return undefined;

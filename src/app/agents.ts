@@ -4,7 +4,7 @@ import { houseFeatures } from "../core/house-features";
 import { systemPrompt, type PromptRole } from "../core/prompts";
 import { join } from "node:path";
 import { codexAppServer } from "../agent-adapters/codex-app-server";
-import { CodexRefresher, startCodexRefresh } from "../agent-adapters/codex-app-server/host-auth";
+import { CodexRefresher, startCodexRefresh, type RefreshFailures, type RefreshReservations } from "../agent-adapters/codex-app-server/host-auth";
 import { claudeCodeTmux } from "../agent-adapters/claude-code-tmux";
 import { DEFAULT_HARNESS, placedKeyUse, subscriptionMarker, type AgentAdapter, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import { dedicatedAuthRoot } from "./codex-auth-backup";
@@ -193,7 +193,13 @@ export const isMarkerOf = (agents: Agents, agent: AgentAdapter | undefined, key:
   agent !== undefined && subscriptionOf(agents, key)?.agent === agent;
 
 /** What renews a harness's login files that Household keeps on the host. */
-export interface LoginRefresher { refresh(home: string): Promise<void> }
+export interface LoginRefresher {
+  refresh(home: string): Promise<void>;
+  /** Its stores' failed refreshes in a row, shared by every keeper on it (`CodexRefresher.failures`). */
+  readonly failures?: RefreshFailures;
+  /** Its stores' renewals under way, shared too (`CodexRefresher.reservations`). */
+  readonly reservations?: RefreshReservations;
+}
 
 /**
  * The process's refresher of those files: build one and pass it to everything that refreshes them, so two refreshes
@@ -208,7 +214,7 @@ export const hostLoginRefresher = (): LoginRefresher => new CodexRefresher();
 export function hostKeepers(configFile: string, refresher: LoginRefresher): ReadonlyMap<string, Keeper> {
   const keeper: Keeper = (options) => startCodexRefresh(
     { ...options, keys: options.keys.map((key) => ({ ...key, home: join(dedicatedAuthRoot(configFile), key.name) })) },
-    { refresh: (home) => refresher.refresh(home) },
+    { refresh: (home) => refresher.refresh(home), ...(refresher.failures ? { failures: refresher.failures } : {}), ...(refresher.reservations ? { reservations: refresher.reservations } : {}) },
   );
   return new Map([[codexAppServer.name, keeper]]);
 }

@@ -8,7 +8,7 @@ import { PetTokenRegistry } from "../infra/pet-token-registry";
 import type { Paths } from "../infra/paths";
 import { probeControl } from "../infra/control-socket";
 import { MicrosandboxStorageWatch, removeStalePins, resolveMsbExecutable, type BorrowedPin, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
-import { effectiveMsbFiles, msbIsolation, physicalPath, reachOf, type MsbFile, type MsbReach } from "../infra/microsandbox-isolation";
+import { effectiveMsbFiles, msbIsolation, msbShareRefusal, physicalPath, reachOf, type MsbFile, type MsbReach } from "../infra/microsandbox-isolation";
 import { ConfigStore } from "../infra/config-store";
 import { scoutRunsRoot } from "../infra/scout-storage";
 import type { Volume } from "../core/volumes";
@@ -149,6 +149,8 @@ export class MsbIsolationGuard {
   beforeLaunch(): string | undefined { return this.check(); }
   /** Why these folders alone would reach msb's files (a share whose bots are withheld for it); none when they would not. */
   overlap(folders: readonly string[]): string | undefined { return msbIsolation(this.files(), folders); }
+  /** Why `folder` cannot be shared, said of that share (`msbShareRefusal`); none when it alone keeps msb from the bots. */
+  shareRefusal(folder: string): string | undefined { return msbShareRefusal(this.files(), folder); }
   /** The folders bots can reach now, with identities, and the verdict: what a daemon tells the commands borrowing its pin. */
   reach(): MsbReach { return reachOf(this.reachable().roots, this.check()); }
 }
@@ -159,11 +161,14 @@ export class MsbIsolationGuard {
  * the isolation guard before every launch (the folders mounted in every VM counted until the pet plane tracks its
  * own); or, given a running daemon's `pinned`, on the daemon's own snapshot, msb and view of what bots reach.
  * `msb`: where msb's config is read from (this process's environment and the platform's files unless a test says).
+ * `outside`: for a command that starts no VM and must not write in the state dir before it has checked everything (an
+ * import into it): its pin goes in that folder (the caller's to remove), and no gateway ports are chosen.
  */
-export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: Record<string, string | undefined>; options?: MicrosandboxPathOptions } = {}) {
+export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: Record<string, string | undefined>; options?: MicrosandboxPathOptions } = {}, outside?: { pinDir: string }) {
   const env = msb.env ?? process.env, options = msb.options ?? {};
-  const ports = gatewayPorts(paths.stateDir);
-  const storage = new MicrosandboxStorageWatch(pinned ? { env, options, pinned } : { env, options, pinDir: paths.stateDir });
+  // A VM such a command started could reach no gateway: none is ever started with these.
+  const ports = outside ? { proxy: 1, relay: 1 } : gatewayPorts(paths.stateDir);
+  const storage = new MicrosandboxStorageWatch(pinned ? { env, options, pinned } : { env, options, pinDir: outside?.pinDir ?? paths.stateDir });
   let reachable: string[] | Error;
   try { reachable = botWritableHostPathsSync(paths); } catch (error) { reachable = error as Error; }
   const executable = pinned?.executable ?? (reachable instanceof Error ? undefined : resolveMsbExecutable(env, reachable));

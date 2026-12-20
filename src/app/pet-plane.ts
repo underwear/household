@@ -215,7 +215,7 @@ interface ImageEntry { promise: Promise<{ ref: string; id: string }>; fetching: 
 type ExecutionRuntime = PetRuntime & Pick<ContainerRuntime, "prepareImage">;
 
 /** What the runtime answers from the host's own files, without its CLI: allowed whatever its storage did. */
-const HOST_ONLY = new Set(["spawnStream", "mountedShares", "msbReach", "msbOverlap", "msbIsolation", "trackShares", "executable", "msbEnv", "storageIdentities", "storageMoved", "storageAtStart", "vmFolderId", "runtimeBootId", "diskUse", "homeMountTag", "homeUse", "homeFree", "hostFree", "cancel", "configureEnvironmentSetup", "environmentSetupResult"]);
+const HOST_ONLY = new Set(["spawnStream", "mountedShares", "msbReach", "msbOverlap", "msbShareRefusal", "msbIsolation", "trackShares", "executable", "msbEnv", "storageIdentities", "storageMoved", "storageAtStart", "vmFolderId", "runtimeBootId", "diskUse", "homeMountTag", "homeUse", "homeFree", "hostFree", "cancel", "configureEnvironmentSetup", "environmentSetupResult"]);
 /**
  * The runtime behind a total fence: while its storage has moved since the start (`storageMoved`), every call that would
  * run its CLI (listing, inspecting, exec, any change) is refused before it reaches the runtime, with why.
@@ -271,7 +271,10 @@ export interface VmDeletion { house: string; pet: string; vm?: string; phase: "a
  * removed, or kept, with `diskKept` its name when it was one this run could not prove its own), or skipped, and why
  * (nothing was touched).
  */
-export type VmDeletionResult = { done: true; vm: "deleted" | "absent"; disk: "deleted" | "kept"; diskKept?: string } | { skipped: string };
+/** What a disk's removal found: there and removed (a runtime that does not say: taken as removed), or gone already. */
+const diskOutcome = (removal: "removed" | "absent" | undefined): "deleted" | "absent" => (removal === "absent" ? "absent" : "deleted");
+/** `disk`: "absent" when it was gone already (none listed), "deleted" when this deletion removed it. */
+export type VmDeletionResult = { done: true; vm: "deleted" | "absent"; disk: "deleted" | "absent" | "kept"; diskKept?: string } | { skipped: string };
 
 /**
  * One isolated VM per pet, labelled with house, pet and the hashes of its identity and launch configuration; what a
@@ -448,8 +451,8 @@ export class PetPlane {
       // the bot touched (no identity retired, no file removed), until that VM is gone.
       const there = await this.progress.run("checking the VM to delete", () => this.runtime.container(name), subject);
       if (there) return { skipped: ownerOf(there) === this.owner ? "a VM is under its name again: nothing of it is deleted while one is there; delete that VM first (house kept)" : "a VM of another Household has its name: nothing of it is deleted while one is there" };
-      await this.progress.run("removing deleted VM disk", async () => this.runtime.removeDisk?.(petScopedDisk(house, pet, this.owner)), subject);
-      return { done: true, vm: "absent", disk: "deleted" };
+      const gone = await this.progress.run("removing deleted VM disk", async () => this.runtime.removeDisk?.(petScopedDisk(house, pet, this.owner)), subject);
+      return { done: true, vm: "absent", disk: diskOutcome(gone) };
     }
     /** Whether `live` is the VM asked; else why it is skipped. */
     const check = (live: ContainerInfo | undefined): string | undefined => {
@@ -465,8 +468,8 @@ export class PetPlane {
       // Gone by other means (outside Household). A disk named for this instance is its own, and with no VM under the name
       // none uses it: it goes. One of a legacy name is not proven its: it stays.
       const scoped = petScopedDisk(house, pet, this.owner);
-      await this.progress.run("removing deleted VM disk", async () => this.runtime.removeDisk?.(scoped), subject);
-      return { done: true, vm: "absent", disk: "deleted" };
+      const gone = await this.progress.run("removing deleted VM disk", async () => this.runtime.removeDisk?.(scoped), subject);
+      return { done: true, vm: "absent", disk: diskOutcome(gone) };
     }
     // Removed now, by this run, and seen gone: the only proof that the disk it mounted was its own, for a legacy name.
     let removedNow = false;
@@ -507,8 +510,8 @@ export class PetPlane {
     // A disk named for this instance is its own; one of a legacy name only when this run removed the VM mounting it,
     // that exact VM, and saw it gone: after a crash, a failure or an unproven removal, nothing proves whose it is.
     if (!removedNow && disk !== petScopedDisk(house, pet, this.owner)) return { done: true, vm: vmOutcome, disk: "kept", diskKept: disk };
-    await this.progress.run("removing deleted VM disk", async () => this.runtime.removeDisk?.(disk!), subject);
-    return { done: true, vm: vmOutcome, disk: "deleted" };
+    const gone = await this.progress.run("removing deleted VM disk", async () => this.runtime.removeDisk?.(disk!), subject);
+    return { done: true, vm: vmOutcome, disk: diskOutcome(gone) };
   }
 
   /**
@@ -954,6 +957,11 @@ export class PetPlane {
   msbEnv(): Readonly<Record<string, string>> { return this.runtime.msbEnv?.() ?? {}; }
   /** Why msb is not kept from the bots, `extra` folders (one about to be shared) counted too; none when it is. */
   msbIsolation(extra: readonly string[] = []): string | undefined { return this.runtime.msbIsolation?.(extra); }
+  /**
+   * Why `share` cannot be shared: one that would put msb's own files in bots' reach is said of that share
+   * (`msbShareRefusal`); otherwise whatever keeps msb from being held away from the bots now, it counted.
+   */
+  msbShareCheck(share: string): string | undefined { return this.runtime.msbShareRefusal?.(share) ?? this.msbIsolation([share]); }
   /** One msb process for a stream (a preview's), through every check a launch passes (the runtime's own). */
   msbStream(args: string[]) {
     if (!this.runtime.spawnStream) throw new HouseholdError(NO_MSB);

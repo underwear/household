@@ -39,8 +39,11 @@ export type AgentEvent =
    * command, a path, a URL).
    */
   | { kind: "tool-started"; tool: string; summary: string; action?: ToolAction; internal?: true; turn?: string; call?: string; agent?: string; input?: string }
-  /** `ms`: how long the call took, when the agent says; `failed`: it ended in an error. */
-  | { kind: "tool-finished"; tool: string; turn?: string; call?: string; agent?: string; ms?: number; failed?: boolean }
+  /**
+   * `ms`: how long the call took, when the agent says; `failed`: it ended in an error. `household`: a call of
+   * Household's own tools, whose refusals are answers written for the bot and whose real failures Household logs itself.
+   */
+  | { kind: "tool-finished"; tool: string; turn?: string; call?: string; agent?: string; ms?: number; failed?: boolean; household?: true }
   /** A native automatic review decision, correlated only by its exact target call id when available. */
   | { kind: "tool-review"; review: string; call?: string; turn?: string; agent?: string; status: "inProgress" | "approved" | "denied" | "timedOut" | "aborted"; scope?: string }
   | ({ kind: "dialog-opened"; dialog: DialogKind; summary: string } & DialogIdentity)

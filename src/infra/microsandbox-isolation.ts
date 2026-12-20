@@ -144,6 +144,20 @@ export function msbIsolation(files: readonly MsbFile[], reachable: readonly stri
 }
 
 
+/**
+ * Why `folder` cannot be shared with bots, in the owner's words, when sharing it would put one of msb's own files
+ * (`files`) in their reach; none when it would not. Said of the share asked for, not of what runs now: nothing changes.
+ */
+export function msbShareRefusal(files: readonly MsbFile[], folder: string): string | undefined {
+  const shared = physicalPath(folder);
+  for (const entry of msbIsolationEntries(files)) {
+    const place = placeOfEntry(entry);
+    if (within(place, shared)) return `it holds ${entry.what} (${entry.path}), which runs your bots' VMs, and a bot that could write there could get out of its VM. Share a folder that does not hold it`;
+    if (!entry.entryOnly && within(shared, place)) return `it is inside ${entry.what} (${entry.path}), which runs your bots' VMs, and a bot that could write there could get out of its VM. Share a folder outside it`;
+  }
+  return undefined;
+}
+
 export { managedConfigFile };
 
 /** The folders bots can reach as an isolation check saw them (each with its identity, when there), and its verdict. */

@@ -20,6 +20,8 @@ export type Keeper = (options: KeeperOptions) => Promise<{ stop(): void }>;
 /** A reload stages credentials before publishing policy; failed reloads keep the previous watcher. */
 export class SubscriptionKeys {
   private current?: { stop(): void };
+  /** The tokens the committed keepers publish now, by key: kept current as they republish. */
+  private live = new Map<string, string>();
 
   constructor(
     private readonly directory: string,
@@ -57,6 +59,7 @@ export class SubscriptionKeys {
         commit: () => {
           this.current?.stop();
           this.current = next;
+          this.live = tokens;
           active = true;
           if (managed.length) publish(); // includes any refresh completed while policy was being applied
         },
@@ -69,4 +72,7 @@ export class SubscriptionKeys {
   }
 
   stop(): void { this.current?.stop(); }
+
+  /** The live tokens of the sign-ins bots run on, as the gateway puts them in: what a log must never quote. */
+  tokens(): string[] { return [...this.live.values()]; }
 }

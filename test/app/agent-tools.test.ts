@@ -63,11 +63,12 @@ test("each kind of caller gets exactly its tools, descriptors and all; an unplac
       expect((await f.mcp(FIXTURE.worker, { method: "tools/call", params: { name, arguments: {} } })).error?.code).toBe(unknownTool);
     }
     for (const name of ["history", "disk_status"]) expect((await f.mcp(scout, { method: "tools/call", params: { name, arguments: {} } })).error?.code).toBe(unknownTool);
-    // Right after the start nothing is measured yet: the bot and the sideworker are told so, as a tool error.
+    // Right after the start: the bot and the sideworker get figures, or are told when to ask again; never a tool error,
+    // which the harness logs as a failure.
     for (const pet of [FIXTURE.bot, FIXTURE.worker]) {
       const answer = (await f.mcp(pet, { method: "tools/call", params: { name: "disk_status", arguments: {} } })).result as { isError?: boolean; content: { text: string }[] };
-      expect(answer.isError).toBe(true);
-      expect(answer.content[0]!.text).toStartWith("No storage figures for you yet");
+      expect([pet, answer.isError ?? false]).toEqual([pet, false]);
+      expect(answer.content[0]!.text).toMatch(/^(Your |No storage figures for you yet: Household measures every 60 s; try again in about \d+ s\.$)/);
     }
     for (const [pet, house] of [callers.unplaced, callers.utility]) {
       for (const name of ["reply", "history", "memory_get", "cron_list"]) {

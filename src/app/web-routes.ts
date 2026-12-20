@@ -440,10 +440,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    * What becomes of the files of the bots a removal deletes, as the owner chose (`?files=keep|delete`): never assumed,
    * as either way their memory, scheduled tasks and queue go.
    */
-  const filesChoice = (request: Request): FilesChoice => {
+  const filesChoice = (request: Request, whose: "bot" | "workspace"): FilesChoice => {
     const files = new URL(request.url).searchParams.get("files");
     if (files === "keep" || files === "delete") return files;
-    throw new HouseholdError("say what becomes of the bot's files: files=keep (its home folder archived, with its memory) or files=delete");
+    throw new HouseholdError(whose === "bot"
+      ? "say what becomes of the bot's files: files=keep (its home folder archived, with its memory) or files=delete"
+      : "say what becomes of its bots' files: files=keep (each one's home folder archived, with its memory) or files=delete");
   };
   /**
    * A bot's home while a deletion of its name is still to be carried out is the deleted bot's, about to be archived or
@@ -825,7 +827,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return view ? json(view) : failure(404, `unknown house '${name}'`);
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)$/, async ({ request, params: [name] }) => {
-      const files = filesChoice(request);
+      const files = filesChoice(request, "workspace");
       return removed(() => removeWorkspace({ config, ...deps.removal }, name!, files), name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`);
     }],
     // The VMs of this Household kept, stopped, since their bots left the config by hand, and what is left of those being
@@ -1138,7 +1140,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["PATCH", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) =>
       written(await config.updatePet(name!, pet!, await bodyOf(request, petBody)), name!, `changed pet ${pet}`)],
     ["DELETE", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) => {
-      const files = filesChoice(request);
+      const files = filesChoice(request, "bot");
       return removed(() => removeBot({ config, ...deps.removal }, name!, pet!, files), name!, `no longer has pet ${pet} (its files ${files === "keep" ? "archived" : "deleted"})`);
     }],
   ];

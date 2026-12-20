@@ -726,3 +726,24 @@ test("the would-replace message names this Household's own secret only when the 
   expect(await fails(importHousehold(here.deps, file))).toContain("the config, the database, TLS and this Household's own secret are moved aside");
   expect(await fails(importHousehold(here.deps, keyless))).toContain("the config, the database and TLS are moved aside");
 });
+
+test("`house import` that refuses an archive writes nothing where it would restore: no state folder, no gateway ports, no microsandbox pin", async () => {
+  const { installKey, installKeyFile } = await import("../../src/infra/secrets");
+  const source = await exported();
+  installKey(installKeyFile(source.paths.stateDir));
+  const file = join(tempDir(), "with-key.tar.gz");
+  await exportHousehold(source.deps, file);
+  const truncated = await altered(file, (dir) => writeFileSync(join(dir, "install.key"), "short"));
+  const scratch = tempDir();
+  const target = { HOUSEHOLD_CONFIG_DIR: join(scratch, "config"), HOUSEHOLD_STATE_DIR: join(scratch, "state") };
+  const msbHome = tempDir();
+  const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
+  const proc = Bun.spawn([process.execPath, cli, "import", truncated], {
+    env: { ...process.env, ...target, MSB_HOME: msbHome, MSB_CONFIG_PATH: "" }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  });
+  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  expect([code, err]).toEqual([1, expect.stringContaining("install.key is not a key (too short): nothing was restored")]);
+  expect(out).not.toContain("restored before");
+  expect(readdirSync(scratch)).toEqual([]);
+  expect(readdirSync(msbHome)).toEqual([]);
+});

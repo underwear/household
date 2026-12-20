@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import type { ApiAnswer, ApiCall } from "../app/daemon";
 import { formatLogLine, formatLogTime, LOG_KINDS, readLog, type LogFilter, type LogKind, type LogPage } from "../app/household-log";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogView } from "../app/pet-logs";
-import type { HouseView } from "../app/web-views";
+import type { HouseView, KeyView, SecretView } from "../app/web-views";
 import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
 import type { WriteView } from "../app/web-views";
 import type { CronJob, CronRun } from "../core/cron";
+import { credentialDates } from "../core/credentials";
 import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../core/memory";
 import { storageRows, type MetricSample } from "../core/metrics";
@@ -128,6 +129,30 @@ export function removalLines(done: string, house: string, answer: Pick<WriteView
   if (answer.applying) return [done, "its VM and Docker disk are being deleted (`house kept` says how it goes)"];
   if (answer.deleting?.length) return [done, `${answer.deleting.join(", ")}: VM not deleted yet; each reload tries again (\`house kept\` says how it goes)`];
   return [done];
+}
+
+/** A date as the CLI writes it: the day, in this machine's time zone (2026-12-03). */
+const cliDay = (at: number) => new Date(at).toLocaleDateString("en-CA");
+
+/**
+ * When each key and secret was added and last replaced, in words, from the API the admin reads (only the running
+ * Household notes them): by `key:<name>` and `secret:<workspace>/<name>`. Empty when it is not running.
+ */
+export async function credentialDatesFor(paths: Paths, houses: readonly string[]): Promise<Map<string, string>> {
+  const dates = new Map<string, string>();
+  // The dates are beside the listing, which reads the config itself: one the running Household cannot give is left out.
+  // A Household that stops while it answers too.
+  const view = async <T>(path: string): Promise<T | undefined> => {
+    const answer = await callControl<ApiAnswer>(paths.socket, "/api", { method: "GET", path } satisfies ApiCall).catch(() => undefined);
+    return answer && answer.status < 400 ? (answer.body as T) : undefined;
+  };
+  const keys = await view<KeyView[]>("/api/keys");
+  if (!keys) return dates;
+  for (const key of keys) dates.set(`key:${key.name}`, credentialDates(key.createdAt, key.updatedAt, cliDay));
+  for (const house of houses) {
+    for (const secret of (await view<SecretView[]>(`${housePath(house)}/secrets`)) ?? []) dates.set(`secret:${house}/${secret.name}`, credentialDates(secret.createdAt, secret.updatedAt, cliDay));
+  }
+  return dates;
 }
 
 /** Calls the daemon's web API; its error message when it answers with one. */
