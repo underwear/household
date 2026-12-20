@@ -5,28 +5,36 @@ import { codeLanguage, isBlock, linkAllowed, mergedText as merged, type ChatNode
  * tree, for clients that never take markup. A hand-written allowlist: `b`/`strong`, `i`/`em`, `u`/`ins`,
  * `s`/`strike`/`del`, `code`, `pre` (a `code class="language-…"` inside names its language), `blockquote`,
  * `a href`, `br`; a spoiler (`span class="tg-spoiler"`, `tg-spoiler`) is its text. Any other tag, a closing tag that
- * closes nothing open, and a tag left open are text as written. Entities are decoded once (`&amp;lt;` is `&lt;`);
- * one that is not an entity (`&&`, `&nosuch;`) is text. A link keeps its address only when `linkAllowed` (with the
- * admin's relative paths); otherwise it is its text.
+ * closes nothing open, and a tag left open (also one an outer closing tag passes over) are text as written. Entities
+ * are decoded once (`&amp;lt;` is `&lt;`); one that is not an entity (`&&`, `&nosuch;`) is text. A link keeps its
+ * address only when `linkAllowed`, its first `href` counting; otherwise it is its text.
+ *
+ * Bounded: past `MAX_RICH` characters the whole text is one text node as written; past `MAX_OPEN` open elements a
+ * further tag is text; a tag never spans a `<`, so each character is read a bounded number of times.
  */
 export function richNodes(html: string): ChatNode[] {
+  if (html.length > MAX_RICH) return html ? [{ t: "text", v: html }] : [];
   const root: Open = { tag: "", nodes: [], source: "" };
   const stack: Open[] = [root];
   const top = () => stack[stack.length - 1]!;
   let at = 0;
-  for (const match of html.matchAll(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g)) {
+  for (const match of html.matchAll(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^<>"']|"[^<"]*"|'[^<']*')*)>/g)) {
     text(top(), html.slice(at, match.index));
     at = match.index + match[0].length;
     const [source, closing, name, rest] = [match[0], match[1], match[2]!.toLowerCase(), match[3]!];
     if (closing) {
-      // Closing an element closes what is still open inside it; inside code, only the code itself (and a `pre`'s `code`).
+      // Closing an element: what is still open inside it was never closed, so it is text as written (a `pre`'s own
+      // `code` excepted). Inside code, only the code itself closes.
       const index = stack.findLastIndex((open) => open.tag === name);
       const closes = index > 0 && !rest.trim() && (!inCode(stack, stack.length) || stack.slice(index + 1).every((open) => open.inPre));
-      if (closes) while (stack.length > index) close(stack);
-      else text(top(), source);
+      if (closes) {
+        while (stack.length > index + 1) if (top().inPre) close(stack); else unclosed(stack);
+        close(stack);
+      } else text(top(), source);
       continue;
     }
     const attrs = attributes(rest);
+    if (stack.length > MAX_OPEN) { text(top(), source); continue; }
     if (inCode(stack, stack.length)) {
       // Inside code, only a `pre`'s `code` is markup; anything else is code text as written.
       if (name === "code" && top().tag === "pre" && attrs) {
@@ -82,6 +90,8 @@ export function decodeEntities(text: string): string {
   });
 }
 
+/** The longest Household HTML read as markup, and the most elements open at once. */
+const MAX_RICH = 64 * 1024, MAX_OPEN = 32;
 const NAMED: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'", nbsp: " " };
 const INLINE: ReadonlySet<string> = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code"]);
 const MARKS: Record<string, "b" | "i" | "u" | "s"> = { b: "b", strong: "b", i: "i", em: "i", u: "u", ins: "u", s: "s", strike: "s", del: "s" };
@@ -96,7 +106,8 @@ const inCode = (stack: Open[], index: number) => stack.slice(1, index).some((ope
 function attributes(rest: string): Record<string, string> | undefined {
   const found: Record<string, string> = {};
   const unparsed = rest.replace(/\s+([a-zA-Z-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/g, (_whole, name: string, double?: string, single?: string) => {
-    found[name.toLowerCase()] = decodeEntities(double ?? single ?? "");
+    // The first of a repeated attribute counts, as in a browser.
+    if (!Object.hasOwn(found, name.toLowerCase())) found[name.toLowerCase()] = decodeEntities(double ?? single ?? "");
     return "";
   });
   return unparsed.trim() === "" || unparsed.trim() === "/" ? found : undefined;
@@ -114,13 +125,14 @@ function close(stack: Open[]) {
   else if (open.tag === "code" && open.inPre) parent.nodes.push(...children);
   else if (open.tag === "code") parent.nodes.push({ t: "code", v: flat() });
   else if (open.tag === "blockquote") parent.nodes.push({ t: "quote", c: children });
-  else if (open.tag === "a" && open.href !== undefined && linkAllowed(open.href, true)) parent.nodes.push({ t: "a", url: open.href, c: children });
+  else if (open.tag === "a" && open.href !== undefined && linkAllowed(open.href)) parent.nodes.push({ t: "a", url: open.href, c: children });
   else if (Object.hasOwn(MARKS, open.tag)) parent.nodes.push({ t: MARKS[open.tag]!, c: children });
   else parent.nodes.push(...children); // a spoiler, a link that may not open
 }
 
-/** The top element never closed: its tag is text as written, its content stays. */
+/** The top element never closed: its tag is text as written (decoded like any text), its content stays. */
 function unclosed(stack: Open[]) {
   const open = stack.pop()!, parent = stack[stack.length - 1]!;
-  parent.nodes.push({ t: "text", v: open.source }, ...open.nodes);
+  text(parent, open.source);
+  parent.nodes.push(...open.nodes);
 }
