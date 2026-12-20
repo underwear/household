@@ -3,6 +3,7 @@ import { chmodSync, linkSync, mkdirSync, readFileSync, statSync, symlinkSync, wr
 import { join } from "node:path";
 import { HouseSkills, PetSkills } from "../../src/infra/house-skills";
 import { tempDir } from "../helpers";
+import type { HomeVolume } from "../../src/core/names";
 
 test("house files share one source; stale saves/deletes and concurrent web saves cannot overwrite", async () => {
   const store = new HouseSkills(tempDir());
@@ -59,11 +60,11 @@ test("hidden supporting files remain editable within an ordinary skill", async (
 
 test("workspace skill CRUD edits the mounted home, independently of shared and other pet skills", async () => {
   const homes = tempDir(), store = new PetSkills(homes);
-  const pet = store.at("work", "owl", "work/.claude/skills");
+  const pet = store.at("household.work.owl.home" as HomeVolume, "work/.claude/skills");
   const file = await pet.write("review/SKILL.md", "# Local review", null);
   expect(readFileSync(join(homes, "household.work.owl.home/work/.claude/skills/review/SKILL.md"), "utf8")).toBe("# Local review");
   expect((await pet.list()).map(e => e.path)).toEqual(["review", "review/SKILL.md"]);
-  expect(await store.at("work", "cat", "work/.agents/skills").list()).toEqual([]);
+  expect(await store.at("household.work.cat.home" as HomeVolume, "work/.agents/skills").list()).toEqual([]);
   const changed = await pet.write(file.path, "# Changed", file.revision);
   await expect(pet.write(file.path, "# Stale", file.revision)).rejects.toThrow("changed");
   await pet.delete(file.path, changed.revision);
@@ -74,6 +75,6 @@ test("workspace skill roots cannot traverse guest symlinks to host files", async
   const homes = tempDir(), outside = tempDir(), store = new PetSkills(homes);
   mkdirSync(join(homes, "household.work.owl.home"));
   symlinkSync(outside, join(homes, "household.work.owl.home/work"));
-  await expect(store.at("work", "owl", "work/.agents/skills").write("review/SKILL.md", "unsafe", null)).rejects.toThrow("Unsafe");
-  expect(() => store.at("work", "owl", "../outside")).toThrow("Invalid");
+  await expect(store.at("household.work.owl.home" as HomeVolume, "work/.agents/skills").write("review/SKILL.md", "unsafe", null)).rejects.toThrow("Unsafe");
+  expect(() => store.at("household.work.owl.home" as HomeVolume, "../outside")).toThrow("Invalid");
 });

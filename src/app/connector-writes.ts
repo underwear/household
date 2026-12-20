@@ -16,7 +16,10 @@ export interface ConnectorWriteView {
   params: unknown; state: "pending" | "executing" | "succeeded" | "denied" | "cancelled" | "unknown";
   expiresAt: string; detail?: string;
 }
-interface Write extends ConnectorWriteView { house: string; pet: string; key: string; fingerprint: string; result?: unknown }
+/** `incarnation`: the asking bot's (`IncarnationStore`); none on records from before incarnations, until its bot is deleted. */
+interface Write extends ConnectorWriteView { house: string; pet: string; key: string; fingerprint: string; result?: unknown; incarnation?: string }
+/** What a deleted bot's records from before incarnations are stamped with: no live incarnation is ever this. */
+const RETIRED = "retired";
 export interface ConnectorWriteApproval {
   ask(caller: PetIdentity, write: ConnectorWriteView, signal: AbortSignal): Promise<"approved" | "denied" | undefined>;
 }
@@ -47,7 +50,11 @@ export class ConnectorWrites {
   private jobs = new Map<string, Promise<unknown>>();
   private active = new Map<string, AbortController>();
   private stopped = false;
-  constructor(private store: KeyValueStore, private approval?: ConnectorWriteApproval, private now = Date.now, private lifetimeMs = 600_000) {
+  /**
+   * `incarnation`: the caller's live incarnation: a change is its bot's, not its name's. A bot made again under a
+   * deleted one's name sees none of its changes, nor replays them; the owner's record of them stays.
+   */
+  constructor(private store: KeyValueStore, private approval?: ConnectorWriteApproval, private now = Date.now, private lifetimeMs = 600_000, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {
     const writes = this.read();
     for (const w of writes) {
       if (w.state === "pending") { w.state = "cancelled"; w.detail = "Household restarted before approval."; }
@@ -57,6 +64,8 @@ export class ConnectorWrites {
   }
   private read(): Write[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private put(w: Write) {
+    const stored = this.read().find(item => item.id === w.id);
+    if (stored?.incarnation !== undefined) w.incarnation = stored.incarnation; // stamped when its bot was deleted: it stays its
     const items = this.read().filter(item => item.id !== w.id); items.push(w);
     const pending = items.filter(item => item.state === "pending" || item.state === "executing");
     const done = items.filter(item => item.state !== "pending" && item.state !== "executing").slice(-100);
@@ -66,11 +75,15 @@ export class ConnectorWrites {
     if (w.state === "succeeded") return structuredClone(w.result);
     throw new HouseholdError(`Connector change ${w.state} (${w.id}). ${w.detail ?? "Nothing was changed."} Do not retry with a new clientRequestId without reviewing the outcome.`);
   }
+  /** Whether the change is the caller's: its name's, and its incarnation's (one from before incarnations: its name's while it lives). */
+  private mine(w: Write, caller: PetIdentity): boolean {
+    return w.house === caller.house && w.pet === caller.pet && (w.incarnation === undefined || w.incarnation === this.incarnation(caller));
+  }
   status(caller: PetIdentity, accessible: (provider: ConnectorProvider, connection: string) => boolean, id?: string) {
-    return this.read().filter(w => w.house === caller.house && w.pet === caller.pet && (!id || w.id === id) && accessible(w.provider, w.connection)).map(view);
+    return this.read().filter(w => this.mine(w, caller) && (!id || w.id === id) && accessible(w.provider, w.connection)).map(view);
   }
   cancel(caller: PetIdentity, id: string, accessible: (provider: ConnectorProvider, connection: string) => boolean) {
-    const w = this.read().find(w => w.id === id && w.house === caller.house && w.pet === caller.pet && accessible(w.provider, w.connection));
+    const w = this.read().find(w => w.id === id && this.mine(w, caller) && accessible(w.provider, w.connection));
     if (!w) throw new HouseholdError("Connector change unavailable to this bot");
     if (w.state !== "pending") return { cancelled: false, state: w.state };
     this.active.get(id)?.abort();
@@ -83,6 +96,8 @@ export class ConnectorWrites {
     const key = digest([input.caller.house, input.caller.pet, input.provider, input.connection, input.clientRequestId]);
     const fingerprint = digest([input.operation, input.params]);
     const prior = this.read().find(w => w.key === key);
+    // Another incarnation's under the same name: never replayed to this one, nothing of it said.
+    if (prior && !this.mine(prior, input.caller)) throw new HouseholdError("clientRequestId was already used; choose another for this change");
     if (prior) {
       if (prior.fingerprint !== fingerprint) throw new HouseholdError("clientRequestId was already used for different parameters");
       return (this.jobs.get(prior.id) ?? Promise.resolve().then(() => this.prior(prior))) as Promise<T>;
@@ -94,7 +109,8 @@ export class ConnectorWrites {
       if (input.requireApproval !== false) throw new HouseholdError("This change is too large to review in a chat. Split it into smaller changes.");
       params = { note: "Large parameters omitted from automatic-write history." };
     }
-    const w: Write = { id: randomUUID(), provider: input.provider, connection: input.connection, account: input.account, operation: input.operation, params, state: "pending", expiresAt: new Date(this.now() + this.lifetimeMs).toISOString(), ...input.caller, key, fingerprint };
+    const incarnation = this.incarnation(input.caller);
+    const w: Write = { id: randomUUID(), provider: input.provider, connection: input.connection, account: input.account, operation: input.operation, params, state: "pending", expiresAt: new Date(this.now() + this.lifetimeMs).toISOString(), ...input.caller, key, fingerprint, ...(incarnation ? { incarnation } : {}) };
     this.store.set(USED + key, fingerprint); this.put(w);
     const controller = new AbortController(); this.active.set(w.id, controller);
     const combined = AbortSignal.any([input.signal, controller.signal]);
@@ -136,4 +152,16 @@ export class ConnectorWrites {
     } finally { clearTimeout(timer); if (abort) signal.removeEventListener("abort", abort); controller.abort(); }
   }
   stop() { this.stopped = true; for (const controller of this.active.values()) controller.abort(); }
+  /**
+   * A deleted bot's changes (of its incarnation `incarnation`, and its name's from before incarnations): those waiting
+   * for approval are withdrawn (their cards close, nothing changes); one being carried out finishes as it would. All stay
+   * in the owner's record, under the deleted incarnation (those from before stamped so): a bot made again under its
+   * name never sees them, nor replays them.
+   */
+  forgetBot(house: string, pet: string, incarnation?: string) {
+    const own = (w: Write) => w.house === house && w.pet === pet && (w.incarnation === undefined || w.incarnation === incarnation);
+    const items = this.read();
+    for (const w of items) if (own(w) && w.state === "pending") this.active.get(w.id)?.abort();
+    if (items.some(w => own(w) && w.incarnation === undefined)) this.store.set(KEY, JSON.stringify(items.map(w => own(w) && w.incarnation === undefined ? { ...w, incarnation: incarnation ?? RETIRED } : w)));
+  }
 }

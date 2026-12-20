@@ -77,6 +77,17 @@ export class GoogleConnectors {
     this.write(kept);
     for (const [state, pending] of this.pending) if (!houses.some(h => h.name === pending.house) || pending.expires <= this.now()) this.pending.delete(state);
   }
+  /**
+   * A deleted bot is no longer bound to any connection of its workspace (an owner's edit binds a bot made again under
+   * its name anew); work under way for it is cancelled.
+   */
+  forgetBot(house: string, pet: string) {
+    const items = this.read();
+    const bound = items.filter(c => c.house === house && c.pets.includes(pet));
+    if (!bound.length) return;
+    for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); this.abort(c.id); }
+    this.write(items);
+  }
   private house(name: string) {
     const house = this.houses.find(h => h.name === name);
     if (!house) throw new HouseholdError("Workspace not found");

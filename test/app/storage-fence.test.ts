@@ -42,7 +42,7 @@ test("once microsandbox's storage moved, a reload, a web delete and a deletion r
     expect(reloaded!.warnings).toEqual([MOVED]);
     expect(reloaded!.storageMoved).toBe(MOVED);
     // A web delete of the bot: the config changes, no VM is touched; its deletion waits.
-    await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`);
+    await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`);
     // A deletion retried by the owner.
     await f.api("DELETE", `/api/kept-vms/${FIXTURE.house}/${FIXTURE.bot}?vm=${encodeURIComponent(vm)}&action=retry`);
     // The status (inventory) and doctor's view: the runtime is not asked; the reason is reported.

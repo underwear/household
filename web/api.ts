@@ -32,7 +32,7 @@ import type { EnvironmentView } from "../src/app/environment";
 import type { EnvironmentSetupResult } from "../src/infra/environment-setup";
 export type { EnvironmentView };
 import type { VolumesView, VolumeView, HomeView } from "../src/app/web-views";
-import type { KeptVm as KeptVmView } from "../src/app/deletions";
+import type { FilesChoice, KeptVm as KeptVmView } from "../src/app/deletions";
 export type { KeptVmView };
 import type { FolderInfo } from "../src/infra/volume-folders";
 import type { VolumeAccess } from "../src/core/volumes";
@@ -208,7 +208,8 @@ export const api = {
   me: () => call<MeView>("GET", "/api/me"),
   houses: () => call<WorkspaceView[]>("GET", "/api/houses"),
   createWorkspace: (name: string) => call<WriteView>("POST", "/api/houses", { name }),
-  deleteWorkspace: (name: string) => call<WriteView>("DELETE", housePath(name)),
+  /** Deletes the workspace and its bots; `files`: what becomes of the bots' home folders (archived, or deleted). */
+  deleteWorkspace: (name: string, files: FilesChoice) => call<WriteView>("DELETE", `${housePath(name)}?files=${files}`),
   /** Bots' VMs kept, stopped, since the bots left household.yaml by hand, and those being deleted. */
   keptVms: () => call<KeptVmView[]>("GET", "/api/kept-vms"),
   /** Deletes the kept VM listed (`vm`), never a bot of the config; refused when it is not that VM any more. */
@@ -265,7 +266,8 @@ export const api = {
   /** A new pet, in the house's channels of `channels` (their chats) from the start. */
   addBot: (house: string, name: string, pet: BotFields, channels: string[] = []) => call<WriteView>("POST", `${housePath(house)}/pets`, { name, ...pet, channels }),
   updateBot: (house: string, name: string, pet: Partial<BotFields>) => call<WriteView>("PATCH", under(house, "pets", name), pet),
-  removeBot: (house: string, name: string) => call<WriteView>("DELETE", under(house, "pets", name)),
+  /** Deletes the bot; `files`: what becomes of its home folder (archived with its memory, or deleted). */
+  removeBot: (house: string, name: string, files: FilesChoice) => call<WriteView>("DELETE", `${under(house, "pets", name)}?files=${files}`),
   keys: () => call<KeyView[]>("GET", "/api/keys"),
   addKey: (name: string, key: KeyFields) => call<KeysView>("POST", "/api/keys", { name, ...key }),
   updateKey: (name: string, key: KeyFields) => call<KeysView>("PATCH", `/api/keys/${encodeURIComponent(name)}`, key),

@@ -3,6 +3,7 @@ import type { House } from "./household";
 import { houseFeatures } from "./house-features";
 import type { CredentialView } from "./credentials";
 import { HouseholdError } from "./errors";
+import { botReference } from "./names";
 
 /** Poller credentials belong to the host config, never to a pet's environment. */
 const endpoint = z.string().trim().max(2048).refine(value => {
@@ -37,9 +38,9 @@ export const houseInboxSchema = z.strictObject({
   enabled: z.boolean().default(true),
   intervalSeconds: z.number().int().min(60).max(86400).default(300),
   channel: z.string().min(1).max(256),
-  pets: z.array(z.string().min(1)).max(50).refine(v => new Set(v).size === v.length),
+  pets: z.array(botReference(z.string().min(1))).max(50).refine(v => new Set(v).size === v.length),
   /** Subscribers that only collect events in their inbox history: never woken by this inbox. */
-  quiet: z.array(z.string().min(1)).max(50).refine(v => new Set(v).size === v.length).default([]),
+  quiet: z.array(botReference(z.string().min(1))).max(50).refine(v => new Set(v).size === v.length).default([]),
   delivery: z.enum(["announce", "silent"]).default("announce"),
   initial: z.enum(["new", "latest"]).default("new"),
   source: pollSourceSchema,

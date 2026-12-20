@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { runCommand } from "./process";
 import helper from "./pet-inbox-files.py" with { type: "text" };
 import { HouseholdError } from "../core/errors";
+import type { HomeVolume } from "../core/names";
 
 /** What pet-inbox-files.py says when it refuses, word for word. */
 const HELPER_REFUSALS = new Set(["Invalid directory", "Invalid day", "Invalid file name", "Too many files of that name", "unsafe or unavailable inbox path"]);
@@ -35,7 +36,7 @@ export class PetInboxFiles {
    * Saves a file in the inbox's directory of `day` (`YYYY-MM-DD`), as `name` or, when that is taken, `name-2`, …;
    * resolves to its path inside the home. Throws when the home or the inbox is not a plain directory.
    */
-  async save(volume: string, day: string, name: string, bytes: Uint8Array): Promise<string> {
+  async save(volume: HomeVolume, day: string, name: string, bytes: Uint8Array): Promise<string> {
     if (!validVolume(volume)) throw new Error("invalid Household home name");
     const home = join(await realpath(this.homes), volume);
     return (await this.call({ op: "save", home, day, name: storableName(name) }, bytes)).path as string;

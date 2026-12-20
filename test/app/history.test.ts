@@ -251,3 +251,12 @@ test("an inbox's post and delivery, as Chat makes them, are suppressed whole by 
   expect(queued.header!.channel.meta).toMatchObject({ inbox: "feed", source: "rss", inboxTitle: HIDDEN, eventTitle: HIDDEN, receivedAt: "2026-01-03T00:00:00.000Z", occurredAt: "2026-01-02T00:00:00.000Z" });
   expect(queued.header!.from.name).toBe(HIDDEN);
 });
+
+test("a deleted bot's search allowance is not inherited: a bot made again under its name starts with a full one", async () => {
+  const { tool, work, history } = await setup({ ...HISTORY_LIMITS, burst: 2 });
+  await work.say(text("x", { place: SIBLING }));
+  for (let i = 0; i < 2; i++) expect((await tool({ channel: DM })).isError).toBeUndefined();
+  expect((await tool({ channel: DM })).isError).toBe(true);
+  history.forgetBot("work", "sibling");
+  expect((await tool({ channel: DM })).isError).toBeUndefined();
+});

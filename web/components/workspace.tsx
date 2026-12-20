@@ -23,6 +23,7 @@ import { Cluster, Page, Panel, Section, Stack } from "./layout";
 import { BotsPage, type Capacity } from "./bots";
 import { WorkspaceOverviewPage } from "./workspace-overview";
 import { AddForm, ListSection, written, type SectionProps } from "./section";
+import { DeleteWithFilesDialog } from "./delete-dialog";
 
 export interface WorkspacePageProps {
   house: WorkspaceView;
@@ -271,21 +272,9 @@ interface DeleteProps extends Omit<WorkspacePageProps, "tab" | "known" | "keys" 
   ask: (spec: DialogSpec) => void;
 }
 
-function DeleteSection({ house, ask, refresh, notify }: DeleteProps) {
-  const evicted = house.pets.map((pet) => pet.display);
-  const remove = () =>
-    ask({
-      title: `Delete workspace ${house.name}?`,
-      body: `${evicted.length > 0 ? `Evicts ${evicted.join(", ")}. ` : ""}Their VMs go; their files stay on disk.`,
-      confirmLabel: "Delete workspace",
-      danger: true,
-      onConfirm: async () => {
-        const warning = await written(api.deleteWorkspace(house.name));
-        navigate("/");
-        await refresh();
-        notify(warning ?? `Workspace ${house.name} deleted`, warning !== undefined);
-      },
-    });
+function DeleteSection({ house, refresh, notify }: DeleteProps) {
+  const [deleting, setDeleting] = useState(false);
+  const remove = () => setDeleting(true);
   return (
     <Section>
       <Panel>
@@ -293,7 +282,7 @@ function DeleteSection({ house, ask, refresh, notify }: DeleteProps) {
           <div className="grow">
             <Stack gap={1}>
               <span className="strong">Delete workspace</span>
-              <span className="hint">Removes its bots' VMs. Their files stay on disk.</span>
+              <span className="hint">Deletes its bots with their VMs, memory and scheduled tasks. Their files are archived or deleted, as you choose.</span>
             </Stack>
           </div>
           <button className="btn danger small" onClick={remove}>
@@ -301,6 +290,24 @@ function DeleteSection({ house, ask, refresh, notify }: DeleteProps) {
           </button>
         </Cluster>
       </Panel>
+      {deleting && <DeleteWorkspaceDialog house={house} onClose={() => setDeleting(false)} onDeleted={async (warning) => {
+        navigate("/");
+        await refresh();
+        notify(warning ?? `Workspace ${house.name} deleted`, warning !== undefined);
+      }} />}
     </Section>
   );
+}
+
+/** Deleting a workspace: one choice for all its bots' files, keeping them (archived) preselected. */
+export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: WorkspaceView; onClose: () => void; onDeleted: (warning: string | undefined) => Promise<void> }) {
+  const evicted = house.pets.map((pet) => pet.display);
+  return <DeleteWithFilesDialog
+    plural
+    title={`Delete workspace ${house.name}?`}
+    body={`${evicted.length > 0 ? `Deletes ${evicted.join(", ")}: their` : "Its bots'"} VMs and Docker disks, memory, scheduled tasks, queued messages and pending approvals go, so bots added later under their names start empty.`}
+    confirmLabel="Delete workspace"
+    onClose={onClose}
+    onConfirm={async (files) => onDeleted(await written(api.deleteWorkspace(house.name, files)))}
+  />;
 }

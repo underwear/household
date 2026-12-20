@@ -10,10 +10,11 @@ import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
 import { BACKUP, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest } from "./backup";
 import { instanceId, ownerOf } from "./pet-plane";
-import { petContainer, petVolume } from "../core/names";
+import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
 import { CODEX_AUTH_BACKUP, copyDedicatedAuth, dedicatedAuthRoot, readDedicatedAuth, subscriptionAuthKeys } from "./codex-auth-backup";
+import { homeVolume } from "./homes";
 
 /**
  * `house export`: the config (keys and bot tokens in it), a snapshot of the database, Household's CA and every pet's home, in one
@@ -119,7 +120,7 @@ export async function exportHousehold(
 
 /** Saves a pet's home into `dir`, if it has files (a pet that never ran has none). */
 async function saveHome(runtime: BackupDeps["runtime"], house: string, pet: string, dir: string, log: BackupDeps["log"], owner: string): Promise<void> {
-  const volume = petVolume(house, pet);
+  const volume = homeVolume(house, pet);
   const container = petContainer(house, pet);
   const info = await runtime.container(container);
   if (info && ownerOf(info) !== owner) throw new HouseholdError(`bot ${house}/${pet}: same-named runtime belongs to another Household; not paused or exported`);

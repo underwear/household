@@ -13,23 +13,25 @@ import { fakeClock, tempDir } from "../helpers";
 
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); await Bun.sleep(5); };
 
-function setup(volumes: Volume[] = [], protectedDirs: string[] = [], failWrite?: Error) {
+function setup(volumes: Volume[] = [], protectedDirs: string[] = [], failWrite?: Error, identities?: (house: string, bots: readonly string[]) => Record<string, string | undefined>, inspecting?: () => void) {
   const clock = fakeClock();
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }, { name: "helper" }, { name: "w1", sideworker: { parent: "sibling", cwd: "/x" } }], people: { owners: [] }, channels: [], volumes };
   const notified: string[] = [], written: unknown[][] = [], prepared: string[] = [], released: string[] = [], logs: string[] = [];
   let card: OwnerCard<"waiting" | "approve" | "deny"> | undefined;
   let decide!: (value: "waiting" | "approve" | "deny" | undefined) => void;
   const requests = new VolumeRequests({
-    clock, waitMs: 1000, protectedDirs: () => protectedDirs,
+    clock, waitMs: 1000, protectedDirs: () => { inspecting?.(); return protectedDirs; },
     house: () => house,
     current: async () => house,
     volumes: () => (house.volumes ?? []).map(volume => ({ ...volume, house: "work" })),
-    write: async (...args) => { if (failWrite) throw failWrite; written.push(args); },
+    // As the config store does: the caller's last check runs inside the write.
+    write: async (house, name, volume, expected, verify) => { verify?.(); if (failWrite) throw failWrite; written.push([house, name, volume, expected]); },
     affected: async (_house, bots) => house.pets.filter(p => bots.includes(p.name) || (p.sideworker && bots.includes(p.sideworker.parent))).map(p => p.name),
     prepareRestart: async (_house, pet) => { prepared.push(pet); return () => { released.push(pet); }; },
     choose: async (_house, _pet, shown, signal) => { card = shown; return new Promise(resolve => { decide = resolve; signal.addEventListener("abort", () => resolve(undefined), { once: true }); }); },
     notify: (_house, pet, text) => { notified.push(`${pet}: ${text}`); },
     log: (text) => { logs.push(text); },
+    ...(identities ? { identities } : {}),
   });
   return { requests, clock, house, notified, written, prepared, released, logs, card: () => card!, decide: (value: "approve" | "deny" | undefined) => decide(value) };
 }
@@ -206,4 +208,28 @@ test("a reload places no bot (nor its sideworkers) a volume of which overlaps a 
   const untouched = await withoutOverlappingVolumes({ houses: [house] } as never, [{ path: join(fine, "..", "elsewhere-not-there"), what: "x" }]);
   expect(untouched.household.houses[0]).toBe(house);
   expect(untouched.warnings).toEqual([]);
+});
+
+test("a share is bound to its bots as it was asked: one deleted (and another made under its name) while the card is open gets no mount", async () => {
+  const folder = join(await realpath(tempDir()), "photos");
+  await mkdir(folder, { recursive: true });
+  let helper = "first";
+  const s = setup([], [], undefined, (_house, bots) => Object.fromEntries(bots.map((bot) => [bot, bot === "helper" ? helper : "sibling-1"])));
+  await s.requests.request("work", "sibling", { name: "photos", path: folder, access: "read", bots: ["sibling", "helper"], reason: "Share the photos" });
+  helper = "second"; // helper deleted and made again while the card waits
+  s.decide("approve"); await flush();
+  expect(s.written).toEqual([]);
+  expect(s.logs.some((line) => line.includes("helper was deleted (or another bot made under its name) since this was asked"))).toBe(true);
+});
+
+test("a share's bots are taken as the request comes in, before its folder is looked at: one replaced meanwhile gets no mount", async () => {
+  const folder = join(await realpath(tempDir()), "photos");
+  await mkdir(folder, { recursive: true });
+  let helper = "first";
+  // helper is deleted and made again while the folder is being looked at.
+  const s = setup([], [], undefined, (_house, bots) => Object.fromEntries(bots.map((bot) => [bot, bot === "helper" ? helper : "sibling-1"])), () => { helper = "second"; });
+  await s.requests.request("work", "sibling", { name: "photos", path: folder, access: "read", bots: ["sibling", "helper"], reason: "Share the photos" });
+  s.decide("approve"); await flush();
+  expect(s.written).toEqual([]);
+  expect(s.logs.some((line) => line.includes("helper was deleted (or another bot made under its name) since this was asked"))).toBe(true);
 });

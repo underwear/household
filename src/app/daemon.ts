@@ -5,7 +5,7 @@ import { MailConnectors } from "./mail-connectors";
 import { mailConnectorTools } from "./mail-connector-tools";
 import { mailConnectorRoutes } from "./mail-connector-routes";
 import { mailApprovalCard } from "./mail-approval";
-import { petContainer, petVolume } from "../core/names";
+import { petContainer } from "../core/names";
 import { microsoftConnectorTools } from "./microsoft-connector-tools";
 import { microsoftConnectorRoutes } from "./microsoft-connector-routes";
 import { SlackConnectors } from "./slack-connectors";
@@ -45,14 +45,14 @@ import { SecretRequests, secretRequestTool } from "./secret-requests";
 import { PetOutboxFiles } from "../infra/pet-outbox";
 import { outboxTool } from "./outbox";
 import { HouseMessages, houseMessageTools } from "./house-messages";
-import { sideworkerTaskRef, Sideworkers, sideworkerTools } from "./sideworkers";
+import { SIDEWORKER_STATE_KEY, sideworkerTaskRef, Sideworkers, sideworkerTools } from "./sideworkers";
+import { ownLegacyHomes, type HomeName } from "./legacy-homes";
 import { makeWorktree } from "./sideworker-workspace";
 import { Monitoring } from "./monitoring";
 import { MetricsStore } from "../infra/metrics-store";
 import { PetInstructions } from "../infra/pet-instructions";
 import { PetInboxFiles } from "../infra/pet-inbox";
 import { AttachmentFetcher, sweepInboxes } from "./attachments";
-import { homesDirectory } from "./runtime-services";
 import { householdTimezone } from "../core/timezone";
 import { inboxTools } from "./inbox-tools";
 import { diskStatusTool } from "./storage-tools";
@@ -76,7 +76,7 @@ import { petDisplay, withoutPets, type House, type Household } from "../core/hou
 import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
-import { ConfigStore } from "../infra/config-store";
+import { ConfigStore, NotFoundError } from "../infra/config-store";
 import { serveAgentApi } from "../infra/agent-api";
 import { serveControl } from "../infra/control-socket";
 import { EventLog, type HouseholdEvent } from "../infra/event-log";
@@ -87,7 +87,12 @@ import type { Paths } from "../infra/paths";
 import { ownAddresses, screenHost, systemResolve, type Resolve } from "../infra/public-resolve";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
 import { installKey, installKeyFile } from "../infra/secrets";
-import { SqliteStore, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
+import { SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
+import { HomeArchive } from "../infra/home-archive";
+import type { IncarnationStore } from "../infra/incarnation-store";
+import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } from "./bot-data";
+import { BotScopes } from "./bot-scoped";
+import { guardedHomes, HomeLocks } from "./home-locks";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
@@ -120,13 +125,14 @@ import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
 import { VolumeRequests, volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
 import { protectedFolderList, protectedFolders } from "../infra/volume-folders";
 import { DenyFolding } from "./deny-folding";
-import { deletionView, Deletions, heldForDeletion, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps } from "./deletions";
+import { activity, deletionView, Deletions, heldForDeletion, StaleRemovalError, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps, type Teardown } from "./deletions";
+import { homeGone, HomeAccess, homesRoot, homeVolume, scoutInbox } from "./homes"; // home-paths: the names it may use, each marked where used
 
 export interface DaemonDeps {
   paths: Paths;
   config: ConfigStore;
   agents: Agents;
-  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop">;
+  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke">;
   pets: PetPlane;
   events: EventLog;
   messages: MessageStore;
@@ -138,7 +144,9 @@ export interface DaemonDeps {
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
-  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming;
+  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore };
+  /** Where deleted bots' homes are archived or deleted (the homes' folder's, `HomeArchive`, unless given: tests make it fail). */
+  homeArchive?: HomeArchive;
   /** Where the pets' history searches run, off the daemon's connection. */
   history: HistorySearch;
   openChannels: OpenChannels;
@@ -204,6 +212,10 @@ export interface StatusReport {
   kept?: KeptVm[];
   /** The records of what to delete hold entries Household cannot read (kept as they are), or cannot be read at all. */
   deletionRecords?: { entries: number; broken: boolean };
+  /** Deleted bots' home folders set aside that could not be removed yet (each reload tries again). */
+  homeLeftovers?: string[];
+  /** Home folders from before owners were recorded left in place, with why: no agent of their name is placed. */
+  unresolvedHomes?: string[];
   /** Present when these are the last successful statuses rather than a fresh runtime response. */
   petStatusAgeMs?: number;
   /** None until the start gets to it. */
@@ -256,6 +268,9 @@ export function routeProxyLog(entry: ProxyLogEntry, to: { fact: (house: string, 
 }
 
 /** The daemon's msb pin, when it has one. */
+/** Whether the homes from before owners were recorded were attributed (`ownLegacyHomes`): "done" once. */
+const ATTRIBUTED_KEY = "homes.attributed.v1";
+
 const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentities | null, executable: string | undefined, reach: MsbReach | undefined) =>
   (env.MSB_HOME && env.MSB_CONFIG_PATH && identities && executable && reach ? { MSB_HOME: env.MSB_HOME, MSB_CONFIG_PATH: env.MSB_CONFIG_PATH, identities, executable, reach } : undefined);
 
@@ -267,8 +282,17 @@ export async function startDaemon(deps: DaemonDeps) {
   // Before anything is restored or delivered: what inboxes kept before an upgrade is suppressed first (state migration 12).
   await migrateHousehold({ config, records, key: credentialKey, log: (text) => events.info(text) });
   // Not while microsandbox's storage moved (or had no baseline): those would run msb. Doctor and reloads say why.
+  // The VMs as they are now. A listing that fails does not stop the start: what needs it waits (the homes' attribution,
+  // the sideworkers' recovery), told to the owner, and each reload lists them again.
+  let startListed = false;
   if (!pets.storageMoved()) {
-    await pets.refreshResources();
+    try {
+      await pets.refreshResources();
+      startListed = true;
+    } catch (error) {
+      const why = (() => { try { return redactSecrets(error instanceof Error ? error.message : describeError(error), []); } catch { return "[details withheld: they could not be redacted]"; } })();
+      events.error(`the VMs could not be listed at the start (${why}); Household starts all the same and lists them again at each reload`);
+    }
     await pets.removeUtilities().catch(() => {}); // a crash's leftover sign-in VMs
   }
   let state: StatusReport["state"] = "starting";
@@ -288,6 +312,127 @@ export async function startDaemon(deps: DaemonDeps) {
   // What is to be deleted, kept across restarts: a reload removes these VMs and disks, and stops and keeps any other VM
   // it no longer places.
   const deletions = new Deletions(records);
+  const homeArchive = deps.homeArchive ?? new HomeArchive(homesRoot(paths)); // home-paths: the archive of homes: deletions and the attribution, on the reload queue
+  /** Whether an agent is active (`activity`): every way in to it checks this. */
+  const active = activity(records.incarnations, deletions);
+  /**
+   * One lock per bot home: what writes into a home (through `homeAccess`) and a deletion's moving of it take turns.
+   * Every write into a bot's home goes through a handle bound to its incarnation as the operation began (app/homes.ts),
+   * checked again under the lock: that one, active, and the home's owner (claimed if it has none and the homes from
+   * before owners were recorded are attributed); else nothing is written.
+   */
+  const homeLocks = new HomeLocks();
+  /**
+   * A deferred action for a bot (an owner's card, a queued step) bound to the bot as it was asked (D-39): its
+   * incarnation taken now; `valid()` says, when it runs, whether that one is still the name's and active. A name that
+   * never had one (a scout run's id) is its own.
+   */
+  const bindTo = (house: string, pet: string) => {
+    const id = records.incarnations.current(house, pet)?.id;
+    return { id, valid: () => (id === undefined ? records.incarnations.last(house, pet) === undefined : records.incarnations.current(house, pet)?.id === id && active.name(house, pet)) };
+  };
+
+  const homeAccess = new HomeAccess(homeLocks, (house, pet) => records.incarnations.current(house, pet)?.id, async (house, pet, admitted) => {
+    const incarnations = records.incarnations;
+    if (incarnations.current(house, pet)?.id !== admitted) throw homeGone();
+    if (!active.name(house, pet)) throw new StaleRemovalError(`the earlier deletion of ${house}/${pet} is still being carried out: its files are not editable until it is done (\`house kept\` shows how it goes)`);
+    // Only its own home: none is made or written for a bot with no identity yet, nor one that is another's.
+    if (!admitted) throw new StaleRemovalError(`${house}/${pet} has not started (house doctor says why): its files are not editable until it has`);
+    // Before the homes from before owners were recorded are attributed: only its own (recorded so), or the home of a
+    // bot this daemon placed that runs on it (its own VM: continuity); no other is written.
+    if (!attributed && incarnations.owner(house, pet) !== admitted && !(placedOnce.has(`${house}/${pet}`) && ownBotVm(house, pet))) {
+      throw new StaleRemovalError(`the home of ${house}/${pet} waits until Household has attributed the old home folders (it retries at each reload): it is not written meanwhile`);
+    }
+    if (attributed && incarnations.owner(house, pet) !== admitted) {
+      if (await homeOfAnother(house, pet) || incarnations.claim(house, pet, admitted) !== admitted) throw new StaleRemovalError(`the home folder ${homeArchive.home(homeVolume(house, pet))} is not known to be ${house}/${pet}'s: it is not edited (house doctor says more)`); // home-paths: names a home to the owner
+    }
+  }, (house, name) => records.incarnations.owner(house, name));
+  /** Deleted bots' home folders set aside that could not be removed yet, as the last sweep left them (house doctor). */
+  let homeLeftovers: string[] = [];
+  /**
+   * Homes from before owners were recorded that the conservative rule left in place (`ownLegacyHomes`: a running VM
+   * uses one, or it cannot be moved), as last looked at: never taken by a deletion, never adopted by a placement (no
+   * agent of the name is placed meanwhile); looked at again at each reload.
+   */
+  let unresolvedHomes: (HomeName & { why: string })[] = [];
+  /**
+   * Whether the homes from before owners were recorded were attributed (D-38), recorded once a pass completed with a
+   * fresh VM inventory. Until then each reload runs the pass again, and nothing is archived, adopted or refused for
+   * whose a home is: the bots run as they did before the upgrade.
+   */
+  let attributed = records.get(ATTRIBUTED_KEY) === "done";
+  /** Whether the name was ever a sideworker's: a record, `used-by` or `used-names`, a `sideworker/…` placement. */
+  const sideworkerHistory = (house: string, name: string): boolean => {
+    const workers = JSON.parse(records.get(SIDEWORKER_STATE_KEY) ?? "[]") as { house: string; name: string }[];
+    const usedBy = JSON.parse(records.get(`${SIDEWORKER_STATE_KEY}.used-by`) ?? "{}") as Record<string, string>;
+    const usedNames = JSON.parse(records.get(`${SIDEWORKER_STATE_KEY}.used-names`) ?? "[]") as string[];
+    return workers.some((worker) => worker.house === house && worker.name === name) || usedBy[`${house}/${name}`] !== undefined || usedNames.includes(`${house}/${name}`)
+      || (records.get(`agents.last-placement.${JSON.stringify([house, name])}`) ?? "").startsWith("sideworker/");
+  };
+  /**
+   * Whether the VM under the name is this bot's own (continuity before the homes are attributed): this Household's,
+   * placed as a bot (or, from before placements were recorded, under a name that was never a sideworker's). A former
+   * sideworker's VM is not.
+   */
+  const ownBotVm = (house: string, name: string): boolean => {
+    const vm = pets.vmOf(house, name);
+    return !!vm && (vm.placement === "bot" || (vm.placement === undefined && !sideworkerHistory(house, name)));
+  };
+  /** The agents this daemon placed at least once (`house/name`): before the attribution, those go on as they were. */
+  const placedOnce = new Set<string>();
+  const attributionDone = () => { records.set(ATTRIBUTED_KEY, "done"); attributed = true; };
+  /**
+   * Each home with no recorded owner gets one by the conservative rule (D-38), after a VM inventory read just before;
+   * every other one is archived, nothing deleted. Once that pass is done, a home it left is only archived when it can
+   * be. Not while microsandbox's storage moved (no VM can be listed then), nor with no VM listing.
+   */
+  const ownHomes = async () => {
+    if (pets.storageMoved()) return;
+    try {
+      const homes = await homeArchive.homes();
+      if (!homes.length) { unresolvedHomes = []; if (!attributed) attributionDone(); return; }
+      const household = await config.load();
+      try { await pets.inventory(); } catch (error) {
+        // Redacted with the config just read (this runs before any config is applied): never withheld whole.
+        const why = (() => { try { return redactSecrets(error instanceof Error ? error.message : describeError(error), householdSecrets(household)); } catch { return "[details withheld: they could not be redacted]"; } })();
+        logFailure(() => `the bots' home folders from before this version are not looked at yet: the VMs could not be listed (${why}); Household tries again at the next reload, and nothing is archived or refused meanwhile`);
+        return;
+      }
+      const workers = JSON.parse(records.get(SIDEWORKER_STATE_KEY) ?? "[]") as { house: string; name: string; parent: string }[];
+      const usedBy = JSON.parse(records.get(`${SIDEWORKER_STATE_KEY}.used-by`) ?? "{}") as Record<string, string>;
+      const usedNames = new Set(JSON.parse(records.get(`${SIDEWORKER_STATE_KEY}.used-names`) ?? "[]") as string[]);
+      const recorded = (house: string, name: string) => workers.some((worker) => worker.house === house && worker.name === name);
+      unresolvedHomes = await ownLegacyHomes(homes, {
+        incarnations: records.incarnations,
+        configuredBot: (house, name) => household.houses.some((each) => each.name === house && each.pets.some((pet) => pet.name === name && roleOf(pet) === "bot")),
+        runningSideworker: recorded,
+        sideworkerHistory: (house, name) => recorded(house, name) || usedBy[`${house}/${name}`] !== undefined || usedNames.has(`${house}/${name}`)
+          || (records.get(`agents.last-placement.${JSON.stringify([house, name])}`) ?? "").startsWith("sideworker/"),
+        vm: (house, name) => {
+          const found = pets.vmOf(house, name);
+          return found ? { bot: found.placement === undefined || found.placement === "bot" } : undefined;
+        },
+        // Any VM under the name, whatever its state (running, paused, created, its job ended), or one of its sideworkers'.
+        mounted: (house, name) => pets.vmOf(house, name) !== undefined
+          || pets.vmsOf(house).some((each) => pets.vmOf(house, each)?.placement === placementOf({ role: "sideworker", parent: name }))
+          || workers.some((worker) => worker.house === house && worker.parent === name && pets.vmOf(house, worker.name) !== undefined),
+        archive: async (house, name) => {
+          const volume = homeVolume(house, name); // home-paths: archives an old home at the attribution, on the reload queue
+          const refusal = await homeArchive.refusal(house, [volume], "keep");
+          if (refusal) throw new HouseholdError(refusal);
+          const into = await homeArchive.freeArchive(house, `legacy-${name}`, Date.now());
+          await homeArchive.keep(volume, into);
+          events.info(`workspace ${house}: the home folder of ${name}, from before this version and not known to be any bot's, is archived in ${homeArchive.where(into)}; nothing was deleted`);
+        },
+      }, !attributed);
+      if (!attributed) attributionDone();
+    } catch (error) {
+      // Every credential shape redacted (this may run before any config is applied): never withheld whole.
+      const why = (() => { try { return redactSecrets(error instanceof Error ? error.message : describeError(error), []); } catch { return "[details withheld: they could not be redacted]"; } })();
+      logFailure(() => `the bots' home folders could not be looked at (${why}); Household tries again at the next reload`);
+    }
+  };
+  await ownHomes();
   const unreadableDeletions = deletions.unreadable();
   if (unreadableDeletions.broken) events.error("the records of what to delete cannot be read: nothing is deleted, and no bot is removed, until they are looked at (house doctor)");
   else if (unreadableDeletions.entries) events.error(`${unreadableDeletions.entries} record(s) of what to delete cannot be read: kept as they are, and nothing is deleted for them`);
@@ -322,16 +467,38 @@ export async function startDaemon(deps: DaemonDeps) {
     announce: (worker, text) => chat.announce(worker.house, worker.parent, text, undefined, worker.originPlace),
     threadLink: worker => chat.placeLink(worker.house, worker.name),
     rewrite: (worker, notice, text, link) => chat.rewrite(worker.house, notice, text, undefined, link),
-    resetSession: async (house, name, agent) => { const adapter = agents.get(agent); if (adapter) await pets.resetSession(house, name, adapter); },
+    // Under that home's lock, while it is still the one the spawn was asked with (D-39): never one taken since.
+    resetSession: (house, name, agent, owner) => homeAccess.ownedBy(house, name, owner).run(async (volume) => {
+      const adapter = agents.get(agent);
+      if (adapter) await pets.resetSession(volume, adapter);
+    }),
+    homeOwner: (house, name) => records.incarnations.owner(house, name),
     configured: () => config.load(), reload: () => applyConfig(),
     discard: (house, name, parent) => discardVm(house, name, "sideworker", placementOf({ role: "sideworker", parent }), parent),
     discarding: (house, name) => deletions.has(house, name),
     // Placed still (a bot gone from the YAML until the reload), a VM of this Household in the live inventory, or a
     // deletion: the name is not free. An inventory that cannot be read: it is taken.
     admit: (job) => enqueue(job),
-    reserved: async (house, name) => {
+    dropped: (house, name) => {
+      if (deletions.has(house, name)) return; // its deletion retires it, once its VM is gone
+      const live = records.incarnations.current(house, name);
+      if (live?.role === "sideworker") records.incarnations.retire(live.id);
+    },
+    parentIdentity: (house, pet) => (active.name(house, pet) ? records.incarnations.current(house, pet)?.id : undefined),
+    incarnate: (house, name, parent) => {
+      const own = records.incarnations.ensure(house, name, "sideworker", records.incarnations.current(house, parent)?.id);
+      if (own) records.incarnations.claim(house, name, own.id); // its private home is its own, bound to its bot's
+    },
+    // ...and a name with a live or dormant incarnation of any agent's, or any deletion recorded (one name, one owner at
+    // a time), or a home under it not to be taken: one with no owner recorded, or a former agent's that was not this
+    // bot's sideworker (its own former worker's home it takes up again).
+    reserved: async (house, name, parent) => {
       try { await pets.refreshResources(); } catch { return true; }
-      return placed.some((pet) => pet.house === house && pet.pet === name) || pets.vmOf(house, name) !== undefined || deletions.of(house, name).length > 0;
+      if (placed.some((pet) => pet.house === house && pet.pet === name) || pets.vmOf(house, name) !== undefined || deletions.all().some((intent) => intent.house === house && intent.pet === name) || records.incarnations.held(house, name) !== undefined) return true;
+      const owner = records.incarnations.owner(house, name);
+      const former = owner === undefined ? undefined : records.incarnations.byId(owner);
+      if (former && former.role === "sideworker" && former.parent !== undefined && former.parent === records.incarnations.current(house, parent)?.id) return false;
+      try { return await homeArchive.exists(homeVolume(house, name)); } catch { return true; } // home-paths: looks whether a home is there
     },
     ensurePlace: (house, pet) => chat.ensurePlace(house, pet),
     resolveDirectory: async (house, pet, cwd) => {
@@ -364,6 +531,22 @@ export async function startDaemon(deps: DaemonDeps) {
     log: text => events.info(text),
     botErrors: botError,
   });
+  // Startup recovery of sideworker identities, once the VMs are listed: a record whose incarnation is not live (a crash
+  // between its retirement and its record dropped) goes, its VM, if any, asked to be deleted; a live sideworker
+  // incarnation with no record, no VM and no deletion in force (a crash the other way round) is retired.
+  // Only with the VMs listed: one listing that failed at the start makes it wait for the first reload whose works.
+  const recoverSideworkers = () => {
+    for (const worker of sideworkers.dropUnidentified((house, name) => records.incarnations.current(house, name)?.role === "sideworker")) {
+      events.info(`sideworker ${worker.house}/${worker.name}: its record had no identity left (cut off as it was dropped), so it is dropped now`);
+      discardVm(worker.house, worker.name, "sideworker", placementOf({ role: "sideworker", parent: worker.parent }), worker.parent);
+    }
+    for (const worker of records.incarnations.liveOf("sideworker")) {
+      if (sideworkers.worker(worker.house, worker.name) || pets.vmOf(worker.house, worker.name) || deletions.has(worker.house, worker.name)) continue;
+      records.incarnations.retire(worker.id);
+    }
+  };
+  let recoveryPending = true;
+  if (!pets.storageMoved() && startListed) { recoverSideworkers(); recoveryPending = false; }
   /**
    * Whose memory a placed agent uses: its parent's for one placed as a helper that shares it, its own otherwise. From
    * its placement, never from the helper services' records: a bot is never handed a helper's parent's memory.
@@ -373,7 +556,8 @@ export async function startDaemon(deps: DaemonDeps) {
    * The placement each name last had (`placementOf`), kept across restarts: whose the things found by that name alone
    * are (a chat thread), once its agent is gone. Written as the gateway's tokens are published.
    */
-  const lastPlacement = (house: string, pet: string): string | undefined => records.get(`agents.last-placement.${JSON.stringify([house, pet])}`) || undefined;
+  const lastPlacementKey = (house: string, pet: string) => `agents.last-placement.${JSON.stringify([house, pet])}`;
+  const lastPlacement = (house: string, pet: string): string | undefined => records.get(lastPlacementKey(house, pet)) || undefined;
   /** A scout run's thread, found by its id, is its own while no other agent has been placed under that id since. */
   const threadOwned = (run: { house: string; id: string; parent: string }) => {
     const last = lastPlacement(run.house, run.id);
@@ -383,11 +567,11 @@ export async function startDaemon(deps: DaemonDeps) {
     for (const pet of wanted) {
       if (wanted.filter(each => each.house === pet.house && each.pet === pet.pet).length !== 1) continue;
       const placement = placementOf(profileOf(pet));
-      if (lastPlacement(pet.house, pet.pet) !== placement) records.set(`agents.last-placement.${JSON.stringify([pet.house, pet.pet])}`, placement);
+      if (lastPlacement(pet.house, pet.pet) !== placement) records.set(lastPlacementKey(pet.house, pet.pet), placement);
     }
   };
   const memory = deps.memory ? new PetMemory(deps.memory, (house, pet) => placed.some(item => item.house === house && item.pet === pet), memoryOwner) : undefined;
-  const inboxes = new PetInboxFiles(homesDirectory(paths));
+  const inboxes = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
   const delivery = new Delivery(
     events,
@@ -410,13 +594,14 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     new AttachmentFetcher((house, place, attachment, signal) => chat.download(house, place, attachment, signal), inboxes, events, () => timezone, undefined, (house, pet) => {
       // A scout's home is in its run's storage, not among the pets' homes.
-      const home = placed.find(p => p.house === house && p.pet === pet)?.scout?.homePath;
-      return home ? { files: new PetInboxFiles(dirname(home)), volume: basename(home) } : undefined;
-    }, botError),
+      const scout = placed.find(p => p.house === house && p.pet === pet)?.scout;
+      return scout ? scoutInbox(scout) : undefined; // home-paths: a scout run's own storage, no bot's home
+    }, botError, (house, pet) => homeAccess.capture(house, pet)),
     (house, pet, event) => redactAgentEvent(event, text => scouts.redact(house, pet, text)),
     (house, pet) => {
       const worker = sideworkers.worker(house, pet);
-      return { blocked: !!(worker?.starting || worker?.closing), ...(worker ? { firstRef: sideworkerTaskRef(worker) } : {}) };
+      // Checked again right before each submission: nothing goes to an agent being deleted.
+      return { blocked: !!(worker?.starting || worker?.closing) || !active.name(house, pet), ...(worker ? { firstRef: sideworkerTaskRef(worker) } : {}) };
     },
     botError,
   );
@@ -486,7 +671,14 @@ export async function startDaemon(deps: DaemonDeps) {
     secret: async (run,key,value)=>{await scoutStorage.giveSecret(run.house,run.id,key,value);},
     collect: async (run,files)=>{const result=await scoutArtifacts.collect(run,files);for(const file of await scoutArtifacts.ownerFiles(run,result.map(f=>f.id))){const key=`${run.id}/${file.id}`;if(scoutPostedFiles.has(key))continue;await chat.sendAttachment(run.house,run.id,{kind:"document",name:file.name,bytes:file.bytes});scoutPostedFiles.add(key);}return result;},
     file: (run,name)=>scoutArtifacts.file(run,name),
-    passFiles: (run,files)=>scoutArtifacts.pass(run,files,inboxes,placed.find(p=>p.house===run.house&&p.pet===run.parent)?.agent.home??"/home/agent"),
+    // Into its bot's home through a handle taken now: only that bot's, if it is still the one (`homeAccess`).
+    parentIdentity: (house,pet)=>(active.name(house,pet)?records.incarnations.current(house,pet)?.id:undefined),
+    parentOf: (run)=>{
+      // Only the incarnation it was bound to (stamped at the start for a run from before): never the name's now.
+      const id=run.parentIncarnation;
+      return {valid:()=>id!==undefined&&records.incarnations.current(run.house,run.parent)?.id===id&&active.name(run.house,run.parent),home:homeAccess.bound(run.house,run.parent,id)};
+    },
+    passFiles: (run,files,bound)=>{const home=bound??homeAccess.capture(run.house,run.parent);return scoutArtifacts.pass(run,files,(day,name,bytes)=>home.run((volume)=>inboxes.save(volume,day,name,bytes)),placed.find(p=>p.house===run.house&&p.pet===run.parent)?.agent.home??"/home/agent");},
     title: (house,pet)=>{const found=appliedHousehold?.houses.find(h=>h.name===house)?.pets.find(p=>p.name===pet);return found?petDisplay(found):pet;},
     fileNames: async (run,ids)=>Object.fromEntries((await scoutArtifacts.list(run)).filter(f=>ids.includes(f.id)).map(f=>[f.id,f.name])),
     setupProgress: async run=>{
@@ -578,43 +770,49 @@ export async function startDaemon(deps: DaemonDeps) {
   const connectorWrites = new ConnectorWrites(records, { ask: async (caller, write, signal) => {
     const answer = await chat.ownerCard(caller.house, caller.pet, connectorWriteCard(write), signal);
     return answer === "approved" || answer === "denied" ? answer : undefined;
-  } });
-  const mailInboxFiles = new PetInboxFiles(homesDirectory(paths));
-  const mailOutboxFiles = new PetOutboxFiles(homesDirectory(paths));
+  } }, Date.now, undefined, (caller) => records.incarnations.current(caller.house, caller.pet)?.id);
+  const mailInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
+  const mailOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const mailConnectors = new MailConnectors(records, {
-    read: (caller, path, max) => mailOutboxFiles.read(petVolume(caller.house, caller.pet), path, max),
-    save: (caller, name, bytes) => mailInboxFiles.save(petVolume(caller.house, caller.pet), new Date().toISOString().slice(0, 10), name, bytes),
+    read: homeAccess.outboxReader(mailOutboxFiles),
+    save: homeAccess.inboxSaver(mailInboxFiles),
   }, { ask: async (caller, send, signal) => {
     const answer = await chat.ownerCard(caller.house, caller.pet, mailApprovalCard(send), signal);
     return answer === "approved" || answer === "denied" ? answer : undefined;
-  } }, undefined, undefined, connectorWrites);
+  } }, undefined, undefined, connectorWrites, (caller) => records.incarnations.current(caller.house, caller.pet)?.id);
   const mailRoutes = mailConnectorRoutes(mailConnectors);
   const microsoftConnectors = new MicrosoftConnectors(records, undefined, undefined, undefined, connectorWrites);
   const microsoftRoutes = microsoftConnectorRoutes(microsoftConnectors);
   const googleConnectors = new GoogleConnectors(records, undefined, undefined, undefined, connectorWrites, {
-    read: (caller, path, max) => mailOutboxFiles.read(petVolume(caller.house, caller.pet), path, max),
-    save: (caller, name, bytes) => mailInboxFiles.save(petVolume(caller.house, caller.pet), new Date().toISOString().slice(0, 10), name, bytes),
+    read: homeAccess.outboxReader(mailOutboxFiles),
+    save: homeAccess.inboxSaver(mailInboxFiles),
   });
-  const slackInboxFiles = new PetInboxFiles(homesDirectory(paths));
-  const slackOutboxFiles = new PetOutboxFiles(homesDirectory(paths));
+  const slackInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
+  const slackOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const slackConnectors = new SlackConnectors(records, undefined, undefined, undefined, {
-    read: (caller, path, max) => slackOutboxFiles.read(petVolume(caller.house, caller.pet), path, max),
-    save: (caller, name, bytes) => slackInboxFiles.save(petVolume(caller.house, caller.pet), new Date().toISOString().slice(0, 10), name, bytes),
+    read: homeAccess.outboxReader(slackOutboxFiles),
+    save: homeAccess.inboxSaver(slackInboxFiles),
   }, connectorWrites);
   const googleRoutes = googleConnectorRoutes(googleConnectors);
   const slackRoutes = slackConnectorRoutes(slackConnectors);
-  const whatsappInboxFiles = new PetInboxFiles(homesDirectory(paths));
-  const whatsappOutboxFiles = new PetOutboxFiles(homesDirectory(paths));
+  const whatsappInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
+  const whatsappOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const whatsappConnectors = deps.whatsapp ? new WhatsAppConnectors(records, deps.whatsapp, {
-    read: (caller, path, max) => whatsappOutboxFiles.read(petVolume(caller.house, caller.pet), path, max),
-    save: (caller, name, bytes) => whatsappInboxFiles.save(petVolume(caller.house, caller.pet), new Date().toISOString().slice(0, 10), name, bytes),
+    read: homeAccess.outboxReader(whatsappOutboxFiles),
+    save: homeAccess.inboxSaver(whatsappInboxFiles),
   }, connectorWrites, undefined, undefined, text => events.info(text)) : undefined;
   const whatsappRoutes = whatsappConnectors ? whatsappConnectorRoutes(whatsappConnectors) : async () => undefined;
-  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey);
+  /** Every connector's connections, for what they all do alike (stop; forget a deleted bot). */
+  const connectorServices = [googleConnectors, microsoftConnectors, mailConnectors, slackConnectors, whatsappConnectors];
+  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
+    of: (house, pet) => records.incarnations.current(house, pet)?.id,
+    // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
+    live: active.incarnation,
+  });
   const crons = deps.crons ? new Crons(deps.crons, delivery,
     (house, pet) => placed.some((item) => item.house === house && item.pet === pet && profileOf(item).crons),
     (message) => events.info(message), undefined,
-    (house, pet) => placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet)) : undefined;
+    (house, pet) => placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && active.name(house, pet)) : undefined;
   let subjects: StatusReport["subjects"] = [];
   const modelCatalog = new AgentModels({
     agents, configured: () => config.load(), applied: () => ({ keys: appliedHousehold?.keys ?? [], pets: placed }),
@@ -648,7 +846,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const kept = keptVms();
     const unreadable = deletions.unreadable();
     return {
-      state, subjects, ...(kept.length ? { kept } : {}), ...(unreadable.broken || unreadable.entries ? { deletionRecords: unreadable } : {}),
+      state, subjects, ...(kept.length ? { kept } : {}), ...(homeLeftovers.length ? { homeLeftovers } : {}), ...(unresolvedHomes.length ? { unresolvedHomes: unresolvedHomes.map(({ house, name, why }) => `${homeArchive.home(homeVolume(house, name))} (${why})`) } : {}), ...(unreadable.broken || unreadable.entries ? { deletionRecords: unreadable } : {}), // home-paths: names a home to the owner
       pets: shown ?? placed.map(({ house, pet, agent }) => ({ house, pet, agent: agent.name, container: petContainer(house, pet), state: "unknown" })),
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
@@ -791,13 +989,14 @@ export async function startDaemon(deps: DaemonDeps) {
   pets.protectFolders(() => protectedFolderList(paths));
   // A bot's requests for host folders: each approved in the chat, applied once the bots it touches finish their turns.
   const volumeRequests = new VolumeRequests({
+    identities: (house, bots) => Object.fromEntries(bots.map((bot) => [bot, active.name(house, bot) ? records.incarnations.current(house, bot)?.id : undefined])),
     house: name => appliedHousehold?.houses.find(house => house.name === name),
     current: async name => (await config.load()).houses.find(house => house.name === name),
     volumes: () => (appliedHousehold?.houses ?? []).flatMap(house => (house.volumes ?? []).map(volume => ({ ...volume, house: house.name }))),
     protectedDirs: () => protectedFolders(paths),
     msbShareCheck: (share) => pets.msbIsolation([share]),
-    write: async (house, name, volume, expected) => {
-      if (volume) await config.putVolume(house, name, { path: volume.path, access: volume.access, bots: volume.bots, note: volume.note }, { create: expected === null, expected });
+    write: async (house, name, volume, expected, verify) => {
+      if (volume) await config.putVolume(house, name, { path: volume.path, access: volume.access, bots: volume.bots, note: volume.note }, { create: expected === null, expected, ...(verify ? { verify } : {}) });
       else await config.removeVolume(house, name, expected ?? undefined);
       await applyConfig();
     },
@@ -921,6 +1120,45 @@ export async function startDaemon(deps: DaemonDeps) {
     }));
     return [...listed, ...left];
   };
+  /** Agents' incarnations: what a bot's (and its sideworkers') things are bound to, never a reusable name (D-37). */
+  const incarnations = records.incarnations;
+  /**
+   * The sideworkers whose private homes are the bot's: those its incarnation `parent` spawned whose home is recorded as
+   * theirs still (never one another agent under the name took up since). Recorded, never inferred: a home with no
+   * recorded owner is never taken.
+   */
+  const ownedWorkers = (house: string, pet: string, parent: string | undefined): string[] =>
+    parent ? incarnations.children(parent).filter((child) => child.name !== pet && incarnations.owner(house, child.name) === child.id).map((child) => child.name) : [];
+  /**
+   * Whether the home under the name is there and not to be taken by a new agent of the name: it has no recorded owner
+   * (nothing says whose it is), or its owner is retired (a former agent's, to be archived first). One that cannot be
+   * looked at counts as such.
+   */
+  const homeOfAnother = async (house: string, name: string): Promise<boolean> => {
+    if (!attributed) return false; // nothing is refused for whose a home is before the homes are attributed
+    const owner = incarnations.owner(house, name);
+    if (owner !== undefined && incarnations.byId(owner)?.retired === undefined) return false;
+    try { return await homeArchive.exists(homeVolume(house, name)); } catch { return true; } // home-paths: looks whether a home is there
+  };
+  /** Whether the bot's own home is its incarnation's, as recorded: never inferred (a home with no owner is nobody's to take). */
+  const ownsHome = (house: string, pet: string, incarnation: string | undefined): boolean => !!incarnation && incarnations.owner(house, pet) === incarnation;
+  /**
+   * Why the name cannot be a new bot now (one owner per name, D-37): a running sideworker or scout run holds it, it is
+   * a helper's live incarnation's, a deletion of it is in force, or the home under it is unresolved (nothing says whose
+   * it is). A record not in force (skipped, waiting for the owner) is no hold, nor a bot's live or dormant incarnation:
+   * a bot taken out by hand and put back is the same bot.
+   */
+  const nameInUse = (house: string, name: string): string | undefined => {
+    const helper = (parent: string | undefined, what: string) => `this name is in use by ${what}${parent ? ` of ${parent}` : ""}; pick another name or wait until it is gone`;
+    const worker = sideworkers.worker(house, name);
+    if (worker) return helper(worker.parent, "a sideworker");
+    if (scouts.holdsName(house, name)) return helper(scouts.run(house, name)?.parent, "a scout run");
+    const live = incarnations.current(house, name);
+    if (live && live.role !== "bot") return helper(live.parent ? incarnations.byId(live.parent)?.name : undefined, "a sideworker");
+    if (deletions.has(house, name)) return "an earlier deletion of this name is still being carried out; pick another name, or wait until it is done (`house kept` shows how it goes)";
+    if (unresolvedHomes.some((home) => home.house === house && home.name === name)) return `the home folder ${homeArchive.home(homeVolume(house, name))} is from before Household recorded whose each home is, and nothing says whose it is; move it out of that folder, or delete it, first`; // home-paths: names a home to the owner
+    return undefined;
+  };
   // Removals run on the reload queue, after a fresh listing of the VMs: no VM is created meanwhile, and none is missed.
   const removal: Omit<RemovalDeps, "config"> = {
     deletions, exclusive: (job) => enqueue(async () => { await pets.inventory(); return job(); }), kept: keptVms,
@@ -931,7 +1169,109 @@ export async function startDaemon(deps: DaemonDeps) {
       const recorded = pets.vmOf(house, pet)?.placement?.split("/")[0];
       if (recorded === "bot" || recorded === "sideworker" || recorded === "scout") return recorded;
       return sideworkers.worker(house, pet) ? "sideworker" : scouts.run(house, pet) ? "scout" : "bot";
-    }, vms: (house) => pets.vmsOf(house), heldByHelper: (house, pet) => !!sideworkers.worker(house, pet) || scouts.holdsName(house, pet) };
+    }, vms: (house) => pets.vmsOf(house), heldByHelper: (house, pet) => !!sideworkers.worker(house, pet) || scouts.holdsName(house, pet),
+    homeRefusal: async (house, pet, files) => {
+      const own = incarnations.held(house, pet)?.id;
+      return homeArchive.refusal(house, [...(ownsHome(house, pet, own) ? [pet] : []), ...ownedWorkers(house, pet, own)].map((name) => homeVolume(house, name)), files); // home-paths: a deletion's checks, on the reload queue
+    },
+    sideworkersOf: (house, pet) => sideworkers.list(house).filter((worker) => worker.parent === pet).map((worker) => worker.name),
+    leftBehind: async (house, pet) => records.hasBotRecords(house, pet) || ownedWorkers(house, pet, incarnations.held(house, pet)?.id).length > 0 || await homeArchive.exists(homeVolume(house, pet)), // home-paths: looks whether a home is there
+    leftNames: async (house) => [...new Set([...records.botsWithRecords(house), ...(await homeArchive.homes()).filter((home) => home.house === house).map((home) => home.name), ...incarnations.ofHouse(house).filter((each) => each.role === "bot").map((each) => each.name)])],
+    // The name's live or dormant incarnation (a bot from before incarnations, out of the config): what a deletion takes.
+    incarnation: (house, name) => incarnations.held(house, name)?.id,
+    nameInUse,
+    nameRole: (house, name) => {
+      if (sideworkers.worker(house, name)) return "sideworker";
+      if (scouts.holdsName(house, name)) return "scout";
+      const recorded = pets.vmOf(house, name)?.placement?.split("/")[0];
+      if (recorded === "sideworker" || recorded === "scout") return recorded;
+      const last = incarnations.last(house, name);
+      if (last) return last.role;
+      return sideworkers.usedName(house, name) ? "sideworker" : recorded === "bot" ? "bot" : undefined;
+    } };
+  /**
+   * Everything a deleted bot's name holds besides its VM, disk and home, in the records and in this daemon's memory
+   * (`BotScopes`): a bot placed again under its name, even in this reload, finds none of it. Every store and service
+   * that keeps something of a bot by its name is registered here (test/app/bot-scoped.test.ts scans for one missing).
+   */
+  const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet) => records.forgetBot(house, pet) }, [
+    { scope: "mailbox", forgetBot: (house, pet) => delivery.forget(house, pet) },
+    { scope: "chat places", forgetBot: (house, pet) => chat.forget(house, pet) },
+    // Its own, and its sideworkers' (whose threads name it as their parent).
+    // (its sideworkers' by their incarnations: never a name another agent lives under now).
+    { scope: "placement record", forgetBot: (house, pet, incarnation) => {
+      const workers = incarnation ? incarnations.children(incarnation).filter((child) => { const live = incarnations.current(house, child.name); return !live || live.id === child.id; }).map((child) => child.name) : [];
+      for (const name of [pet, ...workers]) records.delete(lastPlacementKey(house, name));
+    } },
+    { scope: "network grants", forgetBot: (house, pet) => networkRequests.forget(house, pet) },
+    { scope: "secret requests", forgetBot: (house, pet) => secretRequests.forget(house, pet) },
+    { scope: "folder requests", forgetBot: (house, pet) => volumeRequests.forget(house, pet) },
+    { scope: "connector writes", forgetBot: (house, pet, incarnation) => connectorWrites.forgetBot(house, pet, incarnation) },
+    { scope: "scout drafts", forgetBot: (house, pet) => scoutDrafts.forget(house, pet) },
+    { scope: "capability drafts", forgetBot: (house, pet) => capabilities.forgetDrafts(house, pet) },
+    { scope: "inbox audiences", forgetBot: (house, pet) => houseInboxes.forgetBot(house, pet, records.keysWithPrefix(`house.inboxes.v1.${house}/`).map((key) => key.slice(`house.inboxes.v1.${house}/`.length))) },
+    { scope: "sideworker names", forgetBot: (house, pet) => sideworkers.forgetBot(house, pet) },
+    // Every connector's connections: a deleted bot bound to none (its sends and work under way cancelled).
+    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => { for (const connectors of connectorServices) connectors?.forgetBot(house, pet, incarnation); } },
+    { scope: "history allowance", forgetBot: (house, pet) => histories.forgetBot(house, pet) },
+    { scope: "previews", forgetBot: (house, pet) => previews.closePet({ house, pet }, "its bot was deleted") },
+    { scope: "metrics", forgetBot: (house, pet) => monitoring?.forgetBot(house, pet) },
+  ]);
+  /**
+   * The admin's edits of bots' homes, through a handle each (`homeAccess`), the bot still in the config: never one into a
+   * home being moved, nor one recreating it after, nor one into a replacement's.
+   */
+  const adminHomes = guardedHomes(homeAccess, async (house, pet) => {
+    if (!(await config.load()).houses.find((each) => each.name === house)?.pets.some((each) => each.name === pet)) throw new NotFoundError("bot not found");
+  }, new PetInstructions(homesRoot(paths)), new PetSkills(homesRoot(paths))); // home-paths: the stores' folder: they write only through handles
+  const botData: BotDataDeps = {
+    deletions, homes: homeArchive, memory: (house, pet) => deps.memory?.entries(house, pet) ?? [], forget: (house, pet, incarnation) => botScopes.forget(house, pet, incarnation), now: Date.now,
+    workers: (house, pet, incarnation) => ownedWorkers(house, pet, incarnation), locked: (house, pet, work) => homeLocks.run(house, pet, work),
+    ownsHome, unowned: (house, name) => incarnations.owner(house, name) === undefined, attributed: () => attributed,
+    superseded: (intent) => { const now = incarnations.held(intent.house, intent.pet); return intent.incarnation !== undefined && now !== undefined && now.id !== intent.incarnation; },
+    release: (house, names, incarnation) => {
+      if (!incarnation) return;
+      const owners = new Set([incarnation, ...incarnations.children(incarnation).map((child) => child.id)]);
+      for (const name of names) { const owner = incarnations.owner(house, name); if (owner && owners.has(owner)) incarnations.release(house, name, owner); }
+    },
+  };
+  /**
+   * Removes what deletions set aside in `.deleting`, in the background, one sweep at a time (one asked meanwhile runs
+   * after it): only what the records say was set aside to delete, nothing when they cannot be read. What stays (a
+   * removal that failed, a mount inside, anything not recorded) is told to the owner (house doctor) and swept again
+   * after the next reload; it never holds a name.
+   */
+  let sweeping: Promise<void> | undefined;
+  let sweepAgain = false;
+  /** Stopping the daemon stops a sweep under way (its helper killed): the next start goes on from where it was. */
+  const sweepStop = new AbortController();
+  const sweepHomes = (): Promise<void> => {
+    if (sweeping) { sweepAgain = true; return sweeping; }
+    sweeping = (async () => {
+      do {
+        sweepAgain = false;
+        try {
+          const names = deletions.removable();
+          if (!names) {
+            homeLeftovers = ["the records of what to delete cannot be read: nothing set aside is removed until they are looked at"];
+            continue;
+          }
+          // Only what may go (its move recorded as done, or its deletion over); recorded and not there, then, it is gone.
+          const keep = (deletions.asides() ?? []).map((entry) => entry.name).filter((name) => !names.includes(name));
+          const { removed, left, absent } = await homeArchive.sweepAside(names, { keep, signal: sweepStop.signal });
+          if (sweepStop.signal.aborted) return;
+          deletions.clearAsides([...removed, ...absent]);
+          homeLeftovers = left.map((each) => `${homeArchive.aside(each.name)} (${each.error})`);
+          for (const each of left) logFailure(() => `a deleted bot's home folder set aside at ${homeArchive.aside(each.name)} could not be removed yet (${each.error}); each reload tries again`);
+        } catch (error) {
+          if (sweepStop.signal.aborted) return;
+          homeLeftovers = [loggable(error)];
+          logFailure(() => `deleted bots' home folders could not be swept: ${loggable(error)}`);
+        }
+      } while (sweepAgain);
+    })().finally(() => { sweeping = undefined; });
+    return sweeping;
+  };
   /**
    * Carries out the deletions in force, each on the VM it names, before anything is placed: each intent is done the
    * moment its VM and disk are gone, so nothing later in the reload (nor a crash) can make another carry it out on a
@@ -945,50 +1285,163 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   const runDeletions = async (before: ReadonlySet<string>): Promise<Set<string>> => {
     const carriedOut: DeletionIntent[] = [];
+    /**
+     * Whether the name is another incarnation's now than the one the intent deletes (one put in its place since: a
+     * replacement): then the intent touches nothing. The intent's own one, live, dormant or retired by it, is not.
+     */
+    const superseded = (intent: DeletionIntent): boolean => {
+      const bound = deletions.all().find((each) => each.id === intent.id)?.incarnation ?? intent.incarnation;
+      const now = incarnations.held(intent.house, intent.pet);
+      return bound !== undefined && now !== undefined && now.id !== bound;
+    };
+    /** Ends an intent the name moved on from: recorded as superseded, nothing of either agent touched. */
+    const supersede = (intent: DeletionIntent) => {
+      ended(intent.id, { pet: intent.pet, vm: "superseded", disk: "kept", note: "a bot was put in its place since it was asked" });
+      deletions.done(intent.id);
+      events.info(`bot ${intent.house}/${intent.pet}: its deletion was not carried out: the name is another bot's now; nothing was removed`);
+    };
     // One snapshot of what to delete: its names' access is revoked, and exactly those intents are carried out. One
-    // asked while the revocation is published waits for the next reload (held back meanwhile: still in force).
-    const snapshot = deletions.active();
+    // asked while the revocation is published waits for the next reload (held back meanwhile: still in force). An intent
+    // whose name is another's now ends first, before anything of anyone's access changes.
+    const snapshot = deletions.active().filter((intent) => {
+      if (roleOfIntent(intent) === "scout" || !superseded(intent)) return true;
+      supersede(intent);
+      return false;
+    });
     // Their access first: an agent placed now under a name to delete loses its token, published (gateway and
-    // directory), before its VM is touched. A failure stops here, deleting nothing.
-    const asked = new Set(snapshot.map((intent) => `${intent.house}/${intent.pet}`));
+    // directory), before its VM is touched. A failure stops here, deleting nothing. Not for a deletion recorded before
+    // incarnations (`legacy`): it deletes its VM, as B5 asked, and touches no one's access.
+    const current = snapshot.filter((intent) => !intent.legacy);
+    const asked = new Set(current.map((intent) => `${intent.house}/${intent.pet}`));
     if (appliedHousehold && placed.some((pet) => asked.has(`${pet.house}/${pet.pet}`))) {
       const kept = placed.filter((pet) => !asked.has(`${pet.house}/${pet.pet}`));
       await applyNetwork(appliedHousehold, kept);
       placed = kept;
     }
+    if (current.length) {
+      // And their tokens gone from the registry for good, recorded with each intent before its VM is touched: so after a
+      // restart too (no network published yet), when no publication above dropped them, a name made again gets a new one.
+      network.revoke(current.map(({ house, pet }) => ({ house, pet })));
+      deletions.revoked(current.map(({ id }) => id));
+      // Each intent bound to the incarnation it deletes (one recorded without: the name's live or dormant one of its
+      // role): what is bound to it (a request under way, a pending change, a home) is the deleted bot's, never a
+      // replacement's. It is retired only once its own VM is confirmed gone (`retireDeleted`): a deletion skipped
+      // leaves it as it was. Meanwhile a deletion in force refuses its intake (inboxes, the admin's home edits).
+      for (const intent of current) {
+        if (roleOfIntent(intent) === "scout" || intent.incarnation) continue;
+        const held = incarnations.held(intent.house, intent.pet);
+        if (held?.role === roleOfIntent(intent)) deletions.bind(intent.id, held.id);
+      }
+      // No chat routes to them any more: a message for one now is told it is no longer in the channel, never queued.
+      for (const { house, pet } of current) chat.unroute(house, pet);
+    }
+    /** How each intent's VM and disk went (`ended` then) and its records' end, once all else of it is done. */
+    const finish = (intent: DeletionIntent, teardown: Teardown, files?: FilesOutcome) => {
+      const what = `bot ${intent.house}/${intent.pet}`;
+      ended(intent.id, { pet: intent.pet, vm: teardown.vm, disk: teardown.disk, ...(teardown.diskKept ? { note: `its disk ${teardown.diskKept} is kept: nothing proves whose it is` } : {}), ...files });
+      if (teardown.diskKept) {
+        deletions.keepDisk(intent.id, teardown.diskKept);
+        events.error(`${what}: its VM was deleted; its Docker disk ${teardown.diskKept} is kept, as nothing proves whose it is any more`);
+      } else deletions.done(intent.id);
+      carriedOut.push(intent);
+      const filesText = !files ? " (its home volume stays)" : files.files === "archived" ? `; its home and memory archived in ${files.archive}, its memory, scheduled tasks and queue cleared` : "; its home deleted, its memory, scheduled tasks and queue cleared";
+      if (teardown.vm === "deleted" && teardown.disk === "deleted") events.info(`removed ${petContainer(intent.house, intent.pet)} and its Docker disk, as asked${filesText}`);
+      else if (!teardown.diskKept) events.info(`${what}: its VM ${teardown.vm === "deleted" ? "was deleted" : "was gone already"}; its Docker disk ${teardown.disk === "deleted" ? "deleted" : "kept: not proven its"}${files ? filesText : ""}`);
+      else if (files) events.info(`${what}${filesText}`);
+    };
+    /** A bot's deletion that takes its files, its VM confirmed gone: exactly the incarnation it was bound to is retired. */
+    const retireDeleted = (intent: DeletionIntent) => {
+      const bound = deletions.all().find((each) => each.id === intent.id)?.incarnation ?? intent.incarnation;
+      if (bound && roleOfIntent(intent) === "bot" && intent.files) incarnations.retire(bound);
+    };
+    const failed = (intent: DeletionIntent, error: unknown, files: boolean) => {
+      try { deletions.fail(intent.id, loggable(error)); } catch { /* it stays as it was, and is tried again all the same */ }
+      logFailure(() => `bot ${intent.house}/${intent.pet}: ${files ? "its files could not be removed yet" : "its VM and Docker disk could not be deleted yet"} (each reload tries again): ${loggable(error)}`);
+    };
+    // First every VM and disk (a bot's sideworkers', which mount its home, among them), then what deleted bots leave.
+    const purging: DeletionIntent[] = [];
     for (const taken of snapshot) {
       // As the records have it now (a phase moved on by an earlier pass is not redone); gone or set aside: nothing.
       const intent = deletions.active().find((each) => each.id === taken.id);
       if (!intent) continue;
       const what = `bot ${intent.house}/${intent.pet}`;
+      // A bot's deletion that takes its files (`files`): its data goes once its VM is confirmed gone, never before.
+      const purge = intent.files !== undefined && roleOfIntent(intent) === "bot" && !intent.legacy;
+      // Its VM and disk dealt with already (an earlier pass, cut off or failed while its files went): not looked at again.
+      if (intent.phase === "purging" && intent.teardown) {
+        freshTokens.add(`${intent.house}/${intent.pet}`);
+        purging.push(intent);
+        continue;
+      }
       try {
-        const result = await pets.deleteVm({ house: intent.house, pet: intent.pet, ...(intent.vm ? { vm: intent.vm } : {}), ...(intent.disk ? { disk: intent.disk } : {}), phase: intent.phase === "proposed" ? "asked" : intent.phase }, (phase, disk) => deletions.mark(intent.id, phase, disk));
+        // Keeping its files needs its homes movable into the archive: checked before its VM is touched, so a home that
+        // went onto another disk since it was asked holds the deletion back with its VM, not halfway.
+        if (purge && intent.files === "keep") {
+          const refusal = await homeArchive.refusal(intent.house, [...(ownsHome(intent.house, intent.pet, intent.incarnation) ? [intent.pet] : []), ...ownedWorkers(intent.house, intent.pet, intent.incarnation)].map((name) => homeVolume(intent.house, name)), "keep"); // home-paths: a deletion's checks, on the reload queue
+          if (refusal) throw new HouseholdError(refusal);
+        }
+        // A deletion of a bot's files alone waits, in force, while a deletion of a VM under its name is (one recorded
+        // before incarnations, `Deletions.filesBeside`; one retrying when a workspace's deletion planned the files):
+        // the VM goes first, then the files, never skipped for a VM about to go.
+        if (!intent.vm && !intent.legacy && deletions.active().some((each) => each.id !== intent.id && each.vm && each.house === intent.house && each.pet === intent.pet)) continue;
+        // One recorded before incarnations with no VM to delete has nothing left to do (B5 asked nothing more of it).
+        if (intent.legacy && !intent.vm) { finish(intent, { vm: "absent", disk: "kept" }); continue; }
+        const result = await pets.deleteVm({ house: intent.house, pet: intent.pet, ...(intent.vm ? { vm: intent.vm } : {}), ...(intent.disk ? { disk: intent.disk } : {}), ...(intent.legacy ? { vmOnly: true } : {}), phase: intent.phase === "proposed" ? "asked" : intent.phase === "purging" ? "vm-gone" : intent.phase }, (phase, disk) => deletions.mark(intent.id, phase, disk));
         if ("skipped" in result) {
-          ended(intent.id, { pet: intent.pet, vm: "skipped", disk: "kept", note: result.skipped });
+          ended(intent.id, { pet: intent.pet, vm: "skipped", disk: "kept", note: result.skipped, ...(purge ? { files: "pending" as const } : {}) });
           deletions.skip(intent.id, result.skipped);
           events.error(`${what}: not deleted, ${result.skipped}; nothing of it was removed`);
           continue;
         }
-        // Whatever is placed under its name next gets a new token: never the one the deleted VM had.
-        freshTokens.add(`${intent.house}/${intent.pet}`);
+        // Whatever is placed under its name next gets a new token: never the one the deleted VM had (one recorded before
+        // incarnations revokes nothing: whoever has the name now is not its).
+        if (!intent.legacy) freshTokens.add(`${intent.house}/${intent.pet}`);
+        retireDeleted(intent);
+        const teardown: Teardown = { vm: result.vm, disk: result.disk, ...(result.diskKept ? { diskKept: result.diskKept } : {}) };
         // The helper first, for good: a sideworker's record gone, a scout run ended, both written before the intent is
         // done. A failure (or a crash) between leaves the intent in force: the name stays held, and the next reload
         // retires it again, then clears the intent; never a live record left to bring the VM back.
-        if (roleOfIntent(intent) === "sideworker") sideworkers.vmDeleted(intent.house, intent.pet);
+        if (roleOfIntent(intent) === "sideworker") {
+          sideworkers.vmDeleted(intent.house, intent.pet);
+          // Its close complete: its incarnation (the one the intent was bound to) is retired, never another's.
+          const bound = deletions.all().find((each) => each.id === intent.id)?.incarnation ?? intent.incarnation;
+          if (bound) incarnations.retire(bound);
+        }
         if (roleOfIntent(intent) === "scout") scouts.vmDeleted(intent.house, intent.pet);
-        ended(intent.id, { pet: intent.pet, vm: result.vm, disk: result.disk, ...(result.diskKept ? { note: `its disk ${result.diskKept} is kept: nothing proves whose it is` } : {}) });
-        if (result.diskKept) {
-          deletions.keepDisk(intent.id, result.diskKept);
-          events.error(`${what}: its VM was deleted; its Docker disk ${result.diskKept} is kept, as nothing proves whose it is any more`);
-        } else deletions.done(intent.id);
-        carriedOut.push(intent);
-        if (result.vm === "deleted" && result.disk === "deleted") events.info(`removed ${petContainer(intent.house, intent.pet)} and its Docker disk, as asked (its home volume stays)`);
-        else if (!result.diskKept) events.info(`${what}: its VM ${result.vm === "deleted" ? "was deleted" : "was gone already"}; its Docker disk ${result.disk === "deleted" ? "deleted" : "kept: not proven its"}`);
-      } catch (error) {
-        try { deletions.fail(intent.id, loggable(error)); } catch { /* it stays as it was, and is tried again all the same */ }
-        logFailure(() => `${what}: its VM and Docker disk could not be deleted yet (each reload tries again): ${loggable(error)}`);
-      }
+        // A bot taken out by hand but still named in the config: those fields cleared once its VM is confirmed its own
+        // and gone (never on a skip), recorded once done (a crash does it again: the VM step is passed through again).
+        // One that cannot be (an inbox it alone gets silently) holds its deletion back, with why.
+        if (intent.references === "pending") {
+          await config.removeReferences(intent.house, intent.pet);
+          deletions.referencesCleared(intent.id);
+        }
+        if (!purge) { finish(intent, teardown); continue; }
+        // Recorded before anything of the bot's data goes: from here on, a crash or a failure resumes with its files.
+        deletions.purging(intent.id, teardown);
+        purging.push({ ...intent, phase: "purging", teardown });
+      } catch (error) { failed(intent, error, false); }
     }
+    // What mounts their homes is read afresh, never from an earlier listing (a restart's first pass may delete no VM).
+    if (purging.length) {
+      try { await pets.progress.run("reading VM inventory", () => pets.inventory()); }
+      catch (error) { for (const intent of purging) failed(intent, error, true); purging.length = 0; }
+    }
+    for (const intent of purging) {
+      try {
+        // Its home is mounted by its sideworkers' VMs too: none may be left (their deletions ran above; one that failed
+        // waits, and so does this). A sideworker's record with no VM is retired here: never placed for a bot made again
+        // under its name.
+        const workers = sideworkers.list(intent.house).filter((worker) => worker.parent === intent.pet).map((worker) => worker.name);
+        if (pets.vmOf(intent.house, intent.pet)) throw new HouseholdError("a VM is under its name again: its files go once that one is deleted");
+        const mounting = [...new Set([...workers, ...pets.vmsOf(intent.house).filter((name) => pets.vmOf(intent.house, name)?.placement === placementOf({ role: "sideworker", parent: intent.pet }))])].filter((name) => pets.vmOf(intent.house, name));
+        if (mounting.length) throw new HouseholdError(`its home is still mounted by the VMs of its sideworkers ${mounting.join(", ")}: its files go once those are deleted`);
+        for (const name of workers) sideworkers.vmDeleted(intent.house, name);
+        const files = await pets.progress.run("removing the deleted bot's files", () => purgeBotData(botData, intent.id), intent);
+        finish(intent, intent.teardown!, files);
+      } catch (error) { if (error instanceof SupersededError) supersede(intent); else failed(intent, error, true); }
+    }
+    // Homes set aside are removed in the background, off the reload queue: a big one holds no reload, removal or spawn.
+    void sweepHomes();
     // A helper deleted now is never placed again in this reload, whenever it was asked: a helper has no "put back".
     const held = heldForDeletion(before, carriedOut, deletions.active());
     for (const intent of carriedOut) if (roleOfIntent(intent) !== "bot") held.add(`${intent.house}/${intent.pet}`);
@@ -1025,9 +1478,41 @@ export async function startDaemon(deps: DaemonDeps) {
       const checked = scouts.expanded(sideworkers.expanded(allowed));
       placePets(agents, checked, knownChannelKinds()); // before any docker work: an unknown agent or key changes nothing
       assertOwners(checked.houses); // nor an owner id typed wrong
+      // The sideworkers' recovery, if the start could not list the VMs: once a listing works.
+      if (recoveryPending) {
+        try { await pets.inventory(); recoverSideworkers(); recoveryPending = false; }
+        catch (error) { logFailure(() => `the sideworkers' recovery waits: the VMs could not be listed (${loggable(error)}); each reload tries again`); }
+      }
+      // The homes from before owners were recorded attributed, if that is not done yet; then those it left (a VM under
+      // the name, one that cannot be moved) archived once they can be: never given to a bot configured since.
+      await ownHomes();
+      // A bot added under a name whose home is a former agent's (a retired owner's: a closed sideworker's, say) never
+      // takes it up: that home is archived first, through a deletion of its own, and the bot starts with an empty one.
+      for (const house of configured.houses) for (const pet of house.pets) {
+        if (roleOf(pet) !== "bot" || incarnations.held(house.name, pet.name) || nameInUse(house.name, pet.name) !== undefined) continue;
+        const owner = incarnations.owner(house.name, pet.name);
+        if (owner === undefined || incarnations.byId(owner)?.retired === undefined) continue;
+        try {
+          if (!(await homeArchive.exists(homeVolume(house.name, pet.name)))) continue; // home-paths: looks whether a home is there
+          before.add(deletions.requestFiles(house.name, pet.name, "keep", owner, true));
+          events.info(`workspace ${house.name}: bot ${pet.name} is new, and the home folder under its name was a former agent's: it is archived first, and the bot starts with an empty home`);
+        } catch (error) { logFailure(() => `${house.name}/${pet.name}: the former agent's home under its name could not be set to be archived: ${loggable(error)}`); }
+      }
       // Deletions before anything is placed: a name whose VM is still to be deleted is not placed (nor its sideworkers),
       // with no token, directory entry or mailbox, until it is.
       const held = await runDeletions(before);
+      // A bot of the config with no live incarnation whose name is not held (no deletion in force, no running helper):
+      // its dormant one (a bot from before incarnations, taken out by hand) is revived, the same bot with its home; else
+      // it is a bot added and gets a new one, unless the home under its name is not to be its (no owner recorded, or a
+      // former agent's still there): then it has none, and is not placed (below). Nothing else makes one here: a
+      // helper's comes with its spawn.
+      for (const house of configured.houses) for (const pet of house.pets) {
+        if (roleOf(pet) !== "bot" || nameInUse(house.name, pet.name) !== undefined || incarnations.current(house.name, pet.name)) continue;
+        const dormant = incarnations.dormant(house.name, pet.name);
+        if (dormant) { incarnations.revive(dormant.id); continue; }
+        if (await homeOfAnother(house.name, pet.name)) continue;
+        incarnations.ensure(house.name, pet.name, "bot");
+      }
       // The helpers again, as the deletions left them: a run they ended (`Scouts.vmDeleted`), a record they removed, is
       // not in it, so nothing deleted or ended now is placed. Checked again as before any VM work.
       const candidate = scouts.expanded(sideworkers.expanded(allowed));
@@ -1037,14 +1522,48 @@ export async function startDaemon(deps: DaemonDeps) {
       // the owner's: it runs; the record waits for their Retry or Forget.)
       const waiting = new Set(deletions.all().filter((intent) => intent.needsOwner !== undefined).map((intent) => `${intent.house}/${intent.pet}`));
       const deletionWarnings: string[] = [];
-      const composed = held.size === 0 && waiting.size === 0 ? candidate : { ...candidate, houses: candidate.houses.map((house) => {
+      // Nothing runs without its identity: a bot or sideworker with no live incarnation of its role is not placed, nor
+      // one whose home is not its own and not to be taken (no owner recorded, or a former agent's still there); the
+      // owner is told why.
+      const unidentified = new Map<string, string>();
+      /** Why each agent of the config this reload does not place is not started (its stop is logged with it). */
+      const notStarted = new Map<string, string>();
+      for (const house of candidate.houses) for (const pet of house.pets) {
+        const role = roleOf(pet);
+        if (role !== "bot" && role !== "sideworker") continue;
+        const own = incarnations.current(house.name, pet.name);
+        const identified = own?.role === role;
+        if (identified && incarnations.owner(house.name, pet.name) === own.id) continue;
+        // While the old homes are not attributed yet, one placed already (by this daemon, or running since before it)
+        // goes on as it was; a new one never starts on a home that has no owner recorded: it waits for the attribution.
+        if (!attributed && !placedOnce.has(`${house.name}/${pet.name}`) && !ownBotVm(house.name, pet.name) && incarnations.owner(house.name, pet.name) === undefined
+          && await homeArchive.exists(homeVolume(house.name, pet.name)).catch(() => true)) { // home-paths: looks whether a home is there
+          unidentified.set(`${house.name}/${pet.name}`, `its home folder ${homeArchive.home(homeVolume(house.name, pet.name))} is from before this version, and Household has not been able to look at whose the old home folders are yet (it tries again at each reload); it starts once that is done`); // home-paths: names a home to the owner
+          continue;
+        }
+        const another = await homeOfAnother(house.name, pet.name);
+        if (identified && !another) continue;
+        const why = (identified ? undefined : nameInUse(house.name, pet.name)) ?? (another ? `the home folder ${homeArchive.home(homeVolume(house.name, pet.name))} is not known to be this ${role}'s (it is from before Household recorded whose each home is, or a former agent's still there); move it out of that folder, or delete it, and it starts with an empty home` : "it has no identity of its own (Household's records of its agents are not as expected)"); // home-paths: names a home to the owner
+        unidentified.set(`${house.name}/${pet.name}`, why);
+      }
+      const composed = held.size === 0 && waiting.size === 0 && unidentified.size === 0 ? candidate : { ...candidate, houses: candidate.houses.map((house) => {
         const key = (name: string) => `${house.name}/${name}`;
         const names = new Set<string>();
         for (const pet of house.pets) {
           const parent = pet.sideworker?.parent ?? pet.scout?.parent;
-          if (held.has(key(pet.name)) || (pet.sideworker && held.has(key(pet.sideworker.parent)))) {
+          const why = unidentified.get(key(pet.name));
+          if (why !== undefined && !held.has(key(pet.name))) {
             names.add(pet.name);
-            if (deletions.has(house.name, pet.name)) deletionWarnings.push(`workspace ${house.name}: bot ${pet.name} is not started until its old VM is deleted (house doctor says how that goes)`);
+            deletionWarnings.push(`workspace ${house.name}: ${roleOf(pet)} ${pet.name} is not started: ${why}`);
+            notStarted.set(key(pet.name), why);
+          } else if (held.has(key(pet.name)) || (pet.sideworker && held.has(key(pet.sideworker.parent)))) {
+            names.add(pet.name);
+            const formerHome = deletions.active().find((intent) => intent.house === house.name && intent.pet === pet.name && intent.formerHome);
+            const why = formerHome ? `the home folder ${homeArchive.home(homeVolume(house.name, pet.name))} under its name was a former agent's and is archived first, which has not worked yet${formerHome.failure ? ` (${formerHome.failure})` : ""}; move that folder away yourself, and it starts with an empty home` // home-paths: names a home to the owner
+              : deletions.has(house.name, pet.name) ? "its earlier deletion is still being carried out (house doctor says how that goes)" : "its bot is being deleted";
+            if (formerHome) deletionWarnings.push(`workspace ${house.name}: bot ${pet.name} is not started: ${why}`);
+            else if (deletions.has(house.name, pet.name)) deletionWarnings.push(`workspace ${house.name}: bot ${pet.name} is not started until its old VM is deleted (house doctor says how that goes)`);
+            notStarted.set(key(pet.name), why);
           } else if (parent !== undefined && (waiting.has(key(pet.name)) || waiting.has(key(parent)))) {
             names.add(pet.name);
             const vm = pets.vmOf(house.name, pet.name);
@@ -1065,6 +1584,15 @@ export async function startDaemon(deps: DaemonDeps) {
       const household = guarded.household;
       const { houses } = household;
       const wanted = placePets(agents, household, knownChannelKinds());
+      // Each bot's and sideworker's home is recorded as its incarnation's as it is placed (one whose owner is retired, a
+      // former agent's under the name, is taken up; a live other owner's never).
+      // Before the homes from before owners were recorded are attributed, a home there is claimed by none.
+      for (const pet of wanted) {
+        const role = roleOf(pet), own = incarnations.current(pet.house, pet.pet);
+        if ((role !== "bot" && role !== "sideworker") || own?.role !== role) continue;
+        if (!attributed && incarnations.owner(pet.house, pet.pet) !== own.id && await homeArchive.exists(homeVolume(pet.house, pet.pet)).catch(() => true)) continue; // home-paths: looks whether a home is there
+        incarnations.claim(pet.house, pet.pet, own.id);
+      }
       // Inboxes first: an inbox left, paused or removed checks and queues nothing more while the rest of the reload
       // (VMs, channels) takes its time, and what it queued for a bot is withdrawn now (and once more at the end). Only
       // inboxes already running in the same channel: a new one waits for its channel and bots, at the end.
@@ -1094,6 +1622,7 @@ export async function startDaemon(deps: DaemonDeps) {
       appliedHousehold = household;
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
       placed = wanted;
+      for (const pet of wanted) placedOnce.add(`${pet.house}/${pet.pet}`);
       // Back to back: a channel's first message must find its pet's mailbox, and the mailboxes' notices the channel.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
@@ -1109,7 +1638,10 @@ export async function startDaemon(deps: DaemonDeps) {
       const inventory = await pets.progress.run("reading VM inventory", () => pets.inventory());
       const { started, stopped, failed } = await pets.reconcile({ wanted, inventory }, announceStopped);
       for (const pet of started) delivery.restarted(pet.house, pet.pet); // before anything reaches the new session
-      for (const { house, pet } of stopped) events.info(`bot ${house}/${pet}: stopped, not in the config; its VM and Docker disk are kept: delete it with \`house bot remove ${house} ${pet}\` or add it back`);
+      for (const { house, pet } of stopped) {
+        const why = notStarted.get(`${house}/${pet}`) ?? (configured.houses.some((each) => each.name === house && each.pets.some((item) => item.name === pet)) ? "held back (house doctor says why)" : undefined);
+        events.info(why !== undefined ? `bot ${house}/${pet}: stopped, not started: ${why}` : `bot ${house}/${pet}: stopped, not in the config; its VM and Docker disk are kept: delete it with \`house bot remove ${house} ${pet}\` or add it back`);
+      }
       // Not the reload's failure: a kept VM has no gateway token, so it reaches nothing meanwhile; a pet not placed on
       // a VM (its name taken, or its VM no longer the one read) is tried again on the next reload.
       for (const { house, pet, what, error } of failed) logFailure(() => `bot ${house}/${pet}: ${what === "stop" ? "not in the config, and its VM could not be stopped" : "not started"}: ${loggable(error)}`);
@@ -1163,7 +1695,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await config.updatePet(house, pet, { enabled: false });
     await applyConfig();
     events.info(`bot ${house}/${pet}: disabled`);
-  }, memoryOwner);
+  }, memoryOwner, bindTo);
 
   /** The web UI, or why it is off: never a reason for the daemon (and the pets) not to run. */
   /** The web API as the CLI calls it over the control socket; set when the web routes are. */
@@ -1173,7 +1705,7 @@ export async function startDaemon(deps: DaemonDeps) {
     try {
       const handle = webRoutes({
         onboarding,
-        homesDir: homesDirectory(paths),
+        homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbIsolation([share]),
         resourceAllocations: house => [...sideworkers.allocations(house), ...scouts.allocations(house), ...pets.resourceAllocations(house)],
@@ -1189,9 +1721,9 @@ export async function startDaemon(deps: DaemonDeps) {
         crons,
         houseInboxes,
         memory,
-        instructions: new PetInstructions(homesDirectory(paths)),
+        instructions: adminHomes.instructions,
         skills: new HouseSkills(houseSkillsRoot(paths.stateDir)),
-        petSkills: new PetSkills(homesDirectory(paths)),
+        petSkills: adminHomes.skills,
         // An agent lists its skills when its session starts: one made since is announced, so it is not missed.
         skillAdded: (house, pet, name) => {
           for (const each of placed.filter((item) => item.house === house && item.enabled !== false && (pet === undefined ? true : item.pet === pet))) {
@@ -1288,18 +1820,20 @@ export async function startDaemon(deps: DaemonDeps) {
       const loaded = await config.load();
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
       deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
-      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, caller => directory.profileOfCaller(caller), {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesDirectory(paths)), chat, events, (house,pet)=>{
+      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, caller => (active.name(caller.house, caller.pet) ? directory.profileOfCaller(caller) : undefined), {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesRoot(paths)), chat, events, (house,pet)=>{ // home-paths: the stores' folder: they write only through handles
         // A scout's home is in its run's storage, not among the pets' homes.
         const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
         return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
-      }), diskStatusTool({ last: (house, pet) => monitoring?.last(house, pet), now: Date.now, boot: (house, pet) => pets.bootOf(house, pet), placed: async (house, pet) => {
+      }, (caller)=>homeAccess.bound(caller.house,caller.pet,caller.incarnation)), diskStatusTool({ last: (house, pet) => monitoring?.last(house, pet), now: Date.now, boot: (house, pet) => pets.bootOf(house, pet), placed: async (house, pet) => {
         // Who is placed under the name now, in which VM; a sideworker works in its parent's home, mounted where Household placed it.
         const agent = placed.find(p => p.house === house && p.pet === pet);
         if (!agent) return undefined;
         const worker = agent.sideworker;
         return { placement: placementOf(profileOf(agent)), vm: await pets.vmIncarnation(house, pet), ...(worker ? { parent: { pet: worker.parent, home: worker.parentHome ?? agent.agent.home } } : {}) };
       } })], {redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
-        toolFailureLog(failures)) });
+        toolFailureLog(failures),
+        // Its incarnation as its request comes in: what it then writes into its home is bound to it (`homeAccess.bound`).
+        (caller) => records.incarnations.current(caller.house, caller.pet)?.id) });
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
       deps.reservedPorts?.add(agentApi.port);
       try {
@@ -1344,6 +1878,8 @@ export async function startDaemon(deps: DaemonDeps) {
     ...(deps.lifecycleClock ? { clock: deps.lifecycleClock } : {}),
   }) : undefined;
   sideworkers.start();
+  // A run from before runs were bound to their bot: bound to it as it is now (D-39), before any of it is acted on.
+  scouts.stampParents((house, pet) => records.incarnations.current(house, pet)?.id);
   scouts.start();
   monitoring?.start();
   crons?.start();
@@ -1372,6 +1908,8 @@ export async function startDaemon(deps: DaemonDeps) {
   events.info(`ready, control socket ${paths.socket}`);
 
   return {
+    /** What a bot's deletion forgets the bot in (`BotScopes`), in order. */
+    botScopes: () => botScopes.scopes(),
     /** Stops the daemon and the gateway. Pets keep running, without network until the next start. */
     async stop() {
       sideworkers.stop();
@@ -1379,11 +1917,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await monitoring?.stop();
       crons?.stop();
       connectorWrites.stop();
-      googleConnectors.stop();
-      microsoftConnectors.stop();
-      mailConnectors.stop();
-      slackConnectors.stop();
-      whatsappConnectors?.stop();
+      for (const connectors of connectorServices) connectors?.stop();
       await houseInboxes.stop();
       lifecycles?.stop();
       stopSweeping();
@@ -1392,6 +1926,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await secretRequests.stop();scoutSecretRequests.stop();
       await volumeRequests.stop();
       await previews.stop();
+      sweepStop.abort(); // a removal of a set-aside home under way stops here; the next start resumes it
       const closed = control.stop();
       pets.stopWaiting();
       // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops.

@@ -9,7 +9,7 @@ import { placePets, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
 import { assertOwners, knownChannelKinds } from "./kinds";
 import type { StatusReport } from "./daemon";
-import { keptVmLine } from "./deletions";
+import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
 import { IMAGE_REGISTRY } from "./agent-images";
 import { agentImage } from "./pet-plane";
 import { VERSION } from "./version";
@@ -145,12 +145,14 @@ export function microsandboxStorage(env: Record<string, string | undefined> = pr
  * What the daemon keeps that the config no longer has: a bot's VM stopped and kept since it left the config (by hand),
  * a deletion not carried out yet or skipped, and records of what to delete it cannot read. Warnings: the owner decides.
  */
-export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords" | "storageMoved">): Finding[] {
+export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords" | "storageMoved" | "homeLeftovers" | "unresolvedHomes">): Finding[] {
   const records = status.deletionRecords;
   return [
     // microsandbox's storage moved since the daemon started: no VM is made or changed until it is restarted.
     ...(status.storageMoved ? [{ ok: false, text: status.storageMoved }] : []),
     ...(status.kept ?? []).map((vm): Finding => ({ ok: true, warning: true, text: keptVmLine(vm) })),
+    ...(status.homeLeftovers ?? []).map((left): Finding => ({ ok: true, warning: true, text: leftoverHomeLine(left) })),
+    ...(status.unresolvedHomes ?? []).map((home): Finding => ({ ok: true, warning: true, text: unresolvedHomeLine(home) })),
     ...(records?.broken ? [{ ok: false, text: "the records of what to delete cannot be read: nothing is deleted, and no bot can be removed, until they are restored from a backup (house export keeps them)" }] : []),
     ...(records && !records.broken && records.entries ? [{ ok: true, warning: true as const, text: `${records.entries} record(s) of what to delete cannot be read: kept as they are; nothing is deleted for them` }] : []),
   ];

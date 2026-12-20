@@ -187,38 +187,36 @@ test("a reload reads its VMs once, before it changes any: a stray there by then 
   } finally { await daemon.stop(); }
 });
 
-test("`house bot remove` (the API) deletes a bot's VM and disk, and those of one kept since it left the config by hand; its home stays", async () => {
+test("`house bot remove` (the API) deletes a bot's VM and disk, and those of one kept since it left the config by hand; its files as chosen", async () => {
   const { paths, config, runtime, lines, deps } = setup();
   runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await config.addPet("work", "chair", { key: "claude" });
   await config.addPet("work", "desk", { key: "claude" });
-  runtime.volumes.set("household.work.chair.home", { "notes.md": "kept" });
   const daemon = await startDaemon(deps);
   const api = (method: "DELETE" | "GET", path: string) => callControl<ApiAnswer>(paths.socket, "/api", { method, path });
   try {
     await waitFor(() => ["sibling", "chair", "desk"].every((pet) => runtime.containers.has(`household.work.${pet}`)));
     // In the config: it leaves it, and its VM and disk go.
-    expect((await api("DELETE", "/api/houses/work/pets/chair"))!.status).toBe(200);
+    expect((await api("DELETE", "/api/houses/work/pets/chair?files=keep"))!.status).toBe(200);
     expect((await config.load()).houses[0]!.pets.map(({ name }) => name)).toEqual(["sibling", "desk"]);
     expect(runtime.containers.has("household.work.chair")).toBe(false);
     expect(runtime.disks.has("household.work.chair.test.docker")).toBe(false);
-    expect(runtime.volumes.get("household.work.chair.home")).toEqual({ "notes.md": "kept" });
-    expect(lines.some((line) => line.endsWith("removed household.work.chair and its Docker disk, as asked (its home volume stays)"))).toBe(true);
+    expect(lines.some((line) => line.includes("removed household.work.chair and its Docker disk, as asked; its home and memory archived in "))).toBe(true);
     // Kept since it left the config by hand: the same.
     await config.removePet("work", "desk");
     await callControl(paths.socket, "/reload");
     const desk = identityOf(runtime.containers.get("household.work.desk")!);
     expect((await api("GET", "/api/kept-vms"))!.body).toEqual([{ house: "work", pet: "desk", state: "stopped", vm: desk }]);
-    expect((await api("DELETE", "/api/houses/work/pets/desk"))!.status).toBe(200);
+    expect((await api("DELETE", "/api/houses/work/pets/desk?files=keep"))!.status).toBe(200);
     expect(runtime.containers.has("household.work.desk")).toBe(false);
     expect(runtime.disks.has("household.work.desk.test.docker")).toBe(false);
     expect((await api("GET", "/api/kept-vms"))!.body).toEqual([]);
     expect((await status(paths.socket))!.kept).toBeUndefined();
     expect(JSON.parse(deps.records.get("deletions.v1")!)).toEqual([]);
     // Neither: refused, and nothing changes.
-    expect(await api("DELETE", "/api/houses/work/pets/nobody")).toMatchObject({ status: 404, body: { error: "workspace 'work' has no bot 'nobody'" } });
+    expect(await api("DELETE", "/api/houses/work/pets/nobody?files=keep")).toMatchObject({ status: 404, body: { error: "workspace 'work' has no bot 'nobody'" } });
     expect([...runtime.containers.keys()]).toEqual(["household.work.sibling"]);
   } finally { await daemon.stop(); }
 });
@@ -239,13 +237,13 @@ test("a deletion survives failures and restarts, phase by phase: its VM, then th
     const chair = identityOf(runtime.containers.get("household.work.chair")!);
     // The VM cannot be removed now: the bot is out of the config, its VM stopped meanwhile, the deletion stays asked.
     runtime.removeContainer = async (name) => { if (name === "household.work.chair") throw new Error("runtime busy"); return remove(name); };
-    expect(await api("DELETE", "/api/houses/work/pets/chair")).toMatchObject({ status: 200, body: { deleting: ["chair"] } });
+    expect(await api("DELETE", "/api/houses/work/pets/chair?files=keep")).toMatchObject({ status: 200, body: { deleting: ["chair"] } });
     expect(runtime.containers.get("household.work.chair")?.state).toBe("stopped");
     expect(intents()).toMatchObject([{ house: "work", pet: "chair", reason: "bot", vm: chair, phase: "removing", failure: "runtime busy" }]);
-    expect((await status(paths.socket))!.kept).toEqual([{ house: "work", pet: "chair", state: "stopped", vm: chair, deletion: { state: "failed", note: "runtime busy" } }]);
+    expect((await status(paths.socket))!.kept).toEqual([{ house: "work", pet: "chair", state: "stopped", vm: chair, deletion: { state: "failed", note: "runtime busy", files: "keep" } }]);
     expect(lines.some((line) => line.includes("bot work/chair: its VM and Docker disk could not be deleted yet (each reload tries again): runtime busy"))).toBe(true);
     // Removed again: no "unknown bot", it is tried again (and fails again).
-    expect(await api("DELETE", "/api/houses/work/pets/chair")).toMatchObject({ status: 200, body: { deleting: ["chair"] } });
+    expect(await api("DELETE", "/api/houses/work/pets/chair?files=keep")).toMatchObject({ status: 200, body: { deleting: ["chair"] } });
     expect(intents()).toHaveLength(1);
     await daemon.stop();
     // After a restart: its VM goes; its disk cannot yet, and the intent knows its VM is gone.
@@ -255,7 +253,7 @@ test("a deletion survives failures and restarts, phase by phase: its VM, then th
     expect(runtime.containers.has("household.work.chair")).toBe(false);
     expect(runtime.disks.has("household.work.chair.test.docker")).toBe(true);
     expect(intents()).toMatchObject([{ pet: "chair", phase: "vm-gone", failure: "disk busy" }]);
-    expect((await status(paths.socket))!.kept).toEqual([{ house: "work", pet: "chair", state: "gone", vm: chair, deletion: { state: "failed", note: "disk busy" } }]);
+    expect((await status(paths.socket))!.kept).toEqual([{ house: "work", pet: "chair", state: "gone", vm: chair, deletion: { state: "failed", note: "disk busy", files: "keep" } }]);
     await daemon.stop();
     // After another: its disk goes, and nothing is left to delete.
     runtime.removeDisk = removeDisk;

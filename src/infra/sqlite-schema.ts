@@ -452,6 +452,18 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   CREATE TRIGGER whatsapp_message_delete AFTER DELETE ON whatsapp_messages BEGIN
     INSERT INTO whatsapp_message_search(whatsapp_message_search,rowid,text,versions) VALUES('delete',old.rowid,old.text,(SELECT group_concat(value->>'text', ' ') FROM json_each(coalesce(old.versions,'[]'))));
   END;`,
+  // Agents' incarnations (B6, D-37): a name is reused, an incarnation never. A bot gets one when first placed and a new
+  // one when added again after a deletion; a sideworker one on spawn, bound to its parent's. At most one live per name.
+  `CREATE TABLE incarnations (id TEXT PRIMARY KEY, house TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, parent TEXT,
+    created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ')), retired TEXT);
+  CREATE UNIQUE INDEX incarnations_live ON incarnations (house, name) WHERE retired IS NULL;
+  CREATE INDEX incarnations_parent ON incarnations (parent);`,
+  // Whose each home is (B6, D-37): the incarnation that owns the home under a name, recorded when it is placed or
+  // edited, never inferred; a deletion takes only homes its incarnation (or its sideworkers') owns.
+  `CREATE TABLE home_owners (house TEXT NOT NULL, name TEXT NOT NULL, incarnation TEXT NOT NULL, PRIMARY KEY (house, name));`,
+  // A dormant incarnation: a bot from before incarnations that the config no longer has (taken out by hand), its home
+  // its own; revived when it is put back, retired when it is deleted. Neither live nor retired, it holds its name.
+  `ALTER TABLE incarnations ADD COLUMN dormant INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** The schema version this code migrates databases to; a database with a newer one is not opened. */

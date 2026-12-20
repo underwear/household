@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
+import { HomeAccess } from "../../src/app/homes";
+import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
@@ -115,7 +117,7 @@ function fixture() {
     apply: async () => { houseInboxes.setHouses((await store.load()).houses); },
     petStates: async () => [{ house: "work", pet: "sibling", agent: "claude-code-tmux", container: "household.work.sibling", state: "running" }],
     channelProblem: () => undefined,
-    removal: { deletions, kept: () => kept, vm: (house, pet) => { const found = kept.find((vm) => vm.house === house && vm.pet === pet); return found?.vm ? { vm: found.vm } : undefined; }, vms: (house) => kept.filter((vm) => vm.house === house).map((vm) => vm.pet), heldByHelper: () => false, roleOf: () => "bot",
+    removal: { deletions, kept: () => kept, vm: (house, pet) => { const found = kept.find((vm) => vm.house === house && vm.pet === pet); return found?.vm ? { vm: found.vm } : undefined; }, vms: (house) => kept.filter((vm) => vm.house === house).map((vm) => vm.pet), heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined,
       exclusive: (job) => job(), busy: () => false, outcome: (id, pet) => outcomeOf(pet, deletions.all().find((intent) => intent.id === id), undefined) },
     state: () => "running",
     version: "0.1.0",
@@ -146,9 +148,9 @@ function fixture() {
     },
     signins: () => undefined,
     forgetSignin: async () => {},
-    instructions: new PetInstructions(join(dir, "homes")),
+    instructions: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).instructions,
     skills: new HouseSkills(join(dir, "house-skills")),
-    petSkills: new PetSkills(join(dir, "homes")),
+    petSkills: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).skills,
     homesDir: join(dir, "homes"),
     protectedDirs: () => [],
     secretValues: () => VALUES,
@@ -348,11 +350,11 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("DELETE", `${W}/inboxes/feed`, undefined, 200);
   await scan("DELETE", `${W}/channels/homepod`, undefined, 200);
   await scan("DELETE", `${W}/secrets/github`, undefined, 200);
-  await scan("DELETE", `${W}/pets/chair`, undefined, 200);
+  await scan("DELETE", `${W}/pets/chair?files=keep`, undefined, 200);
   await scan("DELETE", "/api/keys/api", undefined, 200);
   await scan("DELETE", "/api/kept-vms/work/old?vm=id:o", undefined, 200);
-  await scan("DELETE", "/api/houses/spare", undefined, 200);
-  await scan("DELETE", "/api/houses/lab", undefined, 200);
+  await scan("DELETE", "/api/houses/spare?files=keep", undefined, 200);
+  await scan("DELETE", "/api/houses/lab?files=keep", undefined, 200);
 
   // Coverage: every route of the table answered 2xx to some request of this test.
   const routes = f.handle.routes;

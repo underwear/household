@@ -3,8 +3,9 @@ import { fetched, inboxFileName, INBOX_DAYS, INBOX_DIR, type Attachment } from "
 import { DownloadRefused } from "../core/channel";
 import type { Message } from "../core/message";
 import type { PetInboxFiles } from "../infra/pet-inbox";
-import { petVolume } from "../core/names";
 import { botErrors as botErrorsOf, failureLog, type BotErrors } from "./bot-errors";
+import type { HomeHandle } from "./homes";
+import type { HomeVolume } from "../core/names";
 
 export interface FetchTiming {
   /** The waits before each new try of a download that failed passingly: one try more than there are waits. */
@@ -19,7 +20,7 @@ export const FETCH_TIMING: FetchTiming = { retriesMs: [2_000, 10_000, 30_000], a
 export type Download = (house: string, place: string | undefined, attachment: Attachment, signal: AbortSignal) => Promise<Uint8Array>;
 
 /** Where a bot's home is on the host when it is not among the pets' homes (a scout's is in its run's storage). */
-export type InboxHome = (house: string, pet: string) => { files: Pick<PetInboxFiles, "save">; volume: string } | undefined;
+export type InboxHome = (house: string, pet: string) => { files: Pick<PetInboxFiles, "save">; volume: HomeVolume } | undefined;
 
 type Log = { info(message: string): void; error(message: string): void };
 
@@ -39,6 +40,11 @@ export class AttachmentFetcher {
     private readonly homeOf: InboxHome = () => undefined,
     /** What the pet may read of why a file did not come (app/bot-errors.ts); the owner's log has the rest. */
     private readonly botErrors: BotErrors = botErrorsOf(failureLog((text) => log.error(text))),
+    /**
+     * The bot's home, bound to its incarnation as the fetch begins (`HomeAccess.capture`): a download that comes after
+     * the bot was deleted (and one made again under its name) writes nothing.
+     */
+    private readonly home: (house: string, pet: string) => Pick<HomeHandle, "run"> = () => ({ run: () => Promise.reject(new Error("no home for this bot")) }),
   ) {}
 
   /**
@@ -49,13 +55,17 @@ export class AttachmentFetcher {
     const event = message.header?.event;
     const id = event && "id" in event ? event.id : String(message.id);
     const result: Attachment[] = [];
+    // Its home as the fetch begins, before any download: nothing is saved for another bot under the name later.
+    const own = this.homeOf(house, pet);
+    const save = own ? (day: string, name: string, bytes: Uint8Array) => own.files.save(own.volume, day, name, bytes)
+      : (() => { const handle = this.home(house, pet); return (day: string, name: string, bytes: Uint8Array) => handle.run((volume) => this.files.save(volume, day, name, bytes)); })();
     for (const attachment of message.attachments ?? []) {
-      result.push(fetched(attachment) ? attachment : await this.one(house, pet, home, id, message.place, attachment));
+      result.push(fetched(attachment) ? attachment : await this.one(house, pet, home, id, message.place, attachment, save));
     }
     return result;
   }
 
-  private async one(house: string, pet: string, home: string, id: string, place: string | undefined, attachment: Attachment): Promise<Attachment> {
+  private async one(house: string, pet: string, home: string, id: string, place: string | undefined, attachment: Attachment, save: (day: string, name: string, bytes: Uint8Array) => Promise<string>): Promise<Attachment> {
     const name = `bot ${house}/${pet}: ${attachment.kind} of ${id}`;
     let bytes: Uint8Array;
     try {
@@ -68,8 +78,7 @@ export class AttachmentFetcher {
     }
     const day = new Intl.DateTimeFormat("sv-SE", { timeZone: this.timezone(), dateStyle: "short" }).format(Date.now());
     try {
-      const own = this.homeOf(house, pet);
-      const saved = await (own?.files ?? this.files).save(own?.volume ?? petVolume(house, pet), day, inboxFileName(id, attachment), bytes);
+      const saved = await save(day, inboxFileName(id, attachment), bytes);
       this.log.info(`${name} saved to ${saved}`);
       return { ...attachment, path: posix.join(home, saved) };
     } catch (error) {

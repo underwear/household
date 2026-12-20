@@ -8,6 +8,7 @@ import { identityOf, PetPlane, petChange } from "../../src/app/pet-plane";
 import { FakeRuntime } from "./fake-runtime";
 import { existsSync, readlinkSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+import type { HomeVolume } from "../../src/core/names";
 
 const agent: AgentAdapter = {
   name: "fake-agent",
@@ -379,12 +380,13 @@ test("a deletion never touches another VM under the name, another Household's, n
   runtime.containers.set("household.home.other", { state: "running", labels: { "household.owner": "you", "household.vm": "same" } });
   runtime.disks.add("household.home.other.docker");
   expect(await plane.deleteVm({ ...vm("home", "other"), vm: "id:same", phase: "asked" }, never)).toEqual({ skipped: "a VM of another Household has its name" });
-  // Covering no VM: done, nothing touched. Finding none: only a disk named for this instance goes (none here); one of a
-  // legacy name stays (it may be another's).
+  // Covering no VM, or finding none: only a disk named for this instance goes, with no VM under the name; one of a
+  // legacy name stays (it may be another's). Covering no VM with one under the name now: refused, nothing touched.
   runtime.disks.add("household.work.gone.docker");
-  expect(await plane.deleteVm({ ...vm("work", "gone"), phase: "asked" }, never)).toEqual({ done: true, vm: "absent", disk: "kept" });
+  expect(await plane.deleteVm({ ...vm("work", "gone"), phase: "asked" }, never)).toEqual({ done: true, vm: "absent", disk: "deleted" });
   expect(await plane.deleteVm({ ...vm("work", "gone"), vm: chair, phase: "asked" }, never)).toEqual({ done: true, vm: "absent", disk: "deleted" });
-  expect(runtime.calls.filter((call) => call.startsWith("rm"))).toEqual(["rm disk household.work.gone.me.docker"]);
+  expect(await plane.deleteVm({ ...vm("home", "other"), phase: "asked" }, never)).toEqual({ skipped: "a VM of another Household has its name: nothing of it is deleted while one is there" });
+  expect(runtime.calls.filter((call) => call.startsWith("rm"))).toEqual(["rm disk household.work.gone.me.docker", "rm disk household.work.gone.me.docker"]);
   expect([...runtime.disks].sort()).toEqual(["household.home.other.docker", "household.work.chair.me.docker", "household.work.gone.docker", "household.work.sibling.me.docker"]);
   // A mark that cannot be written: nothing is touched.
   await expect(plane.deleteVm({ ...vm("work", "chair"), vm: chair, phase: "asked" }, () => { throw new Error("database is locked"); })).rejects.toThrow("database is locked");
@@ -1180,7 +1182,7 @@ test("a pet's instruction link moves into its working directory once, and the pe
   const { runtime } = setup();
   const homes = tempDir(), home = join(homes, "household.work.sibling.home");
   const instructions = new PetInstructions(homes);
-  await instructions.read("work", "sibling", ".claude/CLAUDE.md"); // as an earlier Household linked it
+  await instructions.read("household.work.sibling.home" as HomeVolume, ".claude/CLAUDE.md"); // as an earlier Household linked it
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
   const moved: unknown[][] = [];
   const logged: string[] = [];
@@ -1202,7 +1204,7 @@ test("a log that cannot be written stops no VM and hides no instruction move", a
   const { runtime } = setup();
   const homes = tempDir();
   const instructions = new PetInstructions(homes);
-  await instructions.read("work", "sibling", ".claude/CLAUDE.md"); // as an earlier Household linked it
+  await instructions.read("household.work.sibling.home" as HomeVolume, ".claude/CLAUDE.md"); // as an earlier Household linked it
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
   plane.onLog({ info: () => { throw new Error("disk full"); }, error: () => { throw new Error("disk full"); } });
   const moved: string[] = [];

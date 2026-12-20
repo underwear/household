@@ -788,3 +788,11 @@ test("an edit's evidence: the digests of the text it replaces and of the text it
   expect(seen).toEqual(["before-write true true", `after:${configDigest(readFileSync(file, "utf8"))}`, `after-write ${configDigest(readFileSync(file, "utf8"))}`]);
   expect(await store.digest()).toBe(configDigest(readFileSync(file, "utf8")));
 });
+
+test("a volume's write runs the caller's last check under the config's lock, as part of the write: refused, nothing is written", async () => {
+  const { config, text } = store("houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n");
+  const before = await text();
+  let checked = false;
+  await expect(config.putVolume("work", "photos", { path: "/Users/me/Pictures", access: "read", bots: ["sibling"] }, { create: true, verify: () => { checked = true; throw new Error("sibling was made again"); } })).rejects.toThrow("sibling was made again");
+  expect([checked, await text()]).toEqual([true, before]);
+});

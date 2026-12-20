@@ -233,7 +233,7 @@ function routes(petLog?: Parameters<typeof webRoutes>[0]["petLog"]) {
     checks: channelChecks("http://127.0.0.1:1"),
     messengers: messengerSetup("http://127.0.0.1:1"),
     apply: async () => {},
-    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     petStates: async () => [],
     channelProblem: () => undefined,
     state: () => "running",

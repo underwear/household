@@ -98,7 +98,10 @@ export interface SideworkerDeps {
   /** The worker's notice (`announce`) says `text` now; with `link`, a button under it opens the worker's thread. */
   rewrite?(worker: SideworkerRecord, notice: PostedNotice, text: string, link?: string): Promise<void>;
   /** A name used again: the home kept from its earlier worker starts a new agent session, not the old one. */
-  resetSession?(house: string, name: string, agent: string): Promise<void>;
+  /** Resets the session in the home under `name`, only while its recorded owner is still `owner` (as the spawn was asked). */
+  resetSession?(house: string, name: string, agent: string, owner?: string): Promise<void>;
+  /** The incarnation the home under the name is recorded as owned by now. */
+  homeOwner?(house: string, name: string): string | undefined;
   configured(): Promise<Household>;
   reload(): Promise<unknown>;
   /**
@@ -113,9 +116,20 @@ export interface SideworkerDeps {
    * Whether a name is taken otherwise than by a configured bot or a worker: an agent still placed under it, a VM of this
    * Household under it (the live inventory), or a deletion not carried out yet.
    */
-  reserved?(house: string, name: string): Promise<boolean> | boolean;
+  reserved?(house: string, name: string, parent: string): Promise<boolean> | boolean;
   /** Runs a worker's admission (its last checks and its record) on the daemon's reload queue. */
   admit?<T>(job: () => Promise<T>): Promise<T>;
+  /** The bot's incarnation while it is active (`activity`), else undefined: a spawn is bound to the one it was asked by. */
+  parentIdentity?(house: string, pet: string): string | undefined;
+  /** A worker admitted under `name`: its incarnation, bound to its bot's (`IncarnationStore`). */
+  incarnate?(house: string, name: string, parent: string): void;
+  /**
+   * A worker's record about to be dropped: its incarnation is retired first unless a deletion of its VM is in force
+   * (which retires it once the VM is gone). A start that failed before any VM, a close, a removed bot's: the name is free
+   * again. Before the record goes: a crash between leaves a record with no live incarnation, which the next start drops
+   * (`dropUnidentified`).
+   */
+  dropped?(house: string, name: string): void;
   resolveDirectory(house: string, pet: string, cwd: string): Promise<string | undefined>;
   /** A git worktree for the worker, made in the parent's VM; undefined when `cwd` is in no repository. */
   makeWorktree?(house: string, parent: string, cwd: string, name: string): Promise<SideworkerWorktree | undefined>;
@@ -161,6 +175,36 @@ export class Sideworkers {
     for (const worker of this.records) if (worker.starting && !worker.closing) this.spawning.add(`${worker.house}/${worker.name}`);
     // A close a restart cut off: its VM still goes.
     for (const worker of this.records) if (worker.closing) deps.discard?.(worker.house, worker.name, worker.parent);
+  }
+  /**
+   * The names of every sideworker the bot has had (running or closed, as kept to hand a name back to the bot that used
+   * it): their private homes are its, and go with its files when it is deleted.
+   */
+  formerOf(house: string, pet: string): string[] {
+    const names = Object.entries(this.usedBy).filter(([key, parent]) => parent === pet && key.startsWith(`${house}/`)).map(([key]) => key.slice(house.length + 1));
+    return [...new Set([...names, ...this.list(house).filter((worker) => worker.parent === pet).map((worker) => worker.name)])];
+  }
+  /** Whether the name was a sideworker's (it stays used for good). */
+  usedName(house: string, name: string): boolean { return this.usedNames.has(`${house}/${name}`); }
+  /**
+   * A deleted bot's sideworker names are no longer handed back to a bot of its name (they stay used: no other bot gets
+   * them either): a bot made again under the name never takes up its predecessor's workers, homes or worktrees.
+   */
+  forgetBot(house: string, pet: string): void {
+    const gone = Object.keys(this.usedBy).filter((key) => key.startsWith(`${house}/`) && this.usedBy[key] === pet);
+    if (!gone.length) return;
+    this.persist(this.records, this.usedNames, Object.fromEntries(Object.entries(this.usedBy).filter(([key]) => !gone.includes(key))));
+    for (const key of gone) delete this.usedBy[key];
+  }
+  /**
+   * At the start: the records whose worker has no identity (a crash between its incarnation retired and its record
+   * dropped) go, before any start is resumed. Resolves to them (their VMs, if any, are the caller's to delete).
+   */
+  dropUnidentified(identified: (house: string, name: string) => boolean): SideworkerRecord[] {
+    const gone = this.records.filter((worker) => !identified(worker.house, worker.name));
+    if (gone.length) this.persist(this.records.filter((worker) => !gone.includes(worker)));
+    for (const worker of gone) this.spawning.delete(`${worker.house}/${worker.name}`);
+    return gone.map((worker) => structuredClone(worker));
   }
   list(house: string): SideworkerRecord[] { return this.records.filter(item => item.house === house).map(item => structuredClone(item)); }
   allocations(house: string): ResourceAllocation[] { return this.list(house).map(w => ({ name: w.name, kind: "sideworker", cpus: w.cpus, memoryMiB: w.memoryMiB, state: w.closing ? "closing" : "allocated" })); }
@@ -216,6 +260,8 @@ export class Sideworkers {
       // Their deletions asked first (a crash after leaves them asked, the records still there: retired then), then the
       // records go, written before they leave memory.
       for (const worker of this.records) if (!valid.includes(worker)) this.deps.discard?.(worker.house, worker.name, worker.parent);
+      const gone = this.records.filter((worker) => !valid.includes(worker));
+      for (const worker of gone) this.deps.dropped?.(worker.house, worker.name);
       this.persist(valid);
     }
     return { ...configured, houses: configured.houses.map(house => {
@@ -264,6 +310,16 @@ export class Sideworkers {
     if (input.placement !== undefined && !["same", "thread"].includes(input.placement)) return Promise.reject(new HouseholdError("placement must be same or thread"));
     const destination = this.deps.place?.(caller.house, caller.pet, input.place);
     if (input.place !== undefined && !destination) return Promise.reject(new HouseholdError("Explicit place routing is unavailable"));
+    // The bot's identity as it asked, before any wait (the queue, the config's read): checked again before the worker is
+    // published, and before its worktree is made (in the bot's own VM: outside the home's lock, never holding the
+    // bot's own saves while git works).
+    const admittedUnder = this.deps.parentIdentity?.(caller.house, caller.pet);
+    if (this.deps.parentIdentity && admittedUnder === undefined) return Promise.reject(new HouseholdError("Your bot is being deleted: no sideworker is spawned"));
+    const stillAsked = () => {
+      if (this.deps.parentIdentity && this.deps.parentIdentity(caller.house, caller.pet) !== admittedUnder) throw new HouseholdError("Your bot was deleted or replaced while this sideworker was being prepared: it is not spawned");
+    };
+    // A name used before: its home, as recorded now, is the one whose session is reset (never one taken since).
+    const formerHome = input.name === undefined ? undefined : this.deps.homeOwner?.(caller.house, input.name);
     return this.serial(async () => {
       const config = await this.deps.configured();
       const house = config.houses.find(item => item.name === caller.house);
@@ -311,7 +367,7 @@ export class Sideworkers {
       if (this.spawning.has(key)) throw new HouseholdError(`Sideworker ${name} is still starting: Household tells you when it is up and has its task. Do not spawn it again.`);
       if (house.pets.some(pet => pet.name === name) || this.worker(caller.house, name)) throw new HouseholdError("This worker name is in use by a running sideworker or a bot; close it first or choose another name");
       const taken = "This worker name is taken by a VM or an agent your human keeps, or one being deleted; choose another name";
-      if (await this.deps.reserved?.(caller.house, name)) throw new HouseholdError(taken);
+      if (await this.deps.reserved?.(caller.house, name, caller.pet)) throw new HouseholdError(taken);
       // A name used before is fine for the bot that used it: its kept home gets a new session; its worktree and branch
       // are taken up again. Another bot's former worker home is never handed over, nor one whose bot is not known
       // (used before Household kept who used it).
@@ -322,6 +378,7 @@ export class Sideworkers {
         : `The name ${name} was used by ${formerParent}'s sideworker; choose another name`);
       // In a repository, by default, the worker gets its own checkout: its files, builds and bind-mounted data do not
       // meet its parent's (two VMs writing one database directory corrupt it). Outside one, it shares the directory.
+      if (input.worktree !== false) stillAsked();
       const worktree = input.worktree === false ? undefined : await this.deps.makeWorktree?.(caller.house, caller.pet, resolved, name);
       const worktreeCwd = worktree && await this.deps.resolveDirectory(caller.house, caller.pet, worktree.cwd);
       if (worktree && (!worktreeCwd || !(worktreeCwd === parentHome || worktreeCwd.startsWith(`${parentHome}/`)))) {
@@ -329,19 +386,25 @@ export class Sideworkers {
       }
       const cwd = worktreeCwd ?? resolved;
       const record: SideworkerRecord = { channel: originChannel, originPlace: destination?.origin ?? petPlaceKey(caller.pet, originChannel), placement: input.placement ?? "thread", ...(destination ? { place: input.placement === "same" ? destination.publicOrigin : petPlaceKey(name, parsePlaceKey(destination.publicOrigin)!.channel) } : {}), house: caller.house, name, parent: caller.pet, parentHome, ...(input.profile === undefined ? {} : { profile: input.profile }), launch, cwd, ...(worktree ? { worktree: { branch: worktree.branch, base: worktree.base } } : {}), createdAt: this.now(), ...resources };
-      if (reused) await this.deps.resetSession?.(caller.house, name, launch.agent);
+      // A home recorded as the former worker's gets a new session; with none recorded (gone with a deletion since)
+      // there is no session to reset: the worker starts in a new home.
+      if (reused && (formerHome !== undefined || !this.deps.homeOwner)) { stillAsked(); await this.deps.resetSession?.(caller.house, name, launch.agent, formerHome); }
       // Admitted on the reload queue (`admit`): no reload places anything between these checks and the record that
       // takes the name, and one under way has finished, its candidates placed (or not) by then.
       await (this.deps.admit ?? (job => job()))(async () => {
         const latest = (await this.deps.configured()).houses.find(h => h.name === caller.house);
         if (!latest) throw new HouseholdError("Workspace was removed");
         if (latest.pets.some(pet => pet.name === name) || this.worker(caller.house, name)) throw new HouseholdError("This worker name is in use by a running sideworker or a bot; close it first or choose another name");
-        if (await this.deps.reserved?.(caller.house, name)) throw new HouseholdError(taken);
+        if (await this.deps.reserved?.(caller.house, name, caller.pet)) throw new HouseholdError(taken);
+        // Still the bot that asked, and active: one deleted (or put in another's place) meanwhile spawns nothing.
+        stillAsked();
         // Check and publish synchronously, with no await between: scouts see this allocation before any VM work starts.
         assertWorkspaceCapacity(latest, [...this.allocations(caller.house), ...this.deps.otherAllocations?.(caller.house) ?? []], resources);
         record.starting = { task: input.task, ...(reused ? { reused: true } : {}) };
         this.persist([...this.records, record], new Set(this.usedNames).add(key), { ...this.usedBy, [key]: caller.pet });
         this.usedNames.add(key); this.usedBy[key] = caller.pet;
+        // Its own incarnation, bound to its bot's: what makes its home that bot's, whatever the name is later.
+        this.deps.incarnate?.(caller.house, name, caller.pet);
       });
       // The VM comes up in the background; its parent's place hears at once that it is starting (`begin`).
       this.resume(record, true);
@@ -358,6 +421,12 @@ export class Sideworkers {
   }
   private async threadLink(worker: SideworkerRecord): Promise<string | undefined> {
     return worker.placement === "same" ? undefined : this.deps.threadLink?.(structuredClone(worker)).catch(() => undefined);
+  }
+  /** Tells the parent, never throwing: the daemon may be stopping (its mailbox closed) as a start ends. */
+  private tell(house: string, pet: string, text: string): void {
+    try { this.deps.send(house, pet, text); } catch (error) {
+      try { this.deps.log(`sideworker notice to ${house}/${pet} not delivered: ${error instanceof Error ? error.message : String(error)}`); } catch { /* stopping */ }
+    }
   }
   /** Settles once the worker's background start did (up with its task, or failed and rolled back). */
   started(house: string, name: string): Promise<void> { return this.starts.get(`${house}/${name}`) ?? Promise.resolve(); }
@@ -389,7 +458,7 @@ export class Sideworkers {
         try { this.patch(record, { closing: true }); }
         catch {
           this.deps.log(`sideworker ${house}/${name} did not start: ${reason} (its close could not be recorded; close it again)`);
-          this.deps.send(house, record.parent, `Household: sideworker ${name} did not start: ${reason}. Its close could not be recorded: retry sideworker_close. Its task was not given to it. This is an internal notice, not a message from your human.`);
+          this.tell(house, record.parent, `Household: sideworker ${name} did not start: ${reason}. Its close could not be recorded: retry sideworker_close. Its task was not given to it. This is an internal notice, not a message from your human.`);
           return;
         }
         this.closingNow.add(record);
@@ -405,12 +474,13 @@ export class Sideworkers {
           await this.deps.reload();
           if (this.deps.discarding?.(house, name)) throw new Error("its VM is not removed yet");
           await closed?.().catch(() => {});
+          this.deps.dropped?.(house, name);
           this.persist(this.records.filter(item => item !== record));
           await this.released(house, name);
         } catch { pending = true; } finally { this.closingNow.delete(record); }
         this.deps.log(`sideworker ${house}/${name} did not start: ${reason}${pending ? " (cleanup pending)" : ""}`);
         if (record.announcement) await this.deps.rewrite?.(structuredClone(record), record.announcement, sideworkerFailed(record, reason)).catch(() => {});
-        this.deps.send(house, record.parent, `Household: sideworker ${name} did not start: ${reason}. ${pending ? `Cleanup is pending for ${name}; retry sideworker_close.` : `Nothing of it is running; you may spawn it again (the same name is fine).`} Its task was not given to it.${queueNotice} This is an internal notice, not a message from your human.`);
+        this.tell(house, record.parent, `Household: sideworker ${name} did not start: ${reason}. ${pending ? `Cleanup is pending for ${name}; retry sideworker_close.` : `Nothing of it is running; you may spawn it again (the same name is fine).`} Its task was not given to it.${queueNotice} This is an internal notice, not a message from your human.`);
         return;
       }
     } finally {
@@ -421,7 +491,7 @@ export class Sideworkers {
       const link = await this.threadLink(record);
       await this.deps.rewrite?.(structuredClone(record), record.announcement, sideworkerSpawned(record), link).catch(() => {});
     }
-    this.deps.send(house, record.parent, `Household: sideworker ${name} is up and has your task. Coordinate with it using house_send; close it with sideworker_close when it is done. This is an internal notice, not a message from your human.`);
+    this.tell(house, record.parent, `Household: sideworker ${name} is up and has your task. Coordinate with it using house_send; close it with sideworker_close when it is done. This is an internal notice, not a message from your human.`);
   }
   close(caller: PetIdentity, name: string) {
     const worker = this.worker(caller.house, name);
@@ -447,6 +517,7 @@ export class Sideworkers {
         await this.deps.reload();
         if (this.deps.discarding?.(house, name)) throw new HouseholdError(`Sideworker ${name}'s VM could not be removed yet (Household's log says why); it goes on a later reload by itself, or close it again`);
       } finally { this.closingNow.delete(worker); }
+      this.deps.dropped?.(house, name);
       this.persist(this.records.filter(item => item !== worker));
       this.deps.log(`sideworker ${house}/${name} closed`);
       await this.released(house, name);

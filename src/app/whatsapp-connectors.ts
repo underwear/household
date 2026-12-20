@@ -270,6 +270,17 @@ export class WhatsAppConnectors {
     if (!link || link.status !== "online") throw new HouseholdError("WhatsApp is not connected right now; retry in a minute");
     return link.client;
   }
+  /**
+   * A deleted bot is no longer bound to any connection of its workspace (an owner's edit binds a bot made again under
+   * its name anew); work under way for it is cancelled.
+   */
+  forgetBot(house: string, pet: string) {
+    const items = this.read();
+    const bound = items.filter(c => c.house === house && c.pets.includes(pet));
+    if (!bound.length) return;
+    for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); this.abort(c.id); }
+    this.write(items);
+  }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
   private seconds(value?: string) { return value ? Math.floor(Date.parse(value) / 1000) : undefined; }
   /** The message a reply or reaction points at, as WhatsApp needs it. */

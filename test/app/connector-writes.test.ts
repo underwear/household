@@ -110,3 +110,44 @@ test("snapshot preparation is deduplicated and approval displays escaped exact p
   s.answer("approved"); await first; await second; await s.writes.run(input);
   expect(prepared).toBe(1); expect(s.executions()).toBe(1);
 });
+
+test("a change is its bot's incarnation's: a bot made again under the name sees none of the deleted one's, nor replays them; the owner's record stays", async () => {
+  const store = new SqliteStore(":memory:");
+  let incarnation = "first";
+  let answer!: (value: "approved" | "denied" | undefined) => void;
+  const writes = new ConnectorWrites(store, { ask: async () => new Promise(r => { answer = r; }) }, Date.now, 600_000, (c) => (c.pet === "alice" ? incarnation : "bob-1"));
+  const input = { caller, provider: "slack" as const, connection: "account", account: "Team", operation: "chat.postMessage", params: { text: "hello" }, clientRequestId: "same-change", signal: new AbortController().signal, validate: () => {}, execute: async () => ({ sent: "1" }) };
+  // One done, one still waiting for approval, and another bot's.
+  const done = writes.run(input);
+  answer("approved");
+  expect(await done).toEqual({ sent: "1" });
+  const waiting = writes.run({ ...input, clientRequestId: "second" });
+  void waiting.catch(() => {});
+  const other = writes.run({ ...input, caller: { house: "home", pet: "bob" }, clientRequestId: "bobs-change" });
+  void other.catch(() => {});
+  expect(writes.status(caller, accessible).map(({ state }) => state)).toEqual(["succeeded", "pending"]);
+  // Deleted: the waiting one withdrawn; then a bot made again under the name, a new incarnation.
+  writes.forgetBot("home", "alice", "first");
+  await expect(waiting).rejects.toThrow();
+  incarnation = "second";
+  expect(writes.status(caller, accessible)).toEqual([]);
+  expect(() => writes.run(input)).toThrow("clientRequestId was already used; choose another for this change");
+  expect(writes.status({ house: "home", pet: "bob" }, accessible).map(({ state }) => state)).toEqual(["pending"]);
+  // The owner's record of both stays, under the deleted incarnation.
+  const record = JSON.parse(store.get("house.connectors.writes.v1")!) as { pet: string; state: string; incarnation?: string }[];
+  expect(record.filter((w) => w.pet === "alice").map(({ state, incarnation }) => `${state}:${incarnation}`).sort()).toEqual(["cancelled:first", "succeeded:first"]);
+  writes.stop();
+});
+
+test("changes from before incarnations are their name's until its bot is deleted, then stamped as the deleted one's", async () => {
+  const s = setup();
+  const pending = s.writes.run(s.input);
+  void pending.catch(() => {});
+  expect(s.writes.status(caller, accessible)).toHaveLength(1);
+  s.writes.forgetBot("home", "alice", "gone");
+  await expect(pending).rejects.toThrow();
+  const fresh = new ConnectorWrites(s.store, undefined, Date.now, 600_000, () => "new");
+  expect(fresh.status(caller, accessible)).toEqual([]);
+  expect((JSON.parse(s.store.get("house.connectors.writes.v1")!) as { incarnation?: string }[]).map(({ incarnation }) => incarnation)).toEqual(["gone"]);
+  s.writes.stop();
+});

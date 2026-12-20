@@ -1,4 +1,4 @@
-import { keptVmLine, type KeptVm } from "../app/deletions";
+import { keptVmLine, leftoverHomeLine, unresolvedHomeLine, type KeptVm } from "../app/deletions";
 
 /** The roles of the subject kinds a daemon reported before agent subjects: a scout run's, a sign-in VM's. */
 const LEGACY_ROLES: Readonly<Record<string, string>> = { scout: "scout", household: "utility" };
@@ -16,10 +16,12 @@ export function subjectLine(subject: { kind: string; name?: string; house?: stri
 }
 
 /** What `house status` says of kept VMs and deletions: one line each, and the records it cannot read. */
-export function keptLines(report: { kept?: KeptVm[]; deletionRecords?: { entries: number; broken: boolean } }): string[] {
+export function keptLines(report: { kept?: KeptVm[]; deletionRecords?: { entries: number; broken: boolean }; homeLeftovers?: string[]; unresolvedHomes?: string[] }): string[] {
   const records = report.deletionRecords;
   return [
     ...(report.kept ?? []).map(keptVmLine),
+    ...(report.homeLeftovers ?? []).map(leftoverHomeLine),
+    ...(report.unresolvedHomes ?? []).map(unresolvedHomeLine),
     ...(records?.broken ? ["the records of what to delete cannot be read: nothing is deleted (house doctor)"] : records?.entries ? [`${records.entries} record(s) of what to delete cannot be read: nothing is deleted for them`] : []),
   ];
 }

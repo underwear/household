@@ -7,6 +7,7 @@ import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript } from "../../src/
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "../../src/infra/guest-services";
 import { GUEST_TRUST_SETUP } from "../../src/infra/guest-trust";
 import { tempDir, fixedStorage } from "../helpers";
+import type { HomeVolume } from "../../src/core/names";
 
 /** Removes a VM the test owns outright, by name (`removeContainerIf` with nothing to check). */
 const removeByName = (runtime: { removeContainerIf(name: string, expected: Readonly<Record<string, string>>): Promise<unknown> }, name: string) => runtime.removeContainerIf(name, {});
@@ -374,12 +375,12 @@ test("session reset detaches only its pointer, tolerates missing state, and reta
   const home = await runtime.homePath(volume);
   writeFileSync(join(home, ".household-codex-thread"), "old-thread\n");
   writeFileSync(join(home, "history"), "retained");
-  await runtime.resetSession(volume, ".household-codex-thread");
+  await runtime.resetSession(volume as HomeVolume, ".household-codex-thread");
   expect(existsSync(join(home, ".household-codex-thread"))).toBe(false);
   expect(readFileSync(join(home, ".household-codex-thread.before-restart"), "utf8")).toBe("old-thread\n");
   expect(readFileSync(join(home, "history"), "utf8")).toBe("retained");
-  await runtime.resetSession(volume, ".household-codex-thread");
-  await expect(runtime.resetSession(volume, "../outside")).rejects.toThrow("invalid session pointer");
+  await runtime.resetSession(volume as HomeVolume, ".household-codex-thread");
+  await expect(runtime.resetSession(volume as HomeVolume, "../outside")).rejects.toThrow("invalid session pointer");
 });
 
 test("a Docker disk is created once, outlives the VM, and goes only when asked; disk names follow msb's rule", async () => {

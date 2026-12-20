@@ -259,10 +259,19 @@ export class NetworkRequests {
    * policy is the caller's (a reload applies it next).
    */
   setPets(pets: { house: string; pet: string }[]): void {
-    const present = (house: string, pet: string) => pets.some((item) => item.house === house && item.pet === pet);
-    for (const { house, pet, controller } of this.pending.values()) if (!present(house, pet)) controller.abort();
-    if (this.grants.every(({ house, pet }) => present(house, pet))) return;
-    this.grants = this.grants.filter(({ house, pet }) => present(house, pet));
+    this.drop((house, pet) => !pets.some((item) => item.house === house && item.pet === pet));
+  }
+
+  /**
+   * A deleted bot's grants and pending requests go, whatever the config says now: a bot made again under its name
+   * inherits none. Applying the policy is the caller's.
+   */
+  forget(house: string, pet: string): void { this.drop((h, p) => h === house && p === pet); }
+
+  private drop(gone: (house: string, pet: string) => boolean): void {
+    for (const { house, pet, controller } of this.pending.values()) if (gone(house, pet)) controller.abort();
+    if (!this.grants.some(({ house, pet }) => gone(house, pet))) return;
+    this.grants = this.grants.filter(({ house, pet }) => !gone(house, pet));
     this.persist();
     this.scheduleExpiry();
   }

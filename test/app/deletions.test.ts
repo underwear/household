@@ -109,10 +109,10 @@ test("a workspace's deletion cut off: before its edit, or its edit failing and i
       // The edit checks, says what it would write, then fails before writing (a crash, a full disk).
       deleteHouse: async (_name, options) => { options?.beforeWrite?.({ before: "digest-before", after: "digest-after" }); store.failing = true; throw new Error("disk full"); },
     },
-    deletions, exclusive: (job) => job(), kept: () => [], vm: (_house, pet) => ({ vm: `id:${pet}` }), vms: () => ["sibling", "sw-a"], heldByHelper: () => false, roleOf: () => "bot",
+    deletions, exclusive: (job) => job(), kept: () => [], vm: (_house, pet) => ({ vm: `id:${pet}` }), vms: () => ["sibling", "sw-a"], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined,
     outcome: (id, pet) => outcomeOf(pet, deletions.all().find((intent) => intent.id === id), undefined),
   };
-  await expect(removeWorkspace(deps, "work")).rejects.toThrow("disk full"); // the drop failed too: its error is the edit's
+  await expect(removeWorkspace(deps, "work", "keep")).rejects.toThrow("disk full"); // the drop failed too: its error is the edit's
   store.failing = false;
   expect(deletions.all().map(({ pet, phase }) => `${pet}:${phase}`)).toEqual(["sibling:proposed", "sw-a:proposed"]);
   // The next reload (or start): the file is still the text before: dropped, nothing in force.
@@ -191,7 +191,7 @@ function removal(houses: Household["houses"], kept: KeptVm[] = [], vms: Record<s
     },
     deletions: {
       propose: logged("propose", (items, evidence) => deletions.propose(items, evidence)), written: logged("written", (list) => deletions.written(list)), needOwner: logged("needOwner", (list, note) => deletions.needOwner(list, note)), confirm: logged("confirm", (list) => deletions.confirm(list)), drop: logged("drop", (list) => deletions.drop(list)),
-      request: logged("request", (...args) => deletions.request(...args)), retry: logged("retry", (...args) => deletions.retry(...args)), forget: logged("forget", (...args) => deletions.forget(...args)),
+      request: logged("request", (...args) => deletions.request(...args)), retry: logged("retry", (...args) => deletions.retry(...args)), forget: logged("forget", (...args) => deletions.forget(...args)), requestFiles: logged("requestFiles", (...args) => deletions.requestFiles(...args)), requestBatch: logged("requestBatch", (items) => deletions.requestBatch(items)),
       of: (house, pet) => deletions.of(house, pet), has: (house, pet) => deletions.has(house, pet),
     },
     exclusive: (job) => { steps.push("queue"); return job(); },
@@ -199,7 +199,7 @@ function removal(houses: Household["houses"], kept: KeptVm[] = [], vms: Record<s
     kept: () => kept,
     vm: (house, pet) => vms[house]?.[pet],
     vms: (house) => Object.keys(vms[house] ?? {}),
-    heldByHelper: (house, pet) => held.includes(`${house}/${pet}`), roleOf: () => "bot",
+    heldByHelper: (house, pet) => held.includes(`${house}/${pet}`), roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined,
   };
   return { deps, steps, deletions };
 }
@@ -208,62 +208,65 @@ const house = (name: string, ...pets: string[]) => ({ name, pets: pets.map((pet)
 test("removing a bot: its VM's intent proposed, the config edited, the intent confirmed; dropped when the edit fails; never a helper's VM", async () => {
   {
     const { deps, steps, deletions } = removal([house("work", "sibling", "chair")], [], { work: { chair: { vm: "id:c", placement: "bot" } } });
-    expect((await removeBot(deps, "work", "chair")).deleting).toEqual(["chair"]);
-    expect(steps).toEqual(["queue", 'propose [[{"house":"work","pet":"chair","reason":"bot","role":"bot","vm":"id:c"}],{"before":"digest-before","after":"digest-after"}]', "config: remove work/chair", 'written [["i1"]]', 'confirm [["i1"]]']);
+    expect((await removeBot(deps, "work", "chair", "keep")).deleting).toEqual(["chair"]);
+    expect(steps).toEqual(["queue", 'propose [[{"house":"work","pet":"chair","reason":"bot","role":"bot","vm":"id:c","files":"keep"}],{"before":"digest-before","after":"digest-after"}]', "config: remove work/chair", 'written [["i1"]]', 'confirm [["i1"]]']);
     expect(deletions.active()).toMatchObject([{ pet: "chair", vm: "id:c", phase: "asked" }]);
   }
   {
     // The edit refused: nothing stays asked.
     const { deps, deletions } = removal([house("work", "sibling")], [], { work: { sibling: { vm: "id:s" } } });
     deps.config.removePet = async () => { throw new Error("sibling is the default of channel DM, which has other bots"); };
-    await expect(removeBot(deps, "work", "sibling")).rejects.toThrow("default of channel");
+    await expect(removeBot(deps, "work", "sibling", "keep")).rejects.toThrow("default of channel");
     expect(deletions.all()).toEqual([]);
   }
   {
     const { deps, steps } = removal([house("work", "sibling")]);
-    await expect(removeBot(deps, "work", "nobody")).rejects.toThrow("workspace 'work' has no bot 'nobody'");
+    await expect(removeBot(deps, "work", "nobody", "keep")).rejects.toThrow("workspace 'work' has no bot 'nobody'");
     expect(steps).toEqual(["queue"]);
   }
   {
     // Held back under a running sideworker's name (it has no VM; the VM of that name is the sideworker's), or a VM
     // launched for another placement: the bot leaves the config, nothing is asked.
     const { deps, steps } = removal([house("work", "sibling", "sw-a", "sw-b")], [], { work: { "sw-a": { vm: "id:a" }, "sw-b": { vm: "id:b", placement: "sideworker/sibling" } } }, ["work/sw-a"]);
-    expect((await removeBot(deps, "work", "sw-a")).deleting).toEqual([]);
-    expect((await removeBot(deps, "work", "sw-b")).deleting).toEqual([]);
+    expect((await removeBot(deps, "work", "sw-a", "keep")).deleting).toEqual([]);
+    expect((await removeBot(deps, "work", "sw-b", "keep")).deleting).toEqual([]);
     expect(steps).toEqual(["queue", "config: remove work/sw-a", "queue", "config: remove work/sw-b"]);
   }
 });
 
 test("removing a bot not in the config: its kept VM, the one listed; a deletion pending is retried, a skipped one forgotten, instead of \"unknown bot\"", async () => {
   const { deps, steps, deletions } = removal([house("work", "sibling")], [{ house: "work", pet: "desk", state: "stopped", vm: "id:d" }, { house: "gone", pet: "old", state: "stopped", vm: "id:o" }]);
-  expect((await removeBot(deps, "work", "desk")).deleting).toEqual(["desk"]);
-  expect((await removeBot(deps, "gone", "old")).deleting).toEqual(["old"]); // its workspace left the config too
-  expect(steps).toEqual(["queue", 'request ["work","desk","bot","bot","id:d"]', "queue", 'request ["gone","old","bot","bot","id:o"]']);
+  expect((await removeBot(deps, "work", "desk", "keep")).deleting).toEqual(["desk"]);
+  expect((await removeBot(deps, "gone", "old", "keep")).deleting).toEqual(["old"]); // its workspace left the config too
+  // Its workspace still there, the bot may still be named in it: those fields are cleared first (`references`).
+  expect(steps).toEqual(["queue", 'request ["work","desk","bot","bot","id:d","keep",null,"pending"]', "queue", 'request ["gone","old","bot","bot","id:o","keep",null,null]']);
   deletions.fail(deletions.of("work", "desk")[0]!.id, "runtime busy");
   const pending = removal([house("work", "sibling")]);
   pending.deps.deletions = deps.deletions;
-  expect((await removeBot(pending.deps, "work", "desk")).deleting).toEqual(["desk"]);
+  expect((await removeBot(pending.deps, "work", "desk", "keep")).deleting).toEqual(["desk"]);
   expect(deletions.of("work", "desk")[0]!.failure).toBeUndefined();
   // A skipped one is looked at again (`house kept rm` forgets it instead).
   deletions.skip(deletions.of("gone", "old")[0]!.id, "its VM was replaced since it was asked");
-  expect((await removeBot(pending.deps, "gone", "old")).deleting).toEqual(["old"]);
+  expect((await removeBot(pending.deps, "gone", "old", "keep")).deleting).toEqual(["old"]);
   expect(deletions.of("gone", "old")).toMatchObject([{ phase: "asked" }]);
   expect(deletions.of("gone", "old")[0]!.skipped).toBeUndefined();
 });
 
-test("deleting a workspace: every VM of it proposed, the config edited, confirmed; one already out of the config with kept VMs: those", async () => {
+test("deleting a workspace: every VM of it proposed, the config edited, confirmed; one already out of the config: its VMs as listed now, in one write", async () => {
   {
     const vms = { sibling: { vm: "id:s" }, "sw-a": { vm: "id:w" }, "scout-1": { vm: "id:x" }, old: { vm: "id:o" } };
     const { deps, steps, deletions } = removal([house("work", "sibling", "chair")], [], { work: vms });
-    expect((await removeWorkspace(deps, "work")).deleting).toEqual(["sibling", "sw-a", "scout-1", "old"]); // chair has no VM
+    // chair has no VM: its intent covers none, and its files go.
+    expect((await removeWorkspace(deps, "work", "keep")).deleting).toEqual(["sibling", "chair", "sw-a", "scout-1", "old"]);
     expect(steps.map((step) => step.split(" ")[0])).toEqual(["queue", "propose", "config:", "written", "confirm"]);
-    expect(deletions.active().map(({ pet, vm }) => `${pet}=${vm}`)).toEqual(["sibling=id:s", "sw-a=id:w", "scout-1=id:x", "old=id:o"]);
+    expect(deletions.active().map(({ pet, vm }) => `${pet}=${vm}`)).toEqual(["sibling=id:s", "chair=undefined", "sw-a=id:w", "scout-1=id:x", "old=id:o"]);
   }
   {
-    const { deps, steps } = removal([], [{ house: "gone", pet: "old", state: "stopped", vm: "id:o" }]);
-    expect((await removeWorkspace(deps, "gone")).deleting).toEqual(["old"]);
-    expect(steps).toEqual(["queue", 'request ["gone","old","workspace","bot","id:o"]']);
-    await expect(removeWorkspace(deps, "nowhere")).rejects.toThrow("unknown workspace 'nowhere'");
+    const { deps, steps, deletions } = removal([], [], { gone: { old: { vm: "id:o" } } });
+    expect((await removeWorkspace(deps, "gone", "keep")).deleting).toEqual(["old"]);
+    expect(steps).toEqual(["queue", 'requestBatch [[{"house":"gone","pet":"old","reason":"workspace","role":"bot","vm":"id:o","files":"keep"}]]']);
+    expect(deletions.active().map(({ pet, vm, files }) => `${pet}=${vm}/${files}`)).toEqual(["old=id:o/keep"]);
+    await expect(removeWorkspace(deps, "nowhere", "keep")).rejects.toThrow("unknown workspace 'nowhere'");
   }
 });
 
@@ -366,7 +369,7 @@ test("deleting a workspace deletes every VM of it: its bot's, its sideworker's, 
     await config.removePet(FIXTURE.house, "desk");
     await callControl(f.paths.socket, "/reload");
     expect(f.runtime.containers.get(vmOf("desk"))?.state).toBe("stopped");
-    const answer = await f.api("DELETE", `/api/houses/${FIXTURE.house}`);
+    const answer = await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=keep`);
     expect(answer!.status).toBe(200);
     for (const pet of [FIXTURE.bot, FIXTURE.worker, scout, "desk"]) {
       expect(f.runtime.containers.has(vmOf(pet))).toBe(false);
@@ -389,7 +392,7 @@ test("a bot put back under the name of one whose deletion is still asked gets a 
     f.runtime.containers.get(vmOf(FIXTURE.bot))!.labels["household.marker"] = "the deleted bot's";
     // Removed, and its VM cannot be deleted now.
     f.runtime.removeContainer = async (name) => { if (name === vmOf(FIXTURE.bot)) throw new Error("runtime busy"); return remove(name); };
-    expect(await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`)).toMatchObject({ status: 200, body: { deleting: [FIXTURE.bot] } });
+    expect(await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`)).toMatchObject({ status: 200, body: { deleting: [FIXTURE.bot] } });
     expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("stopped");
     // Put back (by hand), the runtime working again: the deletion is carried out first, then the bot starts afresh.
     f.runtime.removeContainer = remove;
@@ -413,7 +416,7 @@ async function removedWhileBusy(f: HouseholdFixture) {
   const remove = f.runtime.removeContainer.bind(f.runtime);
   await waitFor(() => f.runtime.containers.has(vmOf(FIXTURE.bot)), 5000);
   f.runtime.removeContainer = async (name) => { if (name === vmOf(FIXTURE.bot)) throw new Error("runtime busy"); return remove(name); };
-  expect(await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`)).toMatchObject({ status: 200, body: { deleting: [FIXTURE.bot] } });
+  expect(await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`)).toMatchObject({ status: 200, body: { deleting: [FIXTURE.bot] } });
   return { daemon, restore: () => { f.runtime.removeContainer = remove; } };
 }
 const putBack = (f: HouseholdFixture, pet: string = FIXTURE.bot) => new ConfigStore(f.paths.configFile).addPet(FIXTURE.house, pet, { title: "Sibling", agent: "fake-harness", key: "fake" });
@@ -577,7 +580,7 @@ test("a removal that arrives while a reload is creating the VM waits for it, and
     await new ConfigStore(f.paths.configFile).addPet(FIXTURE.house, "desk", { title: "Desk", agent: "fake-harness", key: "fake" });
     const reloading = callControl(f.paths.socket, "/reload");
     await waitFor(() => creating, 5000);
-    const removing = f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/desk`);
+    const removing = f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/desk?files=keep`);
     release();
     await reloading;
     expect(await removing).toMatchObject({ status: 200 });
@@ -643,7 +646,7 @@ test("with records of what to delete it cannot read, the daemon starts and delet
   try {
     expect(f.runtime.containers.get(vmOf(FIXTURE.worker))?.state).toBe("stopped"); // kept, not deleted
     expect(f.runtime.disks.has(diskOf(FIXTURE.worker))).toBe(true);
-    const refused = await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`);
+    const refused = await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`);
     expect(refused!.status).toBe(400);
     expect((await new ConfigStore(f.paths.configFile).load()).houses[0]!.pets.map(({ name }) => name)).toEqual([FIXTURE.bot]);
     expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("running");
@@ -690,7 +693,7 @@ test("the config written, the record that Household wrote it not: the removal la
   for (const removing of ["bot", "workspace"] as const) {
     const { deps, deletions, steps } = removal([house("work", "sibling")], [], { work: { sibling: { vm: "id:s", placement: "bot" } } });
     deps.deletions = { ...deps.deletions, written: () => { throw new Error("database is locked"); } };
-    const result = removing === "bot" ? await removeBot(deps, "work", "sibling") : await removeWorkspace(deps, "work");
+    const result = removing === "bot" ? await removeBot(deps, "work", "sibling", "keep") : await removeWorkspace(deps, "work", "keep");
     expect(result).toMatchObject({ deleting: [], unconfirmed: ["sibling"] });
     expect(steps.some((step) => step.startsWith("drop"))).toBe(false);
     expect(deletions.all()).toMatchObject([{ pet: "sibling", phase: "proposed", needsOwner: expect.stringContaining("was saved in household.yaml") }]);
@@ -707,12 +710,21 @@ test("what each removal says, resource by resource: never both gone unless both 
     { pet: "c", vm: "absent", disk: "kept" },
     { pet: "d", vm: "skipped", disk: "kept", note: "its VM was replaced since it was asked" },
     { pet: "e", vm: "failed", disk: "pending", note: "runtime busy" },
+    { pet: "f", vm: "deleted", disk: "deleted", files: "archived", archive: "/state/homes/archived/work/f-20261219T084218Z" },
+    { pet: "g", vm: "absent", disk: "kept", files: "deleted" },
+    { pet: "h", vm: "deleted", disk: "deleted", files: "pending", note: "its home is still mounted by the VMs of its sideworkers sw-a" },
+    { pet: "i", vm: "failed", disk: "pending", files: "pending", note: "runtime busy" },
   ].map((outcome) => outcomeLine("work", outcome as DeletionOutcome))).toEqual([
     "work/a: its VM was deleted, its Docker disk deleted",
     "work/b: its VM was deleted, its Docker disk kept (its disk x is kept: nothing proves whose it is)",
     "work/c: its VM was gone already, its Docker disk kept",
     "work/d: its VM was not deleted (its VM was replaced since it was asked); nothing of it was removed",
     "work/e: its VM is not deleted yet (runtime busy); each reload tries again (`house kept` shows how it goes)",
+    "work/f: its VM was deleted, its Docker disk deleted; its home folder and memory are archived in /state/homes/archived/work/f-20261219T084218Z, and its memory, scheduled tasks and queued messages cleared",
+    "work/g: its VM was gone already, its Docker disk kept; its home folder deleted, and its memory, scheduled tasks and queued messages cleared",
+    "work/h: its VM was deleted, its Docker disk deleted; its files not yet (its home is still mounted by the VMs of its sideworkers sw-a): each reload tries again (`house kept` shows how it goes)",
+    // Its VM not gone yet: nothing of its files was touched, and the line says so first.
+    "work/i: its VM is not deleted yet (runtime busy); each reload tries again (`house kept` shows how it goes)",
   ]);
   expect(removalLines("bot 'a' removed", "work", { outcomes: [{ pet: "a", vm: "deleted", disk: "kept" }] })).toEqual(["bot 'a' removed", "work/a: its VM was deleted, its Docker disk kept"]);
   expect(removalLines("bot 'a' removed", "work", { queued: true })).toEqual(["waiting for the reload under way: the removal runs right after it (`house kept` and `house logs` say how it went)"]);
@@ -724,8 +736,9 @@ test("the API says what became of the VM and of the disk: both deleted for a new
   const daemon = await f.start();
   try {
     await waitFor(() => f.runtime.containers.has(vmOf(FIXTURE.bot)), 5000);
-    const answer = await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`);
-    expect(answer).toMatchObject({ status: 200, body: { outcomes: [{ pet: FIXTURE.bot, vm: "deleted", disk: "deleted" }] } });
+    const answer = await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`);
+    // Its sideworker (its VM mounts the bot's home) goes with it.
+    expect(answer).toMatchObject({ status: 200, body: { outcomes: [{ pet: FIXTURE.bot, vm: "deleted", disk: "deleted", files: "archived" }, { pet: FIXTURE.worker, vm: "deleted", disk: "deleted" }] } });
   } finally { await daemon.stop(); }
 }, 20_000);
 
@@ -737,7 +750,7 @@ test("a disk that cannot be removed (its listing unreadable) keeps the deletion 
   try {
     await waitFor(() => f.runtime.containers.has(vmOf(FIXTURE.bot)), 5000);
     f.runtime.removeDisk = async (name) => { if (name === diskOf(FIXTURE.bot)) throw new Error("microsandbox volume failed"); return removeDisk(name); };
-    expect(await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`)).toMatchObject({ status: 200, body: { outcomes: [{ vm: "deleted", disk: "pending" }] } });
+    expect(await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`)).toMatchObject({ status: 200, body: { outcomes: [{ vm: "deleted", disk: "pending", files: "pending" }, { pet: FIXTURE.worker, vm: "deleted", disk: "deleted" }] } });
     await putBack(f);
     f.runtime.calls = [];
     await callControl(f.paths.socket, "/reload");
@@ -826,7 +839,7 @@ test("a removal waiting for the owner holds its helpers too: no cleanup deletes 
     // The config is written, the record that Household wrote it is not.
     const written = spyOn(Deletions.prototype, "written").mockImplementation(() => { throw new Error("database is locked"); });
     try {
-      const path = removing === "workspace" ? `/api/houses/${FIXTURE.house}` : `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`;
+      const path = removing === "workspace" ? `/api/houses/${FIXTURE.house}?files=keep` : `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`;
       const answer = await f.api("DELETE", path);
       expect(answer).toMatchObject({ status: 200, body: { unconfirmed: expect.arrayContaining([FIXTURE.bot]) } });
       written.mockRestore();
@@ -890,7 +903,7 @@ test("a workspace removed (its mark failing) and restored before the owner's Ret
     });
     const reconcile = f.gateway.reconcile.bind(f.gateway);
     try {
-      expect(await f.api("DELETE", `/api/houses/${FIXTURE.house}`)).toMatchObject({ status: 200, body: { unconfirmed: expect.arrayContaining([FIXTURE.bot, FIXTURE.worker, scout]) } });
+      expect(await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=keep`)).toMatchObject({ status: 200, body: { unconfirmed: expect.arrayContaining([FIXTURE.bot, FIXTURE.worker, scout]) } });
       written.mockRestore();
       if (variant === "pruned") await callControl(f.paths.socket, "/reload");
       // Restored by hand, the scout run still active: the records still wait for the owner, recorded by what each VM is.
@@ -908,10 +921,13 @@ test("a workspace removed (its mark failing) and restored before the owner's Ret
       f.runtime.calls = [];
       const published = new Set<string>();
       f.gateway.reconcile = async (...args: Parameters<typeof reconcile>) => { const result = await reconcile(...args); for (const token of result.tokens) published.add(token.pet); return result; };
-      for (const pet of [scout, FIXTURE.worker, FIXTURE.bot]) {
+      for (const pet of [scout, FIXTURE.worker]) {
         const vm = intents(f).find((intent) => intent.pet === pet)!.vm!;
         expect((await f.api("DELETE", `/api/kept-vms/${FIXTURE.house}/${pet}?vm=${encodeURIComponent(vm)}&action=retry`))!.status).toBe(200);
       }
+      // The bot's removal took its files: never put in force while a bot of its name is in the config (that one's files
+      // would go). Its owner forgets it; the bot keeps its VM, files and memory.
+      await forgetRestoredBot(f);
       await waitFor(() => intents(f).length === 0, 5000);
       await callControl(f.paths.socket, "/reload");
       await callControl(f.paths.socket, "/reload");
@@ -924,9 +940,9 @@ test("a workspace removed (its mark failing) and restored before the owner's Ret
       expect(workers()).toEqual([]);
       expect(f.read((store) => (JSON.parse(store.get("scouts.runs.v1")!) as { id: string; status: string }[]).find((run) => run.id === scout)!.status)).toBe("cancelled");
       if (variant === "survives") expect(f.lines.some((line) => line.includes(`sideworker ${FIXTURE.house}/${FIXTURE.worker} closed: its VM was deleted (your human removed it)`))).toBe(true);
-      // The bot: its old VM deleted as confirmed, and placed again on a new one, with a token.
+      // The bot: its VM untouched, running, with a token.
       expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("running");
-      expect(f.runtime.calls.filter((call) => call === `run ${vmOf(FIXTURE.bot)}`)).toHaveLength(1);
+      expect(f.runtime.calls.filter((call) => call === `run ${vmOf(FIXTURE.bot)}` || call === `rm ${vmOf(FIXTURE.bot)}`)).toEqual([]);
       expect(published.has(FIXTURE.bot)).toBe(true);
     } finally {
       written.mockRestore();
@@ -944,12 +960,18 @@ async function restoredWithLiveHelpers(f: HouseholdFixture) {
   const { daemon, scout } = await started(f);
   const before = readFileSync(f.paths.configFile, "utf8");
   const written = spyOn(Deletions.prototype, "written").mockImplementation(() => { writeFileSync(f.paths.configFile, before); throw new Error("database is locked"); });
-  try { expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}`))!.status).toBe(200); } finally { written.mockRestore(); }
+  try { expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=keep`))!.status).toBe(200); } finally { written.mockRestore(); }
   await callControl(f.paths.socket, "/reload");
   return { daemon, scout };
 }
 const workerRecords = (f: HouseholdFixture) => f.read((store) => (JSON.parse(store.get("sideworkers.v1") ?? "[]") as { name: string }[]).map(({ name }) => name));
 const scoutStatus = (f: HouseholdFixture, id: string) => f.read((store) => (JSON.parse(store.get("scouts.runs.v1")!) as { id: string; status: string }[]).find((run) => run.id === id)!.status);
+/** The restored bot's removal, which took its files: its Retry refused while it is in the config; forgotten instead. */
+const forgetRestoredBot = async (f: HouseholdFixture) => {
+  const vm = intents(f).find((intent) => intent.pet === FIXTURE.bot)!.vm!;
+  expect(await f.api("DELETE", `/api/kept-vms/${FIXTURE.house}/${FIXTURE.bot}?vm=${encodeURIComponent(vm)}&action=retry`)).toMatchObject({ status: 409, body: { error: `${FIXTURE.house}/${FIXTURE.bot} is a bot in the config: remove it with \`house bot remove\` and choose what happens to its files` } });
+  expect((await f.api("DELETE", `/api/kept-vms/${FIXTURE.house}/${FIXTURE.bot}?vm=${encodeURIComponent(vm)}&action=forget`))!.status).toBe(200);
+};
 const retryAll = async (f: HouseholdFixture, names: string[]) => {
   for (const pet of names) {
     const vm = intents(f).find((intent) => intent.pet === pet)!.vm!;
@@ -1043,7 +1065,7 @@ test("a prune that cannot be written keeps the worker's record; Retry and a rest
     return set.call(this, key, value);
   });
   try {
-    await f.api("DELETE", `/api/houses/${FIXTURE.house}`);
+    await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=keep`);
     written.mockRestore();
     expect(workerRecords(f)).toEqual([FIXTURE.worker]); // on disk still
     // The owner retries the worker's deletion; the prune still cannot be written, so the reload after it fails.
@@ -1103,7 +1125,8 @@ test("a scout is retired with one write: its cleanup's later writes failing neit
     // Writable again, and nothing held any more (its bot's and its worker's removals confirmed too): reloads place what
     // memory says; the run stays ended.
     failing.mockRestore();
-    await retryAll(f, [FIXTURE.worker, FIXTURE.bot]);
+    await retryAll(f, [FIXTURE.worker]);
+    await forgetRestoredBot(f);
     await waitFor(() => intents(f).length === 0, 5000);
     await callControl(f.paths.socket, "/reload");
     await callControl(f.paths.socket, "/reload");
@@ -1118,3 +1141,38 @@ test("a scout is retired with one write: its cleanup's later writes failing neit
     await daemon.stop();
   }
 }, 30_000);
+
+test("a bot taken out by hand whose VM is gone, or whose deletion ended with its disk kept: `bot remove` records one for its files alone; with nothing left of it, the name is unknown", async () => {
+  const { deps, steps, deletions } = removal([house("work", "sibling")]);
+  // Its VM deleted from the list before, its legacy disk kept: nothing to retry; its files are still there.
+  const vmOnly = deletions.request("work", "desk", "bot", "bot", "id:d");
+  deletions.keepDisk(vmOnly, "household.work.desk.docker");
+  deps.leftBehind = async (_house, pet) => pet === "desk";
+  expect(await removeBot(deps, "work", "desk", "delete")).toMatchObject({ deleting: ["desk"] });
+  expect(steps.at(-1)).toBe('requestFiles ["work","desk","delete",null,null,"pending"]');
+  expect(deletions.active()).toMatchObject([{ pet: "desk", files: "delete", phase: "asked" }]);
+  expect(deletions.active()[0]!.vm).toBeUndefined();
+  expect(deletions.all().find((intent) => intent.id === vmOnly)).toMatchObject({ diskKept: "household.work.desk.docker" }); // still the owner's to forget
+  // Asked again: the same one; another choice now is refused, as it may be going already.
+  await removeBot(deps, "work", "desk", "delete");
+  expect(deletions.active()).toHaveLength(1);
+  await expect(removeBot(deps, "work", "desk", "keep")).rejects.toThrow("is being deleted with its files deleted already");
+  await expect(removeBot(deps, "work", "nobody", "keep")).rejects.toThrow("workspace 'work' has no bot 'nobody'");
+});
+
+test("what is set aside is swept only once its move is recorded as done, or its deletion is over; with the records unreadable, nothing", () => {
+  const store = new SqliteStore(":memory:");
+  const deletions = new Deletions(store, () => 1, ids());
+  const id = deletions.request("work", "sibling", "bot", "bot", "id:s", "delete");
+  deletions.markAside(id);
+  deletions.markAside(`${id}-sw-one`);
+  expect(deletions.removable()).toEqual([]); // set aside, or about to be: not yet
+  deletions.markMoved([id]);
+  expect(deletions.removable()).toEqual([id]);
+  deletions.done(id); // over: nothing can set the rest aside any more
+  expect(deletions.removable()).toEqual([id, `${id}-sw-one`]);
+  deletions.clearAsides([id]);
+  expect(deletions.asides()).toEqual([{ name: `${id}-sw-one` }]);
+  store.set("deletions.v1", "not json");
+  expect(new Deletions(store).removable()).toBeUndefined();
+});

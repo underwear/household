@@ -110,6 +110,17 @@ export class PetTokenRegistry {
     return { entries, commit: () => { if (!changed) return; this.save(next); this.pets = next; } };
   }
 
+  /**
+   * The identities' tokens gone for good, written before it returns (a failure throws, changing nothing): what a
+   * deletion does before its VM goes, so that no restart can hand a deleted agent's token to one made under its name.
+   */
+  revoke(identities: readonly PetIdentity[]): void {
+    const names = new Set(identities.map(identityKey));
+    if (![...this.pets.keys()].some((key) => names.has(key))) return;
+    const next = new Map([...this.pets].filter(([key]) => !names.has(key)));
+    this.save(next); this.pets = next;
+  }
+
   /** Publish exactly the wanted identities at once (`stage`, then `commit`). */
   entries(wanted: WantedToken[]): PetTokenIdentity[] {
     const staged = this.stage(wanted);

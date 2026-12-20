@@ -281,3 +281,19 @@ test("the host's word on what holds a bot's root wins over the guest's hint, and
   await monitoring.idle();
   await monitoring.stop();
 });
+
+test("a deleted bot's samples go: a bot made again under its name starts with no history; another's stay", async () => {
+  const store = new MetricsStore(join(tempDir(), "metrics.db"));
+  let now = 1_000_000;
+  const monitoring = new Monitoring(store, async () => [
+    { house: "work", pet: "a", agent: "fixture", container: "a", placement: "bot", state: "running" },
+    { house: "work", pet: "b", agent: "fixture", container: "b", placement: "bot", state: "running" },
+  ], async () => ({ ok: true, output: JSON.stringify(snapshot(100, 50)) }), () => now);
+  await monitoring.tick(); now += 60_000; await monitoring.tick();
+  expect(monitoring.history("work", "a", "1h").samples).toHaveLength(2);
+  await monitoring.forgetBot("work", "a");
+  expect(monitoring.history("work", "a", "1h").samples).toEqual([]);
+  expect(monitoring.latest("work", "a")).toBeNull();
+  expect(monitoring.history("work", "b", "1h").samples).toHaveLength(2);
+  await monitoring.stop();
+});

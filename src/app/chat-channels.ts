@@ -73,6 +73,21 @@ export class ChatChannels {
     return { channel: at && line?.channels.get(at.channel), placed };
   }
 
+  /**
+   * A bot being deleted leaves the house's channels at once, as far as routing goes (the channels stay open; the next
+   * `setHouses` follows the config again): nothing written to it from now on is queued for it.
+   */
+  withdraw(house: string, pet: string): void {
+    const line = this.lines.get(house);
+    if (!line?.house.pets.some(({ name }) => name === pet)) return;
+    line.house = { ...line.house, pets: line.house.pets.filter(({ name }) => name !== pet), channels: line.house.channels.map((channel) => ({ ...channel, pets: channel.pets.filter((name) => name !== pet), ...(channel.default === pet ? { default: undefined } : {}) })) };
+  }
+
+  /** A deleted bot's last place goes: a bot made again under its name answers where it is first written to. */
+  forgetLast(house: string, pet: string): void {
+    this.records.delete(lastPlaceKey(house, pet));
+  }
+
   /** Remember a delivered message's channel, including inbox messages delivered to the pet's own place. */
   rememberLast(house: string, pet: string, spot: Spot): void {
     this.records.set(lastPlaceKey(house, pet), spot.place.id);

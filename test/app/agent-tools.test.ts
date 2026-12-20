@@ -241,7 +241,7 @@ test("once a sideworker has closed or a scout run has ended, their tokens reach 
   }
 }, 20_000);
 
-test("a failed gateway update keeps the old tokens and the old directory together: a closing sideworker keeps only its own tools", async () => {
+test("a failed gateway update keeps the old tokens and the old directory together: a closing sideworker (its deletion in force) gets no tool, and never a bot's", async () => {
   const f = await householdFixture();
   f.runtime.output = () => "READY";
   const daemon = await f.start();
@@ -259,12 +259,11 @@ test("a failed gateway update keeps the old tokens and the old directory togethe
     reconcile.mockRestore();
     expect(f.gateway.policy.tokens).toEqual(before);
     expect(f.tokens.tokenFor(workerIdentity)).toBe(worker);
-    // Its profile is still the sideworker's: at most its tools (the connector services were already told of the new
-    // config before the gateway failed, so its parent's connections may count no more), none of a bot's.
+    // Its token still answers, but its VM's deletion is in force: it is not active, so no tool reaches it (a bot's even
+    // less), whatever the gateway kept.
     const kept = await relayList(f, worker);
     expect(kept.status).toBe(200);
-    expect(kept.tools).toContain("house_send");
-    expect(kept.tools!.filter((name) => !baseline.sideworker!.some((tool) => tool.name === name))).toEqual([]);
+    expect(kept.tools).toEqual([]);
     for (const name of ["cron_list", "channel_tool", "environment_update"]) {
       expect((await f.relay(worker, { method: "tools/call", params: { name, arguments: {} } })).error?.code).toBe(unknownTool);
     }

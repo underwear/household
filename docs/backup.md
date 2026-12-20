@@ -4,7 +4,7 @@ One command saves your whole Household (every workspace and every bot) into a si
 
 ## What a backup holds
 
-Your settings, keys, secrets and bot tokens; chat history, memory, scheduled tasks and connected accounts; every bot's home folder; the shared skills, ChatGPT sign-ins and the certificate the bots trust; and its own secret, which it uses to recognise what it has already seen, so a restored one remembers what it knew: when each key and token last changed, which tokens it made, which inbox alerts are already firing. A backup made by an earlier version has no such secret: restored from one, Household makes a new one and takes the alerts firing at that moment as already known, without telling the bots about them again.
+Your settings, keys, secrets and bot tokens; chat history, memory, scheduled tasks and connected accounts; every bot's home folder (not the archived homes of deleted bots); the shared skills, ChatGPT sign-ins and the certificate the bots trust; and its own secret, which it uses to recognise what it has already seen, so a restored one remembers what it knew: when each key and token last changed, which tokens it made, which inbox alerts are already firing. A backup made by an earlier version has no such secret: restored from one, Household makes a new one and takes the alerts firing at that moment as already known, without telling the bots about them again.
 
 It does not hold:
 

@@ -14,12 +14,15 @@ import type { Household, Owner } from "../core/household";
 import { PROVIDERS } from "../core/keys";
 import { DEFAULT_SECRET_HEADER, envProblem, secretHost } from "../core/secrets";
 import { scoutProblems, blueprintCapabilities, blueprintNetwork, routineBlocker } from "../core/scouts";
-import { NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "../core/names";
+import { botReference, NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "../core/names";
 import { allowEntryError, parseAllowEntry, parseEndpoint } from "../core/network-policy";
 import { nestingIn, volumeFieldsSchema, volumePathProblem } from "../core/volumes";
 
 const name = z.string().regex(NAME_PATTERN, `must match ${NAME_PATTERN.source}`);
-const petName = z.string().regex(PET_NAME_PATTERN, PET_NAME_HINT);
+/** A bot's own name (its entry's key). */
+const ownPetName = z.string().regex(PET_NAME_PATTERN, PET_NAME_HINT);
+/** A field that names a bot (`BOT_REFERENCE`): its deletion clears it. */
+const petName = botReference(z.string().regex(PET_NAME_PATTERN, PET_NAME_HINT));
 
 const endpoint = z.string().transform((text, ctx) => {
   const parsed = parseAllowEntry(text);
@@ -355,7 +358,7 @@ const house = z.strictObject({
     if (problem) ctx.addIssue({ code: "custom", path: ["path"], message: problem });
   })),
   network: z.strictObject({ allow: list(endpoint), granted: list(granted) }),
-  pets: map(pet, petName),
+  pets: map(pet, ownPetName),
   people: people.nullish(),
   channels: list(channel),
 });
@@ -364,8 +367,8 @@ const house = z.strictObject({
 const port = z.number().int().min(0).max(65535).optional();
 const daemon = z.strictObject({ agentPort: port, webPort: port });
 
-// An empty file is YAML null too.
-const file = z.strictObject({ version: z.number().int().min(0).optional(), timezone: z.string().max(100).refine(validTimezone, "Expected an IANA timezone").optional(), daemon: daemon.optional(), keys: map(key), houses: map(house) }).nullable();
+/** household.yaml as written (an empty file is YAML null too). */
+export const householdFileSchema = z.strictObject({ version: z.number().int().min(0).optional(), timezone: z.string().max(100).refine(validTimezone, "Expected an IANA timezone").optional(), daemon: daemon.optional(), keys: map(key), houses: map(house) }).nullable();
 
 /** One thing wrong in household.yaml, and where: the path into the document (`[]`: the config as a whole). */
 export interface ConfigIssue { path: PropertyKey[]; message: string }
@@ -393,7 +396,7 @@ export function parseHousehold(raw: unknown, source: string): Household {
     migrateHouseSecrets(doc);
     raw = doc.toJS();
   }
-  const result = file.safeParse(raw);
+  const result = householdFileSchema.safeParse(raw);
   if (!result.success) throw new ConfigInvalid(source, z.prettifyError(result.error), result.error.issues.map(({ path, message }) => ({ path, message })));
   const household: Household = {
     daemon: result.data?.daemon ?? {},

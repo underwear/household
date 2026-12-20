@@ -4,8 +4,6 @@ import { createHash } from 'node:crypto';
 import { runCommand } from './process';
 import type { ScoutFile, ScoutRun } from '../core/scouts';
 import type { ScoutStorage } from './scout-storage';
-import type { PetInboxFiles } from './pet-inbox';
-import { petVolume } from '../core/names';
 import { HouseholdError } from "../core/errors";
 interface Stored extends ScoutFile { name:string }
 /** Snapshot artifacts through no-follow descriptors, before moderation. Never reread guest bytes on Pass. */
@@ -84,6 +82,7 @@ print(json.dumps(result))
       return {id,name:`${id}.${file.type==='text'?'txt':file.type}`,bytes:await readFile(join(this.directory(r),id))};
     }));
   }
-  async pass(r:ScoutRun,ids:string[],inbox:PetInboxFiles,home:string){const files=await this.list(r),paths:string[]=[];for(const id of ids){const file=files.find(f=>f.id===id);if(!file)throw new Error('Unknown artifact');const bytes=await readFile(join(this.directory(r),id));const relative=await inbox.save(petVolume(r.house,r.parent),new Date().toISOString().slice(0,10),`scout-${id}.${file.type==='text'?'txt':file.type}`,bytes);paths.push(`${home}/${relative}`);}return paths;}
+  /** Passes the run's files into its bot's inbox (`save`: into that bot's home, as its caller resolved it), by their ids. */
+  async pass(r:ScoutRun,ids:string[],save:(day:string,name:string,bytes:Uint8Array)=>Promise<string>,home:string){const files=await this.list(r),paths:string[]=[];for(const id of ids){const file=files.find(f=>f.id===id);if(!file)throw new Error('Unknown artifact');const bytes=await readFile(join(this.directory(r),id));const relative=await save(new Date().toISOString().slice(0,10),`scout-${id}.${file.type==='text'?'txt':file.type}`,bytes);paths.push(`${home}/${relative}`);}return paths;}
 }
 export function magic(b:Uint8Array):string{const s=Buffer.from(b);if(s.subarray(0,5).toString()==='%PDF-')return 'pdf';if(s.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))return 'png';if(s[0]===255&&s[1]===216&&s[2]===255)return 'jpg';if(['GIF87a','GIF89a'].includes(s.subarray(0,6).toString()))return 'gif';if(s.subarray(0,4).toString()==='PK\x03\x04')return 'zip';try{new TextDecoder('utf-8',{fatal:true}).decode(b);if(!s.includes(0))return 'text';}catch{}return 'bin';}

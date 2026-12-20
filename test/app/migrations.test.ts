@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { backUpBeforeMigrating, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
+import { backfillIncarnations, backUpBeforeMigrating, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
 import { INBOX_RENAMES_KEY } from "../../src/app/house-inboxes";
 import { HIDDEN } from "../../src/app/inbox-masking";
 import { inboxSuppression } from "../../src/app/inbox-masking";
@@ -210,7 +210,7 @@ houses:
   expect(readFileSync(join(backup.dir!, "household.yaml"), "utf8")).toBe(old);
   const records = new SqliteStore(paths.database);
   try {
-    expect((await migrateHousehold({ config, records, key: KEY })).map(step => step.id)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12]); // the secrets, the resource budgets, sideworkers' default size, the inboxes switch, the templates' install hosts, Google's storage, the inbox names, the unmasked test logs, the inboxes' ids and stored text
+    expect((await migrateHousehold({ config, records, key: KEY })).map(step => step.id)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12, 13]); // the incarnations last; the secrets, the resource budgets, sideworkers' default size, the inboxes switch, the templates' install hosts, Google's storage, the inbox names, the unmasked test logs, the inboxes' ids and stored text
     const saved = readFileSync(paths.configFile, "utf8");
     expect(saved).not.toMatch(/^secrets:/m);
     expect(saved).toContain("# Owner configuration");
@@ -577,7 +577,7 @@ test("the upgrade, end to end: names made from what inboxes watch become names b
     const old = { name: OLD, title: "RSS / Atom · example.com/feeds/alice/rss", enabled: true, intervalSeconds: 60, channel: "100", pets: ["sibling"], quiet: [], delivery: "announce" as const, initial: "new" as const, source: { kind: "rss" as const, url: "https://example.com/feeds/alice/rss", headers: {} } };
     store.inboxEvents.record("work", old, { id: "e1", title: "New on example.com/feeds/alice/rss", text: "body" });
     store.add("work", "sibling", { text: 'External inbox event.\n{"title":"New on example.com/feeds/alice/rss"}', origin: "inbox", ref: `house-inbox:${OLD}:e1:sibling` as never });
-    expect((await migrateHousehold({ config, records: store, key: KEY })).map((step) => step.id)).toEqual([10, 11, 12]);
+    expect((await migrateHousehold({ config, records: store, key: KEY })).map((step) => step.id)).toEqual([10, 11, 12, 13]);
     const inboxes = (await config.load()).houses[0]!.inboxes!;
     expect(inboxes.map((each) => [each.name, each.title])).toEqual([["rss-feed-1-1a2b3c", "RSS feed 1"], ["mailbox-1-0f0f0f", "Mailbox 1"], ["mine", "Mine"], [expect.stringMatching(/^health-check-1-[0-9a-f]{6}$/), "Health check 1"]]);
     // The archived one renamed by its history; a bot's list of archives names only the new ids.
@@ -629,5 +629,31 @@ test("the upgrade reserves every id before it picks one: a configured inbox's ne
     const before = JSON.stringify([readFileSync(paths.configFile, "utf8"), store.inboxEvents.list("work", "sibling")]);
     expect(await migrateHousehold({ config, records: store, key: KEY })).toEqual([]);
     expect(JSON.stringify([readFileSync(paths.configFile, "utf8"), store.inboxEvents.list("work", "sibling")])).toBe(before);
+  } finally { store.close(); }
+});
+
+test("incarnations are backfilled once: each bot and running sideworker its own (the sideworker's bound to its bot's); no home claimed (the conservative rule at the start does that), nothing for a closed one", async () => {
+  const dir = tempDir();
+  const path = join(dir, "household.yaml");
+  writeFileSync(path, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: { allow: [] }\n    pets:\n      sibling: {}\n      desk: {}\n`);
+  const config = new ConfigStore(path);
+  const store = new SqliteStore(":memory:");
+  try {
+    // As Sideworkers keeps them: one running (sw-one), two closed (sw-old; desk, whose name is a bot of the config now).
+    store.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent/work", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
+    store.set("sideworkers.v1.used-names", JSON.stringify(["work/sw-one", "work/sw-old", "work/desk"]));
+    store.set("sideworkers.v1.used-by", JSON.stringify({ "work/sw-one": "sibling", "work/sw-old": "sibling", "work/desk": "sibling" }));
+    const run = migrateHousehold({ config, records: store, key: KEY, migrations: MIGRATIONS.filter((each) => each.id === 13) });
+    expect((await run).map((each) => each.id)).toEqual([13]);
+    const { incarnations } = store;
+    const sibling = incarnations.current("work", "sibling")!, desk = incarnations.current("work", "desk")!, worker = incarnations.current("work", "sw-one")!;
+    expect([sibling.role, desk.role, worker.role, worker.parent, incarnations.last("work", "sw-old")]).toEqual(["bot", "bot", "sideworker", sibling.id, undefined]);
+    expect([incarnations.owner("work", "sibling"), incarnations.owner("work", "desk"), incarnations.owner("work", "sw-one"), incarnations.owner("work", "sw-old")]).toEqual([undefined, undefined, undefined, undefined]);
+    expect(incarnations.children(sibling.id).map(({ name }) => name)).toEqual(["sw-one"]);
+    // Once: recorded as run, and the same again changes nothing.
+    expect(await migrateHousehold({ config, records: store, key: KEY, migrations: MIGRATIONS.filter((each) => each.id === 13) })).toEqual([]);
+    await backfillIncarnations({ records: store, config, key: KEY });
+    expect([incarnations.current("work", "sibling")!.id, incarnations.current("work", "sw-one")!.id]).toEqual([sibling.id, worker.id]);
+    expect(incarnations.children(sibling.id)).toHaveLength(1);
   } finally { store.close(); }
 });

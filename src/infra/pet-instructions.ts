@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { mkdirSync, lstatSync, realpathSync } from "node:fs";
-import { assertName, assertPetName } from "../core/names";
+import { HOME_VOLUME, type HomeVolume } from "../core/names";
 import { runCommand } from "./process";
 import helper from "./pet-instructions-files.py" with { type: "text" };
 
@@ -32,17 +32,18 @@ export class PetInstructions {
    * before; each that is still exactly such a link is removed once `target` links the document. Anything else there
    * (a file of the human's, a link elsewhere) is left alone.
    */
-  async read(house: string, pet: string, target: string, overrides: readonly string[] = [], retire: readonly string[] = []): Promise<InstructionFile> {
-    return this.call(house, pet, target, overrides, { op: "read", retire: retire.filter(path => path !== target) });
+  /** `volume`: the bot's home, by its name under the homes' folder (app/homes.ts names it, a handle hands it out). */
+  async read(volume: HomeVolume, target: string, overrides: readonly string[] = [], retire: readonly string[] = []): Promise<InstructionFile> {
+    return this.call(volume, target, overrides, { op: "read", retire: retire.filter(path => path !== target) });
   }
-  async write(house: string, pet: string, target: string, overrides: readonly string[], content: string, revision: string): Promise<InstructionFile> {
-    return this.call(house, pet, target, overrides, { op: "write", content, revision });
+  async write(volume: HomeVolume, target: string, overrides: readonly string[], content: string, revision: string): Promise<InstructionFile> {
+    return this.call(volume, target, overrides, { op: "write", content, revision });
   }
-  private async call(house: string, pet: string, target: string, overrides: readonly string[], operation: object): Promise<InstructionFile> {
-    assertName("house", house); assertPetName(pet);
+  private async call(volume: HomeVolume, target: string, overrides: readonly string[], operation: object): Promise<InstructionFile> {
+    if (!HOME_VOLUME.test(volume)) throw new InstructionFileError("Invalid home", 400);
     mkdirSync(this.homes, { recursive: true, mode: 0o700 });
     if (!lstatSync(this.homes).isDirectory()) throw new InstructionFileError("Unsafe homes root", 400);
-    const home = join(realpathSync(this.homes), `household.${house}.${pet}.home`);
+    const home = join(realpathSync(this.homes), volume);
     const result = await runCommand(["python3", "-c", helper], {
       stdin: JSON.stringify({ ...operation, home, target, overrides, default: DEFAULT_AGENT_INSTRUCTIONS }), timeoutMs: 10_000,
     });

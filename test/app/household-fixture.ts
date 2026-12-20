@@ -43,6 +43,8 @@ export function fakeHarness(name = FAKE_HARNESS): AgentAdapter {
 
 /** The fixture's names: one workspace, one bot in one Telegram chat, one sideworker of it. */
 export const FIXTURE = { house: "work", bot: "sibling", worker: "sw-one", chat: "1", token: "777:token-of-the-fixture-bot" } as const;
+/** Where the fixture's database is, under its state folder. */
+export const fixtureDatabase = (stateDir: string) => join(stateDir, "household.db");
 const telegram = { kind: "telegram-private", chat: FIXTURE.chat } as const;
 /** The key of the fixture's Telegram chat, as places and last-place records name it. */
 export const FIXTURE_CHANNEL = channelKey(telegram);
@@ -77,6 +79,9 @@ export async function householdFixture() {
   const queued = seed.add(FIXTURE.house, FIXTURE.bot, { origin: "cli", text: "queued before the start" });
   seed.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Morning notes", body: "Read your notes.", cron: "0 9 * * *" }, Date.now());
   seed.set("sideworkers.v1", JSON.stringify([{ house: FIXTURE.house, name: FIXTURE.worker, parent: FIXTURE.bot, cwd: "/home/agent/projects/one", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
+  // As a spawn records them: the name used, and by which bot (its home is handed back to that bot only).
+  seed.set("sideworkers.v1.used-names", JSON.stringify([`${FIXTURE.house}/${FIXTURE.worker}`]));
+  seed.set("sideworkers.v1.used-by", JSON.stringify({ [`${FIXTURE.house}/${FIXTURE.worker}`]: FIXTURE.bot }));
   seed.close();
 
   const runtime = new FakeRuntime();
@@ -102,6 +107,8 @@ export async function householdFixture() {
   let gateway: HostNetworkPlane | undefined;
   const fixture = {
     paths, config, runtime, agents, lines, channels, queued,
+    /** The VMs' plane the daemons share (a new daemon process would have its own, with nothing listed yet). */
+    pets: services.pets,
     /** The pets' capabilities (raw tokens), as the daemon's gateway has their digests. */
     get tokens() { return services.tokens; },
     /** Reads the token registry's file again before the next `start()`, as a new daemon process does. */
@@ -114,7 +121,7 @@ export async function householdFixture() {
       gateway = services.network();
       const store = new SqliteStore(database);
       const daemon = await startDaemon({ ...deps(store), network: gateway }).catch((error: unknown) => { store.close(); throw error; });
-      return { stop: async () => { try { await daemon.stop(); } finally { store.close(); } } };
+      return { stop: async () => { try { await daemon.stop(); } finally { store.close(); } }, botScopes: () => daemon.botScopes() };
     },
     /** What the database holds now, read on a connection of its own. */
     read: <T>(look: (store: SqliteStore) => T): T => {

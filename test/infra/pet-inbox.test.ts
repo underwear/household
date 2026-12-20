@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { PetInboxFiles } from "../../src/infra/pet-inbox";
 import { inboxFileName } from "../../src/core/attachment";
 import { tempDir } from "../helpers";
+import type { HomeVolume } from "../../src/core/names";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
-const VOLUME = "household.work.sibling.home";
+const VOLUME = "household.work.sibling.home" as HomeVolume;
 
 function setup() {
   const homes = realpathSync(tempDir());
@@ -52,8 +53,8 @@ test("any name is made storable inside the day's directory; days that could leav
   for (const path of saved) expect(readFileSync(join(home, path), "utf8")).toBe("x");
   expect(readdirSync(join(home, ".household/inbox/2026-11-06"))).toHaveLength(5);
   await expect(files.save(VOLUME, "../..", "a.txt", bytes("x"))).rejects.toThrow("Invalid day");
-  await expect(files.save("../other", "2026-11-06", "a.txt", bytes("x"))).rejects.toThrow("invalid Household home name");
-  await expect(files.save("household.work.gone.home", "2026-11-06", "a.txt", bytes("x"))).rejects.toThrow("unsafe or unavailable inbox path");
+  await expect(files.save("../other" as HomeVolume, "2026-11-06", "a.txt", bytes("x"))).rejects.toThrow("invalid Household home name");
+  await expect(files.save("household.work.gone.home" as HomeVolume, "2026-11-06", "a.txt", bytes("x"))).rejects.toThrow("unsafe or unavailable inbox path");
 });
 
 test("a link the pet put in the way is never followed: nothing is written outside its home", async () => {

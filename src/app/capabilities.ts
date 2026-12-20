@@ -190,6 +190,11 @@ export class Capabilities {
     this.setDrafts(house, this.drafts(house).filter(each => each.id !== id));
     return revision;
   }
+  /** A deleted bot's drafts go: a bot made again under its name drafted none of them. */
+  forgetDrafts(house: string, pet: string) {
+    const all = this.drafts(house);
+    if (all.some(draft => draft.pet === pet)) this.setDrafts(house, all.filter(draft => draft.pet !== pet));
+  }
   discard(house: string, id: string) {
     if (!this.drafts(house).some(each => each.id === id)) throw new NotFoundError("unknown draft");
     this.setDrafts(house, this.drafts(house).filter(each => each.id !== id));

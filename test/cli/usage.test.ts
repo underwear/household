@@ -123,7 +123,7 @@ test("HOUSEHOLD_CONFIG_DIR or HOUSEHOLD_STATE_DIR set but empty is refused, neve
 });
 
 test("a failure running a command stays as it was: its message on stderr, exit 1, no usage hint", async () => {
-  const run = await house("bot", "rm", "work", "owl");
+  const run = await house("bot", "rm", "work", "owl", "--keep-files");
   expect(run).toEqual({ code: 1, out: "", err: "daemon not running; start it with `house start`\n" });
 });
 

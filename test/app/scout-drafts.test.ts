@@ -679,3 +679,11 @@ test("the config store marks a schema failure its own edit caused, with what the
   expect(error.touched).toEqual([["houses", "work", "scouts", 0], ["houses", "work", "capabilities", 0]]);
   expect(draftIssues(error)).toBe("✖ capability 'work/meter' key 'nope' must be a secret restricted to this capability and house\n  → at setup");
 });
+
+test("a deleted bot's drafts go, whatever the config says: a bot made again under its name (still configured) sees none of them; another's stay", async () => {
+  const f = await fixture();
+  await f.drafts.draft(sibling, meter());
+  await f.drafts.draft({ house: "work", pet: "other" }, meter({ name: "gauge", title: "Gauge" }));
+  f.drafts.forget("work", "sibling");
+  expect((await f.drafts.views("work")).map(({ pet, scout }) => `${pet}:${scout}`)).toEqual(["other:gauge"]);
+});

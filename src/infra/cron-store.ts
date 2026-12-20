@@ -235,6 +235,13 @@ export class CronStore {
       return this.get(house, pet, id);
     })();
   }
+  /** The pet's scheduled tasks gone, with their runs and events: a bot made later under its name has none. */
+  purge(house: string, pet: string): void {
+    const jobs = "SELECT id FROM cron_jobs WHERE house=? AND pet=?";
+    this.db.run(`DELETE FROM cron_events WHERE job IN (${jobs})`, [house, pet]);
+    this.db.run(`DELETE FROM cron_runs WHERE job IN (${jobs})`, [house, pet]);
+    this.db.run("DELETE FROM cron_jobs WHERE house=? AND pet=?", [house, pet]);
+  }
   event(ids: number[], event: AgentEvent): void {
     for (const id of ids) {
       if (event.kind === "prompt-accepted") {

@@ -2,12 +2,19 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { AttachmentFetcher, sweepInboxes, type FetchTiming } from "../../src/app/attachments";
+import { HomeLocks } from "../../src/app/home-locks";
+import { HomeAccess } from "../../src/app/homes";
 import { TelegramBot, TelegramChannel } from "../../src/channel-adapters/telegram";
 import type { Attachment, FileRef } from "../../src/core/attachment";
 import type { Message } from "../../src/core/message";
 import { PetInboxFiles } from "../../src/infra/pet-inbox";
+import { petVolume } from "../../src/core/names";
+
+/** The bot's home by its name, as a handle that always admits (the daemon's binds it to the bot's incarnation). */
+const byName = (house: string, pet: string) => ({ run: <T>(work: (volume: HomeVolume) => Promise<T>) => work(petVolume(house, pet) as HomeVolume) });
 import { fakeTelegram } from "../fake-telegram";
 import { tempDir, waitFor } from "../helpers";
+import type { HomeVolume } from "../../src/core/names";
 
 const TOKEN = "123456:secret-part-of-the-token";
 const TIMING: FetchTiming = { retriesMs: [1, 1], attemptMs: 2_000 };
@@ -34,6 +41,9 @@ function setup() {
     log,
     () => "UTC",
     TIMING,
+    undefined,
+    undefined,
+    byName,
   );
   const message = (attachments: Attachment[]): Message => ({
     id: 9, text: "", status: "received", origin: "chat", place: "c1.sibling", attachments,
@@ -96,7 +106,7 @@ test("a scout's file is stored in its run's home, which is not among the pets' h
   mkdirSync(scoutHome, { recursive: true });
   const channel = new TelegramChannel(new TelegramBot({ name: "house work", token: TOKEN, log: { info: () => {}, error: () => {} }, apiBase: api.url, state: { get: () => undefined, set: () => {} } }), 1, "house work");
   const fetcher = new AttachmentFetcher((_house, _place, attachment, signal) => channel.download(attachment, signal), new PetInboxFiles(homes), { info: (l) => lines.push(l), error: (l) => lines.push(`ERROR ${l}`) }, () => "UTC", TIMING,
-    (house, pet) => (house === "work" && pet === "scout-1" ? { files: new PetInboxFiles(run), volume: "home" } : undefined));
+    (house, pet) => (house === "work" && pet === "scout-1" ? { files: new PetInboxFiles(run), volume: "home" as HomeVolume } : undefined), undefined, byName);
   api.file("photo", new Uint8Array([7]), "photos/file.jpg");
   const photo: Attachment = { kind: "photo", file: "photo" as FileRef, mime: "image/jpeg" };
   expect(await fetcher.fetch("work", "scout-1", "/home/agent", message([photo]))).toEqual([{ ...photo, path: `/home/agent/.household/inbox/${today}/m3-photo.jpg` }]);
@@ -137,4 +147,29 @@ test("the inboxes are swept at the start and then every period, files older than
   const failing = sweepInboxes({ sweep: async () => { throw new Error("disk gone"); } }, { info: () => {}, error: (line) => lines.push(line) });
   await waitFor(() => lines.includes("inboxes: not swept (disk gone)"));
   failing();
+});
+
+test("a download held past its bot's deletion and a new bot made under the name writes nothing into the new one's home", async () => {
+  const homes = tempDir();
+  mkdirSync(join(homes, "household.work.sibling.home"), { recursive: true }); // the new one's home
+  // Who the name is: the first bot, then (deleted, made again) another; a handle checks it again under the home's lock.
+  let current = "first";
+  const access = new HomeAccess(new HomeLocks(), () => current, async (_house, _pet, admitted) => { if (admitted !== current) throw new Error("bot not found: it was deleted since this was asked"); });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const downloading = new Promise<void>((resolve) => { started = resolve; });
+  const lines: string[] = [];
+  const fetcher = new AttachmentFetcher(async () => { started(); await held; return new Uint8Array([7]); }, new PetInboxFiles(homes), { info: (l) => lines.push(l), error: (l) => lines.push(`ERROR ${l}`) }, () => "UTC", TIMING,
+    undefined, undefined, (house, pet) => access.capture(house, pet));
+  const photo: Attachment = { kind: "photo", file: "photo" as FileRef, mime: "image/jpeg" };
+  const message: Message = { id: 9, text: "", status: "received", origin: "chat", place: "c1.sibling", attachments: [photo],
+    header: { event: { kind: "message", id: "m3" }, from: { id: "p1", name: "Oleg", trust: "owner" }, channel: { id: "c1", kind: "telegram-private", name: "DM", audience: "private" } } };
+  const fetching = fetcher.fetch("work", "sibling", "/home/agent", message);
+  await downloading;
+  current = "second";
+  release();
+  const [result] = await fetching;
+  expect(result!.failed).toContain("could not write");
+  expect(readdirSync(join(homes, "household.work.sibling.home"))).toEqual([]);
 });

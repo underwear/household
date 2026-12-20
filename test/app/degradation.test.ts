@@ -135,7 +135,7 @@ test("a bot removed from household.yaml by hand keeps its VM and Docker disk, st
     expect(f.runtime.containers.get(VM)?.state).toBe("stopped");
     expect(f.runtime.disks.has(petScopedDisk(FIXTURE.house, FIXTURE.bot, "test"))).toBe(true);
     // Its owner deletes it: VM and disk go.
-    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}`))!.status).toBe(200);
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`))!.status).toBe(200);
     expect(f.runtime.containers.has(VM)).toBe(false);
     expect(f.runtime.disks.has(petScopedDisk(FIXTURE.house, FIXTURE.bot, "test"))).toBe(false);
     expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.kept).toBeUndefined();

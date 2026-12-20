@@ -4,8 +4,8 @@ import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
 import type { PetOutboxFiles } from "../infra/pet-outbox";
 import type { Chat } from "./chat";
-import { petVolume } from "../core/names";
 import { HouseholdError } from "../core/errors";
+import type { HomeHandle } from "./homes";
 
 /**
  * Explicit sends only: writing a file never publishes it. The authenticated pet owns both home and destination.
@@ -13,7 +13,9 @@ import { HouseholdError } from "../core/errors";
  */
 export function outboxTool(files: Pick<PetOutboxFiles, "read">, chat: Pick<Chat, "sendAttachment">,
   log: { info(text: string): void; error(text: string): void },
-  homeOf?: (house: string, pet: string) => { files: Pick<PetOutboxFiles, "read">; volume: string } | undefined): McpTool<PetIdentity> {
+  homeOf?: (house: string, pet: string) => { files: Pick<PetOutboxFiles, "read">; volume: string } | undefined,
+  /** The caller's home, bound to its incarnation as its request came in (`HomeAccess.bound`): read only while it is that one's. */
+  home: (caller: PetIdentity) => Pick<HomeHandle, "run"> = () => ({ run: () => Promise.reject(new HouseholdError("no home for this bot")) })): McpTool<PetIdentity> {
   return {
     name: "send_file",
     description: "Send a finished file from your ~/.household/outbox to your human, in the chosen place or current request place. Create the directory with mkdir -p first. path is relative to that directory; symlinks are refused. kind: document (default, original file), photo (inline image), voice (voice message, OGG/Opus, MP3 or M4A). Prepare the media yourself; this tool does not generate speech or convert formats. Telegram limits: photo 10 MB, other files 50 MB; caption 1024 characters. Files remain until you delete them. Returns message id and channel as reply does. A failed/timeout upload may have reached the chat: check before retrying.",
@@ -24,7 +26,8 @@ export function outboxTool(files: Pick<PetOutboxFiles, "read">, chat: Pick<Chat,
       place: { type: "string", description: "Destination place.id; defaults to the current request place. Do not combine with channel." },
       channel: { type: "string", description: "Legacy Household channel id; prefer place. Omitted destination inherits the current request place" },
     } },
-    async call({ house, pet }, args, signal) {
+    async call(caller, args, signal) {
+      const { house, pet } = caller;
       if (typeof args.path !== "string" || !args.path || args.path.length > 1024 || /[\x00-\x1f\x7f]/.test(args.path)) throw new HouseholdError("path must be a relative file path inside ~/.household/outbox");
       const kind = args.kind ?? "document";
       if (kind !== "document" && kind !== "photo" && kind !== "voice" && kind !== "video") throw new HouseholdError("kind must be document, photo, voice or video");
@@ -33,8 +36,9 @@ export function outboxTool(files: Pick<PetOutboxFiles, "read">, chat: Pick<Chat,
       if (args.place !== undefined && typeof args.place !== "string") throw new HouseholdError("place must be a Household place id");
       if (args.place !== undefined && args.channel !== undefined) throw new HouseholdError("Pass place or channel, not both");
       try {
-        const home = homeOf?.(house, pet);
-        const bytes = await (home?.files ?? files).read(home?.volume ?? petVolume(house, pet), args.path, (kind === "photo" ? 10 : 50) * 1024 * 1024);
+        const own = homeOf?.(house, pet);
+        const max = (kind === "photo" ? 10 : 50) * 1024 * 1024;
+        const bytes = own ? await own.files.read(own.volume, args.path, max) : await home(caller).run((volume) => files.read(volume, args.path as string, max));
         const attachment: OutgoingAttachment = { kind, bytes, name: posix.basename(args.path), caption: args.caption as string | undefined };
         signal?.throwIfAborted();
         const sent = await chat.sendAttachment(house, pet, attachment, args.channel as string | undefined, signal, args.place as string | undefined);

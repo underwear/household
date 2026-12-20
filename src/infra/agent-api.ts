@@ -15,6 +15,11 @@ export const AGENT_API_HEADERS = {
 export interface PetIdentity {
   house: string;
   pet: string;
+  /**
+   * The agent's incarnation as its request came in (app/agent-routes.ts): what it writes into its home is bound to it,
+   * never to another agent made under the name while the request was under way.
+   */
+  incarnation?: string;
 }
 
 /**

@@ -117,8 +117,8 @@ test("pet logs print the text as read, byte for byte; house logs -n 0 prints no 
 
 test("workspace commands use the existing API routes", async () => {
   const { paths, calls, said } = await daemon();
-  expect(await runMore(paths, "workspace", ["delete", "work"], {})).toBe(true);
-  expect(calls).toEqual([{ method: "DELETE", path: "/api/houses/work" }]);
+  expect(await runMore(paths, "workspace", ["delete", "work"], { "delete-files": true })).toBe(true);
+  expect(calls).toEqual([{ method: "DELETE", path: "/api/houses/work?files=delete" }]);
   expect(said).toEqual(["workspace 'work' deleted"]);
 });
 

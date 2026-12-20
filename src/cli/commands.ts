@@ -14,6 +14,7 @@ import { petResources } from "../core/resources";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { UsageError } from "./usage";
+import { createInterface } from "node:readline/promises";
 
 /*
  * The commands that do what the web UI does, through the daemon's own API (the control socket's `/api`): the same
@@ -21,11 +22,14 @@ import { UsageError } from "./usage";
  */
 
 export const MORE_USAGE = `  house workspace show <workspace>             a workspace: its bots and their state, channels, owners, allowlist and temporary access
-  house workspace delete <workspace>           delete a workspace: its bots' VMs and Docker disks go, their files stay on disk
+  house workspace delete <workspace> --keep-files|--delete-files
+                                 delete a workspace and its bots, as \`house bot remove\` does each (one choice for
+                                 all their files); asked on a terminal when neither is given
   house workspace revoke <workspace> <host[:port]>  end a bot's temporary access to a host
   house kept                     VMs of bots taken out of household.yaml by hand (stopped, kept), and those being deleted
   house kept rm <workspace> <bot>    delete the kept VM listed under that name (never a bot of the config): its VM and
-                                 Docker disk go, its files stay on disk; forgets a deletion set aside (skipped, unconfirmed)
+                                 Docker disk go, its files, memory and tasks stay; forgets a deletion set aside (skipped,
+                                 unconfirmed)
   house kept retry <workspace> <bot> try a deletion again now; one not confirmed is carried out (its VM and disk go)
   house timezone [<zone>]        the Household timezone (IANA, e.g. Europe/Madrid): show it, or set it
   house key set <name> [--note <text>] [--value <value>]
@@ -83,6 +87,35 @@ export interface MoreValues {
   pet?: string;
   kind?: string;
   problems?: boolean;
+  "keep-files"?: boolean;
+  "delete-files"?: boolean;
+}
+
+/** How the CLI asks a question on a terminal; `interactive` false when it is not one (a script, a pipe). */
+export interface Asking { interactive: boolean; ask(question: string): Promise<string> }
+
+const consoleAsking = (): Asking => ({
+  interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+  ask: async (question) => {
+    const prompt = createInterface({ input: process.stdin, output: process.stdout });
+    try { return await prompt.question(question); } finally { prompt.close(); }
+  },
+});
+
+/**
+ * What becomes of the files of the bots a removal deletes: `--keep-files` (their home folders archived, with their
+ * memory) or `--delete-files`. With neither, asked on a terminal (keeping them is the default answer); refused
+ * otherwise: never assumed, as either way their memory, scheduled tasks and queues go.
+ */
+export async function filesChoice(flags: Pick<MoreValues, "keep-files" | "delete-files">, whose: string, asking: Asking = consoleAsking()): Promise<"keep" | "delete"> {
+  if (flags["keep-files"] && flags["delete-files"]) throw new UsageError("--keep-files or --delete-files, not both");
+  if (flags["keep-files"]) return "keep";
+  if (flags["delete-files"]) return "delete";
+  if (!asking.interactive) throw new UsageError(`say what becomes of ${whose} files: pass --keep-files (home folder archived, with its memory) or --delete-files`);
+  const answer = (await asking.ask(`Its memory, scheduled tasks and queued messages go. Keep ${whose} files? Keep archives the home folder with its memory, delete deletes it. [K]eep/[d]elete: `)).trim().toLowerCase();
+  if (answer === "" || answer === "k" || answer === "keep") return "keep";
+  if (answer === "d" || answer === "delete") return "delete";
+  throw new HouseholdError("nothing was removed: answer keep or delete");
 }
 
 /**
@@ -272,7 +305,8 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   }
   if (command === "show" && args.length === 1) return showHouse(paths, a!).then(() => true);
   if (command === "delete" && args.length === 1) {
-    const answer = await api<WriteView>(paths, "DELETE", housePath(a!));
+    const files = await filesChoice(values, `its bots'`);
+    const answer = await api<WriteView>(paths, "DELETE", `${housePath(a!)}?files=${files}`);
     for (const line of removalLines(`workspace '${a}' deleted`, a!, answer)) say(line);
     return true;
   }

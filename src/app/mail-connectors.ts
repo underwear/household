@@ -15,7 +15,8 @@ const KEY = "house.connectors.mail.v1", SENDS = "house.connectors.mail.sends.v1"
 const MAX_ATTACHMENT = 25 * 1024 * 1024, APPROVAL_MS = 10 * 60_000;
 const hash = (v: unknown) => createHash("sha256").update(typeof v === "string" ? v : JSON.stringify(v)).digest("hex");
 interface Connection extends MailConnectionInput { id: string; house: string; revision: string; connectedAt: string }
-interface Send extends MailSendView { house: string; revision: string; key: string; inputHash: string; raw?: string }
+/** `incarnation`: the asking bot's (`IncarnationStore`); none on records from before incarnations, until its bot is deleted. */
+interface Send extends MailSendView { house: string; revision: string; key: string; inputHash: string; raw?: string; incarnation?: string }
 export interface MailFiles {
   read(caller: PetIdentity, path: string, maxBytes: number): Promise<Uint8Array>;
   save(caller: PetIdentity, name: string, bytes: Uint8Array): Promise<string>;
@@ -34,7 +35,8 @@ export class MailConnectors {
   private sending = new Map<string, Promise<MailSendView>>();
   private budgets = new Map<string, TokenBucket>();
   private stopped = false;
-  constructor(private store: KeyValueStore, private files: MailFiles, private approval?: MailApproval, private driver: MailDriver = mailDriver, private now = Date.now, private writes?: ConnectorWrites) {
+  /** `incarnation`: the caller's live incarnation: a send is its bot's, never a bot's made later under its name. */
+  constructor(private store: KeyValueStore, private files: MailFiles, private approval?: MailApproval, private driver: MailDriver = mailDriver, private now = Date.now, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {
     // A crash is never a reason to resend or honor an approval from a lost call.
     const sends = this.sends();
     for (const s of sends) {
@@ -54,6 +56,8 @@ export class MailConnectors {
     if (!this.store.get(USED + s.key)) this.store.set(USED + s.key, JSON.stringify({ id: s.id, inputHash: s.inputHash }));
   }
   private putSend(send: Send) {
+    const stored = this.sends().find(s => s.id === send.id);
+    if (stored?.incarnation !== undefined) send.incarnation = stored.incarnation; // stamped when its bot was deleted: it stays its
     this.remember(send);
     const items = this.sends(), index = items.findIndex(s => s.id === send.id);
     if (index < 0) items.push(send); else items[index] = send;
@@ -103,6 +107,23 @@ export class MailConnectors {
     const key = `${caller.house}/${caller.pet}`;
     if (!this.budgets.has(key)) this.budgets.set(key, new TokenBucket(1, 10));
     if (!this.budgets.get(key)!.take()) throw new HouseholdError("Too many mail requests; retry shortly");
+  }
+  /**
+   * A deleted bot is no longer bound to any connection of its workspace (an owner's edit binds a bot made again under
+   * its name anew); work under way for it is cancelled.
+   */
+  forgetBot(house: string, pet: string, incarnation?: string) {
+    const items = this.connections();
+    const bound = items.filter(c => c.house === house && c.pets.includes(pet));
+    for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); c.revision = randomUUID(); this.abort(c.id); }
+    if (bound.length) this.store.set(KEY, JSON.stringify(items));
+    // Its sends (of the deleted incarnation, and its name's from before incarnations): those waiting are cancelled; one
+    // being submitted finishes as it would. All stay in the owner's record, under the deleted incarnation (those from
+    // before stamped so): a bot made again under its name never sees them, nor replays them.
+    const own = (s: Send) => s.house === house && s.pet === pet && (s.incarnation === undefined || s.incarnation === incarnation);
+    for (const s of this.sends()) if (own(s) && ["preparing", "pending"].includes(s.state)) this.cancel(s.id, "The requesting bot was deleted.");
+    const sends = this.sends();
+    if (sends.some(s => own(s) && s.incarnation === undefined)) this.store.set(SENDS, JSON.stringify(sends.map(s => own(s) && s.incarnation === undefined ? { ...s, incarnation: incarnation ?? "retired" } : s)));
   }
   private abort(id: string) {
     this.active.get(id)?.abort(); this.active.delete(id);
@@ -224,11 +245,15 @@ export class MailConnectors {
   }
   cancelSend(caller: PetIdentity, id: string) {
     const s = this.send(id); this.allowed(caller, s.connection);
-    if (s.house !== caller.house || s.pet !== caller.pet) throw new HouseholdError("Mail send request unavailable to this bot");
+    if (!this.mine(s, caller)) throw new HouseholdError("Mail send request unavailable to this bot");
     return this.cancel(id);
   }
   sendStatus(caller: PetIdentity, id?: string) {
-    return this.sends().filter(s => s.house === caller.house && s.pet === caller.pet && (!id || s.id === id) && this.accounts(caller).some(c => c.id === s.connection)).map(s => this.sendView(s));
+    return this.sends().filter(s => this.mine(s, caller) && (!id || s.id === id) && this.accounts(caller).some(c => c.id === s.connection)).map(s => this.sendView(s));
+  }
+  /** Whether the send is the caller's: its name's, and its incarnation's (one from before incarnations: its name's while it lives). */
+  private mine(s: Send, caller: PetIdentity): boolean {
+    return s.house === caller.house && s.pet === caller.pet && (s.incarnation === undefined || s.incarnation === this.incarnation(caller));
   }
   decide(house: string, id: string, decision: "approved" | "denied" | "cancelled") {
     this.house(house); const s = this.send(id);
@@ -249,6 +274,8 @@ export class MailConnectors {
     if (params.replyTo && params.replyTo.account !== this.accountIdentity(c)) throw new HouseholdError("Reply reference belongs to a different mail account; search again");
     const key = hash([caller.house, caller.pet, id, params.clientRequestId]), inputHash = hash(params);
     const prior = this.sends().find(s => s.key === key);
+    // Another incarnation's under the same name: never replayed to this one, nothing of it said.
+    if (prior && !this.mine(prior, caller)) throw new HouseholdError("clientRequestId was already used; choose a new ID");
     if (prior) {
       if (prior.inputHash !== inputHash) throw new HouseholdError("clientRequestId was already used for a different message; choose a new ID");
       return this.sending.get(prior.id) ?? this.sendView(prior);
@@ -257,7 +284,8 @@ export class MailConnectors {
     this.budget(caller);
     if (this.sends().filter(s => !terminal(s)).length >= 20) throw new HouseholdError("Too many mail submissions in progress");
     const requestId = randomUUID(), createdAt = new Date(this.now()).toISOString();
-    const s: Send = { id: requestId, connection: id, house: caller.house, pet: caller.pet, revision: c.revision, key, inputHash, from: c.email, to: params.to, cc: params.cc, bcc: params.bcc, subject: params.subject, text: params.text, attachments: [], state: "preparing", messageId: `<${requestId}@household.local>`, createdAt, expiresAt: new Date(this.now() + APPROVAL_MS).toISOString() };
+    const incarnation = this.incarnation(caller);
+    const s: Send = { ...(incarnation ? { incarnation } : {}), id: requestId, connection: id, house: caller.house, pet: caller.pet, revision: c.revision, key, inputHash, from: c.email, to: params.to, cc: params.cc, bcc: params.bcc, subject: params.subject, text: params.text, attachments: [], state: "preparing", messageId: `<${requestId}@household.local>`, createdAt, expiresAt: new Date(this.now() + APPROVAL_MS).toISOString() };
     this.putSend(s);
     const job = this.submit(caller, c, s.id, params, this.signal(id, signal));
     this.sending.set(s.id, job);

@@ -284,7 +284,7 @@ export class ConfigStore {
    * Adds a volume (`create`) or replaces one whole; its path is the caller's to have checked on disk (absolute, links
    * resolved). `expected`: the volume as an approval saw it, refused when it changed since.
    */
-  async putVolume(house: string, name: string, fields: VolumeFields, { create = false, expected }: { create?: boolean; expected?: Volume | null } = {}): Promise<Household> {
+  async putVolume(house: string, name: string, fields: VolumeFields, { create = false, expected, verify }: { create?: boolean; expected?: Volume | null; verify?: () => void } = {}): Promise<Household> {
     const parsedName = volumeNameSchema.safeParse(name);
     if (!parsedName.success) throw new HouseholdError(parsedName.error.issues[0]!.message);
     const parsed = volumeFieldsSchema.safeParse(fields);
@@ -293,6 +293,8 @@ export class ConfigStore {
     const problem = volumePathProblem(value.path);
     if (problem) throw new HouseholdError(problem);
     return this.edit((doc, household) => {
+      // The caller's last check, under the config's lock, as part of this write (its bots still the ones asked for).
+      verify?.();
       const h = knownHouse(household, house);
       const current = h.volumes?.find(volume => volume.name === name);
       if (expected !== undefined && JSON.stringify(current ?? null) !== JSON.stringify(expected)) throw new HouseholdError("The volume changed while awaiting approval");
@@ -614,24 +616,34 @@ export class ConfigStore {
    */
   async removePet(house: string, pet: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
-      const { channels } = knownPet(household, house, pet);
-      channels.forEach((channel, index) => {
-        if (!channel.pets.includes(pet)) return;
-        const path = ["houses", house, "channels", index];
-        if (channel.default === pet) {
-          if (channel.pets.length > 2) {
-            throw new HouseholdError(`${pet} is the default of channel ${channel.name ?? channel.kind} (chat ${channel.chat}), which has other bots: make another one its default first`);
-          }
-          doc.deleteIn([...path, "default"]);
-        }
-        removeItems(doc, [...path, "pets"], (item) => item === pet);
-      });
-      // Its volumes stay for their other bots (or none): the folders are the owner's, not the bot's.
-      for (const volume of knownHouse(household, house).volumes ?? []) if (volume.bots.includes(pet)) removeItems(doc, ["houses", house, "volumes", volume.name, "bots"], (item) => item === pet);
-      // Its routine trust goes with it: a bot made later under its name starts strict.
-      (knownHouse(household, house).scouts ?? []).forEach((scout, index) => { if (scout.routine?.includes(pet)) removeItems(doc, ["houses", house, "scouts", index, "routine"], (item) => item === pet); });
+      removeReferences(doc, knownPet(household, house, pet), pet);
       doc.deleteIn(["houses", house, "pets", pet]);
     }, false, options);
+  }
+
+  /**
+   * Removes every field that names the bot (`BOT_REFERENCE`), whether or not it is in the house's bots any more (one
+   * taken out by hand may still be named elsewhere): a bot made later under its name inherits none. Nothing written
+   * when nothing names it.
+   */
+  /** Why the bot could not be taken out of the fields that name it now (checked before a deletion starts), if anything. */
+  async referencesProblem(house: string, pet: string): Promise<string | undefined> {
+    const found = (await this.load()).houses.find((each) => each.name === house);
+    return found ? referencesProblem(found, pet) : undefined;
+  }
+
+  async removeReferences(house: string, pet: string): Promise<Household> {
+    const named = (found: House) => found.channels.some((channel) => channel.pets.includes(pet) || channel.default === pet)
+      || (found.volumes ?? []).some((volume) => volume.bots.includes(pet)) || (found.scouts ?? []).some((scout) => scout.routine?.includes(pet))
+      || (found.inboxes ?? []).some((inbox) => inbox.pets.includes(pet) || inbox.quiet.includes(pet));
+    // A workspace gone from the config names no bot any more: nothing is left to clear.
+    const loaded = await this.load();
+    const found = loaded.houses.find((each) => each.name === house);
+    if (!found || !named(found)) return loaded;
+    return this.edit((doc, household) => {
+      const now = household.houses.find((each) => each.name === house);
+      if (now) removeReferences(doc, now, pet);
+    });
   }
 
   /**
@@ -960,6 +972,45 @@ function keysFirst(doc: Document): void {
   const first = top.items[0]?.key;
   if (isScalar(first) && first.commentBefore) [key.commentBefore, first.commentBefore] = [first.commentBefore, undefined];
   top.items.unshift(new Pair(key, doc.createNode({})));
+}
+
+/**
+ * Takes the bot out of every field of its house that names it: channels (and as their default: refused when that
+ * channel keeps two bots or more, whose default is the owner's choice), folders, scouts' routine lists, inbox
+ * subscriptions (refused when it alone gets an inbox's events silently).
+ */
+/** Why the bot cannot be taken out of the fields that name it (an inbox it alone gets silently), if anything. */
+function referencesProblem(found: House, pet: string): string | undefined {
+  const silent = (found.inboxes ?? []).find((inbox) => inbox.delivery === "silent" && inbox.pets.length === 1 && inbox.pets[0] === pet);
+  return silent ? `${pet} is the only bot of inbox ${silent.name}, which delivers silently: subscribe another bot, have it announce, or remove the inbox, first` : undefined;
+}
+
+function removeReferences(doc: Document, found: House, pet: string): void {
+  const house = found.name;
+  found.channels.forEach((channel, index) => {
+    if (!channel.pets.includes(pet) && channel.default !== pet) return;
+    const path = ["houses", house, "channels", index];
+    if (channel.default === pet) {
+      if (channel.pets.length > 2) {
+        throw new HouseholdError(`${pet} is the default of channel ${channel.name ?? channel.kind} (chat ${channel.chat}), which has other bots: make another one its default first`);
+      }
+      doc.deleteIn([...path, "default"]);
+    }
+    removeItems(doc, [...path, "pets"], (item) => item === pet);
+  });
+  // Its volumes stay for their other bots (or none): the folders are the owner's, not the bot's.
+  for (const volume of found.volumes ?? []) if (volume.bots.includes(pet)) removeItems(doc, ["houses", house, "volumes", volume.name, "bots"], (item) => item === pet);
+  // Its routine trust goes with it: a bot made later under its name starts strict.
+  (found.scouts ?? []).forEach((scout, index) => { if (scout.routine?.includes(pet)) removeItems(doc, ["houses", house, "scouts", index, "routine"], (item) => item === pet); });
+  // Its inbox subscriptions too: a bot made later under its name is subscribed to none. An inbox that delivers silently
+  // to it alone would be left with no one: the owner decides first.
+  const problem = referencesProblem(found, pet);
+  if (problem) throw new HouseholdError(problem);
+  (found.inboxes ?? []).forEach((inbox, index) => {
+    if (!inbox.pets.includes(pet) && !inbox.quiet.includes(pet)) return;
+    removeItems(doc, ["houses", house, "inboxes", index, "quiet"], (item) => item === pet);
+    removeItems(doc, ["houses", house, "inboxes", index, "pets"], (item) => item === pet);
+  });
 }
 
 function knownPet(household: Household, house: string, pet: string): House {

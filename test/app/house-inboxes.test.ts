@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { activity, Deletions } from "../../src/app/deletions";
 import { HouseInboxes, inboxLinkRedactor, inboxRedactor } from "../../src/app/house-inboxes";
 import { defaultInboxTitle, houseInboxSchema, InboxPollError, type InboxItem } from "../../src/core/house-inboxes";
 import type { House } from "../../src/core/household";
@@ -648,4 +649,80 @@ test("a numeric credential of the subscription a source sends back as a JSON num
   // A switch's word (`auth=true`) is masked only as its own pair; a short credential still anywhere.
   const redact = inboxRedactor({ source: { kind: "rss", url: "https://example.com/feed?auth=true&key=ab", headers: {} } });
   expect(redact("true story: ab, see ?auth=true")).toBe("true story: [redacted credential], see ?auth=[redacted credential]");
+});
+
+test("a deleted bot is no longer an audience of the events still to deliver: a bot of its name, subscribed again, gets none of them", async () => {
+  const s = setup(async () => ({ items: [event("one")], cursor: "1" }), "latest");
+  // Delivered to no one yet (the channel is down): pending for alice and bob.
+  s.fail("post");
+  await s.service.run("work", "mail");
+  expect(s.service.list("work")[0]!.status.pendingCount).toBe(1);
+  await s.service.forgetBot("work", "alice", ["mail", "gone"]);
+  await s.service.forgetBot("work", "alice", ["mail"]); // again: nothing more
+  // Back up, alice made again (still subscribed by the config): only bob is told of the event from before.
+  s.fail();
+  await s.service.run("work", "mail");
+  expect(s.delivered).toEqual(["bob"]);
+});
+
+test("an event's audience is each subscriber's incarnation as the config was taken: a bot being deleted gets nothing from its deletion's start, nor does a replacement made under its name before the config names it again", async () => {
+  const store = new SqliteStore(":memory:");
+  const incarnations = store.incarnations;
+  const alice = incarnations.ensure("work", "alice", "bot")!;
+  incarnations.ensure("work", "bob", "bot");
+  const woken: string[] = [];
+  const s = setup(async () => ({ items: [] }), "latest", store);
+  let items = [event("one")];
+  const service = new HouseInboxes(store, { post: async () => {}, pet: (_h, _i, pet) => woken.push(pet) }, async () => ({ items, cursor: String(items.length) }), Date.now, store.inboxEvents, undefined, { of: (house, pet) => incarnations.current(house, pet)?.id, live: (id) => incarnations.live(id) });
+  service.setHouses([s.house]); // alice subscribed, as she was
+  // Her deletion starts (retired), and a replacement under her name is live before the config is taken again.
+  incarnations.retire(alice.id);
+  incarnations.ensure("work", "alice", "bot");
+  await service.run("work", "mail");
+  expect(woken).toEqual(["bob"]);
+  expect(store.inboxEvents.find("work", "alice", {}).events).toEqual([]);
+  // Once the config is taken again, the replacement is an audience of what comes after.
+  service.setHouses([s.house]);
+  items = [event("one"), event("two")];
+  await service.run("work", "mail");
+  expect(woken).toEqual(["bob", "alice", "bob"]);
+  expect(store.inboxEvents.find("work", "alice", {}).events.map((e) => e.title)).toEqual(["New two"]);
+});
+
+test("a bot whose deletion is in force takes no inbox event in, its identity still live until its VM is gone; one whose deletion is over or never came takes them", async () => {
+  const store = new SqliteStore(":memory:");
+  const incarnations = store.incarnations;
+  incarnations.ensure("work", "alice", "bot");
+  incarnations.ensure("work", "bob", "bot");
+  const deletions = new Deletions(store);
+  const woken: string[] = [];
+  const s = setup(async () => ({ items: [] }), "latest", store);
+  let items = [event("one")];
+  const service = new HouseInboxes(store, { post: async () => {}, pet: (_h, _i, pet) => woken.push(pet) }, async () => ({ items, cursor: String(items.length) }), Date.now, store.inboxEvents, undefined, { of: (house, pet) => incarnations.current(house, pet)?.id, live: activity(incarnations, deletions).incarnation });
+  service.setHouses([s.house]);
+  // Her deletion asked (in force), her VM not gone yet: still live, but nothing more comes in.
+  const id = deletions.requestFiles("work", "alice", "delete");
+  await service.run("work", "mail");
+  expect([woken, incarnations.current("work", "alice") !== undefined]).toEqual([["bob"], true]);
+  // The deletion dropped (none in force): she takes what comes after.
+  deletions.done(id);
+  items = [event("one"), event("two")];
+  await service.run("work", "mail");
+  expect(woken).toEqual(["bob", "alice", "bob"]);
+});
+
+test("forgetting a bot waits for an inbox's settings being saved, instead of failing", async () => {
+  const s = setup(async () => ({ items: [event("one")], cursor: "1" }), "latest");
+  s.fail("post");
+  await s.service.run("work", "mail");
+  let release!: () => void;
+  const saved = new Promise<void>((resolve) => { release = resolve; });
+  const saving = s.service.edit("work", "mail", () => saved);
+  const forgetting = s.service.forgetBot("work", "alice", ["mail"]);
+  release();
+  await saving;
+  await forgetting;
+  s.fail();
+  await s.service.run("work", "mail");
+  expect(s.delivered).toEqual(["bob"]);
 });

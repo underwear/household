@@ -28,6 +28,7 @@ import { gib, petResources } from "../../src/core/resources";
 import { TerminalDialog } from "./terminal";
 import { written } from "./section";
 import { FeatureOff } from "./workspace";
+import { DeleteWithFilesDialog } from "./delete-dialog";
 
 /** The tabs a sideworker's page has. */
 const WORKER_TABS: BotTab[] = ["overview", "skills", "memory", "resources"];
@@ -83,19 +84,8 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
   useEffect(() => setConsoleBot(undefined), [identity]);
   const dialog = useDialog();
   const { tone, label } = petState(pet.state);
-  const remove = () =>
-    dialog.open({
-      title: `Remove ${pet.display}?`,
-      body: "Its VM goes and it leaves its channels. Its files stay on disk.",
-      confirmLabel: "Remove bot",
-      danger: true,
-      onConfirm: async () => {
-        const warning = await written(api.removeBot(house.name, pet.name));
-        navigate(workspacePath(house.name, "bots"));
-        await refresh();
-        notify(warning ?? `${pet.display} removed`, warning !== undefined);
-      },
-    });
+  const [removing, setRemoving] = useState(false);
+  const remove = () => setRemoving(true);
   /** Back on: its VM starts again (disabling asks how, in DisableDialog). */
   const enable = async () => {
     setToggling(true);
@@ -257,7 +247,7 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
                 <div className="grow">
                   <Stack gap={1}>
                     <span className="strong">Remove bot</span>
-                    <span className="hint">Its VM goes and it leaves its channels. Its files stay on disk.</span>
+                    <span className="hint">Deletes its VM, memory and scheduled tasks; it leaves its channels. Its files are archived or deleted, as you choose.</span>
                   </Stack>
                 </div>
                 <button type="button" className="btn danger small" onClick={remove}>
@@ -285,6 +275,11 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
       {dialog.element}
       {logsOpen && <LogsDialog house={house.name} pet={pet} title={pet.title} onClose={() => setLogsOpen(false)} />}
       {terminal && consoleBot === identity && <TerminalDialog key={identity} house={house.name} pet={pet.name} title={pet.title} onClose={() => setConsoleBot(undefined)} />}
+      {removing && <RemoveBotDialog house={house.name} pet={pet} onClose={() => setRemoving(false)} onRemoved={async (warning) => {
+        navigate(workspacePath(house.name, "bots"));
+        await refresh();
+        notify(warning ?? `${pet.display} removed`, warning !== undefined);
+      }} />}
       {disabling && <DisableDialog house={house.name} pet={pet} onClose={() => setDisabling(false)} onDisabled={() => { void refresh(); notify(`${pet.title} disabled`); }} />}
       {restarting && <RestartDialog house={house.name} pet={pet} onClose={() => setRestarting(false)} onRestarted={() => { refresh(); notify("VM restarted"); }} />}
       {editing && (
@@ -305,4 +300,15 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
       )}
     </Page>
   );
+}
+
+/** Removing a bot: what becomes of its files is asked, keeping them (archived) preselected. */
+export function RemoveBotDialog({ house, pet, onClose, onRemoved }: { house: string; pet: BotView; onClose: () => void; onRemoved: (warning: string | undefined) => Promise<void> }) {
+  return <DeleteWithFilesDialog
+    title={`Remove ${pet.display}?`}
+    body="Its VM and Docker disk are deleted and it leaves its channels. Its memory, scheduled tasks, queued messages and pending approvals go too, so a bot added later under its name starts empty."
+    confirmLabel="Remove bot"
+    onClose={onClose}
+    onConfirm={async (files) => onRemoved(await written(api.removeBot(house, pet.name, files)))}
+  />;
 }
