@@ -3,18 +3,18 @@ import type { Trust } from "./header";
 
 /**
  * What the web chat shows, as data. A message's body (`ChatBody`) is one of:
- * - `markdown`: a bot's text as it wrote it, masked; the client renders it (react-markdown, no HTML, links per
- *   `linkAllowed`), and only when `markdownSafe` accepts it, else as plain text. The daemon never parses it.
+ * - `markdown`: a bot's text as it wrote it, masked. The daemon never parses it: the web parses it in a Worker into
+ *   `ChatNode`s within a time and size budget (web/markdown-renderer.ts), else shows it as plain text.
  * - `nodes`: Household's own HTML, parsed on the server (`core/rich-text.ts`) into `ChatNode`s, masked leaf by leaf.
  * - `plain`: anything else, shown as written (line breaks kept).
  *
- * `ChatNode` blocks: `p`, `h` (`level` 1–6), `quote`, `ul` and `ol` of `li`, `table` of `row` of `cell`, `pre`
+ * `ChatNode` blocks: `p`, `h` (`level` 1–6), `quote`, `ul` and `ol` (`start`: its first number, when not 1) of `li`, `table` of `row` of `cell`, `pre`
  * (code as written, `lang` only when it is a plain language name, `codeLanguage`), `hr`. Inline: `text`, `b`, `i`,
  * `s`, `u`, `code`, `a` (only a `linkAllowed` address), `br`, `image` (its description only: no address is loaded).
  * Only these fields: no positions, titles or other metadata a client could be talked into showing.
  */
 export type ChatNode =
-  | { t: "p" | "h" | "quote" | "li" | "cell" | "row" | "table" | "ul" | "ol"; c: ChatNode[]; level?: number }
+  | { t: "p" | "h" | "quote" | "li" | "cell" | "row" | "table" | "ul" | "ol"; c: ChatNode[]; level?: number; start?: number }
   | { t: "text"; v: string }
   | { t: "b" | "i" | "s" | "u"; c: ChatNode[] }
   | { t: "code"; v: string }

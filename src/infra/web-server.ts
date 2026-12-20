@@ -14,10 +14,13 @@ export interface WebServerOptions {
   handle: WebHandler;
 }
 
-/** On every answer. Only this origin's scripts and styles; fonts come inlined in the stylesheet (data URLs). */
+/**
+ * On every answer. Only this origin's scripts, workers (the chat's Markdown worker) and styles; fonts come inlined in
+ * the stylesheet (data URLs).
+ */
 export const SECURITY_HEADERS = {
   "content-security-policy":
-    "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; " +
+    "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; " +
     "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   // The sign-in link carries its token in the URL.
   "referrer-policy": "no-referrer",

@@ -1,30 +1,51 @@
 import { readdir, stat } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { HouseholdError } from "../core/errors";
 import type { WebAssets } from "./web-server";
 
+/** The web chat's Markdown worker, next to the HTML entry: a script of its own, as a Worker must be. */
+const MARKDOWN_WORKER = "markdown-worker.ts";
+
 /**
  * Bundles the web UI from its HTML entry with Bun's bundler, in memory (its packages come from `web/node_modules`): the page (`/index.html`), its hashed
- * script and stylesheet (fonts inlined in it as data URLs). Takes a fraction of a second, so the daemon does it
- * at every start: no build step, no build output in the checkout.
+ * script and stylesheet (fonts inlined in it as data URLs), and the Markdown worker (`MARKDOWN_WORKER`), its own
+ * hashed script on the same origin, which the page names in `<meta name="markdown-worker">` (Bun does not bundle a
+ * `new Worker(new URL(…))`). Takes a fraction of a second, so the daemon does it at every start: no build step, no
+ * build output in the checkout.
  */
 export async function buildWebBundle(entry: string): Promise<WebAssets> {
+  const assets: WebAssets = new Map();
+  // The worker named by its content, as the page's chunks are (they are served as immutable).
+  const worker = await bundle(join(dirname(entry), MARKDOWN_WORKER), assets, { entry: "[name]-[hash].[ext]" });
+  await bundle(entry, assets);
+  const page = assets.get("/index.html");
+  if (!page || worker.length !== 1) throw new HouseholdError("the web UI did not build: no page, or no single Markdown worker script");
+  const html = new TextDecoder().decode(page.body).replace("</head>", `<meta name="markdown-worker" content="${worker[0]}"></head>`);
+  assets.set("/index.html", { body: new TextEncoder().encode(html), type: page.type });
+  return assets;
+}
+
+/** Bundles `entry` into `assets`; the paths of its scripts. */
+async function bundle(entry: string, assets: WebAssets, naming?: { entry: string }): Promise<string[]> {
   const result = await Bun.build({
     entrypoints: [entry],
     target: "browser",
     minify: true,
     publicPath: "/",
+    ...(naming ? { naming } : {}),
     define: { "process.env.NODE_ENV": JSON.stringify("production") },
     throw: false,
   });
   if (!result.success) {
     throw new HouseholdError(`the web UI did not build (its packages installed? \`bun install --cwd web\`):\n${result.logs.map(String).join("\n")}`);
   }
-  const assets: WebAssets = new Map();
+  const scripts: string[] = [];
   for (const output of result.outputs) {
-    assets.set(output.path.replace(/^\.\//, "/"), { body: new Uint8Array(await output.arrayBuffer()), type: output.type });
+    const path = output.path.replace(/^\.\//, "/");
+    assets.set(path, { body: new Uint8Array(await output.arrayBuffer()), type: output.type });
+    if (path.endsWith(".js")) scripts.push(path);
   }
-  return assets;
+  return scripts;
 }
 
 const TYPES: Record<string, string> = {
