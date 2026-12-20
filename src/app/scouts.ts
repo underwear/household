@@ -313,6 +313,7 @@ export class Scouts {
     // the one, and a bot that replaces it under its name meanwhile is not the other.
     const destination = this.deps.place(c.house, c.pet, input.place as string | undefined);
     const admittedUnder = this.deps.parentIdentity?.(c.house, c.pet);
+    if (this.deps.parentIdentity && admittedUnder === undefined) throw new HouseholdError("The calling bot is being deleted: no scout is started");
     const values=secretValues(input.secrets);
     const blueprint=input.blueprint??input.template??input.scout;
     const run=await this.serial(async()=>{
