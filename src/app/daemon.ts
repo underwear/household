@@ -23,7 +23,7 @@ import { HouseInboxes } from "./house-inboxes";
 import type { LiveNotice } from "./chat";
 import { askRedactedDialog, logSafeAgentEvent } from "./scout-redaction";
 import { ScoutSecretRequests } from "./scout-secrets";
-import { workspaceBudget } from "../core/resources";
+import { workspaceBudget, type HostCapacity } from "../core/resources";
 import { Scouts, scoutTools } from "./scouts";
 import { agentDirectory, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf } from "../core/agent-profile";
 import { AMBIGUOUS_PLACEMENT, subjectHouse, type AgentSubject } from "../core/egress";
@@ -165,6 +165,8 @@ export interface DaemonDeps {
   lifecycleClock?: Clock;
   /** Injectable clock for the deadline of a relaunch waiting for its bot to be idle. */
   relaunchClock?: Clock;
+  /** The machine's CPUs and memory, what budgets and bot sizes are bounded by; this one's when not given. */
+  host?: HostCapacity;
   /** How a domain a pet asks for is resolved before its owner is asked; tests stub it. */
   networkResolve?: Resolve;
   /** Filled with the ports the daemon listens on (its web UI, its agent API), so no HTTP endpoint takes one. */
@@ -1801,6 +1803,7 @@ export async function startDaemon(deps: DaemonDeps) {
     let assets: WebAssets;
     try {
       const handle = webRoutes({
+        ...(deps.host ? { host: deps.host } : {}),
         onboarding,
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
