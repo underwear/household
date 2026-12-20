@@ -309,8 +309,10 @@ export class Scouts {
   async spawn(c:PetIdentity,input:{cpus?:unknown;memoryMiB?:unknown;blueprint?:unknown;template?:unknown;scout?:unknown;capabilities?:unknown;task?:unknown;secrets?:unknown;report?:unknown;place?:unknown;placement?:unknown},byOwner=false) {
     if (input.place !== undefined && typeof input.place !== "string") throw new HouseholdError("place must be a place.id from the header or places");
     if (input.placement !== undefined && input.placement !== "same" && input.placement !== "thread") throw new HouseholdError("placement must be same or thread");
-    // The calling conversation, captured as the call came in: later turns of the pet do not move it.
+    // The calling conversation and the calling bot, captured as the call came in: later turns of the pet do not move
+    // the one, and a bot that replaces it under its name meanwhile is not the other.
     const destination = this.deps.place(c.house, c.pet, input.place as string | undefined);
+    const admittedUnder = this.deps.parentIdentity?.(c.house, c.pet);
     const values=secretValues(input.secrets);
     const blueprint=input.blueprint??input.template??input.scout;
     const run=await this.serial(async()=>{
@@ -322,8 +324,6 @@ export class Scouts {
       // A pet's task is read on the Run card before anything starts; the owner's own is theirs already.
       if(byOwner?task.length>16000:task.length>1000||task.split("\n").length>10)throw new HouseholdError(byOwner?"Task is too long: at most 16000 characters":"Task is too long: at most 10 lines and 1000 characters (your human reads it before the scout starts)");
       if(input.report!==undefined&&!['pet','owner'].includes(String(input.report)))throw new HouseholdError("report must be 'pet' (your bot) or 'owner'");
-      // Still there once its turn in the queue comes: a channel removed or closed meanwhile spawns nothing.
-      if(!this.stillThere(c,destination))throw new HouseholdError("The calling conversation is no longer available; start the scout again");
       const origin=destination.channel;
 
       if(input.capabilities!==undefined)throw new HouseholdError("Call a scout by name (scout); bots no longer assemble one from capabilities. Use scouts for the list");
@@ -346,21 +346,27 @@ export class Scouts {
       const routine=!byOwner&&!busy&&!!def.routine?.includes(c.pet)&&!routineBlocker(scoutNetwork(definition,used))&&!Object.keys(values).length;
       const runtimeWords=[definition.model??definition.agent,`${definition.resources.cpus} vCPU`,`${Math.round(definition.resources.memoryMiB/102.4)/10} GiB`].join(" · ");
       const number=1+this.runs.filter(each=>each.house===c.house&&each.blueprint===base.name).reduce((most,each)=>Math.max(most,each.number??0),0);
-      const r:ScoutRun={...(runtimeWords?{runtime:runtimeWords}:{}),number,id:`scout-${randomBytes(5).toString('hex')}`,house:c.house,scout:base.name,blueprint:base.name,parent:c.pet,...(this.deps.parentIdentity?.(c.house,c.pet)?{parentIncarnation:this.deps.parentIdentity(c.house,c.pet)}:{}),task,report:byOwner?"owner":(input.report as "pet"|"owner"|undefined)??"owner",...(byOwner?{byOwner:true}:{}),...(routine?{routine:true}:{}),status:"waiting_approval",createdAt:this.now(),steps:0,actions:[],secretRequests:[],files:[],definition,capabilities:structuredClone(used),...(stripped.removed?{taskHidden:stripped.removed}:{})};
+      const r:ScoutRun={...(runtimeWords?{runtime:runtimeWords}:{}),number,id:`scout-${randomBytes(5).toString('hex')}`,house:c.house,scout:base.name,blueprint:base.name,parent:c.pet,...(admittedUnder?{parentIncarnation:admittedUnder}:{}),task,report:byOwner?"owner":(input.report as "pet"|"owner"|undefined)??"owner",...(byOwner?{byOwner:true}:{}),...(routine?{routine:true}:{}),status:"waiting_approval",createdAt:this.now(),steps:0,actions:[],secretRequests:[],files:[],definition,capabilities:structuredClone(used),...(stripped.removed?{taskHidden:stripped.removed}:{})};
       r.channel=origin;
       r.originPlace=destination.origin;
       r.placement=(input.placement as "same" | "thread" | undefined) ?? "thread";
       r.place=r.placement === "same" ? destination.publicOrigin : petPlaceKey(r.id,parsePlaceKey(destination.publicOrigin)!.channel);
+      // Checked last, with no await before the run is added: the bot that asked, in the conversation it asked from,
+      // both as the saved config has it and as Chat has it (a reload still pending keeps a dropped channel open there).
+      if(this.deps.parentIdentity&&this.deps.parentIdentity(c.house,c.pet)!==admittedUnder)throw new HouseholdError("The calling bot was replaced; start the scout again");
+      if(!this.stillThere(c,destination,house))throw new HouseholdError("The calling conversation is no longer available; start the scout again");
       this.secrets.set(r.id,Object.values(values));r.task=this.redact(r.house,r.id,r.task);this.add(r);return r;
     });
     void this.begin(run,values).catch(()=>this.end(run,"failed")).catch(()=>this.log(`scout ${run.house}/${run.id}: cleanup failed`));
     return {id:run.id,status:run.status,...(run.routine?{routine:true}:{}),...(run.place ? {place:run.place} : {})};
   }
   /**
-   * Chat still resolves the captured origin (by its public id, so not the pet's later turns) to the same channel: one
-   * removed or closed meanwhile makes `place` throw.
+   * The captured origin still holds: the saved config (`saved`, read in the queue) lists the pet in its channel, and
+   * Chat still resolves it (by its public id, so not the pet's later turns) to the same channel. Chat's applied view
+   * alone is not enough: until a pending reload is done it keeps a channel the saved config dropped.
    */
-  private stillThere(c:PetIdentity,captured:{channel:string;publicOrigin:string}) {
+  private stillThere(c:PetIdentity,captured:{channel:string;publicOrigin:string},saved:House) {
+    if(!saved.channels.some(ch=>channelKey(ch)===captured.channel&&ch.pets.includes(c.pet)))return false;
     try { return this.deps.place(c.house,c.pet,captured.publicOrigin).channel===captured.channel; }
     catch { return false; }
   }
