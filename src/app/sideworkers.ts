@@ -5,7 +5,7 @@ import { houseFeatures } from "../core/house-features";
 import { agentOf, type Agents } from "./agents";
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
-import { PET_WORKSPACE, type Household, type Pet } from "../core/household";
+import { PET_WORKSPACE, type House, type Household, type Pet } from "../core/household";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { McpTool } from "../infra/mcp-server";
@@ -310,10 +310,12 @@ export class Sideworkers {
       profiles: (house.sideworkerProfiles ?? []).map(profile => ({ name: profile.name, ...this.launch(config, house.name, profile).launch })) };
   }
   /**
-   * Chat still resolves the captured origin (by its public id, so not the bot's later turns) to the same channel: one
-   * removed or closed meanwhile makes `place` throw.
+   * The captured origin still holds: the saved config (`saved`) lists the bot in its channel, and Chat still resolves it
+   * (by its public id, so not the bot's later turns) to the same channel. Chat's applied view alone is not enough:
+   * until a pending reload is done it keeps a channel the saved config dropped.
    */
-  private stillThere(caller: PetIdentity, captured: { channel: string; publicOrigin: string }): boolean {
+  private stillThere(caller: PetIdentity, captured: { channel: string; publicOrigin: string }, saved: House): boolean {
+    if (!saved.channels.some(channel => channelKey(channel) === captured.channel && channel.pets.includes(caller.pet))) return false;
     try { return this.deps.place(caller.house, caller.pet, captured.publicOrigin).channel === captured.channel; }
     catch { return false; }
   }
@@ -359,8 +361,10 @@ export class Sideworkers {
       const resources = requestedResources({ cpus: input.cpus, memoryMiB: input.memoryMiB });
       assertWorkspaceCapacity(house, [...this.allocations(caller.house), ...this.deps.otherAllocations?.(caller.house) ?? []], resources);
       if (typeof input.cwd !== "string" || !input.cwd.startsWith("/") || /[\x00-\x1f]/.test(input.cwd) || input.cwd.length > 4096) throw new HouseholdError("cwd must be an absolute guest directory path");
-      // Still there once its turn in the queue comes: a channel removed or closed meanwhile spawns nothing.
-      if (!this.stillThere(caller, destination)) throw new HouseholdError("The calling conversation is no longer available; spawn the sideworker again");
+      // Still there once its turn in the queue comes: a channel removed or closed meanwhile spawns nothing (checked
+      // again at admission, after the worktree is made).
+      const originGone = "The calling conversation is no longer available; spawn the sideworker again";
+      if (!this.stillThere(caller, destination, house)) throw new HouseholdError(originGone);
       const requestedCwd = posix.normalize(input.cwd);
       if (typeof input.task !== "string" || !input.task.trim() || input.task.length > 32_000) throw new HouseholdError("task must contain 1–32000 characters");
       if (input.worktree !== undefined && typeof input.worktree !== "boolean") throw new HouseholdError("worktree must be true or false");
@@ -410,6 +414,8 @@ export class Sideworkers {
         if (await this.deps.reserved?.(caller.house, name, caller.pet)) throw new HouseholdError(taken);
         // Still the bot that asked, and active: one deleted (or put in another's place) meanwhile spawns nothing.
         stillAsked();
+        // And still in the conversation it asked from, now that its worktree is made: none closed or dropped meanwhile.
+        if (!this.stillThere(caller, destination, latest)) throw new HouseholdError(originGone);
         // Check and publish synchronously, with no await between: scouts see this allocation before any VM work starts.
         assertWorkspaceCapacity(latest, [...this.allocations(caller.house), ...this.deps.otherAllocations?.(caller.house) ?? []], resources);
         record.starting = { task: input.task, ...(reused ? { reused: true } : {}) };

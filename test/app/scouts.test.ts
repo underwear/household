@@ -326,20 +326,50 @@ test('a scout refuses a missing calling conversation instead of silently using t
  await scouts.stop();
 });
 
-test('a channel removed between the call and its turn in the queue refuses the scout',async()=>{
- const {scouts,config}=fixture();
+test('a channel Chat closed between the call and its turn in the queue refuses the scout',async()=>{
+ let applied:Household|undefined;
+ const {scouts,config,launches}=fixture(true,{place:(h,p,place)=>fakeSpawnPlace(()=>applied!)(h,p,place)});
+ applied=structuredClone(config);
  const spawning=scouts.spawn(parent,{scout:'helper',task:'Test'});
- config.houses[0]!.channels=[]; // gone before the queue takes the call
+ applied.houses[0]!.channels=[]; // closed in Chat before the queue takes the call; the saved config still has it
  await expect(spawning).rejects.toThrow('The calling conversation is no longer available; start the scout again');
  expect(scouts.list('work')).toEqual([]);
+ expect(launches).toEqual([]);
+ await scouts.stop();
+});
+
+test('a channel the saved config dropped while Chat still has it open (its reload pending) refuses the scout',async()=>{
+ let applied:Household|undefined;
+ const {scouts,config,launches}=fixture(true,{place:(h,p,place)=>fakeSpawnPlace(()=>applied!)(h,p,place)});
+ applied=structuredClone(config); // Chat's view: the channel is still open
+ config.houses[0]!.channels=[]; // the saved household.yaml: gone
+ await expect(scouts.spawn(parent,{scout:'helper',task:'Test'})).rejects.toThrow('The calling conversation is no longer available; start the scout again');
+ config.houses[0]!.channels=[{kind:'telegram',pets:['other'],token:'x'} as any]; // there, but no longer with this bot
+ await expect(scouts.spawn(parent,{scout:'helper',task:'Test'})).rejects.toThrow('The calling conversation is no longer available');
+ expect(scouts.list('work')).toEqual([]);
+ expect(launches).toEqual([]); // no launch card went to the dropped channel
+ await scouts.stop();
+});
+
+test('a bot replaced under its name while its call waits for the queue does not get the scout',async()=>{
+ let identity='first';
+ const {scouts,launches}=fixture(true,{parentIdentity:()=>identity});
+ const spawning=scouts.spawn(parent,{scout:'helper',task:'Test'});
+ identity='second'; // the owner replaced the bot before the queue took the call
+ await expect(spawning).rejects.toThrow('The calling bot was replaced; start the scout again');
+ expect(scouts.list('work')).toEqual([]);
+ expect(launches).toEqual([]);
+ const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});
+ expect(scouts.run('work',id)!.parentIncarnation).toBe('second'); // the bot that asked, as it asked
  await scouts.stop();
 });
 
 test('a calling place that names another channel by its turn in the queue refuses the scout',async()=>{
  const asked:(string|undefined)[]=[];
- const {scouts}=fixture(true,{place:(_h,_p,place)=>{asked.push(place);return asked.length===1
+ const {scouts,config}=fixture(true,{place:(_h,_p,place)=>{asked.push(place);return asked.length===1
   ?{channel:'slack-private:T:D',origin:'pet:parent@slack-private:T:D',publicOrigin:'pet:parent@c2'}
   :{channel:'telegram-private:1',origin:'pet:parent@telegram-private:1',publicOrigin:'pet:parent@c2'};}});
+ config.houses[0]!.channels.push({kind:'slack-private',chat:'T:D',token:'test',appToken:'test',pets:['parent']}); // still saved: Chat is what moved
  await expect(scouts.spawn(parent,{scout:'helper',task:'Test'})).rejects.toThrow('The calling conversation is no longer available');
  expect(asked).toEqual([undefined,'pet:parent@c2']); // checked again by the place it captured, not the pet's turn now
  expect(scouts.list('work')).toEqual([]);

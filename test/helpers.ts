@@ -2,7 +2,7 @@ import { afterAll } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { channelKey, petPlaceKey } from "../src/core/channels";
+import { channelKey, inboxKey, parsePlaceKey, petPlaceKey } from "../src/core/channels";
 import type { Clock } from "../src/core/clock";
 import { HouseholdError } from "../src/core/errors";
 import type { Household } from "../src/core/household";
@@ -91,15 +91,27 @@ export function fixedStorage() {
 }
 
 /**
- * A stand-in for `Chat.spawnPlace` over a config read at each call: the bot's own place in the first channel it is in
- * (what Chat resolves for a bot in one channel), with the channel's public id `c<n>`; none throws, as Chat does.
+ * A stand-in for `Chat.spawnPlace` over Chat's applied view of the houses (`applied`, read at each call), which a test may
+ * keep apart from the saved config. With no place: the bot's own place in the first channel it is in (what Chat
+ * resolves for a bot in one channel). A place is its public id over the channel's public id `c<n>`: the bot's own
+ * (`pet:<bot>@c<n>`) or the inbox (`inbox@c<n>`) of a channel it is in. Anything else throws, as `chosenPlace` does.
  */
-export function fakeSpawnPlace(config: () => Household) {
-  return (house: string, pet: string): { channel: string; origin: string; publicOrigin: string } => {
-    const channels = config().houses.find(item => item.name === house)?.channels ?? [];
-    const index = channels.findIndex(channel => channel.pets.includes(pet));
-    if (index < 0) throw new HouseholdError("The requested place is not open");
-    const key = channelKey(channels[index]!);
-    return { channel: key, origin: petPlaceKey(pet, key), publicOrigin: petPlaceKey(pet, `c${index + 1}`) };
+export function fakeSpawnPlace(applied: () => Household) {
+  return (house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string } => {
+    const channels = applied().houses.find(item => item.name === house)?.channels ?? [];
+    if (place === undefined) {
+      const index = channels.findIndex(channel => channel.pets.includes(pet));
+      if (index < 0) throw new HouseholdError("The requested place is not open");
+      const key = channelKey(channels[index]!);
+      return { channel: key, origin: petPlaceKey(pet, key), publicOrigin: petPlaceKey(pet, `c${index + 1}`) };
+    }
+    const at = parsePlaceKey(place);
+    const index = at && /^c[1-9][0-9]*$/.test(at.channel) ? Number(at.channel.slice(1)) - 1 : -1;
+    const channel = channels[index];
+    if (!at || at.topic !== undefined || !channel?.pets.includes(pet) || (at.pet !== undefined && at.pet !== pet)) throw new HouseholdError("Unknown or inaccessible place; use places to list your destinations");
+    const key = channelKey(channel);
+    return at.pet === undefined
+      ? { channel: key, origin: inboxKey(key), publicOrigin: inboxKey(at.channel) }
+      : { channel: key, origin: petPlaceKey(pet, key), publicOrigin: petPlaceKey(pet, at.channel) };
   };
 }

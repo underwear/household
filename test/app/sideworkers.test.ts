@@ -434,11 +434,52 @@ test("a channel removed between the call and its turn in the queue refuses the w
   f.store.close();
 });
 
+test("a channel the saved config dropped while Chat still has it open (its reload pending) refuses the worker", async () => {
+  let applied: Household | undefined;
+  const f = fixture({ place: (h, p, place) => fakeSpawnPlace(() => applied!)(h, p, place) });
+  applied = structuredClone(f.config); // Chat's view: the channel is still open
+  f.config.houses[0]!.channels = []; // the saved household.yaml: gone
+  await expect(f.workers.spawn(parent, task)).rejects.toThrow("The calling conversation is no longer available; spawn the sideworker again");
+  expect(f.workers.list("home")).toEqual([]);
+  f.store.close();
+});
+
+test("a channel closed or dropped while the worktree is made refuses the worker at admission", async () => {
+  const worktree = { cwd: "/home/agent/projects/test/.worktrees/sw-review", branch: "sideworker/sw-review", base: "abcdef0" };
+  // Closed in Chat while git runs: the saved config still has it.
+  let closed = false, made = 0;
+  const open = fixture({ makeWorktree: async () => { made++; closed = true; return worktree; } });
+  const chat = open.deps.place;
+  open.deps.place = (h, p, place) => { if (closed) throw new HouseholdError("The requested place is not open"); return chat(h, p, place); };
+  await expect(open.workers.spawn(parent, task)).rejects.toThrow("The calling conversation is no longer available; spawn the sideworker again");
+  expect(made).toBe(1); // refused after the worktree, at admission
+  expect(open.workers.list("home")).toEqual([]);
+  // Dropped from the saved config while git runs: Chat still has it open (its reload pending).
+  let applied: Household | undefined;
+  const saved = fixture({ place: (h, p, place) => fakeSpawnPlace(() => applied!)(h, p, place), makeWorktree: async () => { made++; saved.config.houses[0]!.channels = []; return worktree; } });
+  applied = structuredClone(saved.config);
+  await expect(saved.workers.spawn(parent, task)).rejects.toThrow("The calling conversation is no longer available; spawn the sideworker again");
+  expect(made).toBe(2);
+  expect(saved.workers.list("home")).toEqual([]);
+  open.store.close(); saved.store.close();
+});
+
+test("the worker's origin is checked again by the place it captured, not the bot's turn now", async () => {
+  const asked: (string | undefined)[] = [];
+  const f = fixture();
+  const chat = f.deps.place;
+  f.deps.place = (h, p, place) => { asked.push(place); return chat(h, p, place); };
+  await spawned(f, parent, task);
+  expect(asked).toEqual([undefined, "pet:parent@c1", "pet:parent@c1"]); // the call, its turn in the queue, admission
+  f.store.close();
+});
+
 test("worker placement is captured before asynchronous setup, stays in one channel, and survives reload", async () => {
+  // The bot's turn (no place named) moves to Telegram while the worker is set up; a place named is resolved as it is.
   let selected = { channel: "slack-private:T:D", origin: "inbox@slack-private:T:D", publicOrigin: "inbox@c2" };
-  const f = fixture({ place: () => ({ ...selected }), resolveDirectory: async (_h, _p, cwd) => { selected = { channel: "telegram-private:1", origin: "inbox@telegram-private:1", publicOrigin: "inbox@c1" }; return cwd; } });
+  const f = fixture({ place: (h, p, place) => place === undefined ? { ...selected } : fakeSpawnPlace(() => f.config)(h, p, place), resolveDirectory: async (_h, _p, cwd) => { selected = { channel: "telegram-private:1", origin: "inbox@telegram-private:1", publicOrigin: "inbox@c1" }; return cwd; } });
   f.config.houses[0]!.channels.push({ kind: "slack-private", chat: "T:D", token: "test", appToken: "test", pets: ["parent"] });
-  const worker = await spawned(f, parent, { ...task, place: "inbox@c2", placement: "same" });
+  const worker = await spawned(f, parent, { ...task, placement: "same" });
   expect(worker).toMatchObject({ channel: "slack-private:T:D", originPlace: "inbox@slack-private:T:D", place: "inbox@c2", placement: "same" });
   const resumed = new Sideworkers(f.deps);
   const house = resumed.expanded(f.config).houses[0]!;
