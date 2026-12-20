@@ -26,7 +26,7 @@ export interface MarkdownRendererOptions {
   /** The most messages, and nodes in all, the cache keeps. */
   cacheEntries: number;
   cacheNodes: number;
-  /** The most nodes the page shows as trees at once (`mount`); past them, messages show as plain text. */
+  /** The most nodes the page shows as trees at once (`register`); past them, messages show as plain text. */
   pageNodes: number;
   /** Workers that fail to start (or error) in a row before the page gives up on them for good. */
   spawnFailures: number;
@@ -43,31 +43,44 @@ export function markdownKey(id: string, text: string): string | undefined {
   return `${id}\u0000${text.length}\u0000${(hash >>> 0).toString(36)}`;
 }
 
-type Job = { key: string; text: string; done: (result: RenderedMarkdown) => void };
+type Job = { key: string; text: string; done: (result: RenderedMarkdown) => void; attempt: number };
+
+/** An entry of the page as the page budget sees it (`MarkdownRenderer.register`). */
+export interface PageEntry {
+  /** Its tree's size once known; undefined while it has none (rendering, or plain). */
+  resize(size: number | undefined): void;
+  /** How many messages are newer than it (0: the newest). */
+  reorder(recency: number): void;
+  /** It left the page. */
+  release(): void;
+}
+interface Registered { seq: number; recency: number; size?: number; granted: boolean; onGrant: (granted: boolean) => void }
 
 /**
  * Renders bots' Markdown for the web chat in a Worker (markdown-worker.ts), one message at a time, newest first, so
  * a message a parser is slow on can never hold up the page:
- * - past `budgetMs` the worker is stopped and the message shows as plain text; it is tried once more when the
- *   renderer is idle, then stays plain;
+ * - past `budgetMs` the worker is stopped; the message is tried once more when the renderer is idle, then shows as
+ *   plain text for good (its `render` answers only then);
  * - the worker itself gives up past its output budget (`MARKDOWN_BUDGET`);
  * - text over 64 KB is never sent;
- * - a worker that fails to start or errors drains what waits to plain text; after `spawnFailures` in a row the page
- *   shows plain text for good;
- * - results are cached per message and text (`markdownKey`), bounded by messages and by nodes;
- * - `mount` keeps the page's trees under `pageNodes` in all.
+ * - a worker that fails to start or errors drains what waits to plain text; `spawnFailures` in a row without a
+ *   finished message and the page shows plain text for good;
+ * - results are cached per message and exact text, bounded by messages and by nodes;
+ * - the page budget (`register`): entries are granted their trees newest first while they fit in `pageNodes`, and
+ *   told whenever that changes.
  */
 export class MarkdownRenderer {
-  private readonly cache = new Map<string, RenderedMarkdown>();
+  private readonly cache = new Map<string, { text: string; result: RenderedMarkdown }>();
   private cachedNodes = 0;
-  private readonly waiting = new Map<string, Promise<RenderedMarkdown>>();
+  private readonly waiting = new Map<string, { text: string; promise: Promise<RenderedMarkdown> }>();
   private readonly queue: Job[] = [];
-  private readonly timeouts = new Map<string, number>();
+  private readonly retries: Job[] = [];
+  private readonly entries = new Set<Registered>();
   private worker?: { port: MarkdownPort; ready: boolean; timer?: unknown };
   private busy?: { id: number; job: Job };
   private next = 0;
+  private registered = 0;
   private failures = 0;
-  private mountedNodes = 0;
   private disposed = false;
 
   constructor(
@@ -76,38 +89,40 @@ export class MarkdownRenderer {
     private readonly options: MarkdownRendererOptions = MARKDOWN_RENDERER_OPTIONS,
   ) {}
 
-  /** What `render` gave this message's text before, if anything; plain text for text too long to render. */
+  /** What `render` gave this message's exact text before, if anything; plain text for text too long to render. */
   cached(id: string, text: string): RenderedMarkdown | undefined {
     const key = markdownKey(id, text);
-    return key === undefined ? PLAIN : this.cache.get(key);
+    if (key === undefined) return PLAIN;
+    const kept = this.cache.get(key);
+    return kept?.text === text ? kept.result : undefined;
   }
 
   render(id: string, text: string): Promise<RenderedMarkdown> {
     const key = markdownKey(id, text);
     if (key === undefined || this.disposed || this.broken) return Promise.resolve(PLAIN);
-    const known = this.cache.get(key);
+    const known = this.cached(id, text);
     if (known) return Promise.resolve(known);
     const pending = this.waiting.get(key);
-    if (pending) return pending;
-    const timedOut = this.timeouts.get(key) ?? 0;
-    if (timedOut >= 2) return Promise.resolve(this.keep(key, PLAIN));
-    // Slow once: tried again only when nothing else waits.
-    if (timedOut === 1 && (this.busy || this.queue.length > 0)) return Promise.resolve(PLAIN);
-    const promise = new Promise<RenderedMarkdown>((done) => this.queue.push({ key, text, done }));
-    this.waiting.set(key, promise);
+    if (pending?.text === text) return pending.promise;
+    const promise = new Promise<RenderedMarkdown>((done) => this.queue.push({ key, text, done, attempt: 1 }));
+    this.waiting.set(key, { text, promise });
     this.pump();
     return promise;
   }
 
   /**
-   * Room for a tree of `size` nodes on the page: a release to call when it leaves the page, or undefined when the
-   * page already shows its most (`pageNodes`) and this message should show as plain text.
+   * An entry joins the page budget, plain until granted: `onGrant` is told (only) when its grant changes. Trees go
+   * to the newest entries whose size is known, while they fit in `pageNodes`; an older one never takes room a newer
+   * one is waiting for.
    */
-  mount(size: number): (() => void) | undefined {
-    if (this.mountedNodes + size > this.options.pageNodes) return undefined;
-    this.mountedNodes += size;
-    let released = false;
-    return () => { if (!released) { released = true; this.mountedNodes -= size; } };
+  register(recency: number, onGrant: (granted: boolean) => void): PageEntry {
+    const entry: Registered = { seq: ++this.registered, recency, granted: false, onGrant };
+    this.entries.add(entry);
+    return {
+      resize: (size) => { if (this.entries.has(entry) && entry.size !== size) { entry.size = size; this.arbitrate(); } },
+      reorder: (recency) => { if (this.entries.has(entry) && entry.recency !== recency) { entry.recency = recency; this.arbitrate(); } },
+      release: () => { if (this.entries.delete(entry)) this.arbitrate(); },
+    };
   }
 
   /** Stops the worker; what is waiting, and anything asked later, shows as plain text. */
@@ -117,23 +132,42 @@ export class MarkdownRenderer {
     this.drain();
   }
 
+  private arbitrate(): void {
+    let room = this.options.pageNodes, full = false;
+    const changed: Registered[] = [];
+    // Newest first; of two as new, the later to join.
+    for (const entry of [...this.entries].sort((a, b) => a.recency - b.recency || b.seq - a.seq)) {
+      let granted = false;
+      if (entry.size !== undefined) {
+        granted = !full && entry.size <= room;
+        if (granted) room -= entry.size;
+        else full = true;
+      }
+      if (granted !== entry.granted) { entry.granted = granted; changed.push(entry); }
+    }
+    for (const entry of changed) entry.onGrant(entry.granted);
+  }
+
   private get broken(): boolean {
     return this.failures >= this.options.spawnFailures;
   }
 
   private pump(): void {
-    if (this.busy || this.queue.length === 0 || this.disposed) return;
+    if (this.busy || this.disposed) return;
+    if (this.queue.length === 0 && this.retries.length === 0) return;
     if (this.broken) { this.drain(); return; }
     const worker = this.worker ?? this.start();
     if (!worker) { this.failed(); return; }
     if (!worker.ready) return;
-    const job = this.queue.pop()!, id = ++this.next;
+    // The newest message first; a retry only when nothing else waits.
+    const job = this.queue.pop() ?? this.retries.shift()!, id = ++this.next;
     this.busy = { id, job };
     worker.timer = this.timers.setTimeout(() => {
-      // Too slow: stopped, not kept as plain (once more when idle), and a fresh worker for what comes next.
+      // Too slow: stopped, and a fresh worker for what comes next. Tried once more when idle, then plain for good.
       this.stop();
-      this.timeouts.set(job.key, (this.timeouts.get(job.key) ?? 0) + 1);
-      this.settle(PLAIN, false);
+      this.busy = undefined;
+      if (job.attempt === 1) this.retries.push({ ...job, attempt: 2 });
+      else this.finish(job, PLAIN, true);
       this.pump();
     }, this.options.budgetMs);
     worker.port.postMessage({ id, text: job.text });
@@ -153,12 +187,13 @@ export class MarkdownRenderer {
       if ("ready" in data) {
         this.timers.clearTimeout(worker.timer);
         worker.ready = true;
-        this.failures = 0;
         this.pump();
         return;
       }
       if (data.id !== this.busy?.id) return;
       this.timers.clearTimeout(worker.timer);
+      // A worker counts as working once it finished a message, not when it says it is ready.
+      this.failures = 0;
       this.settle("nodes" in data ? { nodes: data.nodes, size: count(data.nodes) } : PLAIN, true);
       this.pump();
     };
@@ -175,7 +210,7 @@ export class MarkdownRenderer {
   /** What waits, and the message in the worker, answered with plain text (not kept: it is no fault of theirs). */
   private drain(): void {
     this.settle(PLAIN, false);
-    for (const job of this.queue.splice(0)) this.finish(job, PLAIN, false);
+    for (const job of [...this.queue.splice(0), ...this.retries.splice(0)]) this.finish(job, PLAIN, false);
   }
 
   private stop(): void {
@@ -196,23 +231,23 @@ export class MarkdownRenderer {
   }
 
   private finish(job: Job, result: RenderedMarkdown, keep: boolean): void {
-    this.waiting.delete(job.key);
-    job.done(keep ? this.keep(job.key, result) : result);
+    if (this.waiting.get(job.key)?.text === job.text) this.waiting.delete(job.key);
+    if (keep) this.keep(job.key, job.text, result);
+    job.done(result);
   }
 
-  private keep(key: string, result: RenderedMarkdown): RenderedMarkdown {
+  private keep(key: string, text: string, result: RenderedMarkdown): void {
     const size = (each: RenderedMarkdown) => "nodes" in each ? each.size : 1;
     const old = this.cache.get(key);
-    if (old) { this.cache.delete(key); this.cachedNodes -= size(old); }
-    this.cache.set(key, result);
+    if (old) { this.cache.delete(key); this.cachedNodes -= size(old.result); }
+    this.cache.set(key, { text, result });
     this.cachedNodes += size(result);
     // The oldest go first, past either bound; the newest always stays.
     for (const [oldest, value] of this.cache) {
       if (oldest === key || (this.cache.size <= this.options.cacheEntries && this.cachedNodes <= this.options.cacheNodes)) break;
       this.cache.delete(oldest);
-      this.cachedNodes -= size(value);
+      this.cachedNodes -= size(value.result);
     }
-    return result;
   }
 }
 

@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatNode } from "../src/core/chat-view";
-import { ChatBodyView, ChatNodes } from "./components/chat-body";
-import { MarkdownRenderer, type MarkdownAnswer, type MarkdownPort, type MarkdownRequest } from "./markdown-renderer";
+import { bindMarkdownBody, ChatBodyView, ChatNodes, shownTree, type MarkdownBodyState } from "./components/chat-body";
+import { MarkdownRenderer, markdownKey, type MarkdownAnswer, type MarkdownPort, type MarkdownRequest } from "./markdown-renderer";
 
 const idle = () => new MarkdownRenderer(() => { throw new Error("no worker in this test"); }, { setTimeout: () => 0, clearTimeout: () => {} });
 
@@ -26,10 +26,10 @@ test("a tree renders as React elements only: text is text, links only http(s) an
 
 test("a bot's Markdown shows as plain text until its tree is rendered; plain text as written", () => {
   const renderer = idle();
-  expect(renderToStaticMarkup(<ChatBodyView id="m1" body={{ markup: "markdown", text: "**a**\n<b>x</b>" }} renderer={renderer} />))
+  expect(renderToStaticMarkup(<ChatBodyView id="m1" body={{ markup: "markdown", text: "**a**\n<b>x</b>" }} renderer={renderer} recency={0} />))
     .toBe('<div class="chat-plain">**a**\n&lt;b&gt;x&lt;/b&gt;</div>');
-  expect(renderToStaticMarkup(<ChatBodyView id="m2" body={{ markup: "plain", text: "line" }} renderer={renderer} />)).toBe('<div class="chat-plain">line</div>');
-  expect(renderToStaticMarkup(<ChatBodyView id="m3" body={{ markup: "nodes", nodes: [{ t: "text", v: "n" }] }} renderer={renderer} />)).toBe('<div class="chat-rich">n</div>');
+  expect(renderToStaticMarkup(<ChatBodyView id="m2" body={{ markup: "plain", text: "line" }} renderer={renderer} recency={0} />)).toBe('<div class="chat-plain">line</div>');
+  expect(renderToStaticMarkup(<ChatBodyView id="m3" body={{ markup: "nodes", nodes: [{ t: "text", v: "n" }] }} renderer={renderer} recency={0} />)).toBe('<div class="chat-rich">n</div>');
 });
 
 /** A renderer whose worker answers every message with one paragraph of its text, at once. */
@@ -44,14 +44,25 @@ function echoing() {
   }, { setTimeout: () => 0, clearTimeout: () => {} });
 }
 
-test("a tree is shown only for the exact text it was made from: an edited message shows its new text, plain, until its tree comes", async () => {
+test("a body starts plain even when its tree is cached, and shows one only for its exact text once granted", async () => {
   const renderer = echoing();
   await renderer.render("m1", "first");
-  expect(renderToStaticMarkup(<ChatBodyView id="m1" body={{ markup: "markdown", text: "first" }} renderer={renderer} />))
-    .toBe('<div class="chat-rich"><p><strong>first</strong></p></div>');
-  expect(renderToStaticMarkup(<ChatBodyView id="m1" body={{ markup: "markdown", text: "first, edited" }} renderer={renderer} />))
-    .toBe('<div class="chat-plain">first, edited</div>');
-  // Another message with the same text is another key.
-  expect(renderToStaticMarkup(<ChatBodyView id="m2" body={{ markup: "markdown", text: "first" }} renderer={renderer} />))
+  // Cached, and still plain until the page budget grants it.
+  expect(renderToStaticMarkup(<ChatBodyView id="m1" body={{ markup: "markdown", text: "first" }} renderer={renderer} recency={0} />))
     .toBe('<div class="chat-plain">first</div>');
+  let state: MarkdownBodyState = {};
+  const set = { tree: (tree: NonNullable<MarkdownBodyState["tree"]>) => { state = { ...state, tree }; }, grant: (grant: NonNullable<MarkdownBodyState["grant"]>) => { state = { ...state, grant }; } };
+  const key = markdownKey("m1", "first")!;
+  const bound = bindMarkdownBody(renderer, "m1", "first", key, 0, set);
+  expect(shownTree(key, state)).toEqual([{ t: "p", c: [{ t: "b", c: [{ t: "text", v: "first" }] }] }]);
+  // Edited: the old tree and grant belong to the old text.
+  const edited = markdownKey("m1", "first, edited")!;
+  expect(shownTree(edited, state)).toBeUndefined();
+  bound.unbind();
+  const again = bindMarkdownBody(renderer, "m1", "first, edited", edited, 0, set);
+  expect(shownTree(edited, state)).toBeUndefined(); // its tree is still on its way
+  await renderer.render("m1", "first, edited");
+  await Promise.resolve();
+  expect(shownTree(edited, state)).toEqual([{ t: "p", c: [{ t: "b", c: [{ t: "text", v: "first, edited" }] }] }]);
+  again.unbind();
 });
