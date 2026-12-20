@@ -225,21 +225,24 @@ function lookOf(column: string | null | undefined): PostLook | undefined {
   }
 }
 
-export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed, facts, resolved, outgoing, created, look }: ChatRow): ChatRecord => ({
-  id: makeId("message", seq),
-  ref: ref as ChatRecord["ref"],
-  place,
-  pet,
-  sender: JSON.parse(sender) as ChatSender,
-  excerpt,
-  ...(text === null ? {} : { text }),
-  ...(relayed ? { relayed: true as const } : {}),
-  ...(facts === null ? {} : { facts: JSON.parse(facts) as ChannelFacts }),
-  ...(resolved ? { resolved: true as const } : {}),
-  ...(outgoing ? { outgoing: JSON.parse(outgoing) as ChatRecord["outgoing"] } : {}),
-  ...(lookOf(look) ? { look: lookOf(look) } : {}),
-  at: created,
-});
+export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed, facts, resolved, outgoing, created, look: column }: ChatRow): ChatRecord => {
+  const look = lookOf(column);
+  return {
+    id: makeId("message", seq),
+    ref: ref as ChatRecord["ref"],
+    place,
+    pet,
+    sender: JSON.parse(sender) as ChatSender,
+    excerpt,
+    ...(text === null ? {} : { text }),
+    ...(relayed ? { relayed: true as const } : {}),
+    ...(facts === null ? {} : { facts: JSON.parse(facts) as ChannelFacts }),
+    ...(resolved ? { resolved: true as const } : {}),
+    ...(outgoing ? { outgoing: JSON.parse(outgoing) as ChatRecord["outgoing"] } : {}),
+    ...(look ? { look } : {}),
+    at: created,
+  };
+};
 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
 export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {

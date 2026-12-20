@@ -470,12 +470,13 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   CREATE INDEX chat_messages_by_pet ON chat_messages (house, pet, channel_id, id);`,
   // Where each incarnation's chat history starts (W1): the newest chat record's key when it was made, so a name used
   // again never reads its predecessor's. Keys are never reused (no chat record is ever deleted; a test guards it), so
-  // a floor never hides a later record. One made before: a name's first life 0 (no cut; the backfill's too); a later
-  // life of a name (one retired before it) starts after the records made by its own start, by their times.
+  // a floor never hides a later record. One made before: a name's only life 0 (no cut; the backfill's too). A name
+  // with another life, retired, cannot tell its lives' records apart (a predecessor's post may be recorded after its
+  // successor was made: times do not say whose a record is): every record so far is cut, the successor's own too.
   `ALTER TABLE incarnations ADD COLUMN history_floor INTEGER NOT NULL DEFAULT 0;
-  UPDATE incarnations SET history_floor = COALESCE((SELECT MAX(id) FROM chat_messages WHERE created <= incarnations.created), 0)
-    WHERE EXISTS (SELECT 1 FROM incarnations earlier WHERE earlier.house = incarnations.house AND earlier.name = incarnations.name
-      AND earlier.retired IS NOT NULL AND earlier.created < incarnations.created);`,
+  UPDATE incarnations SET history_floor = (SELECT COALESCE(MAX(id), 0) FROM chat_messages)
+    WHERE EXISTS (SELECT 1 FROM incarnations other WHERE other.house = incarnations.house AND other.name = incarnations.name
+      AND other.id <> incarnations.id AND other.retired IS NOT NULL);`,
 ];
 
 /** The schema version this code migrates databases to; a database with a newer one is not opened. */

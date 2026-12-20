@@ -725,7 +725,7 @@ export class Scouts {
       const progress=card.handle===undefined?undefined:await this.deps.setupProgress?.(r).catch(()=>undefined);
       const installs=r.capabilities.map(capability=>capability.name).join(", ");
       line=progress===undefined?`🖥 Booting its VM… ${since(this.now()-card.since)}`
-        :`📦 ${installs?`Installing ${html(installs)}`:"Setting up"}… ${since(this.now()-card.since)}${progress?`\n<code>${html(this.redact(r.house,r.id,progress).slice(0,120))}</code>`:""}`;
+        :`📦 ${installs?`Installing ${html(installs)}`:"Setting up"}… ${since(this.now()-card.since)}${progress?`\n<blockquote>${html(this.redact(r.house,r.id,progress).slice(0,120))}</blockquote>`:""}`; // the VM's words: quoted, as bot text always is
     }
     const text=[launchCard({pet:r.byOwner?"you":this.title(r),scout:this.name(r),task:r.task,report:r.report,here:true,capabilities:r.capabilities.map(capability=>({name:capability.name,own:capability.owner===d.name})),network:scoutNetwork(d,r.capabilities),installs:scoutInstallHosts(d,r.capabilities),keysInVm:[],secrets:[]}),
       `\n\n${line}`].join("");
