@@ -341,6 +341,10 @@ web form and the config check are drawn from these descriptions.
 
 Registered in `CHANNEL_KINDS` and `PLATFORMS` (`core/channels.ts`), `KINDS` and `PLATFORM_SPECS` (`app/kinds.ts`), opened per config by `openChannels` (`app/channels.ts`),
 field checks (a bot token asked of its service) and `messengerSetup` (a new bot's first contact, a member's DM, `house doctor`'s look at the configured bots) in `app/channel-fields.ts`, config shape in `infra/config-schema.ts`.
+A kind with `pickChat` lets a new channel's chat be picked from the chats its bot sees (`/api/houses/:h/chat-watches`,
+`app/chat-watches.ts`, shared by the web form and `house channel chats`): a bot an open channel of the workspace runs is
+listed from that channel (`Channel.seenChats`), never polled a second time; any other bot by its kind's `WatchChats`
+(`chatWatchers` in `app/channel-fields.ts`) for a bounded time, stopped before a channel of that bot is saved or opened.
 Today: Telegram (several kinds), Slack, an HTTP endpoint, and the built-in web chat.
 
 The flow of a message:
