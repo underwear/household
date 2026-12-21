@@ -11,6 +11,7 @@ import { petEnvironment } from "../../src/app/environment";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { PetMemory } from "../../src/app/memory";
+import { ChatWatches } from "../../src/app/chat-watches";
 import { Onboarding } from "../../src/app/onboarding";
 import { Sideworkers } from "../../src/app/sideworkers";
 import { WebAuth } from "../../src/app/web-auth";
@@ -99,6 +100,9 @@ function fixture() {
     deviceLogin: async () => ({ url: "https://auth.example/codex/device", code: "ABCD-12345", done: new Promise<void>(() => {}), cancel: () => {} }),
   });
   servers.push({ stop: () => onboarding.stopAll() });
+  // The work DM's bot runs: its groups are its channel's; any other bot's are watched.
+  const chatWatches = new ChatWatches({ live: (house, sameBot) => (house === "work" && sameBot(BOT) ? [{ id: "-1001", title: "Work", type: "supergroup", at: 1 }] : undefined), taken: () => [] });
+  servers.push({ stop: () => chatWatches.stopAll() });
   let grants = [{ house: "work", pet: "sibling", domain: "api.github.com", port: 443, addresses: ["140.82.112.6"], reason: "issues", expiresAt: Date.now() + 900_000 }];
   const previews = [{ id: "p1", house: "work", pet: "sibling", port: 3000, title: "App", status: "active" as const, requested_at: new Date().toISOString() }];
   const eventLog = join(dir, "events.jsonl");
@@ -138,6 +142,8 @@ function fixture() {
     terminalSnapshot: async () => ({ text: "$ _" }),
     petLog: async (_house, _pet, source) => ({ source, text: "ran", cursor: "c", missing: false }),
     onboarding,
+    chatWatches,
+    chatWatchers: messengerSetup(telegram.url).chatWatchers,
     claudeSignins: {
       start: async (key) => ({ id: "signin-1", key, url: "https://claude.example/oauth", startedAt: 1 }),
       finish: async () => ({ email: "me@example.com", orgName: "Home" }) as never,
@@ -233,6 +239,12 @@ test("write-only credentials: every route of the web API, every method, answers 
   expect(await endpoint()).toMatchObject({ last4: null, fingerprint: null, length: null });
   await scan("PATCH", `${W}/channels/TTEST:DONE`, { token: "", appToken: "", note: "scan" }, 200);
   await scan("PATCH", `${W}/channels/100200300`, { token: "", note: "scan" }, 200);
+  // The groups a bot sees: of a channel's bot (its token stays in the config), and of a new bot by its typed token.
+  for (const of of [{ channel: "100200300" }, { kind: "telegram-plain-group", token: OTHER_BOT }]) {
+    const { id } = await scan("POST", `${W}/chat-watches`, of, 201) as { id: string };
+    await scan("GET", `${W}/chat-watches/${id}`, undefined, 200);
+    await scan("DELETE", `${W}/chat-watches/${id}`, undefined, 200);
+  }
   await scan("POST", "/api/onboarding/slack", { house: "work", token: SLACK_BOT, appToken: SLACK_APP, member: "U123" }, 200);
 
   // Inboxes with every kind of credential, and one whose URL carries tokens.

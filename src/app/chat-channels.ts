@@ -1,5 +1,5 @@
 import { profileOf } from "../core/agent-profile";
-import type { Channel, InboundMessage, Place, SenderRef } from "../core/channel";
+import type { Channel, InboundMessage, Place, SeenChat, SenderRef } from "../core/channel";
 import { PLAIN_REPLY_FORMAT, audienceOf, defaultPet, channelKey, channelName, channelsOf, inboxKey, topicPlaceKey, parsePlaceKey, petPlaceKey, platformOf, type ChannelConfig } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import type { HeaderChannel, Trust } from "../core/header";
@@ -254,6 +254,20 @@ export class ChatChannels {
   /** Why the house's channel (by key) is not open, when the config lists it and it could not open. */
   problem(house: string, key: string): string | undefined {
     return this.lines.get(house)?.problems.get(key);
+  }
+
+  /**
+   * What the house's channels on the bot `sameBot` names (by a channel's token) see, as its connection receives it:
+   * each chat once, newest first. Undefined when the house as applied has no channel on that bot, so nothing polls it
+   * here; one that has but none of them open (or able to tell) sees nothing, and is never polled by anyone else.
+   */
+  seenChats(house: string, sameBot: (token: string) => boolean): SeenChat[] | undefined {
+    const line = this.lines.get(house);
+    const on = line?.house.channels.filter((config) => !builtinKey(channelKey(config)) && sameBot(config.token)) ?? [];
+    if (!line || on.length === 0) return undefined;
+    const chats = new Map<string, SeenChat>();
+    for (const config of on) for (const chat of line.channels.get(channelKey(config))?.seenChats?.() ?? []) if (!chats.has(chat.id)) chats.set(chat.id, chat);
+    return [...chats.values()].sort((a, b) => b.at - a.at);
   }
 
   /** Household's ids of the house's channels, minted in config order the first time a channel is seen. */

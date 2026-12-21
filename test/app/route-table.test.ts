@@ -63,3 +63,21 @@ test("the web chat's router is mounted in front of the main API: its routes answ
   expect((await answer("GET", "/api/houses/nope/chat")).status).toBe(404);
   expect((await answer("GET", "/api/houses/work/pets/ghost/chat/messages")).status).toBe(404);
 });
+
+test("the chats a bot sees are one route of the table for the web form and the CLI: start, read, end; any other method a 405", async () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "household.yaml"), "houses: {}\n");
+  const api = webRoutes({
+    auth: new WebAuth(new SqliteStore(":memory:")), config: new ConfigStore(join(dir, "household.yaml")), agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
+    checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    state: () => "running", version: "0", events: new EventLog(join(dir, "events.jsonl"), () => {}),
+  });
+  const listed = api.routes.filter(({ pattern }) => pattern.source.includes("chat-watches")).map(({ method, pattern }) => `${method} ${pattern.source.replaceAll("\\/", "/")}`);
+  expect(listed).toEqual(["POST ^/api/houses/([^/]+)/chat-watches$", "GET ^/api/houses/([^/]+)/chat-watches/([^/]+)$", "DELETE ^/api/houses/([^/]+)/chat-watches/([^/]+)$"]);
+  const status = async (method: string, path: string) => (await api.local(new Request(`http://household${path}`, { method }))).status;
+  expect(await status("GET", "/api/houses/work/chat-watches")).toBe(405);
+  expect(await status("PUT", "/api/houses/work/chat-watches/x")).toBe(405);
+  // Without the daemon's lists (a bare API), a list is nowhere to be found.
+  expect(await status("GET", "/api/houses/work/chat-watches/x")).toBe(404);
+});

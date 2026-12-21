@@ -25,7 +25,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind } from "../core/channels";
+import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, type WatchChats } from "../core/channels";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
 import { PET_NAME_PATTERN } from "../core/names";
@@ -47,10 +47,11 @@ import { ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
-import type { AgentView, BotListenView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
+import type { AgentView, BotListenView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
 import type { ClaudeSignins } from "./claude-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
+import type { ChatWatches } from "./chat-watches";
 import { DEFAULT_BOT, SETUP_FEATURES, PROVIDERS as SETUP_PROVIDERS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize } from "../core/onboarding";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
@@ -137,6 +138,10 @@ export interface WebRoutesDeps {
   applyWaitMs?: number;
   /** The setup's sign-ins and waits for a bot's first message. */
   onboarding?: Onboarding;
+  /** The lists of chats a bot sees, for a new channel's chat; none: no kind's chat is picked here. */
+  chatWatches?: Pick<ChatWatches, "start" | "status" | "stop" | "release">;
+  /** How the kinds whose chat is picked (`pickChat`) watch a bot no channel runs, by kind (`chatWatchers`). */
+  chatWatchers?: ReadonlyMap<string, WatchChats>;
   /** Claude sign-ins: each in a throwaway VM, the person's code typed back into Claude Code's own login. */
   claudeSignins?: Pick<ClaudeSignins, "start" | "finish" | "cancel" | "cancelKey" | "waitingFor" | "progress">;
   /** A key's Claude sign-in as last saved (whose, until when); undefined for a pasted key. */
@@ -217,6 +222,8 @@ const petBody = z.strictObject({ ...petFields, home: z.string().trim().min(1, "h
 // the config's rules.
 const commonChannel = { name: optional, note: optional, pets: z.array(z.string()).optional(), default: optional, forwardGeneral: z.boolean().nullish() };
 /** `owner`: an HTTP endpoint's only, and required there: whether whoever holds its token speaks as an owner (true) or a guest. */
+// The chats a bot sees: of a token typed for a new channel of `kind`, or of the bot of the channel of chat `channel`.
+const chatWatchBody = z.union([z.strictObject({ kind: z.string(), token: z.string() }), z.strictObject({ channel: z.string() })]);
 const newChannelBody = z.object({ kind: z.string(), chat: z.string(), slackMember: z.string().optional(), owner: z.boolean().optional(), ...commonChannel }).catchall(z.string());
 const NO_NEW_CHAT = "a channel's chat names it: another chat is another channel (remove this one, add that one)";
 const channelBody = z.object({ chat: z.never({ error: NO_NEW_CHAT }).optional(), ...commonChannel }).catchall(z.string());
@@ -934,6 +941,39 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house: name! });
       return json(await deps.messengers.memberDm(token.trim(), member));
     }],
+    // The chats a bot sees, to pick a new channel's chat from. A typed token is checked as a channel's (another
+    // workspace's bot is refused) and never sent back; a channel's own stays in the config.
+    ["POST", at("/chat-watches"), async ({ request, params: [name] }) => {
+      const body = await bodyOf(request, chatWatchBody);
+      const household = await config.load();
+      const house = findHouse(household, name!);
+      if (!house) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
+      const known = "channel" in body ? house.channels.find((channel) => channel.chat === body.channel.trim()) : undefined;
+      if ("channel" in body && !known) throw new NotFoundError(`workspace '${name}' has no channel of chat '${body.channel}'`);
+      const kind = known?.kind ?? ("kind" in body ? body.kind : "");
+      const spec = deps.channelKinds.get(kind);
+      // A new channel's own kind lists them; a channel's bot, when a kind of its messenger does (a DM's bot may join a group).
+      const lister = spec && [...deps.channelKinds.values()].find((each) => each.pickChat && deps.chatWatchers?.has(each.kind) && (known ? each.platform === spec.platform : each.kind === kind));
+      const watcher = lister && deps.chatWatchers?.get(lister.kind);
+      if (!deps.chatWatches || !spec || !watcher) throw new HouseholdError(`${spec?.label ?? `'${kind}'`} has no list of the chats its bot sees: type the chat's id`);
+      const token = known?.token ?? (await checkFields(deps.channelKinds, deps.checks, kind, { token: "token" in body ? body.token : "" }, { household, house: name! })).own.token!;
+      const check = deps.checks.get(kind)?.get("token");
+      const identity = check?.identityOf(token);
+      const sameBot = (theirs: string) => theirs === token || (identity !== undefined && check?.identityOf(theirs) === identity);
+      // A bot serves one workspace, whatever kind of channel runs it there: another's is never read from here.
+      const holder = household.houses.find((other) => other.name !== name && other.channels.some((channel) => sameBot(channel.token)));
+      if (holder) throw new HouseholdError(`${check?.describe(token) ?? "this bot"} is workspace ${holder.name}'s bot, and a bot serves one workspace`);
+      const id = await deps.chatWatches.start(name!, token, sameBot, watcher);
+      return json({ id, bot: check?.describe(token) ?? spec.label } satisfies ChatWatchStartView, 201);
+    }],
+    ["GET", at("/chat-watches/([^/]+)"), async ({ params: [name, id] }) => {
+      if (!deps.chatWatches) throw new NotFoundError("no such list of chats");
+      return json(deps.chatWatches.status(name!, id!));
+    }],
+    ["DELETE", at("/chat-watches/([^/]+)"), async ({ params: [name, id] }) => {
+      await deps.chatWatches?.stop(name!, id!);
+      return json({});
+    }],
     ["POST", at("/channels"), async ({ request, params: [name] }) => {
       const { kind, chat, slackMember, owner: callerOwns, name: shown, note, pets, default: first, forwardGeneral, ...own } = await bodyOf(request, newChannelBody);
       if (slackMember !== undefined && kind !== "slack-private") throw new HouseholdError("Slack member is only for Slack channels.");
@@ -949,6 +989,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!endpoint && callerOwns !== undefined) throw new HouseholdError("owner is only for an HTTP endpoint: add owners under Owners.");
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name! });
       const destination = slackMember === undefined ? undefined : await deps.messengers.memberDm(kept.token!, slackMember);
+      // A list of the chats its bot sees stops reading it before the channel does: two readers take each other's updates.
+      if (kept.token) await deps.chatWatches?.release(kept.token);
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       // An endpoint's caller is an owner when the owner said so: whoever holds its token (it goes with the endpoint).
@@ -971,6 +1013,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       generalForwarding(deps.channelKinds, known.kind, forwardGeneral);
       // A new token of its bot goes to the house's other channels on that bot too (`also`): one token per bot.
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.chat });
+      if (kept.token) await deps.chatWatches?.release(kept.token);
       const fields = { ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       const after = await config.updateChannel(name!, chat!.trim(), fields, also);
       if (kept.token) deps.onboarding?.release(kept.token);
