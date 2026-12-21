@@ -4,9 +4,10 @@ import { petTitle } from "./household";
 /**
  * The chats a house is in. Ordinary Telegram DMs and groups without topics share one conversation; threaded DMs and
  * forum groups give pets dedicated topics. Unaddressed messages there go to the default pet. An HTTP endpoint is no
- * chat: a request in, its answer out, for one bot (beta).
+ * chat: a request in, its answer out, for one bot (beta). The web chat is built in (`ChannelKindSpec.builtin`): every
+ * workspace has it, and no config lists it.
  */
-export const CHANNEL_KINDS = ["telegram-private", "telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "http-endpoint"] as const;
+export const CHANNEL_KINDS = ["telegram-private", "telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "http-endpoint", "web"] as const;
 
 /**
  * The owner a channel's caller is when the owner says so as it is added, and who goes with it when it is removed: an
@@ -21,7 +22,7 @@ export type ChannelKind = (typeof CHANNEL_KINDS)[number];
  * channel of the platform, whatever its kind). A fixed set: a new one (WhatsApp) is one more name here and its
  * adapter's `PlatformSpec`.
  */
-export const PLATFORMS = ["telegram", "slack", "http"] as const;
+export const PLATFORMS = ["telegram", "slack", "http", "web"] as const;
 export type Platform = (typeof PLATFORMS)[number];
 
 /** Steps that tell where a field's value comes from; a step's https:// address is a link. */
@@ -110,6 +111,11 @@ export interface ChannelKindSpec {
   forwardsGeneral?: true;
   /** Its channels only answer what they are asked (`Channel.oneWay`): a bot in one is told how its answer gets there. */
   oneWay?: true;
+  /**
+   * Household's own (the web chat): every workspace has one channel of it, which no config lists and no owner adds or
+   * removes. Every agent has its own place there, and nothing else: no inbox, no shared place.
+   */
+  builtin?: true;
 }
 
 /** The kinds of channel a build knows, by kind (the app's registry). */
@@ -126,6 +132,11 @@ export interface PlatformSpec {
   icon: Icon;
   ownerId: { label: string; placeholder?: string; hint?: string };
   valid: (id: string) => boolean;
+  /**
+   * The owner every workspace has on this platform, by its id, without any config (the web chat's signed-in admin):
+   * an owner only through a built-in channel of the platform, and never one a config may list.
+   */
+  implicitOwner?: string;
 }
 
 /** A kind's platform; undefined for a kind the build does not know. */

@@ -1,6 +1,7 @@
 import { http, httpEndpoint } from "../channel-adapters/http";
 import { slack, slackPrivate } from "../channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
+import { web, webChat } from "../channel-adapters/web";
 import type { ChannelKinds, ChannelKindSpec, Platform, PlatformSpec } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import type { House, Household, Owner } from "../core/household";
@@ -12,9 +13,9 @@ export type { ChannelKinds };
 export type Platforms = ReadonlyMap<Platform, PlatformSpec>;
 
 /** The kinds of channel this build knows, as their adapters describe them. A new kind is one more entry here (and a branch in `openChannels`). */
-const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint];
+const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint, webChat];
 /** Their platforms' descriptions (what an owner's id is), one per platform, from the platform's adapter package. */
-const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, http];
+const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, http, web];
 
 /** Exactly one description for every platform a kind is on: checked once, when the build starts. */
 function registry(): { kinds: ChannelKinds; platforms: Platforms } {
@@ -31,10 +32,18 @@ const REGISTRY = registry();
 export const knownChannelKinds = (): ChannelKinds => REGISTRY.kinds;
 export const knownPlatforms = (): Platforms => REGISTRY.platforms;
 
+/**
+ * The owners every workspace has without any config, one per platform that has one (`PlatformSpec.implicitOwner`: the
+ * web chat's admin). Each is an owner only through a built-in channel of its platform (`ChatChannels.trust`).
+ */
+export const implicitOwners = (platforms: Platforms = knownPlatforms()): Owner[] =>
+  [...platforms.values()].flatMap((spec) => (spec.implicitOwner === undefined ? [] : [{ platform: spec.platform, id: spec.implicitOwner }]));
+
 /** What is wrong with one owner: a platform this build does not know, an id that is not one of the platform's. */
 export function ownerProblem(platforms: Platforms, { platform, id }: Owner): string | undefined {
   const spec = platforms.get(platform);
-  if (!spec) return `unknown platform '${platform}' (known: ${[...platforms.keys()].join(", ")})`;
+  if (!spec) return `unknown platform '${platform}' (known: ${[...platforms.values()].filter((each) => each.implicitOwner === undefined).map((each) => each.platform).join(", ")})`;
+  if (spec.implicitOwner !== undefined) return `${spec.label}'s owner is built in: whoever signs in to Household is it, and no config lists one`;
   if (!spec.valid(id)) return `'${id}' is not a ${spec.ownerId.label}${spec.ownerId.hint ? ` (${spec.ownerId.hint})` : ""}`;
   return undefined;
 }

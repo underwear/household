@@ -87,7 +87,7 @@ export interface SideworkerDeps {
    * Where a worker's parent is, as Chat validated it (`Chat.spawnPlace`): the channel, the place it is in and that
    * place's public id. Throws when there is none it may spawn from.
    */
-  place(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string };
+  place(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string; /** A built-in channel's: a helper gets its own place there, never a shared one. */ ownPlace?: true };
   store: KeyValueStore;
   agents: Agents;
   /**
@@ -401,7 +401,9 @@ export class Sideworkers {
         throw new HouseholdError("The git worktree resolves outside the parent's shared home; keep the repository and .worktrees directory inside it, or use worktree: false.");
       }
       const cwd = worktreeCwd ?? resolved;
-      const record: SideworkerRecord = { channel: destination.channel, originPlace: destination.origin, placement: input.placement ?? "thread", place: input.placement === "same" ? destination.publicOrigin : petPlaceKey(name, parsePlaceKey(destination.publicOrigin)!.channel), house: caller.house, name, parent: caller.pet, parentHome, ...(input.profile === undefined ? {} : { profile: input.profile }), launch, cwd, ...(worktree ? { worktree: { branch: worktree.branch, base: worktree.base } } : {}), createdAt: this.now(), ...resources };
+      // Spawned from the web chat, it has its own place there: every agent's is its own (`ownPlace`).
+      const placement = destination.ownPlace ? "thread" : input.placement ?? "thread";
+      const record: SideworkerRecord = { channel: destination.channel, originPlace: destination.origin, placement, place: placement === "same" ? destination.publicOrigin : petPlaceKey(name, parsePlaceKey(destination.publicOrigin)!.channel), house: caller.house, name, parent: caller.pet, parentHome, ...(input.profile === undefined ? {} : { profile: input.profile }), launch, cwd, ...(worktree ? { worktree: { branch: worktree.branch, base: worktree.base } } : {}), createdAt: this.now(), ...resources };
       // A home recorded as the former worker's gets a new session; with none recorded (gone with a deletion since)
       // there is no session to reset: the worker starts in a new home.
       if (reused && (formerHome !== undefined || !this.deps.homeOwner)) { stillAsked(); await this.deps.resetSession?.(caller.house, name, launch.agent, formerHome); }

@@ -1,11 +1,12 @@
-import { profileOf } from "../core/agent-profile";
+import { profileOf, roleOf } from "../core/agent-profile";
 import { HttpChannel, HttpListener, httpTokenDigest } from "../channel-adapters/http";
 import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken } from "../channel-adapters/slack";
 import { isBotToken, TelegramBot, TelegramChannel } from "../channel-adapters/telegram";
+import { WEB_CHAT, WebChannel } from "../channel-adapters/web";
 import type { Channel } from "../core/channel";
-import { channelKey, channelName, defaultPet, petPlaceKey, type ChannelConfig } from "../core/channels";
+import { channelKey, channelName, defaultPet, petPlaceKey, type ChannelConfig, type ChannelKind } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
-import type { House } from "../core/household";
+import type { House, Pet } from "../core/household";
 import type { EventLog } from "../infra/event-log";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { OpenChannels, Opened } from "./chat";
@@ -18,6 +19,29 @@ export interface ChannelDeps {
   telegramApi?: string;
   /** The daemon's own listening ports (its web UI, its agent API): an HTTP endpoint never takes one. */
   reservedPorts?: () => Iterable<number>;
+}
+
+/** The built-in channels every house has (`ChannelKindSpec.builtin`), by kind and chat: the web chat. */
+const BUILTIN: readonly { kind: ChannelKind; chat: string }[] = [{ kind: "web", chat: WEB_CHAT }];
+
+/**
+ * Who is in a built-in channel: every bot of the house, and every helper of one of them (a sideworker, a scout run),
+ * but a probe (a capability's test install, which talks to nobody). Each in its own place.
+ */
+const builtinMember = (house: House) => {
+  const bots = new Set(house.pets.filter((pet) => roleOf(pet) === "bot").map((pet) => pet.name));
+  return (pet: Pet) => roleOf(pet) === "bot" || (!pet.scout?.probe && bots.has(profileOf(pet).parent ?? ""));
+};
+
+/**
+ * The house with its built-in channels (the web chat), after the ones its config lists: what Chat follows
+ * (`ChatChannels.setHouses`, and only there). A built-in kind a config lists anyway (the schema refuses it) is dropped.
+ */
+export function withBuiltinChannels(house: House): House {
+  const builtinKinds = new Set<string>(BUILTIN.map(({ kind }) => kind));
+  const member = builtinMember(house);
+  const pets = house.pets.filter(member).map(({ name }) => name);
+  return { ...house, channels: [...house.channels.filter(({ kind }) => !builtinKinds.has(kind)), ...BUILTIN.map(({ kind, chat }): ChannelConfig => ({ kind, chat, token: "", pets }))] };
 }
 
 /** Where an HTTP endpoint listens, as its server is known: one per address and port. */
@@ -84,6 +108,14 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
         if (logged.get(name) !== problem) events.error(`workspace ${house.name}, channel ${channelName(knownChannelKinds(), config)}: ${problem}; no chat there until a reload finds it fixed`);
       };
       switch (config.kind) {
+        case "web": {
+          // Household's own: nothing to connect to, so the same channel for as long as the house is there.
+          const before = channels.get(name);
+          const channel = before?.channel instanceof WebChannel ? before.channel : new WebChannel();
+          nextChannels.set(name, { token: "web", channel });
+          results.set(key, { channel });
+          break;
+        }
         case "slack-private": {
           if (!isSlackBotToken(config.token) || !config.appToken || !isSlackAppToken(config.appToken)) {
             refuse("Slack requires a bot token (xoxb-…) and Socket Mode app token (xapp-…)");

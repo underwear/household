@@ -132,7 +132,7 @@ test("chat records: ids per channel (of their place), every piece's ref, a repla
   expect(store.channelKeyOf("work", "c1")).toBe(DM); // minted for the place's channel
   // A replay is the record as it was: its journals too.
   expect(store.remember("work", said(["t.1.7"], { place: DM_INBOX, pet: "x", journals: ["chair"], sender: { kind: "household" }, text: "again" }))).toEqual(first);
-  expect(store.inJournal("work", "chair", "c1", "m1")).toBe(false);
+  expect(store.inJournal("work", "chair", "c1", "m1", 0)).toBe(false);
   const post = store.remember("work", said(["t.1.8", "t.1.9"], { place: DM_INBOX, sender: { kind: "pet", name: "sibling" }, text: "Yes", excerpt: "Yes" }));
   expect(post).toMatchObject({ id: "m2", ref: ref("t.1.8") }); // the first piece; General is the same channel
   expect(store.remember("home", said(["t.2.1"], { pet: "cat", journals: ["cat"] })).id).toBe("m1"); // its own numbers
@@ -164,9 +164,9 @@ test("journals: a record is in the journals it was written into, by channel and 
   const record = (refs: string[], journals: string[]): NewChatRecord => ({ refs, place: DM_SIBLING, pet: journals[0] ?? "", journals, sender: oleg, text: "elephant", excerpt: "elephant" });
   const shared = store.remember("work", record(["a"], ["sibling", "chair"])); // one call, two journals
   const own = store.remember("work", record(["b"], ["chair"]));
-  expect([store.inJournal("work", "sibling", "c1", shared.id), store.inJournal("work", "chair", "c1", shared.id)]).toEqual([true, true]);
-  expect([store.inJournal("work", "sibling", "c1", own.id), store.inJournal("work", "chair", "c1", own.id)]).toEqual([false, true]);
-  expect([store.inJournal("work", "sibling", "c2", shared.id), store.inJournal("home", "sibling", "c1", shared.id), store.inJournal("work", "sibling", "c1", "c1")]).toEqual([false, false, false]);
+  expect([store.inJournal("work", "sibling", "c1", shared.id, 0), store.inJournal("work", "chair", "c1", shared.id, 0)]).toEqual([true, true]);
+  expect([store.inJournal("work", "sibling", "c1", own.id, 0), store.inJournal("work", "chair", "c1", own.id, 0)]).toEqual([false, true]);
+  expect([store.inJournal("work", "sibling", "c2", shared.id, 0), store.inJournal("home", "sibling", "c1", shared.id, 0), store.inJournal("work", "sibling", "c1", "c1", 0)]).toEqual([false, false, false]);
   store.revise("work", "a", "a.1", "giraffe", "giraffe", {});
   expect(store.recordById("work", "c1", shared.id)?.text).toBe("giraffe");
 });
@@ -324,7 +324,7 @@ test("Oleg's v12 database migrates (K2): places by key (the thread stays his), t
   expect([store.channelId("work", OLEG_DM), store.channelKeyOf("work", "c1"), store.channelKeyOf("work", "c2")]).toEqual(["c1", OLEG_DM, undefined]);
   for (const seq of [1, 2, 3, 4, 5, 6]) expect(store.recordById("work", "c1", `m${seq}`)).toMatchObject({ ref: `${OLEG_CHAT}.${seq + 10}`, place: seq < 4 ? OLEG_SIBLING : OLEG_INBOX });
   // Sibling's journal is what he could reach: not Household's notices, not the record of no pet.
-  expect([1, 2, 3, 4, 5, 6].map((seq) => store.inJournal("work", "sibling", "c1", `m${seq}`))).toEqual([false, true, true, true, false, false]);
+  expect([1, 2, 3, 4, 5, 6].map((seq) => store.inJournal("work", "sibling", "c1", `m${seq}`, 0))).toEqual([false, true, true, true, false, false]);
   // A person's record keeps its facts as the adapter splits them now: the context shown, every fact kept.
   expect(store.recordById("work", "c1", "m4")?.facts).toEqual({
     shown: { username: "inkerfu", forward: { name: "Julia", date: 1730000000 } },
@@ -337,7 +337,7 @@ test("Oleg's v12 database migrates (K2): places by key (the thread stays his), t
   expect([next(OLEG_SIBLING, "a"), next("pet:sibling@telegram-private:42", "b"), next("pet:sibling@telegram-private:42", "c")]).toEqual(["m7", "m7", "m8"]);
   store.close();
   // All his history is found in the DM: the thread's and General's, never the record of no pet.
-  const found = searchHistory(new Database(path), { house: "work", pet: "sibling", channel: "c1", words: ["elephant"], limit: 10 });
+  const found = searchHistory(new Database(path), { house: "work", pet: "sibling", channel: "c1", floor: 0, words: ["elephant"], limit: 10 });
   expect(found.records.map(({ id, meta }) => [id, meta])).toEqual([
     ["m4", { username: "inkerfu", forward: { name: "Julia", date: 1730000000 } }],
     ["m3", undefined],
@@ -374,7 +374,7 @@ test("a v22 database upgrades (W1): every record gets an empty look and the bot 
   expect(["m1", "m2", "m3", "m4"].map((id) => store.recordById("work", "c1", id))).toEqual(before);
   expect(["t.1.7.1", "t.1.9", "house-inbox:mail:1"].map((each) => store.recordByRef("work", each)?.id)).toEqual(["m1", "m2", "m4"]);
   expect(before.every((record) => record.at.length > 0)).toBe(true);
-  expect(["m1", "m2", "m3", "m4"].map((id) => store.inJournal("work", "sibling", "c1", id))).toEqual([true, true, false, true]);
+  expect(["m1", "m2", "m3", "m4"].map((id) => store.inJournal("work", "sibling", "c1", id, 0))).toEqual([true, true, false, true]);
   expect(store.unfinished("work", "sibling")).toMatchObject([{ text: "still queued", place: V22_SIBLING }]);
   expect(store.get("chat.last-place.work/sibling")).toBe(V22_SIBLING);
   expect(store.incarnations.current("work", "sibling")?.historyFloor).toBe(0); // made before: all its history its own
@@ -388,7 +388,7 @@ test("a v22 database upgrades (W1): every record gets an empty look and the bot 
   expect(raw.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'chat_messages_by_pet'").get()).toEqual({ name: "chat_messages_by_pet" });
   raw.close();
   // The search index still follows the records: old texts, edits and new ones.
-  const search = (words: string[]) => searchHistory(new Database(path), { house: "work", pet: "sibling", channel: "c1", words, limit: 10 }).records.map(({ id }) => id);
+  const search = (words: string[]) => searchHistory(new Database(path), { house: "work", pet: "sibling", channel: "c1", floor: 0, words, limit: 10 }).records.map(({ id }) => id);
   expect([search(["giraffe"]), search(["elephant"]), search(["tall"]), search(["invoice"])]).toEqual([["m5", "m1"], [], ["m2"], ["m4"]]);
 });
 

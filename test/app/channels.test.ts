@@ -57,8 +57,8 @@ test("a second channel on the same bot is dispatched by chat: one poller, each c
   api.push({ message: { message_id: 1, chat: { id: 999 }, from: { id: 999, is_bot: false, first_name: "Someone" }, text: "let me in" } });
   await waitFor(() => sent.length === 2 && lines.some((line) => line.includes("chat 999 is no channel of this workspace")));
   expect(sent).toEqual(["work/sibling Telegram Bot DM (threaded) pet:sibling how is it?", "work/sibling Vera pet:sibling hi"]);
-  expect(chat.conversation("work", "sibling")!.trust(oleg)).toBe("owner");
-  expect(chat.conversation("work", "sibling")!.trust("telegram.user.777" as SenderRef)).toBe("guest");
+  expect(chat.conversation("work", "sibling")!.trust(oleg, "c1")).toBe("owner");
+  expect(chat.conversation("work", "sibling")!.trust("telegram.user.777" as SenderRef, "c2")).toBe("guest");
   chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [{ ...drafts[1]!, id: 2, status: "delivered" }] });
   expect(api.sent("sendMessage")).toHaveLength(0);
   expect(api.sent("createForumTopic")).toHaveLength(2);
@@ -226,7 +226,7 @@ test("a human-created topic is a place for the default bot and replies and live 
   house.pets.push({name:"sw-blocked",chatPlace:message.place,sideworker:{parent:"sibling",cwd:"/tmp"}});
   house.channels[0]!.pets.push("sw-blocked");
   await chat.setHouses([house]);
-  expect(chat.places("work","sw-blocked")).toEqual([]);
+  expect(chat.places("work","sw-blocked").map(p=>p.id)).toEqual(["pet:sw-blocked@c2"]); // its own place in the web chat only
   await expect(chat.reply("work","sw-blocked","forbidden",undefined,place.channel)).rejects.toThrow();
   house.pets.push({name:"scout-blocked",scout:{definition:"general",parent:"sibling",homePath:"/tmp",instructions:"test",network:{kind:"allowlist",allow:[]}}});
   house.channels[0]!.pets.push("scout-blocked");
@@ -521,8 +521,10 @@ test("an HTTP endpoint: a request is its owner's message to the bot, under the c
   expect(drafts[0]).toMatchObject({ text: "turn on the lights", origin: "chat", place: "pet:sibling@http-endpoint:homepod", header: { from: { trust: "owner" }, channel: { kind: "http-endpoint", name: "HomePod", audience: "private" } } });
   chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t1", messages: [{ ...drafts[0]!, id: 1, status: "delivered" }] as Message[] });
   await chat.reply("work", "sibling", "The lights are on.");
-  // Nothing to press here: the question is not put through the endpoint (the bot has no other channel, so it stays with the agent).
-  expect(await chat.ask("work", "sibling", { kind: "questions", questions: [{ text: "Which room?", options: [{ label: "Kitchen" }], multiSelect: false }] })).toBeUndefined();
+  // Nothing to press here: the question is not put through the endpoint, but in the web chat (c2), where it can be answered.
+  void chat.ask("work", "sibling", { kind: "questions", questions: [{ text: "Which room?", options: [{ label: "Kitchen" }], multiSelect: false }] });
+  await waitFor(() => records.recordById("work", "c2", "m1")?.look?.kind === "card");
+  expect(records.recordById("work", "c2", "m1")).toMatchObject({ place: "pet:sibling@web:admin", text: expect.stringContaining("Which room?") });
   chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "t1" });
   expect(await (await answer).text()).toBe("The lights are on.");
   // The owner taken off the list, the caller is a guest.

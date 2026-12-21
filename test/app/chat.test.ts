@@ -16,6 +16,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir, waitFor } from "../helpers";
 import { FakeChannel, OWNER, ref, text } from "./fake-channel";
+import { WebChannel, webChat } from "../../src/channel-adapters/web";
 import { approvalCards } from "../../src/app/approval-cards";
 import { ConnectorWrites } from "../../src/app/connector-writes";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
@@ -93,7 +94,10 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
   const lines: string[] = [];
   const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
   /** Like the real opener: the same channel while its house, key and bot stay; a new one when they change. */
+  /** Each house's web chat: the real built-in channel, not among `opened`. */
+  const webs = new Map<string, WebChannel>();
   const open = (house: House, config: ChannelConfig): Opened => {
+    if (config.kind === "web") return { channel: webs.get(house.name) ?? webs.set(house.name, new WebChannel()).get(house.name)! };
     const name = `${house.name}/${channelKey(config)}`;
     const known = byKey.get(name);
     if (known && bots.get(known) === config.token) return { channel: known };
@@ -122,7 +126,7 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
     },
     { timing: { chatGapMs: 10 } },
   );
-  return { chat, calls, opened, byKey, lines, records, stops, headers };
+  return { chat, calls, opened, byKey, lines, records, stops, headers, webs };
 }
 
 test("a group without topics: every message reaches a bot, marked as a group's; addressed only by what names that bot", async () => {
@@ -197,7 +201,7 @@ test("a header names the channel (its id, kind, name, audience); the channel's k
   ]);
   expect(records.recordByRef("work", "in thread")?.facts).toEqual({ shown: { username: "oleg" }, kept: { message: 5, thread: 100, user: 1, username: "oleg" } });
   // Each went into the journal of the pet it was routed to only.
-  expect(["sibling", "chair"].map((pet) => records.inJournal("work", pet, "c1", "m2"))).toEqual([true, false]);
+  expect(["sibling", "chair"].map((pet) => records.inJournal("work", pet, "c1", "m2", 0))).toEqual([true, false]);
   await chat.stop();
 });
 
@@ -396,7 +400,7 @@ test("trust comes from the channel's ref of the sender and the house's owners, n
   await chat.setHouses([{ ...work(), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "telegram", id: "2" }] } }]);
   await opened[0]!.say(text("now yes", { from: impostor, place: SIBLING }));
   expect(calls.at(-1)).toContain('"from":{"id":"p1","name":"Oleg (owner)","trust":"owner"}');
-  expect(chat.conversation("work", "sibling")!.trust(impostor.ref)).toBe("owner");
+  expect(chat.conversation("work", "sibling")!.trust(impostor.ref, "c1")).toBe("owner");
   await chat.stop();
 });
 
@@ -468,10 +472,13 @@ test("a reply goes to the pet's place and answers what it was given; it fails, w
   expect(calls).toEqual(["answered work/chair"]);
   await expect(chat.reply("work", "chair", "  ")).rejects.toThrow("the text is empty");
   await expect(chat.reply("work", "ghost", "x")).rejects.toThrow("unknown bot work/ghost");
-  await expect(chat.reply("home", "sibling", "x")).rejects.toThrow("workspace home has no chat set up");
+  // A workspace with no messenger: the bot answers in its web chat (c1 there, the only channel it has).
+  expect(await chat.reply("home", "sibling", "x")).toMatchObject({ id: "m1", channel: "c1", place: "pet:sibling@c1" });
+  expect(calls).toEqual(["answered work/chair", "answered home/sibling"]);
+  calls.length = 0;
   opened[0]!.failure = "sendMessage: 400 Bad Request: chat not found";
   await expect(chat.reply("work", "sibling", "x")).rejects.toThrow("chat not found");
-  expect(calls).toEqual(["answered work/chair"]);
+  expect(calls).toEqual([]);
   await chat.stop();
 });
 
@@ -569,7 +576,8 @@ test("channels follow the config on every reload: new ones open, gone ones stop,
   await opened[0]!.say(text("too late"));
   expect(lines.at(-1)).toContain("workspace work: a text through channel telegram-private:1, which is closing, was dropped");
   await opened[1]!.say(text("hey"));
-  expect(calls).toEqual([`send work/sibling hey: {"event":{"kind":"message","id":"m1"},${FROM},"channel":{"id":"c2","kind":"telegram-private","name":"Telegram Bot DM (threaded)","audience":"private","meta":{"message":1}}}\n\nhey`]);
+  // c2 is the web chat, minted with the first: the other chat is c3.
+  expect(calls).toEqual([`send work/sibling hey: {"event":{"kind":"message","id":"m1"},${FROM},"channel":{"id":"c3","kind":"telegram-private","name":"Telegram Bot DM (threaded)","audience":"private","meta":{"message":1}}}\n\nhey`]);
   // Another bot for the same chat: reopened.
   await chat.setHouses([{ ...placed, channels: [{ ...other, token: "telegram-new" }] }]);
   expect(opened).toHaveLength(3);
@@ -716,8 +724,9 @@ test("dialogs have their own budget: replies do not use it up; over it, a dialog
   const { chat, opened, lines } = setup();
   await chat.setHouses([work(), { ...work([]), name: "home" }]);
   const channel = opened[0]!;
-  expect(await chat.ask("home", "sibling", color)).toBeUndefined();
-  expect(lines.at(-1)).toContain("bot home/sibling: a dialog stays in the terminal (no chat)");
+  // Every bot has the web chat: only an agent the workspace does not have has no chat.
+  expect(await chat.ask("home", "ghost", color)).toBeUndefined();
+  expect(lines.at(-1)).toContain("bot home/ghost: a dialog stays in the terminal (no chat)");
 
   for (let i = 0; i < 3; i++) await chat.reply("work", "chair", `r${i}`); // the reply burst
   const asked = [chat.ask("work", "chair", color), chat.ask("work", "chair", color)]; // the dialog burst is 2
@@ -810,14 +819,14 @@ test("a pet reacts only within its own journal, in a channel it is in: what it g
   await expect(chat.react("work", "sibling", "c1", "1234", "👍")).rejects.toThrow("1234 is not a Household id: use an id from a header (event.id, from.id, channel.id)");
   await expect(chat.react("work", "sibling", "c1", "c1", "👍")).rejects.toThrow("c1 is a channel id, not a message id (m<n>)");
   // The channel is checked first: only one the pet is placed in, never a fallback.
-  await expect(chat.react("work", "sibling", "c2", "m1", "👍")).rejects.toThrow("there is no channel c2 in your workspace (yours: c1): use one of them, or leave channel out");
+  await expect(chat.react("work", "sibling", "c9", "m1", "👍")).rejects.toThrow("there is no channel c9 in your workspace (yours: c1, c2): use one of them, or leave channel out");
   await expect(chat.react("work", "sibling", "m1", "m1", "👍")).rejects.toThrow("m1 is a message id, not a channel id (c<n>)");
   await chat.react("work", "chair", "c1", chairs, "🔥");
   channel!.failure = "Telegram does not take 🐾 as a reaction";
   await expect(chat.react("work", "chair", "c1", chairs, "🐾")).rejects.toThrow("Telegram does not take 🐾");
   // Taken out of the channel, the pet reaches none of it, its own messages included.
   await chat.setHouses([work([{ ...DM, pets: ["sibling"], default: undefined }]), { ...work(), name: "home" }]);
-  await expect(chat.react("work", "chair", "c1", chairs, "👍")).rejects.toThrow("c1 is not one of your channels (yours: none)");
+  await expect(chat.react("work", "chair", "c1", chairs, "👍")).rejects.toThrow("c1 is not one of your channels (yours: c2)");
   await chat.stop();
 });
 
@@ -848,8 +857,8 @@ test("a reply's channel is Household's id of one the pet is placed in (its place
   const { chat, opened } = setup();
   await chat.setHouses([work([DM, { ...FAMILY, pets: ["chair"] }])]);
   expect(await chat.reply("work", "sibling", "here", undefined, "c1")).toMatchObject({ id: "m1", channel: "c1" });
-  await expect(chat.reply("work", "sibling", "x", undefined, "c2")).rejects.toThrow("c2 is not one of your channels (yours: c1): use one of them, or leave channel out");
-  await expect(chat.reply("work", "sibling", "x", undefined, "c42")).rejects.toThrow("there is no channel c42 in your workspace (yours: c1)");
+  await expect(chat.reply("work", "sibling", "x", undefined, "c2")).rejects.toThrow("c2 is not one of your channels (yours: c1, c3): use one of them, or leave channel out");
+  await expect(chat.reply("work", "sibling", "x", undefined, "c42")).rejects.toThrow("there is no channel c42 in your workspace (yours: c1, c3)");
   await expect(chat.reply("work", "sibling", "x", undefined, "21837")).rejects.toThrow("21837 is not a Household id: use an id from a header (event.id, from.id, channel.id)");
   await expect(chat.reply("work", "sibling", "x", undefined, "sibling")).rejects.toThrow("sibling is not a Household id");
   await expect(chat.reply("work", "sibling", "x", undefined, "m1")).rejects.toThrow("m1 is a message id, not a channel id (c<n>)");
@@ -979,8 +988,8 @@ test("two channels: each message is routed in its own channel, its header names 
   expect(family!.calls.filter((call) => call.startsWith("notice"))).toEqual(['notice General: Passed to the thread "🤖 Sibling"', 'notice 🤖 Sibling: From General: "hello"']);
   expect(dm!.calls).toEqual([]);
   // The pet's conversation: the channels it is in; the family's thread is its place there (internal).
-  expect(chat.conversation("work", "sibling")!.channels).toEqual([{ ...CHANNEL, replyFormat: telegramPrivate.replyFormat }, { id: "c2", kind: "telegram-private", name: "Family", audience: "private", replyFormat: telegramPrivate.replyFormat }]);
-  expect(chat.conversation("work", "chair")!.channels).toEqual([{ ...CHANNEL, replyFormat: telegramPrivate.replyFormat }]);
+  expect(chat.conversation("work", "sibling")!.channels).toEqual([{ ...CHANNEL, replyFormat: telegramPrivate.replyFormat }, { id: "c2", kind: "telegram-private", name: "Family", audience: "private", replyFormat: telegramPrivate.replyFormat }, { id: "c3", kind: "web", name: "Web chat", audience: "private", replyFormat: webChat.replyFormat }]);
+  expect(chat.conversation("work", "chair")!.channels).toEqual([{ ...CHANNEL, replyFormat: telegramPrivate.replyFormat }, { id: "c3", kind: "web", name: "Web chat", audience: "private", replyFormat: webChat.replyFormat }]);
   expect(inFamily).toBe("pet:sibling@telegram-private:2");
   await chat.stop();
 });
@@ -1054,12 +1063,13 @@ test("removing a channel never silently moves an active request", async () => {
   await chat.stop();
 });
 
-test("a pet in no channel cannot reply; a channel without pets hears nothing; content from General gets its notice in the pet's place", async () => {
+test("a pet in no messenger channel replies in the web chat; a channel without pets hears nothing; content from General gets its notice in the pet's place", async () => {
   const { chat, calls, opened, lines } = setup();
   await chat.setHouses([{ ...work([{ ...DM, pets: ["sibling"], default: undefined }, { ...FAMILY, pets: [] }]) }]);
   const [dm, family] = opened;
-  await expect(chat.reply("work", "chair", "x")).rejects.toThrow("chair is placed in no channel of workspace work; the reply was not sent");
-  expect(await chat.ask("work", "chair", color)).toBeUndefined();
+  expect(await chat.reply("work", "chair", "x")).toMatchObject({ channel: "c3", place: "pet:chair@c3" }); // c3: the web chat
+  expect(calls).toEqual(["answered work/chair"]);
+  calls.length = 0;
   await family!.say(text("who is here?"));
   expect(lines.at(-1)).toContain("a message through channel Family, which has no bots, was ignored");
   await dm!.say({ kind: "unsupported", ref: ref("v"), from: { ref: OWNER, name: "Oleg" }, external: {}, what: "poll" });
@@ -1170,7 +1180,7 @@ test("never another channel silently: a failed batch's notice for a channel the 
   expect(lines.find((line) => line.includes("notice dropped"))).toContain("sibling is no longer in channel c2, which the message came through");
   expect(await chat.ask("work", "sibling", color)).toEqual({
     kind: "refused",
-    message: "Household could not put this to your human: you were last written to in channel c2, which you are no longer in: pass channel (yours: c1). Ask with the reply tool instead, naming one of your channels.",
+    message: "Household could not put this to your human: you were last written to in channel c2, which you are no longer in: pass channel (yours: c1, c3). Ask with the reply tool instead, naming one of your channels.",
   });
   await chat.notice("work", "sibling", "container restarted", "notice");
   expect(lines.at(-1)).toContain("notice dropped (you were last written to in channel c2");
@@ -2034,7 +2044,8 @@ test("public place headers and shared helper addressing preserve the actual loca
   expect(calls.some(line => line.startsWith("send work/sw-shared"))).toBe(true);
   await chat.prepareSideworkerCloseNotice("work", "sw-shared", "Sideworker", true)();
   expect(removed).toEqual([]);
-  expect(chat.places("work", "sw-shared").map(p => p.id)).toEqual(["pet:sibling@c1", "inbox@c1"]);
+  // In the web chat (c2) it has its own place: never a shared one there.
+  expect(chat.places("work", "sw-shared").map(p => p.id)).toEqual(["pet:sibling@c1", "inbox@c1", "pet:sw-shared@c2"]);
   await chat.stop();
 });
 
@@ -2358,14 +2369,16 @@ test("closing words come only from the turn going on: a queued turn that ends fi
   await chat.stop();
 });
 
-test("a bot whose only channel is one-way has no chat for a secret prompt: it fails visibly", async () => {
+test("a bot whose only channel is one-way gets its secret prompt in the web chat", async () => {
   const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
-  const { chat, byKey } = setup();
+  const { chat, byKey, records } = setup();
   await chat.setHouses([work([HTTP])]);
   const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
   endpoint.oneWay = true;
-  await expect(chat.secretNotice("work", "sibling", "Send /secret …")).rejects.toThrow("No chat is available for secret entry");
+  // Its secret prompt goes to the web chat, where it can be answered: never to the one-way channel.
+  await chat.secretNotice("work", "sibling", "Send /secret …");
   expect(endpoint.calls).toEqual([]);
+  expect(records.recordById("work", "c2", "m1")).toMatchObject({ place: "pet:sibling@web:admin", text: "Send /secret …", look: { kind: "notice" } });
   await chat.stop();
 });
 
@@ -2731,7 +2744,7 @@ test("a post that went out while its bot was replaced is recorded for the life t
   await Bun.sleep(5);
   open();
   const reply = await kept;
-  expect(records.inJournal("work", "sibling", reply.channel, reply.id)).toBe(true);
+  expect(records.inJournal("work", "sibling", reply.channel, reply.id, 0)).toBe(true);
   expect(records.recordById("work", reply.channel, reply.id)?.pet).toBe("sibling");
   // Replaced while its reply and a notice for it were on their way: the new sibling gets neither.
   open = gated();
@@ -2744,12 +2757,12 @@ test("a post that went out while its bot was replaced is recorded for the life t
   const stale = await late;
   await notice;
   const staleReply = records.recordById("work", stale.channel, stale.id)!;
-  expect([staleReply.pet, staleReply.sender, records.inJournal("work", "sibling", stale.channel, stale.id)]).toEqual(["", { kind: "pet", name: "sibling" }, false]);
+  expect([staleReply.pet, staleReply.sender, records.inJournal("work", "sibling", stale.channel, stale.id, 0)]).toEqual(["", { kind: "pet", name: "sibling" }, false]);
   const staleNotice = records.recordByRef("work", `post-${channel.calls.findIndex((call) => call.endsWith("Sibling stopped.")) + 1}`)!;
   expect([staleNotice.pet, staleNotice.look?.kind]).toEqual(["", "notice"]);
   // The new life's own posts are its own.
   const fresh = await chat.reply("work", "sibling", "new words");
-  expect(records.inJournal("work", "sibling", fresh.channel, fresh.id)).toBe(true);
+  expect(records.inJournal("work", "sibling", fresh.channel, fresh.id, 0)).toBe(true);
   expect(incarnations.current("work", "sibling")?.id).toBe(second.id);
   await chat.stop();
 });

@@ -269,7 +269,7 @@ export class Chat {
      * Every message of the chat under Household's id (the person's, pets' and Household's own), the ids of places
      * and people, and where each pet was last written to.
      */
-    private readonly records: ChatRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current"> },
+    private readonly records: ChatRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
     private readonly limits = LIMITS,
     live: { timing?: LiveTiming; clock?: Clock } = {},
   ) {
@@ -340,17 +340,29 @@ export class Chat {
     if (context?.place) return { spot: this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: context.place, kind: "pet-thread", title: pet }).id) };
     const topicTarget = this.channels.topicTarget(house, pet);
     if (topicTarget) return topicTarget;
+    // Its one messenger chat: a built-in channel (the web chat) does not count, and gets the words only when the pet
+    // has no chat that can hold a conversation (none, or only an HTTP endpoint, which answers its requests only).
     const spots = this.channels.spotsOf(house, pet).spots;
-    if (spots.length === 0) return {};
-    if (spots.length === 1) return { spot: spots[0]! };
+    const spec = (spot: Spot) => knownChannelKinds().get(this.channels.configOf(house, spot.key)?.kind ?? "");
+    const configured = spots.filter((spot) => !spec(spot)?.builtin);
+    if (!configured.some((spot) => !spec(spot)?.oneWay)) {
+      const web = spots.find((spot) => spec(spot)?.builtin);
+      return web ? { spot: web } : configured.length === 1 ? { spot: configured[0]! } : {};
+    }
+    if (configured.length === 1) return { spot: configured[0]! };
     return { problem: "No unambiguous request place; pass place explicitly (use places)" };
+  }
+
+  /** The configured channel an inbox posts in, by its chat: never a built-in one (the web chat has no inbox). */
+  private inboxChannel(house: string, inbox: HouseInbox): ChannelConfig | undefined {
+    return this.channels.house(house)?.channels.find(c => c.chat === inbox.channel && !this.channels.isBuiltin(house, channelKey(c)));
   }
 
   /** Poller events have an explicit channel; never consult the pet's last conversation. */
   async postInbox(house: string, inbox: HouseInbox, item: InboxItem): Promise<void> {
     const ref = `house-inbox:${inbox.name}:${item.id}` as MessageRef;
     if (this.records.recordByRef(house, ref)) return;
-    const config = this.channels.house(house)?.channels.find(c => c.chat === inbox.channel);
+    const config = this.inboxChannel(house, inbox);
     if (!config) throw new Error("Inbox channel is no longer configured");
     const key = channelKey(config);
     const spot = this.channels.spotAt(house, inboxKey(key));
@@ -375,7 +387,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   }
 
   deliverInbox(house: string, inbox: HouseInbox, pet: string, item: InboxItem, receivedAt?: string): void {
-    const config = this.channels.house(house)?.channels.find(c => c.chat === inbox.channel);
+    const config = this.inboxChannel(house, inbox);
     if (!config) throw new Error("Inbox channel is no longer configured");
     const spot = this.channels.spotsOf(house, pet).spots.find(s => s.key === channelKey(config));
     if (!spot?.channel) throw new Error("Subscriber is not placed in the inbox channel");
@@ -394,6 +406,36 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     });
   }
 
+  /**
+   * The owner's words to `pet` in its own place of the web chat, as the host authenticated them (the admin's page,
+   * the CLI over the control socket): through the channel, so they take Household's one path (trust, the secret
+   * guard, routing). Resolves to the message's record id once taken; `withheld` when the secret guard took it (nothing
+   * of it was kept). Throws when the pet has no place there now.
+   */
+  async hostWrite(house: string, pet: string, text: string): Promise<{ id?: string; withheld?: true }> {
+    const { host, place } = this.hostSpot(house, pet);
+    const { ref, withheld } = await host.write(place, text);
+    if (withheld) return { withheld: true };
+    const record = this.records.recordByRef(house, ref);
+    return record ? { id: record.id } : {};
+  }
+
+  /** The owner's press on choice `index` (shown as `label`) of post `ref` in `pet`'s web chat place; resolves to what they are told. */
+  hostPress(house: string, pet: string, ref: PostRef, index: number, label: string): Promise<string | void> {
+    const { host, place } = this.hostSpot(house, pet);
+    return host.press(place, ref, index, label);
+  }
+
+  /** `pet`'s own place in the house's built-in channel (the web chat), with the host's way in; throws when there is none open. */
+  private hostSpot(house: string, pet: string): { host: NonNullable<Channel["host"]>; place: Place } {
+    const { found, spots } = this.channels.spotsOf(house, pet);
+    if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
+    const spot = spots.find((candidate) => this.channels.isBuiltin(house, candidate.key));
+    if (!spot) throw new HouseholdError(`${pet} has no place in the web chat`);
+    if (!spot.channel?.host) throw new HouseholdError("The web chat is not open right now: try again in a moment");
+    return { host: spot.channel.host, place: spot.place };
+  }
+
   /** A bot being deleted: no message is routed to it any more (`ChatChannels.withdraw`). */
   unroute(house: string, pet: string): void { this.channels.withdraw(house, pet); }
 
@@ -408,10 +450,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       const config = this.channels.house(house)!.channels.find(c => channelKey(c) === spot.key)!;
       const channel = this.channels.headerChannel(house, config);
       const topicsAllowed = this.channels.canUseTopics(house, pet, spot.key);
-      const places = [spot.place, this.channels.inbox(spot.key, spot.channel), ...(topicsAllowed ? spot.channel?.listPlaces?.() ?? [] : [])];
+      // A built-in channel (the web chat): the agent's own place only, and a helper spawned there gets its own place.
+      const builtin = this.channels.isBuiltin(house, spot.key);
+      const places = builtin ? [spot.place] : [spot.place, this.channels.inbox(spot.key, spot.channel), ...(topicsAllowed ? spot.channel?.listPlaces?.() ?? [] : [])];
       return places.filter((p, i) => places.findIndex(other => other.id === p.id) === i).map(place => ({
         ...this.channels.publicPlace(house, place), channel: channel.id, channelKind: channel.kind,
-        channelName: channel.name, available: !!spot.channel, canCreatePlace: topicsAllowed && !!spot.channel?.createPlace, placement: place.kind === "topic" ? [] : ["same", "thread"],
+        channelName: channel.name, available: !!spot.channel, canCreatePlace: topicsAllowed && !!spot.channel?.createPlace, placement: place.kind === "topic" ? [] : builtin ? ["thread"] : ["same", "thread"],
       }));
     });
   }
@@ -426,7 +470,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return { ...this.channels.publicPlace(house, created), channel: this.records.channelId(house, spot.key) };
   }
 
-  spawnPlace(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string } {
+  /**
+   * Where a helper the pet spawns from `place` (its turn's place when left out) is placed: that place's channel, the
+   * place and its public id. `ownPlace`: a built-in channel (the web chat), where every agent has its own place, so a
+   * helper asked to share the pet's ("same") gets its own ("thread").
+   */
+  spawnPlace(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string; ownPlace?: true } {
     // A helper's place is where it talks with the owner later: never a one-way channel (a request's answer), so one
     // spawned in a turn an HTTP request started goes where the pet's cards go.
     const asked = this.destination(house, pet, undefined, place);
@@ -436,7 +485,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (target.spot.place.kind === "topic") throw new HouseholdError("Sideworkers and scouts cannot use default bot topics; select your own bot place");
     const own = this.channels.spotsOf(house, pet).spots.find(spot => spot.key === target.spot!.key);
     if (parsePlaceKey(target.spot.place.id)?.pet && own?.place.id !== target.spot.place.id) throw new HouseholdError("Spawn in your own place or the inbox, not another sideworker’s or scout’s temporary place");
-    return { channel: target.spot.key, origin: target.spot.place.id, publicOrigin: this.channels.publicPlace(house, target.spot.place).id };
+    return { channel: target.spot.key, origin: target.spot.place.id, publicOrigin: this.channels.publicPlace(house, target.spot.place).id, ...(this.channels.isBuiltin(house, target.spot.key) ? { ownPlace: true as const } : {}) };
   }
 
   ownerCard<S>(house: string, pet: string, card: OwnerCard<S>, signal: AbortSignal, channelKey?: string, origin?: string): Promise<S | undefined> {
@@ -578,7 +627,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (tool.target) {
       if (!id) throw new HouseholdError("id of your own post is required");
       expectId("message", id);
-      const record = this.records.inJournal(house, pet, channel, id) ? this.records.recordById(house, channel, id) : undefined;
+      const record = this.records.inJournal(house, pet, channel, id, this.records.incarnations.historyFloor(house, pet)) ? this.records.recordById(house, channel, id) : undefined;
       if (!record || record.pet !== pet || record.sender.kind !== "pet" || record.sender.name !== pet || record.place !== spot.place.id)
         throw new HouseholdError("not your own post in this place");
       ref = record.ref as PostRef;
@@ -614,7 +663,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     let spot = this.channels.chosen(house, spots, channel);
     expectId("message", id);
-    const record = this.records.inJournal(house, pet, channel, id) ? this.records.recordById(house, channel, id) : undefined;
+    const record = this.records.inJournal(house, pet, channel, id, this.records.incarnations.historyFloor(house, pet)) ? this.records.recordById(house, channel, id) : undefined;
     if (record && parsePlaceKey(record.place)?.topic && parsePlaceKey(record.place)?.channel === spot.key) {
       spot = this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, {id:record.place,kind:"topic",title:""}).id);
     }
@@ -680,7 +729,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     let spot = this.channels.chosen(house, spots, channel);
     expectId("message", id);
-    const record = this.records.inJournal(house, pet, channel, id) ? this.records.recordById(house, channel, id) : undefined;
+    const record = this.records.inJournal(house, pet, channel, id, this.records.incarnations.historyFloor(house, pet)) ? this.records.recordById(house, channel, id) : undefined;
     if (!record) throw new HouseholdError(`${id} is not one of your messages in channel ${channel}: react to a message you got or sent (event.id in a header, or the id reply returned)`);
     if (parsePlaceKey(record.place)?.topic && !this.channels.canUseTopics(house, pet, spot.key)) throw new HouseholdError("Only the channel default bot can access topics");
     const open = spot.channel;
@@ -732,7 +781,13 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const configured = this.channels.house(house);
     if (!configured?.pets.some(({ name }) => name === pet)) return undefined;
     const channels = channelsOf(configured, pet).map((config) => this.channels.headerChannel(house, config));
-    return { channels, canReadTopics: (id) => { const key = this.records.channelKeyOf(house, id); return !!key && this.channels.canUseTopics(house, pet, key); }, trust: (ref) => this.channels.trust(house, ref) };
+    return {
+      channels,
+      floor: this.records.incarnations.historyFloor(house, pet),
+      canReadTopics: (id) => { const key = this.records.channelKeyOf(house, id); return !!key && this.channels.canUseTopics(house, pet, key); },
+      // As a message through that channel is trusted now: an owner every house has counts only through its built-in channel.
+      trust: (ref, channel) => this.channels.trust(house, ref, this.records.channelKeyOf(house, channel) ?? ""),
+    };
   }
 
   /** Where a person answers what waits in the pet's terminal: its session (`pets`), or /stop for a scout, which has none to open. */
@@ -1132,7 +1187,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       quoted: quoted && parsePlaceKey(quoted.place)?.channel === key ? quoted.pet : undefined,
       text: message.kind === "text" && !message.relayed ? message.text : undefined,
     };
-    const pet = routedPet(config, configured.pets, facts);
+    // A built-in channel's message (the web chat) goes to its place's own agent only: never routed by what it says.
+    const pet = this.channels.isBuiltin(house, key) ? thread : routedPet(config, configured.pets, facts);
     if (topic && (!pet || !this.channels.canUseTopics(house, pet.name, key))) {
       return message.kind === "text" && !message.interaction ? this.misdirected(house, key, channel, config, configured, message) : undefined;
     }
@@ -1142,7 +1198,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const place = topic ?? (thread ? petPlace(thread, placeId!) : inbox);
     const spot = { channel, place };
     // Secrets are consumed before security-rejection records, journals, dialogs or agent delivery.
-    const trust = message.kind === "text" && message.interaction ? "automation" : this.channels.trust(house, message.from.ref);
+    const trust = message.kind === "text" && message.interaction ? "automation" : this.channels.trust(house, message.from.ref, key);
     const incomingRef = message.ref;
     const rawEnvelope = message.kind === "text" ? { ...message, text: "" } : undefined;
     // Household's notices of the secret handling are for the pet as it is now, before any of it is awaited.
@@ -1151,7 +1207,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       house, pet: pet?.name, text: message.text, owner: trust === "owner", edited: message.edits !== undefined,
       relayed: !!message.relayed,
       sendRaw: async text => {
-        if (this.channels.trust(house, message.from.ref) !== "owner") throw new Error("Owner access changed");
+        if (this.channels.trust(house, message.from.ref, key) !== "owner") throw new Error("Owner access changed");
         const current = this.channels.house(house);
         const currentChannel = current?.channels.find(candidate => channelKey(candidate) === key);
         if (!pet || !currentChannel?.pets.includes(pet.name) || !current?.pets.some(item => item.name === pet.name)) throw new Error("Recipient changed");
@@ -1274,7 +1330,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    */
   private async misdirected(house: string, key: string, channel: Channel, config: ChannelConfig, configured: House, message: InboundMessage & { kind: "text" }): Promise<void> {
     if (!channel.answer || message.edits !== undefined || message.relayed) return;
-    if (audienceOf(knownChannelKinds(), config.kind) === "group" && this.channels.trust(house, message.from.ref) !== "owner") return;
+    if (audienceOf(knownChannelKinds(), config.kind) === "group" && this.channels.trust(house, message.from.ref, key) !== "owner") return;
     const name = `${house}/${key}/${message.from.ref}`;
     const last = this.misdirectedAt.get(name);
     if (last !== undefined && Date.now() - last < MISDIRECTED_EVERY_MS) return;
@@ -1427,7 +1483,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   private reacted(house: string, pet: string, reaction: Reaction, on: ChatRecord | undefined, envelope: Envelope, where: Pick<Message, "place" | "facts">): void {
     const { added, removed } = reaction;
     // On a message the pet cannot reach (another's, Household's own notice): nothing to tell it.
-    if (on && !this.records.inJournal(house, pet, envelope.channel.id, on.id)) {
+    if (on && !this.records.inJournal(house, pet, envelope.channel.id, on.id, this.records.incarnations.historyFloor(house, pet))) {
       return this.events.info(`workspace ${house}: a reaction on ${on.id} of ${envelope.channel.id} was dropped: not in ${pet}'s journal`);
     }
     const author = on && this.author(house, pet, on);

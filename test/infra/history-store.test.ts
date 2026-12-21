@@ -31,7 +31,7 @@ function setup() {
   };
   const db = openReadOnly(path);
   const ids = (filter: Partial<HistoryFilter> = {}) =>
-    searchHistory(db, { house: "work", pet: "sibling", channel: "c1", limit: 20, ...filter }).records.map(({ id }) => id);
+    searchHistory(db, { house: "work", pet: "sibling", channel: "c1", floor: 0, limit: 20, ...filter }).records.map(({ id }) => id);
   return { path, store, db, add, ids };
 }
 
@@ -89,7 +89,7 @@ test("filters: who wrote, since/until, before with more; an edit is found by its
   db.run("UPDATE chat_messages SET created = '2026-11-0' || seq || 'T12:00:00.000Z'");
   expect(ids({ since: "2026-11-02T00:00:00.000Z", until: "2026-11-04T00:00:00.000Z" })).toEqual([mine, fromAnn]);
   expect(ids({ since: "2026-11-04T12:00:00.000Z" })).toEqual([edited]);
-  const page = (before?: number) => searchHistory(db, { house: "work", pet: "sibling", channel: "c1", limit: 2, ...(before ? { before } : {}) });
+  const page = (before?: number) => searchHistory(db, { house: "work", pet: "sibling", channel: "c1", floor: 0, limit: 2, ...(before ? { before } : {}) });
   expect([page().records.map(({ id }) => id), page().more]).toEqual([[edited, mine], true]);
   expect([page(3).records.map(({ id }) => id), page(3).more]).toEqual([[fromAnn, first], false]);
   expect(page().records[0]).toMatchObject({ id: edited, text: "new text", when: "2026-11-04T12:00:00.000Z" });
@@ -179,7 +179,7 @@ test("a v8 database migrates: the person's text comes from the queue (its latest
   expect([1, 2, 3, 4, 5].map((seq) => store.recordById("work", "c1", `m${seq}`)?.text)).toEqual(["buy two elephants", undefined, "forwarded", "already has text", undefined]);
   expect([store.recordById("work", "c1", "m3")?.relayed, store.recordById("work", "c1", "m1")?.relayed]).toEqual([true, undefined]);
   const db = new Database(path);
-  const search = (words: string[]) => searchHistory(db, { house: "work", pet: "sibling", channel: "c1", words, limit: 20 }).records.map(({ id }) => id);
+  const search = (words: string[]) => searchHistory(db, { house: "work", pet: "sibling", channel: "c1", floor: 0, words, limit: 20 }).records.map(({ id }) => id);
   expect([search(["elephant"]), search(["forw"]), search(["text"]), search(["household"])]).toEqual([["m1"], ["m3"], ["m4"], []]);
   // New records and edits keep the index up to date.
   store.remember("work", { refs: [ref("t.7")], place: SIBLING, pet: "sibling", journals: ["sibling"], sender: { kind: "pet", name: "sibling" }, text: "giraffe", excerpt: "giraffe" });
@@ -221,7 +221,7 @@ test("a v9 database (the live one) migrates: records keep their ids and texts, g
   expect(store.recordById("home", "c1", "m1")).toMatchObject({ text: "elephant in another house" });
   const db = openReadOnly(path);
   expect(db.query("SELECT name, pk FROM pragma_table_info('chat_messages') WHERE pk > 0").all()).toEqual([{ name: "id", pk: 1 }]);
-  const search = (house: string, words: string[]) => searchHistory(db, { house, pet: "sibling", channel: "c1", words, limit: 20 }).records.map(({ id }) => id);
+  const search = (house: string, words: string[]) => searchHistory(db, { house, pet: "sibling", channel: "c1", floor: 0, words, limit: 20 }).records.map(({ id }) => id);
   expect([search("work", ["elephant"]), search("home", ["elephant"]), search("work", ["giraffe"])]).toEqual([["m4", "m1"], ["m1"], ["m2"]]);
   store.remember("work", { refs: [ref("work.5")], place: SIBLING, pet: "sibling", journals: ["sibling"], sender: oleg, text: "elephant again", excerpt: "elephant again" });
   store.revise("work", "work.2", "work.2.1", "buy an elephant, not a giraffe", "x", {});
@@ -275,7 +275,7 @@ test("a v10 database migrates: a person's records get their header's channel fro
     undefined,
     undefined, // no facts at all
   ]);
-  const [found] = searchHistory(openReadOnly(path), { house: "work", pet: "sibling", channel: "c1", words: ["text", "2"], limit: 1 }).records;
+  const [found] = searchHistory(openReadOnly(path), { house: "work", pet: "sibling", channel: "c1", floor: 0, words: ["text", "2"], limit: 1 }).records;
   const item = historyItem(found!, { id: "c1", kind: "telegram-private", name: "DM", audience: "private" }, { id: "p1", name: "Oleg", trust: "owner" });
   expect(renderHistory({ messages: [{ ...item, when: "…" }], more: false })).toBe(
     '{"messages":[{"id":"m2","when":"…","channel":{"id":"c1","kind":"telegram-private","name":"DM","audience":"private","meta":{"forward":{"name":"Julia","date":1730000000}}},' +

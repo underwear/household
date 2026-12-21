@@ -37,7 +37,7 @@ import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
 import { agentHosts, agentOf, DEFAULT_AGENT, type Agents } from "./agents";
-import { checkFields, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
+import { builtinRefusal, checkFields, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
 import { keyViews, secretViews } from "./keys";
 import { channelScope, describeCredential, type CredentialTimes, type GeneratedTokens } from "./credentials";
 import { failureAnswer } from "../infra/failures";
@@ -321,7 +321,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    */
   const ownFields = (kind: string, own: Record<string, string>, added?: { chat: string }): void => {
     const spec = deps.channelKinds.get(kind);
-    if (!spec) throw new HouseholdError(`unknown channel kind '${kind}' (known: ${[...deps.channelKinds.keys()].join(", ")})`);
+    if (!spec) throw new HouseholdError(`unknown channel kind '${kind}' (known: ${[...deps.channelKinds.values()].filter((each) => !each.builtin).map((each) => each.kind).join(", ")})`);
+    if (spec.builtin) throw new HouseholdError(builtinRefusal(spec.label));
     for (const key of Object.keys(own)) {
       if (!spec.fields.some((field) => field.key === key)) throw new HouseholdError(`a ${spec.label} channel has no field '${key}' (its fields: ${spec.fields.map((field) => field.key).join(", ")})`);
     }

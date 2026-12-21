@@ -231,11 +231,11 @@ test("a database from before W1 (schema 22) goes out and back in as it is, chat 
   const store = new SqliteStore(paths.database); // opened: migrated to this Household's schema
   expect(["m1", "m2", "m3", "m4"].map((id) => store.recordById("work", "c1", id))).toEqual(before);
   expect(["t.1.7.1", "t.1.9", "house-inbox:mail:1"].map((each) => store.recordByRef("work", each)?.id)).toEqual(["m1", "m2", "m4"]);
-  expect(["m1", "m2", "m3", "m4"].map((id) => store.inJournal("work", "sibling", "c1", id))).toEqual([true, true, false, true]);
+  expect(["m1", "m2", "m3", "m4"].map((id) => store.inJournal("work", "sibling", "c1", id, 0))).toEqual([true, true, false, true]);
   expect(store.unfinished("work", "sibling")).toMatchObject([{ text: "still queued" }]);
   store.setLook("work", "t.1.9", { outcome: "Tall", choices: [] });
   store.close();
-  expect(searchHistory(new Database(paths.database), { house: "work", pet: "sibling", channel: "c1", words: ["giraffe"], limit: 10 }).records.map(({ id }) => id)).toEqual(["m1"]);
+  expect(searchHistory(new Database(paths.database), { house: "work", pet: "sibling", channel: "c1", floor: 0, words: ["giraffe"], limit: 10 }).records.map(({ id }) => id)).toEqual(["m1"]);
   // Upgraded, with a look: the next archive keeps it.
   const again = join(tempDir(), "again.tar.gz");
   await exportHousehold({ ...deps, log: () => {} }, again);
