@@ -368,6 +368,9 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["POST", "/api/houses/work/pets", { name: "chair", key: "nope" }, 400, "bot work/chair: unknown key 'nope' (one of: claude)"],
     ["POST", "/api/houses/work/pets", { name: "chair" }, 400, "bot work/chair: no key: name the key it runs on (key:; one of: claude)"], // always named
     ["POST", "/api/houses/work/channels", { kind: "telegram-private", token: BOT, chat: "abc" }, 400, "must be a Telegram chat id"],
+    ["POST", "/api/houses/work/channels", { kind: "web", chat: "admin" }, 400, "Web chat is built in: every workspace has it, and it is not added or changed as a channel"],
+    ["POST", "/api/houses/work/channels", { kind: "whatsapp", chat: "1" }, 400, "unknown channel kind 'whatsapp' (known: telegram-dm, telegram-group, telegram-plain-group, slack-private, telegram-private, http-endpoint)"],
+    ["POST", "/api/houses/work/owners", { platform: "web", id: "admin" }, 400, "Web chat's owner is built in"],
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: " " }, 400, "is not a person's id"],
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "@oleg" }, 400, "'@oleg' is not a Telegram user id (A number; @userinfobot tells yours.)"], // the platform's check
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "9007199254740992" }, 400, "is not a Telegram user id"], // past 2^53 - 1

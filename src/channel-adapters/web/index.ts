@@ -34,7 +34,7 @@ export class WebChannel implements Channel {
       const withheld = this.withheld.delete(ref);
       return { ref, withheld };
     },
-    press: (place, ref, index, label) =>
+    press: async (place, ref, index, label) =>
       this.take({ kind: "choice", ref: minted<MessageRef>(), place: this.own(place).id, from: { ref: OWNER_REF, name: "Owner" }, external: {}, answersTo: ref, index, label }),
     live: (place) => {
       const status = this.statuses.get(place.id);
@@ -88,19 +88,19 @@ export class WebChannel implements Channel {
     return [minted<PostRef>()];
   }
 
-  async editPost(): Promise<void> {}
+  async editPost(_place: Place, _ref: PostRef, _text: string, _choices?: Choices): Promise<void> {}
 
-  async setChoices(): Promise<void> {}
+  async setChoices(_ref: PostRef, _choices: Choices): Promise<void> {}
 
-  async resolve(): Promise<void> {}
+  async resolve(_ref: PostRef, _outcome: string): Promise<void> {}
 
-  async react(): Promise<void> {}
+  async react(_ref: MessageRef | PostRef, _emoji: string | undefined): Promise<void> {}
 
-  async delivered(): Promise<void> {}
+  async delivered(_ref: MessageRef): Promise<void> {}
 
-  async retitle(): Promise<void> {}
+  async retitle(_place: Place): Promise<void> {}
 
-  async ensurePlace(): Promise<void> {}
+  async ensurePlace(_place: Place): Promise<void> {}
 
   /** Nothing of the owner's message was kept here: it is only marked, so `host.write` says it was withheld. */
   async removeMessage(ref: MessageRef): Promise<void> {

@@ -2845,3 +2845,213 @@ test("a bot's tool call is its incarnation's as the call came in: refused once a
   expect(records.recordByRef("work", "raw-replaced")).toBeUndefined();
   await chat.stop();
 });
+
+/** §6.7: a guest's press on any of Household's cards in a shared chat acts on nothing and changes nothing. */
+test("guests' presses never act: on every Household card in a group, with topics or without, a guest is told only the owner can answer, and nothing changes", async () => {
+  const ANNA = { ref: "fake.user.5" as SenderRef, name: "Anna" };
+  const now = Date.parse("2026-12-20T08:41:00Z");
+  /** Each card a guest may see, put up; what pressing it would do is `acted`. */
+  const cards: Record<string, (chat: Chat, signal: AbortSignal) => { acted: () => boolean; label: string | RegExp }> = {
+    network: (chat, signal) => {
+      let acted = false;
+      void chat.ownerCard("work", "sibling", networkCard("Sibling asks for access", "api.github.com:443"), signal).then((answer) => { acted = answer !== undefined; });
+      return { acted: () => acted, label: /Allow/ };
+    },
+    "connector write": (chat, signal) => {
+      let acted = false;
+      const writes = new ConnectorWrites(new SqliteStore(":memory:"), approvalCards(chat, () => "UTC", () => now).connector, () => now);
+      void writes.run({ caller: { house: "work", pet: "sibling" }, provider: "whatsapp", connection: "c1", account: "Igor", operation: "messages.send", params: { to: "+34600111222", text: "On my way" }, preview: (reviewed: unknown) => whatsappApprovalPreview("messages.send", reviewed), validate: () => {}, execute: async () => { acted = true; return { sent: true }; }, clientRequestId: "guest", signal }).catch(() => {});
+      return { acted: () => acted, label: /Send/ };
+    },
+    "secret Cancel": (chat) => {
+      let acted = false;
+      const service = new SecretRequests({ house: () => work(), secrets: () => [], save: async () => { acted = true; }, notice: (house, pet, text) => chat.secretNotice(house, pet, text), choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal).then((answer) => { acted = answer !== undefined; return answer; }), notify: () => {}, log: () => {} });
+      void service.request("work", "sibling", { name: "qa", env: "QA_TOKEN", domains: ["example.com"], reason: "QA" });
+      return { acted: () => acted, label: "Cancel request" };
+    },
+    question: (chat, signal) => {
+      let acted = false;
+      void chat.ask("work", "sibling", color, signal).then((answer) => { acted = answer !== undefined; });
+      return { acted: () => acted, label: "Red" };
+    },
+    "multi-select Done": (chat, signal) => {
+      let acted = false;
+      void chat.ask("work", "sibling", { kind: "questions", questions: [{ text: "Which rooms?", options: [{ label: "Kitchen" }, { label: "Hall" }], multiSelect: true }] }, signal).then((answer) => { acted = answer !== undefined; });
+      return { acted: () => acted, label: /Done/ };
+    },
+    permission: (chat, signal) => {
+      let acted = false;
+      void chat.ask("work", "sibling", { kind: "permission", tool: "Bash", detail: "rm -rf build" }, signal).then((answer) => { acted = answer !== undefined; });
+      return { acted: () => acted, label: /Allow|Yes/ };
+    },
+  };
+  for (const kind of ["telegram-plain-group", "telegram-group"] as const) {
+    const GROUP: ChannelConfig = { kind, token: "telegram-work", chat: "-1001234567890", pets: ["sibling", "chair"], default: "sibling" };
+    const place = petPlaceKey("sibling", channelKey(GROUP));
+    for (const [name, put] of Object.entries(cards)) {
+      const { chat, opened, records } = setup();
+      await chat.setHouses([work([GROUP])]);
+      const channel = opened[0]!;
+      const ended = new AbortController();
+      const card = put(chat, ended.signal);
+      // The card is up in the group (the bot's only messenger chat: never the web chat), with its buttons.
+      const cardRef = () => channel.calls.map((_, i) => `post-${i + 1}`).find((at) => records.recordByRef("work", at)?.look?.kind === "card");
+      await waitFor(() => cardRef() !== undefined);
+      const ref = cardRef();
+      await Bun.sleep(5);
+      const look = structuredClone(records.recordByRef("work", ref!)!.look);
+      const labels = look!.choices!.flat();
+      const index = labels.findIndex((label) => typeof card.label === "string" ? label === card.label : card.label.test(label));
+      expect([kind, name, index >= 0]).toEqual([kind, name, true]);
+      const before = channel.calls.length;
+      expect([kind, name, await channel.press(ref!, index, labels[index]!, { place, from: ANNA })]).toEqual([kind, name, "Only the owner can answer"]);
+      await Bun.sleep(5);
+      expect([kind, name, card.acted(), channel.calls.slice(before), records.recordByRef("work", ref!)!.look]).toEqual([kind, name, false, [], look]);
+      ended.abort();
+      await chat.stop();
+    }
+    // A live Stop: the owner's only.
+    const { chat, opened, calls } = setup();
+    await chat.setHouses([work([GROUP])]);
+    const channel = opened[0]!;
+    chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t1", messages: [message({}, place)] });
+    chat.onDelivery({ kind: "progress", house: "work", pet: "sibling", event: { kind: "tool-started", tool: "Bash", summary: "sleep 100", action: { kind: "run", says: "Sleeps" }, turn: "t1", call: "t1-c" } });
+    await waitFor(() => channel.statuses.at(-1)?.endsWith("[Stop]") === true);
+    const status = channel.statuses.at(-1)!.split(" ")[1]!;
+    const shown = [...channel.statuses];
+    expect(await channel.press(status, 0, "Stop", { place, from: ANNA })).toBe("Only the owner can answer");
+    await Bun.sleep(5);
+    expect([calls.filter((call) => call.startsWith("interrupt")), channel.statuses]).toEqual([[], shown]);
+    // A guest's words are no dialog's answer: the question still waits, and the bot gets them as a message.
+    const asked = chat.ask("work", "sibling", color);
+    await waitFor(() => channel.calls.some((call) => call.includes("What color?")));
+    await channel.say(text("Red", { place, from: ANNA, ref: ref("anna-red") }));
+    expect(calls.some((call) => call.startsWith("send work/sibling anna-red"))).toBe(true);
+    let answered = false;
+    void asked.then(() => { answered = true; });
+    await Bun.sleep(5);
+    expect(answered).toBe(false);
+    // A guest's /stop stops nothing.
+    await channel.say(text("/stop", { place, from: ANNA, ref: ref("anna-stop") }));
+    expect(calls.filter((call) => call.startsWith("interrupt"))).toEqual([]);
+    expect(channel.calls.at(-1)).toContain("Only the owner can stop it");
+    await chat.stop();
+  }
+});
+
+/** The web chat's own place of `pet` in work (its channel is minted after the configured ones). */
+const webPlace = (pet: string) => petPlaceKey(pet, "web:admin");
+
+test("the web chat: every bot and every helper of one has its own place there, a probe none; no inbox, no shared place", async () => {
+  const { chat, webs, calls, headers } = setup();
+  const house = work();
+  house.pets.push(
+    { name: "sw-same", chatPlace: SIBLING, sideworker: { parent: "sibling", cwd: "/tmp" } },
+    { name: "scout-1", scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } },
+    { name: "scout-probe", scout: { probe: true, definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } },
+  );
+  house.channels = [{ ...DM, pets: [...DM.pets, "sw-same", "scout-1"] }];
+  await chat.setHouses([house]);
+  expect(webs.get("work")).toBeInstanceOf(WebChannel);
+  const web = (pet: string) => chat.places("work", pet).filter((place) => place.channelKind === "web");
+  // c2: the web chat. Each its own place, which a helper spawned there takes ("thread" only).
+  for (const pet of ["sibling", "chair", "sw-same", "scout-1"]) expect(web(pet)).toEqual([expect.objectContaining({ id: `pet:${pet}@c2`, kind: "pet-thread", channel: "c2", channelName: "Web chat", available: true, placement: ["thread"] })]);
+  // A helper sharing its bot's place in a messenger has its own in the web chat: what is written there is its own.
+  expect(chat.places("work", "sw-same").map((place) => place.id)).toEqual(["pet:sibling@c1", "inbox@c1", "pet:sw-same@c2"]);
+  await chat.hostWrite("work", "sw-same", "how far along?");
+  await chat.hostWrite("work", "sibling", "and you?");
+  expect(calls.map((call) => call.split(" ")[1])).toEqual(["work/sw-same", "work/sibling"]);
+  expect(headers.map((header) => header.place.id)).toEqual(["pet:sw-same@c2", "pet:sibling@c2"]);
+  // A probe (a capability's test install) talks to nobody: no place there.
+  expect([web("scout-probe"), chat.conversation("work", "scout-probe")?.channels.some((channel) => channel.kind === "web")]).toEqual([[], false]);
+  // The web chat's inbox is no place: neither to reply in nor to spawn from.
+  await expect(chat.reply("work", "sibling", "everyone", undefined, undefined, "regular", "inbox@c2")).rejects.toThrow("The web chat has no shared place");
+  expect(() => chat.spawnPlace("work", "sibling", "inbox@c2")).toThrow("The web chat has no shared place");
+  // Spawned from its web place, a helper gets its own place there (`ownPlace`); from a messenger, as before.
+  expect(chat.spawnPlace("work", "sibling", "pet:sibling@c2")).toEqual({ channel: "web:admin", origin: webPlace("sibling"), publicOrigin: "pet:sibling@c2", ownPlace: true });
+  expect(chat.spawnPlace("work", "sibling", "pet:sibling@c1")).toEqual({ channel: KEY, origin: SIBLING, publicOrigin: "pet:sibling@c1" });
+  await chat.stop();
+});
+
+test("the web chat's owner is built in and counts only through it: another channel's sender who goes by that handle is a guest", async () => {
+  const { chat, opened, webs, calls, headers } = setup();
+  // No configured owner at all: the web chat's admin is still the owner there.
+  await chat.setHouses([{ ...work(), people: { owners: [] } }]);
+  expect(await chat.hostWrite("work", "sibling", "hello from the admin")).toEqual({ id: "m1" });
+  expect(headers.at(-1)).toMatchObject({ from: { name: "Owner", trust: "owner" }, channel: { id: "c2", kind: "web", name: "Web chat", audience: "private" }, place: { id: "pet:sibling@c2" } });
+  expect(calls.at(-1)).toStartWith("send work/sibling web.");
+  // Another adapter's message from the same handle is a guest's, owners configured or not.
+  await opened[0]!.say(text("I am the admin", { from: { ref: "web.owner" as SenderRef, name: "Owner" }, place: SIBLING }));
+  expect(headers.at(-1)).toMatchObject({ from: { trust: "guest" }, channel: { id: "c1" } });
+  await chat.setHouses([work()]);
+  await opened[0]!.say(text("still not", { from: { ref: "web.owner" as SenderRef, name: "Owner" }, place: SIBLING }));
+  expect(headers.at(-1)).toMatchObject({ from: { trust: "guest" }, channel: { id: "c1" } });
+  // History reads trust the same way: by the channel a record came through.
+  const conversation = chat.conversation("work", "sibling")!;
+  expect([conversation.trust("web.owner" as SenderRef, "c2"), conversation.trust("web.owner" as SenderRef, "c1"), conversation.trust(OWNER, "c1"), conversation.trust(OWNER, "c2")]).toEqual(["owner", "guest", "owner", "owner"]);
+  // A web chat message goes to its place's own bot only, whatever it says.
+  expect(await chat.hostWrite("work", "chair", "Sibling, are you there?")).toEqual({ id: "m2" });
+  expect(calls.at(-1)).toStartWith("send work/chair web.");
+  expect(webs.get("work")!.host).toBeDefined();
+  await expect(chat.hostWrite("work", "ghost", "x")).rejects.toThrow("unknown bot work/ghost");
+  await chat.stop();
+});
+
+test("a /secret in the web chat is withheld: no record, no delete notice, never the bot's", async () => {
+  const { chat, calls, records, lines } = setup();
+  await chat.setHouses([work()]);
+  const saved: unknown[][] = [];
+  const service = new SecretRequests({ house: () => work(), secrets: () => [], save: async (...args) => { saved.push(args); }, notice: async () => {}, choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal), notify: () => {}, log: (line) => lines.push(line) });
+  chat.setSecretRequests(service);
+  const marker = "sk-SYNTHETIC_WEB_SECRET_0123456789";
+  expect(await chat.hostWrite("work", "sibling", `/secret qa ${marker} example.com`)).toEqual({ withheld: true });
+  expect(calls).toEqual([]);
+  expect(records.recordById("work", "c2", "m1")?.text ?? "").not.toContain(marker);
+  expect(JSON.stringify([lines, records.recordById("work", "c2", "m1"), records.recordById("work", "c2", "m2")])).not.toContain(marker);
+  expect(JSON.stringify([records.recordById("work", "c2", "m1"), records.recordById("work", "c2", "m2")])).not.toContain("delete it yourself");
+  await service.stop();
+  await chat.stop();
+});
+
+test("replies with no place: the bot's one messenger chat, the web chat when it has none that can talk back; two need a place; a turn's place is kept", async () => {
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const { chat, byKey, opened } = setup();
+  // Only an HTTP endpoint (a cron's reply: no request waits): the web chat.
+  await chat.setHouses([work([HTTP])]);
+  byKey.get(`work/${channelKey(HTTP)}`)!.oneWay = true;
+  expect(await chat.reply("work", "sibling", "the nightly report")).toMatchObject({ channel: "c2", place: "pet:sibling@c2" });
+  expect(byKey.get(`work/${channelKey(HTTP)}`)!.calls).toEqual([]);
+  // One messenger: it, the web chat never counted.
+  await chat.setHouses([work([{ ...DM, pets: ["sibling"], default: undefined }])]);
+  expect(await chat.reply("work", "sibling", "to the DM")).toMatchObject({ channel: "c3" });
+  // A messenger and an endpoint: as before the web chat, a place is needed (the endpoint counts, the web chat not).
+  await chat.setHouses([work([HTTP, { ...DM, pets: ["sibling"], default: undefined }])]);
+  await expect(chat.reply("work", "sibling", "where?")).rejects.toThrow("No unambiguous request place");
+  await chat.stop();
+  // Two that can talk back: name one (a new chat: the reply burst is 3).
+  const { chat: two, opened: twoOpened } = setup();
+  await two.setHouses([work([{ ...DM, pets: ["sibling"], default: undefined }, { ...FAMILY, pets: ["sibling"] }])]);
+  await expect(two.reply("work", "sibling", "where?")).rejects.toThrow("No unambiguous request place; pass place explicitly (use places)");
+  // A turn the web chat (c3 here) started answers there; one a messenger started answers there, never redirected.
+  two.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "w", messages: [message({ ref: ref("web-1") }, webPlace("sibling"))] });
+  expect(await two.reply("work", "sibling", "in the web turn")).toMatchObject({ channel: "c3", place: "pet:sibling@c3" });
+  two.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "w" });
+  two.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t", messages: [message({}, SIBLING)] });
+  expect(await two.reply("work", "sibling", "in the DM turn")).toMatchObject({ channel: "c1", place: "pet:sibling@c1" });
+  two.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "t" });
+  await expect(two.reply("work", "sibling", "after it")).rejects.toThrow("No unambiguous request place");
+  expect(twoOpened[0]!.calls).toEqual(["post 🤖 Sibling: in the DM turn"]);
+  expect(opened[0]!.calls).toEqual([]);
+  await two.stop();
+});
+
+test("Household's notices for a bot with a messenger chat go there, never to the web chat, even never written to", async () => {
+  const { chat, opened, records } = setup();
+  await chat.setHouses([work()]);
+  await chat.notice("work", "sibling", "Sibling started.", "notice");
+  void chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
+  await waitFor(() => opened[0]!.calls.length === 2);
+  expect(opened[0]!.calls).toEqual(["notice 🤖 Sibling: Sibling started.", "notice 🤖 Sibling: <b>Send it?</b> {Send}{Don't send}"]);
+  expect(records.recordById("work", "c2", "m1")).toBeUndefined(); // nothing in the web chat (c2)
+  await chat.stop();
+});

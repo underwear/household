@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { hostProblems, knownChannelKinds, knownPlatforms, ownerProblems } from "../../src/app/kinds";
+import { checkFields } from "../../src/app/channel-fields";
+import { withBuiltinChannels } from "../../src/app/channels";
+import { hostProblems, implicitOwners, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems } from "../../src/app/kinds";
 import { isTelegramId } from "../../src/channel-adapters/telegram";
 import { audienceOf, platformOf, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
@@ -44,4 +46,28 @@ test("pets given more than the host has: a line per pet and resource, the defaul
     "bot work/big: 8 GiB of RAM, more than this host's 4 GiB",
   ]);
   expect(hostProblems({ cpus: 1, memoryMiB: 1024 }, [{ ...house([]), pets: [{ name: "cat" }] }])).toEqual(["bot work/cat: 2 vCPU, more than this host's 1"]); // the default too
+});
+
+test("the web chat's owner is built in: every workspace has it, and a config that lists one is refused", () => {
+  expect(implicitOwners()).toEqual([{ platform: "web", id: "admin" }]);
+  const builtIn = "Web chat's owner is built in: whoever signs in to Household is it, and no config lists one";
+  expect(ownerProblem(knownPlatforms(), { platform: "web", id: "admin" })).toBe(builtIn);
+  expect(ownerProblems(knownPlatforms(), [house([{ platform: "web", id: "admin" }])])).toEqual([`houses.work.people.owners.web: ${builtIn}`]);
+  // An unknown platform's message lists the ones a config may name.
+  expect(ownerProblem(knownPlatforms(), { platform: "whatsapp" as never, id: "1" })).toBe("unknown platform 'whatsapp' (known: telegram, slack, http)");
+});
+
+test("a built-in kind is never a channel an owner adds or changes: its fields are refused", async () => {
+  const household = { houses: [house([])] } as never;
+  await expect(checkFields(knownChannelKinds(), new Map(), "web", {}, { household, house: "work" })).rejects.toThrow("Web chat is built in: every workspace has it, and it is not added or changed as a channel");
+});
+
+test("the built-in channels: every bot, and every helper of one but a probe, placed; one a config lists anyway is dropped", () => {
+  const scout = { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist" as const, allow: [] } };
+  const configured: House = {
+    ...house([], [dm, { kind: "web", token: "", chat: "admin", pets: ["sibling"] }, { kind: "web", token: "", chat: "other", pets: [] }]),
+    pets: [{ name: "sibling" }, { name: "chair" }, { name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } }, { name: "scout-1", scout }, { name: "scout-probe", scout: { ...scout, probe: true } }, { name: "orphan", sideworker: { parent: "gone", cwd: "/tmp" } }],
+  };
+  expect(withBuiltinChannels(configured).channels).toEqual([dm, { kind: "web", token: "", chat: "admin", pets: ["sibling", "chair", "sw-1", "scout-1"] }]);
+  expect(withBuiltinChannels(house([], [])).channels).toEqual([{ kind: "web", token: "", chat: "admin", pets: [] }]);
 });

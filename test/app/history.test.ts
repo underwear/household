@@ -261,3 +261,45 @@ test("a deleted bot's search allowance is not inherited: a bot made again under 
   history.forgetBot("work", "sibling");
   expect((await tool({ channel: DM })).isError).toBeUndefined();
 });
+
+test("an agent's history starts where its incarnation does: a backfilled bot has all of it, a replaced bot and a reused sideworker name none of their predecessors', a name with only retired lives nothing", async () => {
+  const { chat, work, find, records } = await setup();
+  const { incarnations } = records;
+  const ids = async (pet: string) => (await find({ channel: DM }, pet)).messages.map((message: { id: string }) => message.id);
+  const replace = (name: string, role: "bot" | "sideworker", parent?: string) => {
+    incarnations.retire(incarnations.current("work", name)!.id);
+    return incarnations.ensure("work", name, role, parent)!;
+  };
+  // Backfilled (state migration 13): all of its history its own, from before incarnations too.
+  await work.say(text("before incarnations", { place: SIBLING }));
+  incarnations.ensure("work", "sibling", "bot", undefined, "all");
+  await work.say(text("after the backfill", { place: SIBLING }));
+  expect(await ids("sibling")).toEqual(["m2", "m1"]);
+  // Replaced: the new bot under the name starts after every record there was; history, react and edits alike.
+  replace("sibling", "bot");
+  expect(await ids("sibling")).toEqual([]);
+  await expect(chat.react("work", "sibling", DM, "m1", "👍")).rejects.toThrow("m1 is not one of your messages in channel c1");
+  await work.say(text("to the new one", { place: SIBLING }));
+  expect(await ids("sibling")).toEqual(["m3"]);
+  expect(await chat.react("work", "sibling", DM, "m3", "👍")).toEqual({ id: "m3", reaction: "👍" });
+  // A sideworker's name used again: the second worker never reads the first one's conversation.
+  const withWorker = house("work");
+  withWorker.pets.push({ name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } });
+  withWorker.channels = [{ ...dm("work"), pets: [...dm("work").pets, "sw-1"] }];
+  await chat.setHouses([withWorker, house("home")]);
+  const worker = petPlaceKey("sw-1", channelKey(dm("work")));
+  incarnations.ensure("work", "sw-1", "sideworker", incarnations.current("work", "sibling")!.id);
+  await work.say(text("first worker's task", { place: worker }));
+  expect(await ids("sw-1")).toEqual(["m4"]);
+  replace("sw-1", "sideworker", incarnations.current("work", "sibling")!.id);
+  expect(await ids("sw-1")).toEqual([]);
+  await work.say(text("second worker's task", { place: worker }));
+  expect(await ids("sw-1")).toEqual(["m5"]);
+  // Every life of the name retired (a deletion under way): nothing at all, fail closed.
+  incarnations.retire(incarnations.current("work", "sibling")!.id);
+  expect(incarnations.historyFloor("work", "sibling")).toBeUndefined();
+  expect(await ids("sibling")).toEqual([]);
+  await expect(chat.react("work", "sibling", DM, "m3", "👍")).rejects.toThrow("m3 is not one of your messages in channel c1");
+  // A name that never had one (a scout run): all of its own.
+  expect(incarnations.historyFloor("work", "scout-1")).toBe(0);
+});
