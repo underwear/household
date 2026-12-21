@@ -72,13 +72,13 @@ test("the workspace's agents and one agent's channels: every bot and helper in t
   const f = await setup();
   await f.reload(work([{ name: "sibling", title: "Sibling" }, { name: "chair" }, { name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } }]));
   f.records.incarnations.ensure("work", "sibling", "bot");
-  f.ended.push({ name: "scout-old", title: "Researcher #2", parent: "sibling" });
+  f.ended.push({ name: "scout-old", title: "Researcher #2", emoji: "🔭", parent: "sibling" });
   const agents = (await f.call("GET", "/chat")).body as ChatAgentsView;
   expect(agents.agents).toEqual([
-    { name: "sibling", title: "Sibling", role: "bot", incarnation: f.records.incarnations.current("work", "sibling")!.id },
-    { name: "chair", title: "Chair", role: "bot", incarnation: null },
-    { name: "sw-1", title: "Sw-1", role: "sideworker", parent: "sibling", incarnation: null },
-    { name: "scout-old", title: "Researcher #2", role: "scout", parent: "sibling", incarnation: null, ended: true },
+    { name: "sibling", title: "Sibling", emoji: "🤖", role: "bot", incarnation: f.records.incarnations.current("work", "sibling")!.id },
+    { name: "chair", title: "Chair", emoji: "🤖", role: "bot", incarnation: null },
+    { name: "sw-1", title: "Sw-1", emoji: "🤖", role: "sideworker", parent: "sibling", incarnation: null },
+    { name: "scout-old", title: "Researcher #2", emoji: "🔭", role: "scout", parent: "sibling", incarnation: null, ended: true },
   ]);
   expect((await f.call("GET", "/pets/sibling/chat")).body).toEqual({
     name: "sibling", title: "Sibling", incarnation: f.records.incarnations.current("work", "sibling")!.id,
@@ -233,7 +233,7 @@ test("an ended scout run's chat is readable, never writable", async () => {
   await f.reload(work([{ name: "sibling", title: "Sibling" }, { name: "chair" }, { name: "scout-1", scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } }]));
   await f.chat.reply("work", "scout-1", "my report", undefined, undefined, "regular", "pet:scout-1@c2");
   await f.reload(work());
-  f.ended.push({ name: "scout-1", title: "Researcher", parent: "sibling" });
+  f.ended.push({ name: "scout-1", title: "Researcher", emoji: "🔭", parent: "sibling" });
   expect((await f.page("scout-1")).entries.map((entry) => entry.body)).toEqual([{ markup: "markdown", text: "my report" }]);
   expect((await f.call("POST", "/pets/scout-1/chat/messages", { text: "more", incarnation: null })).status).toBe(403);
   expect((await f.call("POST", "/pets/scout-1/chat/press", { status: "x" })).status).toBe(403);
@@ -290,7 +290,7 @@ test("an ended scout run is read-only even while still placed; titles are masked
   const f = await setup();
   const scout = { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist" as const, allow: [] } };
   await f.reload(work([{ name: "sibling", title: `Sibling ${SECRET}` }, { name: "chair" }, { name: "scout-1", title: "Researcher", scout }]));
-  f.ended.push({ name: "scout-1", title: `Researcher ${SECRET}`, parent: "sibling" });
+  f.ended.push({ name: "scout-1", title: `Researcher ${SECRET}`, emoji: "🔭", parent: "sibling" });
   const agents = (await f.call("GET", "/chat")).body as ChatAgentsView;
   expect(agents.agents.map((agent) => [agent.name, agent.title, agent.ended ?? false])).toEqual([
     ["sibling", `Sibling ${CHAT_MARKER}`, false], ["chair", "Chair", false], ["scout-1", `Researcher ${CHAT_MARKER}`, true],
@@ -316,9 +316,9 @@ test("a write's outcome is said as it is: replaced when another bot has the name
 test("a bot under the name of a scout run that ended is that name's now: listed, readable and writable as itself", async () => {
   const f = await setup();
   await f.reload(work([{ name: "sibling", title: "Sibling" }, { name: "chair" }, { name: "scout-1", title: "New bot" }]));
-  f.ended.push({ name: "scout-1", title: "Researcher", parent: "sibling" });
+  f.ended.push({ name: "scout-1", title: "Researcher", emoji: "🔭", parent: "sibling" });
   const agents = ((await f.call("GET", "/chat")).body as ChatAgentsView).agents;
-  expect(agents.filter((agent) => agent.name === "scout-1")).toEqual([{ name: "scout-1", title: "New bot", role: "bot", incarnation: null }]);
+  expect(agents.filter((agent) => agent.name === "scout-1")).toEqual([{ name: "scout-1", title: "New bot", emoji: "🤖", role: "bot", incarnation: null }]);
   expect((await f.call("GET", "/pets/scout-1/chat")).body).toMatchObject({ title: "New bot", channels: [{ writable: true }] });
   expect(await f.write("hello", "scout-1")).toEqual({ status: 200, body: { id: "m1" } });
   await f.chat.stop();

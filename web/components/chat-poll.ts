@@ -146,3 +146,30 @@ export class ChatPoller<Page = ChatPageView> {
     this.timer = this.clock.setTimeout(() => { this.timer = undefined; this.tick(); }, wait);
   }
 }
+
+/** The page's own timers and time, for the polls. */
+export const PAGE_CLOCK: PollClock = { setTimeout: (run, ms) => window.setTimeout(run, ms), clearTimeout: (handle) => window.clearTimeout(handle as number), now: () => Date.now() };
+
+/** How often the Chat page reads its list of agents again (a scout run started or ended meanwhile). */
+export const AGENTS_EVERY_MS = 12_000;
+
+/**
+ * Keeps a list current: `read` now, then every `everyMs` while the tab is visible (a hidden tab waits); `again` reads
+ * at once (after a send or a press, which may start or end a run). One read at a time; `stop` ends it.
+ */
+export function followAgents(read: () => Promise<void>, clock: PollClock, visible: () => boolean, everyMs = AGENTS_EVERY_MS): { again(): void; stop(): void } {
+  let timer: unknown, reading = false, queued = false, stopped = false;
+  const schedule = () => { if (!stopped) timer = clock.setTimeout(() => { timer = undefined; if (visible()) run(); else schedule(); }, everyMs); };
+  const run = () => {
+    if (stopped) return;
+    if (reading) { queued = true; return; }
+    if (timer !== undefined) { clock.clearTimeout(timer); timer = undefined; }
+    reading = true;
+    read().catch(() => {}).finally(() => {
+      reading = false;
+      if (queued) { queued = false; run(); } else schedule();
+    });
+  };
+  run();
+  return { again: run, stop: () => { stopped = true; if (timer !== undefined) clock.clearTimeout(timer); } };
+}

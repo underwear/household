@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { profileOf, roleOf } from "../core/agent-profile";
 import type { PostRef } from "../core/channel";
 import { petPlaceKey } from "../core/channels";
@@ -31,7 +32,7 @@ export const MAX_PAGE = 200;
 const MAX_TEXT = 32768;
 
 /** A scout run that has ended: its web chat stays readable, never writable. */
-export interface EndedRun { name: string; title: string; parent: string }
+export interface EndedRun { name: string; title: string; emoji: string; parent: string }
 
 export interface ChatRoutesDeps {
   chat: Pick<Chat, "chatAgents" | "hostWrite" | "hostPress" | "hostLive" | "liveCard" | "trustOf" | "builtinChannel" | "homeIsBuiltin">;
@@ -181,9 +182,9 @@ export function chatRoutes(deps: ChatRoutesDeps) {
     const endedRuns = deps.endedRuns(house).filter((run) => endedUnder(house, run.name, placed.find((pet) => pet.name === run.name)));
     const agents = placed.filter((pet) => !endedRuns.some((run) => run.name === pet.name)).map((pet) => {
       const role = roleOf(pet), parent = profileOf(pet).parent;
-      return { name: pet.name, title: text(petTitle(pet)), role, ...(role !== "bot" && parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
+      return { name: pet.name, title: text(petTitle(pet)), emoji: text(pet.emoji ?? DEFAULT_PET_EMOJI), role, ...(role !== "bot" && parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
     });
-    const ended = endedRuns.map((run) => ({ name: run.name, title: text(run.title), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
+    const ended = endedRuns.map((run) => ({ name: run.name, title: text(run.title), emoji: text(run.emoji), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
     return { agents: [...agents, ...ended] };
   }
 
