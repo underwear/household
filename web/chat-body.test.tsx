@@ -53,41 +53,64 @@ test("a body starts plain even when its tree is cached, and shows one only for i
   // Cached, and still plain until the page budget grants it.
   expect(renderToStaticMarkup(<ChatBodyView id="m1" body={{ markup: "markdown", text: "first" }} renderer={renderer} recency={0} />))
     .toBe('<div class="chat-plain">first</div>');
-  let state: MarkdownBodyState = {};
-  const set = { tree: (tree: NonNullable<MarkdownBodyState["tree"]>) => { state = { ...state, tree }; }, grant: (grant: NonNullable<MarkdownBodyState["grant"]>) => { state = { ...state, grant }; } };
+  const body = holder();
   const first = { renderer, id: "m1", text: "first" };
-  const bound = bindMarkdownBody(first, markdownKey("m1", "first")!, 0, set);
-  expect(shownTree(first, state)).toEqual([{ t: "p", c: [{ t: "b", c: [{ t: "text", v: "first" }] }] }]);
-  // Edited: the old tree and grant belong to the old text.
-  const edited = { renderer, id: "m1", text: "first, edited" };
-  expect(shownTree(edited, state)).toBeUndefined();
+  const bound = bindMarkdownBody(first, markdownKey("m1", "first")!, 0, body.set);
+  expect(shownTree(bound.registration, body.state)).toEqual([{ t: "p", c: [{ t: "b", c: [{ t: "text", v: "first" }] }] }]);
   bound.unbind();
-  const again = bindMarkdownBody(edited, markdownKey("m1", "first, edited")!, 0, set);
-  expect(shownTree(edited, state)).toBeUndefined(); // its tree is still on its way
+  // Edited: a new registration, and its tree is still on its way.
+  const edited = { renderer, id: "m1", text: "first, edited" };
+  const again = bindMarkdownBody(edited, markdownKey("m1", "first, edited")!, 0, body.set);
+  expect(shownTree(again.registration, body.state)).toBeUndefined();
   await renderer.render("m1", "first, edited");
   await Promise.resolve();
-  expect(shownTree(edited, state)).toEqual([{ t: "p", c: [{ t: "b", c: [{ t: "text", v: "first, edited" }] }] }]);
+  expect(shownTree(again.registration, body.state)).toEqual([{ t: "p", c: [{ t: "b", c: [{ t: "text", v: "first, edited" }] }] }]);
   again.unbind();
 });
 
-test("a body that switches renderers never keeps its old grant: into a full budget it is plain until granted there", async () => {
-  const roomy = echoing(), full = new MarkdownRenderer(echoing0().spawn, { setTimeout: () => 0, clearTimeout: () => {} }, { ...MARKDOWN_RENDERER_OPTIONS, pageNodes: 10 });
-  await roomy.render("m1", "reply");
-  await full.render("m1", "reply");
-  // The full renderer's budget is taken by newer replies.
-  const newer = [0, 1].map((recency) => { const entry = full.register(`n${recency}`, recency, () => {}); entry.resize(5); return entry; });
-  let state: MarkdownBodyState = {};
-  const set = { tree: (tree: NonNullable<MarkdownBodyState["tree"]>) => { state = { ...state, tree }; }, grant: (grant: NonNullable<MarkdownBodyState["grant"]>) => { state = { ...state, grant }; } };
-  const before = { renderer: roomy, id: "m1", text: "reply" }, after = { renderer: full, id: "m1", text: "reply" };
-  const bound = bindMarkdownBody(before, markdownKey("m1", "reply")!, 2, set);
-  expect(shownTree(before, state)).toBeDefined();
-  bound.unbind();
-  // Same message and text, another renderer: what it held before does not count.
-  expect(shownTree(after, state)).toBeUndefined();
-  const rebound = bindMarkdownBody(after, markdownKey("m1", "reply")!, 2, set);
-  expect(shownTree(after, state)).toBeUndefined();
-  newer[0]!.release();
-  expect(shownTree(after, state)).toBeDefined();
-  rebound.unbind();
-  newer[1]!.release();
+/** A body's state as the component keeps it, outside React. */
+function holder() {
+  const body: { state: MarkdownBodyState; set: Parameters<typeof bindMarkdownBody>[3] } = {
+    state: {},
+    set: { tree: (tree) => { body.state = { ...body.state, tree }; }, grant: (grant) => { body.state = { ...body.state, grant }; } },
+  };
+  return body;
+}
+/** A renderer with room for 10 nodes, and a reply of 3 cached in it. */
+async function small() {
+  const renderer = new MarkdownRenderer(echoing0().spawn, { setTimeout: () => 0, clearTimeout: () => {} }, { ...MARKDOWN_RENDERER_OPTIONS, pageNodes: 10 });
+  await renderer.render("m1", "reply");
+  return renderer;
+}
+const newer = (renderer: MarkdownRenderer) => [0, 1].map((recency) => { const entry = renderer.register(`n${recency}`, recency, () => {}); entry.resize(5); return entry; });
+
+test("a grant belongs to one registration: A → B → A into a full budget stays plain until room frees", async () => {
+  const a = await small(), b = await small(), body = holder();
+  const inA = bindMarkdownBody({ renderer: a, id: "m1", text: "reply" }, markdownKey("m1", "reply")!, 2, body.set);
+  expect(shownTree(inA.registration, body.state)).toBeDefined();
+  inA.unbind();
+  const inB = bindMarkdownBody({ renderer: b, id: "m1", text: "reply" }, markdownKey("m1", "reply")!, 2, body.set);
+  inB.unbind();
+  // Meanwhile two newer replies fill A.
+  const filling = newer(a);
+  const back = bindMarkdownBody({ renderer: a, id: "m1", text: "reply" }, markdownKey("m1", "reply")!, 2, body.set);
+  expect(shownTree(back.registration, body.state)).toBeUndefined();
+  expect(shownTree(inA.registration, body.state)).toBeUndefined(); // the old grant is gone with its registration
+  filling[0]!.release();
+  expect(shownTree(back.registration, body.state)).toBeDefined();
+  back.unbind();
+  filling[1]!.release();
+});
+
+test("plain → Markdown → plain → Markdown on one renderer never reuses a stale grant", async () => {
+  const renderer = await small(), body = holder();
+  const once = bindMarkdownBody({ renderer, id: "m1", text: "reply" }, markdownKey("m1", "reply")!, 2, body.set);
+  expect(shownTree(once.registration, body.state)).toBeDefined();
+  once.unbind(); // the body turns plain
+  const filling = newer(renderer);
+  const twice = bindMarkdownBody({ renderer, id: "m1", text: "reply" }, markdownKey("m1", "reply")!, 2, body.set);
+  expect(shownTree(twice.registration, body.state)).toBeUndefined();
+  for (const entry of filling) entry.release();
+  expect(shownTree(twice.registration, body.state)).toBeDefined();
+  twice.unbind();
 });

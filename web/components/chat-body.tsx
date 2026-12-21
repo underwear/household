@@ -17,33 +17,40 @@ export const ChatNodes = memo(function ChatNodes({ nodes }: { nodes: readonly Ch
 });
 
 /**
- * What a Markdown body is bound to: its renderer, its message and its exact text. A tree or a grant counts only for
- * the binding it was made for: a body that switches renderers, or whose text changes, never shows what it held before.
+ * What a Markdown body is bound to: its renderer, its message and its exact text. A tree counts only for the binding
+ * it was made for: a body that switches renderers, or whose text changes, never shows the tree it held before.
  */
 export interface MarkdownBinding { renderer: MarkdownRenderer; id: string; text: string }
-/** What a Markdown body holds: the tree made for a binding, and the page's grant for a binding. */
-export interface MarkdownBodyState { tree?: MarkdownBinding & { nodes: ChatNode[] }; grant?: MarkdownBinding & { granted: boolean } }
+/**
+ * One registration of a body with its renderer's page budget (`bindMarkdownBody`): every bind makes a new one, so a
+ * grant counts only for the registration that received it, never after a rebind (A → B → A, plain → Markdown).
+ */
+export type MarkdownRegistration = { readonly binding: MarkdownBinding };
+/** What a Markdown body holds: the tree made for a binding, and the page's grant for one registration. */
+export interface MarkdownBodyState { tree?: MarkdownBinding & { nodes: ChatNode[] }; grant?: { registration: MarkdownRegistration; granted: boolean } }
 
 const same = (a: MarkdownBinding, b: MarkdownBinding) => a.renderer === b.renderer && a.id === b.id && a.text === b.text;
 
-/** The tree to show for `binding`: only one made for it and granted room for it, else none (plain text). */
-export function shownTree(binding: MarkdownBinding, state: MarkdownBodyState): ChatNode[] | undefined {
-  return state.tree && state.grant && same(state.tree, binding) && same(state.grant, binding) && state.grant.granted ? state.tree.nodes : undefined;
+/** The tree to show: only one made for the current registration's binding, granted to that very registration. */
+export function shownTree(registration: MarkdownRegistration | undefined, state: MarkdownBodyState): ChatNode[] | undefined {
+  return registration && state.tree && state.grant?.registration === registration && state.grant.granted && same(state.tree, registration.binding) ? state.tree.nodes : undefined;
 }
 
 /**
  * Binds a Markdown body to its renderer for its message and text: registers it with the page budget (`recency`),
  * asks for its tree (from the cache or the worker), and reports both through `set`. Plain until then: nothing is
- * shown before the grant, not even a cached tree. Returns the entry to reorder, and what unbinds it: gives its room
- * back and, if no one else waits for its tree, drops its request.
+ * shown before the grant, not even a cached tree. Returns its new registration (the only one its grants count for),
+ * the entry to reorder, and what unbinds it: gives its room back and, if no one else waits for its tree, drops its
+ * request.
  */
 export function bindMarkdownBody(binding: MarkdownBinding, key: string, recency: number, set: {
   tree: (tree: MarkdownBinding & { nodes: ChatNode[] }) => void;
-  grant: (grant: MarkdownBinding & { granted: boolean }) => void;
-}): { entry: PageEntry; unbind: () => void } {
+  grant: (grant: { registration: MarkdownRegistration; granted: boolean }) => void;
+}): { registration: MarkdownRegistration; entry: PageEntry; unbind: () => void } {
   const { renderer, id, text } = binding;
+  const registration: MarkdownRegistration = { binding };
   let current = true;
-  const entry = renderer.register(key, recency, (granted) => { if (current) set.grant({ ...binding, granted }); });
+  const entry = renderer.register(key, recency, (granted) => { if (current) set.grant({ registration, granted }); });
   const take = (result: ReturnType<MarkdownRenderer["cached"]>) => {
     if (!current || !result) return;
     if ("nodes" in result) set.tree({ ...binding, nodes: result.nodes });
@@ -53,7 +60,7 @@ export function bindMarkdownBody(binding: MarkdownBinding, key: string, recency:
   const request = known ? undefined : renderer.request(id, text);
   if (known) take(known);
   else void request!.promise.then(take);
-  return { entry, unbind: () => { current = false; entry.release(); request?.cancel(); } };
+  return { registration, entry, unbind: () => { current = false; entry.release(); request?.cancel(); } };
 }
 
 /**
@@ -68,6 +75,7 @@ export function ChatBodyView({ id, body, renderer, recency }: { id: string; body
   const key = body.markup === "markdown" ? markdownKey(id, text) : undefined;
   const [state, setState] = useState<MarkdownBodyState>({});
   const entry = useRef<PageEntry>(undefined);
+  const registration = useRef<MarkdownRegistration>(undefined);
   const latest = useRef(recency);
   latest.current = recency;
   useEffect(() => {
@@ -77,11 +85,13 @@ export function ChatBodyView({ id, body, renderer, recency }: { id: string; body
       grant: (grant) => startTransition(() => setState((now) => ({ ...now, grant }))),
     });
     entry.current = bound.entry;
-    return () => { bound.unbind(); entry.current = undefined; };
+    registration.current = bound.registration;
+    return () => { bound.unbind(); entry.current = undefined; registration.current = undefined; };
   }, [key, id, text, renderer]);
   useEffect(() => { entry.current?.reorder(recency); }, [recency]);
   if (body.markup === "nodes") return <ChatNodes nodes={body.nodes} />;
-  const nodes = key === undefined ? undefined : shownTree({ renderer, id, text }, state);
+  const current = registration.current;
+  const nodes = key !== undefined && current && same(current.binding, { renderer, id, text }) ? shownTree(current, state) : undefined;
   return nodes ? <ChatNodes nodes={nodes} /> : <PlainText text={text} />;
 }
 

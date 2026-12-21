@@ -241,6 +241,22 @@ test("a request whose last subscriber leaves is dropped from the queue and the r
   expect(ports[1]!.sent).toHaveLength(1); // no abandoned retry runs after it
 });
 
+test("a message that times out after everyone left is not retried", async () => {
+  const { ports, spawn, clock, elapse } = fakes();
+  const renderer = new MarkdownRenderer(spawn, clock, OPTIONS);
+  const left = renderer.request("m1", "slow");
+  ports[0]!.answer({ ready: true });
+  expect(ports[0]!.sent).toEqual([{ id: 1, text: "slow" }]);
+  left.cancel(); // in the worker already: it runs on
+  elapse(150);
+  expect(await left.promise).toEqual({ plain: true });
+  expect(renderer.cached("m1", "slow")).toBeUndefined();
+  void renderer.render("m2", "next");
+  ports[1]!.answer({ ready: true });
+  ports[1]!.answer({ id: 2, nodes: tree("next") });
+  expect(ports[1]!.sent).toEqual([{ id: 2, text: "next" }]); // no retry of "slow" follows
+});
+
 test("the cache evicts what the page does not show as a tree before what it does", async () => {
   const { ports, spawn, clock } = fakes();
   const renderer = new MarkdownRenderer(spawn, clock, { ...OPTIONS, cacheEntries: 2 });
