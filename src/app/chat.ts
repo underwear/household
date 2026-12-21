@@ -1500,7 +1500,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const secretFor = this.bind(house, pet?.name ?? "");
     if (!rawApproved && message.kind === "text" && !message.interaction && this.secretRequests && await this.secretRequests.handle({
       house, pet: pet?.name, text: message.text, owner: trust === "owner", edited: message.edits !== undefined,
-      relayed: !!message.relayed,
+      relayed: !!message.relayed, ...(message.commandSpelling ? { commandSpelling: true as const } : {}),
       sendRaw: async text => {
         if (this.channels.trust(house, message.from.ref, key) !== "owner") throw new Error("Owner access changed");
         const current = this.channels.house(house);

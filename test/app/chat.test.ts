@@ -3752,5 +3752,14 @@ test("a path is not /secret, and a guest's text is no owner's command: both are 
   expect(calls.filter((call) => call.startsWith("send ")).map((call) => call.split("\n").at(-1))).toEqual(["/secrets/config.ts is wrong", "/secret/key.pem", "/Secrets/a/b", "/secretqa looks like the command"]);
   expect(records.recordByRef("work", "g1")).toMatchObject({ text: "/secretqa looks like the command" });
   expect(dm.calls.some((call) => call.includes("That looked like /secret"))).toBe(false);
+  // A messenger's own spelling turned into /secret (`commandSpelling`) is never a path: withheld, slash or not further on.
+  for (const [id, value] of [["s1", "/Secret:synthetic/value"], ["s2", "/secret/x"]] as const) await dm.say(text(value, { place: SIBLING, ref: ref(id), commandSpelling: true }));
+  expect(removed).toEqual(["s1", "s2"]);
+  expect(calls.filter((call) => call.startsWith("send "))).toHaveLength(4);
+  expect([records.recordByRef("work", "s1"), records.recordByRef("work", "s2")]).toEqual([undefined, undefined]);
+  expect(dm.calls.filter((call) => call.includes("That looked like /secret"))).toHaveLength(2);
+  // The same text written with / in Telegram is a path, and delivered.
+  await dm.say(text("/secrets/config.ts", { place: SIBLING, ref: ref("p1") }));
+  await waitFor(() => calls.filter((call) => call.startsWith("send ")).length === 5);
   await chat.stop();
 });

@@ -123,6 +123,14 @@ test("any text starting with Slack's !secret reads as /secret, written well or n
   const s = setup();
   for (const [id, text] of [["EvA", "!secretqa SYNTHETIC example.com"], ["EvB", "!Secret:x"], ["EvC", " !SECRET"], ["EvD", "!stopping now"], ["EvE", "!stop"]]) await s.incoming(id!, { text });
   expect(s.received.map((message) => (message as { text: string }).text)).toEqual(["/secretqa SYNTHETIC example.com", "/Secret:x", "/SECRET", "!stopping now", "/stop"]);
+  // Written in Slack's spelling: a command, never a path, whatever follows (`commandSpelling`); one written with / is not marked.
+  await s.incoming("EvF", { text: "!Secret:synthetic/value" });
+  await s.incoming("EvG", { text: "!secret/x" });
+  await s.incoming("EvH", { text: "/secrets/config.ts" });
+  expect(s.received.map((message) => [(message as { text: string }).text, (message as { commandSpelling?: true }).commandSpelling])).toEqual([
+    ["/secretqa SYNTHETIC example.com", true], ["/Secret:x", true], ["/SECRET", true], ["!stopping now", undefined], ["/stop", true],
+    ["/Secret:synthetic/value", true], ["/secret/x", true], ["/secrets/config.ts", undefined],
+  ]);
 });
 
 test("button indexes, owner identity and resolution survive a channel restart", async () => {

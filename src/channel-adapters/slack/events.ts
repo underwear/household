@@ -22,14 +22,17 @@ export const messageRef = (prefix: string, ts: string) => `${prefix}.${ts}` as M
  * Undo Slack's automatic bare-domain links without trusting an arbitrary link label. Household's commands as Slack
  * users type them (`!stop`, `!secret`) become Household's (`/stop`, `/secret`). Any text that starts with `!secret`
  * does, written well or not (`!secretqa`, `!Secret:x`): Household's check for a /secret it cannot read then sees it,
- * and withholds it, as it does a `/secret` typed anywhere else.
+ * and withholds it, as it does a `/secret` typed anywhere else. `commandSpelling`: it was written so (a command, never a
+ * path, whatever follows).
  */
-function inboundText(text: string): string {
-  return text.replace(/<(https?:\/\/[^<>|\s]+)(?:\|([^<>]+))?>/g, (_match, target: string, label?: string) => {
+function inboundText(raw: string): { text: string; commandSpelling?: true } {
+  let commandSpelling = false;
+  const text = raw.replace(/<(https?:\/\/[^<>|\s]+)(?:\|([^<>]+))?>/g, (_match, target: string, label?: string) => {
     // Typing example.com arrives as <http://example.com|example.com>. House commands need the typed domain.
     if (label && target.replace(/^https?:\/\//, "").replace(/\/$/, "") === label) return label;
     return label && label !== target ? `${label} (${target})` : target;
-  }).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/^\s*!(secret)/i, "/$1").replace(/^\s*!(stop)(?=\s|$)/i, "/$1");
+  }).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/^\s*!(secret|stop(?=\s|$))/i, (_match, command: string) => { commandSpelling = true; return `/${command}`; });
+  return { text, ...(commandSpelling ? { commandSpelling: true as const } : {}) };
 }
 export function parseInbound(body: SlackPayload, prefix: string, team: string, placeOf: (ts: string) => string | undefined): InboundMessage | undefined {
   const event = body.event;
@@ -55,7 +58,7 @@ export function parseInbound(body: SlackPayload, prefix: string, team: string, p
     ...base, kind: "text", ref: messageRef(prefix, message.ts + (edited ? `.${edited}` : "")),
     ...(edited ? { edits: messageRef(prefix, message.ts) } : {}),
     ...(place ? { place, replyTo: messageRef(prefix, message.thread_ts!) as unknown as PostRef } : {}),
-    text: inboundText(message.text ?? ""),
+    ...inboundText(message.text ?? ""),
     ...(message.files?.length ? { attachments: message.files.filter(file => /^F[A-Z0-9]+$/.test(file.id)).map(file => ({
       kind: file.mimetype?.startsWith("image/") ? "photo" as const : "document" as const,
       file: `${prefix}.file.${file.id}` as FileRef, name: file.name, mime: file.mimetype, size: file.size,
