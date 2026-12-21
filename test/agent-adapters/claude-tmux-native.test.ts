@@ -5,7 +5,7 @@ import type { Exec } from "../../src/core/agent";
 
 // E2E_CLAUDE_TMUX=1 bun test test/agent-adapters/claude-tmux-native.test.ts
 // Build the current adapter as household-qa-claude:0.9.3 first. No real accounts or network.
-test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.332 + tmux: startup, paste, queue, permissions, copy mode and interrupt", async () => {
+test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: startup, paste, queue, permissions, copy mode and interrupt", async () => {
   const name = `household-qa-tmux-${process.pid}`;
   const instructions = "Synthetic QA\n" + 'literal $HOME $(touch /tmp/prompt-must-stay-data) `echo nope` "quotes" Привет 🐾\n'.repeat(500);
   async function docker(args: string[], stdin?: string) {
@@ -41,7 +41,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.332 + tmux: 
   }
   try {
     await docker(["run", "-d", "--name", name, "--network", "none", "--entrypoint", "sleep", "-e", "ANTHROPIC_API_KEY=sk-ant-api03-qa-fixture", "-e", "ANTHROPIC_BASE_URL=http://127.0.0.1:18080", "-e", "HOUSEHOLD_MODEL=sonnet", "-e", "HOUSEHOLD_PERMISSION_MODE=manual", "-e", `HOUSEHOLD_INSTRUCTIONS=${instructions}`, "-e", "HOUSEHOLD_EVENTS_URL=http://127.0.0.1:18080/events", "-e", "HOUSEHOLD_MCP_URL=http://127.0.0.1:18080/mcp", "-e", "DISABLE_TELEMETRY=1", "-e", 'HOUSEHOLD_ADDITIONAL_DIRECTORIES=["/volumes/server"]', process.env.CLAUDE_QA_IMAGE ?? "household-qa-claude:0.9.3", "infinity"]);
-    expect(await run(["claude", "--version"])).toStartWith("2.1.332 ");
+    expect(await run(["claude", "--version"])).toStartWith("2.1.354 ");
     // An existing home can contain Python modules and user settings. Neither may change startup plumbing.
     await run(["sh", "-c", 'printf \'raise RuntimeError("must not import from bot home")\n\' > "$HOME/json.py"; mkdir -p "$HOME/.claude"; printf \'{"promptSuggestionEnabled":true}\' > "$HOME/.claude/settings.json"']);
     await docker(["cp", join(import.meta.dir, "native-fixtures/claude-provider.py"), `${name}:/tmp/provider.py`]);
@@ -195,10 +195,22 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.332 + tmux: 
     await setNext({ match: "load plan tool", content: [{ type: "tool_use", id: "toolu_plan_search", name: "ToolSearch", input: { query: "select:ExitPlanMode", max_results: 1 } }] });
     expect((await claudeCodeTmux.send(exec, "load plan tool", () => true)).status).toBe("sent");
     await done("load plan tool");
+    // ExitPlanMode shows the session's plan file, not a plan in its input (2.1.352): Claude writes that file first,
+    // and the PermissionRequest hook gets the file's plan.
+    const plan = "# QA plan\nRead the public fixture.";
+    const planFile = /\/home\/agent\/\.claude\/plans\/[\w.-]+\.md/.exec(await run(["cat", "/tmp/qa/requests.jsonl"]))?.[0];
+    expect(planFile).toBeDefined();
+    await setNext({ match: "write the plan", content: [{ type: "tool_use", id: "toolu_plan_write", name: "Write", input: { file_path: planFile, content: plan } }] });
+    expect((await claudeCodeTmux.send(exec, "write the plan", () => true)).status).toBe("sent");
+    await done("write the plan");
+    expect((await hooks()).some(h => h.hook_event_name === "PostToolUse" && h.tool_use_id === "toolu_plan_write")).toBe(true);
     await run(["rm", "/tmp/qa/decision.json"]);
-    await setNext({ match: "propose a plan", content: [{ type: "tool_use", id: "toolu_plan", name: "ExitPlanMode", input: { plan: "# QA plan\nRead the public fixture." } }] });
+    await setNext({ match: "propose a plan", content: [{ type: "tool_use", id: "toolu_plan", name: "ExitPlanMode", input: {} }] });
     expect((await claudeCodeTmux.send(exec, "propose a plan", () => true)).status).toBe("sent");
     await until(async () => (await hooks()).some(h => h.hook_event_name === "PermissionRequest" && h.tool_name === "ExitPlanMode"), "plan hook");
+    const planHook = (await hooks()).find(h => h.hook_event_name === "PermissionRequest" && h.tool_name === "ExitPlanMode");
+    expect(planHook.tool_input.plan?.trim()).toBe(plan);
+    expect(claudeCodeTmux.dialogs!.ask(planHook)).toMatchObject({ kind: "plan" });
     await until(() => claudeCodeTmux.dialogVisible(exec), "plan drawn");
     expect((await claudeCodeTmux.send(exec, "must not approve a plan", () => true)).status).toBe("refused");
     await run(["sh", "-c", "cat > /tmp/qa/decision.json"], JSON.stringify({ behavior: "deny", message: "QA revise plan" }));

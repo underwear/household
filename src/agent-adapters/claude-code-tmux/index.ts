@@ -247,7 +247,8 @@ export const BASH_DESCRIPTIONS = "- Give every Bash call a short `description` o
 /** Claude Code's aliases for the latest model of each family (`claude --model`). */
 const MODELS = ["opus", "sonnet", "haiku", "fable"] as const;
 
-/** Anthropic aliases in pinned Claude Code 2.1.296; native model-config docs checked 2026-11-05.
+/** Anthropic aliases in pinned Claude Code 2.1.354 (`opus` is Opus 5.6, `sonnet` Sonnet 5.6 on the Anthropic API);
+ * native model-config docs checked 2026-12-21.
  * All four current aliases support these levels; ultracode is a workflow switch, not an effort level.
  * https://code.claude.com/docs/en/model-config#adjust-effort-level */
 function claudeModelOptions(model: string) {
@@ -287,7 +288,7 @@ const SETTINGS = [
   },
 ] as const;
 
-/** `claude --permission-mode` choices (2.1.323 `--help`), as its own screens call them. */
+/** `claude --permission-mode` choices (2.1.354 `--help`, as in 2.1.323), as its own screens call them. */
 const MODES = [
   { id: "auto", label: "Auto" },
   { id: "manual", label: "Manual" },
