@@ -22,6 +22,7 @@ Claude keys fit Claude Code; ChatGPT and OpenAI keys fit Codex. A sign-in doesn'
 
 - **Overage.** Once a Claude window is used up, Household refuses the bots' requests. Turn on **Go on in overage** under the key's **Edit** if a bot must not stop; Claude bills the extra usage apart.
 - **Which workspaces.** Every workspace may use every key unless you tick the ones it is for under **Edit**.
+- **Auto mode's checks on an API key.** Claude Code's auto mode checks risky actions first. On a subscription those checks are free; where they can't reach the session, as can happen on an API key or an Enterprise sign-in, Claude Code would run them as its own requests, billed to the key's account, and asks first. Household brings you that question as a card: **Continue** accepts the charge (Claude Code may not ask again for up to a day), **Cancel** stops the action and the turn, and it asks again before the next such action.
 - **Account connectors.** A bot on a sign-in can use the connectors or apps set up in that account: a switch on its **Harness** tab, off by default. Its sideworkers get them too; scouts never do.
 
 ⚠️ With account connectors, the bot acts as you, with every connector of that account and whatever access you gave each one there. For narrower access, such as read-only on one mailbox, use the workspace's own [Connectors](../connectors/).

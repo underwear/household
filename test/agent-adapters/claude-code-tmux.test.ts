@@ -413,6 +413,15 @@ test("the dialogs Household answers: questions, plans and permissions at Permiss
     { kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" },
     { kind: "notification", text: "Claude needs your permission" },
   ]);
+  // So is anything else claude says waits for input (auto mode's billing notice, 2.1.354 live); other notifications are not.
+  const billing = "Auto mode has a classifier billing notice to acknowledge";
+  expect(claudeCodeTmux.translate({ hook_event_name: "Notification", notification_type: "agent_needs_input", message: billing })).toEqual([
+    { kind: "dialog-opened", dialog: "unknown", summary: billing },
+    { kind: "notification", text: billing },
+  ]);
+  expect(claudeCodeTmux.translate({ hook_event_name: "Notification", notification_type: "idle_prompt", message: "Claude is waiting for your input" })).toEqual([
+    { kind: "notification", text: "Claude is waiting for your input" },
+  ]);
   expect(ask({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "ls" } })).toBeUndefined();
   // Over Household's limits, or two questions alike: left to the terminal.
   const asking = (questions: object[]) => ask({ hook_event_name: "PermissionRequest", tool_name: "AskUserQuestion", tool_input: { questions } });

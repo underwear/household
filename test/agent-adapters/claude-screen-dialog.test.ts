@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
-import { sameScreenDialog, screenDialogOf } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
+import { sameScreenDialog, screenDialogOf, unnumberedKeys } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
 
 const screen = (name: string) => readFileSync(join(import.meta.dir, "screens", `${name}.txt`), "utf8");
 
@@ -124,4 +124,58 @@ test("an option is pressed only while the same dialog is still drawn, and never 
   shown = screen("idle");
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toBeUndefined();
   expect(keys).toHaveLength(1);
+});
+
+test("auto mode's billing notice (2.1.354, captured live) is a dialog with Continue and Cancel, answered with Enter or Esc", async () => {
+  const raw = screen("classifier-billing-2.1.354");
+  const plain = raw.replace(/\x1b\[[0-9;]*m/g, "");
+  const notice = screenDialogOf(plain)!;
+  // The card says what it is in Household's words, not the notice's.
+  expect(notice.question).toContain("can't reach auto mode's free safety checks");
+  expect(notice.question).toContain("billed to the account of the bot's key");
+  expect(notice.options.map(option => [option.key, option.label])).toEqual([["continue", "Continue"], ["cancel", "Cancel"]]);
+  expect(notice.drawn).toContain("However, this session isn't eligible because your requests go through 127.0.0.1:18080");
+  let shown = raw;
+  const keys: string[][] = [];
+  const exec = async (argv: string[]) => {
+    if (argv[1] === "display-message") return { ok: true, output: "0" };
+    if (argv[1] === "capture-pane") return { ok: true, output: shown };
+    keys.push(argv);
+    return { ok: true, output: "" };
+  };
+  expect(await claudeCodeTmux.screenDialog!.read(exec)).toEqual(notice);
+  expect(keys).toEqual([]);
+  expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, "continue")).toBe(true);
+  expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, "cancel")).toBe(true);
+  expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Enter"], ["tmux", "send-keys", "-t", "=main:0.0", "Escape"]]);
+  // No other key, and nothing once the notice is gone or another one is drawn.
+  for (const key of ["1", "Enter", "trust", "decline"]) expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, key)).toBe(false);
+  shown = screen("idle");
+  expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, "continue")).toBe(false);
+  shown = raw.replace("127.0.0.1:18080", "gateway.example.test");
+  expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, "continue")).toBe(false);
+  expect(keys).toHaveLength(2);
+  // Narrower, it wraps elsewhere: the same notice.
+  const narrow = plain.replace("for classifier requests in Claude Code.", "for classifier requests\n  in Claude Code.");
+  expect(screenDialogOf(narrow)?.options.map(option => option.key)).toEqual(["continue", "cancel"]);
+});
+
+test("only Claude's own billing notice is read that way: its opening, why the session isn't eligible, and its footer, with nothing to select", () => {
+  const plain = screen("classifier-billing-2.1.354").replace(/\x1b\[[0-9;]*m/g, "");
+  expect(screenDialogOf(plain)).toBeDefined();
+  const variants = [
+    plain.replace("We're changing auto mode", "We are changing auto mode"),
+    plain.replace("However, this session isn't eligible", "However, this session is eligible"),
+    plain.replace("enter to continue · esc to cancel", "enter to continue"),
+    plain.replace("enter to continue · esc to cancel", "enter to continue · esc to cancel · y to agree"),
+    plain.replace("  To fix it", "❯ 1. Yes\n  To fix it"),
+    plain.replace("  To fix it", "  1. Accept billing\n  To fix it"),
+    plain.replace(/\n {2}We're changing[^]*$/, "\n  Something else entirely.\n\n  enter to continue · esc to cancel\n"),
+    // The words in the transcript, above the last rule, are not the notice.
+    `${plain.trimEnd()}\n${"─".repeat(40)}\n  done\n`,
+  ];
+  for (const variant of variants) { expect(variant).not.toBe(plain); expect(screenDialogOf(variant)).toBeUndefined(); }
+  expect(unnumberedKeys(screen("idle"), "continue")).toBeUndefined();
+  expect(unnumberedKeys(plain, "Enter")).toBeUndefined();
+  expect(unnumberedKeys(plain, "cancel")).toEqual(["Escape"]);
 });
