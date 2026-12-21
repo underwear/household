@@ -49,7 +49,7 @@ A harness that stops for every command is no use from a phone, and its prompts g
 Most of what a bot posts belongs to a conversation and stays in it. Some of Household's own posts belong to none: a message from another bot, a restart or a startup problem, a scheduled task, an inbox event, a sideworker whose thread is gone. Those notices and approvals go to the bot's **home place**, one per bot, so you know where to look.
 
 - **By default** it is your private chat with the bot (the first of them, in the order of your channels, if it has several), else the [web chat](../chat/). Never a group: a family chat doesn't get your bot's approvals because someone talked there last.
-- **Choose another** on the bot's **Channels** tab, or with `house bot set <workspace> <bot> --home <chat|web|default>`: the chat of a two-way channel the bot is in, or `web`. Write a negative chat id (a Telegram group's) as `--home=-100…`, or it is read as an option.
+- **Choose another** on the bot's **Channels** tab, or with `house bot set <workspace> <bot> --home <chat|web|default>`: the chat of a two-way channel the bot is in, or `web`. A negative chat id (a Telegram group's) is taken as it is: `--home -100…`.
 - **A group as home** shows those notices and cards to everyone there; only owners can press them.
 - **If its channel is down**, they go to the web chat until it is back.
 - **If its channel was removed, or the bot left it**, it counts as no home set: they go to the default above, and the bot's Channels tab warns that the home names nothing any more.

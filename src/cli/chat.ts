@@ -98,8 +98,18 @@ function bodyLines(entry: ChatEntryView): string[] {
  * the CLI's own lines for its buttons (with the command and token a press needs, `house`/`bot` naming where), its
  * outcome, link and reaction. Every string from the chat is sanitized.
  */
-export function entryLines(entry: ChatEntryView, where: { house: string; pet: string }): string[] {
-  const time = entry.at.slice(11, 16);
+/**
+ * A message's time as the CLI prints it: `HH:MM` in this computer's time zone, as the rest of the CLI prints dates
+ * (`cliDay`); `timeZone` for another (a test's).
+ */
+export function chatTime(at: string, timeZone?: string): string {
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) return at;
+  return date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(timeZone === undefined ? {} : { timeZone }) });
+}
+
+export function entryLines(entry: ChatEntryView, where: { house: string; pet: string; timeZone?: string }): string[] {
+  const time = chatTime(entry.at, where.timeZone);
   const lines = [`${flat(entry.id)}  ${time}  ${flat(author(entry))}${entry.relayed ? " (passed on)" : ""}${entry.place === "shared" ? " (shared place)" : ""}`];
   lines.push(...bodyLines(entry));
   const buttons = entry.buttons;

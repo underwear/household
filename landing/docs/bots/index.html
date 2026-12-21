@@ -222,7 +222,7 @@
 <p>Most of what a bot posts belongs to a conversation and stays in it. Some of Household's own posts belong to none: a message from another bot, a restart or a startup problem, a scheduled task, an inbox event, a sideworker whose thread is gone. Those notices and approvals go to the bot's <strong>home place</strong>, one per bot, so you know where to look.</p>
 <ul>
 <li><strong>By default</strong> it is your private chat with the bot (the first of them, in the order of your channels, if it has several), else the <a href="../chat/">web chat</a>. Never a group: a family chat doesn't get your bot's approvals because someone talked there last.</li>
-<li><strong>Choose another</strong> on the bot's <strong>Channels</strong> tab, or with <code>house bot set &lt;workspace&gt; &lt;bot&gt; --home &lt;chat|web|default&gt;</code>: the chat of a two-way channel the bot is in, or <code>web</code>. Write a negative chat id (a Telegram group's) as <code>--home=-100…</code>, or it is read as an option.</li>
+<li><strong>Choose another</strong> on the bot's <strong>Channels</strong> tab, or with <code>house bot set &lt;workspace&gt; &lt;bot&gt; --home &lt;chat|web|default&gt;</code>: the chat of a two-way channel the bot is in, or <code>web</code>. A negative chat id (a Telegram group's) is taken as it is: <code>--home -100…</code>.</li>
 <li><strong>A group as home</strong> shows those notices and cards to everyone there; only owners can press them.</li>
 <li><strong>If its channel is down</strong>, they go to the web chat until it is back.</li>
 <li><strong>If its channel was removed, or the bot left it</strong>, it counts as no home set: they go to the default above, and the bot's Channels tab warns that the home names nothing any more.</li>

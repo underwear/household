@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
-import { changedSince, entryLines, liveLines, sanitize } from "../../src/cli/chat";
+import { changedSince, chatTime, entryLines, liveLines, sanitize } from "../../src/cli/chat";
 import { cardsFor } from "../../src/app/dialog-cards";
 import { richNodes } from "../../src/core/rich-text";
 import type { ChatPageView } from "../../src/core/chat-view";
@@ -14,7 +14,7 @@ import { resolvePaths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
 
 const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
-const where = { house: "work", pet: "sibling" };
+const where = { house: "work", pet: "sibling", timeZone: "UTC" };
 const entry = (fields: Partial<ChatEntryView>): ChatEntryView => ({ id: "m1", at: "2026-12-21T14:05:00.000Z", from: { kind: "owner" }, place: "own", body: { markup: "plain", text: "hi" }, ...fields });
 
 test("what the chat says is made safe for a terminal: escape sequences and control or format characters go, line breaks stay", () => {
@@ -60,7 +60,7 @@ async function house(args: string[], stdin?: string) {
     return { status: 200, body: input.body.text.startsWith("/secret") ? { withheld: true } : input.body.text === "drop me" ? { dropped: true } : { id: "m7" } };
   } });
   try {
-    const proc = Bun.spawn([process.execPath, cli, "chat", ...args], { env: { ...process.env, ...dirs }, stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin), stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn([process.execPath, cli, "chat", ...args], { env: { ...process.env, ...dirs, TZ: "UTC" }, stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin), stdout: "pipe", stderr: "pipe" });
     const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     return { code, out, err, calls };
   } finally {
@@ -214,4 +214,14 @@ test("a notice quoting 16000 \" stays under the render cap, so a bot's words in 
   const huge = entryOf(record(`<b>Too long</b>\n<blockquote>${"x".repeat(RENDER_CAP)}\n${fake}</blockquote>`), ctx);
   expect(huge.body).toEqual({ markup: "nodes", nodes: [{ t: "p", c: [{ t: "text", v: TOO_LONG }] }] });
   expect(entryLines(huge, where).slice(1)).toEqual([`▌ Household: ${TOO_LONG}`]);
+});
+
+test("house chat prints a message's time in this computer's time zone, as the rest of the CLI does", async () => {
+  expect(chatTime("2026-12-21T21:32:00.000Z", "Europe/Madrid")).toBe("22:32");
+  expect(chatTime("2026-07-01T21:32:00.000Z", "Europe/Madrid")).toBe("23:32");
+  expect(chatTime("2026-12-21T21:32:00.000Z", "UTC")).toBe("21:32");
+  expect(entryLines(entry({ at: "2026-12-21T21:32:00.000Z" }), { ...where, timeZone: "Europe/Madrid" })[0]).toBe("m1  22:32  you");
+  // With no zone given, the process's own (TZ): what the CLI prints.
+  const shown = Bun.spawnSync([process.execPath, "-e", `import { chatTime } from ${JSON.stringify(join(import.meta.dir, "..", "..", "src", "cli", "chat.ts"))}; console.log(chatTime("2026-12-21T21:32:00.000Z"))`], { env: { ...process.env, TZ: "Europe/Madrid" } });
+  expect(shown.stdout.toString().trim()).toBe("22:32");
 });
