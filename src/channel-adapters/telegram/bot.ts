@@ -1,4 +1,6 @@
+import type { SeenChat } from "../../core/channel";
 import { BotApi, type TelegramError } from "./bot-api";
+import { SeenChats } from "./chats";
 import type { Update } from "./updates";
 
 /** What must survive restarts: the position in the update stream and each place's thread. */
@@ -55,6 +57,8 @@ export class TelegramBot {
   private readonly listening = new Set<BotChat>();
   /** Chats that are no channel of this bot, already logged. */
   private readonly strangers = new Set<number>();
+  /** The groups its updates showed while it polled, for the owner to pick one as a new channel's chat. */
+  private readonly seen = new SeenChats();
   private run?: { abort: AbortController; polling: Promise<void> };
 
   constructor(readonly options: TelegramBotOptions) {
@@ -74,6 +78,11 @@ export class TelegramBot {
       },
     );
     return this.name;
+  }
+
+  /** The groups the bot was added to or written in while it polled here, newest first (`SeenChats`). */
+  seenChats(): SeenChat[] {
+    return this.seen.list();
   }
 
   /** The channel of `chat`; one chat has one (the one it replaces has left first). */
@@ -115,14 +124,16 @@ export class TelegramBot {
     let failure: string | undefined;
     while (!signal.aborted) {
       try {
-        const params = { offset: Number(state.get(offset) ?? 0), timeout: pollSeconds, allowed_updates: ["message", "edited_message", "callback_query", "message_reaction", "widget_query"] };
+        const params = { offset: Number(state.get(offset) ?? 0), timeout: pollSeconds, allowed_updates: ["message", "edited_message", "callback_query", "message_reaction", "widget_query", "my_chat_member"] };
         const updates = await this.api.call<Update[]>("getUpdates", params, { timeoutMs: (pollSeconds + 10) * 1000, signal });
         if (failure) log.info(`telegram ${name}: polling again`);
         failure = undefined;
         wait = retryMs;
         for (const update of updates) {
           if (signal.aborted) return; // a stopped bot confirms nothing more
-          await this.dispatch(update);
+          try { this.seen.see(update, Date.now()); } catch {} // what it saw is a list for a form: never a reason to stop
+          // The bot added to a group or taken out of one: that list's only, no channel's.
+          if (!update.my_chat_member) await this.dispatch(update);
           // After handling: a crash in between replays the update, and the receiver drops repeats by ref.
           state.set(offset, String(update.update_id + 1));
         }

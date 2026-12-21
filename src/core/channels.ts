@@ -1,3 +1,5 @@
+import type { SeenChat } from "./channel";
+import { markHidden } from "./hidden-text";
 import type { House, Pet } from "./household";
 import { petTitle } from "./household";
 
@@ -124,6 +126,38 @@ export interface ChannelKindSpec {
    * removes. Every agent has its own place there, and nothing else: no inbox, no shared place.
    */
   builtin?: true;
+  /**
+   * A new channel's chat can be picked from the chats its bot sees (`WatchChats`, or what an open channel of the same
+   * bot sees: `Channel.seenChats`), once its token is given, rather than typed.
+   */
+  pickChat?: true;
+}
+
+/**
+ * Watches what chats bot `token` sees, while no channel runs it (a channel that does is asked instead: two
+ * connections would take each other's updates): `seen` gets the chats found so far, newest first, after each read.
+ * It reads at most `maxUpdates` updates, until `timeoutMs` or `signal`, and what it read is its own (not handed to a
+ * channel made later). Resolves how it ended; throws a HouseholdError (never holding the token) when it cannot read.
+ */
+export type WatchChats = (token: string, options: { signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen: (chats: SeenChat[]) => void }) => Promise<"timeout" | "full" | "stopped">;
+
+/** How many characters of a seen chat's title are shown (`shownChatTitle`). */
+export const CHAT_TITLE_CHARS = 80;
+
+/**
+ * A seen chat's title as it may be shown (its members wrote it: untrusted): on one line, each character that hides
+ * or reorders text made visible by its code (`markHidden`), and cut to CHAT_TITLE_CHARS characters (never inside such a
+ * code), with … when cut. Still text: whoever shows it escapes it as any text.
+ */
+export function shownChatTitle(title: string): string {
+  // A bound on the work first: a title longer than this is cut anyway.
+  const marked = markHidden([...title.replace(/[\r\n\t]+/g, " ")].slice(0, CHAT_TITLE_CHARS * 2).join(""));
+  const points = [...marked];
+  if (points.length <= CHAT_TITLE_CHARS) return marked;
+  let cut = points.slice(0, CHAT_TITLE_CHARS - 1).join("");
+  const open = cut.lastIndexOf("⟨");
+  if (open > cut.lastIndexOf("⟩")) cut = cut.slice(0, open);
+  return `${cut.trimEnd()}…`;
 }
 
 /** The kinds of channel a build knows, by kind (the app's registry). */

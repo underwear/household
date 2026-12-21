@@ -9,7 +9,7 @@ export interface BotCall {
 
 /**
  * A fake Bot API on 127.0.0.1: records every call, serves queued updates to getUpdates (honouring the offset,
- * like Telegram), answers createForumTopic with fresh thread ids (editForumTopic renames them, as Telegram does:
+ * which confirms and drops what came before it, and the limit, like Telegram), answers createForumTopic with fresh thread ids (editForumTopic renames them, as Telegram does:
  * TOPIC_NOT_MODIFIED for the same name; deleteForumTopic deletes them) and sendMessage with fresh message ids (kept in `messages`). `fail` makes the next calls of a method fail.
  * Files added with `file` are given by getFile and downloaded from `/file/bot<token>/<path>` (method `file` for `fail`).
  */
@@ -55,10 +55,12 @@ export function fakeTelegram(token: string, ...others: string[]) {
         return Response.json({ ok: false, error_code: code, description, parameters: { retry_after } }, { status: code });
       }
       if (method === "getUpdates") {
+        // An offset confirms what came before it: Telegram forgets those updates.
+        if (params.offset > 0) updates.splice(0, updates.length, ...updates.filter((update) => update.update_id >= params.offset));
         const pending = () => updates.filter((update) => update.update_id >= (params.offset ?? 0));
         // A short long poll: answers as soon as there is something, or empty after a moment.
         for (let i = 0; i < 10 && pending().length === 0; i++) await Bun.sleep(10);
-        return Response.json({ ok: true, result: pending() });
+        return Response.json({ ok: true, result: pending().slice(0, params.limit ?? 100) });
       }
       if (method === "getFile") {
         const file = files.get(params.file_id);

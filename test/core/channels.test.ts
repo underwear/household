@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { knownChannelKinds } from "../../src/app/kinds";
-import { channelKey, channelName, channelProblems, defaultPet, joining, parsePlaceKey, petPlaceKey, inboxKey, type ChannelConfig } from "../../src/core/channels";
+import { CHAT_TITLE_CHARS, channelKey, channelName, channelProblems, defaultPet, joining, parsePlaceKey, petPlaceKey, inboxKey, shownChatTitle, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 
 const dm: ChannelConfig = { kind: "telegram-private", token: "telegram-work", chat: "100200300", pets: ["sibling"] };
@@ -64,4 +64,17 @@ test("an HTTP endpoint answers for one bot at most; none is fine (it waits for o
   const endpoint: ChannelConfig = { kind: "http-endpoint", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
   expect(channelProblems(house([dm, endpoint, { ...endpoint, chat: "kitchen", pets: [] }]))).toEqual([]);
   expect(channelProblems(house([{ ...endpoint, pets: ["sibling", "diet"], default: "sibling" }]))).toEqual(["houses.work.channels[0]: an HTTP endpoint answers for one bot (it has sibling, diet)"]);
+});
+
+test("a seen chat's title is shown on one line, what hides or reorders text marked by its code, cut short never inside a code", () => {
+  expect(shownChatTitle("Family <b>&amp;</b>")).toBe("Family <b>&amp;</b>"); // text: whoever shows it escapes it
+  expect(shownChatTitle("Pay‮yap​ here\nnow\t!")).toBe("Pay⟨U+202E⟩yap⟨U+200B⟩ here now !");
+  expect(shownChatTitle("\u001b[31mred")).toBe("⟨U+001B⟩[31mred");
+  const long = shownChatTitle("x".repeat(500));
+  expect([...long]).toHaveLength(CHAT_TITLE_CHARS);
+  expect(long.endsWith("x…")).toBe(true);
+  // A cut that would split a code leaves the whole code out.
+  const hidden = shownChatTitle(`${"y".repeat(CHAT_TITLE_CHARS - 5)}​${"z".repeat(50)}`);
+  expect(hidden).toBe(`${"y".repeat(CHAT_TITLE_CHARS - 5)}…`);
+  expect(shownChatTitle("")).toBe("");
 });
