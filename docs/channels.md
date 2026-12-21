@@ -34,7 +34,7 @@ Every workspace has one more channel that you don't add: the [web chat](../chat/
 
 ## Telegram
 
-One Telegram bot from [@BotFather](https://t.me/BotFather) speaks for all the workspace's bots, in that workspace only. For a group, see [Before you connect Telegram](../start/#before-you-connect-telegram). For a threaded chat, turn on **Threaded Mode** in BotFather's Mini App and stop users from creating threads. For a plain chat, press **Start**.
+One Telegram bot from [@BotFather](https://t.me/BotFather) speaks for all the workspace's bots, in that workspace only. For a group, see [Before you connect Telegram](../start/#before-you-connect-telegram). You don't need a group's id: once you give the bot's token, the admin and `house channel chats` list the groups the bot is in or was written in, newest first, to pick from (a bot no channel runs yet is watched for two minutes, while you add it to the group and write there). For a threaded chat, turn on **Threaded Mode** in BotFather's Mini App and stop users from creating threads. For a plain chat, press **Start**.
 
 In a plain group, bots read the whole conversation and step in when you tag the bot, name them or reply to them, or when they have something you need; the rest they leave to the people. Turn the bot's **Group Privacy** off in BotFather or make it an admin, or Telegram shows it only what is addressed to it.
 
