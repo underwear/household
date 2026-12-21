@@ -384,14 +384,16 @@ export class Scouts {
   }
   /**
    * The owner starts a scout themself (`house scout run`): no Run card, it is their decision already. Its thread
-   * opens in `pet`'s channel, by default the first enabled pet that is in one; that pet hears nothing of it.
+   * opens in `pet`'s channel, by default the first enabled bot in a configured channel, else the first enabled bot
+   * (its thread then in the web chat, which every bot is in); that bot hears nothing of it.
    */
   async ownerSpawn(house:string,scout:string,input:{task:unknown;pet?:unknown;place?:unknown;placement?:unknown}) {
     const h=(await this.deps.configured()).houses.find(each=>each.name===house);
     if(!h)throw new HouseholdError("Unknown workspace");
     if(input.pet!==undefined&&(typeof input.pet!=="string"||!input.pet))throw new HouseholdError("'pet' must name a bot of the workspace");
-    const pet=(input.pet as string|undefined)??h.pets.find(p=>p.enabled!==false&&h.channels.some(ch=>ch.pets.includes(p.name)))?.name;
-    if(!pet)throw new HouseholdError("A scout's thread opens in a bot's channel: this workspace has no enabled bot in a channel");
+    const enabled=h.pets.filter(p=>p.enabled!==false); // the config's: bots only
+    const pet=(input.pet as string|undefined)??(enabled.find(p=>h.channels.some(ch=>ch.pets.includes(p.name)))??enabled[0])?.name;
+    if(!pet)throw new HouseholdError("A scout's thread opens beside a bot: this workspace has no enabled bot");
     return this.spawn({house,pet},{scout,task:input.task,place:input.place,placement:input.placement},true);
   }
   private async begin(r:ScoutRun,values:Record<string,string>) {

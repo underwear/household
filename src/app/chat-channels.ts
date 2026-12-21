@@ -148,7 +148,7 @@ export class ChatChannels {
     this.records.delete(lastPlaceKey(house, pet));
   }
 
-  /** Remember a delivered message's channel, including inbox messages delivered to the pet's own place. */
+  /** Remember where a delivered message came (an inbox's delivered to the pet's own place): for the reply path's topic rule only (`topicTarget`). */
   rememberLast(house: string, pet: string, spot: Spot): void {
     this.records.set(lastPlaceKey(house, pet), spot.place.id);
   }
@@ -378,32 +378,13 @@ export class ChatChannels {
   }
 
   /**
-   * Where the pet's words go when they name no channel: its place where it was last written to ("answer where
-   * you were asked"). When that channel is not open, or the pet has left it, a problem naming it:
-   * never another channel instead. Only a pet never written to yet gets its place in the first channel of the
-   * house it is in that is open (any, if none is). Neither for a pet in no channel.
+   * Where the pet's words go when they name no place and its turn has none, when it was last written to in a topic (a
+   * forum's shared one, the channel default bot's): that topic, or a problem when it is gone. The last place is kept
+   * for this rule only: Household's own posts never follow it (`Chat.household`).
    */
   topicTarget(house: string, pet: string): Target | undefined {
     const last = this.records.get(lastPlaceKey(house, pet));
     return parsePlaceKey(last)?.topic ? this.spotOfMessage(house, pet, last!) : undefined;
-  }
-
-  target(house: string, pet: string): Target {
-    const { spots } = this.spotsOf(house, pet);
-    const last = this.records.get(lastPlaceKey(house, pet));
-    if (last === undefined) {
-      // A one-way channel (an HTTP endpoint) only answers its requests: one that can hold a conversation first.
-      const first = spots.find((spot) => spot.channel && !spot.channel.oneWay) ?? spots.find((spot) => spot.channel) ?? spots[0];
-      return first ? { spot: first } : {};
-    }
-    const at = parsePlaceKey(last);
-    if (at?.topic) return this.spotOfMessage(house, pet, last);
-    const spot = spots.find((candidate) => candidate.place.id === last);
-    const id = at ? this.records.channelId(house, at.channel) : last;
-    const yours = spots.map((candidate) => this.records.channelId(house, candidate.key)).join(", ") || "none";
-    if (!spot) return { problem: `you were last written to in channel ${id}, which you are no longer in: pass channel (yours: ${yours})` };
-    if (!spot.channel) return { problem: `channel ${id}, where you were last written to, is not open now (see the daemon's log): pass another channel (yours: ${yours})` };
-    return { spot };
   }
 
   /** The channel a place of the house is in: its key, and the channel if open. */

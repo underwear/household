@@ -66,7 +66,7 @@ import { petEnvironment } from "./environment";
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { channelKey, channelName, parsePlaceKey } from "../core/channels";
+import { homeProblems, channelKey, channelName, parsePlaceKey } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
@@ -470,7 +470,7 @@ export async function startDaemon(deps: DaemonDeps) {
     store: records, agents, place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
     // In its parent's place: it is starting; then that it is up (with a button to its own thread), or why not; once closed, that it is finished.
     announce: (worker, text) => chat.announce(worker.house, worker.parent, text, undefined, worker.originPlace),
-    threadLink: worker => chat.placeLink(worker.house, worker.name),
+    threadLink: worker => chat.placeLink(worker.house, worker.name, worker.announcement?.place ?? worker.originPlace),
     rewrite: (worker, notice, text, link) => chat.rewrite(worker.house, notice, text, undefined, link),
     // Under that home's lock, while it is still the one the spawn was asked with (D-39): never one taken since.
     resetSession: (house, name, agent, owner) => homeAccess.ownedBy(house, name, owner).run(async (volume) => {
@@ -1724,7 +1724,10 @@ export async function startDaemon(deps: DaemonDeps) {
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       delivery.setPets(wanted);
-      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...houses.flatMap((house) =>
+      // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
+      const homes = homeProblems(knownChannelKinds(), houses);
+      for (const warning of homes) events.info(warning);
+      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...homes, ...houses.flatMap((house) =>
         house.channels.flatMap((channel) => {
           const problem = chat.problem(house.name, channelKey(channel));
           return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];

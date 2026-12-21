@@ -64,13 +64,20 @@ const environment = z.strictObject({ setup: setup.optional(), onStart: setup.opt
 // Display names accept any language, punctuation and emoji, on one printable line.
 const petTitle = z.string().trim().min(1).max(64).regex(/^[^\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]+$/u, "a display name is plain text on one line (no control or direction characters)");
 
+/**
+ * Where a bot's Household posts that belong to no conversation go (`Pet.home`): `web`, or the `chat` of one of its
+ * channels, as that channel's own field gives it (a Telegram id may be a bare YAML number). Which it names is checked
+ * against the channels when the config is applied: one that names nothing counts as unset, with a warning.
+ */
+const petHome = z.union([z.string(), z.number().int().safe()]).transform((value) => String(value).trim()).pipe(z.string().min(1, "home is empty: leave it out for the default").max(256));
+
 // `sibling:` (null) is a pet with all defaults. Emoji and title go into a thread name (Telegram: ≤ 128).
 // An agent's own settings (`AgentAdapter.settings`): camelCase keys, short values; which keys and values are right
 // is the agent's to say (`agentOf`), not the file's shape.
 const settingKey = z.string().regex(/^[a-z][a-zA-Z0-9]{0,31}$/, "a setting's key is a camelCase identifier");
 const settings = z.record(settingKey, z.string().trim().min(1).max(64)).optional();
 const pet = z
-  .strictObject({ cpus: petCpuSchema.optional(), memoryMiB: petMemorySchema.optional(), enabled: z.boolean().optional(), environment: environment.optional(), lifecycle: lifecycleSchema.optional(), agent: name.optional(), model: z.string().trim().min(1).max(64).optional(), reasoningEffort: z.string().trim().min(1).max(64).optional(), mode: z.string().trim().min(1).max(64).optional(), settings, key: name.optional(), title: petTitle.optional(), emoji: emoji.optional(), aliases: list(alias) })
+  .strictObject({ cpus: petCpuSchema.optional(), memoryMiB: petMemorySchema.optional(), enabled: z.boolean().optional(), environment: environment.optional(), lifecycle: lifecycleSchema.optional(), agent: name.optional(), model: z.string().trim().min(1).max(64).optional(), reasoningEffort: z.string().trim().min(1).max(64).optional(), mode: z.string().trim().min(1).max(64).optional(), settings, key: name.optional(), title: petTitle.optional(), emoji: emoji.optional(), aliases: list(alias), home: petHome.optional() })
   .nullable()
   .transform((value) => value ?? { aliases: [] });
 
@@ -416,7 +423,7 @@ export function parseHousehold(raw: unknown, source: string): Household {
       ...(value.sideworkerProfiles ? { sideworkerProfiles: value.sideworkerProfiles } : {}),
       ...(Object.keys(value.volumes).length ? { volumes: Object.entries(value.volumes).map(([name, { path, access, bots, note: said }]) => ({ name, path, access, bots, ...(said === undefined ? {} : { note: said }) })) } : {}),
       network: { kind: "allowlist", allow: [...value.network.allow, ...value.network.granted] },
-      pets: Object.entries(value.pets).map(([petName, { enabled, cpus, memoryMiB, environment, lifecycle, agent, model, reasoningEffort, mode, settings: own, key: keyName, title, emoji: mark, aliases }]) => ({
+      pets: Object.entries(value.pets).map(([petName, { enabled, cpus, memoryMiB, environment, lifecycle, agent, model, reasoningEffort, mode, settings: own, key: keyName, title, emoji: mark, aliases, home }]) => ({
         name: petName,
         ...(cpus === undefined ? {} : { cpus }),
         ...(memoryMiB === undefined ? {} : { memoryMiB }),
@@ -432,6 +439,7 @@ export function parseHousehold(raw: unknown, source: string): Household {
         title,
         ...(mark === undefined ? {} : { emoji: mark }),
         ...(aliases.length > 0 ? { aliases } : {}),
+        ...(home === undefined ? {} : { home }),
       })),
       people: { owners: value.people?.owners ?? [] },
       channels: value.channels.map(({ kind, name: shown, note: said, token, chat, pets, default: first, ...adapterFields }) => ({

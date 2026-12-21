@@ -395,8 +395,8 @@ test("a worker is announced at once in its parent's place, then shown up with it
   const events: string[] = [];
   const f = fixture({
     announce: async (worker, text) => { events.push(`announce ${worker.parent} ${worker.name}: ${text.split("\n")[0]}`); return { place: "parent-place", ref: "post-1" as never }; },
-    threadLink: async worker => `https://t.me/c/1/${worker.name}`,
-    rewrite: async (worker, notice, text, link) => { events.push(`${notice.ref} ${worker.name}: ${text.split("\n")[0]} [${link}]`); },
+    threadLink: async worker => ({ url: `https://t.me/c/1/${worker.name}`, channel: "telegram-private:1" }),
+    rewrite: async (worker, notice, text, link) => { events.push(`${notice.ref} ${worker.name}: ${text.split("\n")[0]} [${link?.url}]`); },
     prepareClosedNotice: (_house, name, remove) => { events.push(`prepare ${name}${remove ? " (remove)" : ""}`); return async () => { events.push(`closed ${name}`); }; },
   });
   await spawned(f, parent, task);
