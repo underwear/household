@@ -208,6 +208,8 @@ export function joining(channel: { pets: string[]; default?: string | null }, pe
 /**
  * The channel a bot's `home` names: `web` (the web chat), or the house's two-way channel of that chat that lists the
  * bot. Undefined when it has none set, or one that names nothing of the sort any more (dangling: it counts as unset).
+ * It matches by `chat` alone: two such channels of one chat (two Telegram bots in the owner's DMs, say) are one home
+ * to it, the first in config order.
  */
 export function homeChannel(kinds: ChannelKinds, house: House, pet: Pet): "web" | ChannelConfig | undefined {
   if (pet.home === undefined) return undefined;

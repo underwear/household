@@ -8,7 +8,7 @@ import { networkCard } from "../../src/app/network-requests";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
 import { DownloadRefused, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
-import { type Platform, channelKey, homeProblems, inboxKey, petPlaceKey, type ChannelConfig } from "../../src/core/channels";
+import { type Platform, channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { headAndTail, oneLine } from "../../src/core/excerpt";
 import type { House } from "../../src/core/household";
@@ -2076,7 +2076,7 @@ test("lost sessions clear the request pin and helpers cannot own other helpers' 
   await chat.stop();
 });
 
-test("peer reports to a helper's parent stay in the spawn place after the parent switches channels", async () => {
+test("a peer report between a helper and its parent goes to each side's home: the helper's spawn place, the parent's first private chat, whatever turn the parent is in", async () => {
   const { chat, opened } = setup();
   const house = work([DM, FAMILY]);
   house.pets.push({ name: "sw-pinned", chatPlace: INBOX, originPlace: INBOX, sideworker: { parent: "sibling", cwd: "/tmp" } });
@@ -3352,5 +3352,96 @@ test("the callers: a place link is the pet's place near its button, and a button
   expect(calls.some((call) => call.startsWith("send work/chair elsewhere"))).toBe(true);
   await fresh.say(text("Green", { place: SIBLING, ref: ref("answer") }));
   expect(await asked).toMatchObject({ kind: "answers" });
+  await chat.stop();
+});
+
+test("Igor's case, what the turn did not cause stays out of the group: lifecycle notices and reminders in the wife's addressed turn, failed chatter, dialogs, helpers from quiet turns, a stop's draft, an owner's scout", async () => {
+  const { chat, opened, calls, delivery } = setup();
+  await chat.setHouses([work([DM, FAMILY_GROUP])]);
+  const [dm, group] = opened;
+  Object.assign(group!, { inInbox: () => true });
+  const own = (channel: FakeChannel) => channel.calls.filter((call) => !call.startsWith("seen"));
+  const wife = (id: string, addressed: boolean) => message({ ref: ref(id), text: id, header: { ...message().header!, from: { id: "p9", name: "Wife", trust: "guest" }, channel: { ...CHANNEL, id: "c2" }, group: { addressed } } }, GROUP_INBOX);
+  // The wife addresses the bot in the group: lifecycle notices and the sign-in reminder still go home; the turn's own notice stays.
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "wife", messages: [wife("Sibling, what's for dinner?", true)] });
+  await chat.notice("work", "sibling", "Claude sign-in ends in 2 days", "notice", "home");
+  await chat.notice("work", "sibling", "Sibling stopped.", "notice", "home");
+  await chat.notice("work", "sibling", "Sibling asks to reach api.example.com", "notice", "turn");
+  // A helper spawned in that conversation starts there; an owner's scout run starts at home all the same.
+  expect(chat.spawnPlace("work", "sibling").origin).toBe(GROUP_INBOX);
+  expect(chat.spawnPlace("work", "sibling", undefined, true).origin).toBe(SIBLING);
+  // /stop from the DM: its result where it was typed, the unsent draft at home (the DM), never in the group.
+  delivery.interrupt = async () => ({ status: "stopped" as const, leftover: "dear, the plan is" });
+  await dm!.say(text("/stop", { place: SIBLING, ref: ref("stop-dm") }));
+  await waitFor(() => dm!.calls.some((call) => call.includes("was left unsent")));
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "wife" });
+  expect(own(group!)).toEqual(["notice General: Sibling asks to reach api.example.com"]);
+  expect(own(dm!)).toEqual([
+    "notice 🤖 Sibling: Claude sign-in ends in 2 days",
+    "notice 🤖 Sibling: Sibling stopped.",
+    "notice 🤖 Sibling: Sibling stopped",
+    'notice 🤖 Sibling: "dear, the plan is" was left unsent in Sibling\'s input: `house bot attach`',
+  ]);
+  // /stop typed in the group: its result there, its draft still at home.
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "again", messages: [wife("Sibling, again", true)] });
+  await group!.say(text("/stop", { ref: ref("stop-group") }));
+  await waitFor(() => dm!.calls.filter((call) => call.includes("was left unsent")).length === 2);
+  expect(own(group!).at(-1)).toBe("notice General: Sibling stopped");
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "again" });
+  // The wife's quiet line, interrupted by a restart: nobody waits for an answer, so no notice anywhere.
+  const before = [own(group!).length, own(dm!).length];
+  chat.onDelivery({ kind: "failed", house: "work", pet: "sibling", messages: [wife("dinner at 8?", false)], why: "interrupted" });
+  await Bun.sleep(20);
+  expect([own(group!).length, own(dm!).length]).toEqual(before);
+  // A quiet group turn: a helper spawned with no place starts at home, so its launch card and notices go to the DM.
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "quiet", messages: [wife("dinner at 8?", false)] });
+  const spawned = chat.spawnPlace("work", "sibling");
+  expect(spawned).toEqual({ channel: KEY, origin: SIBLING, publicOrigin: "pet:sibling@c1" });
+  void chat.ownerCard("work", "sibling", steps(), new AbortController().signal, spawned.channel, spawned.origin);
+  await waitFor(() => own(dm!).some((call) => call.includes("Send it?")));
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "quiet" });
+  // An owner's scout run with no turn at all: home, never "No unambiguous request place".
+  expect(chat.spawnPlace("work", "sibling", undefined, true).origin).toBe(SIBLING);
+  // A dialog at home is not answered by group chatter, nor by the owner's unaddressed line there; in the DM it is.
+  const asked = chat.ask("work", "sibling", color);
+  await waitFor(() => own(dm!).some((call) => call.includes("What color?")));
+  calls.length = 0;
+  await group!.say(text("Green", { ref: ref("igor-to-wife") }));
+  expect(calls.some((call) => call.startsWith("send work/sibling igor-to-wife"))).toBe(true);
+  expect(await Promise.race([asked, Bun.sleep(20).then(() => "waiting")])).toBe("waiting");
+  await dm!.say(text("Green", { place: SIBLING, ref: ref("answer") }));
+  expect(await asked).toMatchObject({ kind: "answers" });
+  expect(own(group!).filter((call) => call.includes("Send it?") || call.includes("What color?") || call.includes("unsent"))).toEqual([]);
+  await chat.stop();
+});
+
+test("a mixed batch in the group (Igor addresses the bot, his wife adds a line) is a conversation: its card and its live status stay there", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work([DM, FAMILY_GROUP])]);
+  const [dm, group] = opened;
+  Object.assign(group!, { inInbox: () => true });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "m", messages: [groupLine("Sibling, book a table", true), groupLine("wife: at 8", false)] });
+  chat.onDelivery({ kind: "progress", house: "work", pet: "sibling", event: { kind: "tool-started", tool: "Bash", summary: "book", action: { kind: "run", says: "Booking" }, turn: "m", call: "m-c" } });
+  await waitFor(() => group!.statuses.length > 0);
+  void chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
+  await waitFor(() => group!.calls.some((call) => call.includes("Send it?")));
+  expect(dm!.calls.filter((call) => call.includes("Send it?"))).toEqual([]);
+  expect(group!.statuses[0]).toStartWith("post status-1 🤖 Sibling: working Booking"); // titled as the bot, in the group
+  await chat.stop();
+});
+
+test("a turn in a forum topic is a conversation there: its card goes to the topic; a notice the turn did not cause goes home", async () => {
+  const FORUM: ChannelConfig = { kind: "telegram-group", token: "telegram-work", chat: "-1001234567890", pets: ["sibling", "chair"], default: "sibling" };
+  const topic = topicPlaceKey("500", channelKey(FORUM));
+  const { chat, opened } = setup();
+  await chat.setHouses([work([DM, FORUM])]);
+  const [dm, forum] = opened;
+  Object.assign(forum!, { listPlaces: () => [{ id: topic, kind: "topic", title: "Project" }] });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t", messages: [message({ ref: ref("in-topic") }, topic)] });
+  void chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
+  await waitFor(() => forum!.calls.some((call) => call.includes("Send it?")));
+  expect(forum!.calls.filter((call) => call.includes("Send it?"))).toEqual(["notice Project: <b>Send it?</b> {Send}{Don't send}"]);
+  await chat.notice("work", "sibling", "Sibling started.", "notice", "home");
+  expect(dm!.calls).toEqual(["notice 🤖 Sibling: Sibling started."]);
   await chat.stop();
 });
