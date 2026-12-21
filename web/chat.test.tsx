@@ -579,14 +579,15 @@ test("a session is tied to the tab while its bot is open, and closed when anothe
   expect(clock.pending()).toEqual([]);
 });
 
-test("a Household card too long to show draws its one line in Household's frame, with its buttons; a malformed /secret the daemon withheld shows nothing of it", async () => {
+test("a Household card too long to show draws its one line in Household's frame, its buttons disabled; a malformed /secret the daemon withheld shows nothing of it", async () => {
   const { TOO_LONG } = await import("../src/app/chat-views");
-  const long = entry("m30", "", { from: { kind: "household", as: "card" }, body: { markup: "nodes", nodes: [{ t: "p", c: [{ t: "text", v: TOO_LONG }] }] }, buttons: { rows: [["Allow", "Deny"]], state: "tok", pressable: true } });
+  const long = entry("m30", "", { from: { kind: "household", as: "card" }, body: { markup: "nodes", nodes: [{ t: "p", c: [{ t: "text", v: TOO_LONG }] }] }, buttons: { rows: [["Allow", "Deny"]], state: "", pressable: false } });
   const html = renderToStaticMarkup(<ChatMessage entry={long} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
   expect(html).toContain('class="chat-frame"');
   expect(html).toContain(TOO_LONG.replaceAll("'", "&#x27;"));
   expect(html).not.toContain("chat-outside");
-  expect(html).toContain(">Allow</button>");
+  expect(html).toContain('<button type="button" class="btn small" disabled="">Allow</button>'); // too long to review: never pressable (D-50)
+  expect(html).not.toMatch(/<button type="button" class="btn small">/);
   // Sent by hand (not through the composer, which refuses it): the daemon withholds it, and the chat echoes nothing.
   const session = new ChatSession("work", "owl", fakeApi({ chatSend: async () => ({ withheld: true as const }) }), fakeClock(), () => {});
   await session.open();

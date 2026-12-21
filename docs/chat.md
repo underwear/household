@@ -34,6 +34,7 @@ In Telegram, `/secret` works too, but there your message has already reached Tel
 ## Limits
 
 - **No files** either way, yet: send them through a messenger.
+- **An approval is shown in full, or refused.** You only approve what you can read: a request whose card would be too long to show in full in any chat is refused, and nothing is done. A notice that is too long says so here instead of being cut.
 - **No notifications**: the web chat shows what comes only while it is open. Keep a messenger for what should reach your phone.
 - **It pauses when you are away.** After 15 minutes without a key pressed or a click in the tab, the chat stops checking for new messages; anything you do starts it again. Nothing is lost meanwhile.
 - **Masking is a courtesy.** The chat hides the values of the workspace's saved secrets where they show up in a bot's words, and the composer's dots keep a `/secret` from someone looking at your screen. Short values, a value you replaced since, or one a bot wrote out in another form can still show. It is your own view, so this is tidiness, not protection: what protects a secret is that the bot never had it.
