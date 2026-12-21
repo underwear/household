@@ -2,7 +2,7 @@ import { widgetTools } from "./widgets";
 import { randomUUID } from "node:crypto";
 import { topicPlaceKey } from "../../core/channels";
 import type { Attachment, OutgoingAttachment } from "../../core/attachment";
-import { DownloadRefused, inboxPostText, RateLimited, StatusGone, type Channel, type InboxPost, type Choices, type LinkButton, type InboundMessage, type MessageRef, type Place, type PostRef, type SenderRef, type StatusView } from "../../core/channel";
+import { DownloadRefused, inboxPostText, RateLimited, StatusGone, type Channel, type InboxPost, type Choices, type LinkButton, type InboundMessage, type MessageRef, type Place, type PostRef, type SeenChat, type SenderRef, type StatusView } from "../../core/channel";
 import { TelegramError } from "./bot-api";
 import { pause, type BotChat, type TelegramBot } from "./bot";
 import { isTelegramId } from "./kind";
@@ -18,6 +18,7 @@ export { TelegramBot, type TelegramBotOptions, type TelegramState } from "./bot"
 export { isTelegramId, telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "./kind";
 export { checkBotToken, getMe, isBotToken, isRefusedToken, telegramBotToken, type BotInfo } from "./token";
 export { checkGroup, groupProblems, watchSetup } from "./first-contact";
+export { SeenChats, watchChats } from "./chats";
 
 /** Notices start so, in bold: a pet's reply cannot impersonate this prefix, even through formatting. */
 const NOTICE = "🏠 Household:";
@@ -210,6 +211,11 @@ export class TelegramChannel implements Channel, BotChat {
 
   stop(): Promise<void> {
     return this.bot.leave(this);
+  }
+
+  /** The groups its bot has seen while it polled (every channel of the bot sees the same). */
+  seenChats(): SeenChat[] {
+    return this.bot.seenChats();
   }
 
   /** Every piece of a pet's text that opens like a notice gets the place's title in front (room is left for it). */

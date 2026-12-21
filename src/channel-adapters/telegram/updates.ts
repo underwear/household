@@ -11,6 +11,8 @@ export interface Update {
   callback_query?: CallbackQuery;
   widget_query?: { id: string; from: CallbackQuery["from"]; chat?: { id: number }; message_id?: number; type: { type: string }; data: string };
   message_reaction?: MessageReaction;
+  /** The bot added to a chat, promoted there or taken out: for the chats it sees (`SeenChats`), no channel's. */
+  my_chat_member?: { chat: { id: number }; date: number; new_chat_member?: { status?: string } };
 }
 
 /** One reaction: a standard emoji, or one Household names by its type (`custom_emoji`, `paid`, …). */

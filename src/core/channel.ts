@@ -127,6 +127,18 @@ export interface ChannelTool {
 }
 
 /**
+ * A chat a channel's bot is in or was written to in, as its messenger names it, for the owner to pick as a new
+ * channel's chat: its id there (the config's `chat`), its title as its members wrote it (untrusted text: shown as
+ * text only, `shownChatTitle`), its type in the messenger's words (a group, a forum), and when it was last seen.
+ */
+export interface SeenChat {
+  id: string;
+  title: string;
+  type: string;
+  at: number;
+}
+
+/**
  * One chat of a house (a channel of its config), in Household's terms. Every pet placed in it has its own place
  * there (a thread, …); the inbox is where people write to the house as a whole (Telegram: General). Core owns the
  * shape; a channel adapter (src/channel-adapters/<name>/) fills it in and keeps everything about its service to
@@ -154,6 +166,11 @@ export interface Channel {
   createPlace?(title: string): Promise<Place>;
   /** This pet's place is shown directly in the inbox, so forwarding notices would duplicate the conversation. */
   inInbox?(place: Place): boolean;
+  /**
+   * Optional: the other chats its bot has seen while this channel listened (groups it was added to or written in,
+   * newest first), read from what the channel receives anyway: never a second connection to the messenger.
+   */
+  seenChats?(): SeenChat[];
   /** Whether sender `ref` is the person the config names by `id` (in `people.owners`: a Telegram user id, …). */
   isSender(ref: SenderRef, id: string): boolean;
   /**

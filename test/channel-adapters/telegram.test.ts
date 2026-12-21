@@ -78,7 +78,7 @@ test("the channel's chat arrives; any other chat is ignored, one log line for ea
   await waitFor(() => received.length === 2);
   await Bun.sleep(50);
   expect(received.map((message) => message.ref)).toEqual([ref(7), ref(9)]);
-  expect(api.sent("getUpdates").at(-1)).toMatchObject({ offset: 6, allowed_updates: ["message", "edited_message", "callback_query", "message_reaction", "widget_query"] });
+  expect(api.sent("getUpdates").at(-1)).toMatchObject({ offset: 6, allowed_updates: ["message", "edited_message", "callback_query", "message_reaction", "widget_query", "my_chat_member"] });
 });
 
 test("two channels on one bot: one poller, each chat's updates to its channel, each chat's refs and threads its own", async () => {
