@@ -5,7 +5,7 @@ import { chatListOrder, ChatList, agentState, type ChatAgent } from "./component
 import { ChatMessage, LocalMessage } from "./components/chat-message";
 import { ChatPoller, mergeEntries, type PollClock } from "./components/chat-poll";
 import { ChatSession, isSecretCommand, isSecretDraft, sentOutcome, type ChatSessionApi } from "./components/chat-session";
-import { attachSession, ChatThread, Composer, composerChange, composerField, composerSubmit, EMPTY_COMPOSER, MALFORMED_SECRET, sendsOnKey, botNotice } from "./components/chat-thread";
+import { attachSession, problemLine, ChatThread, Composer, composerChange, emptyChatLine, startsSecret, withSecretPrefix, composerField, composerSubmit, EMPTY_COMPOSER, MALFORMED_SECRET, sendsOnKey, botNotice } from "./components/chat-thread";
 import { MarkdownRenderer } from "./markdown-renderer";
 import { cardsFor } from "../src/app/dialog-cards";
 import { richNodes } from "../src/core/rich-text";
@@ -595,4 +595,130 @@ test("a Household card too long to show draws its one line in Household's frame,
   expect(await session.send("/secretqa hunter2hunter2")).toEqual({});
   expect(session.state.local.map((bubble) => bubble.kind)).toEqual(["withheld"]);
   expect(JSON.stringify(session.state)).not.toContain("hunter2");
+});
+
+test("a path that starts like /secret is ordinary words, typed or pasted; a real secret draft stays masked even edited into a path", () => {
+  // Typed letter by letter, and pasted whole: never masked, never refused.
+  const path = "/secrets/config.ts should change";
+  let state = EMPTY_COMPOSER;
+  for (let at = 1; at <= path.length; at++) {
+    state = composerChange(state, path.slice(0, at));
+    expect([path.slice(0, at), state.secret]).toEqual([path.slice(0, at), false]);
+  }
+  expect(composerSubmit(state)).toEqual({ send: path });
+  expect(composerSubmit(typed(path))).toEqual({ send: path });
+  expect(isSecretDraft(path)).toBe(false); // sent, it shows as words, not as "Withheld"
+  // A secret draft: masked once its first word is written out; edited into a path, still masked and refused.
+  expect(startsSecret("/secret")).toBe(false);
+  expect(startsSecret("/secret ")).toBe(true);
+  expect(startsSecret("/secretqa v")).toBe(true);
+  const edited = typed("/secret X hunter2hunter2 a.com", "/secrets/X hunter2hunter2 a.com");
+  expect(edited.secret).toBe(true);
+  expect(composerSubmit(edited)).toEqual({ refuse: MALFORMED_SECRET });
+  // 🔒 Secret puts the prefix in front of what is there, once.
+  expect(withSecretPrefix("")).toBe("/secret ");
+  expect(withSecretPrefix("  hunter2hunter2")).toBe("/secret hunter2hunter2");
+  expect(withSecretPrefix("/secret X v a.com")).toBe("/secret X v a.com");
+  expect(typed(withSecretPrefix("hunter2hunter2")).secret).toBe(true);
+});
+
+test("a new conversation says where a secret goes, by who it is with: a bot never sees it, a scout run's VM gets it", () => {
+  expect(emptyChatLine({ title: "Owl", role: "bot" }, "🦉")).toBe("Talk to 🦉 Owl here: no messenger needed. To give it a secret, use 🔒 Secret: the value never reaches the bot or the chat.");
+  const scout = emptyChatLine({ title: "Shopper", role: "scout" }, "🧭");
+  expect(scout).toContain("the value goes into this run's own VM");
+  expect(scout).not.toContain("never reaches the bot");
+});
+
+test("a Load earlier answer that comes after the chat started over from the newest is dropped: no gap", async () => {
+  const clock = fakeClock();
+  const messages = numbered(1, 120);
+  let hold: ((view: ChatPageView) => void) | undefined;
+  const chat = conversation(messages);
+  const read = chat.api.chatMessages;
+  chat.api.chatMessages = (house, pet, page, signal) => page.before === "m71" ? new Promise((done) => { hold = done; }) : read(house, pet, page, signal);
+  const session = new ChatSession("work", "owl", chat.api, clock, () => {});
+  await session.open();
+  await flush();
+  const loading = session.loadEarlier();
+  expect(session.state.loadingEarlier).toBe(true);
+  // Meanwhile 700 more came while hidden: the poll starts over from the newest.
+  session.visible(false);
+  messages.push(...numbered(121, 820));
+  session.visible(true);
+  await clock.advance(10);
+  const restarted = session.state.entries.map((each) => each.id);
+  expect(restarted.at(-1)).toBe("m820");
+  expect(session.state.more).toBe(true);
+  hold!(page(numbered(21, 70), true)); // the late answer, for the old window
+  await loading;
+  expect(session.state.entries.map((each) => each.id)).toEqual(restarted);
+  expect(session.state.more).toBe(true);
+  expect(session.state.loadingEarlier).toBe(false);
+});
+
+test("two 409s at once share one reopen, and a bot switch leaves no poll behind", async () => {
+  const clock = fakeClock();
+  const held: (() => void)[] = [];
+  const api = fakeApi({ chatSend: async () => { throw new ApiError("owl was replaced since this chat was opened: reload it", 409, {}); } });
+  const channels = api.chatChannels;
+  let opened = 0;
+  api.chatChannels = async (...args) => { if (++opened > 1) await new Promise<void>((done) => held.push(done)); return channels(...args); };
+  const session = new ChatSession("work", "owl", api, clock, () => {});
+  await session.open();
+  await flush();
+  api.replace("i2");
+  const first = session.send("one");
+  const second = session.send("two");
+  await flush();
+  expect(held).toHaveLength(1); // one reopen for both
+  for (const done of held.splice(0)) done();
+  expect(await first).toEqual({ restore: "one" });
+  expect(await second).toEqual({ restore: "two" });
+  expect(session.state.incarnation).toBe("i2");
+  const reads = () => api.calls.filter((call) => call.method === "messages").length;
+  await clock.advance(1500);
+  session.close(); // another bot opens
+  const after = reads();
+  await clock.advance(60_000);
+  expect(reads()).toBe(after);
+  expect(clock.pending()).toEqual([]);
+});
+
+test("a chat that cannot open retries only while the tab is shown and in use: never 'Trying again' under 'Paused'", async () => {
+  const clock = fakeClock();
+  let down = true;
+  const api = fakeApi();
+  const channels = api.chatChannels;
+  api.chatChannels = async (...args) => { if (down) throw new Error("down"); return channels(...args); };
+  let attempts = 0;
+  const counting = { ...api, chatChannels: async (...args: Parameters<typeof api.chatChannels>) => { attempts++; return api.chatChannels(...args); } };
+  const session = new ChatSession("work", "owl", counting, clock, () => {});
+  await session.open();
+  expect(attempts).toBe(1);
+  // Hidden: the retry comes due and waits.
+  session.visible(false);
+  await clock.advance(3000);
+  expect(attempts).toBe(1);
+  await clock.advance(60_000);
+  expect(attempts).toBe(1);
+  session.visible(true); // shown again: it tries at once
+  await flush();
+  expect(attempts).toBe(2);
+  // Idle 15 minutes: the retry waits, and the chat says Paused (the thread hides "Trying again" then).
+  await clock.advance(10_000); // the 10 s retry, still in use
+  expect(attempts).toBe(3);
+  await clock.advance(16 * 60_000);
+  const idleAttempts = attempts;
+  await clock.advance(60_000);
+  expect(attempts).toBe(idleAttempts);
+  expect(session.state.idle).toBe(true);
+  expect(session.state.problem).toBe("down");
+  expect(problemLine(session.state)).toBeUndefined(); // only "Paused" shows
+  expect(problemLine({ problem: "down", idle: false })).toBe("Can't read the chat: down. Trying again.");
+  down = false;
+  session.input();
+  await flush();
+  expect(session.state.idle).toBe(false);
+  expect(session.state.status).toBe("ready");
+  expect(session.state.problem).toBeUndefined();
 });
