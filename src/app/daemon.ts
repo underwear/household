@@ -943,8 +943,10 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     petTitle: (house, pet) => petDisplay(appliedHousehold?.houses.find(({ name }) => name === house)?.pets.find(({ name }) => name === pet) ?? { name: pet }),
     screen: (domain) => screenHost(domain, deps.networkResolve ?? systemResolve, ownAddresses, undefined, true),
-    choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal),
-    notice: (house, pet, text) => chat.notice(house, pet, text, "notice", "turn"), // a bot's title and a checked host name in Household's words; the turn's request
+    // Its card and notices where the bot asked (`admit`), as it asked: a bot's title and a checked host name in Household's words.
+    admit: (house, pet) => chat.admission(house, pet),
+    choose: (house, pet, card, signal, at) => chat.ownerCard(house, pet, card, signal, undefined, undefined, at),
+    notice: (house, pet, text, at) => chat.notice(house, pet, text, "notice", at ?? "turn"),
     deferScreen: (house,pet)=>!!scouts.run(house,pet),
     // A routine scout run: its card says its pet's messages reached it unreviewed, and an allow ends routine at once.
     facts: (house,pet)=>scouts.networkFacts(house,pet),
@@ -990,7 +992,8 @@ export async function startDaemon(deps: DaemonDeps) {
       await config.removeSecret(house, name, expected);
       await applySecrets();
     },
-    choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal),
+    // A secret's card always at the bot's private home (else the web chat): never typed where others read.
+    choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal, undefined, undefined, chat.privateAdmission(house, pet)),
     notice: (house, pet, text) => chat.secretNotice(house, pet, text),
     notify: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
     log: text => events.info(text),
@@ -1016,7 +1019,8 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     // A restart with notice supersedes a relaunch waiting for idle: it restarts the VM with the new launch anyway.
     prepareRestart: (house, pet, notice) => { forgetRelaunch(house, pet); return delivery.prepareRestart(house, pet, undefined, "restart", notice); },
-    choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal),
+    admit: (house, pet) => chat.admission(house, pet),
+    choose: (house, pet, card, signal, at) => chat.ownerCard(house, pet, card, signal, undefined, undefined, at),
     notify: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
     log: text => events.info(text),
     botErrors: botError,
@@ -1030,7 +1034,8 @@ export async function startDaemon(deps: DaemonDeps) {
     house: name => appliedHousehold?.houses.find(h => h.name === name),
     ready: async caller => (await pets.status(placed)).some(p => p.house === caller.house && p.pet === caller.pet && p.state === "running"),
     open: (caller, port, settings, signal) => previewGateway.open({ machine: petContainer(caller.house, caller.pet), port, ...settings, signal }),
-    choose: (caller, card, signal) => chat.ownerCard(caller.house, caller.pet, card, signal),
+    admit: (caller) => chat.admission(caller.house, caller.pet),
+    choose: (caller, card, signal, at) => chat.ownerCard(caller.house, caller.pet, card, signal, undefined, undefined, at),
     notify: (caller, text) => { delivery.send(caller.house, caller.pet, { origin: "internal", text }); },
     log: (caller, text) => events.info(`bot ${caller.house}/${caller.pet}: preview ${text}`),
     botErrors: botError,

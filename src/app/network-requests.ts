@@ -7,7 +7,7 @@ import { canonicalAddress, isLanAddress, isPublicAddress } from "../core/private
 import { carriesHouseholdTag } from "../core/tags";
 import type { Screened } from "../infra/public-resolve";
 import type { KeyValueStore } from "../infra/sqlite-store";
-import type { OwnerCard } from "./chat";
+import type { Admission, OwnerCard } from "./chat";
 import { cardText, html } from "../core/card";
 
 export const NETWORK_CHOICES = [["Allow 15 min"], ["Allow forever"], ["Deny"]];
@@ -81,9 +81,11 @@ export interface NetworkRequestOptions {
   /** Where a domain resolves (`screenHost`, the local network let through and marked `lan`), refused when on this machine or a reserved range, within a deadline. */
   screen(domain: string): Promise<Screened>;
   /** Household's card (`networkCard`): only its owner moves it; it resolves to its decided step, undefined on abort/disconnection. */
-  choose(house: string, pet: string, card: OwnerCard<NetworkStep>, signal: AbortSignal): Promise<NetworkStep | undefined>;
+  choose(house: string, pet: string, card: OwnerCard<NetworkStep>, signal: AbortSignal, at?: Admission): Promise<NetworkStep | undefined>;
   /** Tells the pet's owner, in its chat, of a request Household refused without asking. */
-  notice(house: string, pet: string, text: string): Promise<void>;
+  notice(house: string, pet: string, text: string, at?: Admission): Promise<void>;
+  /** Where the card and notices of a request belong, taken as the bot asks (`Chat.admission`): never a turn that starts while its address is checked. */
+  admit?(house: string, pet: string): Admission;
   /**
    * Persist the exact domain:port pair, including the default port, as a grant: it reaches public addresses only.
    * `lan`: a local network address the owner approved, kept as their own allowlist entry.
@@ -218,6 +220,7 @@ export class NetworkRequests {
   }
 
   async request(house: string, pet: string, rawDomain: string, rawReason: string, rawPort: number = 443, signal?: AbortSignal): Promise<NetworkRequestResult> {
+    const at = this.options.admit?.(house, pet);
     const domain = requestDomain(rawDomain);
     const port = requestPort(rawPort);
     const reason = requestReason(rawReason);
@@ -238,7 +241,7 @@ export class NetworkRequests {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     signal?.addEventListener("abort", cancel, { once: true });
-    const result = this.decide(house, pet, domain, port, reason, controller);
+    const result = this.decide(house, pet, domain, port, reason, controller, at);
     this.pending.set(key, { house, pet, reason, controller, result });
     try { return await result; } finally {
       signal?.removeEventListener("abort", cancel);
@@ -287,7 +290,7 @@ export class NetworkRequests {
     });
   }
 
-  private async decide(house: string, pet: string, domain: string, port: number, reason: string, controller: AbortController): Promise<NetworkRequestResult> {
+  private async decide(house: string, pet: string, domain: string, port: number, reason: string, controller: AbortController, at?: Admission): Promise<NetworkRequestResult> {
     let timeout = false;
     const cancelTimer = this.clock.after(this.options.waitMs ?? WAIT_MS, () => { timeout = true; controller.abort(); });
     try {
@@ -301,7 +304,7 @@ export class NetworkRequests {
       const title = this.options.petTitle(house, pet);
       if ("failed" in screened) return { domain, port, status: "unresolvable", message: "The domain does not resolve to any address; nothing was asked of your owner. Check the name." };
       if ("private" in screened) {
-        await this.options.notice(house, pet, `Denied ${title} access to ${shown(domain, port)}: it points to ${screened.private}, this machine or a reserved address, which chat never grants. If it is needed, add it to the workspace's allowlist yourself.`).catch(() => {});
+        await this.options.notice(house, pet, `Denied ${title} access to ${shown(domain, port)}: it points to ${screened.private}, this machine or a reserved address, which chat never grants. If it is needed, add it to the workspace's allowlist yourself.`, at).catch(() => {});
         return { domain, port, status: "refused", message: "The domain resolves to this machine or a reserved address. Household never grants such a domain from chat; your owner was told and may add it to the workspace's allowlist themselves." };
       }
       let { addresses } = screened;
@@ -320,7 +323,7 @@ export class NetworkRequests {
           ]), ...this.options.facts?.(house, pet) ?? []],
       });
       // The wait runs on through the card's confirmation step: a timeout closes it wherever it is.
-      const decided = await Promise.race([this.options.choose(house, pet, networkCard(text, `${domain}:${port}`, deferred || ((lan || offPublic({ host: domain, port })) && !literal), lan), controller.signal), cancelled]);
+      const decided = await Promise.race([this.options.choose(house, pet, networkCard(text, `${domain}:${port}`, deferred || ((lan || offPublic({ host: domain, port })) && !literal), lan), controller.signal, at), cancelled]);
       if (controller.signal.aborted || this.stopped) return { domain, port, status: timeout ? "timeout" : "cancelled" };
       if (!this.options.policy(house, pet)) return { domain, port, status: "unavailable" };
       if (decided?.step !== "resolved") return { domain, port, status: "unavailable" };
@@ -332,7 +335,7 @@ export class NetworkRequests {
         if(!checked||controller.signal.aborted)return {domain,port,status:"cancelled"};
         if("failed" in checked)return {domain,port,status:"unresolvable"};
         // A scout's owner approved a name unseen: it never leads into the local network.
-        if("private" in checked||checked.lan!==undefined){await this.options.notice(house,pet,"Access refused: the approved domain resolves to a non-public address.");return {domain,port,status:"refused"};}
+        if("private" in checked||checked.lan!==undefined){await this.options.notice(house,pet,"Access refused: the approved domain resolves to a non-public address.",at);return {domain,port,status:"refused"};}
         addresses=checked.addresses;
       }
       return await this.write(async () => {

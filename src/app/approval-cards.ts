@@ -1,5 +1,5 @@
 import type { PostedNotice } from "../core/channel";
-import type { Chat } from "./chat";
+import type { Admission, Chat } from "./chat";
 import { connectorWriteCard, connectorWriteResult, type ConnectorWriteApproval } from "./connector-writes";
 import { mailApprovalCard, mailApprovalResult } from "./mail-approval";
 import type { MailApproval } from "./mail-connectors";
@@ -12,7 +12,7 @@ const MAX_EARLY = 100;
  * the bot's owner in its chat, and once what it asked for is over, whichever way (made, denied, expired, failed), its
  * result written at the end of the same card («Sent ✓ 09:41», in Household's `timezone`). Each card is forgotten then.
  */
-export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard">, timezone: () => string, now: () => number = Date.now): { connector: ConnectorWriteApproval; mail: MailApproval; open: () => number } {
+export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partial<Pick<Chat, "admission">>, timezone: () => string, now: () => number = Date.now): { connector: ConnectorWriteApproval; mail: MailApproval; open: () => number } {
   const cards = new Map<string, { house: string; notice: PostedNotice }>();
   /**
    * Ends that came before their card was up (cancelled while it was being posted): written when it is, never held in
@@ -27,10 +27,11 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard">, timezon
     const { text, line } = ended.result();
     void chat.endCard(house, notice, text, line);
   };
-  const ask = async (house: string, pet: string, id: string, card: (posted: (notice: PostedNotice) => void) => Parameters<Chat["ownerCard"]>[2], signal: AbortSignal) => {
+  const ask = async (house: string, pet: string, id: string, card: (posted: (notice: PostedNotice) => void) => Parameters<Chat["ownerCard"]>[2], signal: AbortSignal, at?: Admission) => {
     try {
-      // Its end is written once, by `end`, whichever way it ends: never «the request closed» before «Expired».
-      const answer = await chat.ownerCard(house, pet, { ...card(posted(house, id)), endedElsewhere: true }, signal);
+      // Its end is written once, by `end`, whichever way it ends: never «the request closed» before «Expired». Where it
+      // goes was taken as the bot asked (`at`): never the conversation of a turn that started while it was prepared.
+      const answer = await chat.ownerCard(house, pet, { ...card(posted(house, id)), endedElsewhere: true }, signal, undefined, undefined, at);
       return answer === "approved" || answer === "denied" ? answer : undefined;
     } catch (error) {
       cards.delete(id);
@@ -55,11 +56,13 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard">, timezon
     /** Cards up and waiting for their end. */
     open: () => cards.size,
     connector: {
-      ask: (caller, write, signal) => ask(caller.house, caller.pet, write.id, (posted) => connectorWriteCard(write, now(), posted), signal),
+      admit: (caller) => chat.admission?.(caller.house, caller.pet) ?? {},
+      ask: (caller, write, signal, at) => ask(caller.house, caller.pet, write.id, (posted) => connectorWriteCard(write, now(), posted), signal, at),
       settled: (caller, write) => end(caller.house, write.id, () => connectorWriteResult(write, new Date(now()), timezone())),
     },
     mail: {
-      ask: (caller, send, signal) => ask(caller.house, caller.pet, send.id, (posted) => mailApprovalCard(send, now(), posted), signal),
+      admit: (caller) => chat.admission?.(caller.house, caller.pet) ?? {},
+      ask: (caller, send, signal, at) => ask(caller.house, caller.pet, send.id, (posted) => mailApprovalCard(send, now(), posted), signal, at),
       settled: (caller, send, approved) => end(caller.house, send.id, () => mailApprovalResult(send, new Date(now()), timezone(), approved)),
     },
   };

@@ -5,7 +5,7 @@ import { html } from "../core/card";
 import type { PostedNotice } from "../core/channel";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
-import type { OwnerCard } from "./chat";
+import type { Admission, OwnerCard } from "./chat";
 import { GOOGLE_OPERATIONS } from "../infra/google/operations";
 import { SLACK_OPERATIONS } from "../infra/slack/operations";
 import { MICROSOFT_OPERATIONS } from "../infra/microsoft/operations";
@@ -29,7 +29,9 @@ interface Write extends ConnectorWriteView { house: string; pet: string; key: st
 /** What a deleted bot's records from before incarnations are stamped with: no live incarnation is ever this. */
 const RETIRED = "retired";
 export interface ConnectorWriteApproval {
-  ask(caller: PetIdentity, write: ConnectorWriteView, signal: AbortSignal): Promise<"approved" | "denied" | undefined>;
+  ask(caller: PetIdentity, write: ConnectorWriteView, signal: AbortSignal, at?: Admission): Promise<"approved" | "denied" | undefined>;
+  /** Where its card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while the change is prepared. */
+  admit?(caller: PetIdentity): Admission;
   /** A change the owner was asked for is over, whichever way (made, denied, expired, failed, unknown): its card says so. */
   settled?(caller: PetIdentity, write: ConnectorWriteView): void;
 }
@@ -161,6 +163,7 @@ export class ConnectorWrites {
    */
   run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; label?: string; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }): Promise<T> {
     if (this.stopped) throw new HouseholdError("Connector approvals are stopped");
+    const at = this.approval?.admit?.(input.caller);
     if (!input.clientRequestId || !/^[A-Za-z0-9._:-]{1,100}$/.test(input.clientRequestId)) throw new HouseholdError("This connection asks for approval. Supply a stable clientRequestId for this intended change; reuse it when checking the same request.");
     input.validate(); input.signal.throwIfAborted();
     const key = digest([input.caller.house, input.caller.pet, input.provider, input.connection, input.clientRequestId]);
@@ -184,11 +187,11 @@ export class ConnectorWrites {
     this.store.set(USED + key, fingerprint); this.put(w);
     const controller = new AbortController(); this.active.set(w.id, controller);
     const combined = AbortSignal.any([input.signal, controller.signal]);
-    const job = this.perform(w, input, controller, combined);
+    const job = this.perform(w, input, controller, combined, at);
     this.jobs.set(w.id, job);
     return job.finally(() => { this.jobs.delete(w.id); this.active.delete(w.id); }) as Promise<T>;
   }
-  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; requireApproval?: boolean; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }, controller: AbortController, signal: AbortSignal) {
+  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; requireApproval?: boolean; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }, controller: AbortController, signal: AbortSignal, at?: Admission) {
     const timer = setTimeout(() => controller.abort(), Math.max(0, Date.parse(w.expiresAt) - this.now()));
     let abort!: () => void;
     try {
@@ -205,7 +208,7 @@ export class ConnectorWrites {
         try { const preview = input.preview(w.params); if (preview && showsAll(preview, w.params)) { w.preview = preview; this.put(w); } } catch { /* the generic card */ }
       }
       const asked = input.requireApproval !== false;
-      const answer = !asked ? "approved" : await Promise.race([this.approval?.ask(input.caller, view(w), signal), cancelled]);
+      const answer = !asked ? "approved" : await Promise.race([this.approval?.ask(input.caller, view(w), signal, at), cancelled]);
       if (answer !== "approved" || signal.aborted || this.now() >= Date.parse(w.expiresAt)) {
         w.state = answer === "denied" && !signal.aborted ? "denied" : "cancelled";
         w.detail = signal.aborted ? "Approval expired, access was revoked or the call was cancelled." : "No owner approval was granted. Nothing changed.";

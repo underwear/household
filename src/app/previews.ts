@@ -3,7 +3,7 @@ import { houseFeatures, previewSettings } from "../core/house-features";
 import type { House } from "../core/household";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
-import type { OwnerCard } from "./chat";
+import type { Admission, OwnerCard } from "./chat";
 import { cardText, html } from "../core/card";
 import { HouseholdError } from "../core/errors";
 import { botErrors, failureLog, type BotErrors } from "./bot-errors";
@@ -15,13 +15,15 @@ export interface PreviewView extends PetIdentity {
   requested_at: string; url?: string; expires_at?: string;
 }
 export interface PreviewListener { url: string; close(): Promise<void> }
-interface Entry { view: PreviewView; reason: string; controller: AbortController; cancelTimer(): void; listener?: PreviewListener; done: boolean; result?: string; opening?: Promise<Decision>; closing?: Promise<void> }
+interface Entry { view: PreviewView; at?: Admission; reason: string; controller: AbortController; cancelTimer(): void; listener?: PreviewListener; done: boolean; result?: string; opening?: Promise<Decision>; closing?: Promise<void> }
 type Decision = { state: "waiting" } | { state: "done"; text: string };
 export interface PreviewDeps {
   house(name: string): House | undefined;
   ready(caller: PetIdentity): Promise<boolean>;
   open(caller: PetIdentity, port: number, settings: { bindAddress: string; publicHost: string }, signal: AbortSignal): Promise<PreviewListener>;
-  choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal): Promise<Decision | undefined>;
+  choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal, at?: Admission): Promise<Decision | undefined>;
+  /** Where a request's card belongs, taken as the bot asks (`Chat.admission`). */
+  admit?(caller: PetIdentity): Admission;
   notify(caller: PetIdentity, text: string): void;
   log(caller: PetIdentity, text: string): void;
   /** What the bot (and the card) may say of a preview that could not open (app/bot-errors.ts); the owner's log has the rest. */
@@ -57,7 +59,7 @@ export class Previews {
     if (existing?.done) throw new HouseholdError("This preview is closing; retry once it has closed.");
     if (existing) return { ...existing.view };
     if (this.list(caller).length >= 8) throw new HouseholdError("Close a preview before requesting another (8 per bot maximum).");
-    const entry: Entry = { view: { ...caller, id: crypto.randomUUID(), port: args.port, title, status: "pending", requested_at: new Date(this.clock.now()).toISOString() }, reason, controller: new AbortController(), cancelTimer: () => {}, done: false };
+    const entry: Entry = { at: this.deps.admit?.(caller), view: { ...caller, id: crypto.randomUUID(), port: args.port, title, status: "pending", requested_at: new Date(this.clock.now()).toISOString() }, reason, controller: new AbortController(), cancelTimer: () => {}, done: false };
     this.entries.set(entry.view.id, entry);
     entry.cancelTimer = this.clock.after(PREVIEW_WAIT_MS, () => { this.track(this.finish(entry, "approval timed out")); });
     this.deps.log(caller, `requested ${entry.view.id} port ${entry.view.port}`);
@@ -96,7 +98,7 @@ export class Previews {
           entry.opening = this.approve(entry, settings);
           return entry.opening;
         },
-      }, entry.controller.signal);
+      }, entry.controller.signal, entry.at);
       if (!result && !entry.done) await this.finish(entry, "request unavailable");
     } catch { await this.finish(entry, "request unavailable"); }
   }
