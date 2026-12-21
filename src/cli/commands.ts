@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import type { ApiAnswer, ApiCall } from "../app/daemon";
 import { formatLogLine, formatLogTime, LOG_KINDS, readLog, type LogFilter, type LogKind, type LogPage } from "../app/household-log";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogView } from "../app/pet-logs";
-import type { HouseView, KeyView, SecretView } from "../app/web-views";
+import type { ChatWatchStartView, ChatWatchView, HouseView, KeyView, SecretView } from "../app/web-views";
 import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
 import type { WriteView } from "../app/web-views";
 import { runOutcome, type CronJob, type CronRun } from "../core/cron";
@@ -39,6 +39,11 @@ export const MORE_USAGE = `  house workspace show <workspace>             a work
   house key set <name> [--note <text>] [--value <value>]
                                  change a key's note or value (the value from stdin when neither is given)
   house channel set <workspace> <chat> [--bots a,b] [--default a] [--name <name>] [--note <text>] [--token <token>] [--app-token <xapp-token>] [--forward-general on|off]
+  house channel chats <workspace> <chat> | <workspace> --kind telegram-group|telegram-plain-group [--token <bot token>]
+                                 the groups a bot sees, to add one as a channel (its chat id, type and title, newest
+                                 first): the bot of the workspace's channel of that chat, or a bot by its token (from
+                                 stdin when --token is left out), watched up to two minutes while you add it to a group
+                                 and write there
   house owner set <workspace> <platform> <id> --note <text>
   house bot show <workspace> <bot>   a bot: what runs it, its allocation, its state and what it uses now
   house bot enable <workspace> <bot>
@@ -338,6 +343,42 @@ async function showPetLog(paths: Paths, house: string, pet: string, values: More
   await follow(first.cursor, async (after) => (await read(`after=${encodeURIComponent(after)}`)).cursor, 2000);
 }
 
+/** How often `house channel chats` asks what a watch found. */
+const CHATS_EVERY_MS = 1000;
+
+/**
+ * The groups a bot sees (`/chat-watches`, as the web form's list): of the bot of the workspace's channel of `chat`, or
+ * of the bot of a token for a new channel of `--kind`. Each chat once, as it is found; a watch of a bot no channel runs
+ * goes on until it ends (or Ctrl-C: the daemon ends it once nobody asks), and is ended here when it is done.
+ */
+async function channelChats(paths: Paths, house: string, chat: string | undefined, values: Pick<MoreValues, "kind" | "token">): Promise<void> {
+  if ((chat === undefined) === (values.kind === undefined)) throw new UsageError("name the channel's chat, or a new channel's --kind (and its bot's token)");
+  if (chat !== undefined && values.token !== undefined) throw new UsageError("--token is for a bot no channel of the workspace runs yet: give --kind with it, not a chat");
+  const body = chat === undefined ? { kind: values.kind, token: (values.token ?? (await textFrom(undefined))).trim() } : { channel: chat };
+  const { id, bot } = await api<ChatWatchStartView>(paths, "POST", `${housePath(house)}/chat-watches`, body);
+  const path = `${housePath(house)}/chat-watches/${enc(id)}`;
+  const shown = new Set<string>();
+  try {
+    for (let first = true; ; first = false) {
+      const view = await api<ChatWatchView>(paths, "GET", path);
+      if (first) console.log(view.status === "watching" ? `watching ${bot} for up to two minutes: add it to a group and write there (Ctrl-C stops)` : `the groups ${bot} has seen while its channels run:`);
+      // Each title is safe to print: what hides or reorders text, controls among it, shows as its code (⟨U+…⟩).
+      for (const each of view.chats) if (!shown.has(each.id)) {
+        shown.add(each.id);
+        console.log(`${each.id}  ${each.type}  ${each.title}`);
+      }
+      if (view.status === "failed") throw new HouseholdError(view.error ?? "the bot's chats could not be read");
+      if (view.status !== "watching") {
+        if (shown.size === 0) console.log(view.status === "live" ? "no groups yet: add the bot to a group, write there, and ask again" : "no groups seen");
+        return;
+      }
+      await sleep(CHATS_EVERY_MS);
+    }
+  } finally {
+    await api(paths, "DELETE", path).catch(() => undefined);
+  }
+}
+
 /** Runs one of these commands; false when `command` and `args` are none of them. */
 export async function runMore(paths: Paths, command: string | undefined, args: string[], values: MoreValues): Promise<boolean> {
   ({ command, args } = normalizeCommand(command, args));
@@ -387,6 +428,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     say(`key '${b}' changed`);
     return true;
   }
+  if (command === "channel" && a === "chats" && (args.length === 2 || args.length === 3)) return channelChats(paths, b!, c, values).then(() => true);
   if (command === "channel" && a === "set" && args.length === 3) {
     const pets = values.pets?.split(",").map((pet) => pet.trim()).filter(Boolean);
     const forward = values["forward-general"];
