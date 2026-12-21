@@ -222,8 +222,13 @@ export function homeChannel(kinds: ChannelKinds, house: House, pet: Pet): "web" 
  * and is configured (not built in: the web chat is `web`). The admin's choices use the same rule.
  */
 export function canBeHome(kinds: ReadonlyMap<string, Pick<ChannelKindSpec, "oneWay" | "builtin">>, channel: { kind: string; pets: readonly string[] }, pet: string): boolean {
-  const spec = kinds.get(channel.kind);
-  return channel.pets.includes(pet) && !spec?.oneWay && !spec?.builtin;
+  return channel.pets.includes(pet) && homeKind(kinds, channel.kind);
+}
+
+/** Whether a channel of `kind` can be a home at all (`canBeHome`, the bot apart): two-way, and not built in. */
+export function homeKind(kinds: ReadonlyMap<string, Pick<ChannelKindSpec, "oneWay" | "builtin">>, kind: string): boolean {
+  const spec = kinds.get(kind);
+  return !spec?.oneWay && !spec?.builtin;
 }
 
 /** Bots whose `home` names nothing it can be (a channel removed, the bot taken out of it): one line each, for a warning. */

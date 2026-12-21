@@ -25,7 +25,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelKey, channelName, defaultPet, homeChannel } from "../core/channels";
+import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind } from "../core/channels";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
 import { PET_NAME_PATTERN } from "../core/names";
@@ -1283,7 +1283,7 @@ function assertHome(household: Household, kinds: ChannelKinds, house: string, pe
   if (homeChannel(kinds, found, { name: pet, home }) !== undefined) return;
   const channels = found.channels.filter((each) => each.chat === home);
   if (channels.length === 0) throw new HouseholdError(`home must be web or the chat of one of ${pet}'s channels: workspace ${house} has no channel of chat '${home}'`);
-  const twoWay = channels.filter((each) => !kinds.get(each.kind)?.oneWay && !kinds.get(each.kind)?.builtin);
+  const twoWay = channels.filter((each) => homeKind(kinds, each.kind));
   if (twoWay.length === 0) throw new HouseholdError(`${channelName(kinds, channels[0]!)} only answers its requests: it cannot be a home`);
   throw new HouseholdError(`${pet} is not in ${channelName(kinds, twoWay[0]!)}: add it there first, or choose another home`);
 }
