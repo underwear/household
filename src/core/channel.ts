@@ -260,6 +260,25 @@ export interface Channel {
    * (no thread made for it, or gone already). Throws when the channel refused.
    */
   removePlace?(place: Place): Promise<boolean>;
+  /** How the host itself talks in the channel (a built-in channel's: the web chat's), when it can. */
+  readonly host?: HostInput;
+}
+
+/**
+ * The host's own way into a built-in channel (the web chat): what the signed-in admin, or the CLI over the control
+ * socket, writes and presses, after Household authenticated them. The channel turns each into an inbound message of
+ * its owner, as any channel does, so it takes Household's one path (trust, the secret guard, routing).
+ */
+export interface HostInput {
+  /**
+   * The owner's words in `place`. Resolves once Household took them: to the message's ref, and whether the channel
+   * was asked to remove it as it went (`withheld`: a secret the guard took; nothing of it was kept).
+   */
+  write(place: Place, text: string): Promise<{ ref: MessageRef; withheld: boolean }>;
+  /** The owner's press on choice `index` (shown as `label`) of post `ref` in `place`; resolves to what they are told. */
+  press(place: Place, ref: PostRef, index: number, label: string): Promise<string | void>;
+  /** What `place` shows live now: its status post (the turn as it goes), and whether the bot is typing. */
+  live(place: Place): { status?: { ref: PostRef; view: StatusView }; typing: boolean };
 }
 
 /** An inbox's event as a channel shows it (`Channel.inboxPost`): from outside, so its text is quoted, never Household's words. */

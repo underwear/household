@@ -78,8 +78,18 @@ export interface ChatRecords {
   remember(house: string, record: NewChatRecord): ChatRecord;
   /** An edit: message `original` gets the edit's `ref` too, its new text and channel facts. Undefined if it is unknown. */
   revise(house: string, original: string, ref: string, text: string, excerpt: string, facts: ChannelFacts): ChatRecord | undefined;
-  /** Whether message `id` of channel `channel` is in the pet's journal. */
-  inJournal(house: string, pet: string, channel: string, id: string): boolean;
+  /**
+   * Whether message `id` of channel `channel` is in the pet's journal, after `floor` (`IncarnationStore.historyFloor`:
+   * the agent under the name now; undefined, none: never).
+   */
+  inJournal(house: string, pet: string, channel: string, id: string, floor: number | undefined): boolean;
+  /**
+   * The records of `pet`'s conversation in channel `channel` (Household's id) after `floor`, newest first, at most
+   * `limit` (`more`: there are older ones), older than message `before` of the channel when given: what it was shown
+   * (its journal) and what is its own (`pet`: its words, Household's posts for it, its people's commands), never an
+   * inbox event that was posted nowhere (a silent inbox's, kept for its history only).
+   */
+  botRecords(house: string, pet: string, channel: string, page: { floor: number; before?: number; limit: number }): { records: ChatRecord[]; more: boolean };
   /** The choices of the message one of whose pieces is `ref` are made: a later press on it is answered, not taken. */
   markResolved(house: string, ref: string): void;
   /**
@@ -366,16 +376,27 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     return this.recordByRef(house, ref);
   }
 
-  inJournal(house: string, pet: string, channel: string, id: string): boolean {
+  inJournal(house: string, pet: string, channel: string, id: string, floor: number | undefined): boolean {
     const parsed = parseId(id);
-    if (parsed?.kind !== "message") return false;
+    if (parsed?.kind !== "message" || floor === undefined) return false;
     return (
       this.db
-        .query<{ id: number }, [string, string, string, number]>(
-          "SELECT chat_messages.id FROM chat_journal JOIN chat_messages ON chat_messages.id = chat_journal.record WHERE chat_journal.house = ? AND chat_journal.pet = ? AND chat_messages.channel_id = ? AND chat_messages.seq = ?",
+        .query<{ id: number }, [string, string, string, number, number]>(
+          "SELECT chat_messages.id FROM chat_journal JOIN chat_messages ON chat_messages.id = chat_journal.record WHERE chat_journal.house = ? AND chat_journal.pet = ? AND chat_messages.channel_id = ? AND chat_messages.seq = ? AND chat_messages.id > ?",
         )
-        .get(house, pet, channel, parsed.seq) !== null
+        .get(house, pet, channel, parsed.seq, floor) !== null
     );
+  }
+
+  botRecords(house: string, pet: string, channel: string, { floor, before, limit }: { floor: number; before?: number; limit: number }): { records: ChatRecord[]; more: boolean } {
+    // Both halves past the floor: the journal's and the pet's own; a silent inbox's event has no post, only its own ref.
+    const rows = this.db
+      .query<ChatRow, [string, string, number, number, string, string, string, number]>(
+        `SELECT * FROM chat_messages WHERE house = ?1 AND channel_id = ?2 AND id > ?3 AND seq < ?4 AND ref NOT LIKE 'house-inbox:%'
+          AND (pet = ?5 OR id IN (SELECT record FROM chat_journal WHERE house = ?6 AND pet = ?7)) ORDER BY seq DESC LIMIT ?8`,
+      )
+      .all(house, channel, floor, before ?? Number.MAX_SAFE_INTEGER, pet, house, pet, limit + 1);
+    return { records: rows.slice(0, limit).map(toRecord), more: rows.length > limit };
   }
 
   markResolved(house: string, ref: string): void {

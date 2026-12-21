@@ -30,8 +30,14 @@ export interface HistoryArgs {
  */
 export interface Conversation {
   channels: HeaderChannel[];
-  trust(ref: SenderRef): Trust;
+  /** How far a sender who wrote through `channel` (Household's id) is trusted now. */
+  trust(ref: SenderRef, channel: string): Trust;
   canReadTopics?(channel: string): boolean;
+  /**
+   * Where the agent's own history starts (`IncarnationStore.historyFloor`): only later records are its own. Undefined:
+   * none is (its name has only retired incarnations), so nothing is found.
+   */
+  floor: number | undefined;
 }
 
 /**
@@ -56,10 +62,10 @@ export class History {
     if (!conversation) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     const filter = this.filter(house, pet, conversation, args);
     if (!this.budget(house, pet).take()) throw new HouseholdError(`too many history searches (over ${this.limits.perMinute} a minute): wait a little`);
-    if (!filter) return { messages: [], more: false };
+    if (!filter || conversation.floor === undefined) return { messages: [], more: false };
     const { records, more } = await this.runner.search(filter);
     const channel = conversation.channels.find(({ id }) => id === filter.channel)!; // checked by `filter`
-    const messages = records.map((record) => historyItem(record, channel, this.from(house, pet, record, conversation)));
+    const messages = records.map((record) => historyItem(record, channel, this.from(house, pet, record, conversation, filter.channel)));
     return { messages, more };
   }
 
@@ -81,6 +87,7 @@ export class History {
       house,
       pet,
       channel: args.channel,
+      floor: conversation.floor ?? Number.MAX_SAFE_INTEGER,
       ...(args.query === undefined ? {} : { words: searchWords(args.query) }),
       ...(sender ? { sender } : {}),
       ...historyRange(args.since, args.until),
@@ -100,7 +107,7 @@ export class History {
   }
 
   /** A record's sender as the header's `from`: the pet's own words are `you`, another pet's are that pet's, an inbox's post its inbox's. */
-  private from(house: string, pet: string, { sender, meta }: FoundRecord, conversation: Conversation): HistoryFrom {
+  private from(house: string, pet: string, { sender, meta }: FoundRecord, conversation: Conversation, channel: string): HistoryFrom {
     if (sender.kind === "pet") return sender.name === pet ? { kind: "you" } : { kind: "pet", name: sender.name };
     // An inbox's post: from its inbox, a guest, as its live delivery's header says (`Chat.deliverInbox`).
     if (sender.kind === "household") {
@@ -108,7 +115,7 @@ export class History {
       return { ...(id ? { id } : {}), name: typeof meta?.inboxTitle === "string" ? meta.inboxTitle : "Inbox", trust: "guest" };
     }
     const id = sender.ref ? this.ids.personId(house, sender.ref) : undefined; // a few records older than M4.1 have no ref
-    return { ...(id ? { id } : {}), name: sender.name, trust: meta?.interaction ? "automation" : conversation.trust(sender.ref) };
+    return { ...(id ? { id } : {}), name: sender.name, trust: meta?.interaction ? "automation" : conversation.trust(sender.ref, channel) };
   }
 
   /** A deleted bot's search allowance goes: a bot made again under its name starts with a full one. */

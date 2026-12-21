@@ -179,13 +179,14 @@ test("a pet searches only a channel it is placed in now: another one, or one it 
     expect(result.isError).toBe(true);
     return result.content[0]!.text;
   };
-  expect(await refused({ channel: "c2" })).toBe("c2 is not one of your channels (yours: c1)");
-  expect(await refused({ channel: "c9" })).toBe("c9 is not one of your channels (yours: c1)");
-  expect((await tool({ channel: "c2" }, "chair")).isError).toBeUndefined();
+  // c2 is the web chat (every bot is in it), minted with the DM; the group is minted after them.
+  expect(await refused({ channel: "c3" })).toBe("c3 is not one of your channels (yours: c1, c2)");
+  expect(await refused({ channel: "c9" })).toBe("c9 is not one of your channels (yours: c1, c2)");
+  expect((await tool({ channel: "c3" }, "chair")).isError).toBeUndefined();
   // Sibling leaves the DM: its past there is out of its reach, not gone.
   await chat.setHouses([{ ...house("work"), channels: [{ ...dm("work"), pets: ["chair"] }, group] }, house("home")]);
-  expect(await refused({ channel: DM })).toBe("c1 is not one of your channels (yours: none)");
-  expect(records.inJournal("work", "sibling", DM, "m1")).toBe(true);
+  expect(await refused({ channel: DM })).toBe("c1 is not one of your channels (yours: c2)");
+  expect(records.inJournal("work", "sibling", DM, "m1", 0)).toBe(true);
 });
 
 test("another pet's words in the journal are that pet's, not yours", async () => {

@@ -7,7 +7,7 @@ import { ref } from "../app/fake-channel";
 import { tempDir } from "../helpers";
 
 const SLOW = [process.execPath, join(import.meta.dir, "slow-history-process.ts")];
-const filter = (house: string): HistoryFilter => ({ house, pet: "sibling", channel: "c1", limit: 20 });
+const filter = (house: string): HistoryFilter => ({ house, pet: "sibling", channel: "c1", floor: 0, limit: 20 });
 
 test("a search runs in the history process on the database: the daemon's records are found, in order", async () => {
   const path = join(tempDir(), "household.db");

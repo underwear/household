@@ -9,7 +9,7 @@ const house = (owners: House["people"]["owners"], channels = [dm]): House => ({ 
 
 test("the kinds' descriptors are the one source of a kind: its platform and audience; each platform a kind is on is described once", () => {
   const kinds = knownChannelKinds();
-  expect([...kinds.keys()]).toEqual(["telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "telegram-private", "http-endpoint"]);
+  expect([...kinds.keys()]).toEqual(["telegram-dm", "telegram-group", "telegram-plain-group", "slack-private", "telegram-private", "http-endpoint", "web"]);
   expect(platformOf(kinds, "http-endpoint")).toBe("http");
   expect(audienceOf(kinds, "http-endpoint")).toBe("private");
   expect(audienceOf(kinds, "telegram-plain-group")).toBe("group");

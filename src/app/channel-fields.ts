@@ -83,6 +83,9 @@ async function slackApps(houses: House[], slackApi: string | undefined): Promise
   return findings;
 }
 
+/** What an owner is told who adds (or edits) a channel of a built-in kind: every workspace has its one already. */
+export const builtinRefusal = (label: string) => `${label} is built in: every workspace has it, and it is not added or changed as a channel`;
+
 const fieldOf = (channel: ChannelConfig, key: string) => (channel as unknown as Record<string, unknown>)[key];
 
 /**
@@ -102,6 +105,7 @@ export async function checkFields(
   const own: Record<string, string> = { ...given };
   const also: AlsoChannel[] = [];
   const spec = kinds.get(kind);
+  if (spec?.builtin) throw new HouseholdError(builtinRefusal(spec.label));
   const current = household.houses.find((each) => each.name === house)?.channels.find((channel) => channel.chat === chat);
   for (const [key, raw] of Object.entries(given)) {
     const check = checks.get(kind)?.get(key);

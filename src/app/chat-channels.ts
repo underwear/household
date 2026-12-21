@@ -8,7 +8,8 @@ import { expectId } from "../core/ids";
 import type { PostLook } from "../core/message";
 import type { EventLog } from "../infra/event-log";
 import type { ChatIds, ChatRecords, KeyValueStore } from "../infra/sqlite-store";
-import { knownChannelKinds } from "./kinds";
+import { withBuiltinChannels } from "./channels";
+import { implicitOwners, knownChannelKinds, knownPlatforms } from "./kinds";
 import { recorded } from "./recorded-channel";
 
 /** A channel of a house's config as opened: the channel, or why it cannot be (logged). */
@@ -45,6 +46,9 @@ export type Target = { spot: Spot; problem?: undefined } | { spot?: undefined; p
 
 /** How many posts' first looks are kept for Chat to record (`initialLook`): the newest; one nobody records expires. */
 const INITIAL_LOOKS = 1000;
+
+/** Whether a channel key (`channelKey`: its kind, then its chat) is a built-in channel's (the web chat's). */
+const builtinKey = (key: string) => knownChannelKinds().get(key.slice(0, key.indexOf(":")))?.builtin === true;
 
 /** Where a pet was last written to: persisted across daemon restarts. */
 const lastPlaceKey = (house: string, pet: string) => `chat.last-place.${house}/${pet}`;
@@ -166,6 +170,9 @@ export class ChatChannels {
     receive: (house: string, key: string, channel: Channel, message: InboundMessage) => Promise<string | void>,
     disconnect: (channels: Channel[]) => Promise<void>,
   ): Promise<void> {
+    // Every house has the built-in channels (the web chat) besides what its config lists: added here only, so all of
+    // Chat sees them and nothing else does.
+    houses = houses.map(withBuiltinChannels);
     const opened = this.open(houses);
     const wanted = new Set(houses.map((house) => house.name));
     const stopping: Channel[] = [];
@@ -279,7 +286,7 @@ export class ChatChannels {
     const configured = this.house(house);
     const bot = configured?.pets.find(p => p.name === pet);
     const channel = configured?.channels.find(c => channelKey(c) === key);
-    return !!bot && profileOf(bot).listedInChannel && !!channel && channel.pets.includes(pet) && defaultPet(channel) === pet;
+    return !!bot && profileOf(bot).listedInChannel && !!channel && !builtinKey(key) && channel.pets.includes(pet) && defaultPet(channel) === pet;
   }
 
   chosenPlace(house: string, pet: string, id: string): Spot {
@@ -296,6 +303,8 @@ export class ChatChannels {
     }
     const actual = at.pet ? petPlaceKey(at.pet, key) : inboxKey(key);
     if (actual === own.place.id) return own;
+    // A built-in channel (the web chat) has no inbox: each agent talks in its own place only.
+    if (!at.pet && builtinKey(key)) throw new HouseholdError("The web chat has no shared place: use your own place there (see places)");
     if (!at.pet) return { ...own, place: this.inbox(key, own.channel) };
     const other = this.house(house)?.pets.find(p => p.name === at.pet);
     if (other && profileOf(other).parent === pet) {
@@ -305,9 +314,20 @@ export class ChatChannels {
     throw new HouseholdError("That place belongs to another bot; use places to list your destinations");
   }
 
+  /** The channel of the house by its key, as configured (a built-in one too); undefined when the house has none such. */
+  configOf(house: string, key: string): ChannelConfig | undefined {
+    return this.lines.get(house)?.house.channels.find((config) => channelKey(config) === key);
+  }
+
+  /** Whether the house's channel `key` is a built-in one (the web chat): every agent's own place, no inbox, no shared place. */
+  isBuiltin(house: string, key: string): boolean {
+    return this.configOf(house, key) !== undefined && builtinKey(key);
+  }
+
   placeOf(pet: Pet, key: string): Place {
     const shared = parsePlaceKey(pet.chatPlace);
-    return shared?.channel === key
+    // A built-in channel's places are every agent's own: a helper never shares its parent's there.
+    return shared?.channel === key && !builtinKey(key)
       ? { ...petPlace(pet, pet.chatPlace!), kind: shared.topic ? "topic" : shared.pet ? "pet-thread" : "house-inbox" }
       : petPlace(pet, petPlaceKey(pet.name, key));
   }
@@ -398,13 +418,23 @@ export class ChatChannels {
     return { id: inboxKey(key), kind: "house-inbox", title: channel?.inbox ?? "inbox" };
   }
 
-  /** How far Household trusts a sender: one of the house's owners, as one of its open channels knows them, or a guest. */
-  trust(house: string, ref: SenderRef): Trust {
+  /**
+   * How far Household trusts a sender who wrote through channel `via` (its key): one of the house's owners, as one of
+   * its open channels knows them, or a guest. An owner every house has without config (`implicitOwners`: the web
+   * chat's admin) counts only when `via` is a built-in channel of their platform: another channel's sender who goes by
+   * the same handle is a guest.
+   */
+  trust(house: string, ref: SenderRef, via: string): Trust {
     const line = this.lines.get(house);
     if (!line) return "guest";
-    // An owner is told apart by the open channels of their platform, each in its own terms.
-    return trustOf(line.house.people, (owner) =>
-      line.house.channels.some((config) => platformOf(knownChannelKinds(), config.kind) === owner.platform && line.channels.get(channelKey(config))?.isSender(ref, owner.id) === true),
-    );
+    // An owner is told apart by the open channels of their platform, each in its own terms; built-in channels know only their implicit owner.
+    if (trustOf(line.house.people, (owner) =>
+      line.house.channels.some((config) => !builtinKey(channelKey(config)) && platformOf(knownChannelKinds(), config.kind) === owner.platform && line.channels.get(channelKey(config))?.isSender(ref, owner.id) === true),
+    ) === "owner") return "owner";
+    const through = builtinKey(via) ? line.house.channels.find((config) => channelKey(config) === via) : undefined;
+    const channel = through && line.channels.get(via);
+    if (!through || !channel) return "guest";
+    const platform = platformOf(knownChannelKinds(), through.kind);
+    return implicitOwners(knownPlatforms()).some((owner) => owner.platform === platform && channel.isSender(ref, owner.id)) ? "owner" : "guest";
   }
 }

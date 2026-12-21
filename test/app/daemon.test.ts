@@ -1153,7 +1153,7 @@ test("the person's message reaches the pet's session; its reply through MCP reac
     expect(await refused({ text: "x", chat_id: 1 })).toBe("unknown arguments: chat_id (reply takes: place, text, format, buttons, channel)");
     expect(await refused({ text: "x", channel: 100200300 })).toBe(`100200300 ${raw}`);
     expect(await refused({ text: "x", channel: "General" })).toBe(`General ${raw}`);
-    expect(await refused({ text: "x", channel: "c2" })).toBe("there is no channel c2 in your workspace (yours: c1): use one of them, or leave channel out");
+    expect(await refused({ text: "x", channel: "c9" })).toBe("there is no channel c9 in your workspace (yours: c1, c2): use one of them, or leave channel out");
     const react = (args: object) => callMcp(paths, "sibling", { method: "tools/call", params: { name: "react", arguments: args } });
     expect((await react({ channel: "c1", message: "m2", emoji: "👍" })).result).toEqual({ content: [{ type: "text", text: '{"id":"m2","reaction":"👍"}' }] });
     expect(channel.calls).toContain("react how's it going?: 👍"); // m2: the person's message, by its channel ref

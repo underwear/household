@@ -42,6 +42,17 @@ export class IncarnationStore {
     return this.db.query<{ one: number }, [string, string]>("SELECT 1 AS one FROM incarnations WHERE house = ? AND name = ? AND retired IS NOT NULL LIMIT 1").get(house, name) !== null;
   }
 
+  /**
+   * Where the chat history of the agent under the name now starts (`Incarnation.historyFloor`): only records with a key
+   * above it are its own. Its live (or dormant) incarnation's; 0 for a name that never had one (a scout run: its id is
+   * never reused); undefined, so nothing is shown, for a name whose every incarnation is retired (fail closed).
+   */
+  historyFloor(house: string, name: string): number | undefined {
+    const held = this.held(house, name);
+    if (held) return held.historyFloor;
+    return this.hasRetired(house, name) ? undefined : 0;
+  }
+
   /** The name's live or dormant incarnation: the one a deletion of it targets. */
   held(house: string, name: string): Incarnation | undefined { return this.current(house, name) ?? this.dormant(house, name); }
 

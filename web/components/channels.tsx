@@ -117,8 +117,8 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
   );
 }
 
-/** The kinds a new channel may be: an HTTP endpoint only while its beta is on in the workspace. */
-const offeredKinds = (house: WorkspaceView, kinds: ChannelKindView[]) => kinds.filter((kind) => kind.kind !== "http-endpoint" || houseFeatures(house).httpChannels);
+/** The kinds a new channel may be: an HTTP endpoint only while its beta is on in the workspace; never a built-in one (every workspace has it). */
+const offeredKinds = (house: WorkspaceView, kinds: ChannelKindView[]) => kinds.filter((kind) => !kind.builtin && (kind.kind !== "http-endpoint" || houseFeatures(house).httpChannels));
 
 /** Kinds in beta: tagged so where they are chosen and set up. */
 const BETA = new Set(["telegram-private", "http-endpoint"]);

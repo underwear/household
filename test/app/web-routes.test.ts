@@ -21,6 +21,7 @@ import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/ki
 import { http, httpEndpoint } from "../../src/channel-adapters/http";
 import { slack, slackPrivate } from "../../src/channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../../src/channel-adapters/telegram";
+import { web, webChat } from "../../src/channel-adapters/web";
 import { WebAuth } from "../../src/app/web-auth";
 import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
@@ -270,8 +271,9 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     state: "running",
     // Its permission modes as claude calls them, bypass by default.
     agents: expect.arrayContaining([{ name: "claude-code-tmux", terminal: true, dynamicModels: false, modelOptions: expect.any(Array), models: ["opus", "sonnet", "haiku", "fable"], defaultModel: "opus", modes: [{ id: "auto", label: "Auto" }, { id: "manual", label: "Manual" }, { id: "acceptEdits", label: "Accept edits" }, { id: "plan", label: "Plan" }, { id: "bypassPermissions", label: "Bypass permissions" }, { id: "dontAsk", label: "Don't ask" }], defaultMode: "bypassPermissions", settings: [expect.objectContaining({ key: "claudeAiConnectors", checkbox: true, petOnly: true, defaultLabel: "disabled" }), { key: "subagentModel", label: "Subagent model", description: expect.any(String), options: [{ id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" }], defaultLabel: "the bot's own model" }], providers: ["anthropic"] }]),
-    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint], // the kinds, with their own fields, as their adapters describe them
-    platforms: [telegram, slack, http].map(({ valid: _valid, ...spec }) => spec), // its check stays on the server
+    // The kinds, with their own fields, as their adapters describe them; the web chat's is built in (no form offers it).
+    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint, webChat],
+    platforms: [telegram, slack, http, web].map(({ valid: _valid, ...spec }) => spec), // its check stays on the server
     providers: ["anthropic", "openai"],
     noteMax: 200,
     host: HOST, // the most one pet may be given
@@ -369,7 +371,7 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: " " }, 400, "is not a person's id"],
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "@oleg" }, 400, "'@oleg' is not a Telegram user id (A number; @userinfobot tells yours.)"], // the platform's check
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "9007199254740992" }, 400, "is not a Telegram user id"], // past 2^53 - 1
-    ["POST", "/api/houses/work/owners", { platform: "Telegram", id: "1" }, 400, "unknown platform 'Telegram' (known: telegram, slack, http)"],
+    ["POST", "/api/houses/work/owners", { platform: "Telegram", id: "1" }, 400, "unknown platform 'Telegram' (known: telegram, slack, http, web)"],
     ["POST", "/api/houses/work/owners", { id: "7" }, 400, "platform"],
     ["POST", "/api/houses/work/pets", { name: "Chair" }, 400, "invalid bot name 'Chair'"],
     ["POST", "/api/houses/work/pets", { name: "sibling" }, 400, "bot 'sibling' already exists"],

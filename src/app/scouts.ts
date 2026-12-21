@@ -27,7 +27,7 @@ export interface ScoutDeps {
    * Where a run's caller is, as Chat validated it (`Chat.spawnPlace`): the channel, the place it is in and that place's
    * public id. Throws when there is none it may spawn from.
    */
-  place(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string };
+  place(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string; /** A built-in channel's: a helper gets its own place there, never a shared one. */ ownPlace?: true };
   choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal, channel?: string, origin?: string): Promise<Decision | undefined>;
   /**
    * Prepares the run's VM. `inVm`: told the values that go into it (keys with `via: "vm"`), read from the very config
@@ -258,7 +258,7 @@ export class Scouts {
   expanded(config: Household): Household {
     return {...config,houses:config.houses.map(h=>{
       const runs=this.runs.filter(r=>r.house===h.name && houseFeatures(h).scouts && !terminal(r.status) && this.launches.has(r.id));
-      const added:Pet[]=runs.map(r=>({name:r.id,originPlace:r.originPlace,...(r.placement === "same" ? {chatPlace:r.originPlace} : {}),title:`${r.definition.title??r.scout}${r.number?` #${r.number}`:""}`,emoji:r.definition.emoji??"🧭",agent:r.definition.agent,key:r.definition.key,model:r.definition.model,mode:r.definition.mode,reasoningEffort:r.definition.reasoningEffort,cpus:r.definition.resources.cpus,memoryMiB:r.definition.resources.memoryMiB,scout:this.launches.get(r.id)!}));
+      const added:Pet[]=runs.map(r=>({name:r.id,originPlace:r.originPlace,...(r.placement === "same" ? {chatPlace:r.originPlace} : {}),title:`${r.definition.title??r.scout}${r.number?` #${r.number}`:""}`,emoji:r.definition.emoji??"🧭",agent:r.definition.agent,key:r.definition.key,model:r.definition.model,mode:r.definition.mode,reasoningEffort:r.definition.reasoningEffort,cpus:r.definition.resources.cpus,memoryMiB:r.definition.resources.memoryMiB,scout:{...this.launches.get(r.id)!,...(r.probe?{probe:true as const}:{})}}));
       return {...h,pets:[...h.pets,...added],channels:h.channels.map(ch=>({...ch,pets:[...ch.pets,...runs.filter(r=>!r.probe&&ch.pets.includes(r.parent)&&channelKey(ch)===(r.channel??parsePlaceKey(r.announcement?.place)?.channel)).map(r=>r.id)],...(ch.default||ch.pets.length!==1?{}:{default:ch.pets[0]})}))};
     })};
   }
@@ -359,7 +359,8 @@ export class Scouts {
       const r:ScoutRun={...(runtimeWords?{runtime:runtimeWords}:{}),number,id:`scout-${randomBytes(5).toString('hex')}`,house:c.house,scout:base.name,blueprint:base.name,parent:c.pet,...(admittedUnder?{parentIncarnation:admittedUnder}:{}),task,report:byOwner?"owner":(input.report as "pet"|"owner"|undefined)??"owner",...(byOwner?{byOwner:true}:{}),...(routine?{routine:true}:{}),status:"waiting_approval",createdAt:this.now(),steps:0,actions:[],secretRequests:[],files:[],definition,capabilities:structuredClone(used),...(stripped.removed?{taskHidden:stripped.removed}:{})};
       r.channel=origin;
       r.originPlace=destination.origin;
-      r.placement=(input.placement as "same" | "thread" | undefined) ?? "thread";
+      // Spawned from the web chat, it has its own place there: every agent's is its own (`ownPlace`).
+      r.placement=destination.ownPlace ? "thread" : (input.placement as "same" | "thread" | undefined) ?? "thread";
       r.place=r.placement === "same" ? destination.publicOrigin : petPlaceKey(r.id,parsePlaceKey(destination.publicOrigin)!.channel);
       // Checked last, with no await before the run is added: the bot that asked, in the conversation it asked from,
       // both as the saved config has it and as Chat has it (a reload still pending keeps a dropped channel open there).

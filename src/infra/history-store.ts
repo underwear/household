@@ -4,14 +4,16 @@ import { toRecord, type ChatRow } from "./sqlite-store";
 
 /**
  * What one history search looks at: records of `house` in `pet`'s journal in channel `channel` (Household's id;
- * Household's own notices and cards are in no journal). `words`: all of them, each as a word or the start of one. `sender`:
- * the pet itself or a person (by the channel's ref). `since` <= created < `until` (ISO, as kept). `before`: older
- * than that message of the channel.
+ * Household's own notices and cards are in no journal), after `floor` (`IncarnationStore.historyFloor`: the records
+ * of the agent under the name now, never an earlier one's). `words`: all of them, each as a word or the start of one.
+ * `sender`: the pet itself or a person (by the channel's ref). `since` <= created < `until` (ISO, as kept). `before`:
+ * older than that message of the channel.
  */
 export interface HistoryFilter {
   house: string;
   pet: string;
   channel: string;
+  floor: number;
   words?: string[];
   excludeTopics?: boolean;
   sender?: { kind: "pet"; name: string } | { kind: "person"; ref: string };
@@ -46,9 +48,9 @@ export function openReadOnly(path: string): Database {
 }
 
 /** One search, on `db` (the history process's read-only connection). Texts are cut here, before they travel. */
-export function searchHistory(db: Database, { house, pet, channel, words, sender, since, until, before, limit, excludeTopics }: HistoryFilter): HistoryPage {
-  const where = ["house = ?", "channel_id = ?", "id IN (SELECT record FROM chat_journal WHERE house = ? AND pet = ?)"];
-  const values: (string | number)[] = [house, channel, house, pet];
+export function searchHistory(db: Database, { house, pet, channel, floor, words, sender, since, until, before, limit, excludeTopics }: HistoryFilter): HistoryPage {
+  const where = ["house = ?", "channel_id = ?", "id > ?", "id IN (SELECT record FROM chat_journal WHERE house = ? AND pet = ?)"];
+  const values: (string | number)[] = [house, channel, floor, house, pet];
   const and = (condition: string, ...more: (string | number)[]) => {
     where.push(condition);
     values.push(...more);
