@@ -413,10 +413,11 @@ test("the dialogs Household answers: questions, plans and permissions at Permiss
     { kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" },
     { kind: "notification", text: "Claude needs your permission" },
   ]);
-  // So is anything else claude says waits for input (auto mode's billing notice, 2.1.354 live); other notifications are not.
+  // Anything else claude says waits for input (auto mode's billing notice, 2.1.354 live) comes late: a hint to look.
+  // Other notifications are neither.
   const billing = "Auto mode has a classifier billing notice to acknowledge";
   expect(claudeCodeTmux.translate({ hook_event_name: "Notification", notification_type: "agent_needs_input", message: billing })).toEqual([
-    { kind: "dialog-opened", dialog: "unknown", summary: billing },
+    { kind: "dialog-hint", summary: billing },
     { kind: "notification", text: billing },
   ]);
   expect(claudeCodeTmux.translate({ hook_event_name: "Notification", notification_type: "idle_prompt", message: "Claude is waiting for your input" })).toEqual([

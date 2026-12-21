@@ -54,6 +54,7 @@ function setup(
     attachments?: Pick<AttachmentFetcher, "fetch">;
     /** What runs in the pet's VM (the agent's own calls through Household). */
     exec?: Exec;
+    screenDialog?: AgentAdapter["screenDialog"];
   } = {},
 ) {
   const sends = [...(options.sends ?? [])];
@@ -81,6 +82,7 @@ function setup(
       return (await sends.shift()) ?? { status: "sent" };
     },
     dialogVisible: options.visible ?? (async () => false),
+    ...(options.screenDialog ? { screenDialog: options.screenDialog } : {}),
     async interrupt() {
       interrupts.push("Escape");
       return { status: "stopped" };
@@ -1960,11 +1962,10 @@ test("a dialog only seen on screen is read off it and put to the person; their c
   let visible = true;
   const drawn: ScreenDialog = { question: "Bash command\ndate > now.txt\nDo you want to proceed?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
   const pressed: string[] = [];
-  const s = setup({ visible: async () => visible, answer: () => ({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] }) });
-  (s.pet.agent as { screenDialog?: AgentAdapter["screenDialog"] }).screenDialog = {
+  const s = setup({ visible: async () => visible, answer: () => ({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] }), screenDialog: {
     read: async () => (visible ? drawn : undefined),
     choose: async (_exec, dialog, key) => { pressed.push(key); visible = false; return dialog === drawn; },
-  };
+  } });
   try {
     await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" });
     await waitFor(() => pressed.length === 1);
@@ -1978,8 +1979,7 @@ test("a dialog only seen on screen is read off it and put to the person; their c
 });
 
 test("a screen-only dialog that cannot be read stays in the terminal, and the person is told so", async () => {
-  const s = setup({ visible: async () => true });
-  (s.pet.agent as { screenDialog?: AgentAdapter["screenDialog"] }).screenDialog = { read: async () => undefined, choose: async () => true };
+  const s = setup({ visible: async () => true, screenDialog: { read: async () => undefined, choose: async () => true } });
   (s.delivery as unknown as { timing: { screenDialogReadsMs: number[] } }).timing.screenDialogReadsMs = [0, 1];
   try {
     await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" });
@@ -2002,8 +2002,7 @@ test("Claude Code's auto-mode billing notice becomes the owner's card: Continue 
       shown = screen("idle"); // answered, it is gone
       return { ok: true, output: "" };
     };
-    const s = setup({ nativeClaude: true, exec, visible: () => claudeCodeTmux.dialogVisible(exec), answer: () => ({ kind: "answers", answers: [{ chosen: [label] }] }) });
-    (s.pet.agent as { screenDialog?: AgentAdapter["screenDialog"] }).screenDialog = claudeCodeTmux.screenDialog;
+    const s = setup({ nativeClaude: true, exec, visible: () => claudeCodeTmux.dialogVisible(exec), screenDialog: claudeCodeTmux.screenDialog, answer: () => ({ kind: "answers", answers: [{ chosen: [label] }] }) });
     try {
       // No hook brings it but this notification, some seconds into the wait.
       await s.delivery.onPayload("work", "sibling", { hook_event_name: "Notification", notification_type: "agent_needs_input", message: "Auto mode has a classifier billing notice to acknowledge" });
@@ -2019,15 +2018,54 @@ test("Claude Code's auto-mode billing notice becomes the owner's card: Continue 
   }
 });
 
+test("a late hint that something waits on screen, with the input box back, goes quietly: no notice, no card, nothing held", async () => {
+  let looks = 0;
+  const s = setup({ visible: async () => { looks++; return false; }, screenDialog: { read: async () => undefined, choose: async () => true } });
+  try {
+    await s.post({ kind: "dialog-hint", summary: "Auto mode has a classifier billing notice to acknowledge" });
+    await waitFor(() => looks === 1);
+    s.send("after the hint");
+    await waitFor(() => s.sent.length === 1);
+    expect(s.sent[0]!.text).toContain("after the hint");
+    expect(s.updates.filter(update => update.kind === "dialog")).toEqual([]);
+    expect(s.asked).toEqual([]);
+    expect(s.has("dialog open")).toBe(0);
+  } finally { s.delivery.stop(); }
+});
+
+test("a hint that comes while a permission waits is kept, and the screen is looked at once that permission is answered", async () => {
+  const permission = Promise.withResolvers<DialogAnswer>();
+  let visible = true, asks = 0;
+  const pressed: string[] = [];
+  const drawn: ScreenDialog = { question: "Billing?", options: [{ key: "continue", label: "Continue" }, { key: "cancel", label: "Cancel" }] };
+  const s = setup({
+    visible: async () => visible,
+    answer: () => (++asks === 1 ? permission.promise : { kind: "answers", answers: [{ chosen: ["Cancel"] }] }),
+    screenDialog: { read: async () => (visible ? drawn : undefined), choose: async (_exec, _dialog, key) => { pressed.push(key); visible = false; return true; } },
+  });
+  try {
+    const waiting = s.delivery.onPayload("work", "sibling", { waits: { kind: "permission", tool: "Bash", detail: "rm -rf build" } });
+    await waitFor(() => s.asked.length === 1);
+    await s.post({ kind: "dialog-hint", summary: "Auto mode has a classifier billing notice to acknowledge" });
+    await Bun.sleep(30);
+    expect(s.asked).toHaveLength(1); // not taken for the permission's own notification, nor dropped
+    permission.resolve({ kind: "allow" });
+    await waiting;
+    await waitFor(() => pressed.length === 1);
+    expect(s.asked).toHaveLength(2);
+    expect(s.asked[1]).toMatchObject({ kind: "questions", questions: [{ text: "Billing?" }] });
+    expect(pressed).toEqual(["cancel"]);
+  } finally { s.delivery.stop(); }
+});
+
 /** An agent with a screen-only dialog Household can read (`drawn`), and the keys pressed into it. */
 function screenSetup(answer: (signal?: AbortSignal) => Promise<DialogAnswer | undefined> | DialogAnswer | undefined) {
   const state = { visible: true, pressed: [] as string[] };
   const drawn: ScreenDialog = { question: "Do you want to proceed?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
-  const s = setup({ visible: async () => state.visible, answer });
-  (s.pet.agent as { screenDialog?: AgentAdapter["screenDialog"] }).screenDialog = {
+  const s = setup({ visible: async () => state.visible, answer, screenDialog: {
     read: async () => (state.visible ? drawn : undefined),
     choose: async (_exec, _dialog, key) => { state.pressed.push(key); state.visible = false; return true; },
-  };
+  } });
   const unknown = () => s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" });
   const notices = () => s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown" && !update.screen).length;
   return { s, state, unknown, notices };

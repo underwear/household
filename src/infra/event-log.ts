@@ -106,6 +106,8 @@ export function describeAgent(event: AgentEvent): string {
       return `dialog open (${event.dialog}): ${oneLine(event.summary)}`;
     case "dialog-closed":
       return "dialog closed";
+    case "dialog-hint":
+      return `dialog maybe on screen: ${oneLine(event.summary)}`;
     case "notification":
       return `notification: ${oneLine(event.text)}`;
     case "turn-finished":
