@@ -14,8 +14,8 @@ export function PlainText({ text }: { text: string }) {
  * `framed`: Household's own words (a notice or a card): a quote in them is outside content (a bot's words, a log
  * line), drawn apart from Household's text, and a code span is a value (a folder, a branch), set apart in monospace.
  */
-export const ChatNodes = memo(function ChatNodes({ nodes, framed = false }: { nodes: readonly ChatNode[]; framed?: boolean }) {
-  return <div className="chat-rich">{nodes.map((node, key) => element(node, key, framed))}</div>;
+export const ChatNodes = memo(function ChatNodes({ nodes, framed = false, lines = false }: { nodes: readonly ChatNode[]; framed?: boolean; lines?: boolean }) {
+  return <div className={lines ? "chat-rich chat-lines" : "chat-rich"}>{nodes.map((node, key) => element(node, key, framed))}</div>;
 });
 
 /**
@@ -97,16 +97,20 @@ export function ChatBodyView({ id, body, renderer, recency, framed }: { id: stri
   return nodes ? <ChatNodes nodes={nodes} /> : <PlainText text={text} />;
 }
 
-/** Household's own nodes, their line breaks drawn (`householdLines`), made again only for another tree. */
+/**
+ * Household's own nodes, with their line breaks kept (a card is written a field per line: "Secret: …", "For: …"). The
+ * breaks stay in the text, drawn by the container's CSS (`.chat-lines`: `white-space: pre-wrap`), so no element is made
+ * per line, however many lines a quote holds. Made again only for another tree.
+ */
 function HouseholdNodes({ nodes, framed }: { nodes: readonly ChatNode[]; framed?: boolean }) {
-  const lines = useMemo(() => householdLines(nodes), [nodes]);
-  return <ChatNodes nodes={lines} framed={framed} />;
+  const edged = useMemo(() => householdLines(nodes), [nodes]);
+  return <ChatNodes nodes={edged} framed={framed} lines />;
 }
 
 /**
- * Household's own words (its HTML, as `richNodes` reads it) with their line breaks as `br`s: a card is written a field
- * per line ("Secret: …", "For: …"), and HTML runs lines together. A break right next to a block (a quote) is the block's
- * own edge, not a line of its own. A bot's Markdown never comes here: its soft breaks stay spaces.
+ * Household's own words as `.chat-lines` draws them: the same nodes, with one line break taken off where text meets a
+ * block (a quote), which starts on a line of its own anyway. Nothing is added: a bot's Markdown never comes here, its
+ * soft breaks stay spaces.
  */
 export function householdLines(nodes: readonly ChatNode[]): ChatNode[] {
   const out: ChatNode[] = [];
@@ -116,10 +120,7 @@ export function householdLines(nodes: readonly ChatNode[]): ChatNode[] {
       let text = node.v;
       if (before && isBlock(before)) text = text.replace(/^\n/, "");
       if (after && isBlock(after)) text = text.replace(/\n$/, "");
-      text.split("\n").forEach((part, line) => {
-        if (line > 0) out.push({ t: "br" });
-        if (part) out.push({ t: "text", v: part });
-      });
+      if (text) out.push({ t: "text", v: text });
     } else if ("c" in node) out.push({ ...node, c: householdLines(node.c) } as ChatNode);
     else out.push(node);
   });

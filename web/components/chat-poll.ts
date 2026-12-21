@@ -155,10 +155,11 @@ export const AGENTS_EVERY_MS = 12_000;
 
 /**
  * Keeps a list current: `read` now, then every `everyMs` while the tab is visible (a hidden tab waits); `again` reads
- * at once (after a send or a press, which may start or end a run). One read at a time; `stop` ends it.
+ * at once (after a send or a press, which may start or end a run), or, while the tab is hidden, as soon as it is shown
+ * (`shown`). One read at a time; `stop` ends it.
  */
-export function followAgents(read: () => Promise<void>, clock: PollClock, visible: () => boolean, everyMs = AGENTS_EVERY_MS): { again(): void; stop(): void } {
-  let timer: unknown, reading = false, queued = false, stopped = false;
+export function followAgents(read: () => Promise<void>, clock: PollClock, visible: () => boolean, everyMs = AGENTS_EVERY_MS): { again(): void; shown(): void; stop(): void } {
+  let timer: unknown, reading = false, queued = false, stopped = false, due = false;
   const schedule = () => { if (!stopped) timer = clock.setTimeout(() => { timer = undefined; if (visible()) run(); else schedule(); }, everyMs); };
   const run = () => {
     if (stopped) return;
@@ -171,5 +172,9 @@ export function followAgents(read: () => Promise<void>, clock: PollClock, visibl
     });
   };
   run();
-  return { again: run, stop: () => { stopped = true; if (timer !== undefined) clock.clearTimeout(timer); } };
+  return {
+    again: () => { if (visible()) run(); else due = true; },
+    shown: () => { if (due && visible()) { due = false; run(); } },
+    stop: () => { stopped = true; if (timer !== undefined) clock.clearTimeout(timer); },
+  };
 }

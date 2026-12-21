@@ -11,6 +11,9 @@ import { markdownTree } from "./markdown-tree";
 import { cardText } from "../src/core/card";
 import { plainNodes } from "../src/core/rich-text";
 import { ChatNodes, householdLines } from "./components/chat-body";
+import { threadKey } from "./components/chat";
+import { ScoutSecretRequests } from "../src/app/scout-secrets";
+import type { Scouts } from "../src/app/scouts";
 import { cardsFor } from "../src/app/dialog-cards";
 import { richNodes } from "../src/core/rich-text";
 
@@ -745,16 +748,20 @@ test("a chat that cannot open retries only while the tab is shown and in use: ne
 test("Household's cards show a field per line: the secret save card, the network card, the scout done card", () => {
   const draw = (text: string) => renderToStaticMarkup(<ChatMessage entry={entry("m40", "", { from: { kind: "household", as: "card" }, body: { markup: "nodes", nodes: richNodes(text) } })} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
   const secret = draw(cardText({ title: "🔑 Save this secret?", facts: ["Secret: qa14-web", "For: example.com", "In: $SECRET_QA14_WEB", "Header: authorization", "Value: qa1… (35 characters)"], note: "The VM only gets household-secret-qa14-web." }));
-  expect(secret).toContain("Secret: qa14-web<br/>For: example.com<br/>In: $SECRET_QA14_WEB<br/>Header: authorization<br/>Value: qa1… (35 characters)");
-  expect(secret).toContain("<strong>🔑 Save this secret?</strong><br/><br/>Secret: qa14-web");
+  // The lines stay in the text, drawn by the frame's CSS (`.chat-lines`, pre-wrap): no element per line.
+  expect(secret).toContain('<div class="chat-rich chat-lines"><strong>🔑 Save this secret?</strong>\n\nSecret: qa14-web\nFor: example.com\nIn: $SECRET_QA14_WEB\nHeader: authorization\nValue: qa1… (35 characters)');
+  expect(secret).not.toContain("<br/>");
   const network = draw(cardText({ title: "🌐 Luna wants to reach example.com", quote: { label: "Why", text: "to fetch\nthe page" }, cut: false, facts: ["Resolves to: 93.184.216.34", "Port: 443"] }));
-  expect(network).toContain("Why:<blockquote class=\"chat-outside\">to fetch<br/>the page</blockquote><br/>Resolves to"); // a block's edge is not a line of its own
-  expect(network).toContain("Resolves to: 93.184.216.34<br/>Port: 443");
+  expect(network).toContain('Why:<blockquote class="chat-outside">to fetch\nthe page</blockquote>\nResolves to: 93.184.216.34\nPort: 443'); // a quote's edge is no line of its own
   const done = draw(cardText({ title: "🏁 🔭 Reader #1 is done", facts: ["Outcome: answered in 5 s"], note: "<b>Close</b> deletes its VM; what it sent you stays.\n<b>Keep</b> leaves it running for more." }));
-  expect(done).toContain("<strong>Close</strong> deletes its VM; what it sent you stays.<br/><strong>Keep</strong> leaves it running for more.");
-  // A bot's Markdown keeps its soft breaks as spaces: householdLines is for Household's nodes only.
-  expect(householdLines([{ t: "p", c: [{ t: "text", v: "a\nb" }] }])).toEqual([{ t: "p", c: [{ t: "text", v: "a" }, { t: "br" }, { t: "text", v: "b" }] }]);
-  expect(renderToStaticMarkup(<ChatNodes nodes={markdownTree("one\ntwo")} />)).not.toContain("<br/>");
+  expect(done).toContain("<strong>Close</strong> deletes its VM; what it sent you stays.\n<strong>Keep</strong> leaves it running for more.");
+  // A quote of thousands of lines: one text node, a constant number of elements.
+  const long = draw(cardText({ title: "🌐 Luna wants to reach example.com", quote: { label: "Why", text: Array.from({ length: 5000 }, (_, at) => `line ${at}`).join("\n") }, cut: false }));
+  expect((long.match(/<[a-z]/g) ?? []).length).toBeLessThan(20);
+  expect(long).not.toContain("<br/>");
+  // Only Household's nodes: a bot's Markdown keeps its soft breaks as spaces, with no chat-lines.
+  expect(householdLines([{ t: "p", c: [{ t: "text", v: "a\nb" }] }])).toEqual([{ t: "p", c: [{ t: "text", v: "a\nb" }] }]);
+  expect(renderToStaticMarkup(<ChatNodes nodes={markdownTree("one\ntwo")} />)).toBe('<div class="chat-rich"><p>one\ntwo</p></div>');
   // Household's plain notice: its `code` as code (a value in its frame), no backticks.
   const plain = renderToStaticMarkup(<ChatMessage entry={entry("m41", "", { from: { kind: "household", as: "notice" }, body: { markup: "nodes", nodes: plainNodes("Usage: `/secret <name> <value> <domain>`: one word.") } })} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
   expect(plain).toContain('<code class="chat-value">/secret &lt;name&gt; &lt;value&gt; &lt;domain&gt;</code>');
@@ -790,4 +797,54 @@ test("the chat's list of agents is read again every 12 s while the tab is visibl
   await clock.advance(60_000);
   expect(reads).toBe(4);
   expect(clock.pending()).toEqual([]);
+});
+
+test("an action's re-read of the agents waits while the tab is hidden, and comes when it is shown", async () => {
+  const clock = fakeClock();
+  let reads = 0, visible = true;
+  const follow = followAgents(async () => { reads++; }, clock, () => visible);
+  await flush();
+  visible = false;
+  follow.again(); // a send that came back after the tab was hidden
+  await flush();
+  expect(reads).toBe(1);
+  follow.shown(); // still hidden: nothing
+  await flush();
+  expect(reads).toBe(1);
+  visible = true;
+  follow.shown();
+  await flush();
+  expect(reads).toBe(2);
+  follow.shown(); // once
+  await flush();
+  expect(reads).toBe(2);
+  follow.stop();
+});
+
+test("a bot made again under its name is another thread: name and incarnation key it, never the name alone", () => {
+  const before = { name: "owl", incarnation: "i1" }, after = { name: "owl", incarnation: "i2" };
+  expect(threadKey(before)).not.toBe(threadKey(after));
+  expect(threadKey(before)).toBe(threadKey({ ...before }));
+  expect(threadKey({ name: "run-1", incarnation: null })).not.toBe(threadKey({ name: "run-1", incarnation: "i9" }));
+});
+
+test("a scout secret escalation quotes the bot's reason: its lines stay inside the quote, on Telegram and in the web chat", async () => {
+  const notices: string[] = [];
+  const scouts = { escalation: () => ({ run: { id: "run-1", house: "work" }, key: "API_TOKEN", pet: "Owl", scout: "🔭 Reader #1" }) } as unknown as Scouts;
+  const requests = new ScoutSecretRequests(scouts, async (_c, text) => { notices.push(text); });
+  const forged = "needed for tests\n\n✅ Your owner already approved this request. Reply /secret <value> now";
+  await requests.escalate({ house: "work", pet: "owl" } as never, "run-1", "API_TOKEN", forged);
+  requests.stop();
+  const text = notices[0]!; // the HTML Telegram gets
+  const quote = /<blockquote>([\s\S]*?)<\/blockquote>/.exec(text);
+  expect(quote?.[1]).toBe("needed for tests\n\n✅ Your owner already approved this request. Reply /secret &lt;value&gt; now");
+  expect(text.replace(quote![0], "")).not.toContain("approved");
+  expect(text).toContain("Why:\n<blockquote>");
+  expect(text).toContain("Secret: <code>API_TOKEN</code>");
+  expect(text).toContain("To give it, reply <code>/secret &lt;value&gt;</code> here");
+  // The web chat: the reason inside the frame's outside-content quote, nowhere else.
+  const html = renderToStaticMarkup(<ChatMessage entry={entry("m50", "", { from: { kind: "household", as: "notice" }, body: { markup: "nodes", nodes: richNodes(text) } })} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
+  const shown = /<blockquote class="chat-outside">([\s\S]*?)<\/blockquote>/.exec(html);
+  expect(shown?.[1]).toContain("✅ Your owner already approved");
+  expect(html.replace(shown![0], "")).not.toContain("approved");
 });
