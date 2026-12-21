@@ -4,9 +4,9 @@ ARG BASE_IMAGE=debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687
 
 FROM ${BASE_IMAGE} AS builder
 # Bumping the version takes its checksums from https://downloads.claude.ai/claude-code-releases/<version>/manifest.json.
-ARG CLAUDE_VERSION=2.1.332
-ARG CLAUDE_SHA256_ARM64=50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0
-ARG CLAUDE_SHA256_X64=a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026
+ARG CLAUDE_VERSION=2.1.354
+ARG CLAUDE_SHA256_ARM64=55193c39ec51dd1c4629b69717761f1ce4ff2fa1f119f8d9d99e5a23c27546ef
+ARG CLAUDE_SHA256_X64=90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 RUN case "$(dpkg --print-architecture)" in \

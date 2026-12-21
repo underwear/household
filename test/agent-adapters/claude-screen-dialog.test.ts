@@ -70,6 +70,28 @@ test("the unnumbered workspace-trust confirmation is readable and only an explic
   expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]]);
 });
 
+test("2.1.354's shorter trust questions, for a folder and for a worktree's repository, are read and answered the same way", async () => {
+  const first = screenDialogOf(screen("first-run-trust-2.1.354").replace(/\x1b\[[0-9;]*m/g, ""))!;
+  expect(first.question).toContain("Trust this folder?\n/tmp/fresh-work");
+  expect(first.options).toEqual([{ key: "decline", label: "No, exit" }, { key: "trust", label: "Yes, I trust this folder" }]);
+  const keys: string[][] = [];
+  const exec = async (argv: string[]) => {
+    if (argv[1] === "display-message") return { ok: true, output: "0" };
+    if (argv[1] === "capture-pane") return { ok: true, output: screen("worktree-trust-2.1.354") };
+    keys.push(argv);
+    return { ok: true, output: "" };
+  };
+  const repository = await claudeCodeTmux.screenDialog!.read(exec);
+  expect(repository?.question).toContain("Trust this repository?\n/home/agent/work/repos/trust-fixture");
+  expect(repository?.options).toEqual([{ key: "decline", label: "No, continue without its permissions" }, { key: "trust", label: "Yes, I trust this repository" }]);
+  expect(await claudeCodeTmux.screenDialog!.choose(exec, repository!, "trust")).toBe(true);
+  expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]]);
+  // Only Claude's own question: other text under the same heading is not navigated.
+  const plain = screen("first-run-trust-2.1.354").replace(/\x1b\[[0-9;]*m/g, "");
+  expect(screenDialogOf(plain.replace("Files here can run code without asking.", "Something else."))).toBeUndefined();
+  expect(screenDialogOf(plain.replace("enter to confirm · esc to cancel", "incomplete"))).toBeUndefined();
+});
+
 test("two dialogs that differ only past what the card shows are not the same", () => {
   const long = (tail: string) => screen("perm").replace("date > now.txt\n╌", `echo ${"x".repeat(1200)} ${tail}\n╌`);
   const a = screenDialogOf(long("&& true"))!, b = screenDialogOf(long("&& rm -rf ~"))!;
