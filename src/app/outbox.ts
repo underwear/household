@@ -41,7 +41,8 @@ export function outboxTool(files: Pick<PetOutboxFiles, "read">, chat: Pick<Chat,
         const bytes = own ? await own.files.read(own.volume, args.path, max) : await home(caller).run((volume) => files.read(volume, args.path as string, max));
         const attachment: OutgoingAttachment = { kind, bytes, name: posix.basename(args.path), caption: args.caption as string | undefined };
         signal?.throwIfAborted();
-        const sent = await chat.sendAttachment(house, pet, attachment, args.channel as string | undefined, signal, args.place as string | undefined);
+        // The caller's as its request came in (`caller.incarnation`): refused when it was replaced while the file was read.
+        const sent = await chat.sendAttachment(house, pet, attachment, args.channel as string | undefined, signal, args.place as string | undefined, caller.incarnation);
         log.info(`bot ${house}/${pet}: sent ${kind} (${bytes.length} bytes), message ${sent.id} in ${sent.channel}`);
         return JSON.stringify(sent);
       } catch (error) {

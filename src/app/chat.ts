@@ -494,13 +494,14 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return this.ownerCardAt(house, pet, spot, card, signal);
   }
 
-  private ownerCardAt<S>(house: string, pet: string, at: Spot, card: OwnerCard<S>, signal: AbortSignal): Promise<S | undefined> {
+  /** `bound`: the pet as bound when the operation the card belongs to began (`bind`); bound now when left out. */
+  private ownerCardAt<S>(house: string, pet: string, at: Spot, card: OwnerCard<S>, signal: AbortSignal, bound?: Bound): Promise<S | undefined> {
     // Nothing is pressed in a one-way channel: the card goes where the pet's owner can answer it.
     const spot = at.channel?.oneWay ? this.interactiveTarget(house, pet).spot ?? at : at;
     if (signal.aborted || !spot.channel) return Promise.resolve(undefined);
     const channel = spot.channel;
     /** The pet the card is for, in this life of its name: its records are bound to it, its result line too. */
-    const who = this.bind(house, pet);
+    const who = bound ?? this.bind(house, pet);
     const first = card.view(card.start);
     if ("outcome" in first) throw new Error("an owner card starts with choices");
     let state = card.start;
@@ -615,7 +616,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return (target.spot.channel.tools?.() ?? []).map(({ call, ...tool }) => tool);
   }
 
-  async channelTool(house: string, pet: string, name: string, args: Record<string, unknown>, place?: string, id?: string, signal?: AbortSignal) {
+  async channelTool(house: string, pet: string, name: string, args: Record<string, unknown>, place?: string, id?: string, signal?: AbortSignal, life?: string) {
+    const who = this.admitted(house, pet, life);
     const target = this.destination(house, pet, undefined, place);
     if (target.problem || !target.spot?.channel) throw new HouseholdError(target.problem ?? "no chat channel is available");
     const spot = target.spot;
@@ -638,7 +640,6 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (carriesHouseholdTag(args)) throw new HouseholdError("arguments carry a Household tag");
     if (!this.budget("replies", house, pet).take()) throw new HouseholdError("too many replies or edits: wait a little");
     const live = this.live.turnOf(house, pet);
-    const who = this.bind(house, pet);
     const result = await tool.call({ place: spot.place, target: ref, signal }, args);
     if (result.post) {
       const record = this.posted(house, who, spot.place, [result.post], { kind: "pet", name: pet }, result.text);
@@ -649,9 +650,13 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return { id, channel, place: this.channels.publicPlace(house, spot.place).id, text: result.text };
   }
 
-  async reply(house: string, pet: string, text: string, buttons?: Choices, channel?: string, format: ReplyMode = "regular", place?: string): Promise<{ id: string; channel: string; place?: string }> {
+  /**
+   * `life`: the caller's incarnation as its tool call came in (`PetIdentity.incarnation`): the reply is that agent's,
+   * refused when another has the name now, and recorded for it only.
+   */
+  async reply(house: string, pet: string, text: string, buttons?: Choices, channel?: string, format: ReplyMode = "regular", place?: string, life?: string): Promise<{ id: string; channel: string; place?: string }> {
     if (format === "rich" && !this.replyFormat(house, pet, channel, place).rich) throw new HouseholdError("this channel does not support rich replies");
-    return this.publish(house, pet, text, buttons, channel, undefined, undefined, format, place);
+    return this.publish(house, pet, text, buttons, channel, undefined, undefined, format, place, life);
   }
 
   /** Edit only a single text reply authored by this pet; never notices, files, or another pet's post. */
@@ -681,11 +686,13 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return { id, channel };
   }
 
-  async sendAttachment(house: string, pet: string, attachment: OutgoingAttachment, channel?: string, signal?: AbortSignal, place?: string): Promise<{ id: string; channel: string; place?: string }> {
-    return this.publish(house, pet, `(${attachment.kind}) ${attachment.name}${attachment.caption ? `: ${attachment.caption}` : ""}`, undefined, channel, attachment, signal, "regular", place);
+  /** `life`: as for `reply`. */
+  async sendAttachment(house: string, pet: string, attachment: OutgoingAttachment, channel?: string, signal?: AbortSignal, place?: string, life?: string): Promise<{ id: string; channel: string; place?: string }> {
+    return this.publish(house, pet, `(${attachment.kind}) ${attachment.name}${attachment.caption ? `: ${attachment.caption}` : ""}`, undefined, channel, attachment, signal, "regular", place, life);
   }
 
-  private async publish(house: string, pet: string, text: string, buttons?: Choices, channel?: string, attachment?: OutgoingAttachment, signal?: AbortSignal, format: ReplyMode = "regular", place?: string): Promise<{ id: string; channel: string; place?: string }> {
+  private async publish(house: string, pet: string, text: string, buttons?: Choices, channel?: string, attachment?: OutgoingAttachment, signal?: AbortSignal, format: ReplyMode = "regular", place?: string, life?: string): Promise<{ id: string; channel: string; place?: string }> {
+    const who = this.admitted(house, pet, life);
     if (!text.trim()) throw new HouseholdError("the text is empty");
     const { replyChars, repliesPerMinute } = this.limits;
     if (text.length > replyChars) throw new HouseholdError(`the text has ${text.length} characters, over ${replyChars}: shorten it`);
@@ -709,7 +716,6 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (!this.budget("replies", house, pet).take()) throw new HouseholdError(`too many replies (over ${repliesPerMinute} a minute): not sent, wait a little`);
     const live = this.live.turnOf(house, pet);
     if (attachment && !open.sendAttachment) throw new HouseholdError("this channel does not support sending files");
-    const who = this.bind(house, pet);
     const posted = attachment ? [await open.sendAttachment!(where, attachment, signal)] : await open.post(where, text, choices, format, live?.answers);
     this.live.replied(live, { channel: open, place: where }, "pet");
     const record = this.posted(house, who, where, posted, { kind: "pet", name: pet }, text, attachment ? undefined : { format, parts: posted.length, ...(choices ? { buttons: choices } : {}) });
@@ -1123,7 +1129,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const { status, leftover } = await this.delivery.interrupt(house, pet, () => this.dialogs.halt(`${house}/${pet}`));
     const title = petTitle(this.channels.spotsOf(house, pet).found ?? { name: pet });
     // Its notices are for the pet that was stopped (`who`, bound before the wait): never for one replaced meanwhile.
-    const tell = (text: string, kind: NoticeKind) => void this.noticeTo(house, who, this.interactiveTarget(house, pet), text, undefined, kind);
+    // One replaced while it stopped: what is told of it (its leftover draft above all) never goes where its successor is.
+    const replaced = this.bind(house, pet).life !== who.life;
+    const tell = (text: string, kind: NoticeKind) => replaced
+      ? this.events.info(`bot ${house}/${pet}: a stop's notice was not posted: the bot was replaced meanwhile`)
+      : void this.noticeTo(house, who, this.interactiveTarget(house, pet), text, undefined, kind);
     if (status === "failed") tell(`${title} did not stop: \`house bot attach\``, "notice");
     if (status === "idle" && turn) this.live.ended(turn); // it was over already (stopped in its terminal, say)
     if (status !== "stopped") return status;
@@ -1210,7 +1220,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         if (this.channels.trust(house, message.from.ref, key) !== "owner") throw new Error("Owner access changed");
         const current = this.channels.house(house);
         const currentChannel = current?.channels.find(candidate => channelKey(candidate) === key);
-        if (!pet || !currentChannel?.pets.includes(pet.name) || !current?.pets.some(item => item.name === pet.name)) throw new Error("Recipient changed");
+        if (!pet || !currentChannel?.pets.includes(pet.name) || !current?.pets.some(item => item.name === pet.name) || this.bind(house, pet.name).life !== secretFor.life) throw new Error("Recipient changed");
         await this.receive(house, key, channel, { ...rawEnvelope!, text }, pet.name);
       },
       retainsIncomingSecrets: channel.retainsIncomingSecrets,
@@ -1222,7 +1232,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         const refs = await channel.notice(place, text);
         this.posted(house, secretFor, place, refs, { kind: "household" }, text, "notice");
       },
-      choose: (card, signal) => this.ownerCardAt(house, pet?.name ?? "", { key, channel, place }, card, signal),
+      // The card is for the pet the message was for, as it was then: never for one that replaced it meanwhile.
+      choose: (card, signal) => this.ownerCardAt(house, pet?.name ?? "", { key, channel, place }, card, signal, secretFor),
     })) { message.text = ""; return; }
     if (writer !== undefined && !thread && message.kind !== "choice") return this.gone(house, channel, writer, placeId!);
     if (carriesHouseholdTag(message)) {
@@ -1267,6 +1278,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if ((await this.stopPet(house, stopping.name, who)) === "idle") await this.noticeIn(house, who, at, `${petTitle(stopping)} is not doing anything right now`, [message.ref]);
       return;
     }
+    // Routed to the pet as it was when the message came (`secretFor`): one that replaced it while the secret guard waited gets none of it.
+    if (this.bind(house, pet.name).life !== secretFor.life) return this.events.info(`workspace ${house}: a message for ${pet.name}, which was replaced meanwhile, was dropped`);
     // A replay of a message already taken (the poller after a crash): forwarded once only.
     const replay = !!this.records.recordByRef(house, message.ref);
     const { record, edit } = this.remembered(house, pet.name, place, message, { ...(shown ? { shown } : {}), ...(where.facts ? { kept: where.facts } : {}) });
@@ -1291,7 +1304,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     // out and the owner sent anyway (`rawApproved`: the original is gone, and its words must not be shown).
     const answersIn = this.channels.placeOf(pet, key);
     if (fromGeneral && channel.forward && !rawApproved && !replay && edits === undefined && !message.interaction && answersIn.kind !== "house-inbox") {
-      await this.forwarded(house, pet.name, channel, { channel, place: answersIn }, message);
+      await this.forwarded(house, secretFor, channel, { channel, place: answersIn }, message);
+      // Replaced while the copy was made: the bot now under the name never wrote to that person.
+      if (this.bind(house, pet.name).life !== secretFor.life) return this.events.info(`workspace ${house}: a message for ${pet.name}, which was replaced meanwhile, was dropped`);
     }
     this.delivery.send(house, pet.name, { text, origin: "chat", ref, ...(edits === undefined ? {} : { edits }), header: { event, ...envelope }, ...where, ...files });
   }
@@ -1302,8 +1317,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * a while per person (never every message: people may talk there). A copy that fails is said in the place
    * instead, as an excerpt. Never throws.
    */
-  private async forwarded(house: string, pet: string, channel: Channel, own: { channel: Channel; place: Place }, message: InboundMessage & { kind: "text" }): Promise<void> {
-    const who = this.bind(house, pet); // before the forward is awaited: its fallback is for this pet only
+  private async forwarded(house: string, who: Bound, channel: Channel, own: { channel: Channel; place: Place }, message: InboundMessage & { kind: "text" }): Promise<void> {
+    // `who`: the pet as the message was routed to it, before anything was awaited: the fallback is for this pet only.
     try {
       await channel.forward!(message.ref, own.place);
     } catch (error) {
@@ -1440,6 +1455,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const look = typeof more === "string" ? { ...initial, ...extra, kind: more } : initial;
     const outgoing = typeof more === "object" ? { outgoing: more } : {};
     return this.records.remember(house, { refs, place: place.id, pet: whose, journals, sender, text, excerpt: headAndTail(text), look, ...outgoing });
+  }
+
+  /**
+   * The pet as a tool call of it was admitted: in `life`, the incarnation it had as the call came in, while that is still
+   * the name's (another agent has the name now: refused, nothing done); in the life it has now, when not given.
+   */
+  private admitted(house: string, pet: string, life: string | undefined): Bound {
+    const now = this.bind(house, pet);
+    if (life !== undefined && now.life !== life) throw new HouseholdError("You were replaced while this call was under way: nothing was sent");
+    return life === undefined ? now : { name: pet, life };
   }
 
   /** The pet in the life its name has now (its live incarnation's id; none for a scout run or a name with none). */

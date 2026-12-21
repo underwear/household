@@ -126,7 +126,7 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
     },
     { timing: { chatGapMs: 10 } },
   );
-  return { chat, calls, opened, byKey, lines, records, stops, headers, webs };
+  return { chat, calls, opened, byKey, lines, records, stops, headers, webs, delivery };
 }
 
 test("a group without topics: every message reaches a bot, marked as a group's; addressed only by what names that bot", async () => {
@@ -2768,7 +2768,7 @@ test("a post that went out while its bot was replaced is recorded for the life t
 });
 
 test("notices passed on for a bot replaced while they went out stay its predecessor's: General's two notes, a failed forward's fallback", async () => {
-  const { chat, opened, records } = setup();
+  const { chat, opened, records, calls, lines } = setup();
   await chat.setHouses([work()]);
   const channel = opened[0]!;
   const { incarnations } = records;
@@ -2798,5 +2798,50 @@ test("notices passed on for a bot replaced while they went out stay its predeces
   fail(new Error("not enough rights"));
   await waitFor(() => channel.calls.some((call) => call.includes('From General: "in General"')));
   expect(notes((call) => call.includes('"in General"'))).toEqual([["", "relay", 'From General: "i']]);
+  // Nor is the message itself: it was written to the chair that is gone.
+  await waitFor(() => lines.some((line) => line.includes("a message for chair, which was replaced meanwhile, was dropped")));
+  expect(calls.filter((call) => call.startsWith("send work/chair"))).toEqual([]);
+  await chat.stop();
+});
+
+test("a bot's tool call is its incarnation's as the call came in: refused once another has the name; a stop, a raw secret's card and a message for a bot replaced meanwhile stay its own", async () => {
+  const { chat, opened, records, calls, lines, delivery } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const { incarnations } = records;
+  const replace = () => { incarnations.retire(incarnations.current("work", "sibling")!.id); incarnations.ensure("work", "sibling", "bot"); };
+  const old = incarnations.ensure("work", "sibling", "bot")!.id;
+  // Admitted under the incarnation it has now: posted, and its own.
+  const sent = await chat.reply("work", "sibling", "mine", undefined, undefined, "regular", undefined, old);
+  expect(records.recordById("work", sent.channel, sent.id)).toMatchObject({ pet: "sibling", sender: { kind: "pet", name: "sibling" } });
+  replace();
+  const posts = channel.calls.length;
+  const replaced = "You were replaced while this call was under way: nothing was sent";
+  await expect(chat.reply("work", "sibling", "late", undefined, undefined, "regular", undefined, old)).rejects.toThrow(replaced);
+  await expect(chat.sendAttachment("work", "sibling", { kind: "document", name: "a.txt", bytes: new Uint8Array([1]) }, undefined, undefined, undefined, old)).rejects.toThrow(replaced);
+  await expect(chat.channelTool("work", "sibling", "any", {}, undefined, undefined, undefined, old)).rejects.toThrow(replaced);
+  expect(channel.calls).toHaveLength(posts);
+  // The bot now under the name is admitted as itself.
+  expect(await chat.reply("work", "sibling", "new", undefined, undefined, "regular", undefined, incarnations.current("work", "sibling")!.id)).toMatchObject({ channel: "c1" });
+
+  // A stop that ends after the bot was replaced: its notices (its leftover draft) never go where its successor is.
+  delivery.interrupt = async () => { replace(); return { status: "stopped" as const, leftover: "half typed" }; };
+  const before = channel.calls.length;
+  await channel.say(text("/stop", { ref: ref("stop-1"), place: SIBLING, external: {} }));
+  await waitFor(() => lines.some((line) => line.includes("a stop's notice was not posted: the bot was replaced meanwhile")));
+  expect(channel.calls.slice(before).filter((call) => call.startsWith("notice"))).toEqual([]);
+
+  // A raw secret: its card is for the bot the owner wrote to, replaced while the message was removed; sending it anyway reaches nobody.
+  Object.assign(channel, { removeMessage: async () => { replace(); } });
+  chat.setSecretRequests(new SecretRequests({ house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
+  await channel.say(text("ghp_SYNTHETIC_RAW_REPLACED", { place: SIBLING, ref: ref("raw-replaced") }));
+  await waitFor(() => channel.calls.some((call) => call.includes("Send anyway")));
+  const at = channel.calls.findIndex((call) => call.includes("Send anyway"));
+  expect(records.recordByRef("work", `post-${at + 1}`)).toMatchObject({ pet: "", look: { kind: "card" } });
+  await channel.press(`post-${at + 1}`, 0, "Send anyway", { place: SIBLING });
+  await channel.press(`post-${at + 1}`, 0, "Yes, send raw secret", { place: SIBLING });
+  await Bun.sleep(5);
+  expect(calls.filter((call) => call.includes("ghp_SYNTHETIC_RAW_REPLACED"))).toEqual([]);
+  expect(records.recordByRef("work", "raw-replaced")).toBeUndefined();
   await chat.stop();
 });
