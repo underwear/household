@@ -62,3 +62,12 @@ test("scout decisions replace the question with an explicit completed decision",
   const launch=scoutDecision("<b>Sibling wants to run General</b>","Run","Cancel","▶ Launched.","Cancelled.",true);
   expect(launch.view("yes").text).toBe("<b>Sibling wants to run General</b>\n\n<b>▶ Launched.</b>"); // a launch card keeps what was run
 });
+
+test("a decided scout card's outcome is its own first words, never another word for it: the done card says Closed or Kept", () => {
+  const done=scoutDecision("<b>🏁 Reader #1 is done</b>","Close","Keep","Closed.","Kept: it waits for your messages.",true);
+  expect(done.view("yes")).toMatchObject({ outcome: "Closed" });
+  expect(done.view("no")).toMatchObject({ outcome: "Kept" });
+  expect(scoutDecision("x","Yes","No").view("yes")).toMatchObject({ outcome: "Approved" });
+  expect(scoutDecision("x","Yes","No").view("no")).toMatchObject({ outcome: "Declined" });
+  expect(scoutDecision("x","Run","Cancel","▶ Launched.","Cancelled.").view("yes")).toMatchObject({ outcome: "▶ Launched" });
+});

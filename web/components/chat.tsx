@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type WorkspaceView } from "../api";
 import { pageMarkdownRenderer, type MarkdownRenderer } from "../markdown-renderer";
 import { workspacePath } from "../router";
 import { agentEmoji, ChatList, type ChatAgent } from "./chat-list";
 import { ChatThread } from "./chat-thread";
+import { followAgents, PAGE_CLOCK } from "./chat-poll";
 import { Page } from "./layout";
 import { Link } from "./link";
 
@@ -15,15 +16,23 @@ import { Link } from "./link";
 export function ChatPage({ house, bot, notify }: { house: WorkspaceView; bot?: string; notify: (text: string, warning?: boolean) => void }) {
   const [agents, setAgents] = useState<ChatAgent[]>();
   const [problem, setProblem] = useState<string>();
-  // Read again when another bot opens: a sideworker or scout run may have started or ended meanwhile.
+  // The list stays current: read again every 12 s while the tab is visible, when another bot opens, and after a send
+  // or a press (a scout run may have started or ended meanwhile).
+  const follower = useRef<{ again(): void }>(undefined);
   useEffect(() => {
     let current = true;
-    api.chatAgents(house.name).then(
-      (view) => { if (current) { setAgents(view.agents); setProblem(undefined); } },
-      (error: Error) => { if (current) setProblem(error.message); },
+    const following = followAgents(
+      () => api.chatAgents(house.name).then(
+        (view) => { if (current) { setAgents(view.agents); setProblem(undefined); } },
+        (error: Error) => { if (current) setProblem(error.message); },
+      ),
+      PAGE_CLOCK,
+      () => document.visibilityState === "visible",
     );
-    return () => { current = false; };
-  }, [house.name, bot]);
+    follower.current = following;
+    return () => { current = false; following.stop(); follower.current = undefined; };
+  }, [house.name]);
+  useEffect(() => { follower.current?.again(); }, [bot]);
   const [renderer, setRenderer] = useState<MarkdownRenderer>();
   useEffect(() => {
     const made = pageMarkdownRenderer();
@@ -31,7 +40,7 @@ export function ChatPage({ house, bot, notify }: { house: WorkspaceView; bot?: s
     return () => made.dispose();
   }, []);
   const agent = agents?.find((each) => each.name === bot);
-  const emojiOf = (name: string) => agentEmoji({ name, role: agents?.find((each) => each.name === name)?.role ?? "bot" }, house.pets);
+  const emojiOf = (name: string) => agentEmoji(name, agents ?? [], house.pets);
   return (
     <Page title="Chat">
       {problem && <p className="error" role="alert">{problem}</p>}
@@ -55,6 +64,7 @@ export function ChatPage({ house, bot, notify }: { house: WorkspaceView; bot?: s
               emojiOf={emojiOf}
               renderer={renderer}
               notify={notify}
+              onChanged={() => follower.current?.again()}
             />
           )}
         </div>

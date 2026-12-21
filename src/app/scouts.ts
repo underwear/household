@@ -151,8 +151,11 @@ export function launchCard(run:{pet:string;scout:string;task:string;report:"pet"
  * A yes/no card of the owner's: once answered, it says what was decided in place of its question, or under it (`keep`:
  * a launch card stays readable, what was run and with which access).
  */
+/** The short outcome under a decided card, from the line its text ends with ("Closed.", "Kept: it waits…"): its first words, so the two never disagree. */
+const outcomeOf = (words: string) => words.replace(/[.:][\s\S]*$/, "").trim() || words;
+
 export function scoutDecision(text: string, yes: string, no: string, approved = "Approved.", declined = "Declined.", keep = false): OwnerCard<Decision> {
-  return { text, format: "html", start: "pending", view: s => s === "pending" ? {text,choices:[[yes],[no]]} : {text: `${keep ? `${text}\n\n` : ""}<b>${html(s === "yes" ? approved : declined)}</b>`,outcome:s === "yes" ? "Approved" : "Declined"}, press: (s,i) => s !== "pending" ? s : i === 0 ? "yes" : "no", cancelledText: () => "<b>Request cancelled.</b>" };
+  return { text, format: "html", start: "pending", view: s => s === "pending" ? {text,choices:[[yes],[no]]} : {text: `${keep ? `${text}\n\n` : ""}<b>${html(s === "yes" ? approved : declined)}</b>`,outcome:outcomeOf(s === "yes" ? approved : declined)}, press: (s,i) => s !== "pending" ? s : i === 0 ? "yes" : "no", cancelledText: () => "<b>Request cancelled.</b>" };
 }
 const kb = (bytes: number) => bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 function secretKey(key: unknown): string { if (typeof key !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(key)) throw new HouseholdError("key must match [a-z][a-z0-9_]{0,31}"); return key; }

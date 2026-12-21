@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
+import { PAGE_CLOCK } from "./chat-poll";
 import { api, type BotView } from "../api";
 import type { MarkdownRenderer } from "../markdown-renderer";
 import { botPath, chatPath } from "../router";
@@ -142,8 +143,6 @@ export function Composer({ title, scout, disabled, onSend, onInput }: {
 /** The local bubbles shown after the message `after` (undefined: before every message). */
 const bubblesAfter = (local: readonly LocalBubble[], after: string | undefined) => local.filter((bubble) => bubble.after === after);
 
-/** The page's own timers, for the poll. */
-const pageClock = { setTimeout: (run: () => void, ms: number) => window.setTimeout(run, ms), clearTimeout: (handle: unknown) => window.clearTimeout(handle as number), now: () => Date.now() };
 
 /** Where a session listens for input and visibility (the window and the document in the page; fakes in a test). */
 export interface SessionSurroundings {
@@ -174,7 +173,7 @@ export function attachSession(session: ChatSession, around: SessionSurroundings)
 function useChatSession(house: string, bot: string, notify: (text: string, warning?: boolean) => void): { session?: ChatSession; state?: ChatSessionState } {
   const [session, setSession] = useState<ChatSession>();
   useEffect(() => {
-    const opened = new ChatSession(house, bot, api, pageClock, notify);
+    const opened = new ChatSession(house, bot, api, PAGE_CLOCK, notify);
     setSession(opened);
     return attachSession(opened, { window, document });
   }, [house, bot, notify]);
@@ -210,7 +209,7 @@ export function botNotice(pet: Pick<BotView, "title" | "state" | "enabled"> | un
  * with Stop, or that it types), and the composer; an ended scout run is read-only. It reads its newest messages again
  * every 1.5 s while shown (`ChatSession`), and says when it stopped for want of input.
  */
-export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify }: {
+export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify, onChanged }: {
   house: string;
   agent: ChatAgent;
   /** The bot or sideworker as its page shows it (none for a scout run). */
@@ -219,8 +218,11 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
   emojiOf: (name: string) => string;
   renderer: MarkdownRenderer;
   notify: (text: string, warning?: boolean) => void;
+  /** A send or a press came back (it may have started or ended a scout run). */
+  onChanged?: () => void;
 }) {
   const { session, state } = useChatSession(house, agent.name, notify);
+  const after = <T,>(done: Promise<T> | undefined) => { void done?.finally(() => onChanged?.()); return done; };
   const log = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const count = state?.entries.length ?? 0;
@@ -246,7 +248,7 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
         <span className="chat-thread-title">
           <span aria-hidden>{emoji}</span>
           <span className="strong ellipsis">{agent.title}</span>
-          {state?.home && <span className="tag" title="Household's notices that belong to no conversation come here">home</span>}
+          {state?.home && agent.role === "bot" && <span className="tag" title="Household's notices that belong to no conversation come here">home</span>}
         </span>
         {pet && <Link href={botPath(house, pet.name)} className="btn small">Bot page</Link>}
       </header>
@@ -280,7 +282,7 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
               emojiOf={emojiOf}
               pressing={state.pressing !== undefined}
               changed={state.changed === entry.id}
-              onPress={(index) => void session?.press(entry, index)}
+              onPress={(index) => void after(session?.press(entry, index))}
             />
             {bubblesAfter(state.local, entry.id).map((bubble) => <LocalMessage key={bubble.key} bubble={bubble} />)}
           </Fragment>
@@ -290,14 +292,14 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
       {working && working.view.state === "working" && (
         <div className="chat-live">
           <span>⏳ {working.view.line}</span>
-          {stop && <button type="button" className="btn small" disabled={state?.pressing !== undefined} onClick={() => void session?.stop(working.ref)}>{stop}</button>}
+          {stop && <button type="button" className="btn small" disabled={state?.pressing !== undefined} onClick={() => void after(session?.stop(working.ref))}>{stop}</button>}
         </div>
       )}
       {!working && state?.live?.typing && <div className="chat-live faint">{agent.title} is typing…</div>}
       {agent.ended || (state?.status === "ready" && !state.writable) ? (
         <p className="hint chat-readonly">This scout run has ended: its chat can be read, not written to.</p>
       ) : (
-        <Composer key={`${house}/${agent.name}`} title={agent.title} scout={agent.role === "scout"} disabled={!session || state?.status !== "ready"} onSend={(text) => session ? session.send(text) : Promise.resolve(isSecretDraft(text) ? {} : { restore: text })} onInput={() => session?.input()} />
+        <Composer key={`${house}/${agent.name}`} title={agent.title} scout={agent.role === "scout"} disabled={!session || state?.status !== "ready"} onSend={(text) => session ? after(session.send(text))! : Promise.resolve(isSecretDraft(text) ? {} : { restore: text })} onInput={() => session?.input()} />
       )}
     </section>
   );

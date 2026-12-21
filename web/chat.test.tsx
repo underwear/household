@@ -3,10 +3,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError, type BotView, type ChatEntryView, type ChatPageView } from "./api";
 import { chatListOrder, ChatList, agentState, type ChatAgent } from "./components/chat-list";
 import { ChatMessage, LocalMessage } from "./components/chat-message";
-import { ChatPoller, mergeEntries, type PollClock } from "./components/chat-poll";
+import { ChatPoller, followAgents, mergeEntries, type PollClock } from "./components/chat-poll";
 import { ChatSession, isSecretCommand, isSecretDraft, sentOutcome, type ChatSessionApi } from "./components/chat-session";
 import { attachSession, problemLine, ChatThread, Composer, composerChange, emptyChatLine, startsSecret, withSecretPrefix, composerField, composerSubmit, EMPTY_COMPOSER, MALFORMED_SECRET, sendsOnKey, botNotice } from "./components/chat-thread";
 import { MarkdownRenderer } from "./markdown-renderer";
+import { markdownTree } from "./markdown-tree";
+import { cardText } from "../src/core/card";
+import { plainNodes } from "../src/core/rich-text";
+import { ChatNodes, householdLines } from "./components/chat-body";
 import { cardsFor } from "../src/app/dialog-cards";
 import { richNodes } from "../src/core/rich-text";
 
@@ -319,11 +323,11 @@ test("messages: the owner's on the right, a bot's under its title, Household's f
 
 test("the chat list: helpers under their bot, ended scout runs read-only; a bot off or not running says so above the chat", () => {
   const agents: ChatAgent[] = [
-    { name: "owl", title: "Owl", role: "bot", incarnation: "i1" },
-    { name: "cat", title: "Cat", role: "bot", incarnation: "i2" },
-    { name: "owl-scout-1", title: "Shopper", role: "scout", parent: "owl", incarnation: null, ended: true },
-    { name: "owl-w", title: "Worker", role: "sideworker", parent: "owl", incarnation: "i3" },
-    { name: "stray", title: "Stray", role: "scout", parent: "gone", incarnation: "i4" },
+    { name: "owl", title: "Owl", emoji: "🤖", role: "bot", incarnation: "i1" },
+    { name: "cat", title: "Cat", emoji: "🤖", role: "bot", incarnation: "i2" },
+    { name: "owl-scout-1", title: "Shopper", emoji: "🔭", role: "scout", parent: "owl", incarnation: null, ended: true },
+    { name: "owl-w", title: "Worker", emoji: "🤖", role: "sideworker", parent: "owl", incarnation: "i3" },
+    { name: "stray", title: "Stray", emoji: "🔭", role: "scout", parent: "gone", incarnation: "i4" },
   ];
   expect(chatListOrder(agents).map(({ agent, helper }) => `${helper ? "  " : ""}${agent.name}`)).toEqual(["owl", "  owl-w", "  owl-scout-1", "cat", "stray"]);
   const owl = { name: "owl", emoji: "🦉", state: "running" } as BotView;
@@ -333,7 +337,7 @@ test("the chat list: helpers under their bot, ended scout runs read-only; a bot 
   expect(html).toContain('href="/workspaces/work/chat/owl" class="chat-agent current" aria-current="page"');
   expect(html).toContain('class="chat-agent helper ended"');
   expect(html).toContain("Scout run · Finished · read-only");
-  expect(html).toContain("🧭");
+  expect(html).toContain(">🔭</span>"); // a scout run's own emoji, as the chat lists it
   expect(botNotice({ title: "Owl", state: "running", enabled: false })).toBe("Owl is disabled: what you write waits until you enable it.");
   expect(botNotice({ title: "Owl", state: "exited" })).toBe("Owl's VM is not running (stopped): what you write waits until it starts.");
   expect(botNotice({ title: "Owl", state: "running" })).toBeUndefined();
@@ -342,12 +346,12 @@ test("the chat list: helpers under their bot, ended scout runs read-only; a bot 
 const owlBot: BotView = { name: "owl", title: "Owl", ownTitle: "Owl", display: "🦉 Owl", emoji: "🦉", ownEmoji: "🦉", aliases: [], agent: "a", model: "m", settings: {}, mode: null, key: "k", problem: null, state: "running" };
 
 test("a conversation: its messages a polite live log, the composer for a bot, read-only for an ended scout run", () => {
-  const agent: ChatAgent = { name: "owl", title: "Owl", role: "bot", incarnation: "i1" };
+  const agent: ChatAgent = { name: "owl", title: "Owl", emoji: "🤖", role: "bot", incarnation: "i1" };
   const html = renderToStaticMarkup(<ChatThread house="work" agent={agent} pet={owlBot} emoji="🦉" emojiOf={() => "🦉"} renderer={renderer()} notify={() => {}} />);
   expect(html).toContain('class="chat-log" role="log" aria-live="polite" aria-label="Messages with Owl"');
   expect(html).toContain('<a href="/workspaces/work/bots/owl" class="btn small">Bot page</a>');
   expect(html).toContain('aria-label="Message to Owl"');
-  const ended = renderToStaticMarkup(<ChatThread house="work" agent={{ name: "run-1", title: "Shopper", role: "scout", parent: "owl", incarnation: null, ended: true }} emoji="🧭" emojiOf={() => "🧭"} renderer={renderer()} notify={() => {}} />);
+  const ended = renderToStaticMarkup(<ChatThread house="work" agent={{ name: "run-1", title: "Shopper", emoji: "🔭", role: "scout", parent: "owl", incarnation: null, ended: true }} emoji="🧭" emojiOf={() => "🧭"} renderer={renderer()} notify={() => {}} />);
   expect(ended).toContain("This scout run has ended: its chat can be read, not written to.");
   expect(ended).not.toContain("<textarea");
   expect(renderToStaticMarkup(<ChatThread house="work" agent={agent} pet={{ ...owlBot, enabled: false }} emoji="🦉" emojiOf={() => "🦉"} renderer={renderer()} notify={() => {}} />))
@@ -736,4 +740,54 @@ test("a chat that cannot open retries only while the tab is shown and in use: ne
   expect(session.state.idle).toBe(false);
   expect(session.state.status).toBe("ready");
   expect(session.state.problem).toBeUndefined();
+});
+
+test("Household's cards show a field per line: the secret save card, the network card, the scout done card", () => {
+  const draw = (text: string) => renderToStaticMarkup(<ChatMessage entry={entry("m40", "", { from: { kind: "household", as: "card" }, body: { markup: "nodes", nodes: richNodes(text) } })} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
+  const secret = draw(cardText({ title: "🔑 Save this secret?", facts: ["Secret: qa14-web", "For: example.com", "In: $SECRET_QA14_WEB", "Header: authorization", "Value: qa1… (35 characters)"], note: "The VM only gets household-secret-qa14-web." }));
+  expect(secret).toContain("Secret: qa14-web<br/>For: example.com<br/>In: $SECRET_QA14_WEB<br/>Header: authorization<br/>Value: qa1… (35 characters)");
+  expect(secret).toContain("<strong>🔑 Save this secret?</strong><br/><br/>Secret: qa14-web");
+  const network = draw(cardText({ title: "🌐 Luna wants to reach example.com", quote: { label: "Why", text: "to fetch\nthe page" }, cut: false, facts: ["Resolves to: 93.184.216.34", "Port: 443"] }));
+  expect(network).toContain("Why:<blockquote class=\"chat-outside\">to fetch<br/>the page</blockquote><br/>Resolves to"); // a block's edge is not a line of its own
+  expect(network).toContain("Resolves to: 93.184.216.34<br/>Port: 443");
+  const done = draw(cardText({ title: "🏁 🔭 Reader #1 is done", facts: ["Outcome: answered in 5 s"], note: "<b>Close</b> deletes its VM; what it sent you stays.\n<b>Keep</b> leaves it running for more." }));
+  expect(done).toContain("<strong>Close</strong> deletes its VM; what it sent you stays.<br/><strong>Keep</strong> leaves it running for more.");
+  // A bot's Markdown keeps its soft breaks as spaces: householdLines is for Household's nodes only.
+  expect(householdLines([{ t: "p", c: [{ t: "text", v: "a\nb" }] }])).toEqual([{ t: "p", c: [{ t: "text", v: "a" }, { t: "br" }, { t: "text", v: "b" }] }]);
+  expect(renderToStaticMarkup(<ChatNodes nodes={markdownTree("one\ntwo")} />)).not.toContain("<br/>");
+  // Household's plain notice: its `code` as code (a value in its frame), no backticks.
+  const plain = renderToStaticMarkup(<ChatMessage entry={entry("m41", "", { from: { kind: "household", as: "notice" }, body: { markup: "nodes", nodes: plainNodes("Usage: `/secret <name> <value> <domain>`: one word.") } })} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
+  expect(plain).toContain('<code class="chat-value">/secret &lt;name&gt; &lt;value&gt; &lt;domain&gt;</code>');
+  expect(plain).not.toContain("`");
+});
+
+test("a Markdown table's first row is its header, drawn as th", () => {
+  const tree = markdownTree("| Name | Value |\n|---|---|\n| a | 1 |");
+  expect(tree[0]).toMatchObject({ t: "table", c: [{ t: "row", head: true }, { t: "row" }] });
+  expect((tree[0] as { c: { head?: true }[] }).c[1]!.head).toBeUndefined();
+  const html = renderToStaticMarkup(<ChatNodes nodes={tree} />);
+  expect(html).toContain("<thead><tr><th>Name</th><th>Value</th></tr></thead><tbody><tr><td>a</td><td>1</td></tr></tbody>");
+});
+
+test("the chat's list of agents is read again every 12 s while the tab is visible, and at once after a send or a press", async () => {
+  const clock = fakeClock();
+  let reads = 0, visible = true;
+  const follow = followAgents(async () => { reads++; }, clock, () => visible);
+  await flush();
+  expect(reads).toBe(1);
+  await clock.advance(12_000);
+  expect(reads).toBe(2);
+  visible = false;
+  await clock.advance(36_000);
+  expect(reads).toBe(2); // hidden: it waits
+  visible = true;
+  await clock.advance(12_000);
+  expect(reads).toBe(3);
+  follow.again(); // a send or a press came back
+  await flush();
+  expect(reads).toBe(4);
+  follow.stop();
+  await clock.advance(60_000);
+  expect(reads).toBe(4);
+  expect(clock.pending()).toEqual([]);
 });

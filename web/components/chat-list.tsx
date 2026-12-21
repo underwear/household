@@ -5,9 +5,9 @@ import { Link } from "./link";
 
 export type ChatAgent = ChatAgentsView["agents"][number];
 
-/** An agent's mark: a bot's or sideworker's emoji (its page's), a scout run's compass. */
-export function agentEmoji(agent: Pick<ChatAgent, "name" | "role">, pets: readonly Pick<BotView, "name" | "emoji">[]): string {
-  return pets.find((pet) => pet.name === agent.name)?.emoji ?? (agent.role === "scout" ? "🧭" : "🤖");
+/** The mark of an agent named `name`: its own (the chat's list says it, a scout run's its scout's), else its page's, else the default. */
+export function agentEmoji(name: string, agents: readonly Pick<ChatAgent, "name" | "emoji">[], pets: readonly Pick<BotView, "name" | "emoji">[]): string {
+  return agents.find((agent) => agent.name === name)?.emoji ?? pets.find((pet) => pet.name === name)?.emoji ?? "🤖";
 }
 
 /** How an agent is doing, in a word and a colour: its VM's state, or a scout run's (going, or ended: read-only). */
@@ -41,7 +41,7 @@ export function ChatList({ house, agents, pets, current }: { house: string; agen
           return (
             <li key={agent.name}>
               <Link href={chatPath(house, agent.name)} current={here} className={`chat-agent${helper ? " helper" : ""}${here ? " current" : ""}${agent.ended ? " ended" : ""}`}>
-                <span className="chat-agent-emoji" aria-hidden>{agentEmoji(agent, pets)}</span>
+                <span className="chat-agent-emoji" aria-hidden>{agentEmoji(agent.name, agents, pets)}</span>
                 <span className="cell-lines">
                   <span className="ellipsis strong">{agent.title}</span>
                   <span className="chat-agent-state">
