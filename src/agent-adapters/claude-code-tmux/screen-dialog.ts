@@ -19,12 +19,14 @@ function workspaceTrustOf(plain: string): { dialog: ScreenDialog; selected: stri
   const top = lines.findLastIndex(line => RULE.test(line));
   if (top < 0) return;
   const body = lines.slice(top + 1).filter(line => line.trim()).map(line => line.trim());
-  if (body[0] !== "Accessing workspace:" || !body[1]?.startsWith("/")
-    || !body.some(line => line.startsWith("Quick safety check: Is this a project you created or one you trust?"))
-    || body.at(-1) !== "Enter to confirm · Esc to cancel") return;
+  // 2.1.323: "Accessing workspace:", a safety check and the folder's rules; 2.1.353 and later: "Trust this folder?"
+  // (or repository), one warning, and key hints in lower case.
+  const older = body[0] === "Accessing workspace:" && body.some(line => line.startsWith("Quick safety check: Is this a project you created or one you trust?"));
+  const newer = /^Trust this (?:folder|repository)\?$/.test(body[0] ?? "") && body.some(line => line.startsWith("Files here can run code without asking."));
+  if (!(older || newer) || !body[1]?.startsWith("/") || !/^enter to confirm · esc to cancel$/i.test(body.at(-1) ?? "")) return;
   const options = body.slice(-3, -1);
-  const no = /^(?:❯\s*)?(No, (?:exit|continue without these permissions))$/.exec(options[0] ?? "");
-  const yes = /^(?:❯\s*)?(Yes, I trust this folder)$/.exec(options[1] ?? "");
+  const no = /^(?:❯\s*)?(No, (?:exit|continue without (?:these|its) permissions))$/.exec(options[0] ?? "");
+  const yes = /^(?:❯\s*)?(Yes, I trust this (?:folder|repository))$/.exec(options[1] ?? "");
   if (!no || !yes || options.filter(line => line.startsWith("❯")).length !== 1) return;
   const question = body.slice(0, -3).join("\n");
   return {

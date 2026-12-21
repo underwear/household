@@ -1,0 +1,48 @@
+
+[38;5;220m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m [1m[38;5;220mTrust[0m[39m[49m [1m[38;5;220mthis[0m[39m[49m [1m[38;5;220mrepository?
+
+[0m[39m[49m [1m/home/agent/work/repos/trust-fixture
+
+[0m[39m[49m An earlier Yes doesn't cover it. Yes lets it pre-approve tools, add folders and run header commands.
+ Files here can run code without asking. [38;5;248mLearn more: https://code.claude.com/docs/en/permissions
+
+[39m [38;5;153m❯[39m [38;5;153mNo,[39m [38;5;153mcontinue[39m [38;5;153mwithout[39m [38;5;153mits[39m [38;5;153mpermissions
+[39m   Yes, I trust this repository
+
+ [38;5;248menter[39m [38;5;248mto[39m [38;5;248mconfirm[39m [38;5;248m·[39m [38;5;248mesc[39m [38;5;248mto[39m [38;5;248mcancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

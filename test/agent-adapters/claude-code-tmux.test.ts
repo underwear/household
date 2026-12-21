@@ -600,7 +600,7 @@ test.skipIf(process.env.HOUSEHOLD_NATIVE_ADAPTER_SMOKE !== "1" || !Bun.which("cl
   const home = mkdtempSync(join(tmpdir(), "household-claude-effort-native-"));
   try {
     const version = Bun.spawnSync(["claude", "--version"]);
-    expect(version.stdout.toString().trim()).toStartWith("2.1.332 ");
+    expect(version.stdout.toString().trim()).toStartWith("2.1.354 ");
     for (const model of claudeCodeTmux.models) {
       for (const reasoningEffort of [undefined, "low", "max"]) {
         const context = { caCertPath: "/unused", eventsUrl: "http://unused/events", mcpUrl: "http://unused/mcp", instructions: "", model, reasoningEffort };
@@ -696,8 +696,8 @@ test("quoting a first-run dialog in a real prompt or transcript cannot block del
 });
 
 
-test("real 2.1.323 first-run trust menu has no input box and never receives a paste", async () => {
-  const trust = screen("first-run-trust-2.1.323");
+test.each(["2.1.323", "2.1.354"])("real %s first-run trust menu has no input box and never receives a paste", async (version) => {
+  const trust = screen(`first-run-trust-${version}`);
   expect(inputBox(trust)).toBeUndefined();
   expect(isClaudeReady(trust)).toBe(false);
   const fake = fakeExec([trust]);
