@@ -20,6 +20,8 @@ export const CHAT_MARKER = "‹secret›";
 export interface ChatMasker {
   entry(entry: ChatEntryView): ChatEntryView;
   live(live: ChatLiveView): ChatLiveView;
+  /** One string of a view (an agent's title): masked, its hidden characters shown. */
+  text(value: string): string;
 }
 
 export function chatMasker(secrets: Iterable<string>): ChatMasker {
@@ -69,6 +71,7 @@ export function chatMasker(secrets: Iterable<string>): ChatMasker {
         ...(reaction !== undefined ? { reaction: text(reaction) } : {}),
       };
     },
+    text,
     live: (live) => live.status ? { status: { ref: live.status.ref, view: status(live.status.view, text) }, typing: live.typing } : { typing: live.typing },
   };
 }

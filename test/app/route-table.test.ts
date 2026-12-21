@@ -44,7 +44,7 @@ test("the web chat's router is mounted in front of the main API: its routes answ
   const house = { name: "work", network: { kind: "allowlist" as const, allow: [] }, pets: [], people: { owners: [] }, channels: [] };
   const records = new SqliteStore(":memory:");
   const chat = {
-    chatAgents: () => [], hostWrite: async () => ({}), hostPress: async () => undefined, hostLive: () => undefined, liveCard: () => undefined,
+    chatAgents: () => [], hostWrite: async () => ({ outcome: "dropped" as const }), hostPress: async () => undefined, hostLive: () => undefined, liveCard: () => undefined,
     trustOf: () => "guest" as const, builtinChannel: () => ({ key: "web:admin", id: "c1", name: "Web chat" }), homeIsBuiltin: () => false,
   };
   const api = webRoutes({

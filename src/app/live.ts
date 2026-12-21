@@ -1,6 +1,7 @@
 import type { DialogKind, ToolAction, TurnProgress } from "../core/agent-events";
 import { RateLimited, StatusGone, type Channel, type MessageRef, type Place, type PostRef, type StatusView } from "../core/channel";
 import { CLOCK, type Clock } from "../core/clock";
+import { oneLine } from "../core/excerpt";
 import type { DialogQuestion } from "../core/dialog";
 
 export interface LiveTiming {
@@ -36,6 +37,12 @@ export const STOP = "Stop";
 
 /** What a tool call does, as the person reads it (the chat's words: English). */
 export function describe(action: ToolAction | undefined, tool: string): string {
+  // One line, whatever the harness reported (a command may span lines, a path hold a line break): a status line never
+  // runs over into lines of its own, where it could pass for something else.
+  return oneLine(described(action, tool), 300);
+}
+
+function described(action: ToolAction | undefined, tool: string): string {
   const { target, says } = action ?? {};
   switch (action?.kind) {
     case "read":
