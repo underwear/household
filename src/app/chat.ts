@@ -582,7 +582,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /** A card of Household's this run follows (one a press still moves), as it shows now; undefined for any other post. */
   liveCard(house: string, ref: PostRef): LiveCard | undefined {
     const card = this.cards.get(ref);
-    return card?.house === house ? card.view() : undefined;
+    // One whose end is written (`endCard`) is over from that moment, whatever its own state says.
+    return card?.house === house && !this.endedCards.has(ref) ? card.view() : undefined;
   }
 
   /** The house's built-in channel (the web chat): its key and Household's id of it; none for a house Chat does not follow. */
@@ -970,10 +971,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (parsePlaceKey(record.place)?.topic && !this.channels.canUseTopics(house, pet, spot.key)) throw new HouseholdError("Only the channel default bot can access topics");
     const open = spot.channel;
     if (!open) throw new HouseholdError(`channel ${channel} is not open now (see the daemon's log)`);
-    const given = emoji.trim() || undefined;
-    // One emoji, or none: never text that could read as something else where reactions are shown.
-    const reaction = given === undefined ? undefined : emojiOf(given);
-    if (given !== undefined && reaction === undefined) throw new HouseholdError("a reaction is one emoji (e.g. 👍), or empty to take yours away");
+    // One emoji or one short name (Slack's `party_parrot`, `:rocket:`, `+1`), or none: one line, never text that could
+    // read as something else where reactions are shown. Passed on as given: each channel refuses what its service won't take.
+    const reaction = emoji.trim() || undefined;
+    if (reaction !== undefined && !(reaction.length <= 64 && (emojiOf(reaction) !== undefined || /^:?[a-z0-9_+'-]{1,64}:?$/.test(reaction)))) {
+      throw new HouseholdError("a reaction is one emoji (e.g. 👍) or a short name (e.g. rocket), or empty to take yours away");
+    }
     if (!this.budget("reactions", house, pet).take()) throw new HouseholdError(`too many reactions (over ${REACTIONS_PER_MINUTE} a minute): wait a little`);
     await open.react(record.ref, reaction);
     return { id: record.id, reaction: reaction ?? null };
@@ -1849,7 +1852,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       return STOP_TOASTS[await this.stopPet(house, stopping)];
     }
     const card = this.cards.get(choice.answersTo);
-    // Household's own cards (a pet's dialogs) are its owner's to answer; a pet's own buttons are anyone's.
+    // Household's own cards (a pet's dialogs) are its owner's to answer; a pet's own buttons are anyone's. One whose
+    // end is being written (`endCard`) moves no more.
+    if (card?.house === house && this.endedCards.has(choice.answersTo)) return envelope.from.trust === "owner" ? undefined : OWNER_ONLY;
     if (card?.house === house) return envelope.from.trust === "owner" ? card.onPress(choice.index, choice.label) : OWNER_ONLY;
     const post = this.records.recordByRef(house, choice.answersTo);
     if (post?.resolved) return this.resolve(house, channel, choice.answersTo, "Already answered");

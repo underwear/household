@@ -47,6 +47,10 @@ export interface SecretRequestOptions {
 interface Request { house: string; pet: string; name: string; reason: string; id: string; env: string; header: string; hosts: string[]; expiresAt: number; controller: AbortController; cancelTimer(): void }
 interface Confirmation { house: string; pet?: string; name: string; env: string; header: string; value: string; controller: AbortController; cancelTimer(): void }
 const COMMAND = /^\s*\/secret(?:@\w+)?(?:\s|$)/i;
+/** What looks like the command though it is not one (`/secretqa …`, `/Secret:…`): held back all the same. */
+const LOOKS_LIKE = /^\s*\/secret/i;
+/** What the owner is told of such a message. */
+const UNREADABLE = "That looked like /secret but I couldn't read it: nothing was sent.";
 const TOKEN = /(?:^|[^\p{L}\p{N}_])(?:ghp_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{4,}|(?:xox[bp]|xapp)-[A-Za-z0-9-]{4,}|AKIA[A-Z0-9]{4,}|-----BEGIN)/u;
 const WAIT_MS = 10 * 60_000;
 const HOUR = 60 * 60_000;
@@ -223,6 +227,16 @@ export class SecretRequests {
 
   /** Called before chat history/security rejection. True means the message must never reach a journal or pet. */
   async handle(input: SecretInput): Promise<boolean> {
+    // Something that looks like the command but is none (a typo, no space after it): never a message to the bot nor a
+    // line of the history, in any channel; it is taken out as a secret would be, and its sender told why.
+    if (LOOKS_LIKE.test(input.text) && !COMMAND.test(input.text)) {
+      input.text = "";
+      if (input.retainsIncomingSecrets) await input.notice(`${UNREADABLE} This chat cannot remove your message: delete it yourself. ${USAGE}`).catch(() => {});
+      else try { await input.remove(); await input.notice(`${UNREADABLE} ${USAGE}`).catch(() => {}); } catch {
+        await input.notice(`${UNREADABLE} Could not delete it: delete it yourself. ${USAGE}`).catch(() => {});
+      }
+      return true;
+    }
     const command = COMMAND.test(input.text);
     if (!command && !(input.owner && TOKEN.test(input.text))) return false;
     let raw = input.text;

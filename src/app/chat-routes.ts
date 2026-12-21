@@ -91,9 +91,11 @@ export function chatRoutes(deps: ChatRoutesDeps) {
     const mask = chatMasker(deps.secrets(house));
     if (match[2] === undefined) return json(agentsView(house, mask.text));
     const name = decoded(match[2]);
-    // A run that has ended is read-only at once, still placed or not (its place goes at the next reconciliation).
-    const ended = deps.endedRuns(house).find((run) => run.name === name);
-    const live = ended ? undefined : deps.chat.chatAgents(house).find((pet) => pet.name === name);
+    // A run that has ended is read-only at once, still placed or not (its place goes at the next reconciliation); but
+    // a bot or sideworker under its name since is that name's now.
+    const placed = deps.chat.chatAgents(house).find((pet) => pet.name === name);
+    const ended = endedUnder(house, name, placed);
+    const live = ended ? undefined : placed;
     if (!live && !ended) throw new NotFoundError(`workspace '${house}' has no bot '${name}' in its web chat`);
     const incarnation = deps.records.incarnations.current(house, name)?.id ?? null;
     const channel: ChatChannelView = {
@@ -168,9 +170,16 @@ export function chatRoutes(deps: ChatRoutesDeps) {
   });
 
   /** The workspace's agents in the web chat now, and its scout runs that ended (readable). */
+  /** The ended scout run `name` is, when the name is still that run's (placed as it, or not placed at all). */
+  function endedUnder(house: string, name: string, placed: { scout?: unknown } | undefined): EndedRun | undefined {
+    const run = deps.endedRuns(house).find((each) => each.name === name);
+    return run && (!placed || placed.scout) ? run : undefined;
+  }
+
   function agentsView(house: string, text: (value: string) => string): ChatAgentsView {
-    const endedRuns = deps.endedRuns(house);
-    const agents = deps.chat.chatAgents(house).filter((pet) => !endedRuns.some((run) => run.name === pet.name)).map((pet) => {
+    const placed = deps.chat.chatAgents(house);
+    const endedRuns = deps.endedRuns(house).filter((run) => endedUnder(house, run.name, placed.find((pet) => pet.name === run.name)));
+    const agents = placed.filter((pet) => !endedRuns.some((run) => run.name === pet.name)).map((pet) => {
       const role = roleOf(pet), parent = profileOf(pet).parent;
       return { name: pet.name, title: text(petTitle(pet)), role, ...(role !== "bot" && parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
     });
