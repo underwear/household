@@ -257,6 +257,7 @@ async function showPet(paths: Paths, house: string, name: string): Promise<void>
     ["now", now?.status === "ok" ? `CPU ${now.cpu?.toFixed(1) ?? "?"}%  RAM ${now.memory ? gib(now.memory.used) : "?"}${down(now)}` : now?.reason ?? "no sample"],
     ...(now ? storageRows(now) : []),
     ["channels", channels.join(", ") || "-"],
+    ["notices", pet.homePlace ? `${pet.homePlace.name}${pet.homePlace.default ? " (default)" : ""}${pet.home !== undefined && pet.homePlace.default ? `  (set: ${pet.home}, which it cannot be now)` : ""}` : "-"],
   ];
   for (const [label, value] of rows) console.log(`${label.padEnd(11)} ${value}`);
   if (pet.problem) console.log(`problem     ${pet.problem}`);

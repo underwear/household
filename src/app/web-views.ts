@@ -166,6 +166,10 @@ export interface PetView {
   problem: string | null;
   /** Docker's state word for its container, or `missing`. */
   state: string;
+  /** The home the config sets (`web`, or a channel's chat), if it sets one. */
+  home?: string;
+  /** Where its Household posts that belong to no conversation go now: its channel's id and name; `default`: by no home set (or one that cannot be). Null when not known. */
+  homePlace?: { channel: string; name: string; default: boolean } | null;
 }
 
 /** A host the house's pets reach: `host` (port 443) or `host:port`. */

@@ -102,7 +102,7 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  harness's, e.g. bypassPermissions, acceptEdits, manual; reasoning-effort: optional,
                                  leave out for the harness's native default; setting: one of the harness's own, e.g.
                                  subagentModel=haiku for claude-code-tmux)
-  house bot set <workspace> <bot> [--title <title>] [--emoji <emoji>] [--aliases a,b] [--harness <harness>] [--model <model>] [--reasoning-effort <effort>] [--mode <mode>] [--setting k=v]... [--key <key>] [--cpus <n>] [--memory <GiB>]
+  house bot set <workspace> <bot> [--title <title>] [--emoji <emoji>] [--aliases a,b] [--harness <harness>] [--model <model>] [--reasoning-effort <effort>] [--mode <mode>] [--setting k=v]... [--key <key>] [--cpus <n>] [--memory <GiB>] [--home <chat|web|default>]
                                  change a bot ("" removes a setting, --setting k= removes that one); a new harness,
                                  model, reasoning effort, mode or harness setting restarts it;
                                  CPUs (1 up to this host's, 2 by default) and memory in GiB (0.5 up to this host's, in
@@ -383,6 +383,8 @@ const OPTIONS = {
   reply: { type: "string" },
   guest: { type: "boolean" },
   owner: { type: "boolean" },
+  home: { type: "string" },
+  state: { type: "string" },
 } as const;
 
 async function main(argv: string[]): Promise<void> {
@@ -543,7 +545,10 @@ async function main(argv: string[]): Promise<void> {
   if (command === "pet" && (args[0] === "add" || args[0] === "set") && args.length === 3) {
     const [change, house, pet] = args as [string, string, string];
     const aliases = values.aliases?.split(",").map((alias) => alias.trim()).filter(Boolean);
-    const fields = { title: values.title, emoji: values.emoji, aliases, agent: values.agent, model: values.model, reasoningEffort: values["reasoning-effort"], mode: values.mode, settings: settingsOf(values.setting), key: values.key, ...resources(values.cpus, values.memory) };
+    if (change === "add" && values.home !== undefined) throw new UsageError("--home is for `house bot set`: a new bot is in no channel yet");
+    // Its home: `web`, a channel's chat, or `default` (none set); the daemon checks it is one of the bot's two-way channels.
+    const home = values.home === undefined ? {} : { home: values.home === "default" ? null : values.home };
+    const fields = { title: values.title, emoji: values.emoji, aliases, agent: values.agent, model: values.model, reasoningEffort: values["reasoning-effort"], mode: values.mode, settings: settingsOf(values.setting), key: values.key, ...resources(values.cpus, values.memory), ...home };
     const result = await callControl<{ status: number; body: { error?: string; warning?: string } }>(paths.socket, "/api", {
       method: change === "add" ? "POST" : "PATCH",
       path: `/api/houses/${encodeURIComponent(house)}/pets${change === "add" ? "" : `/${encodeURIComponent(pet)}`}`,
@@ -555,6 +560,7 @@ async function main(argv: string[]): Promise<void> {
       if (result.body.warning) console.warn(result.body.warning);
       return;
     }
+    if (values.home !== undefined) throw new HouseholdError("daemon not running; start it with `house start` (a home is checked against the bot's channels there)");
     if (change === "add") {
       await config.addPet(house, pet, { lifecycle: DEFAULT_LIFECYCLE, ...fields });
       console.log(`bot '${pet}' added to workspace '${house}'; it is in no channel yet: list it in a channel's bots`);

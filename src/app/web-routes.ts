@@ -76,6 +76,8 @@ export interface WebRoutesDeps {
   /** Every kind of connector and its accounts in a workspace, in the same words (the CLI's list, the admin's). */
   connectorSummaries?: (house: string) => ConnectorSummary[];
   scoutRoutes?: (request:Request)=>Promise<Response|undefined>;
+  /** A bot's home as it resolves now (`Chat.homePlace`). */
+  homePlace?(house: string, pet: string): { channel: string; name: string; default: boolean } | undefined;
   /** The web chat's API (`chatRoutes`). */
   chatRoutes?: (request: Request) => Promise<Response | undefined>;
   previews?: Pick<Previews, "list" | "close">;
@@ -208,7 +210,8 @@ const newSecretBody = z.strictObject({ name: z.string(), ...secretFields });
 const secretBody = z.strictObject(secretFields);
 // `channels`: the chats of the house's channels it joins as it is added.
 const newPetBody = z.strictObject({ name: z.string(), channels: z.array(z.string()).max(50).optional(), ...petFields });
-const petBody = z.strictObject(petFields);
+/** A bot's edit: its fields, and its home (`web`, a two-way channel's chat it is in, or null for the default). */
+const petBody = z.strictObject({ ...petFields, home: z.string().trim().min(1, "home is empty: send null for the default").max(256).nullish() });
 // The fields every channel has, and its chat (given when it is added, never changed: another chat is another
 // channel); its kind's own (token, …) are strings, checked against the kind's descriptor (`ownFields`), then by
 // the config's rules.
@@ -396,6 +399,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           key: pet.key ?? null,
           problem: "problem" in found ? found.problem : null,
           state: states.find((status) => status.house === house.name && status.pet === pet.name)?.state ?? "missing",
+          ...(pet.home !== undefined ? { home: pet.home } : {}),
+          homePlace: deps.homePlace?.(house.name, pet.name) ?? null,
         };
       }),
     };
@@ -1194,8 +1199,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (inUse) throw new StaleRemovalError(`'${pet}': ${inUse}`);
       return written(await config.addPet(name!, pet, { lifecycle: DEFAULT_LIFECYCLE, ...fields }, channels), name!, `has bot ${pet}${channels?.length ? ` in chat ${channels.join(", ")}` : ""}`, 201);
     }],
-    ["PATCH", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) =>
-      written(await config.updatePet(name!, pet!, await bodyOf(request, petBody)), name!, `changed bot ${pet}`)],
+    ["PATCH", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) => {
+      const fields = await bodyOf(request, petBody);
+      if (typeof fields.home === "string") assertHome(await config.load(), deps.channelKinds, name!, pet!, fields.home);
+      return written(await config.updatePet(name!, pet!, fields), name!, `changed bot ${pet}`);
+    }],
     ["DELETE", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) => {
       const files = filesChoice(request, "bot");
       return removed(() => removeBot({ config, ...deps.removal }, name!, pet!, files), name!, `no longer has bot ${pet} (its files ${files === "keep" ? "archived" : "deleted"})`);
@@ -1261,6 +1269,21 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
   // The control socket is the owner's (mode 0700, like household.yaml): no session there.
   return Object.assign(handle, { local: (request: Request) => answer(request, new URL(request.url).pathname), routes: routes.map(([method, pattern]) => ({ method, pattern })) });
+}
+
+/**
+ * A home a bot may be given (`Pet.home`): `web`, or the chat of a channel of its workspace that lists it and can hold a
+ * conversation (not an HTTP endpoint, which only answers its requests). Refused, saying what may be, otherwise.
+ */
+function assertHome(household: Household, kinds: ChannelKinds, house: string, pet: string, home: string): void {
+  const found = findHouse(household, house);
+  if (!found) throw new NotFoundError(`unknown workspace '${house}'`);
+  if (!found.pets.some((each) => each.name === pet)) throw new NotFoundError(`workspace '${house}' has no bot '${pet}'`);
+  if (home === "web") return;
+  const channel = found.channels.find((each) => each.chat === home);
+  if (!channel) throw new HouseholdError(`home must be web or the chat of one of ${pet}'s channels: workspace ${house} has no channel of chat '${home}'`);
+  if (kinds.get(channel.kind)?.oneWay || kinds.get(channel.kind)?.builtin) throw new HouseholdError(`${channelName(kinds, channel)} only answers its requests: it cannot be a home`);
+  if (!channel.pets.includes(pet)) throw new HouseholdError(`${pet} is not in ${channelName(kinds, channel)}: add it there first, or choose another home`);
 }
 
 /**

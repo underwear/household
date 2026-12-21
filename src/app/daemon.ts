@@ -1831,6 +1831,7 @@ export async function startDaemon(deps: DaemonDeps) {
           return undefined;
         },
         connectorSummaries: house => connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])),
+        homePlace: (house, pet) => chat.homePlace(house, pet),
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),

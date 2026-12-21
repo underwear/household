@@ -66,6 +66,8 @@ export interface PetFields {
   settings?: Record<string, string | null> | null;
   /** The key it runs on (by name): every pet names one. */
   key?: string | null;
+  /** Where Household's posts that belong to no conversation go (`Pet.home`): `web` or a channel's chat; null: the default. */
+  home?: string | null;
 }
 
 /** Omitted setup stays as it is; null or an empty string removes it. Script whitespace is significant. */
