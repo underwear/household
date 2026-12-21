@@ -199,3 +199,43 @@ test("a task's recent runs are in the timezone their header names", async () => 
   await runMore(paths, "bot", ["tasks", "work", "sibling"], {});
   expect(said).toEqual(["no scheduled tasks", "\nrecent runs (Europe/Madrid):", "  2026-12-19 01:04  Done                 Digest", "  2026-12-18 01:04  Done, a step failed  Digest  (household.reply failed)"]);
 });
+
+test("house channel chats: the groups a channel's bot sees, from the daemon's one route, the list ended once printed", async () => {
+  const at = "/api/houses/work/chat-watches";
+  const { paths, calls, said } = await daemon({
+    [`POST ${at}`]: { status: 201, body: { id: "w1", bot: "@family_bot" } },
+    [`GET ${at}/w1`]: { body: { status: "live", chats: [{ id: "-1001", title: "Work ⟨U+202E⟩", type: "group with topics", at: 2 }, { id: "-42", title: "Family", type: "group", at: 1 }] } },
+  });
+  expect(await runMore(paths, "channel", ["chats", "work", "100200300"], {})).toBe(true);
+  expect(calls).toEqual([
+    { method: "POST", path: at, body: { channel: "100200300" } },
+    { method: "GET", path: `${at}/w1` },
+    { method: "DELETE", path: `${at}/w1` },
+  ]);
+  expect(said).toEqual(["the groups @family_bot has seen while its channels run:", "-1001  group with topics  Work ⟨U+202E⟩", "-42  group  Family"]);
+});
+
+test("house channel chats for a new bot's token: watched, each group printed once as it is found, until the watch ends; a failure is the command's", async () => {
+  const at = "/api/houses/work/chat-watches";
+  const reads = [
+    { status: "watching", chats: [] },
+    { status: "watching", chats: [{ id: "-42", title: "Family", type: "group", at: 1 }] },
+    { status: "ended", chats: [{ id: "-7", title: "Club", type: "supergroup", at: 2 }, { id: "-42", title: "Family", type: "group", at: 1 }] },
+  ];
+  const answers: Record<string, { status?: number; body: unknown }> = { [`POST ${at}`]: { status: 201, body: { id: "w2", bot: "@new_bot" } } };
+  Object.defineProperty(answers, `GET ${at}/w2`, { enumerable: true, get: () => ({ body: reads.length > 1 ? reads.shift() : reads[0] }) });
+  const { paths, calls, said } = await daemon(answers);
+  expect(await runMore(paths, "channel", ["chats", "work"], { kind: "telegram-plain-group", token: " 4242:token " })).toBe(true);
+  expect(calls[0]).toEqual({ method: "POST", path: at, body: { kind: "telegram-plain-group", token: "4242:token" } });
+  expect(calls.at(-1)).toEqual({ method: "DELETE", path: `${at}/w2` });
+  expect(said).toEqual(["watching @new_bot for up to two minutes: add it to a group and write there (Ctrl-C stops)", "-42  group  Family", "-7  supergroup  Club"]);
+
+  const failing = await daemon({ [`POST ${at}`]: { status: 201, body: { id: "w3", bot: "@new_bot" } }, [`GET ${at}/w3`]: { body: { status: "failed", chats: [], error: "Telegram getUpdates failed (409): Conflict" } } });
+  await expect(runMore(failing.paths, "channel", ["chats", "work"], { kind: "telegram-group", token: "4242:token" })).rejects.toThrow("(409)");
+  expect(failing.calls.at(-1)).toEqual({ method: "DELETE", path: `${at}/w3` });
+  const refused = await daemon({ [`POST ${at}`]: { status: 400, body: { error: "Telegram Bot DM has no list of the chats its bot sees: type the chat's id" } } });
+  await expect(runMore(refused.paths, "channel", ["chats", "work"], { kind: "telegram-dm", token: "4242:token" })).rejects.toThrow("has no list of the chats");
+  await expect(runMore(refused.paths, "channel", ["chats", "work", "-42"], { kind: "telegram-group" })).rejects.toThrow("name the channel's chat, or a new channel's --kind");
+  await expect(runMore(refused.paths, "channel", ["chats", "work"], {})).rejects.toThrow("name the channel's chat, or a new channel's --kind");
+  await expect(runMore(refused.paths, "channel", ["chats", "work", "-42"], { token: "4242:token" })).rejects.toThrow("--token is for a bot no channel");
+});
