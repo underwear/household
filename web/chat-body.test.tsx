@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatNode } from "../src/core/chat-view";
 import { bindMarkdownBody, ChatBodyView, ChatNodes, shownTree, type MarkdownBodyState } from "./components/chat-body";
-import { MarkdownRenderer, markdownKey, type MarkdownAnswer, type MarkdownPort, type MarkdownRequest } from "./markdown-renderer";
+import { MARKDOWN_RENDERER_OPTIONS, MarkdownRenderer, markdownKey, type MarkdownAnswer, type MarkdownPort, type MarkdownRequest } from "./markdown-renderer";
 
 const idle = () => new MarkdownRenderer(() => { throw new Error("no worker in this test"); }, { setTimeout: () => 0, clearTimeout: () => {} });
 
@@ -34,14 +34,17 @@ test("a bot's Markdown shows as plain text until its tree is rendered; plain tex
 
 /** A renderer whose worker answers every message with one paragraph of its text, at once. */
 function echoing() {
-  return new MarkdownRenderer(() => {
+  return new MarkdownRenderer(echoing0().spawn, { setTimeout: () => 0, clearTimeout: () => {} });
+}
+function echoing0() {
+  return { spawn: () => {
     const port: MarkdownPort = {
       onmessage: null, onerror: null, onmessageerror: null, terminate() {},
       postMessage({ id, text }: MarkdownRequest) { queueMicrotask(() => port.onmessage?.({ data: { id, nodes: [{ t: "p", c: [{ t: "b", c: [{ t: "text", v: text }] }] }] } as MarkdownAnswer })); },
     };
     queueMicrotask(() => port.onmessage?.({ data: { ready: true } }));
     return port;
-  }, { setTimeout: () => 0, clearTimeout: () => {} });
+  } };
 }
 
 test("a body starts plain even when its tree is cached, and shows one only for its exact text once granted", async () => {
@@ -52,17 +55,39 @@ test("a body starts plain even when its tree is cached, and shows one only for i
     .toBe('<div class="chat-plain">first</div>');
   let state: MarkdownBodyState = {};
   const set = { tree: (tree: NonNullable<MarkdownBodyState["tree"]>) => { state = { ...state, tree }; }, grant: (grant: NonNullable<MarkdownBodyState["grant"]>) => { state = { ...state, grant }; } };
-  const key = markdownKey("m1", "first")!;
-  const bound = bindMarkdownBody(renderer, "m1", "first", key, 0, set);
-  expect(shownTree(key, state)).toEqual([{ t: "p", c: [{ t: "b", c: [{ t: "text", v: "first" }] }] }]);
+  const first = { renderer, id: "m1", text: "first" };
+  const bound = bindMarkdownBody(first, markdownKey("m1", "first")!, 0, set);
+  expect(shownTree(first, state)).toEqual([{ t: "p", c: [{ t: "b", c: [{ t: "text", v: "first" }] }] }]);
   // Edited: the old tree and grant belong to the old text.
-  const edited = markdownKey("m1", "first, edited")!;
+  const edited = { renderer, id: "m1", text: "first, edited" };
   expect(shownTree(edited, state)).toBeUndefined();
   bound.unbind();
-  const again = bindMarkdownBody(renderer, "m1", "first, edited", edited, 0, set);
+  const again = bindMarkdownBody(edited, markdownKey("m1", "first, edited")!, 0, set);
   expect(shownTree(edited, state)).toBeUndefined(); // its tree is still on its way
   await renderer.render("m1", "first, edited");
   await Promise.resolve();
   expect(shownTree(edited, state)).toEqual([{ t: "p", c: [{ t: "b", c: [{ t: "text", v: "first, edited" }] }] }]);
   again.unbind();
+});
+
+test("a body that switches renderers never keeps its old grant: into a full budget it is plain until granted there", async () => {
+  const roomy = echoing(), full = new MarkdownRenderer(echoing0().spawn, { setTimeout: () => 0, clearTimeout: () => {} }, { ...MARKDOWN_RENDERER_OPTIONS, pageNodes: 10 });
+  await roomy.render("m1", "reply");
+  await full.render("m1", "reply");
+  // The full renderer's budget is taken by newer replies.
+  const newer = [0, 1].map((recency) => { const entry = full.register(`n${recency}`, recency, () => {}); entry.resize(5); return entry; });
+  let state: MarkdownBodyState = {};
+  const set = { tree: (tree: NonNullable<MarkdownBodyState["tree"]>) => { state = { ...state, tree }; }, grant: (grant: NonNullable<MarkdownBodyState["grant"]>) => { state = { ...state, grant }; } };
+  const before = { renderer: roomy, id: "m1", text: "reply" }, after = { renderer: full, id: "m1", text: "reply" };
+  const bound = bindMarkdownBody(before, markdownKey("m1", "reply")!, 2, set);
+  expect(shownTree(before, state)).toBeDefined();
+  bound.unbind();
+  // Same message and text, another renderer: what it held before does not count.
+  expect(shownTree(after, state)).toBeUndefined();
+  const rebound = bindMarkdownBody(after, markdownKey("m1", "reply")!, 2, set);
+  expect(shownTree(after, state)).toBeUndefined();
+  newer[0]!.release();
+  expect(shownTree(after, state)).toBeDefined();
+  rebound.unbind();
+  newer[1]!.release();
 });
