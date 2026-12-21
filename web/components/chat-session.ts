@@ -54,14 +54,11 @@ function conflictEntry(error: unknown): ChatEntryView | undefined {
   return entry && typeof entry === "object" && typeof (entry as ChatEntryView).id === "string" ? (entry as ChatEntryView) : undefined;
 }
 
-/**
- * What became of a write, by what the daemon answered: its `outcome` when it names one (delivered, withheld, rejected,
- * dropped), else the flag it set; a message id alone is delivered.
- */
+/** What became of a write, by what the daemon answered (`ChatSent`). */
 export function sentOutcome(sent: ChatSent): "delivered" | "withheld" | "rejected" | "dropped" {
-  if (sent.outcome === "withheld" || sent.withheld) return "withheld";
-  if (sent.outcome === "rejected" || sent.rejected) return "rejected";
-  if (sent.outcome === "dropped" || sent.dropped) return "dropped";
+  if ("withheld" in sent && sent.withheld) return "withheld";
+  if ("rejected" in sent && sent.rejected) return "rejected";
+  if ("dropped" in sent && sent.dropped) return "dropped";
   return "delivered";
 }
 
@@ -193,9 +190,9 @@ export class ChatSession {
       if (outcome === "withheld") swap({ key, kind: "withheld", ...(after ? { after } : {}) });
       else if (outcome === "rejected" || outcome === "dropped") {
         drop();
-        this.notify(outcome === "rejected" ? "Not sent: it carries a tag only Household may use." : (sent.error ?? "Not passed on to the bot: nothing was sent."), true);
+        this.notify(outcome === "rejected" ? "Not sent: it carries a tag only Household may use." : "Not passed on to the bot: nothing was sent.", true);
         return restore;
-      } else if (sent.id && !secret) swap({ key, kind: "pending", text, id: sent.id, ...(after ? { after } : {}) });
+      } else if ("id" in sent && sent.id && !secret) swap({ key, kind: "pending", text, id: sent.id, ...(after ? { after } : {}) });
       else drop();
       this.poller?.refresh();
       return {};
