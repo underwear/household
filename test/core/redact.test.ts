@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { chatSecrets, householdSecrets, redactProviderText, redactSecrets, redactValues, sanitizeDescription, valuesRedactor } from "../../src/core/redact";
 import type { Household } from "../../src/core/household";
+import { credentialName, credentialShaped } from "../../src/core/house-inboxes";
 
 test("known values go, longest first, from 3 characters on, also URL-encoded and in base64", () => {
   expect(redactSecrets("key abcdef-123456 and abcdef-123456-long", ["abcdef-123456", "abcdef-123456-long"])).toBe("key [redacted] and [redacted]");
@@ -249,6 +250,8 @@ test("credential shapes and names, as the web chat reads them: settings, timesta
         { source: { kind: "rss", url: "https://ghp_Ab12Cd34Ef56Gh78Ij90Kl12@raw.githubusercontent.com/o/r/main/feed.xml" } },
         { source: { kind: "json", url: "https://sk_live_51Hx9Kd2Lm8Pq4Rs:@api.stripe.example/v1/events" } },
         { source: { kind: "rss", url: "https://plainhandle@feeds.example.com/rss" } },
+        { source: { kind: "rss", url: "https://github.com/k8s-at-home/k8s-at-home-charts/releases.atom" } },
+        { source: { kind: "rss", url: "https://huggingface.example/openai/whisper-large-v3/feed?model=Llama-3.1-8B-Instruct&at=20240101T000000Z" } },
         { source: { kind: "json", url: "https://api.github.com/notifications", headers: {
           Accept: "application/vnd.github.v3+json", "X-Monkey": "banana split forever", "X-Auth-Email": "owner@example.com", "X-Session-Timezone": "Europe/Madrid",
           "X-Request-Id": "Bearer r3qu35t1d0000000",
@@ -261,6 +264,29 @@ test("credential shapes and names, as the web chat reads them: settings, timesta
   const redact = valuesRedactor(secrets);
   for (const text of [
     "Meeting at 10:00 UTC+01:00, since 2024-01-01T00:00:00Z", "search when:24h news, sorted by published_date",
-    "Accept application/vnd.github.v3+json", "owner@example.com in Europe/Madrid", "thanks, plainhandle", "banana split forever",
+    "Accept application/vnd.github.v3+json", "owner@example.com in Europe/Madrid", "thanks, plainhandle", "banana split forever", "New release of k8s-at-home-charts", "whisper-large-v3 and Llama-3.1-8B-Instruct at 20240101T000000Z",
   ]) expect(redact(text)).toBe(text);
+});
+
+test("a credential's shape: tokens are, slugs, model names, timestamps and digests are not", () => {
+  for (const token of [
+    "ghp_Ab12Cd34Ef56Gh78Ij90Kl12", "sk_live_51Hx9Kd2Lm8Pq4Rs", "cs_9f8e7d6c5b4a3921", "Q7mZ2xP9kL4vT8nR", "123e4567-e89b-12d3-a456-426614174000",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl", "AKIAIOSFODNN7EXAMPLE", "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "someone:A1B2C3D4E5F6A7B8C9D0",
+  ]) expect([token, credentialShaped(token)]).toEqual([token, true]);
+  for (const value of [
+    "k8s-at-home-charts", "whisper-large-v3", "Llama-3.1-8B-Instruct", "Qwen2.5-Coder-32B-Instruct", "web3-react-starter", "python3-announcements.xml",
+    "docs/v2/release-notes", "release-2024.01.05-rc1", "20240101T000000Z", "2024-01-01T00:00:00Z", "UTC+01:00", "household-feed-2024",
+    "sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071", "MD5:0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+  ]) expect([value, credentialShaped(value)]).toEqual([value, false]);
+});
+
+test("a credential's name, by its words", () => {
+  for (const name of [
+    "Authorization", "Cookie", "X-Api-Key", "api_key", "apikey", "xapikey", "authkey", "subscriptionkey", "Ocp-Apim-Subscription-Key", "user_key", "userKey",
+    "X-User-Token", "login_token", "id_token", "X-Id-Token", "accessToken", "clientSecret", "feed_token", "session_id", "X-Session-Id", "SessionId", "sessionid",
+    "app_id", "appid", "pwd", "pw", "password", "X-Passcode", "X-JWT-Assertion", "X-Amz-Signature", "auth", "key", "code",
+  ]) expect([name, credentialName(name)]).toEqual([name, true]);
+  for (const name of [
+    "primary_key", "partition_key", "X-Cache-Key", "sort_key", "X-Monkey", "X-Auth-Email", "X-Session-Timezone", "country_code", "User-Agent", "Accept", "X-Author", "timezone", "q",
+  ]) expect([name, credentialName(name)]).toEqual([name, false]);
 });
