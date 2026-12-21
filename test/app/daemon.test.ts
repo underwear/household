@@ -427,6 +427,21 @@ test("a reload applies the network policy and the channels: a gone one stops, a 
   }
 });
 
+test("a bot's home that names nothing it is in is said at reload, and the reload goes on", async () => {
+  const { paths, config, deps } = setup();
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await connect(config, "work");
+  await Bun.write(paths.configFile, (await Bun.file(paths.configFile).text()).replace("title: Sibling", "title: Sibling\n        home: \"-5560911573\""));
+  const daemon = await startDaemon(deps);
+  try {
+    const reloaded = await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(reloaded!.warnings).toEqual(["houses.work.pets.sibling.home: '-5560911573' is not the chat of a two-way channel this bot is in, nor web: its notices go where they would with none set"]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test("while starting, status answers and reloads wait for the startup to finish", async () => {
   const { paths, config, runtime, deps } = setup();
   await config.createHouse("work");
