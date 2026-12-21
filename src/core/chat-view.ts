@@ -89,8 +89,12 @@ export type ChatAuthor =
   | { kind: "household"; as: "notice" | "card" | "earlier" }
   | { kind: "quoted"; source: "peer" | "inbox" | "relay"; name: string };
 
-/** A message's body, by how it is marked up (`ChatNode` above). */
-export type ChatBody = { markup: "markdown"; text: string } | { markup: "nodes"; nodes: ChatNode[] } | { markup: "plain"; text: string };
+/**
+ * A message's body, by how it is marked up (`ChatNode` above). `plain` with `code`: Household's own plain words, whose
+ * spans between backticks are code; the server's masker turns it into `nodes` after masking the whole text, so a value
+ * is never split across nodes before it is masked. A client never gets one.
+ */
+export type ChatBody = { markup: "markdown"; text: string } | { markup: "nodes"; nodes: ChatNode[] } | { markup: "plain"; text: string; code?: true };
 
 /** One message of the chat as the client shows it: masked (`app/chat-mask.ts`), its hidden characters made visible. */
 export interface ChatEntryView {

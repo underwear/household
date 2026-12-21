@@ -29,7 +29,7 @@ test("a bot's Markdown shows as plain text until its tree is rendered; plain tex
   expect(renderToStaticMarkup(<ChatBodyView id="m1" body={{ markup: "markdown", text: "**a**\n<b>x</b>" }} renderer={renderer} recency={0} />))
     .toBe('<div class="chat-plain">**a**\n&lt;b&gt;x&lt;/b&gt;</div>');
   expect(renderToStaticMarkup(<ChatBodyView id="m2" body={{ markup: "plain", text: "line" }} renderer={renderer} recency={0} />)).toBe('<div class="chat-plain">line</div>');
-  expect(renderToStaticMarkup(<ChatBodyView id="m3" body={{ markup: "nodes", nodes: [{ t: "text", v: "n" }] }} renderer={renderer} recency={0} />)).toBe('<div class="chat-rich">n</div>');
+  expect(renderToStaticMarkup(<ChatBodyView id="m3" body={{ markup: "nodes", nodes: [{ t: "text", v: "n" }] }} renderer={renderer} recency={0} />)).toBe('<div class="chat-rich chat-lines">n</div>');
 });
 
 /** A renderer whose worker answers every message with one paragraph of its text, at once. */

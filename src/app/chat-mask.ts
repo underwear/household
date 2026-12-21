@@ -1,4 +1,5 @@
 import type { StatusView } from "../core/channel";
+import { plainNodes } from "../core/rich-text";
 import { codeLanguage, entryLinkAllowed, linkAllowed, type ChatAuthor, type ChatBody, type ChatEntryView, type ChatLiveView, type ChatNode } from "../core/chat-view";
 import { markHidden } from "../core/hidden-text";
 import { valuesRedactor } from "../core/redact";
@@ -56,7 +57,8 @@ export function chatMasker(secrets: Iterable<string>): ChatMasker {
     switch (each.markup) {
       case "markdown": return { markup: "markdown", text: text(each.text) };
       case "nodes": return { markup: "nodes", nodes: each.nodes.flatMap(node) };
-      default: return { markup: "plain", text: text(each.text) };
+      // Household's plain words with code spans: masked whole, then split (a value is never cut in two before masking).
+      default: return each.code ? { markup: "nodes", nodes: plainNodes(text(each.text)) } : { markup: "plain", text: text(each.text) };
     }
   };
   return {

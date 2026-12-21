@@ -89,3 +89,12 @@ test("large secrets mask without failing", () => {
   const masker = chatMasker(big);
   expect(masker.entry(entry({ body: { markup: "plain", text: `key: ${big[7]}` } })).body).toEqual({ markup: "plain", text: `key: ${R}` });
 });
+
+test("Household's plain words with code spans are masked whole, then split: a value with a backtick is never cut in two first", () => {
+  const value = "abc`defghijk-0123";
+  const masked = chatMasker([value]).entry(entry({ from: { kind: "household", as: "notice" }, body: { markup: "plain", text: "see `x` and abc`defghijk-0123 and `y`", code: true } }));
+  expect(masked.body).toEqual({ markup: "nodes", nodes: [{ t: "text", v: "see " }, { t: "code", v: "x" }, { t: "text", v: ` and ${R} and ` }, { t: "code", v: "y" }] });
+  expect(JSON.stringify(masked)).not.toContain("defghijk");
+  // Never seen by a client as such: plain stays plain.
+  expect(chatMasker([]).entry(entry({ body: { markup: "plain", text: "`a`" } })).body).toEqual({ markup: "plain", text: "`a`" });
+});

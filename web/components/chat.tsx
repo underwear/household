@@ -9,6 +9,12 @@ import { Page } from "./layout";
 import { Link } from "./link";
 
 /**
+ * Which conversation a thread is: the agent's name and its incarnation. A bot made again under the name is another
+ * thread, with its own session and history, never its predecessor's under the new title.
+ */
+export const threadKey = (agent: Pick<ChatAgent, "name" | "incarnation">) => `${agent.name}\u0000${agent.incarnation ?? ""}`;
+
+/**
  * A workspace's web chat (its Chat page): its bots, their helpers and ended scout runs on one side, the conversation
  * of the one open (`bot`) on the other; no messenger needed. One Markdown renderer serves the page (its worker and
  * budget), made when the page opens and disposed when it goes.
@@ -18,7 +24,7 @@ export function ChatPage({ house, bot, notify }: { house: WorkspaceView; bot?: s
   const [problem, setProblem] = useState<string>();
   // The list stays current: read again every 12 s while the tab is visible, when another bot opens, and after a send
   // or a press (a scout run may have started or ended meanwhile).
-  const follower = useRef<{ again(): void }>(undefined);
+  const follower = useRef<{ again(): void; shown(): void }>(undefined);
   useEffect(() => {
     let current = true;
     const following = followAgents(
@@ -30,9 +36,16 @@ export function ChatPage({ house, bot, notify }: { house: WorkspaceView; bot?: s
       () => document.visibilityState === "visible",
     );
     follower.current = following;
-    return () => { current = false; following.stop(); follower.current = undefined; };
+    const visibility = () => following.shown();
+    document.addEventListener("visibilitychange", visibility);
+    return () => { current = false; following.stop(); follower.current = undefined; document.removeEventListener("visibilitychange", visibility); };
   }, [house.name]);
-  useEffect(() => { follower.current?.again(); }, [bot]);
+  // Another bot opened: read again (not when the page opens: the follower has just read).
+  const opened = useRef(false);
+  useEffect(() => {
+    if (opened.current) follower.current?.again();
+    opened.current = true;
+  }, [bot]);
   const [renderer, setRenderer] = useState<MarkdownRenderer>();
   useEffect(() => {
     const made = pageMarkdownRenderer();
@@ -56,7 +69,7 @@ export function ChatPage({ house, bot, notify }: { house: WorkspaceView; bot?: s
           {bot !== undefined && !agent && <p className="hint chat-pick">{house.name} has no bot named {bot} in its chat.</p>}
           {agent && renderer && (
             <ChatThread
-              key={agent.name}
+              key={threadKey(agent)}
               house={house.name}
               agent={agent}
               pet={house.pets.find((pet) => pet.name === agent.name)}
