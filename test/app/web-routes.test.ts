@@ -1590,3 +1590,13 @@ test("a bot's home: web, or the chat of a two-way channel it is in; an HTTP endp
   expect(readFileSync(configFile, "utf8")).not.toContain("home:");
   expect((await call("PATCH", "/api/houses/work/pets/nobody", { home: "web" })).status).toBe(404);
 });
+
+test("a home is accepted exactly as it resolves: of two channels sharing a chat, the one the bot is in", async () => {
+  const config = `keys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network:\n      allow: []\n    pets:\n      sibling:\n        key: claude\n` +
+    `    people: {owners: {telegram: [100200300]}}\n    channels:\n      - {kind: telegram-dm, token: "${OTHER_BOT}", chat: 100200300, pets: []}\n      - {kind: telegram-private, name: DM, token: "${BOT}", chat: 100200300, pets: [sibling]}\n`;
+  const { call, signIn } = setup(config);
+  await signIn();
+  const answer = await call("PATCH", "/api/houses/work/pets/sibling", { home: "100200300" });
+  expect(answer.status).toBe(200);
+  expect((await answer.json()).house.pets[0].home).toBe("100200300");
+});

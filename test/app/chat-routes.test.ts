@@ -244,3 +244,66 @@ test("the table lists every route the chat answers", () => {
     "POST ^\\/api\\/houses\\/[^/]+\\/pets\\/[^/]+\\/chat\\/press$",
   ]);
 });
+
+test("a card that has ended, whichever way, shows no live buttons: a press with the last token it had is a 409", async () => {
+  const f = await setup();
+  const steps = (extra: Partial<OwnerCard<number>> = {}): OwnerCard<number> => ({
+    text: "<b>Send it?</b>", format: "html", start: 0, press: (state) => state + 1,
+    view: (state) => (state === 0 ? { choices: [["Send"], ["Don't send"]] } : { outcome: "Sent", text: "<b>Sent.</b>" }),
+    cancelledText: () => "<b>Not sent.</b>", ...extra,
+  });
+  /** Puts a card up in sibling's web chat, ends it by `end`, and presses it with the token it last showed. */
+  const after = async (card: OwnerCard<number>, end: (id: string, controller: AbortController) => Promise<void>) => {
+    const controller = new AbortController();
+    const before = (await f.page()).entries.length;
+    void f.chat.ownerCard("work", "sibling", card, controller.signal, "web:admin");
+    await waitFor(() => f.records.recordById("work", "c2", `m${before + 1}`) !== undefined);
+    const id = `m${before + 1}`;
+    const token = (await f.page()).entries.find((entry) => entry.id === id)!.buttons!.state;
+    await end(id, controller);
+    await Bun.sleep(5);
+    const shown = (await f.page()).entries.find((entry) => entry.id === id)!;
+    return { pressable: shown.buttons?.pressable ?? false, press: (await f.call("POST", "/pets/sibling/chat/press", { message: id, index: 0, state: token })).status };
+  };
+  // Answered, its text replaced by its outcome.
+  expect(await after(steps(), async (id) => {
+    const token = (await f.page()).entries.find((entry) => entry.id === id)!.buttons!.state;
+    await f.call("POST", "/pets/sibling/chat/press", { message: id, index: 0, state: token });
+  })).toEqual({ pressable: false, press: 409 });
+  // Aborted, its cancelled text in its place.
+  expect(await after(steps(), async (_id, controller) => controller.abort())).toEqual({ pressable: false, press: 409 });
+  // Ended elsewhere (an approval whose result `endCard` writes), before and after that end.
+  let ended!: { place: string; ref: string };
+  expect(await after(steps({ endedElsewhere: true, posted: (notice) => { ended = notice; } }), async (_id, controller) => {
+    controller.abort();
+    await f.chat.endCard("work", ended as never, "<b>Expired.</b>", "Expired");
+  })).toEqual({ pressable: false, press: 409 });
+  await f.chat.stop();
+});
+
+test("an ended scout run is read-only even while still placed; titles are masked; a malformed path is a 400", async () => {
+  const f = await setup();
+  const scout = { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist" as const, allow: [] } };
+  await f.reload(work([{ name: "sibling", title: `Sibling ${SECRET}` }, { name: "chair" }, { name: "scout-1", title: "Researcher", scout }]));
+  f.ended.push({ name: "scout-1", title: `Researcher ${SECRET}`, parent: "sibling" });
+  const agents = (await f.call("GET", "/chat")).body as ChatAgentsView;
+  expect(agents.agents.map((agent) => [agent.name, agent.title, agent.ended ?? false])).toEqual([
+    ["sibling", `Sibling ${CHAT_MARKER}`, false], ["chair", "Chair", false], ["scout-1", `Researcher ${CHAT_MARKER}`, true],
+  ]);
+  expect((await f.call("GET", "/pets/scout-1/chat")).body).toMatchObject({ title: `Researcher ${CHAT_MARKER}`, channels: [{ writable: false }] });
+  expect((await f.call("POST", "/pets/scout-1/chat/messages", { text: "more", incarnation: null })).status).toBe(403);
+  expect((await f.call("POST", "/pets/scout-1/chat/press", { status: "x" })).status).toBe(403);
+  expect(await f.call("GET", "/pets/%E0%A4%A/chat")).toEqual({ status: 400, body: { error: "the address is not valid: a % that is no escape" } });
+  await f.chat.stop();
+});
+
+test("a write's outcome is said as it is: replaced when another bot has the name by the time the channel takes it", async () => {
+  const f = await setup();
+  const old = f.records.incarnations.ensure("work", "sibling", "bot")!;
+  expect(await f.chat.hostWrite("work", "sibling", "to the old one", old.id)).toMatchObject({ outcome: "delivered" });
+  f.records.incarnations.retire(old.id);
+  f.records.incarnations.ensure("work", "sibling", "bot");
+  expect(await f.chat.hostWrite("work", "sibling", "late", old.id)).toEqual({ outcome: "replaced" });
+  expect(f.delivered.map((each) => each.text)).toEqual(["to the old one"]);
+  await f.chat.stop();
+});
