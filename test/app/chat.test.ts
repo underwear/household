@@ -1024,7 +1024,7 @@ test("request place is pinned through delivery elsewhere; explicit place overrid
 
 test("a channel that goes ends the dialogs its cards show: the agent is refused with why, the card says so; a dialog elsewhere waits on", async () => {
   const { chat, opened } = setup();
-  // Sibling has two private chats: its home is the one it names, the DM.
+  // Sibling has two private chats: its home is the one it names, the DM (the first, too).
   const homed = (channels: ChannelConfig[]): House => ({ ...work(channels), pets: [{ name: "sibling", title: "Sibling", home: DM.chat }, { name: "chair" }] });
   await chat.setHouses([homed([DM, FAMILY])]);
   const [dm, family] = opened;
@@ -2084,7 +2084,8 @@ test("peer reports to a helper's parent stay in the spawn place after the parent
   await chat.setHouses([house]);
   chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", messages: [message({}, inboxKey(channelKey(FAMILY)))] });
   await chat.peerMessage("work", "sw-pinned", "sibling", "pinned report");
-  expect(opened[0]!.calls.filter(line => line.includes("pinned report"))).toHaveLength(1);
+  // Each side's home: the helper's spawn place (the DM's General it shares), the parent's own thread in its first private chat, the DM.
+  expect(opened[0]!.calls.filter(line => line.includes("pinned report"))).toEqual(["post 🤖 Sw-pinned: 💬 Sw-pinned → Sibling:\n\n> pinned report", "post 🤖 Sibling: 💬 Sw-pinned → Sibling:\n\n> pinned report"]);
   expect(opened[1]!.calls.filter(line => line.includes("pinned report"))).toHaveLength(0);
   expect(chat.places("work", "sibling")[0]).toMatchObject({channelKind: "telegram-private", channelName: "Telegram Bot DM (threaded)"});
   await chat.stop();
@@ -3255,7 +3256,7 @@ test("Igor's case: with a DM and a family group, Household's posts that belong t
   await chat.stop();
 });
 
-test("the home place: named (web, a group's chat), else the one private chat, else the web chat; one that names nothing counts as unset, a closed one gives way to the web chat; an inbox turn's card goes home", async () => {
+test("the home place: named (web, a group's chat), else the first open private chat, else the web chat; one that names nothing counts as unset, a closed one gives way to the web chat; an inbox turn's card goes home", async () => {
   /** Where sibling's next notice lands: the channel's key, by the record Household kept of it. */
   const landed = async (house: House, refused: string[] = []) => {
     const { chat, records } = setup({ refused: new Set(refused) });
@@ -3267,10 +3268,12 @@ test("the home place: named (web, a group's chat), else the one private chat, el
     return key;
   };
   const homed = (channels: ChannelConfig[], home?: string): House => ({ ...work(channels), pets: [{ name: "sibling", title: "Sibling", ...(home === undefined ? {} : { home }) }, { name: "chair" }] });
-  // Default: its one private chat; with none (a group only), or two, the web chat: never a group by default.
+  // Default: its first open private chat in config order; with none (a group only), the web chat: never a group by default.
   expect(await landed(homed([DM, FAMILY_GROUP]))).toBe(KEY);
   expect(await landed(homed([FAMILY_GROUP]))).toBe("web:admin");
-  expect(await landed(homed([DM, FAMILY, FAMILY_GROUP]))).toBe("web:admin");
+  expect(await landed(homed([FAMILY_GROUP, DM, FAMILY]))).toBe(KEY);
+  expect(await landed(homed([FAMILY_GROUP, FAMILY, DM]))).toBe(channelKey(FAMILY));
+  expect(await landed(homed([DM, FAMILY, FAMILY_GROUP]), [KEY])).toBe(channelKey(FAMILY)); // the first one not open: the next
   // Named: the web chat, a group's chat (a bare number as YAML gives it, as a string), one of two private chats.
   expect(await landed(homed([DM, FAMILY_GROUP], "web"))).toBe("web:admin");
   expect(await landed(homed([DM, FAMILY_GROUP], FAMILY_GROUP.chat))).toBe(channelKey(FAMILY_GROUP));
