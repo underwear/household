@@ -75,10 +75,18 @@ function authorOf(record: ChatRecord, ctx: ChatViewContext): ChatAuthor {
   }
 }
 
-/** A record's body: a bot's words in the web chat as Markdown, Household's own HTML parsed, anything else plain. */
+/** What Household's own notice or card too long to render shows instead: never its text as plain Household text. */
+export const TOO_LONG = "This is too long to show here: see it in the chat it was posted to, or in the log.";
+
+/**
+ * A record's body: a bot's words in the web chat as Markdown, Household's own HTML parsed, anything else plain. Past
+ * the render cap, Household's own words are one line of its own (`TOO_LONG`): its text as plain would show a bot's
+ * words it quotes as Household's; anyone else's is plain, under their own name.
+ */
 function bodyOf(record: ChatRecord, ctx: ChatViewContext): ChatBody {
   const text = record.look?.text ?? record.text ?? record.excerpt;
-  if (text.length > RENDER_CAP) return { markup: "plain", text };
+  const own = record.sender.kind === "household" && (record.look?.kind === "notice" || record.look?.kind === "card" || record.look?.kind === undefined);
+  if (text.length > RENDER_CAP) return own ? { markup: "nodes", nodes: [{ t: "p", c: [{ t: "text", v: TOO_LONG }] }] } : { markup: "plain", text };
   if (record.sender.kind === "pet" && ctx.builtin && record.outgoing) return { markup: "markdown", text };
   if (record.sender.kind === "household" && record.look?.format === "html") return { markup: "nodes", nodes: richNodes(text) };
   return { markup: "plain", text };

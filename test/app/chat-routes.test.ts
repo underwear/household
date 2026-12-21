@@ -307,3 +307,32 @@ test("a write's outcome is said as it is: replaced when another bot has the name
   expect(f.delivered.map((each) => each.text)).toEqual(["to the old one"]);
   await f.chat.stop();
 });
+
+test("a bot under the name of a scout run that ended is that name's now: listed, readable and writable as itself", async () => {
+  const f = await setup();
+  await f.reload(work([{ name: "sibling", title: "Sibling" }, { name: "chair" }, { name: "scout-1", title: "New bot" }]));
+  f.ended.push({ name: "scout-1", title: "Researcher", parent: "sibling" });
+  const agents = ((await f.call("GET", "/chat")).body as ChatAgentsView).agents;
+  expect(agents.filter((agent) => agent.name === "scout-1")).toEqual([{ name: "scout-1", title: "New bot", role: "bot", incarnation: null }]);
+  expect((await f.call("GET", "/pets/scout-1/chat")).body).toMatchObject({ title: "New bot", channels: [{ writable: true }] });
+  expect(await f.write("hello", "scout-1")).toEqual({ status: 200, body: { id: "m1" } });
+  await f.chat.stop();
+});
+
+test("a card whose end is written (endCard) is over at once, even before its own request settles: its last token is a 409, nothing runs", async () => {
+  const f = await setup();
+  let posted!: { place: string; ref: string };
+  const acted: number[] = [];
+  void f.chat.ownerCard("work", "sibling", {
+    text: "<b>Send it?</b>", format: "html", start: 0, endedElsewhere: true, posted: (notice) => { posted = notice; },
+    press: (state, index) => { acted.push(index); return state + 1; },
+    view: (state) => (state === 0 ? { choices: [["Send"], ["Don't send"]] } : { outcome: "Sent" }),
+  }, new AbortController().signal, "web:admin");
+  await waitFor(() => f.records.recordById("work", "c2", "m1") !== undefined && posted !== undefined);
+  const token = (await f.page()).entries[0]!.buttons!.state;
+  await f.chat.endCard("work", posted as never, "<b>Expired.</b>", "Expired");
+  expect((await f.page()).entries[0]!.buttons?.pressable ?? false).toBe(false);
+  expect((await f.call("POST", "/pets/sibling/chat/press", { message: "m1", index: 0, state: token })).status).toBe(409);
+  expect(acted).toEqual([]);
+  await f.chat.stop();
+});

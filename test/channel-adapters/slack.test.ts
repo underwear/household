@@ -167,6 +167,9 @@ test("delivery reaction replaces prior reaction; reactions and file handles pars
   await s.channel.delivered(ref("1700000001.000001"));
   await s.channel.react(ref("1700000001.000001"), "✅");
   expect(s.calls.slice(-3).map(call => [call.method, call.params.name])).toEqual([["reactions.add", "eyes"], ["reactions.remove", "eyes"], ["reactions.add", "white_check_mark"]]);
+  // A bot's reaction by Slack name, as Household passes it on (`Chat.react`): plain, colon-wrapped, a +1.
+  for (const name of ["party_parrot", ":rocket:", "+1"]) await s.channel.react(ref("1700000001.000001"), name);
+  expect(s.calls.filter(call => call.method === "reactions.add").slice(-3).map(call => call.params.name)).toEqual(["party_parrot", "rocket", "+1"]);
   await s.incoming("EvR", { type: "reaction_added", reaction: "tada", event_ts: "1700000002.000001", item: { type: "message", channel: "DTEST", ts: "1700000001.000001" } });
   expect(s.received[0]).toMatchObject({ kind: "reaction", added: ["tada"] });
   await s.incoming("EvF", { files: [{ id: "FFILE", name: "proof.txt", size: 10, mimetype: "text/plain" }] });

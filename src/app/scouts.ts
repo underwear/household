@@ -1,3 +1,4 @@
+import { oneLine } from "../core/excerpt";
 import { scoutDomain } from "../core/scout-facts";
 import { randomBytes } from "node:crypto";
 import type { House, Household, Pet } from "../core/household";
@@ -510,7 +511,8 @@ export class Scouts {
     })());
     for(const file of collected)decisions.push((async()=>{
       // A file's name is the scout's: shown as it reads, nothing hidden in it.
-      const name=withoutHidden(names[file.id]??file.id).text||file.id;
+      // One line too: a name with a line break never shows as a line of its own in Household's card or outcome.
+      const name=oneLine(withoutHidden(names[file.id]??file.id).text||file.id,200);
       const sent=await this.choose(r,c,cardText({title:`${html(scout)} wants to send ${html(pet)} a file`,facts:[`File: <code>${html(name)}</code>`,`Type: ${html(file.type)}`,`Size: ${kb(file.size)}`]}),`Send to ${pet}`,"Skip",undefined,undefined,`Sent to ${pet}: ${name}`,`Skipped: ${name}`);
       if(target&&!target.valid())return gone();
       if(!sent){this.toParent(r,`Household: ${file.id} (${file.type}, ${kb(file.size)}) from scout ${r.scout} was not passed by your human.`);return;}
