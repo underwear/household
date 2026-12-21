@@ -15,7 +15,7 @@ import { normalLifecycle, type PetLifecycle } from "../core/lifecycle";
 import { emojiOf } from "../core/emoji";
 import { HouseholdError, OwnerError } from "../core/errors";
 import { DEFAULT_HARNESS } from "../core/agent";
-import { joining, PLATFORMS, type ChannelConfig } from "../core/channels";
+import { joining, ownerPlatformNames, PLATFORMS, type ChannelConfig } from "../core/channels";
 import { assertCanAddPet, assertCanCreateHouse, findHouse, sameOwner, type House, type Household, type Owner } from "../core/household";
 import { PROVIDERS, type AgentKey, type Provider } from "../core/keys";
 import { assertName } from "../core/names";
@@ -1179,7 +1179,7 @@ function ownerOf(platform: string, raw: string): Owner {
   const id = raw.trim();
   if (!id || id.length > 64) throw new HouseholdError(`'${raw}' is not a person's id (a Telegram user id, …)`);
   const known = PLATFORMS.find((each) => each === platform.trim());
-  if (!known) throw new HouseholdError(`unknown platform '${platform}' (known: ${PLATFORMS.join(", ")})`);
+  if (!known) throw new HouseholdError(`unknown platform '${platform}' (known: ${ownerPlatformNames()})`);
   return { platform: known, id };
 }
 

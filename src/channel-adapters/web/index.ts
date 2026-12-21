@@ -30,9 +30,13 @@ export class WebChannel implements Channel {
   readonly host: HostInput = {
     write: async (place, text) => {
       const ref = minted<MessageRef>();
-      await this.take({ kind: "text", ref, place: this.own(place).id, from: { ref: OWNER_REF, name: "Owner" }, external: {}, text });
-      const withheld = this.withheld.delete(ref);
-      return { ref, withheld };
+      try {
+        await this.take({ kind: "text", ref, place: this.own(place).id, from: { ref: OWNER_REF, name: "Owner" }, external: {}, text });
+      } catch (error) {
+        this.withheld.delete(ref); // its mark goes with it, taken or not: nothing is kept per message
+        throw error;
+      }
+      return { ref, withheld: this.withheld.delete(ref) };
     },
     press: async (place, ref, index, label) =>
       this.take({ kind: "choice", ref: minted<MessageRef>(), place: this.own(place).id, from: { ref: OWNER_REF, name: "Owner" }, external: {}, answersTo: ref, index, label }),

@@ -25,6 +25,14 @@ export type ChannelKind = (typeof CHANNEL_KINDS)[number];
 export const PLATFORMS = ["telegram", "slack", "http", "web"] as const;
 export type Platform = (typeof PLATFORMS)[number];
 
+/**
+ * The platforms whose one owner is built in (`PlatformSpec.implicitOwner`: the web chat's), so no config lists an owner
+ * there; test/app/kinds.test.ts checks it against the registry. What an owner is told a config may name leaves them out.
+ */
+export const BUILTIN_OWNER_PLATFORMS: readonly Platform[] = ["web"];
+/** The platforms a config may list owners on, as people are told them. */
+export const ownerPlatformNames = () => PLATFORMS.filter((platform) => !BUILTIN_OWNER_PLATFORMS.includes(platform)).join(", ");
+
 /** Steps that tell where a field's value comes from; a step's https:// address is a link. */
 export interface FieldHelp {
   title: string;
