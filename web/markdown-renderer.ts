@@ -192,8 +192,9 @@ export class MarkdownRenderer {
       // Too slow: stopped, and a fresh worker for what comes next. Tried once more when idle, then plain for good.
       this.stop();
       this.busy = undefined;
-      if (job.attempt === 1) this.retries.push({ ...job, attempt: 2 });
-      else this.finish(job, PLAIN, true);
+      // A retry only for a message someone still waits for.
+      if (job.attempt === 1 && (this.waiting.get(job.key)?.subscribers ?? 0) > 0) this.retries.push({ ...job, attempt: 2 });
+      else this.finish(job, PLAIN, job.attempt > 1);
       this.pump();
     }, this.options.budgetMs);
     worker.port.postMessage({ id, text: job.text });
