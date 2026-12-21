@@ -387,6 +387,7 @@ const OPTIONS = {
   owner: { type: "boolean" },
   home: { type: "string" },
   state: { type: "string" },
+  incarnation: { type: "string" },
 } as const;
 
 async function main(argv: string[]): Promise<void> {

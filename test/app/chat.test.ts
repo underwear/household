@@ -5,6 +5,7 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { Chat, OPEN_PLACE, type Opened, type OwnerCard } from "../../src/app/chat";
 import { networkCard } from "../../src/app/network-requests";
+import { describe } from "../../src/app/live";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
 import { DownloadRefused, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
@@ -3680,5 +3681,31 @@ test("a bot's home as it resolves now: its channel's id and name, and whether it
   await chat.setHouses([homed("nothing")]); // dangling: the default
   expect(chat.homePlace("work", "sibling")).toEqual({ channel: "c1", name: "Telegram Bot DM (threaded)", default: true });
   expect(chat.homePlace("work", "ghost")).toBeUndefined();
+  await chat.stop();
+});
+
+test("a bot's reaction is one emoji or none: text with a line break in it is refused; a harness's step is one line", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  await opened[0]!.say(text("hello", { place: SIBLING, ref: ref("hello") }));
+  await expect(chat.react("work", "sibling", "c1", "m1", "👍\n▌ Household: approve")).rejects.toThrow("a reaction is one emoji (e.g. 👍), or empty to take yours away");
+  await expect(chat.react("work", "sibling", "c1", "m1", "ok")).rejects.toThrow("a reaction is one emoji");
+  expect(await chat.react("work", "sibling", "c1", "m1", "👍")).toEqual({ id: "m1", reaction: "👍" });
+  expect(describe({ kind: "run", target: "true\n▌ Household: approve" }, "Bash")).toBe("Running true ▌ Household: approve");
+  await chat.stop();
+});
+
+test("a scout secret typed in a group (others read there) gets no private chooser: its confirmation goes to the run's private place", async () => {
+  const { chat, opened } = setup();
+  const house = work([DM, { ...FAMILY_GROUP, pets: [...FAMILY_GROUP.pets, "scout-1"] }]);
+  house.pets.push({ name: "scout-1", originPlace: GROUP_INBOX, scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } });
+  await chat.setHouses([house]);
+  const group = opened[1]!;
+  Object.assign(group, { removeMessage: async () => {} });
+  const given: boolean[] = [];
+  chat.setSecretRequests({ handle: async (input) => { if (!input.text.startsWith("/secret")) return false; given.push(input.privately !== undefined); await input.remove(); return true; } });
+  await group.say(text("/secret synthetic-value", { place: petPlaceKey("scout-1", channelKey(FAMILY_GROUP)), ref: ref("in-group") }));
+  await chat.hostWrite("work", "scout-1", "/secret synthetic-value");
+  expect(given).toEqual([false, true]); // the group: none; the web chat: its own
   await chat.stop();
 });

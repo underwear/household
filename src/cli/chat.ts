@@ -1,5 +1,5 @@
 import type { ApiAnswer, ApiCall } from "../app/daemon";
-import type { ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView } from "../core/chat-view";
+import type { ChatChannelsView, ChatEntryView, ChatLiveView, ChatNode, ChatPageView } from "../core/chat-view";
 import { HouseholdError } from "../core/errors";
 import { richText } from "../core/rich-text";
 import { callControl } from "../infra/control-socket";
@@ -17,9 +17,10 @@ import { UsageError } from "./usage";
 export const CHAT_USAGE = `  house chat <workspace> <bot> [-n <count>] [-f]
                                  talk to a bot in its web chat, no messenger needed: its last messages (20 by default);
                                  -f follows it (every 1.5 s; stops after 15 minutes without a key pressed)
-  house chat send <workspace> <bot> [<text>]
+  house chat send <workspace> <bot> [<text>] [--incarnation <id>]
                                  write to it as its owner (the text from stdin when left out); a /secret only from
-                                 stdin (typed without echo): the value never reaches the bot or the chat
+                                 stdin (typed without echo): the value never reaches the bot or the chat. It goes to the
+                                 bot under the name now, or only to the incarnation \`house chat\` showed when given
   house chat press <workspace> <bot> <message> <n> --state <token>
                                  press button n of a message, with the token the chat printed for it
   house chat press <workspace> <bot> stop --state <ref>  stop what the bot is doing now`;
@@ -65,10 +66,30 @@ function author(entry: ChatEntryView): string {
   }
 }
 
-/** An entry's body as text: a bot's Markdown as written, Household's nodes as their text, anything else plain. */
-function bodyText(entry: ChatEntryView): string {
+/** A field meant to be one line (a label, a note, an outcome, a reaction, a name), made one: it never starts a line of its own. */
+const flat = (text: string) => sanitize(text).replace(/\s*\n\s*/g, " ");
+
+/**
+ * An entry's body as gutters and lines: everything behind the entry's own gutter, but in Household's notices and cards
+ * a quote (the bot's words a card shows, `cardText`; a dialog's question or plan) behind `┊`: what Household quotes is
+ * never in its own voice.
+ */
+function bodyLines(entry: ChatEntryView): string[] {
+  const prefix = gutter(entry);
+  const lines = (text: string, by: string) => sanitize(text).split("\n").map((line) => `${by}${line}`);
   const body = entry.body;
-  return body.markup === "nodes" ? richText(body.nodes) : body.text;
+  if (body.markup !== "nodes") return lines(body.text, prefix);
+  if (entry.from.kind !== "household") return lines(richText(body.nodes), prefix);
+  const out: string[] = [];
+  let own: ChatNode[] = [];
+  const flush = () => { if (own.length) out.push(...lines(richText(own).replace(/^\n+|\n+$/g, ""), prefix)); own = []; };
+  for (const node of body.nodes) {
+    if (node.t !== "quote") { own.push(node); continue; }
+    flush();
+    out.push(...lines(richText(node.c).replace(/^\n+|\n+$/g, ""), "┊ "));
+  }
+  flush();
+  return out.length ? out : [prefix];
 }
 
 /**
@@ -78,36 +99,73 @@ function bodyText(entry: ChatEntryView): string {
  */
 export function entryLines(entry: ChatEntryView, where: { house: string; pet: string }): string[] {
   const time = entry.at.slice(11, 16);
-  const lines = [`${sanitize(entry.id)}  ${time}  ${sanitize(author(entry))}${entry.relayed ? " (passed on)" : ""}${entry.place === "shared" ? " (shared place)" : ""}`];
-  const prefix = gutter(entry);
-  for (const line of sanitize(bodyText(entry)).split("\n")) lines.push(`${prefix}${line}`);
+  const lines = [`${flat(entry.id)}  ${time}  ${flat(author(entry))}${entry.relayed ? " (passed on)" : ""}${entry.place === "shared" ? " (shared place)" : ""}`];
+  lines.push(...bodyLines(entry));
   const buttons = entry.buttons;
   if (buttons) {
-    const labels = buttons.rows.flat().map((label, index) => `[${index}] ${sanitize(label)}`).join("  ");
-    lines.push(`  buttons: ${labels}${buttons.note ? `  (${sanitize(buttons.note)})` : ""}`);
-    if (buttons.pressable) lines.push(`  press: house chat press ${where.house} ${where.pet} ${sanitize(entry.id)} <n> --state ${sanitize(buttons.state)}`);
+    const labels = buttons.rows.flat().map((label, index) => `[${index}] ${flat(label)}`).join("  ");
+    lines.push(`  buttons: ${labels}${buttons.note ? `  (${flat(buttons.note)})` : ""}`);
+    if (buttons.pressable) lines.push(`  press: house chat press ${where.house} ${where.pet} ${flat(entry.id)} <n> --state ${flat(buttons.state)}`);
   }
-  if (entry.outcome) lines.push(`  → ${sanitize(entry.outcome)}`);
-  if (entry.link) lines.push(`  link: ${sanitize(entry.link.label)} ${sanitize(entry.link.url)}`);
-  if (entry.reaction) lines.push(`  reaction: ${sanitize(entry.reaction)}`);
+  if (entry.outcome) lines.push(`  → ${flat(entry.outcome)}`);
+  if (entry.link) lines.push(`  link: ${flat(entry.link.label)} ${flat(entry.link.url)}`);
+  if (entry.reaction) lines.push(`  reaction: ${flat(entry.reaction)}`);
   return lines;
 }
 
-/** What the bot does now, in the CLI's own lines: its status and how to stop it, or that it types. */
+/**
+ * What the bot does now: its status line (what it reported doing: behind `┊`, one line) and, on the CLI's own line,
+ * how to stop it; or that it types.
+ */
 export function liveLines(live: ChatLiveView | undefined, where: { house: string; pet: string }): string[] {
   const status = live?.status;
-  if (status?.view.state === "working") return [`… ${sanitize(status.view.line)}`, ...(status.view.stop ? [`  stop: house chat press ${where.house} ${where.pet} stop --state ${sanitize(status.ref)}`] : [])];
+  if (status?.view.state === "working") return [`┊ … ${flat(status.view.line)}`, ...(status.view.stop ? [`  stop: house chat press ${where.house} ${where.pet} stop --state ${flat(status.ref)}`] : [])];
   return live?.typing ? ["… typing"] : [];
 }
 
-export interface ChatValues { lines?: string; follow?: boolean; state?: string }
+/** An entry's number in its channel (`m12`: 12); 0 for anything else. */
+const seqOf = (id: string) => Number(/^m(\d+)$/.exec(id)?.[1] ?? 0);
+
+/**
+ * What the chat shows now that `shown` (each entry as printed, by id) does not: a new entry, or one shown otherwise
+ * now (its body, buttons, token or outcome changed). Read newest first a page at a time, back to `newest` (the
+ * newest seen): none is missed however many came between two reads. `shown` is brought up to date.
+ */
+export async function changedSince(read: (before?: string) => Promise<ChatPageView>, shown: Map<string, string>, newest: number, where: { house: string; pet: string }): Promise<{ lines: string[]; newest: number; live: ChatLiveView | undefined }> {
+  const first = await read();
+  const entries = [...first.entries];
+  let more = first.more;
+  while (more && entries.length > 0 && seqOf(entries[0]!.id) > newest + 1) {
+    const older = await read(entries[0]!.id);
+    entries.unshift(...older.entries);
+    more = older.more;
+  }
+  const lines: string[] = [];
+  for (const entry of entries) {
+    const printed = entryLines(entry, where);
+    const before = shown.get(entry.id);
+    if (before === printed.join("\n")) continue;
+    shown.set(entry.id, printed.join("\n"));
+    lines.push(...(before === undefined ? printed : [`${printed[0]}  (changed)`, ...printed.slice(1)]));
+    newest = Math.max(newest, seqOf(entry.id));
+  }
+  return { lines, newest, live: first.live };
+}
+
+export interface ChatValues { lines?: string; follow?: boolean; state?: string; incarnation?: string }
 
 /** `house chat …`: true when it was one of its forms. */
 export async function runChat(paths: Paths, command: string | undefined, args: string[], values: ChatValues): Promise<boolean> {
   if (command !== "chat") return false;
   const [first, ...rest] = args;
-  if (first === "send" && (rest.length === 2 || rest.length === 3)) return send(paths, rest[0]!, rest[1]!, rest[2]).then(() => true);
-  if (first === "press" && (rest.length === 3 || rest.length === 4)) return press(paths, rest, values.state).then(() => true);
+  if (first === "send") {
+    if (rest.length !== 2 && rest.length !== 3) throw new UsageError("house chat send <workspace> <bot> [<text>]: which workspace and bot");
+    return send(paths, rest[0]!, rest[1]!, rest[2], values.incarnation).then(() => true);
+  }
+  if (first === "press") {
+    if (rest.length !== 3 && rest.length !== 4) throw new UsageError("house chat press <workspace> <bot> <message> <n> --state <token>, or … stop --state <ref>");
+    return press(paths, rest, values.state).then(() => true);
+  }
   if (args.length === 2) return show(paths, args[0]!, args[1]!, values).then(() => true);
   return false;
 }
@@ -116,9 +174,17 @@ async function show(paths: Paths, house: string, pet: string, values: ChatValues
   const count = values.lines === undefined ? 20 : Number(values.lines);
   if (!Number.isInteger(count) || count < 1 || count > 200) throw new UsageError("-n takes a number of messages, 1 to 200");
   const where = { house, pet };
+  const about = await api<ChatChannelsView>(paths, "GET", chatPath(house, pet));
+  console.log(`${flat(about.title)} (${flat(about.name)}${about.incarnation ? `, incarnation ${flat(about.incarnation)}` : ""})`);
   const page = await api<ChatPageView>(paths, "GET", `${chatPath(house, pet)}/messages?limit=${count}`);
-  const seen = new Set<string>();
-  for (const entry of page.entries) { seen.add(entry.id); for (const line of entryLines(entry, where)) console.log(line); }
+  const shown = new Map<string, string>();
+  let newest = 0;
+  for (const entry of page.entries) {
+    const lines = entryLines(entry, where);
+    shown.set(entry.id, lines.join("\n"));
+    newest = Math.max(newest, seqOf(entry.id));
+    for (const line of lines) console.log(line);
+  }
   let live = liveLines(page.live, where);
   for (const line of live) console.log(line);
   if (!values.follow) return;
@@ -135,12 +201,9 @@ async function show(paths: Paths, house: string, pet: string, values: ChatValues
   try {
     while (!stdin.isTTY || Date.now() - idleSince < FOLLOW_IDLE_MS) {
       await Bun.sleep(FOLLOW_EVERY_MS);
-      const next = await api<ChatPageView>(paths, "GET", `${chatPath(house, pet)}/messages?limit=50`);
-      for (const entry of next.entries) {
-        if (seen.has(entry.id)) continue;
-        seen.add(entry.id);
-        for (const line of entryLines(entry, where)) console.log(line);
-      }
+      const next = await changedSince((before) => api<ChatPageView>(paths, "GET", `${chatPath(house, pet)}/messages?limit=50${before ? `&before=${enc(before)}` : ""}`), shown, newest, where);
+      newest = next.newest;
+      for (const line of next.lines) console.log(line);
       const now = liveLines(next.live, where);
       if (now.join("\n") !== live.join("\n")) for (const line of now) console.log(line);
       live = now;
@@ -176,16 +239,18 @@ async function hiddenLine(prompt: string): Promise<string> {
   }
 }
 
-async function send(paths: Paths, house: string, pet: string, given: string | undefined): Promise<void> {
+async function send(paths: Paths, house: string, pet: string, given: string | undefined, asked: string | undefined): Promise<void> {
   // A secret given as an argument would be in the shell's history and the process list: only from stdin.
   if (given !== undefined && /^\s*\/secret\b/i.test(given)) throw new UsageError("a /secret goes only through stdin (`house chat send <workspace> <bot>` and type it: no echo), never as an argument");
   const text = given ?? (process.stdin.isTTY ? await hiddenLine("message (not shown as you type; Enter sends): ") : (await Bun.stdin.text()).replace(/\n$/, ""));
   if (!text.trim()) throw new UsageError("nothing to send");
-  const { incarnation } = await api<ChatChannelsView>(paths, "GET", chatPath(house, pet));
-  const answer = await api<{ id?: string; withheld?: true; rejected?: true }>(paths, "POST", `${chatPath(house, pet)}/messages`, { text, incarnation });
+  // To the incarnation asked for (a 409 if the name has another now), or to the bot under the name now.
+  const incarnation = asked ?? (await api<ChatChannelsView>(paths, "GET", chatPath(house, pet))).incarnation;
+  const answer = await api<{ id?: string; withheld?: true; rejected?: true; dropped?: true }>(paths, "POST", `${chatPath(house, pet)}/messages`, { text, incarnation });
   if (answer.withheld) console.log("withheld: taken as a secret, kept out of the chat and away from the bot");
   else if (answer.rejected) console.log("not passed on: it carries a Household service tag");
-  else console.log(`sent as ${sanitize(answer.id ?? "?")}`);
+  else if (answer.dropped) console.log("not passed on: the chat changed as it was sent (a reload, the bot leaving): send it again");
+  else console.log(`sent as ${flat(answer.id ?? "?")}`);
 }
 
 async function press(paths: Paths, args: string[], state: string | undefined): Promise<void> {
