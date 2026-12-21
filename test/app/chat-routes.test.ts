@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
+import { approvalCards } from "../../src/app/approval-cards";
 import { Chat, type OwnerCard } from "../../src/app/chat";
+import { ConnectorWrites } from "../../src/app/connector-writes";
+import { RENDER_CAP, TOO_LONG_TO_REVIEW } from "../../src/core/card";
+import { entryLines } from "../../src/cli/chat";
+import { googleApprovalPreview } from "../../src/infra/google/operations";
 import { CHAT_ROUTES, chatRoutes, type EndedRun } from "../../src/app/chat-routes";
 import { CHAT_MARKER } from "../../src/app/chat-mask";
 import { Dialogs } from "../../src/app/dialogs";
@@ -334,5 +339,52 @@ test("a card whose end is written (endCard) is over at once, even before its own
   expect((await f.page()).entries[0]!.buttons?.pressable ?? false).toBe(false);
   expect((await f.call("POST", "/pets/sibling/chat/press", { message: "m1", index: 0, state: token })).status).toBe(409);
   expect(acted).toEqual([]);
+  await f.chat.stop();
+});
+
+test("a Gmail approval too long to show in full is refused (D-50): never posted, so neither the web chat nor the CLI has a token for it; the bot is told", async () => {
+  const f = await setup();
+  let executed = false;
+  const writes = new ConnectorWrites(new SqliteStore(":memory:"), approvalCards(f.chat, () => "UTC").connector);
+  // 12000 " in the email's text: 72000 units escaped, past what any client renders.
+  const params = { to: ["someone@example.com"], subject: "Report", text: `${'"'.repeat(12_000)}\nThe last line.` };
+  const asked = writes.run({ caller: { house: "work", pet: "sibling" }, provider: "google", connection: "g1", account: "owner@example.com", operation: "gmail.messages.send", params, preview: (reviewed) => googleApprovalPreview("gmail.messages.send", reviewed), validate: () => {}, execute: async () => { executed = true; return { sent: true }; }, clientRequestId: "long-mail", signal: new AbortController().signal });
+  await expect(asked).rejects.toThrow(TOO_LONG_TO_REVIEW);
+  expect(executed).toBe(false);
+  expect(writes.status({ house: "work", pet: "sibling" }, () => true)).toMatchObject([{ state: "cancelled" }]);
+  // No card anywhere: nothing in the web chat to press, nothing posted to the DM.
+  expect((await f.page()).entries).toEqual([]);
+  expect(f.dm.calls.filter((call) => /^(notice|post) /.test(call))).toEqual([]);
+  await f.chat.stop();
+});
+
+test("a card of Household's that grows past the render cap takes no press: no token in the web chat or the CLI, its last one a 409", async () => {
+  const f = await setup();
+  const acted: number[] = [];
+  const big = `<b>Send this?</b>\n<blockquote>${"x".repeat(RENDER_CAP)}</blockquote>`;
+  void f.chat.ownerCard("work", "sibling", {
+    text: "<b>Prepare it?</b>", format: "html", start: 0,
+    press: (state, index) => { acted.push(index); return state + 1; },
+    view: (state) => (state === 0 ? { choices: [["Prepare"]] } : state === 1 ? { choices: [["Send"]], text: big } : { outcome: "Sent" }),
+  }, new AbortController().signal, "web:admin");
+  await waitFor(() => f.records.recordById("work", "c2", "m1") !== undefined);
+  const first = (await f.page()).entries[0]!;
+  expect(first.buttons).toMatchObject({ pressable: true });
+  expect(await f.call("POST", "/pets/sibling/chat/press", { message: "m1", index: 0, state: first.buttons!.state })).toEqual({ status: 200, body: {} });
+  const grown = (await f.page()).entries[0]!;
+  expect(grown.buttons).toMatchObject({ rows: [["Send"]], pressable: false, state: "" });
+  expect(entryLines(grown, { house: "work", pet: "sibling" }).some((line) => line.includes("--state"))).toBe(false);
+  expect((await f.call("POST", "/pets/sibling/chat/press", { message: "m1", index: 0, state: first.buttons!.state })).status).toBe(409);
+  expect(acted).toEqual([0]);
+  await f.chat.stop();
+});
+
+test("a plan too long to show in full is never put in the chat (D-50): it is answered in the terminal", async () => {
+  const f = await setup();
+  const answer = await f.chat.ask("work", "sibling", { kind: "plan", plan: '"'.repeat(16_000) }, new AbortController().signal);
+  expect(answer).toBeUndefined();
+  expect((await f.page()).entries).toEqual([]);
+  expect(f.dm.calls.filter((call) => /^(notice|post) /.test(call))).toEqual([]);
+  expect(f.lines.some((line) => line.includes(`the dialog could not be shown (${TOO_LONG_TO_REVIEW})`))).toBe(true);
   await f.chat.stop();
 });

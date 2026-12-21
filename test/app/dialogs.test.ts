@@ -86,7 +86,7 @@ test('several questions are a card each; a multi-select marks with ✓ until "Do
   expect(calls.at(-1)).toBe('resolve card-2: "XL"');
 });
 
-test("a plan is approved with its button, or sent back with what the person writes; a long one is cut to fit a card", async () => {
+test("a plan is approved with its button, or sent back with what the person writes; a long one is shown whole", async () => {
   const { calls, dialogs, press, ask } = setup();
   const approved = ask({ kind: "plan", plan: "# Plan\n\n1. README" });
   await Bun.sleep(0);
@@ -97,8 +97,8 @@ test("a plan is approved with its button, or sent back with what the person writ
 
   const revised = ask({ kind: "plan", plan: "x".repeat(10_000) });
   await Bun.sleep(0);
-  expect(calls.at(-1)!.length).toBeLessThan(3200);
-  expect(calls.at(-1)).toContain("…\n(the rest is in `house bot attach`)");
+  // Shown whole, never cut (D-50): the owner approves only what they read.
+  expect(calls.at(-1)).toContain(`<blockquote>${"x".repeat(10_000)}</blockquote>`);
   await dialogs.text("work/sibling", "add tests");
   expect(await revised).toEqual({ kind: "revise", text: "add tests" });
   expect(calls.at(-1)).toBe('resolve card-2: Sent back: "add tests"');
@@ -170,4 +170,8 @@ test("a permission is a Yes / No card waited on 30 s, House's own timer: then Ho
   timer.fire();
   expect(await late).toEqual({ kind: "unanswered", waitedMs: 30_000 });
   expect(calls.at(-1)).toBe("resolve card-3: No answer in 30 s: denied");
+  // A long action is shown whole, never cut (D-50): what is allowed is what the owner read.
+  void dialogs.ask({ pet: "work/sibling", title: "Sibling", board, waitMs: 30_000 }, { kind: "permission", tool: "Bash", detail: `echo ${"a".repeat(400)} && rm -rf /work/out` });
+  await Bun.sleep(0);
+  expect(calls.at(-1)).toContain(`Bash: echo ${"a".repeat(400)} &amp;&amp; rm -rf /work/out</blockquote>`);
 });

@@ -78,7 +78,7 @@ export class Previews {
     const pet = house.pets.find(p => p.name === entry.view.pet)?.title ?? entry.view.pet;
     const question = cardText({
       title: `${html(pet)} wants to show you “${html(entry.view.title)}”`,
-      quote: { label: "Why", text: entry.reason },
+      quote: { label: "Why", text: entry.reason }, cut: false,
       facts: [
         `Port: <code>${entry.view.port}</code>`,
         `Link on: <code>${html(settings.publicHost)}</code> (${local ? "this computer only" : "reachable as your network and firewall allow"})`,

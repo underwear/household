@@ -176,10 +176,10 @@ export class VolumeRequests {
     const warning = folder?.warning ? [`⚠️ ${html(folder.warning)}`] : [];
     const text = cardText({
       title: `${html(safeText(who))} ${action === "create" ? "asks to share a folder" : action === "update" ? `asks to change shared folder ${name}` : `asks to stop sharing folder ${name}`}`,
-      quote: { label: "Why", text: reason },
+      quote: { label: "Why", text: reason }, cut: false,
       facts: action === "create" ? [...facts(after!, folder), ...warning]
         : action === "delete" ? facts(before!)
-        : [`Before:\n${facts(before!).join("\n")}`, `After:\n${facts(after!, folder).join("\n")}`, ...warning],
+        : ["Before:", ...facts(before!), "After:", ...facts(after!, folder), ...warning], // a line each: a fact is one line
       note: [
         action === "delete" ? "Unmounts it; the folder and its files stay on your computer." : folder && !folder.exists ? (after?.path !== before?.path ? "Household creates the folder." : "The folder is not there now (an unplugged disk?): it is mounted once it is back.") : "",
         restarted.length ? `Approving restarts the VM of ${title(restarted)}${house.pets.some(p => profileOf(p).volumes === "parent" && restarted.includes(profileOf(p).parent!)) ? " and their sideworkers" : ""} once its turn ends (homes stay).` : "",

@@ -314,7 +314,7 @@ export class NetworkRequests {
       // Who asks for what, why (its own words, quoted), and the addresses a grant would reach: what the owner approves.
       const text = cardText({
         title: `${html(title)} wants to reach ${html(shown(domain, port))}`,
-        quote: { label: "Why", text: reason },
+        quote: { label: "Why", text: reason }, cut: false,
         facts: [...(deferred
           ? ["Resolves: checked only after you allow it", "For: this run of the scout only"]
           : [
