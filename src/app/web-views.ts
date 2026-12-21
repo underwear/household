@@ -300,3 +300,11 @@ export interface BotListenView {
 }
 
 export type { LoginStatus as DeviceLoginStatus, ListenStatus as BotListenStatus } from "./onboarding";
+
+/** A list of the chats a bot sees, started (`POST /api/houses/:h/chat-watches`): its id, and the bot as its kind shows it (its @username), never its token. */
+export interface ChatWatchStartView {
+  id: string;
+  bot: string;
+}
+
+export type { ChatWatchStatus, ChatWatchView } from "./chat-watches";

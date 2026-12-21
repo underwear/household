@@ -1,7 +1,7 @@
 import { httpTokenCheck } from "../channel-adapters/http";
 import { checkSlackTokens, resolveSlackDm, slackTokenCheck, slackAppTokenCheck, SlackWebApi } from "../channel-adapters/slack";
-import { checkBotToken, checkGroup, getMe, telegramBotToken, watchSetup } from "../channel-adapters/telegram";
-import { channelName, type ChannelConfig, type ChannelKinds, type FieldCheck } from "../core/channels";
+import { checkBotToken, checkGroup, getMe, telegramBotToken, watchChats, watchSetup } from "../channel-adapters/telegram";
+import { channelName, type ChannelConfig, type ChannelKinds, type FieldCheck, type WatchChats } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import type { House, Household } from "../core/household";
 import type { FoundGroup, WatchBot } from "../core/onboarding";
@@ -19,6 +19,15 @@ export type ChannelChecks = ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>
 export function channelChecks(telegramApi?: string, slackApi?: string): ChannelChecks {
   const botToken = telegramBotToken(telegramApi);
   return new Map([["telegram-dm", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-private", new Map([["token", botToken]])], ["telegram-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-plain-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["slack-private", new Map([["token", slackTokenCheck(slackApi)], ["appToken", slackAppTokenCheck]])], ["http-endpoint", new Map([["token", httpTokenCheck]])]]);
+}
+
+/**
+ * How each kind whose chat can be picked (`ChannelKindSpec.pickChat`) watches the chats a bot not yet run by any
+ * channel sees, by kind: Telegram's groups from getUpdates at `telegramApi` (the real Bot API when absent).
+ */
+export function chatWatchers(telegramApi?: string): ReadonlyMap<string, WatchChats> {
+  const telegram = watchChats(telegramApi);
+  return new Map([["telegram-group", telegram], ["telegram-plain-group", telegram]]);
 }
 
 /** One line of what the messengers say of the configured bots: whether the bot works, where it is, never a token. */
@@ -41,6 +50,8 @@ export interface MessengerSetup {
   memberDm: (token: string, member: string) => Promise<{ chat: string; owner: string; url: string }>;
   /** `house doctor`'s look at the bots of `houses`, each asked of its messenger: one line per bot, in order. */
   checkBots: (houses: House[]) => Promise<BotFinding[]>;
+  /** How the kinds whose chat is picked watch a bot no channel runs, by kind (`chatWatchers`). */
+  chatWatchers: ReadonlyMap<string, WatchChats>;
 }
 
 /** The messengers' setup, from their adapter packages: the Bot API at `telegramApi` and Slack's Web API at `slackApi` (the real ones when absent). */
@@ -51,6 +62,7 @@ export function messengerSetup(telegramApi?: string, slackApi?: string): Messeng
     botName: async (token, timeoutMs) => `@${(await getMe(token, telegramApi, timeoutMs)).username}`,
     memberDm: (token, member) => resolveSlackDm(token, member, new SlackWebApi(token, slackApi)),
     checkBots: async (houses) => [...await telegramBots(houses, telegramApi), ...await slackApps(houses, slackApi)],
+    chatWatchers: chatWatchers(telegramApi),
   };
 }
 

@@ -4,7 +4,7 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type StatusView } from "../core/channel";
+import { DownloadRefused, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -353,6 +353,11 @@ export class Chat {
   /** Why a configured channel could not open. */
   problem(house: string, key: string): string | undefined {
     return this.channels.problem(house, key);
+  }
+
+  /** What the house's channels on a bot `sameBot` names see (`ChatChannels.seenChats`). */
+  seenChats(house: string, sameBot: (token: string) => boolean): SeenChat[] | undefined {
+    return this.channels.seenChats(house, sameBot);
   }
 
   /**

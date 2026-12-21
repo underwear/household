@@ -101,6 +101,7 @@ import { agentRoutes, toolFailureLog } from "./agent-routes";
 import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placePets, type Agents, type PlacedPet } from "./agents";
 import { openChannels } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
+import { ChatWatches } from "./chat-watches";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
 import { assertOwners, configCheck, knownChannelKinds, knownPlatforms } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
@@ -778,6 +779,11 @@ export async function startDaemon(deps: DaemonDeps) {
   // Noted from every write of the config under its lock, and from the current config at each reload: never a snapshot.
   const credentials = reconcileCredentials(config, credentialTimes, generatedTokens);
   let appliedHousehold: Household | undefined;
+  // The chats a bot sees, for the owner to pick a new channel's chat: what its open channels receive, else a short watch.
+  const chatWatches = new ChatWatches({
+    live: (house, sameBot) => chat.seenChats(house, sameBot),
+    taken: (house) => appliedHousehold?.houses.find(({ name }) => name === house)?.channels.map(({ chat }) => chat) ?? [],
+  });
   // The owner's approval cards (a connector's change, an email), each with its result written on it once over.
   const approvals = approvalCards(chat, () => timezone);
   /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
@@ -1735,6 +1741,8 @@ export async function startDaemon(deps: DaemonDeps) {
       placed = wanted;
       for (const pet of wanted) placedOnce.add(`${pet.house}/${pet.pet}`);
       // Back to back: a channel's first message must find its pet's mailbox, and the mailboxes' notices the channel.
+      // A list of the chats a bot sees stops reading it before a channel of that bot opens: two readers take each other's updates.
+      await chatWatches.yieldTo(houses);
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       delivery.setPets(wanted);
@@ -1824,6 +1832,8 @@ export async function startDaemon(deps: DaemonDeps) {
       const handle = webRoutes({
         ...(deps.host ? { host: deps.host } : {}),
         onboarding,
+        chatWatches,
+        chatWatchers: messengers.chatWatchers,
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
@@ -1993,6 +2003,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await claudeSignins.stop();
     await network.stop();
     denies.stop();
+    await chatWatches.stopAll();
     await chat.stop();
     onboarding.stopAll();
     await agentApi?.stop();
@@ -2069,6 +2080,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       subscriptionKeys.stop();
       await claudeSignins.stop();
+      await chatWatches.stopAll();
       await chat.stop();
       delivery.stop();
       await agentApi?.stop();
