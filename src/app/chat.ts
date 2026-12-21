@@ -577,6 +577,21 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return config && { key: channelKey(config), id: this.records.channelId(house, channelKey(config)), name: channelName(knownChannelKinds(), config) };
   }
 
+  /**
+   * `pet`'s home as it resolves now (`home`): Household's id and the name of its channel, and whether it is the default
+   * (no home set, or the one set is not where posts go now: a dangling or closed one).
+   */
+  homePlace(house: string, pet: string): { channel: string; name: string; default: boolean } | undefined {
+    const spot = this.home(house, pet).spot;
+    const config = spot && this.channels.configOf(house, spot.key);
+    const found = this.channels.spotsOf(house, pet).found;
+    if (!spot || !config || !found) return undefined;
+    const kinds = knownChannelKinds();
+    const named = roleOf(found) === "bot" ? homeChannel(kinds, this.channels.house(house)!, found) : undefined;
+    const chosen = named === "web" ? this.channels.isBuiltin(house, spot.key) : named !== undefined && channelKey(named) === spot.key;
+    return { channel: this.records.channelId(house, spot.key), name: channelName(kinds, config), default: !chosen };
+  }
+
   /** Whether `pet`'s home (`home`) is its place in the web chat now. */
   homeIsBuiltin(house: string, pet: string): boolean {
     const key = this.home(house, pet).spot?.key;

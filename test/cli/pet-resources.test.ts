@@ -62,3 +62,40 @@ test("online pet edits use daemon reservations and never fall back to direct YAM
     expect(seen).toEqual(["PATCH", "POST"]);
   } finally { await server.stop(); }
 });
+
+test("bot set --home goes through the daemon's PATCH: web, a chat, or default (null); never written without the daemon", async () => {
+  const { serveControl } = await import("../../src/infra/control-socket");
+  const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
+  const paths = resolvePaths(dirs);
+  writeFileSync(paths.configFile, "houses:\n  work:\n    network: {allow: []}\n    pets:\n      parent: {}\n");
+  const run = async (...args: string[]) => {
+    const proc = Bun.spawn([process.execPath, cli, "bot", ...args], { env: { ...process.env, ...dirs }, stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    return { code, out: out + err };
+  };
+  // No daemon: refused, the file untouched.
+  const before = readFileSync(paths.configFile, "utf8");
+  expect(await run("set", "work", "parent", "--home", "web")).toMatchObject({ code: 1, out: expect.stringContaining("daemon not running") });
+  expect(readFileSync(paths.configFile, "utf8")).toBe(before);
+  const seen: unknown[] = [];
+  const server = await serveControl(paths.socket, { "/api": async (input: any) => {
+    seen.push([input.method, input.path, input.body]);
+    return input.body.home === "nope" ? { status: 400, body: { error: "home must be web or the chat of one of parent's channels" } } : { status: 200, body: {} };
+  } });
+  try {
+    expect((await run("set", "work", "parent", "--home", "web")).code).toBe(0);
+    expect((await run("set", "work", "parent", "--home=-5560911573")).code).toBe(0); // a group's negative id: with =
+    expect((await run("set", "work", "parent", "--home", "default")).code).toBe(0);
+    expect(await run("set", "work", "parent", "--home", "nope")).toMatchObject({ code: 1, out: expect.stringContaining("home must be web") });
+    expect(seen).toEqual([
+      ["PATCH", "/api/houses/work/pets/parent", { home: "web" }],
+      ["PATCH", "/api/houses/work/pets/parent", { home: "-5560911573" }],
+      ["PATCH", "/api/houses/work/pets/parent", { home: null }],
+      ["PATCH", "/api/houses/work/pets/parent", { home: "nope" }],
+    ]);
+    expect(await run("add", "work", "other", "--home", "web")).toMatchObject({ code: 2, out: expect.stringContaining("--home is for `house bot set`") });
+  } finally {
+    await server.stop();
+  }
+  expect(readFileSync(paths.configFile, "utf8")).toBe(before);
+});

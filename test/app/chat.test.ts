@@ -3667,3 +3667,18 @@ test("a secret's confirmation goes where the owner typed it when only they read 
   expect(webs.get("work")).toBeDefined();
   await chat.stop();
 });
+
+test("a bot's home as it resolves now: its channel's id and name, and whether it is the default", async () => {
+  const { chat } = setup();
+  const homed = (home?: string): House => ({ ...work([DM, FAMILY_GROUP]), pets: [{ name: "sibling", title: "Sibling", ...(home === undefined ? {} : { home }) }, { name: "chair" }] });
+  await chat.setHouses([homed()]);
+  expect(chat.homePlace("work", "sibling")).toEqual({ channel: "c1", name: "Telegram Bot DM (threaded)", default: true });
+  await chat.setHouses([homed("web")]);
+  expect(chat.homePlace("work", "sibling")).toEqual({ channel: "c3", name: "Web chat", default: false });
+  await chat.setHouses([homed(FAMILY_GROUP.chat)]);
+  expect(chat.homePlace("work", "sibling")).toEqual({ channel: "c2", name: "Telegram Bot Group", default: false });
+  await chat.setHouses([homed("nothing")]); // dangling: the default
+  expect(chat.homePlace("work", "sibling")).toEqual({ channel: "c1", name: "Telegram Bot DM (threaded)", default: true });
+  expect(chat.homePlace("work", "ghost")).toBeUndefined();
+  await chat.stop();
+});

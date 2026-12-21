@@ -13,7 +13,7 @@ import { Crons } from "../../src/app/crons";
 import { HouseSkills, PetSkills } from "../../src/infra/house-skills";
 import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
@@ -294,7 +294,7 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
       // Never its token (write-only): what it is, its bot (its id until Telegram has said its @username), and what tells it apart.
       { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: null, fields: { token: "" }, secrets: { token: { ...describeCredential(BOT, "token"), createdAt: null, updatedAt: null } }, shown: { token: expect.stringMatching(/^(bot 4242|@fake_bot)$/) as never }, chat: "100200300", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null },
     ],
-    pets: [{ name: "sibling", cpus: 2, memoryMiB: 1024, enabled: true, title: "Sibling", ownTitle: null, display: "🤖 Sibling", emoji: "🤖", ownEmoji: null, aliases: [], agent: "claude-code-tmux", model: "opus", reasoningEffort: null, settings: {}, lifecycle: null, mode: "bypassPermissions", key: "claude", problem: null, state: "running" }],
+    pets: [{ name: "sibling", cpus: 2, memoryMiB: 1024, enabled: true, title: "Sibling", ownTitle: null, display: "🤖 Sibling", emoji: "🤖", ownEmoji: null, aliases: [], agent: "claude-code-tmux", model: "opus", reasoningEffort: null, settings: {}, lifecycle: null, mode: "bypassPermissions", key: "claude", problem: null, state: "running", homePlace: null }],
   };
   const list = await call("GET", "/api/houses");
   expect(list.headers.get("cache-control")).toBe("no-store");
@@ -1562,4 +1562,31 @@ test("a refusal names the schema's fields in the owner's words, and a key someon
   expect(said).toContain("→ at source.headers.constructor");
   expect(said).not.toContain("[undefined]");
   expect(said).not.toMatch(/\bpets\b|headers\.bot\b/);
+});
+
+test("a bot's home: web, or the chat of a two-way channel it is in; an HTTP endpoint, a channel without it or none at all is refused; null is the default again", async () => {
+  const config = CONFIG +
+    `      - {kind: telegram-plain-group, token: "${BOT}", chat: -5560911573, pets: [sibling]}\n` +
+    `      - {kind: telegram-group, token: "${BOT}", chat: -1001234567890, pets: []}\n` +
+    `      - {kind: http-endpoint, token: endpoint-token-0123456789, chat: homepod, pets: [sibling], port: 8790, replyText: Got it.}\n`;
+  const { call, signIn, configFile } = setup(config);
+  await signIn();
+  const home = async (value: string | null) => call("PATCH", "/api/houses/work/pets/sibling", { home: value });
+  expect((await (await home("web")).json()).house.pets[0].home).toBe("web");
+  const group = await home("-5560911573");
+  expect(group.status).toBe(200);
+  expect((await group.json()).house.pets[0].home).toBe("-5560911573");
+  expect(readFileSync(configFile, "utf8")).toContain('home: "-5560911573"');
+  const refused = async (value: string, message: string) => {
+    const answer = await home(value);
+    expect([answer.status, (await answer.json()).error]).toEqual([400, message]);
+  };
+  await refused("homepod", "HTTP endpoint only answers its requests: it cannot be a home");
+  await refused("-1001234567890", "sibling is not in Telegram Bot Group (topics): add it there first, or choose another home");
+  await refused("999", "home must be web or the chat of one of sibling's channels: workspace work has no channel of chat '999'");
+  await refused(" ", "✖ home is empty: send null for the default\n  → at home");
+  const unset = await home(null);
+  expect((await unset.json()).house.pets[0].home).toBeUndefined();
+  expect(readFileSync(configFile, "utf8")).not.toContain("home:");
+  expect((await call("PATCH", "/api/houses/work/pets/nobody", { home: "web" })).status).toBe(404);
 });
