@@ -214,7 +214,16 @@ export function joining(channel: { pets: string[]; default?: string | null }, pe
 export function homeChannel(kinds: ChannelKinds, house: House, pet: Pet): "web" | ChannelConfig | undefined {
   if (pet.home === undefined) return undefined;
   if (pet.home === "web") return "web";
-  return house.channels.find((channel) => channel.chat === pet.home && channel.pets.includes(pet.name) && !kinds.get(channel.kind)?.oneWay && !kinds.get(channel.kind)?.builtin);
+  return house.channels.find((channel) => channel.chat === pet.home && canBeHome(kinds, channel, pet.name));
+}
+
+/**
+ * Whether `channel` can be `pet`'s home (`homeChannel`): the bot is in it, and it holds a conversation (not one-way)
+ * and is configured (not built in: the web chat is `web`). The admin's choices use the same rule.
+ */
+export function canBeHome(kinds: ReadonlyMap<string, Pick<ChannelKindSpec, "oneWay" | "builtin">>, channel: { kind: string; pets: readonly string[] }, pet: string): boolean {
+  const spec = kinds.get(channel.kind);
+  return channel.pets.includes(pet) && !spec?.oneWay && !spec?.builtin;
 }
 
 /** Bots whose `home` names nothing it can be (a channel removed, the bot taken out of it): one line each, for a warning. */
