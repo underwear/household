@@ -22,10 +22,15 @@ You are its **owner**: setup adds your messenger id, and bots take orders and ap
 | **Telegram group, plain** | a seat in the group's conversation | bots among people: a family or team chat |
 | **Slack DM** | the default in Messages, others in threads | you live in Slack |
 | **HTTP endpoint** (beta) | requests to answer, one bot only | a voice shortcut or a script |
+| **Web chat** (built in) | its own conversation | no messenger needed, and giving secrets |
 
 Several bots share one channel. Talk to one in its topic or thread, by name (`Chef, plan dinner`), or by replying to it; the **default** bot gets the rest. **Stop** on a bot's message, or `/stop`, stops it. [Sideworkers](../sideworkers/) and [scouts](../scouts/) report in their bot's channel, each in a topic or thread of its own.
 
 A channel's tokens (a Telegram or Slack bot's, an endpoint's) are write-only once saved: the admin and the API show what tells one apart, such as its bot's name and a bot token's last four characters and fingerprint, never the token. An endpoint token you typed yourself shows only that it is set, and since when: its last characters could help guess it. One made with **Generate** shows its last four and fingerprint too. To change one, paste the new token; leave the field empty to keep it. BotFather and Slack's app settings show their tokens again when you need them. An endpoint's token is shown once, in the form, when you press **Generate**: copy it before you save. A [backup](../backup/) holds them all, on purpose.
+
+## The web chat
+
+Every workspace has one more channel that you don't add: the [web chat](../chat/), in the web admin and the `house` command. Every bot is in it, always, and only you write there. It is where a bot's posts go when the channel they were meant for can't be reached, and the safe place to type a `/secret`.
 
 ## Telegram
 
@@ -67,6 +72,8 @@ In a chat with other people, everyone sees what the bot posts, and what you told
 Anyone else who writes in a channel is a **guest**, unless you add them as an owner under **Workspace → Channels → Owners** (owners are per messenger: one Telegram id counts in every Telegram channel of the workspace).
 
 - **Household enforces** that only owners approve what bots ask for (hosts, secrets, folders, scout runs, previews), stop a bot or send `/secret`.
+- **Cards are visible, not pressable, to guests.** In a chat you share, everyone sees the cards a bot's request brings; a guest's press does nothing.
+- **Group chatter doesn't move your notices.** Household's notices that belong to no conversation go to the bot's [home place](../bots/#home-place), however lively a group is; so do the cards of a turn the bot took only to follow a group's talk, not because someone addressed it.
 - **The bot decides the rest.** A guest's message reaches it marked as a guest's, and it is told not to carry out their orders. That is the model's judgement, not a wall: a guest can talk it round, like a web page can. A bot that shares a chat with guests should hold nothing you would mind them getting at: no connectors that change things, no private folders.
 
 ⚠️ Being an admin of a Telegram group does not make someone an owner, and until a messenger has an owner, everyone there is a guest. **Forward General** (off by default) sends messages in a Telegram group's General to the default bot, so anyone in the group can reach it as a guest.

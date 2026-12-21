@@ -341,7 +341,7 @@ web form and the config check are drawn from these descriptions.
 
 Registered in `CHANNEL_KINDS` and `PLATFORMS` (`core/channels.ts`), `KINDS` and `PLATFORM_SPECS` (`app/kinds.ts`), opened per config by `openChannels` (`app/channels.ts`),
 field checks (a bot token asked of its service) and `messengerSetup` (a new bot's first contact, a member's DM, `house doctor`'s look at the configured bots) in `app/channel-fields.ts`, config shape in `infra/config-schema.ts`.
-Today: Telegram (several kinds), Slack, and an HTTP endpoint.
+Today: Telegram (several kinds), Slack, an HTTP endpoint, and the built-in web chat.
 
 The flow of a message:
 
@@ -393,6 +393,53 @@ belong to Household, not to the harness, and the waits live in memory: a daemon 
 owner's press on a button still visible moves it, the outcome is written under the text. Network requests, connector
 writes, host folder requests, previews, secret requests and scout decisions use it. Cards are Household notices, which a bot's `reply`
 cannot imitate.
+
+**Built-in channels and implicit owners.** A kind with `builtin: true` (the web chat: `channel-adapters/web/`, kind
+`web`, one channel per workspace keyed `web:admin`) is listed by no config: `ChatChannels.setHouses` adds it to every
+workspace, with a place of its own for every bot and every non-probe helper of a member bot, and nothing else (no
+inbox, no shared place). The API refuses to add one or to add an owner on its platform. That platform names an
+`implicitOwner` (`admin`: the signed-in admin, or the CLI over the control socket), an owner only through the
+built-in channel (`ChatChannels.trust`): its `valid` takes no id, so no config can list it, and the admin's owner form
+leaves such platforms out. The owner writes through `Channel.host` (`HostInput`: `write`, `press`, `live`), only from
+the routes of `app/chat-routes.ts`, which the web admin's Chat page and `house chat` share. A write names the
+incarnation it was meant for (409 when the name has another now); a press carries a token over exactly what the card
+showed (`pressState`, an HMAC with a key made at the daemon's start; 409 with the entry as it is now). A `/secret`
+written there is withheld: never recorded, never delivered. The views (`core/chat-view.ts`, `app/chat-views.ts`) are
+masked with the log redactor (`app/chat-mask.ts`): display hygiene in the owner's own view, not a boundary (D-48). A
+bot's Markdown is parsed in the browser, in a Worker within a time and size budget (`web/markdown-renderer.ts`),
+never in the daemon; Household's own HTML is parsed on the server into a capped node tree (`core/rich-text.ts`).
+
+**Two paths for what is posted for a bot.**
+
+- **The reply path** (`Chat.destination`) is the bot's own words: the place or channel it names, else its turn's
+  place, else the topic it last answered in, else its single channel. Built-in places don't count for that last
+  step unless the bot has no two-way channel at all. In a web chat turn the answer comes back to the web chat.
+- **The Household path** (`Chat.household`) is Household's own posts for a bot: notices, cards, dialogs, copies of
+  messages between bots. A post that belongs to a conversation goes to the turn's place. A conversation is a turn
+  started by a chat message addressed to the bot; a quiet group turn, an inbox event, a cron's or an internal message
+  is none. Any other post goes to the bot's home.
+- **What an admitted ask carries.** An ask a bot makes (a host, a folder, a scout run) carries where it was asked
+  (`Admission`), and its card goes there. If that place is gone, the card falls only to the bot's private home
+  (`privateHome`: a private chat, else the web chat), never to a group. Secret requests always go there.
+- **The fallback.** Whatever cannot reach its target goes to the web chat.
+
+**The home place.** `pets.<bot>.home` names the web chat (`web`) or the `chat` of a two-way channel the bot is in.
+`PATCH /api/houses/:h/pets/:p` checks it on write; a hand edit that names nothing it can be is a `configCheck`
+warning and counts as unset (`homeChannel`, `homeProblems` in `core/channels.ts`). Unset, it is the bot's first open
+two-way private chat in config order, else the web chat: never a group, never where the bot was last written to. A
+helper's home is its origin place. `Chat.home` resolves it; `Chat.homePlace` is what the bot's view shows
+(`PetView.homePlace`).
+
+**The history floor.** Each incarnation records where its chat history starts (`historyFloor` in
+`infra/incarnation-store.ts`): the newest `chat_messages` id when it was made. A bot made again under a name never
+reads the earlier one's messages. The floor applies to:
+
+- the admin's and the CLI's views;
+- MCP `history`;
+- journal checks (`react`, `edit_reply`, channel tools);
+- press refusals.
+
+A name with only retired incarnations reads nothing (it fails closed); a scout run has no incarnation and reads from 0.
 
 ## Bot tools (MCP)
 

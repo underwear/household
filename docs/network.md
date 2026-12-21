@@ -41,7 +41,7 @@ A secret is a token saved with its hosts and a variable name, say `GITHUB_TOKEN`
 
 **Write-only.** Once saved, a secret's value never comes back in the admin or the API, the same as [provider keys](../keys/#saved-keys-are-write-only). You see only its length: a secret may be a password, and even its last characters could give it away. Keep your own copy in your password manager. An empty value keeps the old one only while the secret goes to the same hosts: adding a host needs the value again, while removing one doesn't. A [backup](../backup/) holds the value, on purpose.
 
-**From the chat.** When a bot asks for a token, reply `/secret <value>` (`!secret` in Slack); a value with spaces goes in quotes. Household deletes your message before the bot sees it. In Slack, and in a Telegram group where the bot cannot delete messages, delete it yourself.
+**From the chat.** When a bot asks for a token, reply `/secret <value>`; a value with spaces goes in quotes. Do it in the [web chat](../chat/#give-a-bot-a-secret): there the value never reaches the bot, the chat's history or any messenger. In a messenger it works too (`!secret` in Slack), but your message has reached the messenger first: Household deletes it before the bot sees it, and in Slack, or a Telegram group where the bot cannot delete messages, you delete it yourself.
 
 <details>
 <summary>Advanced: other headers, and saving a secret unasked</summary>
