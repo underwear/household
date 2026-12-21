@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { joining } from "../../src/core/channels";
+import { canBeHome, joining } from "../../src/core/channels";
 import { api, type ChannelKindView, type ChannelView, type WorkspaceView, type BotView, type PlatformView } from "../api";
 import { SelectField, type SelectOption } from "./fields";
 import { written } from "./section";
@@ -29,8 +29,8 @@ export function placing(channel: Pick<ChannelView, "pets" | "default">, pet: str
  * gone, the bot taken out of it) is `dangling`: shown, not offered.
  */
 export function homeChoices(house: Pick<WorkspaceView, "channels">, pet: Pick<BotView, "name" | "home" | "homePlace">, kinds: readonly Pick<ChannelKindView, "kind" | "oneWay" | "builtin">[]): { options: SelectOption[]; value: string; dangling?: string } {
-  const twoWay = (channel: ChannelView) => { const kind = kinds.find((each) => each.kind === channel.kind); return !kind?.oneWay && !kind?.builtin; };
-  const chats = house.channels.filter((channel) => channel.pets.includes(pet.name) && twoWay(channel)).filter((channel, at, all) => all.findIndex((each) => each.chat === channel.chat) === at);
+  const byKind = new Map(kinds.map((kind) => [kind.kind as string, kind]));
+  const chats = house.channels.filter((channel) => canBeHome(byKind, channel, pet.name)).filter((channel, at, all) => all.findIndex((each) => each.chat === channel.chat) === at);
   const resolved = pet.homePlace?.default ? pet.homePlace.name : undefined;
   const options: SelectOption[] = [
     { value: "", label: resolved ? `Default: ${resolved}` : "Default" },
