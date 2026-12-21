@@ -3055,3 +3055,20 @@ test("Household's notices for a bot with a messenger chat go there, never to the
   expect(records.recordById("work", "c2", "m1")).toBeUndefined(); // nothing in the web chat (c2)
   await chat.stop();
 });
+
+test("the owner's press in the web chat answers a card there: it is the owner's, through the one path every channel's press takes", async () => {
+  const { chat, records } = setup();
+  await chat.setHouses([{ ...work(), people: { owners: [] } }]);
+  let answered: number | undefined;
+  void chat.ownerCard("work", "sibling", steps(), new AbortController().signal, "web:admin").then((state) => { answered = state; });
+  await waitFor(() => records.recordById("work", "c2", "m1")?.look?.kind === "card");
+  const card = records.recordById("work", "c2", "m1")!;
+  expect(card).toMatchObject({ place: webPlace("sibling"), look: { choices: [["Send"], ["Don't send"]] } });
+  await chat.hostPress("work", "sibling", card.ref as PostRef, 0, "Send");
+  await waitFor(() => records.recordById("work", "c2", "m1")?.look?.choices?.[0]?.[0] === "Yes, send");
+  await chat.hostPress("work", "sibling", card.ref as PostRef, 0, "Yes, send");
+  await chat.hostPress("work", "sibling", card.ref as PostRef, 0, "Really send");
+  await waitFor(() => answered !== undefined);
+  expect(answered).toBe(3);
+  await chat.stop();
+});
