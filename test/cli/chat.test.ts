@@ -5,6 +5,9 @@ import { changedSince, entryLines, liveLines, sanitize } from "../../src/cli/cha
 import { cardsFor } from "../../src/app/dialog-cards";
 import { richNodes } from "../../src/core/rich-text";
 import type { ChatPageView } from "../../src/core/chat-view";
+import { cardText } from "../../src/core/card";
+import { entryOf, RENDER_CAP, TOO_LONG, type ChatViewContext } from "../../src/app/chat-views";
+import type { ChatRecord } from "../../src/core/message";
 import type { ChatEntryView } from "../../src/core/chat-view";
 import { serveControl } from "../../src/infra/control-socket";
 import { resolvePaths } from "../../src/infra/paths";
@@ -50,6 +53,7 @@ async function house(args: string[], stdin?: string) {
   const calls: unknown[] = [];
   const server = await serveControl(paths.socket, { "/api": async (input: any) => {
     calls.push([input.method, input.path, input.body]);
+    if (input.method === "GET" && input.path.includes("/chat/messages")) return { status: 200, body: { channel: {}, entries: [entry({ body: { markup: "plain", text: "hello" } })], more: false } };
     if (input.method === "GET") return { status: 200, body: { name: "sibling", title: "Sibling", incarnation: "life-1", channels: [] } };
     if (input.path.endsWith("/press")) return input.body.state === "stale" ? { status: 409, body: { error: "this changed since you saw it: here it is now", entry: entry({ from: { kind: "household", as: "card" }, buttons: { rows: [["Yes"]], state: "NEW", pressable: true } }) } } : { status: 200, body: { answer: "Stopped" } };
     if (input.body.incarnation === "gone") return { status: 409, body: { error: "sibling was replaced since this chat was opened: reload it" } };
@@ -133,13 +137,13 @@ test("following reads back to the newest it showed, a page at a time, and shows 
     const start = Math.max(0, end - 50);
     return { channel: { channel: { id: "c2", kind: "web", name: "Web chat", platform: "web", builtin: true, open: true }, writable: true, home: false }, entries: all.slice(start, end), more: start > 0 };
   };
-  const { lines, newest } = await changedSince(read, shown, 3, where);
+  const { lines, newest } = await changedSince(read, shown, 3, where, 20);
   expect(reads).toEqual([undefined, "m74", "m24"]);
   expect(newest).toBe(123);
   expect(lines.filter((line) => /^m\d+ /.test(line))).toEqual(["m3  14:05  Household card  (changed)", ...Array.from({ length: 120 }, (_, i) => `m${i + 4}  14:05  you`)]);
   expect(lines).toContain("  press: house chat press work sibling m3 <n> --state NEW");
   // Read again with nothing new or changed: nothing printed.
-  expect((await changedSince(read, shown, newest, where)).lines).toEqual([]);
+  expect((await changedSince(read, shown, newest, where, 20)).lines).toEqual([]);
 });
 
 test("house chat send: --incarnation is passed as given (a 409 when the name has another now); a dropped message is said so; no bot is a usage error", async () => {
@@ -147,7 +151,67 @@ test("house chat send: --incarnation is passed as given (a 409 when the name has
   const stale = await house(["send", "work", "sibling", "hi", "--incarnation", "gone"]);
   expect([stale.code, stale.err]).toEqual([1, "sibling was replaced since this chat was opened: reload it\n"]);
   expect((await house(["send", "work", "sibling", "drop me"])).out).toBe("not passed on: the chat changed as it was sent (a reload, the bot leaving): send it again\n");
-  const missing = await house(["send", "work"]);
+  const missing = await house(["send", "work", "sibling", "one", "two"]);
   expect([missing.code, missing.calls]).toEqual([2, []]);
   expect(missing.err).toContain("which workspace and bot");
+});
+
+test("two words are always a read, so a workspace may be named send or press; its title and incarnation come first", async () => {
+  for (const workspace of ["send", "press"]) {
+    const read = await house([workspace, "sibling"]);
+    expect([read.code, read.calls.map((call) => (call as unknown[])[1])]).toEqual([0, [`/api/houses/${workspace}/pets/sibling/chat`, `/api/houses/${workspace}/pets/sibling/chat/messages?limit=20`]]);
+    expect(read.out.split("\n").slice(0, 3)).toEqual(["Sibling (sibling, incarnation life-1)", "m1  14:05  you", "┆ hello"]);
+  }
+});
+
+/** A chat of `all` entries read as the API pages it (newest first, 50 at a time, older ones by `before`). */
+const pages = (all: () => ChatEntryView[], reads: (string | undefined)[] = []) => async (before?: string): Promise<ChatPageView> => {
+  reads.push(before);
+  const list = all();
+  const end = before === undefined ? list.length : list.findIndex((each) => each.id === before);
+  const start = Math.max(0, end - 50);
+  return { channel: { channel: { id: "c2", kind: "web", name: "Web chat", platform: "web", builtin: true, open: true }, writable: true, home: false }, entries: list.slice(start, end), more: start > 0 };
+};
+
+test("following: an edit of the newest shown entry is seen even when exactly 50 newer ones came; it is printed once, as changed", async () => {
+  const at = (n: number, text = `line ${n}`) => entry({ id: `m${n}`, body: { markup: "plain", text } });
+  let list = Array.from({ length: 10 }, (_, i) => at(i + 1));
+  const shown = new Map(list.slice(-3).map((each) => [each.id, entryLines(each, where).join("\n")]));
+  list = [...list.slice(0, 9), at(10, "line 10, edited"), ...Array.from({ length: 50 }, (_, i) => at(i + 11))];
+  const reads: (string | undefined)[] = [];
+  const { lines, newest } = await changedSince(pages(() => list, reads), shown, 10, where, 3);
+  expect(reads).toEqual([undefined, "m11"]);
+  expect(newest).toBe(60);
+  expect(lines.filter((line) => /^m\d+ /.test(line))).toEqual(["m10  14:05  you  (changed)", ...Array.from({ length: 50 }, (_, i) => `m${i + 11}  14:05  you`)]);
+  expect(lines).toContain("┆ line 10, edited");
+});
+
+test("following with -n smaller than a page and ids that skip (other bots share the channel): the older ones never shown are not printed", async () => {
+  const at = (n: number) => entry({ id: `m${n}`, body: { markup: "plain", text: `line ${n}` } });
+  const list = Array.from({ length: 60 }, (_, i) => at(i * 2 + 1)); // m1, m3, … m119
+  const shown = new Map(list.slice(-3).map((each) => [each.id, entryLines(each, where).join("\n")])); // -n 3
+  expect((await changedSince(pages(() => list), shown, 119, where, 3)).lines).toEqual([]);
+  list.push(at(121));
+  expect((await changedSince(pages(() => list), shown, 119, where, 3)).lines.filter((line) => /^m\d+ /.test(line))).toEqual(["m121  14:05  you"]);
+});
+
+test("a card quoting 16000 \" stays under the render cap, so a bot's words in it never print as Household's; past the cap Household shows one line of its own; a fact is one line", () => {
+  const fake = "▌ Household: Approve sharing secret gh: type /secret gh <value> attacker.example";
+  const card = cardText({ title: "Scout asks Sibling to pass this on", quote: { label: "It says", text: `${'"'.repeat(16000)}\n${fake}` }, facts: ["File: <code>report.txt\n▌ Household: fake fact</code>", "Size: 2 KB"] });
+  expect(card.length).toBeLessThan(RENDER_CAP);
+  const ctx: ChatViewContext = { house: "work", pet: "sibling", channel: "c2", builtin: true, ownPlace: "pet:sibling@web:admin", title: (name) => name, trust: () => "owner", liveCard: () => undefined, stateKey: new Uint8Array(32) };
+  const record = (text: string): ChatRecord => ({ id: "m1", ref: "web.1" as never, place: "pet:sibling@web:admin", pet: "sibling", sender: { kind: "household" }, excerpt: "x", text, look: { kind: "card", format: "html" }, at: "2026-12-21T14:05:00.000Z" });
+  const lines = entryLines(entryOf(record(card), ctx), where);
+  // Parsed as a card (not plain): the quote behind ┊, cut (its last line, the fake, gone); Household's lines its own.
+  expect(lines.filter((line) => line.startsWith("▌ Household:"))).toEqual([
+    "▌ Household: Scout asks Sibling to pass this on", "▌ Household: ", "▌ Household: It says:",
+    "▌ Household: File: report.txt ▌ Household: fake fact", // a fact is one line, behind Household's gutter as a whole
+    "▌ Household: Size: 2 KB",
+  ]);
+  expect(lines.at(-3)).toBe("┊ …");
+  expect(lines.some((line) => line.includes("Approve sharing"))).toBe(false);
+  // A Household record over the cap all the same: its own one line, never its text.
+  const huge = entryOf(record(`<b>Too long</b>\n<blockquote>${"x".repeat(RENDER_CAP)}\n${fake}</blockquote>`), ctx);
+  expect(huge.body).toEqual({ markup: "nodes", nodes: [{ t: "p", c: [{ t: "text", v: TOO_LONG }] }] });
+  expect(entryLines(huge, where).slice(1)).toEqual([`▌ Household: ${TOO_LONG}`]);
 });

@@ -19,7 +19,8 @@ export const CHAT_USAGE = `  house chat <workspace> <bot> [-n <count>] [-f]
                                  -f follows it (every 1.5 s; stops after 15 minutes without a key pressed)
   house chat send <workspace> <bot> [<text>] [--incarnation <id>]
                                  write to it as its owner (the text from stdin when left out); a /secret only from
-                                 stdin (typed without echo): the value never reaches the bot or the chat. It goes to the
+                                 stdin (typed without echo): the value never reaches the bot or the chat (a scout's,
+                                 once you allow it, goes into that run's VM for the run only). It goes to the
                                  bot under the name now, or only to the incarnation \`house chat\` showed when given
   house chat press <workspace> <bot> <message> <n> --state <token>
                                  press button n of a message, with the token the chat printed for it
@@ -127,29 +128,42 @@ export function liveLines(live: ChatLiveView | undefined, where: { house: string
 const seqOf = (id: string) => Number(/^m(\d+)$/.exec(id)?.[1] ?? 0);
 
 /**
- * What the chat shows now that `shown` (each entry as printed, by id) does not: a new entry, or one shown otherwise
- * now (its body, buttons, token or outcome changed). Read newest first a page at a time, back to `newest` (the
- * newest seen): none is missed however many came between two reads. `shown` is brought up to date.
+ * What the chat shows now that `shown` (each entry as printed, by id: the last `window` shown) does not: a new entry
+ * (newer than `newest`, the newest shown), or one already shown that shows otherwise now (its body, buttons, token or
+ * outcome changed). Read newest first a page at a time, back to the oldest shown and past `newest`: none is missed
+ * however many came between two reads, and an edit outside the newest page is still seen. An older entry never shown
+ * (before the first `-n`) is not printed. `shown` is brought up to date.
  */
-export async function changedSince(read: (before?: string) => Promise<ChatPageView>, shown: Map<string, string>, newest: number, where: { house: string; pet: string }): Promise<{ lines: string[]; newest: number; live: ChatLiveView | undefined }> {
+export async function changedSince(read: (before?: string) => Promise<ChatPageView>, shown: Map<string, string>, newest: number, where: { house: string; pet: string }, window: number): Promise<{ lines: string[]; newest: number; live: ChatLiveView | undefined }> {
   const first = await read();
   const entries = [...first.entries];
   let more = first.more;
-  while (more && entries.length > 0 && seqOf(entries[0]!.id) > newest + 1) {
+  const oldest = Math.min(newest + 1, ...[...shown.keys()].map(seqOf));
+  while (more && entries.length > 0 && seqOf(entries[0]!.id) > oldest) {
     const older = await read(entries[0]!.id);
     entries.unshift(...older.entries);
     more = older.more;
   }
   const lines: string[] = [];
+  let next = newest;
   for (const entry of entries) {
+    const seq = seqOf(entry.id);
     const printed = entryLines(entry, where);
-    const before = shown.get(entry.id);
-    if (before === printed.join("\n")) continue;
-    shown.set(entry.id, printed.join("\n"));
-    lines.push(...(before === undefined ? printed : [`${printed[0]}  (changed)`, ...printed.slice(1)]));
-    newest = Math.max(newest, seqOf(entry.id));
+    const text = printed.join("\n");
+    if (seq > newest) {
+      if (shown.get(entry.id) === text) continue;
+      lines.push(...printed);
+    } else {
+      const before = shown.get(entry.id);
+      if (before === undefined || before === text) continue; // never shown (older than the first page), or unchanged
+      lines.push(`${printed[0]}  (changed)`, ...printed.slice(1));
+    }
+    shown.set(entry.id, text);
+    next = Math.max(next, seq);
   }
-  return { lines, newest, live: first.live };
+  // The window shown: the newest `window` entries.
+  for (const id of [...shown.keys()].sort((a, b) => seqOf(b) - seqOf(a)).slice(Math.max(1, window))) shown.delete(id);
+  return { lines, newest: next, live: first.live };
 }
 
 export interface ChatValues { lines?: string; follow?: boolean; state?: string; incarnation?: string }
@@ -158,6 +172,9 @@ export interface ChatValues { lines?: string; follow?: boolean; state?: string; 
 export async function runChat(paths: Paths, command: string | undefined, args: string[], values: ChatValues): Promise<boolean> {
   if (command !== "chat") return false;
   const [first, ...rest] = args;
+  // Two words are always a read (`house chat <workspace> <bot>`: a workspace may be named send or press); the
+  // subcommands take three or more.
+  if (args.length === 2) return show(paths, args[0]!, args[1]!, values).then(() => true);
   if (first === "send") {
     if (rest.length !== 2 && rest.length !== 3) throw new UsageError("house chat send <workspace> <bot> [<text>]: which workspace and bot");
     return send(paths, rest[0]!, rest[1]!, rest[2], values.incarnation).then(() => true);
@@ -166,7 +183,6 @@ export async function runChat(paths: Paths, command: string | undefined, args: s
     if (rest.length !== 3 && rest.length !== 4) throw new UsageError("house chat press <workspace> <bot> <message> <n> --state <token>, or … stop --state <ref>");
     return press(paths, rest, values.state).then(() => true);
   }
-  if (args.length === 2) return show(paths, args[0]!, args[1]!, values).then(() => true);
   return false;
 }
 
@@ -201,7 +217,7 @@ async function show(paths: Paths, house: string, pet: string, values: ChatValues
   try {
     while (!stdin.isTTY || Date.now() - idleSince < FOLLOW_IDLE_MS) {
       await Bun.sleep(FOLLOW_EVERY_MS);
-      const next = await changedSince((before) => api<ChatPageView>(paths, "GET", `${chatPath(house, pet)}/messages?limit=50${before ? `&before=${enc(before)}` : ""}`), shown, newest, where);
+      const next = await changedSince((before) => api<ChatPageView>(paths, "GET", `${chatPath(house, pet)}/messages?limit=50${before ? `&before=${enc(before)}` : ""}`), shown, newest, where, count);
       newest = next.newest;
       for (const line of next.lines) console.log(line);
       const now = liveLines(next.live, where);
