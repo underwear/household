@@ -27,7 +27,8 @@ export interface ScoutDeps {
    * Where a run's caller is, as Chat validated it (`Chat.spawnPlace`): the channel, the place it is in and that place's
    * public id. Throws when there is none it may spawn from.
    */
-  place(house: string, pet: string, place?: string): { channel: string; origin: string; publicOrigin: string; /** A built-in channel's: a helper gets its own place there, never a shared one. */ ownPlace?: true };
+  /** `byOwner`: the owner's own run (`house scout run`): with no place, beside the pet's home, never its turn's. */
+  place(house: string, pet: string, place?: string, byOwner?: boolean): { channel: string; origin: string; publicOrigin: string; /** A built-in channel's: a helper gets its own place there, never a shared one. */ ownPlace?: true };
   choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal, channel?: string, origin?: string): Promise<Decision | undefined>;
   /**
    * Prepares the run's VM. `inVm`: told the values that go into it (keys with `via: "vm"`), read from the very config
@@ -320,7 +321,7 @@ export class Scouts {
     if (input.placement !== undefined && input.placement !== "same" && input.placement !== "thread") throw new HouseholdError("placement must be same or thread");
     // The calling conversation and the calling bot, captured as the call came in: later turns of the pet do not move
     // the one, and a bot that replaces it under its name meanwhile is not the other.
-    const destination = this.deps.place(c.house, c.pet, input.place as string | undefined);
+    const destination = this.deps.place(c.house, c.pet, input.place as string | undefined, byOwner);
     const admittedUnder = this.deps.parentIdentity?.(c.house, c.pet);
     if (this.deps.parentIdentity && admittedUnder === undefined) throw new HouseholdError("The calling bot is being deleted: no scout is started");
     const values=secretValues(input.secrets);

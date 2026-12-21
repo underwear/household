@@ -546,9 +546,9 @@ test("failed messages become notices; a notice that cannot be sent goes to the l
     'notice 🤖 Sibling: Household restarted while answering "one" and 1 more. No reply will come: write again.',
   ]);
   channel.failure = "chat not found";
-  await chat.notice("work", "sibling", "container restarted", "notice");
+  await chat.notice("work", "sibling", "container restarted", "notice", "turn");
   expect(lines.at(-1)).toContain("ERROR bot work/sibling: notice not sent (chat not found): container restarted");
-  await chat.notice("home", "cat", "no such house", "notice");
+  await chat.notice("home", "cat", "no such house", "notice", "turn");
   expect(lines.at(-1)).toContain("bot home/cat: notice (no chat): no such house");
   await chat.stop();
 });
@@ -754,7 +754,7 @@ test("every message of the chat gets Household's id: the person's in their heade
   await channel.say(text("hello", { place: CHAIR, external: { message: 5 } }));
   expect(calls[0]).toBe(`send work/chair hello: {"event":{"kind":"message","id":"m1"},${FROM},"channel":{"id":"c1","kind":"telegram-private","name":"Telegram Bot DM (threaded)","audience":"private","meta":{"message":5}}}\n\nhello`);
   expect(await chat.reply("work", "chair", "hello to you too")).toMatchObject({ id: "m2", channel: "c1" });
-  await chat.notice("work", "chair", "container restarted", "notice");
+  await chat.notice("work", "chair", "container restarted", "notice", "turn");
   expect(records.recordById("work", "c1", "m3")).toMatchObject({ ref: "post-2", place: CHAIR, pet: "chair", sender: { kind: "household" }, excerpt: "container restarted" });
   await channel.say(text("hello", { place: CHAIR, external: { message: 5 } })); // replayed
   await channel.say(text("hello!", { ref: ref("hello.1"), edits: ref("hello"), place: CHAIR, external: {} }));
@@ -785,7 +785,7 @@ test("the person's reactions go to the pet whose conversation the message is, sa
   await channel.say(reaction("post-1", ["👍"], ["👎"]));
   await channel.say(text("in General"));
   await channel.say(reaction("in General", ["🔥"], [], "r2")); // the person's own message, in the inbox: sent to the first pet
-  await chat.notice("work", "chair", "container restarted", "notice");
+  await chat.notice("work", "chair", "container restarted", "notice", "turn");
   await channel.say(reaction(`post-${channel.calls.length}`, ["👀"], [], "r3"));
   await channel.say(reaction("telegram.unknown", ["custom emoji"], [], "r4"));
   const meta = '"channel":{"id":"c1","kind":"telegram-private","name":"Telegram Bot DM (threaded)","audience":"private","meta":{"user":1}}}';
@@ -806,7 +806,7 @@ test("a pet reacts only within its own journal, in a channel it is in: what it g
   await channel!.say(text("in General")); // m2: the inbox, sent to sibling (the default)
   const { id: mine } = await chat.reply("work", "sibling", "will do"); // m3
   const { id: chairs } = await chat.reply("work", "chair", "and I won't"); // m4
-  await chat.notice("work", "sibling", "container restarted", "notice"); // m5
+  await chat.notice("work", "sibling", "container restarted", "notice", "turn"); // m5
   await other!.say(text("someone else's")); // home's m1
   expect(await chat.react("work", "sibling", "c1", "m1", "👍")).toEqual({ id: "m1", reaction: "👍" });
   await chat.react("work", "sibling", "c1", "m2", "👌");
@@ -1184,7 +1184,7 @@ test("where it was last written to never decides: a failed batch's notice for a 
   await waitFor(() => dm!.calls.some((call) => call.includes("stuck")));
   void chat.ask("work", "sibling", color);
   await waitFor(() => dm!.calls.some((call) => call.includes(" asks")));
-  await chat.notice("work", "sibling", "container restarted", "notice");
+  await chat.notice("work", "sibling", "container restarted", "notice", "turn");
   expect(dm!.calls.filter((call) => call.includes("stuck") || call.includes(" asks") || call.includes("restarted"))).toHaveLength(3);
   expect(family!.calls.filter((call) => call.includes("stuck") || call.includes(" asks") || call.includes("restarted"))).toEqual([]); // only its notes of the delivery
   expect(lines.some((line) => line.includes("notice dropped"))).toBe(false);
@@ -1546,7 +1546,7 @@ for (const kind of ["reply", "notice", "owner card", "dialog card"] as const) {
     const controller = new AbortController();
     let pending: Promise<unknown> | undefined;
     if (kind === "reply") await chat.reply("work", "sibling", "Message");
-    if (kind === "notice") await chat.notice("work", "sibling", "Message", "notice");
+    if (kind === "notice") await chat.notice("work", "sibling", "Message", "notice", "turn");
     if (kind === "owner card") pending = chat.ownerCard("work", "sibling", oneStep("Message", [["Yes", "No"]]), controller.signal);
     if (kind === "dialog card") pending = chat.ask("work", "sibling", { kind: "permission", tool: "Bash", detail: "Message" }, controller.signal);
     await waitFor(() => channel.statuses.at(-1) === "drop status-1");
@@ -1573,7 +1573,7 @@ test("a failed reply or successful reply in another channel keeps current progre
   await waitFor(() => channel.statuses.length === 1);
   channel.failure = "offline";
   await expect(chat.reply("work", "sibling", "failed")).rejects.toThrow("offline");
-  await chat.notice("work", "sibling", "failed notice", "notice");
+  await chat.notice("work", "sibling", "failed notice", "notice", "turn");
   channel.failure = undefined;
   await chat.reply("work", "sibling", "elsewhere", undefined, "c2");
   await Bun.sleep(40);
@@ -1683,7 +1683,7 @@ test("sideworker permissions use the same owner-approved VM-scoped Household car
   expect(channel.calls.some(call => call.startsWith("resolve"))).toBe(false);
   await channel.press("post-1", 0, "Yes");
   expect(await asked).toEqual({ kind: "allow" });
-  await chat.notice("work", "chair", "Chair stopped.", "notice");
+  await chat.notice("work", "chair", "Chair stopped.", "notice", "turn");
   expect(channel.calls.at(-1)).toBe("notice 🤖 Chair: Chair stopped.");
   await chat.stop();
 });
@@ -2246,7 +2246,7 @@ test("a one-way channel gets the pet's words of a turn it started; its cards, qu
   const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
   const dm = byKey.get(`work/${KEY}`)!;
   endpoint.oneWay = true;
-  await chat.notice("work", "sibling", "Hello", "notice");
+  await chat.notice("work", "sibling", "Hello", "notice", "turn");
   expect(dm.calls).toEqual(["notice 🤖 Sibling: Hello"]);
   await endpoint.say(text("lights on", { place: ASKED }));
   const asked = message({ ref: ref("lights on"), text: "lights on" }, ASKED);
@@ -2259,7 +2259,7 @@ test("a one-way channel gets the pet's words of a turn it started; its cards, qu
   expect(() => chat.spawnPlace("work", "sibling", "pet:sibling@c1")).toThrow("one-way channel"); // the endpoint, named
   const answer = chat.ask("work", "sibling", color);
   await waitFor(() => dm.calls.some((call) => call.includes("Sibling asks")));
-  await chat.notice("work", "sibling", "Something to know", "notice");
+  await chat.notice("work", "sibling", "Something to know", "notice", "turn");
   expect(dm.calls.at(-1)).toBe("notice 🤖 Sibling: Something to know");
   // Words through the endpoint are a message, never the answer to the question waiting.
   await endpoint.say(text("Red", { place: ASKED }));
@@ -2271,7 +2271,7 @@ test("a one-way channel gets the pet's words of a turn it started; its cards, qu
   // After the turn, Household's notices still go where the pet was last written to in a channel that can answer.
   await endpoint.say(text("later", { place: ASKED }));
   chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [message({ ref: ref("later"), text: "later" }, ASKED)] });
-  await chat.notice("work", "sibling", "Done for today", "notice");
+  await chat.notice("work", "sibling", "Done for today", "notice", "turn");
   expect(dm.calls.at(-1)).toBe("notice 🤖 Sibling: Done for today");
   expect(endpoint.calls).toEqual(["seen lights on", "post 🤖 Sibling: On it.", "seen later"]);
   await chat.stop();
@@ -2347,7 +2347,7 @@ test("a one-way channel's waiting request is answered with its turn's closing wo
 
 test("Household's own notice or card during the turn is not the pet's answer: its closing words still are", async () => {
   const { chat, dm, turn } = await closingWordsSetup();
-  expect(await turn("t1", "Noted.", { during: () => chat.notice("work", "sibling", "Something to know", "notice") })).toEqual(["typing", "post 🤖 Sibling: Noted.", "typing ends"]);
+  expect(await turn("t1", "Noted.", { during: () => chat.notice("work", "sibling", "Something to know", "notice", "turn") })).toEqual(["typing", "post 🤖 Sibling: Noted.", "typing ends"]);
   expect(dm.calls).toContain("notice 🤖 Sibling: Something to know");
   const question = chat.ask("work", "sibling", color);
   expect(await turn("t2", "Asked you in the chat.", { during: () => waitFor(() => dm.calls.some((call) => call.includes("Sibling asks"))) })).toEqual(["typing", "post 🤖 Sibling: Asked you in the chat.", "typing ends"]);
@@ -2514,7 +2514,7 @@ test("the recording wrapper: a card's steps, note and end, a dialog's board, a l
   await asked;
   expect(look(question)).toMatchObject({ kind: "card", choices: [], outcome: expect.any(String) });
   // A live notice rewritten; an announcement given a link to another bot's place.
-  const live = await chat.liveNotice("work", "sibling", "<b>Scout qa started</b>", "notice");
+  const live = await chat.liveNotice("work", "sibling", "<b>Scout qa started</b>", "notice", "turn");
   expect(look(live!.ref)).toEqual({ kind: "notice", format: "html" });
   await chat.editLiveNotice(live!, "<b>Scout qa finished</b>");
   expect(look(live!.ref)).toEqual({ kind: "notice", format: "html", choices: [], text: "<b>Scout qa finished</b>" });
@@ -2581,9 +2581,9 @@ test("an unchanged reload keeps each channel's recording wrapper: an open card i
   const sent = chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
   await waitFor(() => channel.calls.length === 1);
   await Bun.sleep(0);
-  const before = await chat.liveNotice("work", "sibling", "before", "notice");
+  const before = await chat.liveNotice("work", "sibling", "before", "notice", "turn");
   await chat.setHouses([work()]);
-  const after = await chat.liveNotice("work", "sibling", "after", "notice");
+  const after = await chat.liveNotice("work", "sibling", "after", "notice", "turn");
   expect(opened).toHaveLength(1); // the same channel, not reopened
   expect(after!.channel).toBe(before!.channel); // and the same wrapper of it
   await channel.press("post-1", 0, "Send", { place: SIBLING });
@@ -2644,7 +2644,7 @@ test("each record of Household's says what kind it is, set by what posted it: no
     const record = records.recordByRef("work", `post-${i + 1}`);
     return record?.sender.kind === "household" ? [`${record.look?.kind}: ${record.text?.split("\n")[0]!.slice(0, 20)}`] : [];
   });
-  await chat.notice("work", "sibling", "Sibling started.", "notice");
+  await chat.notice("work", "sibling", "Sibling started.", "notice", "turn");
   await chat.secretNotice("work", "sibling", "<b>Secret qa</b> asked");
   await chat.peerMessage("work", "sibling", "chair", "hello chair");
   const inbox = { name: "alerts", title: "Alerts", enabled: true, initial: "new" as const, delivery: "announce" as const, intervalSeconds: 60, channel: DM.chat, pets: ["sibling"], quiet: [], source: { kind: "http" as const, url: "https://example.com", headers: {} } };
@@ -2674,9 +2674,9 @@ test("each record of Household's says what kind it is, set by what posted it: no
   // (`Scouts` says which kind each is: test/app/scouts.test.ts).
   chat.onDelivery({ kind: "notification", house: "work", pet: "sibling", text: "Claude needs your permission" });
   await waitFor(() => channel.calls.some((call) => call.includes("Claude needs your permission")));
-  await chat.liveNotice("work", "sibling", "<b>A scout asks</b>\nWhy: its reason", "relay");
-  await chat.notice("work", "sibling", "💬 sibling → 🧭 helper #1\n\nthe reading", "peer");
-  await chat.notice("work", "sibling", "The scout could not be set up\n\nE: nope", "relay");
+  await chat.liveNotice("work", "sibling", "<b>A scout asks</b>\nWhy: its reason", "relay", "turn");
+  await chat.notice("work", "sibling", "💬 sibling → 🧭 helper #1\n\nthe reading", "peer", "turn");
+  await chat.notice("work", "sibling", "The scout could not be set up\n\nE: nope", "relay", "turn");
   await Bun.sleep(5);
   expect(kinds()).toEqual([
     "notice: Sibling started.",
@@ -2754,7 +2754,7 @@ test("a post that went out while its bot was replaced is recorded for the life t
   // Replaced while its reply and a notice for it were on their way: the new sibling gets neither.
   open = gated();
   const late = chat.reply("work", "sibling", "the old bot's words");
-  const notice = chat.notice("work", "sibling", "Sibling stopped.", "notice");
+  const notice = chat.notice("work", "sibling", "Sibling stopped.", "notice", "turn");
   await waitFor(() => channel.noticing);
   incarnations.retire(first.id);
   const second = incarnations.ensure("work", "sibling", "bot")!;
@@ -3055,7 +3055,7 @@ test("replies with no place: the bot's one messenger chat, the web chat when it 
 test("Household's notices for a bot whose messenger chat is open go there, not to the web chat, even never written to", async () => {
   const { chat, opened, records } = setup();
   await chat.setHouses([work()]);
-  await chat.notice("work", "sibling", "Sibling started.", "notice");
+  await chat.notice("work", "sibling", "Sibling started.", "notice", "turn");
   void chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
   await waitFor(() => opened[0]!.calls.length === 2);
   expect(opened[0]!.calls).toEqual(["notice 🤖 Sibling: Sibling started.", "notice 🤖 Sibling: <b>Send it?</b> {Send}{Don't send}"]);
@@ -3084,7 +3084,7 @@ test("a bot whose messenger chat could not open (a refused token) and was never 
   const { chat, records, lines } = setup({ refused: new Set([KEY]) });
   await chat.setHouses([work()]);
   expect(chat.problem("work", KEY)).toBe("its token was refused");
-  await chat.notice("work", "sibling", "Sibling started.", "notice");
+  await chat.notice("work", "sibling", "Sibling started.", "notice", "turn");
   expect(records.recordById("work", "c2", "m1")).toMatchObject({ place: webPlace("sibling"), text: "Sibling started.", look: { kind: "notice" } });
   expect(lines.some((line) => line.includes("notice dropped"))).toBe(false);
   await chat.stop();
@@ -3220,7 +3220,7 @@ test("Igor's case: with a DM and a family group, Household's posts that belong t
   // The wife chats with Igor in the group: every line reaches sibling, nobody's in particular.
   chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [groupLine("wife: dinner at 8?", false)] });
   // A lifecycle notice; a bot-to-bot copy (each side's, at each one's home).
-  await chat.notice("work", "sibling", "Sibling started.", "notice");
+  await chat.notice("work", "sibling", "Sibling started.", "notice", "turn");
   await chat.peerMessage("work", "sibling", "chair", "plan the week");
   // A cron's card.
   const signal = new AbortController().signal;
@@ -3242,7 +3242,7 @@ test("Igor's case: with a DM and a family group, Household's posts that belong t
   chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "asked" });
   // A message in the web chat, then a lifecycle notice: still the DM, its home (the web chat was only the last place).
   chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [message({ ref: ref("from-web") }, webPlace("sibling"))] });
-  await chat.notice("work", "sibling", "Sibling stopped.", "notice");
+  await chat.notice("work", "sibling", "Sibling stopped.", "notice", "turn");
   expect(own(dm!)).toEqual([
     "notice 🤖 Sibling: Sibling started.",
     "post 🤖 Sibling: 💬 Sibling → Chair:\n\n> plan the week",
@@ -3261,7 +3261,7 @@ test("the home place: named (web, a group's chat), else the first open private c
   const landed = async (house: House, refused: string[] = []) => {
     const { chat, records } = setup({ refused: new Set(refused) });
     await chat.setHouses([house]);
-    await chat.notice("work", "sibling", "where?", "notice");
+    await chat.notice("work", "sibling", "where?", "notice", "turn");
     const ids = house.channels.map(channelKey);
     const key = [...ids, "web:admin"].find((_, i) => records.recordById("work", `c${i + 1}`, "m1") !== undefined);
     await chat.stop();
@@ -3306,15 +3306,15 @@ test("a helper's home is its origin channel (its own place there, or the one it 
   );
   await chat.setHouses([house]);
   const group = opened[1]!;
-  await chat.notice("work", "sw-1", "Sw-1 started.", "notice");
-  await chat.notice("work", "sw-same", "Sw-same started.", "notice");
+  await chat.notice("work", "sw-1", "Sw-1 started.", "notice", "turn");
+  await chat.notice("work", "sw-same", "Sw-same started.", "notice", "turn");
   expect(group.calls).toEqual(["notice 🤖 Sw-1: Sw-1 started.", "notice 🤖 Sw-same: Sw-same started."]);
   expect([records.recordByRef("work", "post-1")?.place, records.recordByRef("work", "post-2")?.place]).toEqual([petPlaceKey("sw-1", channelKey(FAMILY_GROUP)), GROUP_INBOX]);
   await chat.stop();
   // Its origin channel not open (a refused token): the web chat.
   const closed = setup({ refused: new Set([channelKey(FAMILY_GROUP)]) });
   await closed.chat.setHouses([house]);
-  await closed.chat.notice("work", "sw-1", "Sw-1 still here.", "notice");
+  await closed.chat.notice("work", "sw-1", "Sw-1 still here.", "notice", "turn");
   expect(closed.records.recordById("work", "c3", "m1")).toMatchObject({ place: webPlace("sw-1"), text: "Sw-1 still here." });
   await closed.chat.stop();
 });
