@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { runOutcome } from "../../src/core/cron";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentAdapter, ScreenDialog, SendResult } from "../../src/core/agent";
+import type { AgentAdapter, Exec, ScreenDialog, SendResult } from "../../src/core/agent";
 import type { AgentEvent } from "../../src/core/agent-events";
 import type { MessageRef } from "../../src/core/channel";
 import type { Header } from "../../src/core/header";
@@ -51,6 +52,8 @@ function setup(
     store?: SqliteStore;
     answer?: (signal?: AbortSignal) => Promise<DialogAnswer | undefined> | DialogAnswer | undefined;
     attachments?: Pick<AttachmentFetcher, "fetch">;
+    /** What runs in the pet's VM (the agent's own calls through Household). */
+    exec?: Exec;
   } = {},
 ) {
   const sends = [...(options.sends ?? [])];
@@ -94,7 +97,7 @@ function setup(
     return options.answer?.(signal);
   };
   const clock = fakeClock();
-  const delivery = new Delivery(log, () => async () => ({ ok: true, output: "" }), store, (update) => updates.push(update), ask, timing, clock, undefined, options.memory, options.attachments, options.sanitizeEvent, options.deliveryPolicy);
+  const delivery = new Delivery(log, () => options.exec ?? (async () => ({ ok: true, output: "" })), store, (update) => updates.push(update), ask, timing, clock, undefined, options.memory, options.attachments, options.sanitizeEvent, options.deliveryPolicy);
   const pet = { house: "work", pet: "sibling", agent, model: "m", key: "k", keyUse: { kind: "test", env: {}, wire: [] } };
   delivery.setPets([pet]);
   const post = (event: AgentEvent) => delivery.onPayload("work", "sibling", event);
@@ -1984,6 +1987,36 @@ test("a screen-only dialog that cannot be read stays in the terminal, and the pe
     expect(s.asked).toEqual([]);
     expect(s.has("could not be read; it stays in the terminal")).toBe(1);
   } finally { s.delivery.stop(); }
+});
+
+test("Claude Code's auto-mode billing notice becomes the owner's card: Continue presses Enter, Cancel presses Esc", async () => {
+  const screen = (name: string) => readFileSync(join(import.meta.dir, "../agent-adapters/screens", `${name}.txt`), "utf8");
+  const notice = screen("classifier-billing-2.1.354");
+  for (const [label, key] of [["Continue", "Enter"], ["Cancel", "Escape"]] as const) {
+    let shown = notice;
+    const pressed: string[][] = [];
+    const exec: Exec = async (argv) => {
+      if (argv[1] === "display-message") return { ok: true, output: "0" };
+      if (argv[1] === "capture-pane") return { ok: true, output: shown };
+      pressed.push(argv);
+      shown = screen("idle"); // answered, it is gone
+      return { ok: true, output: "" };
+    };
+    const s = setup({ nativeClaude: true, exec, visible: () => claudeCodeTmux.dialogVisible(exec), answer: () => ({ kind: "answers", answers: [{ chosen: [label] }] }) });
+    (s.pet.agent as { screenDialog?: AgentAdapter["screenDialog"] }).screenDialog = claudeCodeTmux.screenDialog;
+    try {
+      // No hook brings it but this notification, some seconds into the wait.
+      await s.delivery.onPayload("work", "sibling", { hook_event_name: "Notification", notification_type: "agent_needs_input", message: "Auto mode has a classifier billing notice to acknowledge" });
+      await waitFor(() => pressed.length === 1);
+      expect(s.asked).toHaveLength(1);
+      const asked = s.asked[0] as Extract<DialogQuestion, { kind: "questions" }>;
+      expect(asked.questions[0]!.text).toContain("may be billed to the account of the bot's key");
+      expect(asked.questions[0]!.options.map(option => option.label)).toEqual(["Continue", "Cancel"]);
+      expect(pressed).toEqual([["tmux", "send-keys", "-t", "=main:0.0", key]]);
+      await waitFor(() => s.updates.some(update => update.kind === "dialog" && update.dialog === undefined));
+      expect(s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown" && !update.screen)).toEqual([]);
+    } finally { s.delivery.stop(); }
+  }
 });
 
 /** An agent with a screen-only dialog Household can read (`drawn`), and the keys pressed into it. */

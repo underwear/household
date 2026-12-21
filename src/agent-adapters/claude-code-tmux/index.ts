@@ -5,7 +5,7 @@ import { parseSigninMarker, SIGNIN_PREFIX, SIGNIN_SCOPES } from "./signin";
 import { readAnthropicAllowance } from "./allowance";
 import { answerFor, askOf } from "./dialogs";
 import { translateHook } from "./translate";
-import { sameScreenDialog, screenDialogOf, workspaceTrustKeys } from "./screen-dialog";
+import { sameScreenDialog, screenDialogOf, unnumberedKeys } from "./screen-dialog";
 
 /**
  * Placeholder in the shape of a `claude setup-token` OAuth token (a subscription's). Claude Code sends it as
@@ -391,8 +391,8 @@ export const claudeCodeTmux: AgentAdapter = {
       const shown = await screen(exec);
       const now = shown === undefined || inputBox(shown) !== undefined ? undefined : screenDialogOf(plainScreen(shown));
       if (!now || !sameScreenDialog(now, dialog)) return false;
-      const trustKeys = workspaceTrustKeys(plainScreen(shown!), key);
-      if (trustKeys) return (await exec(["tmux", "send-keys", "-t", PANE, ...trustKeys])).ok;
+      const keys = unnumberedKeys(plainScreen(shown!), key);
+      if (keys) return (await exec(["tmux", "send-keys", "-t", PANE, ...keys])).ok;
       if (!/^\d$/.test(key)) return false;
       return (await exec(["tmux", "send-keys", "-t", PANE, "-l", key])).ok;
     },

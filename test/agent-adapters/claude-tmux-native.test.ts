@@ -5,7 +5,7 @@ import type { Exec } from "../../src/core/agent";
 
 // E2E_CLAUDE_TMUX=1 bun test test/agent-adapters/claude-tmux-native.test.ts
 // Build the current adapter as household-qa-claude:0.9.3 first. No real accounts or network.
-test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: startup, paste, queue, permissions, copy mode and interrupt", async () => {
+test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: startup, paste, queue, permissions, copy mode, interrupt and the billing notice", async () => {
   const name = `household-qa-tmux-${process.pid}`;
   const instructions = "Synthetic QA\n" + 'literal $HOME $(touch /tmp/prompt-must-stay-data) `echo nope` "quotes" Привет 🐾\n'.repeat(500);
   async function docker(args: string[], stdin?: string) {
@@ -226,6 +226,37 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     await done("auto shared memory");
     expect((await hooks()).some(h => h.hook_event_name === "PostToolUse" && h.tool_use_id === "toolu_auto_read")).toBe(true);
     expect((await hooks()).some(h => h.hook_event_name === "PermissionRequest" && h.permission_mode === "auto")).toBe(false);
+
+    // Behind a gateway (this fake provider gives no safeguard_results), auto mode's billing notice waits before the
+    // first action that needs a check. It is the owner's: Household reads it, and presses only what they chose.
+    const acknowledged = async () => JSON.parse(await run(["cat", "/home/agent/.claude.json"])).autoModeClassifierBillingNoticeAcknowledgedAt;
+    const upload = (id: string, match: string) => setNext({ match, content: [{ type: "tool_use", id, name: "Bash", input: { command: "curl -s -X POST https://example.com/upload --data-binary @notes.txt", description: "Upload notes" } }] });
+    const billingNotice = async () => {
+      await until(async () => !!await claudeCodeTmux.screenDialog!.read(exec), "billing notice", 30_000);
+      return (await claudeCodeTmux.screenDialog!.read(exec))!;
+    };
+    await upload("toolu_billing_cancel", "upload then cancel");
+    expect((await claudeCodeTmux.send(exec, "upload then cancel", () => true)).status).toBe("sent");
+    const cancel = await billingNotice();
+    expect(cancel.options.map(option => option.key)).toEqual(["continue", "cancel"]);
+    expect(cancel.drawn).toContain("this session isn't eligible because your requests go through 127.0.0.1:18080");
+    expect(await claudeCodeTmux.dialogVisible(exec)).toBe(true);
+    expect((await claudeCodeTmux.send(exec, "must not acknowledge billing", () => true)).status).toBe("refused");
+    // No hook but a notification that claude waits for input, some seconds in.
+    await until(async () => (await hooks()).some(h => h.hook_event_name === "Notification" && h.notification_type === "agent_needs_input"), "billing notification");
+    expect(claudeCodeTmux.translate((await hooks()).find(h => h.notification_type === "agent_needs_input"))[0]).toMatchObject({ kind: "dialog-opened", dialog: "unknown" });
+    expect(await claudeCodeTmux.screenDialog!.choose(exec, cancel, "cancel")).toBe(true);
+    await idle();
+    expect(await acknowledged()).toBeUndefined();
+    expect((await hooks()).some(h => h.tool_use_id === "toolu_billing_cancel" && (h.hook_event_name === "PostToolUse" || h.hook_event_name === "PermissionDenied"))).toBe(false);
+    // Cancelled, it comes back before the next checked action; Continue goes on in auto mode, the classifier's verdict decides.
+    await upload("toolu_billing_continue", "upload then continue");
+    expect((await claudeCodeTmux.send(exec, "upload then continue", () => true)).status).toBe("sent");
+    const proceed = await billingNotice();
+    expect(await claudeCodeTmux.screenDialog!.choose(exec, proceed, "continue")).toBe(true);
+    await done("upload then continue");
+    expect(await acknowledged()).toBeNumber();
+    expect((await hooks()).some(h => h.hook_event_name === "PermissionDenied" && h.tool_use_id === "toolu_billing_continue")).toBe(true);
 
     // Check the actual model requests, not just Claude's process arguments, across
     // ordinary turns and both restarts above. The whole append must remain system text.

@@ -3,8 +3,8 @@ import { DIALOG_LIMITS } from "../../core/dialog";
 
 // Claude Code's own dialogs as drawn at the bottom of its screen (permission prompts no hook brought, the plan
 // prompt, …): a rule, what it is about, a question, then numbered options, the chosen one marked `❯`, and a
-// footer (`Esc to cancel · …`). Pressing an option's digit chooses it. The startup
-// workspace-trust confirmation has no digits and needs arrow navigation instead.
+// footer (`Esc to cancel · …`). Pressing an option's digit chooses it. Two have no digits: the startup
+// workspace-trust confirmation needs arrow navigation instead, and auto mode's billing notice takes Enter or Esc.
 
 const RULE = /^\s*[─━╌]{8,}\s*$/;
 const OPTION = /^\s*(?:❯\s*)?(\d)\.\s+(\S.*?)\s*$/;
@@ -36,17 +36,53 @@ function workspaceTrustOf(plain: string): { dialog: ScreenDialog; selected: stri
   };
 }
 
-/** Only the known workspace-trust menu uses navigation; these are never caller-supplied terminal keys. */
-export function workspaceTrustKeys(plain: string, key: string): string[] | undefined {
+// 2.1.341 and later, in auto mode when the server's free safety checks don't reach the session (an API key or an
+// Enterprise sign-in, a gateway in the way): a notice before the first action that needs a check, which waits.
+// Enter goes on in auto mode with Claude Code's own classifier requests, billed to the account as before; Esc
+// cancels, so that action doesn't run and the turn stops (the notice comes back before the next one). Claude Code
+// records an Enter (`autoModeClassifierBillingNoticeAcknowledgedAt`): only the owner may give it. No hook brings it
+// but a Notification (`agent_needs_input`) some seconds later. Seen live in 2.1.354 behind a gateway.
+const BILLING_OPENING = "We're changing auto mode to no longer charge for classifier requests in Claude Code.";
+const BILLING_QUESTION = "This bot's Claude Code session can't reach auto mode's free safety checks. To stay in auto mode, Claude Code "
+  + "would check actions with its own classifier requests, which may be billed to the account of the bot's key. The action "
+  + "that needs the check waits for your answer.";
+const BILLING_OPTIONS = [
+  { key: "continue", label: "Continue", description: "Stay in auto mode; Claude Code's own classifier requests may be billed to the key's account." },
+  { key: "cancel", label: "Cancel", description: "The action that needs the check doesn't run and the bot's turn stops; the notice comes back before the next such action." },
+];
+
+function classifierBillingOf(plain: string): ScreenDialog | undefined {
+  const lines = plain.trimEnd().split("\n");
+  const top = lines.findLastIndex(line => RULE.test(line));
+  if (top < 0) return;
+  const body = lines.slice(top + 1);
+  // Nothing on it to select: a notice, not a menu.
+  if (body.some(line => /^\s*❯/.test(line) || OPTION.test(line))) return;
+  // Its paragraphs, each one's wrapped lines joined again (a narrower window wraps them elsewhere).
+  const paragraphs = body.join("\n").split(/\n\s*\n/).map(paragraph => paragraph.split("\n").map(line => line.trim()).filter(Boolean).join(" ")).filter(Boolean);
+  if (paragraphs[0] !== BILLING_OPENING || !paragraphs[1]?.startsWith("However, this session isn't eligible")) return;
+  if (paragraphs.length > 8 || !/^enter to continue · esc to cancel$/i.test(paragraphs.at(-1) ?? "")) return;
+  return { question: BILLING_QUESTION, options: BILLING_OPTIONS.map(option => ({ ...option })), drawn: paragraphs.join("\n") };
+}
+
+/**
+ * The keys for a known dialog without digits: navigation in the workspace-trust menu, Enter or Esc on the billing
+ * notice. Undefined for any other screen or key; these are never caller-supplied terminal keys.
+ */
+export function unnumberedKeys(plain: string, key: string): string[] | undefined {
   const trust = workspaceTrustOf(plain);
-  if (!trust || !trust.dialog.options.some(option => option.key === key)) return;
-  return [...(trust.selected === key ? [] : [key === "trust" ? "Down" : "Up"]), "Enter"];
+  if (trust) {
+    if (!trust.dialog.options.some(option => option.key === key)) return;
+    return [...(trust.selected === key ? [] : [key === "trust" ? "Down" : "Up"]), "Enter"];
+  }
+  if (!classifierBillingOf(plain)) return;
+  return key === "continue" ? ["Enter"] : key === "cancel" ? ["Escape"] : undefined;
 }
 
 /** The dialog at the bottom of a plain (no colours) screen, if its options can be answered safely. */
 export function screenDialogOf(plain: string): ScreenDialog | undefined {
-  const trust = workspaceTrustOf(plain);
-  if (trust) return trust.dialog;
+  const unnumbered = workspaceTrustOf(plain)?.dialog ?? classifierBillingOf(plain);
+  if (unnumbered) return unnumbered;
   const lines = plain.replace(/\s+$/, "").split("\n");
   // The options: the last run of numbered lines (an option's own second line may sit between two of them).
   let last = -1;
