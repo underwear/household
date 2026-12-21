@@ -30,7 +30,7 @@ A channel's tokens (a Telegram or Slack bot's, an endpoint's) are write-only onc
 
 ## The web chat
 
-Every workspace has one more channel that you don't add: the [web chat](../chat/), in the web admin and the `house` command. Every bot is in it, always, and only you write there. It is where a bot's posts go when the channel they were meant for can't be reached, and the safe place to type a `/secret`.
+Every workspace has one more channel that you don't add: the [web chat](../chat/), in the web admin and the `house` command. Every bot is in it, always, and only you write there. It is where Household's notices and cards go when the channel they were meant for is down, and the safe place to type a `/secret`.
 
 ## Telegram
 
