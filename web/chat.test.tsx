@@ -4,7 +4,7 @@ import { ApiError, type BotView, type ChatEntryView, type ChatPageView } from ".
 import { chatListOrder, ChatList, agentState, type ChatAgent } from "./components/chat-list";
 import { ChatMessage, LocalMessage } from "./components/chat-message";
 import { ChatPoller, mergeEntries, type PollClock } from "./components/chat-poll";
-import { ChatSession, isSecretDraft, type ChatSessionApi } from "./components/chat-session";
+import { ChatSession, isSecretDraft, sentOutcome, type ChatSessionApi } from "./components/chat-session";
 import { ChatThread, Composer, composerField, draftKey, keepDraft, keptDraft, sendsOnKey, botNotice } from "./components/chat-thread";
 import { MarkdownRenderer } from "./markdown-renderer";
 
@@ -312,4 +312,25 @@ test("a conversation: its messages a polite live log, the composer for a bot, re
   expect(ended).not.toContain("<textarea");
   expect(renderToStaticMarkup(<ChatThread house="work" agent={agent} pet={{ ...owlBot, enabled: false }} emoji="🦉" emojiOf={() => "🦉"} renderer={renderer()} notify={() => {}} />))
     .toContain("Owl is disabled: what you write waits until you enable it.");
+});
+
+test("a write's outcome, as the daemon names it or flags it: a dropped one gives the words back and says so", async () => {
+  expect(sentOutcome({ id: "m2" })).toBe("delivered");
+  expect(sentOutcome({ outcome: "delivered", id: "m2" })).toBe("delivered");
+  expect(sentOutcome({ withheld: true })).toBe("withheld");
+  expect(sentOutcome({ outcome: "withheld" })).toBe("withheld");
+  expect(sentOutcome({ rejected: true })).toBe("rejected");
+  expect(sentOutcome({ outcome: "rejected" })).toBe("rejected");
+  expect(sentOutcome({ outcome: "dropped" })).toBe("dropped");
+  const notes: string[] = [];
+  const session = new ChatSession("work", "owl", fakeApi({ chatSend: async () => ({ outcome: "dropped" }) }), fakeClock(), (text) => notes.push(text));
+  await session.open();
+  expect(await session.send("hello?")).toEqual({ restore: "hello?" });
+  expect(session.state.local).toEqual([]);
+  expect(notes).toEqual(["Not passed on to the bot: nothing was sent."]);
+  // A /secret the daemon dropped is not given back.
+  const secret = new ChatSession("work", "owl", fakeApi({ chatSend: async () => ({ outcome: "dropped" }) }), fakeClock(), () => {});
+  await secret.open();
+  expect(await secret.send("/secret abcdefgh12345678")).toEqual({});
+  expect(secret.state.local).toEqual([]);
 });

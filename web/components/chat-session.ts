@@ -54,6 +54,17 @@ function conflictEntry(error: unknown): ChatEntryView | undefined {
   return entry && typeof entry === "object" && typeof (entry as ChatEntryView).id === "string" ? (entry as ChatEntryView) : undefined;
 }
 
+/**
+ * What became of a write, by what the daemon answered: its `outcome` when it names one (delivered, withheld, rejected,
+ * dropped), else the flag it set; a message id alone is delivered.
+ */
+export function sentOutcome(sent: ChatSent): "delivered" | "withheld" | "rejected" | "dropped" {
+  if (sent.outcome === "withheld" || sent.withheld) return "withheld";
+  if (sent.outcome === "rejected" || sent.rejected) return "rejected";
+  if (sent.outcome === "dropped" || sent.dropped) return "dropped";
+  return "delivered";
+}
+
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
@@ -178,10 +189,11 @@ export class ChatSession {
     const swap = (next: LocalBubble) => this.set({ local: this.state.local.map((each) => (each.key === key ? next : each)) });
     try {
       const sent = await this.api.chatSend(this.house, this.pet, text, this.state.incarnation);
-      if (sent.withheld) swap({ key, kind: "withheld", ...(after ? { after } : {}) });
-      else if (sent.rejected) {
+      const outcome = sentOutcome(sent);
+      if (outcome === "withheld") swap({ key, kind: "withheld", ...(after ? { after } : {}) });
+      else if (outcome === "rejected" || outcome === "dropped") {
         drop();
-        this.notify("Not sent: it carries a tag only Household may use.", true);
+        this.notify(outcome === "rejected" ? "Not sent: it carries a tag only Household may use." : (sent.error ?? "Not passed on to the bot: nothing was sent."), true);
         return restore;
       } else if (sent.id && !secret) swap({ key, kind: "pending", text, id: sent.id, ...(after ? { after } : {}) });
       else drop();

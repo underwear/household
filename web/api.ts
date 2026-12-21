@@ -168,8 +168,11 @@ const housePath = (name: string) => `/api/houses/${encodeURIComponent(name)}`;
 const under = (house: string, what: string, id: string) => `${housePath(house)}/${what}/${encodeURIComponent(id)}`;
 const chatPath = (house: string, pet: string) => `${under(house, "pets", pet)}/chat`;
 
-/** What the web chat answers a write: the message's id, or that it was a secret (withheld) or refused (a service tag). */
-export interface ChatSent { id?: string; withheld?: true; rejected?: true }
+/**
+ * What the web chat answers a write: the message's id, or that it was a secret (withheld), refused (a service tag) or
+ * dropped (not passed on); `outcome` names which, where the daemon says so, with its words in `error`.
+ */
+export interface ChatSent { id?: string; outcome?: "delivered" | "withheld" | "rejected" | "dropped"; withheld?: true; rejected?: true; dropped?: true; error?: string }
 /** A press: on one of a message's buttons (with the token of what it showed), or Stop on the bot's status line. */
 export type ChatPress = { message: string; index: number; state: string } | { status: string };
 
