@@ -18,13 +18,18 @@ export interface SlackPayload {
 export const timestamp = (value: unknown): value is string => typeof value === "string" && /^\d+\.\d+$/.test(value);
 export const senderRef = (team: string, user: string) => `slack.user.${team}.${user}` as SenderRef;
 export const messageRef = (prefix: string, ts: string) => `${prefix}.${ts}` as MessageRef;
-/** Undo Slack's automatic bare-domain links without trusting an arbitrary link label. */
+/**
+ * Undo Slack's automatic bare-domain links without trusting an arbitrary link label. Household's commands as Slack
+ * users type them (`!stop`, `!secret`) become Household's (`/stop`, `/secret`). Any text that starts with `!secret`
+ * does, written well or not (`!secretqa`, `!Secret:x`): Household's check for a /secret it cannot read then sees it,
+ * and withholds it, as it does a `/secret` typed anywhere else.
+ */
 function inboundText(text: string): string {
   return text.replace(/<(https?:\/\/[^<>|\s]+)(?:\|([^<>]+))?>/g, (_match, target: string, label?: string) => {
     // Typing example.com arrives as <http://example.com|example.com>. House commands need the typed domain.
     if (label && target.replace(/^https?:\/\//, "").replace(/\/$/, "") === label) return label;
     return label && label !== target ? `${label} (${target})` : target;
-  }).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/^\s*!(secret|stop)(?=\s|$)/i, "/$1");
+  }).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/^\s*!(secret)/i, "/$1").replace(/^\s*!(stop)(?=\s|$)/i, "/$1");
 }
 export function parseInbound(body: SlackPayload, prefix: string, team: string, placeOf: (ts: string) => string | undefined): InboundMessage | undefined {
   const event = body.event;

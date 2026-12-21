@@ -3737,3 +3737,20 @@ test("something that looks like /secret but is not the command is held back in e
 });
 /** A text from the owner in sibling's own place of the DM. */
 const text_ = (value: string, id: string) => text(value, { place: SIBLING, ref: ref(id) });
+
+test("a path is not /secret, and a guest's text is no owner's command: both are routed as any message, never withheld", async () => {
+  const { chat, opened, calls, records } = setup();
+  await chat.setHouses([work()]);
+  const dm = opened[0]!;
+  const removed: string[] = [];
+  Object.assign(dm, { removeMessage: async (ref: string) => { removed.push(ref); } });
+  chat.setSecretRequests(new SecretRequests({ house: () => work(), secrets: () => [], save: async () => {}, notice: async () => {}, notify: () => {}, log: () => {} }));
+  for (const path of ["/secrets/config.ts is wrong", "/secret/key.pem", "/Secrets/a/b"]) expect(await chat.hostWrite("work", "sibling", path)).toMatchObject({ outcome: "delivered" });
+  await dm.say(text("/secretqa looks like the command", { place: SIBLING, ref: ref("g1"), from: GUEST }));
+  await waitFor(() => calls.filter((call) => call.startsWith("send ")).length === 4);
+  expect(removed).toEqual([]);
+  expect(calls.filter((call) => call.startsWith("send ")).map((call) => call.split("\n").at(-1))).toEqual(["/secrets/config.ts is wrong", "/secret/key.pem", "/Secrets/a/b", "/secretqa looks like the command"]);
+  expect(records.recordByRef("work", "g1")).toMatchObject({ text: "/secretqa looks like the command" });
+  expect(dm.calls.some((call) => call.includes("That looked like /secret"))).toBe(false);
+  await chat.stop();
+});
