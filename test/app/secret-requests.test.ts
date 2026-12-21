@@ -348,3 +348,14 @@ test("invalid custom headers and empty updates are rejected; capability secrets 
   expect(s.changed).toHaveLength(0);
   await s.requests.stop();
 });
+
+test("a /secret whose name can't be one says what a name may be, never repeating it", async () => {
+  const s = setup();
+  expect(await s.requests.handle(s.input("/secret qa14_web value-do-not-print api.example.com"))).toBe(true);
+  expect(s.notices.at(-1)).toContain("a name starts with a letter and has only lowercase letters, digits and dashes, up to 31 characters (like `github-token`)");
+  expect(s.notices.at(-1)).toContain("Usage: `/secret <name> <value> <domain>");
+  expect(s.notices.at(-1)).not.toContain("qa14_web");
+  expect(JSON.stringify(s.notices)).not.toContain("value-do-not-print");
+  expect(s.saved).toHaveLength(0);
+  await s.requests.stop();
+});

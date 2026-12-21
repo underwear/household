@@ -55,6 +55,8 @@ const TOKEN = /(?:^|[^\p{L}\p{N}_])(?:ghp_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9
 const WAIT_MS = 10 * 60_000;
 const HOUR = 60 * 60_000;
 const MAX_REQUESTS = 10;
+/** What is wrong with a `/secret`'s name (never repeated: given in the wrong place, it could be the value). */
+const BAD_NAME = "That name can't be a secret's: a name starts with a letter and has only lowercase letters, digits and dashes, up to 31 characters (like `github-token`).";
 const USAGE = "Usage: `/secret <name> <value> <domain>[,<domain>…]`: the value in one word or in quotes, the exact domains it is for.";
 /** Each opening quote and the marks that close it: straight quotes, and the curly or angle ones phones and keyboards put in their place. */
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "“": "”“", "„": "“”", "‘": "’", "«": "»" };
@@ -286,7 +288,7 @@ export class SecretRequests {
       await input.notice("A secret request is open: answer it with `/secret <value>`, or cancel it first.").catch(() => {}); return true;
     }
     const name = request?.name ?? fields[1]!;
-    if (!validName(name)) { await input.notice(USAGE).catch(() => {}); return true; }
+    if (!validName(name)) { await input.notice(`${BAD_NAME} Nothing saved. ${USAGE}`).catch(() => {}); return true; }
     const env = request?.env ?? `SECRET_${name.toUpperCase().replaceAll("-", "_")}`;
     let value = supplied!;
     const parsed = (request?.hosts ?? fields[3]!.split(",")).map(secretHost);
