@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { normalizeCliArgs, normalizeCommand } from "./terminology";
+import { normalizeCliArgs, normalizeCommand, operand } from "./terminology";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
@@ -397,7 +397,8 @@ async function main(argv: string[]): Promise<void> {
   } catch (error) {
     throw optionError(error, OPTIONS);
   }
-  const { positionals, values, tokens } = parsed;
+  const { values, tokens } = parsed;
+  const positionals = parsed.positionals.map(operand);
   // `house`, `house help [<command>]`, `house <command> help` and `house [<command>] --help`: the usage asked for, on
   // stdout; the usage of a command that is none is the unknown command's answer. `help` asks only right after `house`,
   // or as the one word after a command, with nothing else given; past `--`, and among a command's operands, it is a
@@ -621,7 +622,7 @@ function unknownCommand(command: string): void {
 function helpFor(argv: string[]): string {
   let command: string | undefined;
   try {
-    command = parseArgs({ args: normalizeCliArgs(argv), allowPositionals: true, strict: false, options: OPTIONS }).positionals[0];
+    command = parseArgs({ args: normalizeCliArgs(argv), allowPositionals: true, strict: false, options: OPTIONS }).positionals.map(operand)[0];
   } catch {
     command = undefined;
   }
