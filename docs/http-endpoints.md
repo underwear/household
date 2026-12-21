@@ -6,7 +6,7 @@ Some callers cannot hold a chat: a Siri shortcut on a HomePod, a home automation
 
 - **Use an endpoint** when something without a messenger should talk to a bot and wait for its answer: a voice shortcut, a button on a dashboard, a cron job on another machine.
 - **Use an [inbox](../inboxes/)** when a source should only bring the bot events (a feed, an alert, mail) and nobody waits for an answer.
-- **Use a messenger channel** for anything a person reads and answers: the bot's questions and approval cards cannot be pressed over HTTP, so they go to the bot's [home place](../bots/#home-place): your private chat with it, else the [web chat](../chat/).
+- **Use a messenger channel** for anything a person reads and answers: the bot's questions and approval cards cannot be pressed over HTTP, so they go to the bot's [home place](../bots/#home-place): the home you chose for it, by default your private chat with it, else the [web chat](../chat/).
 
 ## How it works
 

@@ -179,7 +179,7 @@
 <ul>
 <li><strong>Use an endpoint</strong> when something without a messenger should talk to a bot and wait for its answer: a voice shortcut, a button on a dashboard, a cron job on another machine.</li>
 <li><strong>Use an <a href="../inboxes/">inbox</a></strong> when a source should only bring the bot events (a feed, an alert, mail) and nobody waits for an answer.</li>
-<li><strong>Use a messenger channel</strong> for anything a person reads and answers: the bot's questions and approval cards cannot be pressed over HTTP, so they go to the bot's <a href="../bots/#home-place">home place</a>: your private chat with it, else the <a href="../chat/">web chat</a>.</li>
+<li><strong>Use a messenger channel</strong> for anything a person reads and answers: the bot's questions and approval cards cannot be pressed over HTTP, so they go to the bot's <a href="../bots/#home-place">home place</a>: the home you chose for it, by default your private chat with it, else the <a href="../chat/">web chat</a>.</li>
 </ul>
 <h2 id="how-it-works">How it works</h2>
 <p>An endpoint answers for one bot, at a path and port of this computer you choose. The bot sees the endpoint's name with every request, so name it after what calls it, and tell the bot what that is.</p>
