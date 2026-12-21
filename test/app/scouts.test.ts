@@ -905,3 +905,18 @@ test('what a scout run posts in its thread says what it is: its pet\'s routine m
   ['relay','The scout could not be set up, so it did not start its task.'],
  ]);
 });
+test("an owner's scout opens beside the first enabled bot in a configured channel, else the first enabled bot (its thread then in the web chat)",async()=>{
+ const asked:string[]=[];
+ const {scouts,config}=fixture(true,{place:(_h,pet)=>{asked.push(pet);throw new Error("stop here");}});
+ const house=config.houses[0]!;
+ house.channels=[{kind:'telegram',pets:['other'],token:'x'} as any];
+ await expect(scouts.ownerSpawn('work','helper',{task:'x'})).rejects.toThrow('stop here');
+ house.channels=[];
+ await expect(scouts.ownerSpawn('work','helper',{task:'x'})).rejects.toThrow('stop here');
+ house.pets=[{name:'parent',enabled:false},{name:'other'}];
+ await expect(scouts.ownerSpawn('work','helper',{task:'x'})).rejects.toThrow('stop here');
+ expect(asked).toEqual(['other','parent','other']);
+ house.pets=[{name:'parent',enabled:false}];
+ await expect(scouts.ownerSpawn('work','helper',{task:'x'})).rejects.toThrow("this workspace has no enabled bot");
+ await scouts.stop();
+});

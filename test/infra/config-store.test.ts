@@ -211,6 +211,15 @@ test("a pet's emoji: one emoji is written and read; anything else is a config er
   expect(await pets()).toEqual([{ name: "sibling" }]);
 });
 
+test("a bot's home: web or a channel's chat, a bare YAML number read as the chat it is; empty refused", async () => {
+  const yaml = (home: string) => `houses:\n  work:\n    network:\n      allow: []\n    pets:\n      sibling:\n        home: ${home}\n`;
+  expect((await store(yaml("web")).config.load()).houses[0]!.pets[0]!.home).toBe("web");
+  expect((await store(yaml("-5560911573")).config.load()).houses[0]!.pets[0]!.home).toBe("-5560911573");
+  expect((await store(yaml('" 100200300 "')).config.load()).houses[0]!.pets[0]!.home).toBe("100200300");
+  await expect(store(yaml('""')).config.load()).rejects.toThrow("home is empty: leave it out for the default");
+  expect((await store(yaml("web").replace("        home: web\n", "        title: Sibling\n")).config.load()).houses[0]!.pets[0]!.home).toBeUndefined();
+});
+
 test("a pet's emoji read from YAML: fully qualified; unquoted # (null) says to quote it", async () => {
   const yaml = (emoji: string) => `houses:\n  work:\n    network:\n      allow: []\n    pets:\n      sibling:\n        emoji: ${emoji}\n`;
   expect((await store(yaml("❤")).config.load()).houses[0]!.pets[0]!.emoji).toBe("❤\u{FE0F}");
