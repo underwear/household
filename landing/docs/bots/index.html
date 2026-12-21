@@ -171,7 +171,7 @@
   </header>
 
   <div class="layout">
-    <nav class="side" aria-label="Docs"><h3>Getting started</h3><ul><li><a href="../">Overview</a></li><li><a href="../start/">Quick start</a></li></ul><h3>Bots</h3><ul><li><a href="./" aria-current="page">Bots</a></li><li><a href="../keys/">Provider keys</a></li><li><a href="../instructions/">Instructions, skills and memory</a></li><li><a href="../sideworkers/">Sideworkers</a></li><li><a href="../scouts/">Scouts</a></li></ul><h3>Talking to bots</h3><ul><li><a href="../channels/">Channels</a></li><li><a href="../http-endpoints/">HTTP endpoints</a></li></ul><h3>What bots can reach</h3><ul><li><a href="../connectors/">Connectors</a></li><li><a href="../network/">Network and secrets</a></li><li><a href="../volumes/">Shared folders</a></li><li><a href="../previews/">Previews</a></li><li><a href="../mcp/">MCP servers</a></li></ul><h3>Automation</h3><ul><li><a href="../inboxes/">Inboxes</a></li><li><a href="../schedules/">Scheduled tasks</a></li></ul><h3>Running Household</h3><ul><li><a href="../resources/">Resources</a></li><li><a href="../backup/">Back up and move</a></li><li><a href="../operating/">Updates and troubleshooting</a></li></ul></nav>
+    <nav class="side" aria-label="Docs"><h3>Getting started</h3><ul><li><a href="../">Overview</a></li><li><a href="../start/">Quick start</a></li></ul><h3>Bots</h3><ul><li><a href="./" aria-current="page">Bots</a></li><li><a href="../keys/">Provider keys</a></li><li><a href="../instructions/">Instructions, skills and memory</a></li><li><a href="../sideworkers/">Sideworkers</a></li><li><a href="../scouts/">Scouts</a></li></ul><h3>Talking to bots</h3><ul><li><a href="../chat/">Web chat</a></li><li><a href="../channels/">Channels</a></li><li><a href="../http-endpoints/">HTTP endpoints</a></li></ul><h3>What bots can reach</h3><ul><li><a href="../connectors/">Connectors</a></li><li><a href="../network/">Network and secrets</a></li><li><a href="../volumes/">Shared folders</a></li><li><a href="../previews/">Previews</a></li><li><a href="../mcp/">MCP servers</a></li></ul><h3>Automation</h3><ul><li><a href="../inboxes/">Inboxes</a></li><li><a href="../schedules/">Scheduled tasks</a></li></ul><h3>Running Household</h3><ul><li><a href="../resources/">Resources</a></li><li><a href="../backup/">Back up and move</a></li><li><a href="../operating/">Updates and troubleshooting</a></li></ul></nav>
 
     <article><p class="crumb">Bots</p><h1>Bots</h1>
 <p class="lead">A bot is a long-lived assistant: a coding-agent harness such as Claude Code or Codex, running in its own microVM on your machine and answering you in your messenger. Unlike a chat window, it stays, and remembers that Anna is allergic to nuts.</p>
@@ -218,6 +218,14 @@
 <summary>Why let a harness run without asking?</summary>
 <p>A harness that stops for every command is no use from a phone, and its prompts guard your own computer, which a bot does not run on. The VM is the boundary instead: a bot can break only its VM and what you shared with it, and reach only what the workspace allows. What crosses that boundary (a host, a secret, a folder, a scout run) still waits for you.</p>
 </details>
+<h2 id="home-place">Home place</h2>
+<p>Most of what a bot posts belongs to a conversation and stays in it. Some of Household's own posts belong to none: a message from another bot, a restart or a startup problem, a scheduled task, an inbox event, a sideworker whose thread is gone. Those notices and approvals go to the bot's <strong>home place</strong>, one per bot, so you know where to look.</p>
+<ul>
+<li><strong>By default</strong> it is your private chat with the bot (the first of them, in the order of your channels, if it has several), else the <a href="../chat/">web chat</a>. Never a group: a family chat doesn't get your bot's approvals because someone talked there last.</li>
+<li><strong>Choose another</strong> on the bot's <strong>Channels</strong> tab, or with <code>house bot set &lt;workspace&gt; &lt;bot&gt; --home &lt;chat|web|default&gt;</code>: the chat of a two-way channel the bot is in, or <code>web</code>. Write a negative chat id (a Telegram group's) as <code>--home=-100…</code>, or it is read as an option.</li>
+<li><strong>A group as home</strong> shows those notices and cards to everyone there; only owners can press them.</li>
+<li><strong>If it can't be reached</strong> (its channel is down or removed, or the bot left it), they go to the web chat, and the bot's page warns about a home that names nothing any more.</li>
+</ul>
 <h2 id="set-it-up">Set it up</h2>
 <p>Add a bot under <strong>Workspace → Bots</strong> with a <a href="../keys/">key</a> and usually a <a href="../channels/">channel</a>. Mind three fields:</p>
 <ul>
@@ -245,7 +253,7 @@
 <p>Nothing of a bot goes before its VM is gone. A deletion that fails, or that a restart cuts off, is finished later, and a bot added back under that name waits for it, then starts on a new VM with a new, empty home; removing it again meanwhile is refused until the first deletion is done. A removal that waits for your confirmation while a bot of that name is back in <code>household.yaml</code> can't be confirmed: it would take that bot's files. Remove the bot again instead, choosing what happens to its files. When Household cannot tell that a VM is the one you asked to delete, it keeps it. Keeping a home needs it on the same disk as the archive: Household moves a home in one step and never copies one halfway, so a home elsewhere can only be deleted.</p>
 </article>
 
-    <nav class="toc" aria-label="On this page"><h3>On this page</h3><ul><li><a href="#bots-sideworkers-scouts">Bots, sideworkers, scouts</a></li><li><a href="#how-it-works">How it works</a></li><li><a href="#what-you-decide">What you decide</a></li><li><a href="#set-it-up">Set it up</a></li></ul></nav>
+    <nav class="toc" aria-label="On this page"><h3>On this page</h3><ul><li><a href="#bots-sideworkers-scouts">Bots, sideworkers, scouts</a></li><li><a href="#how-it-works">How it works</a></li><li><a href="#what-you-decide">What you decide</a></li><li><a href="#home-place">Home place</a></li><li><a href="#set-it-up">Set it up</a></li></ul></nav>
   </div>
   <script>
     // highlight the section being read in "On this page": the last heading above the top fifth of the screen

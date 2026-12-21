@@ -107,6 +107,7 @@ Install the `household` skill too, for running Household afterwards:
 - [Instructions, skills and memory](https://agents-household.dev/docs/instructions/): a bot's AGENTS.md, its own and shared skills, and its memory
 - [Sideworkers](https://agents-household.dev/docs/sideworkers/): extra assistants a bot starts for one job, in VMs of their own
 - [Scouts](https://agents-household.dev/docs/scouts/): specialists a bot calls for one task in their own VM; every run waits for the owner's approval, unless the owner made the scout routine for that bot
+- [Web chat](https://agents-household.dev/docs/chat/): talk to any bot from the web admin or the house CLI with no messenger, and give it secrets with /secret
 - [Channels](https://agents-household.dev/docs/channels/): connecting messengers, owners, the default bot, a section per messenger
 - [Connectors](https://agents-household.dev/docs/connectors/): letting bots use your accounts, with access per account and per bot; a section per connector
 - [Network and secrets](https://agents-household.dev/docs/network/): the allowlist, temporary access, secrets as placeholders substituted at egress

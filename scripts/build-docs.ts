@@ -20,6 +20,7 @@ const groups: { title: string; pages: { slug: string; source: string; title: str
     { slug: "scouts", source: "docs/scouts.md", title: "Scouts", heading: "Scouts", description: "Specialists your bots call for one task, each in its own VM with only the access you give it. Every run waits for your approval." },
   ] },
   { title: "Talking to bots", pages: [
+    { slug: "chat", source: "docs/chat.md", title: "Web chat", heading: "Web chat", description: "Talk to any bot from the web admin or the CLI, no messenger needed, and give it secrets safely." },
     { slug: "channels", source: "docs/channels.md", title: "Channels", heading: "Channels", description: "Connect a messenger to a workspace, choose who may talk to its bots, and put bots in it." },
     { slug: "http-endpoints", source: "docs/http-endpoints.md", title: "HTTP endpoints", heading: "HTTP endpoints", description: "Let a voice shortcut, a script or a home automation send a bot text and get its answer back, with a token, as an owner or a guest." },
   ] },
