@@ -4,7 +4,7 @@ import type { Choices, PostRef, SenderRef } from "../core/channel";
 import type { ChatAuthor, ChatBody, ChatEntryView } from "../core/chat-view";
 import type { Trust } from "../core/header";
 import type { ChatRecord } from "../core/message";
-import { richNodes } from "../core/rich-text";
+import { plainNodes, richNodes } from "../core/rich-text";
 import type { LiveCard } from "./chat";
 
 /** How long an entry's text may be and still be rendered (Markdown in the browser, Household's HTML here); past it, plain. */
@@ -95,6 +95,8 @@ function bodyOf(record: ChatRecord, ctx: ChatViewContext): ChatBody {
   if (text.length > RENDER_CAP) return own ? { markup: "nodes", nodes: [{ t: "p", c: [{ t: "text", v: TOO_LONG }] }] } : { markup: "plain", text };
   if (record.sender.kind === "pet" && ctx.builtin && record.outgoing) return { markup: "markdown", text };
   if (record.sender.kind === "household" && record.look?.format === "html") return { markup: "nodes", nodes: richNodes(text) };
+  // Household's own plain notices and cards: a `code` span is drawn as code, never its backticks.
+  if (own && record.look?.kind !== undefined) return { markup: "nodes", nodes: plainNodes(text) };
   return { markup: "plain", text };
 }
 

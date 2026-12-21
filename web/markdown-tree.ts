@@ -59,7 +59,8 @@ export function markdownTree(markdown: string, budget = MARKDOWN_BUDGET): ChatNo
         const lang = codeLanguage(node.lang);
         return made([{ t: "pre", v: node.value, ...(lang ? { lang } : {}) }]);
       }
-      case "table": return made([{ t: "table", c: each(node.children) }]);
+      // A GFM table's first row is its header.
+      case "table": return made([{ t: "table", c: each(node.children).map((row, at) => (at === 0 && row.t === "row" ? { ...row, head: true as const } : row)) }]);
       case "tableRow": return made([{ t: "row", c: each(node.children) }]);
       case "tableCell": cells++; return made([{ t: "cell", c: inline(node.children) }]);
       case "text": return made([{ t: "text", v: node.value }]);

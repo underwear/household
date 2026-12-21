@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { decodeEntities, richNodes, richText } from "../../src/core/rich-text";
+import { decodeEntities, plainNodes, richNodes, richText } from "../../src/core/rich-text";
 
 test("the allowlisted tags become nodes, their synonyms the same ones", () => {
   expect(richNodes("<b>a</b><strong>b</strong><i>c</i><em>d</em><u>e</u><ins>f</ins><s>g</s><strike>h</strike><del>i</del>")).toEqual([
@@ -88,4 +88,11 @@ test("tags are found in one scan: an unterminated tag with a long name or many q
   // A quoted `>` stays inside its tag; a `<` never does.
   expect(richNodes('<a href="https://e.com/?q=>">x</a>')).toEqual([{ t: "a", url: "https://e.com/?q=>", c: [{ t: "text", v: "x" }] }]);
   expect(richNodes('<a href="x<y">z</a>')).toEqual([{ t: "text", v: '<a href="x<y">z</a>' }]);
+});
+
+test("Household's plain text: a span between backticks is code, the rest as written", () => {
+  expect(plainNodes("Usage: `/secret <name> <value>`: the value.\nNext")).toEqual([{ t: "text", v: "Usage: " }, { t: "code", v: "/secret <name> <value>" }, { t: "text", v: ": the value.\nNext" }]);
+  expect(plainNodes("no code, a lone ` and <b>tags</b>")).toEqual([{ t: "text", v: "no code, a lone ` and <b>tags</b>" }]);
+  expect(plainNodes("`a`")).toEqual([{ t: "code", v: "a" }]);
+  expect(plainNodes("")).toEqual([]);
 });

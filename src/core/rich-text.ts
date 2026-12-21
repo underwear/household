@@ -55,6 +55,22 @@ export function richNodes(html: string): ChatNode[] {
   return merged(root.nodes);
 }
 
+/**
+ * Household's own plain text (a notice not written as HTML) as nodes: as written, a span between backticks (`/secret
+ * <name> …`) a code span, the backticks gone. Nothing else is read as markup.
+ */
+export function plainNodes(text: string): ChatNode[] {
+  const nodes: ChatNode[] = [];
+  let at = 0;
+  for (const match of text.matchAll(/`([^`\n]+)`/g)) {
+    if (match.index > at) nodes.push({ t: "text", v: text.slice(at, match.index) });
+    nodes.push({ t: "code", v: match[1]! });
+    at = match.index + match[0].length;
+  }
+  if (at < text.length) nodes.push({ t: "text", v: text.slice(at) });
+  return nodes;
+}
+
 /** The text of `nodes` (or of Household HTML): leaves joined, blocks on lines of their own, a row's cells by tabs. */
 export function richText(input: ChatNode[] | string): string {
   const nodes = typeof input === "string" ? richNodes(input) : input;
