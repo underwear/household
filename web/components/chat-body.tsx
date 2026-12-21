@@ -11,9 +11,11 @@ export function PlainText({ text }: { text: string }) {
 /**
  * A tree of `ChatNode`s as React elements: only these elements, no markup from the text, links per `linkAllowed`.
  * Drawn again only for another tree (`memo` on the tree's identity), never for a poll that changed nothing.
+ * `framed`: Household's own words (a notice or a card): a quote in them is outside content (a bot's words, a log
+ * line), drawn apart from Household's text, and a code span is a value (a folder, a branch), set apart in monospace.
  */
-export const ChatNodes = memo(function ChatNodes({ nodes }: { nodes: readonly ChatNode[] }) {
-  return <div className="chat-rich">{nodes.map(element)}</div>;
+export const ChatNodes = memo(function ChatNodes({ nodes, framed = false }: { nodes: readonly ChatNode[]; framed?: boolean }) {
+  return <div className="chat-rich">{nodes.map((node, key) => element(node, key, framed))}</div>;
 });
 
 /**
@@ -70,7 +72,7 @@ export function bindMarkdownBody(binding: MarkdownBinding, key: string, recency:
  * than this one), and only for this exact text (an edited message never shows its old tree). The grant comes in a
  * transition, so a page of trees never blocks input; losing it, or the renderer giving up, shows plain text again.
  */
-export function ChatBodyView({ id, body, renderer, recency }: { id: string; body: ChatBody; renderer: MarkdownRenderer; recency: number }) {
+export function ChatBodyView({ id, body, renderer, recency, framed }: { id: string; body: ChatBody; renderer: MarkdownRenderer; recency: number; framed?: boolean }) {
   const text = body.markup === "nodes" ? "" : body.text;
   const key = body.markup === "markdown" ? markdownKey(id, text) : undefined;
   const [state, setState] = useState<MarkdownBodyState>({});
@@ -89,7 +91,7 @@ export function ChatBodyView({ id, body, renderer, recency }: { id: string; body
     return () => { bound.unbind(); entry.current = undefined; registration.current = undefined; };
   }, [key, id, text, renderer]);
   useEffect(() => { entry.current?.reorder(recency); }, [recency]);
-  if (body.markup === "nodes") return <ChatNodes nodes={body.nodes} />;
+  if (body.markup === "nodes") return <ChatNodes nodes={body.nodes} framed={framed} />;
   const current = registration.current;
   const nodes = key !== undefined && current && same(current.binding, { renderer, id, text }) ? shownTree(current, state) : undefined;
   return nodes ? <ChatNodes nodes={nodes} /> : <PlainText text={text} />;
@@ -97,13 +99,15 @@ export function ChatBodyView({ id, body, renderer, recency }: { id: string; body
 
 const HEADINGS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
 
-function element(node: ChatNode, key: number): ReactNode {
-  const children = () => "c" in node ? node.c.map(element) : null;
+function element(node: ChatNode, key: number, framed = false): ReactNode {
+  // Inside a quote it is no longer Household's words: what it holds is drawn as it is anywhere.
+  const children = (inner = framed) => "c" in node ? node.c.map((child, at) => element(child, at, inner)) : null;
   switch (node.t) {
     case "text": return node.v;
+    case "quote": return framed ? <blockquote key={key} className="chat-outside">{children(false)}</blockquote> : <blockquote key={key}>{children()}</blockquote>;
+    case "code": return framed ? <code key={key} className="chat-value">{node.v}</code> : <code key={key}>{node.v}</code>;
     case "p": return <p key={key}>{children()}</p>;
     case "h": { const Heading = HEADINGS[Math.min(Math.max((node.level ?? 3) - 1, 0), 5)]!; return <Heading key={key}>{children()}</Heading>; }
-    case "quote": return <blockquote key={key}>{children()}</blockquote>;
     case "ul": return <ul key={key}>{children()}</ul>;
     case "ol": return <ol key={key} start={Number.isSafeInteger(node.start) ? node.start : undefined}>{children()}</ol>;
     case "li": return <li key={key}>{children()}</li>;
@@ -114,7 +118,6 @@ function element(node: ChatNode, key: number): ReactNode {
     case "i": return <em key={key}>{children()}</em>;
     case "s": return <s key={key}>{children()}</s>;
     case "u": return <u key={key}>{children()}</u>;
-    case "code": return <code key={key}>{node.v}</code>;
     case "pre": return <pre key={key} data-lang={node.lang}><code>{node.v}</code></pre>;
     case "a": return linkAllowed(node.url) ? <a key={key} href={node.url} target="_blank" rel="noopener noreferrer nofollow">{children()}</a> : <span key={key}>{children()}</span>;
     case "br": return <br key={key} />;

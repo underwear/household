@@ -44,6 +44,8 @@ import type { BotListenStatus, BotListenView, DeviceLoginStatus, DeviceLoginView
 export type { BotListenStatus, BotListenView, DeviceLoginStatus, DeviceLoginView };
 import type { AgentModelsView as HarnessModelsView, AgentView as HarnessView, AllowView, ChannelKindView, ChannelView, ClaudeSigninProgressView, ClaudeSigninView, HouseView as WorkspaceView, KeysView, KeyView, MeView, OwnerView, PetView as BotView, PlatformView, SecretView, SigninView, WriteView } from "../src/app/web-views";
 
+import type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView } from "../src/core/chat-view";
+export type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView };
 export type { HarnessModelsView, HarnessView, AllowView, ChannelKindView, ChannelView, ClaudeSigninProgressView, ClaudeSigninView, WorkspaceView, KeysView, KeyView, MeView, OwnerView, BotView, PlatformView, SecretView, SigninView, WriteView };
 
 /**
@@ -87,6 +89,8 @@ export interface BotFields {
   key: string | null;
   /** Its scheduled restarts; null removes them. */
   lifecycle?: BotLifecycle | null;
+  /** Where Household's notices that belong to no conversation go: `web`, a two-way channel's chat, or null for the default. */
+  home?: string | null;
 }
 
 /** What the setup page gathered, as it sends it to be made at once. */
@@ -127,6 +131,13 @@ export class SignedOut extends Error {}
 /** A write the daemon saved in household.yaml but could not apply (its log says why): done, with a warning. */
 export class NotApplied extends Error {}
 
+/** The daemon refused (any status but 401): its words, its status and what else it answered (a 409's current entry, say). */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly data: unknown) {
+    super(message);
+  }
+}
+
 // Counted module state (repo-rules baseline), kept on purpose: one SPA per page, so one sign-out handler per page.
 let onSignedOut = () => {};
 
@@ -149,12 +160,18 @@ export async function call<T>(method: string, path: string, body?: unknown, sign
   const data = response.status === 204 ? undefined : await response.json().catch(() => undefined);
   const error = (data as { error?: string } | undefined)?.error ?? `the daemon answered ${response.status}`;
   if (response.status === 500 && error.startsWith("saved in household.yaml")) throw new NotApplied(error);
-  if (!response.ok) throw new Error(error);
+  if (!response.ok) throw new ApiError(error, response.status, data);
   return data as T;
 }
 
 const housePath = (name: string) => `/api/houses/${encodeURIComponent(name)}`;
 const under = (house: string, what: string, id: string) => `${housePath(house)}/${what}/${encodeURIComponent(id)}`;
+const chatPath = (house: string, pet: string) => `${under(house, "pets", pet)}/chat`;
+
+/** What the web chat answers a write: the message's id, or that it was a secret (withheld) or refused (a service tag). */
+export interface ChatSent { id?: string; withheld?: true; rejected?: true }
+/** A press: on one of a message's buttons (with the token of what it showed), or Stop on the bot's status line. */
+export type ChatPress = { message: string; index: number; state: string } | { status: string };
 
 export const api = {
   sideworkers: (house: string) => call<SideworkerRecord[]>("GET", `${housePath(house)}/sideworkers`),
@@ -190,6 +207,21 @@ export const api = {
   skillFile: (house: string, path: string) => call<SkillFile>("GET", `${housePath(house)}/skills/file?path=${encodeURIComponent(path)}`),
   saveSkillFile: (house: string, path: string, content: string, revision: string | null) => call<SkillFile>("PUT", `${housePath(house)}/skills/file`, { path, content, revision }),
   deleteSkillFile: (house: string, path: string, revision: string) => call<void>("DELETE", `${housePath(house)}/skills/file`, { path, revision }),
+  /** The web chat: the workspace's bots, helpers and ended scout runs; a bot's chat (its incarnation); a page of it. */
+  chatAgents: (house: string) => call<ChatAgentsView>("GET", `${housePath(house)}/chat`),
+  chatChannels: (house: string, pet: string) => call<ChatChannelsView>("GET", chatPath(house, pet)),
+  /** The newest messages, or with `before` the ones before that message. */
+  chatMessages: (house: string, pet: string, read: { before?: string; limit?: number } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (read.before !== undefined) params.set("before", read.before);
+    if (read.limit !== undefined) params.set("limit", String(read.limit));
+    const query = params.toString();
+    return call<ChatPageView>("GET", `${chatPath(house, pet)}/messages${query ? `?${query}` : ""}`, undefined, signal);
+  },
+  /** The owner's words to the bot, for the incarnation the chat was opened on (a 409 when it was made again since). */
+  chatSend: (house: string, pet: string, text: string, incarnation: string | null) => call<ChatSent>("POST", `${chatPath(house, pet)}/messages`, { text, incarnation }),
+  /** A press; a 409 when what was pressed changed (`ApiError.data.entry`: the message as it shows now). */
+  chatPress: (house: string, pet: string, press: ChatPress) => call<{ answer?: string }>("POST", `${chatPath(house, pet)}/press`, press),
   terminal: (house: string, pet: string, signal?: AbortSignal) => call<{ text: string }>("GET", `${under(house, "pets", pet)}/terminal`, undefined, signal),
   /** The Household log: the last lines that fit, or with `after` what came since. */
   logs: (query: { house?: string; pet?: string; kinds?: LogKind[]; problems?: boolean; q?: string; after?: string; limit?: number }, signal?: AbortSignal) => {

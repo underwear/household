@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 /** A workspace's pages, in navigation order; capabilities sit beside scouts (a tab of the Scouts page). */
-export const WORKSPACE_TABS = ["overview", "bots", "channels", "inboxes", "connectors", "skills", "sideworkers", "scouts", "capabilities", "previews", "network", "resources", "secrets", "volumes", "settings"] as const;
+export const WORKSPACE_TABS = ["overview", "chat", "bots", "channels", "inboxes", "connectors", "skills", "sideworkers", "scouts", "capabilities", "previews", "network", "resources", "secrets", "volumes", "settings"] as const;
 export type WorkspaceTab = (typeof WORKSPACE_TABS)[number];
 /** A bot's pages (tabs on its page), in order. */
 export const BOT_TABS = ["overview", "harness", "instructions", "lifecycle", "channels", "inboxes", "tasks", "skills", "environment", "volumes", "memory", "resources"] as const;
@@ -12,7 +12,7 @@ export type ScoutTab = (typeof SCOUT_TABS)[number];
 
 
 /** The screens so far: the workspaces, Household settings (keys, …), a page of one workspace, or a path that stands for another. */
-export type Route = { page: "workspaces" } | { page: "settings" } | { page: "setup" } | { page: "workspace"; name: string; tab: WorkspaceTab } | { page: "bot"; workspace: string; bot: string; tab: BotTab } | { page: "scout"; workspace: string; scout: string; tab: ScoutTab } | { page: "capability"; workspace: string; capability: string } | { page: "scout-draft"; workspace: string; draft: string } | { page: "redirect"; to: string } | { page: "missing" };
+export type Route = { page: "workspaces" } | { page: "settings" } | { page: "setup" } | { page: "workspace"; name: string; tab: WorkspaceTab; /** The bot whose web chat is open (the Chat tab only). */ bot?: string } | { page: "bot"; workspace: string; bot: string; tab: BotTab } | { page: "scout"; workspace: string; scout: string; tab: ScoutTab } | { page: "capability"; workspace: string; capability: string } | { page: "scout-draft"; workspace: string; draft: string } | { page: "redirect"; to: string } | { page: "missing" };
 
 /**
  * The pages by path pattern, first match wins; `:name` is one path segment (URI-decoded). A new screen is a line
@@ -42,6 +42,8 @@ const ROUTES: RouteEntry[] = [
   // Default and special scouts became one list of scouts; its limit, harness and resources a dialog on it.
   ["/workspaces/:workspace/special-scouts/:scout", ({ workspace, scout }) => ({ page: "redirect", to: scoutPath(workspace!, scout!) })],
   ...["special-scouts", "scout-default", "scout-resources"].map((old): RouteEntry => [`/workspaces/:workspace/${old}`, ({ workspace }) => ({ page: "redirect", to: workspacePath(workspace!, "scouts") })]),
+  // A bot's web chat: the Chat page with its conversation open.
+  ["/workspaces/:workspace/chat/:bot", ({ workspace, bot }) => ({ page: "workspace", name: workspace!, tab: "chat", bot: bot! })],
   ["/workspaces/:workspace/capabilities/:capability", ({ workspace, capability }) => ({ page: "capability", workspace: workspace!, capability: capability! })],
   ...BOT_TABS.filter((tab) => tab !== "overview").map((tab): RouteEntry => [`/workspaces/:workspace/bots/:bot/${tab}`, ({ workspace, bot }) => ({ page: "bot", workspace: workspace!, bot: bot!, tab })]),
   ...WORKSPACE_TABS.map((tab): RouteEntry => [`/workspaces/:workspace/${tab}`, ({ workspace }) => ({ page: "workspace", name: workspace!, tab })]),
@@ -96,7 +98,9 @@ export function isCurrent(target: string, path: string): boolean {
 /** A page of a workspace: its overview unless another is named. */
 export const workspacePath = (name: string, tab: WorkspaceTab = "overview") => `/workspaces/${encodeURIComponent(name)}${tab === "overview" ? "" : `/${tab}`}`;
 
-/** A bot's own page in its workspace. */
+/** The workspace's web chat, with `bot`'s conversation open when one is named. */
+export const chatPath = (workspace: string, bot?: string) => `${workspacePath(workspace, "chat")}${bot === undefined ? "" : `/${encodeURIComponent(bot)}`}`;
+
 /** A page of a bot: its overview unless another is named. */
 export const botPath = (workspace: string, bot: string, tab: BotTab = "overview") => `${workspacePath(workspace, "bots")}/${encodeURIComponent(bot)}${tab === "overview" ? "" : `/${tab}`}`;
 

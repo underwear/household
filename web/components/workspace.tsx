@@ -17,6 +17,7 @@ import { useEffect, useState } from "react";
 import { api, type WorkspaceView, type KeyView, type MeView, type WriteView } from "../api";
 import { workspacePath, navigate, type WorkspaceTab } from "../router";
 import { ChannelsPage } from "./channels";
+import { ChatPage } from "./chat";
 import { useDialog, type DialogSpec } from "./dialog";
 import { SelectField, TextField } from "./fields";
 import { Cluster, Page, Panel, Section, Stack } from "./layout";
@@ -29,6 +30,8 @@ export interface WorkspacePageProps {
   house: WorkspaceView;
   /** Which of its pages. */
   tab: WorkspaceTab;
+  /** On the Chat page: the bot whose conversation is open. */
+  bot?: string;
   /** What this Household knows: the harnesses a bot may run, the kinds of channel and their platforms, how long a note may be. */
   known: Pick<MeView, "agents" | "channelKinds" | "platforms" | "noteMax">;
   /** The Household's keys (a bot runs on one). */
@@ -42,7 +45,7 @@ export interface WorkspacePageProps {
 }
 
 /** A page of a workspace: its bots; its channels and owners; its network (the domains allowlist); its settings (deleting it). */
-export function WorkspacePage({ house, tab, known, keys, capacity, refresh, notify }: WorkspacePageProps) {
+export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh, notify }: WorkspacePageProps) {
   const dialog = useDialog();
   const save = async (write: Promise<WriteView>, done: string) => {
     try {
@@ -56,6 +59,7 @@ export function WorkspacePage({ house, tab, known, keys, capacity, refresh, noti
   return (
     <>
       {tab === "overview" && <WorkspaceOverviewPage house={house} />}
+      {tab === "chat" && <ChatPage house={house} bot={bot} notify={notify} />}
       {tab === "bots" && <BotsPage {...props} agents={known.agents} keys={keys} capacity={capacity} />}
       {tab === "channels" && <ChannelsPage {...props} kinds={known.channelKinds} platforms={known.platforms} noteMax={known.noteMax} />}
       {tab === "inboxes" && (houseFeatures(house).inboxes
@@ -268,7 +272,7 @@ export function revokeTemporaryDialog(house: string, pet: string, shown: string,
   };
 }
 
-interface DeleteProps extends Omit<WorkspacePageProps, "tab" | "known" | "keys" | "capacity"> {
+interface DeleteProps extends Omit<WorkspacePageProps, "tab" | "bot" | "known" | "keys" | "capacity"> {
   ask: (spec: DialogSpec) => void;
 }
 
