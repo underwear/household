@@ -3445,3 +3445,97 @@ test("a turn in a forum topic is a conversation there: its card goes to the topi
   expect(dm!.calls).toEqual(["notice 🤖 Sibling: Sibling started."]);
   await chat.stop();
 });
+
+test("a delayed approval goes where the bot asked, as it asked: a connector change prepared during a DM turn, carded after a group turn started, is carded in the DM", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work([DM, FAMILY_GROUP])]);
+  const [dm, group] = opened;
+  Object.assign(group!, { inInbox: () => true });
+  const now = Date.parse("2026-12-20T08:41:00Z");
+  const writes = new ConnectorWrites(new SqliteStore(":memory:"), approvalCards(chat, () => "UTC", () => now).connector, () => now);
+  // Igor asks in the DM; the change takes a while to prepare.
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "dm", messages: [message({ ref: ref("send it") }, SIBLING)] });
+  let prepared!: () => void;
+  const preparing = new Promise<void>((resolve) => { prepared = resolve; });
+  const run = writes.run({ caller: { house: "work", pet: "sibling" }, provider: "whatsapp", connection: "c1", account: "Igor", operation: "messages.send", params: { to: "+34600111222", text: "private words for Igor" }, prepare: async () => { await preparing; return { to: "+34600111222", text: "private words for Igor" }; }, preview: (reviewed: unknown) => whatsappApprovalPreview("messages.send", reviewed), validate: () => {}, execute: async () => ({ sent: true }), clientRequestId: "late", signal: new AbortController().signal }).catch(() => {});
+  // Meanwhile that turn ends and the wife addresses the bot in the group.
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "dm" });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "wife", messages: [groupLine("Sibling, what's for dinner?", true)] });
+  prepared();
+  await waitFor(() => dm!.calls.some((call) => call.includes("private words for Igor")));
+  expect(group!.calls.filter((call) => call.includes("private words"))).toEqual([]);
+  await chat.stop();
+  void run;
+});
+
+test("a secret's request and prompts always go to the bot's private home, never into the group it is talking in; a bot with none gets them in the web chat", async () => {
+  for (const [channels, where] of [[[DM, FAMILY_GROUP], "dm"], [[FAMILY_GROUP], "web"]] as const) {
+    const { chat, opened, records } = setup();
+    await chat.setHouses([work([...channels])]);
+    const group = opened.at(-1)!;
+    Object.assign(group, { inInbox: () => true });
+    chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "g", messages: [groupLine("Sibling, log in for me", true)] });
+    const service = new SecretRequests({ house: () => work([...channels]), secrets: () => [], save: async () => {}, notice: (house, pet, text) => chat.secretNotice(house, pet, text), choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal, undefined, undefined, chat.privateAdmission(house, pet)), notify: () => {}, log: () => {} });
+    await service.request("work", "sibling", { name: "qa", env: "QA_TOKEN", domains: ["example.com"], reason: "QA" });
+    if (where === "dm") await waitFor(() => opened[0]!.calls.some((call) => call.includes("Cancel request")));
+    else await waitFor(() => [1, 2].some((n) => records.recordById("work", "c2", `m${n}`)?.place === webPlace("sibling")));
+    expect(group.calls.filter((call) => !call.startsWith("seen"))).toEqual([]);
+    await service.stop();
+    await chat.stop();
+  }
+});
+
+test("a dialog of two questions is answered in its place until the whole dialog ends: the second by button, then the first by text", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const dm = opened[0]!;
+  const asked = chat.ask("work", "sibling", { kind: "questions", questions: [{ text: "What color?", options: [{ label: "Red" }, { label: "Green" }], multiSelect: false }, { text: "What size?", options: [{ label: "S" }, { label: "M" }], multiSelect: false }] });
+  await waitFor(() => dm.calls.some((call) => call.includes("What size?")));
+  await Bun.sleep(1);
+  const second = `post-${dm.calls.findIndex((call) => call.includes("What size?")) + 1}`;
+  await dm.press(second, 1, "M", { place: SIBLING });
+  await dm.say(text("Green", { place: SIBLING, ref: ref("first-by-text") }));
+  expect(await asked).toMatchObject({ kind: "answers" });
+  await chat.stop();
+});
+
+test("in a group conversation, the owner's reply to the bot's dialog card answers it; a dice nobody addressed gets no word from Household; an inbox event's turn shows no live message there", async () => {
+  const { chat, opened, lines } = setup();
+  await chat.setHouses([work([DM, FAMILY_GROUP])]);
+  const [, group] = opened;
+  Object.assign(group!, { inInbox: () => true });
+  // Igor addresses the bot in the group: its dialog is put there; his plain reply to the card answers it.
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "g", messages: [groupLine("Sibling, which color?", true)] });
+  const asked = chat.ask("work", "sibling", color);
+  await waitFor(() => group!.calls.some((call) => call.includes("What color?")));
+  await Bun.sleep(1); // the dialog takes its card's handle
+  const card = `post-${group!.calls.findIndex((call) => call.includes("What color?")) + 1}`;
+  await group!.say(text("Green", { replyTo: card as PostRef, ref: ref("reply-to-card") }));
+  expect(await asked).toMatchObject({ kind: "answers" });
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "g" });
+  // The wife's dice: only logged.
+  const before = group!.calls.length;
+  await group!.say({ kind: "unsupported", ref: ref("dice"), from: { ref: "fake.user.5" as SenderRef, name: "Wife" }, external: {}, what: "dice" });
+  expect(group!.calls.slice(before)).toEqual([]);
+  expect(lines.some((line) => line.includes("dice in a group, addressed to no bot, was not passed on"))).toBe(true);
+  // An inbox's event in the group: its turn works without a live message or typing there.
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "inbox", messages: [message({ origin: "inbox", ref: ref("house-inbox:alerts:1:sibling") }, GROUP_INBOX)] });
+  chat.onDelivery({ kind: "progress", house: "work", pet: "sibling", event: { kind: "tool-started", tool: "Bash", summary: "look", action: { kind: "run", says: "Looking" }, turn: "inbox", call: "i-c" } });
+  await Bun.sleep(40);
+  expect(group!.statuses).toEqual([]);
+  await chat.stop();
+});
+
+test("a /stop typed in the DM while the group shows the turn's live message is confirmed in the DM too", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work([DM, FAMILY_GROUP])]);
+  const [dm, group] = opened;
+  Object.assign(group!, { inInbox: () => true });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "g", messages: [groupLine("Sibling, book a table", true)] });
+  chat.onDelivery({ kind: "progress", house: "work", pet: "sibling", event: { kind: "tool-started", tool: "Bash", summary: "book", action: { kind: "run", says: "Booking" }, turn: "g", call: "g-c" } });
+  await waitFor(() => group!.statuses.length > 0);
+  await dm!.say(text("/stop", { place: SIBLING, ref: ref("stop-in-dm") }));
+  await waitFor(() => dm!.calls.some((call) => call.includes("Sibling stopped")));
+  expect(group!.calls.filter((call) => call.includes("stopped"))).toEqual([]);
+  await chat.stop();
+});
