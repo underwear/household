@@ -307,7 +307,8 @@ export class ChatChannels {
     if (!at.pet && builtinKey(key)) throw new HouseholdError("The web chat has no shared place: use your own place there (see places)");
     if (!at.pet) return { ...own, place: this.inbox(key, own.channel) };
     const other = this.house(house)?.pets.find(p => p.name === at.pet);
-    if (other && profileOf(other).parent === pet) {
+    // A helper's place: its parent may post there, but never in a built-in channel, where every agent's place is its own.
+    if (other && profileOf(other).parent === pet && !builtinKey(key)) {
       const destination = this.spotsOf(house, other.name).spots.find(spot => spot.key === key);
       if (destination) return destination;
     }

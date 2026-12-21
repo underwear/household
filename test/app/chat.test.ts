@@ -2818,7 +2818,7 @@ test("a bot's tool call is its incarnation's as the call came in: refused once a
   expect(records.recordById("work", sent.channel, sent.id)).toMatchObject({ pet: "sibling", sender: { kind: "pet", name: "sibling" } });
   replace();
   const posts = channel.calls.length;
-  const replaced = "You were replaced while this call was under way: nothing was sent";
+  const replaced = "You were replaced while this call was under way: nothing was done";
   await expect(chat.reply("work", "sibling", "late", undefined, undefined, "regular", undefined, old)).rejects.toThrow(replaced);
   await expect(chat.sendAttachment("work", "sibling", { kind: "document", name: "a.txt", bytes: new Uint8Array([1]) }, undefined, undefined, undefined, old)).rejects.toThrow(replaced);
   await expect(chat.channelTool("work", "sibling", "any", {}, undefined, undefined, undefined, old)).rejects.toThrow(replaced);
@@ -3107,7 +3107,7 @@ test("a replaced bot's buttons, widgets and edits reach nobody, its successor le
   await channel.say(text("to the old one, edited", { place: SIBLING, edits: ref("old-msg"), ref: ref("old-msg-2") }));
   expect(calls).toEqual([]);
   expect(JSON.stringify(calls)).not.toContain("secret plan");
-  expect(lines.some((line) => line.includes("an edit of m2 was dropped: the sibling that got it was replaced"))).toBe(true);
+  expect(lines.some((line) => line.includes("an edit of m2 was dropped: it is not in the journal of the sibling there now"))).toBe(true);
   // The bot now under the name: its own buttons work, unless it is replaced while their press is taken.
   await chat.reply("work", "sibling", "Again?", [["Yes"], ["No"]]);
   const fresh = postOf("Again?");
@@ -3165,10 +3165,37 @@ test("edit_reply and react are their caller's as the call came in, as reply is: 
   const sent = await chat.reply("work", "sibling", "mine");
   incarnations.retire(old);
   const now = incarnations.ensure("work", "sibling", "bot")!.id;
-  const replaced = "You were replaced while this call was under way: nothing was sent";
+  const replaced = "You were replaced while this call was under way: nothing was done";
   await expect(chat.editReply("work", "sibling", sent.channel, sent.id, "changed", old)).rejects.toThrow(replaced);
   await expect(chat.react("work", "sibling", sent.channel, sent.id, "👍", old)).rejects.toThrow(replaced);
   // The bot now under the name is admitted, and the floor keeps it off its predecessor's post.
   await expect(chat.react("work", "sibling", sent.channel, sent.id, "👍", now)).rejects.toThrow("m1 is not one of your messages");
+  await chat.stop();
+});
+
+test("a bot never posts in its helper's web chat place, and a post of its own found there is not the helper's to press: each agent's place there is its own", async () => {
+  const { chat, opened, records, calls, webs } = setup();
+  const house = work();
+  house.pets.push({ name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } });
+  house.channels = [{ ...DM, pets: [...DM.pets, "sw-1"] }];
+  await chat.setHouses([house]);
+  const helperWeb = "pet:sw-1@c2";
+  const refused = "That place belongs to another bot; use places to list your destinations";
+  // In a messenger a bot may post in its helper's place (as before); in the web chat never.
+  expect(await chat.reply("work", "sibling", "to my helper", undefined, undefined, "regular", "pet:sw-1@c1")).toMatchObject({ place: "pet:sw-1@c1" });
+  await expect(chat.reply("work", "sibling", "Pick one", [["A", "B"]], undefined, "regular", helperWeb)).rejects.toThrow(refused);
+  await expect(chat.sendAttachment("work", "sibling", { kind: "document", name: "a.txt", bytes: new Uint8Array([1]) }, undefined, undefined, helperWeb)).rejects.toThrow(refused);
+  await expect(chat.channelTool("work", "sibling", "any", {}, helperWeb)).rejects.toThrow(refused);
+  expect(() => chat.replyFormat("work", "sibling", undefined, helperWeb)).toThrow(refused);
+  expect(records.recordById("work", "c2", "m1")).toBeUndefined();
+  // A reply of the parent's with buttons recorded there anyway (as an older build could): pressing it through the
+  // helper's place moves nothing, for nobody.
+  const post = records.remember("work", { refs: ["web.stray"], place: petPlaceKey("sw-1", "web:admin"), pet: "sibling", journals: ["sibling"], sender: { kind: "pet", name: "sibling" }, text: "Pick one", excerpt: "Pick one", outgoing: { format: "regular", parts: 1, buttons: [["A", "B"]] } });
+  calls.length = 0;
+  await expect(chat.hostPress("work", "sw-1", post.ref as PostRef, 0, "A")).rejects.toThrow("That is not in this bot's chat");
+  expect(await webs.get("work")!.host!.press({ id: petPlaceKey("sw-1", "web:admin"), kind: "pet-thread", title: "sw-1" }, post.ref as PostRef, 0, "A")).toBe("That is not in this bot's chat");
+  expect(calls).toEqual([]);
+  expect(records.recordByRef("work", "web.stray")?.resolved).toBeUndefined();
+  expect(opened[0]!.calls).toEqual(["post 🤖 Sibling: to my helper"]); // the parent's words, in its helper's thread
   await chat.stop();
 });
