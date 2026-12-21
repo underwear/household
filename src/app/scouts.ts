@@ -29,7 +29,8 @@ export interface ScoutDeps {
    */
   /** `byOwner`: the owner's own run (`house scout run`): with no place, beside the pet's home, never its turn's. */
   place(house: string, pet: string, place?: string, byOwner?: boolean): { channel: string; origin: string; publicOrigin: string; /** A built-in channel's: a helper gets its own place there, never a shared one. */ ownPlace?: true };
-  choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal, channel?: string, origin?: string): Promise<Decision | undefined>;
+  /** `privately`: at the caller's private place (`Chat.privateAdmission`), whatever its channel or origin. */
+  choose(caller: PetIdentity, card: OwnerCard<Decision>, signal: AbortSignal, channel?: string, origin?: string, privately?: boolean): Promise<Decision | undefined>;
   /**
    * Prepares the run's VM. `inVm`: told the values that go into it (keys with `via: "vm"`), read from the very config
    * the VM is made from, before it is made: what a log of the run masks. Never a second read that a rotation in
@@ -300,13 +301,14 @@ export class Scouts {
     return await this.ask(r,caller,text,yes,no,timeout,signal,approved,declined,keep,posted)==="yes";
   }
   /** An owner card's answer: "yes", "no", or "expired" when it got none (its time ran out, it was withdrawn). */
-  private async ask(r:ScoutRun,caller:PetIdentity,text:string,yes:string,no:string,timeout?:number,signal?:AbortSignal,approved?:string,declined?:string,keep=false,posted?:(notice:PostedNotice)=>void):Promise<"yes"|"no"|"expired"> {
+  /** `privately`: its card goes to the caller's private place (a secret's confirmation), never the run's thread in a group. */
+  private async ask(r:ScoutRun,caller:PetIdentity,text:string,yes:string,no:string,timeout?:number,signal?:AbortSignal,approved?:string,declined?:string,keep=false,posted?:(notice:PostedNotice)=>void,privately=false):Promise<"yes"|"no"|"expired"> {
     const control=new AbortController(); const set=this.controls.get(r.id)??new Set(); set.add(control);this.controls.set(r.id,set);
     this.pending.set(r.id,(this.pending.get(r.id)??0)+1);
     if(r.status==="running")r.status="waiting_owner";
     const abort=()=>control.abort();signal?.addEventListener("abort",abort,{once:true});if(signal?.aborted)control.abort();
     const timer=timeout?setTimeout(()=>control.abort(),timeout):undefined;
-    try { const answer=await this.deps.choose(caller,{...scoutDecision(text,yes,no,approved,declined,keep),...(posted?{posted}:{})},control.signal,r.channel,caller.pet === r.parent || r.placement === "same" ? r.originPlace : undefined);
+    try { const answer=await this.deps.choose(caller,{...scoutDecision(text,yes,no,approved,declined,keep),...(posted?{posted}:{})},control.signal,privately?undefined:r.channel,privately||!(caller.pet === r.parent || r.placement === "same")?undefined:r.originPlace,privately);
       // A card asked in its bot's name counts only for the bot the run started for (D-39): else as if it expired.
       if(caller.pet===r.parent&&this.deps.parentOf&&!this.deps.parentOf(r).valid())return "expired";
       return control.signal.aborted||(answer!=="yes"&&answer!=="no")?"expired":answer; }
@@ -569,7 +571,7 @@ export class Scouts {
     const r=this.self(c),k=secretKey(key),v=secretValues({[k]:value})[k]!;
     for(;;){
       const seen=this.uncertainty(r,k);
-      const answer=await this.ask(r,c,cardText({title:`Give ${html(r.scout)} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved among the workspace's secrets.`}),"Allow","Deny",10*60_000,signal);
+      const answer=await this.ask(r,c,cardText({title:`Give ${html(r.scout)} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved among the workspace's secrets.`}),"Allow","Deny",10*60_000,signal,undefined,undefined,false,undefined,true); // where the owner typed it: privately
       const outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"supplied");
       // A stale card is asked again while the escalation lasts; past it, the request waits for its pet's decision.
       if(outcome==="stale"&&signal?.aborted)return {status:"undecided"};

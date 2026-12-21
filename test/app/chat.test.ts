@@ -3608,3 +3608,37 @@ test("a scout's secret escalation asks in its private place: its own place in th
   expect(records.recordById("work", "c3", "m1")).toMatchObject({ place: webPlace("scout-1") });
   await chat.stop();
 });
+
+test("one dialog, one place: its later cards and answers stay where its first card went, even when the bot's home changes meanwhile", async () => {
+  const { chat, opened, lines } = setup();
+  await chat.setHouses([work([DM, FAMILY_GROUP])]);
+  const [dm, group] = opened;
+  Object.assign(group!, { inInbox: () => true });
+  // The first card is on its way to the DM (its home) when the owner makes the group its home.
+  let open!: () => void;
+  dm!.noticeGate = new Promise<void>((resolve) => { open = resolve; });
+  const asked = chat.ask("work", "sibling", { kind: "questions", questions: [{ text: "What color?", options: [{ label: "Red" }, { label: "Green" }], multiSelect: false }, { text: "What size?", options: [{ label: "S" }, { label: "M" }], multiSelect: false }] });
+  await waitFor(() => dm!.noticing);
+  await chat.setHouses([{ ...work([DM, FAMILY_GROUP]), pets: [{ name: "sibling", title: "Sibling", home: FAMILY_GROUP.chat }, { name: "chair" }] }]);
+  open();
+  await waitFor(() => lines.some((line) => line.includes("dialog shown in the chat")));
+  await dm!.say(text("Green", { place: SIBLING, ref: ref("a1") }));
+  await dm!.say(text("M", { place: SIBLING, ref: ref("a2") }));
+  expect(await asked).toEqual({ kind: "answers", answers: [{ text: "Green" }, { text: "M" }] });
+  expect(dm!.calls.filter((call) => call.includes("What color?") || call.includes("What size?"))).toHaveLength(2);
+  expect(group!.calls).toEqual([]);
+  await chat.stop();
+});
+
+test("a failed delivery's notice for a message whose place is gone goes only to the private home: the web chat, never a group home", async () => {
+  const { chat, opened, records } = setup();
+  const homed = (channels: ChannelConfig[]): House => ({ ...work(channels), pets: [{ name: "sibling", title: "Sibling", home: FAMILY_GROUP.chat }, { name: "chair" }] });
+  await chat.setHouses([homed([DM, FAMILY_GROUP])]);
+  const group = opened[1]!;
+  await chat.setHouses([homed([FAMILY_GROUP])]); // the DM it was written in is removed
+  chat.onDelivery({ kind: "failed", house: "work", pet: "sibling", messages: [message({ ref: ref("private"), text: "my private words" }, SIBLING)], why: "interrupted" });
+  await waitFor(() => records.recordById("work", "c3", "m1") !== undefined);
+  expect(records.recordById("work", "c3", "m1")).toMatchObject({ place: webPlace("sibling"), text: expect.stringContaining("my private words") });
+  expect(group.calls).toEqual([]);
+  await chat.stop();
+});

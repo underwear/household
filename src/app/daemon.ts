@@ -628,7 +628,7 @@ export async function startDaemon(deps: DaemonDeps) {
     otherAllocations: house => [...sideworkers.allocations(house), ...pets.resourceAllocations(house)],
     store: records, configured: () => config.load(),
     place: (house,pet,place,byOwner)=>chat.spawnPlace(house,pet,place,byOwner),
-    choose: (caller,card,signal,channel,origin)=>chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
+    choose: (caller,card,signal,channel,origin,privately)=>privately?chat.ownerCard(caller.house,caller.pet,card,signal,undefined,undefined,chat.privateAdmission(caller.house,caller.pet)):chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
     prepare: async (run,values,inVm)=>{
       // One read: the values the VM is made with are the ones its logs mask (a rotation cannot come between).
       const current=await config.load();
