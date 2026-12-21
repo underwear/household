@@ -49,6 +49,11 @@ export interface Pet {
   emoji?: string;
   /** Other names a person may call it by at the start of a message («Sibling, …»), besides its name and title. */
   aliases?: string[];
+  /**
+   * Where Household's posts that belong to no conversation go (its home place): `web`, or the `chat` of one of its
+   * two-way channels. Unset: its single private chat, else the web chat (`Chat.home`).
+   */
+  home?: string;
 }
 
 /** An owner, on one platform, by the id it knows them by (`telegram`: a Telegram user id; later a phone number). */

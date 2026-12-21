@@ -98,7 +98,7 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
   /** Each house's web chat: the real built-in channel, not among `opened`. */
   const webs = new Map<string, WebChannel>();
   const open = (house: House, config: ChannelConfig): Opened => {
-    if (config.kind === "web") return { channel: webs.get(house.name) ?? webs.set(house.name, new WebChannel()).get(house.name)! };
+    if (config.kind === "web") return { channel: webs.get(house.name) ?? webs.set(house.name, new WebChannel(house.name)).get(house.name)! };
     if (refused.has(channelKey(config))) return { problem: "its token was refused" };
     const name = `${house.name}/${channelKey(config)}`;
     const known = byKey.get(name);
@@ -1023,15 +1023,17 @@ test("request place is pinned through delivery elsewhere; explicit place overrid
 
 test("a channel that goes ends the dialogs its cards show: the agent is refused with why, the card says so; a dialog elsewhere waits on", async () => {
   const { chat, opened } = setup();
-  await chat.setHouses([work([DM, FAMILY])]);
+  // Sibling has two private chats: its home is the one it names, the DM.
+  const homed = (channels: ChannelConfig[]): House => ({ ...work(channels), pets: [{ name: "sibling", title: "Sibling", home: DM.chat }, { name: "chair" }] });
+  await chat.setHouses([homed([DM, FAMILY])]);
   const [dm, family] = opened;
-  const inDm = chat.ask("work", "chair", color); // chair is only in the DM
+  const inDm = chat.ask("work", "chair", color); // chair is only in the DM: its one private chat
   await waitFor(() => dm!.calls.some((call) => call.includes("Chair asks")));
   await Bun.sleep(1);
-  const second = chat.ask("work", "sibling", color); // never written to yet: its first channel, the DM, too
+  const second = chat.ask("work", "sibling", color); // its home, the DM, too
   await waitFor(() => dm!.calls.filter((call) => call.includes(" asks")).length === 2);
   await Bun.sleep(1);
-  await chat.setHouses([work([{ ...DM, token: "telegram-new" }, FAMILY])]); // the DM's bot changes: that channel goes
+  await chat.setHouses([homed([{ ...DM, token: "telegram-new" }, FAMILY])]); // the DM's bot changes: that channel goes
   expect(await inDm).toEqual({ kind: "refused", message: expect.stringContaining("was disconnected") });
   expect(await second).toMatchObject({ kind: "refused" });
   expect(dm!.calls.filter((call) => call.startsWith("resolve"))).toEqual(["resolve post-1: Channel disconnected", "resolve post-2: Channel disconnected"]);
@@ -1039,7 +1041,7 @@ test("a channel that goes ends the dialogs its cards show: the agent is refused 
   expect(family!.stopped).toBe(false);
   // A dialog in a channel that stays is not touched by another going.
   const stays = chat.ask("work", "sibling", color);
-  await chat.setHouses([work([{ ...DM, token: "telegram-new" }, FAMILY]), { ...work([]), name: "home" }]);
+  await chat.setHouses([homed([{ ...DM, token: "telegram-new" }, FAMILY]), { ...work([]), name: "home" }]);
   expect(await Promise.race([stays, Bun.sleep(30).then(() => "waiting")])).toBe("waiting");
   await chat.stop();
 });
@@ -1170,23 +1172,21 @@ test("an edit or a reaction is for the pet that got the message: if it has left 
   await chat.stop();
 });
 
-test("never another channel silently: a failed batch's notice for a channel the pet left, and a dialog where it was last written to, are dropped or refused", async () => {
+test("where it was last written to never decides: a failed batch's notice for a channel the pet left, a dialog and a notice go to its home", async () => {
   const { chat, opened, lines } = setup();
   await chat.setHouses([work([DM, FAMILY])]);
   const [dm, family] = opened;
   const familyInbox = inboxKey(channelKey(FAMILY));
   chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [message({ ref: ref("f1") }, familyInbox)] });
-  await chat.setHouses([work([DM, { ...FAMILY, pets: [] }])]); // sibling leaves the family channel
+  await chat.setHouses([work([DM, { ...FAMILY, pets: [] }])]); // sibling leaves the family channel: the DM is its one private chat now
   chat.onDelivery({ kind: "failed", house: "work", pet: "sibling", messages: [message({ text: "stuck" }, familyInbox)], why: "stuck" });
-  await waitFor(() => lines.some((line) => line.includes("notice dropped")));
-  expect(lines.find((line) => line.includes("notice dropped"))).toContain("sibling is no longer in channel c2, which the message came through");
-  expect(await chat.ask("work", "sibling", color)).toEqual({
-    kind: "refused",
-    message: "Household could not put this to your human: you were last written to in channel c2, which you are no longer in: pass channel (yours: c1, c3). Ask with the reply tool instead, naming one of your channels.",
-  });
+  await waitFor(() => dm!.calls.some((call) => call.includes("stuck")));
+  void chat.ask("work", "sibling", color);
+  await waitFor(() => dm!.calls.some((call) => call.includes(" asks")));
   await chat.notice("work", "sibling", "container restarted", "notice");
-  expect(lines.at(-1)).toContain("notice dropped (you were last written to in channel c2");
-  expect([...dm!.calls, ...family!.calls].filter((call) => call.includes("stuck") || call.includes(" asks") || call.includes("restarted"))).toEqual([]);
+  expect(dm!.calls.filter((call) => call.includes("stuck") || call.includes(" asks") || call.includes("restarted"))).toHaveLength(3);
+  expect(family!.calls.filter((call) => call.includes("stuck") || call.includes(" asks") || call.includes("restarted"))).toEqual([]); // only its notes of the delivery
+  expect(lines.some((line) => line.includes("notice dropped"))).toBe(false);
   await chat.stop();
 });
 
@@ -1642,7 +1642,7 @@ test("peer correspondence uses a channel's native quotation when supported", asy
 test("sideworker delegated turns show native progress and stop controls in their own thread; parent reminders and crons remain silent", async () => {
   const { chat, opened } = setup();
   const house = work();
-  house.pets[1]!.sideworker = { parent: "sibling", cwd: "/home/agent/work" };
+  house.pets[1] = { ...house.pets[1]!, sideworker: { parent: "sibling", cwd: "/home/agent/work" }, originPlace: SIBLING }; // spawned from sibling's place
   await chat.setHouses([house]);
   const channel = opened[0]!;
   const internal = message({ origin: "internal", place: undefined, ref: undefined });
@@ -1671,7 +1671,7 @@ test("sideworker delegated turns show native progress and stop controls in their
 test("sideworker permissions use the same owner-approved VM-scoped Household card", async () => {
   const { chat, opened } = setup();
   const house = work();
-  house.pets[1]!.sideworker = { parent: "sibling", cwd: "/home/agent/work" };
+  house.pets[1] = { ...house.pets[1]!, sideworker: { parent: "sibling", cwd: "/home/agent/work" }, originPlace: SIBLING }; // spawned from sibling's place
   await chat.setHouses([house]);
   const channel = opened[0]!;
   const asked = chat.ask("work", "chair", { kind: "permission", tool: "Read", detail: "/home/agent/work/private.txt" });
@@ -1690,7 +1690,7 @@ test("sideworker permissions use the same owner-approved VM-scoped Household car
 test("a worker's final notice uses its captured topic after routing removal and failures do not fail closing", async () => {
   const { chat, opened, lines } = setup();
   const house = work();
-  house.pets[1]!.sideworker = { parent: "sibling", cwd: "/home/agent/work" };
+  house.pets[1] = { ...house.pets[1]!, sideworker: { parent: "sibling", cwd: "/home/agent/work" }, originPlace: SIBLING }; // spawned from sibling's place
   await chat.setHouses([house]);
   const finish = chat.prepareSideworkerCloseNotice("work", "chair");
   const channel = opened[0]!;
@@ -1994,7 +1994,7 @@ test("an owner card tells its handle once it is up, to rewrite it after it is an
 test("a closed worker's places are deleted, not told; where it had none, the notice says it stopped", async () => {
   const { chat, opened } = setup();
   const house = work();
-  house.pets[1]!.sideworker = { parent: "sibling", cwd: "/home/agent/work" };
+  house.pets[1] = { ...house.pets[1]!, sideworker: { parent: "sibling", cwd: "/home/agent/work" }, originPlace: SIBLING }; // spawned from sibling's place
   await chat.setHouses([house]);
   const channel = opened[0]!;
   channel.threads.add(CHAIR);
@@ -2702,7 +2702,8 @@ test("each record of Household's says what kind it is, set by what posted it: no
 test("a reply or a reaction to a card's result in a notice of its own is routed as before W1 (two bots in a group): never to the card's bot through its record", async () => {
   const GROUP: ChannelConfig = { kind: "telegram-plain-group", token: "telegram-work", chat: "-5560911573", pets: ["sibling", "chair"], default: "sibling" };
   const { chat, opened, calls, records } = setup();
-  await chat.setHouses([work([GROUP])]);
+  // Chair's home is the group (it names it): its card goes there.
+  await chat.setHouses([{ ...work([GROUP]), pets: [{ name: "sibling", title: "Sibling" }, { name: "chair", home: GROUP.chat }] }]);
   const channel = opened[0]!;
   channel.splitNotices = 40;
   let notice: PostedNotice | undefined;
@@ -2890,13 +2891,15 @@ test("guests' presses never act: on every Household card in a group, with topics
   for (const kind of ["telegram-plain-group", "telegram-group"] as const) {
     const GROUP: ChannelConfig = { kind, token: "telegram-work", chat: "-1001234567890", pets: ["sibling", "chair"], default: "sibling" };
     const place = petPlaceKey("sibling", channelKey(GROUP));
+    // Sibling's home is the group (it names it): its cards go there, where guests see them too.
+    const grouped = { ...work([GROUP]), pets: [{ name: "sibling", title: "Sibling", home: GROUP.chat }, { name: "chair" }] };
     for (const [name, put] of Object.entries(cards)) {
       const { chat, opened, records } = setup();
-      await chat.setHouses([work([GROUP])]);
+      await chat.setHouses([grouped]);
       const channel = opened[0]!;
       const ended = new AbortController();
       const card = put(chat, ended.signal);
-      // The card is up in the group (the bot's only messenger chat: never the web chat), with its buttons.
+      // The card is up in the group (the bot's home), with its buttons.
       const cardRef = () => channel.calls.map((_, i) => `post-${i + 1}`).find((at) => records.recordByRef("work", at)?.look?.kind === "card");
       await waitFor(() => cardRef() !== undefined);
       const ref = cardRef();
@@ -2914,7 +2917,7 @@ test("guests' presses never act: on every Household card in a group, with topics
     }
     // A live Stop: the owner's only.
     const { chat, opened, calls } = setup();
-    await chat.setHouses([work([GROUP])]);
+    await chat.setHouses([grouped]);
     const channel = opened[0]!;
     chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t1", messages: [message({}, place)] });
     chat.onDelivery({ kind: "progress", house: "work", pet: "sibling", event: { kind: "tool-started", tool: "Bash", summary: "sleep 100", action: { kind: "run", says: "Sleeps" }, turn: "t1", call: "t1-c" } });

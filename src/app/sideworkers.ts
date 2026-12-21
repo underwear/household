@@ -1,3 +1,4 @@
+import type { PlaceLink } from "./chat";
 import { assertWorkspaceCapacity, requestedResources, workspaceBudget, type ResourceAllocation } from "../core/resources";
 import type { MessageRef } from "../core/channel";
 import { channelKey, parsePlaceKey, petPlaceKey } from "../core/channels";
@@ -98,9 +99,9 @@ export interface SideworkerDeps {
   /** A worker being spawned is told in its parent's place (`text`); resolves to that notice's handle. */
   announce?(worker: SideworkerRecord, text: string): Promise<PostedNotice | undefined>;
   /** The address of the worker's own thread, while it runs; undefined where there is none. */
-  threadLink?(worker: SideworkerRecord): Promise<string | undefined>;
+  threadLink?(worker: SideworkerRecord): Promise<PlaceLink | undefined>;
   /** The worker's notice (`announce`) says `text` now; with `link`, a button under it opens the worker's thread. */
-  rewrite?(worker: SideworkerRecord, notice: PostedNotice, text: string, link?: string): Promise<void>;
+  rewrite?(worker: SideworkerRecord, notice: PostedNotice, text: string, link?: PlaceLink): Promise<void>;
   /** A name used again: the home kept from its earlier worker starts a new agent session, not the old one. */
   /** Resets the session in the home under `name`, only while its recorded owner is still `owner` (as the spawn was asked). */
   resetSession?(house: string, name: string, agent: string, owner?: string): Promise<void>;
@@ -442,7 +443,7 @@ export class Sideworkers {
     this.starts.set(key, started);
     void started.finally(() => { if (this.starts.get(key) === started) this.starts.delete(key); });
   }
-  private async threadLink(worker: SideworkerRecord): Promise<string | undefined> {
+  private async threadLink(worker: SideworkerRecord): Promise<PlaceLink | undefined> {
     return worker.placement === "same" ? undefined : this.deps.threadLink?.(structuredClone(worker)).catch(() => undefined);
   }
   /** Tells the parent, never throwing: the daemon may be stopping (its mailbox closed) as a start ends. */

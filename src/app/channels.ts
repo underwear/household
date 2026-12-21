@@ -111,7 +111,7 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
         case "web": {
           // Household's own: nothing to connect to, so the same channel for as long as the house is there.
           const before = channels.get(name);
-          const channel = before?.channel instanceof WebChannel ? before.channel : new WebChannel();
+          const channel = before?.channel instanceof WebChannel ? before.channel : new WebChannel(house.name);
           nextChannels.set(name, { token: "web", channel });
           results.set(key, { channel });
           break;

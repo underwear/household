@@ -7,7 +7,7 @@ const inbox: Place = { id: "inbox@web:admin", kind: "house-inbox", title: "Web c
 
 /** A started web chat: what it passed on to Household, and what Household answers each with (`answers`). */
 function setup(answer: (message: InboundMessage) => Promise<string | void> = async () => undefined) {
-  const channel = new WebChannel();
+  const channel = new WebChannel("work");
   const taken: InboundMessage[] = [];
   channel.start(async (message) => {
     taken.push(message);
@@ -25,7 +25,7 @@ test("the web chat is a built-in kind on a platform whose one owner is built in:
 });
 
 test("its one owner is the admin, as this channel refers to them: no other id, no other handle", () => {
-  const channel = new WebChannel();
+  const channel = new WebChannel("work");
   expect(channel.isSender("web.owner" as SenderRef, WEB_OWNER)).toBe(true);
   expect(channel.isSender("web.owner" as SenderRef, "100200300")).toBe(false);
   expect(channel.isSender("telegram.user.1" as SenderRef, WEB_OWNER)).toBe(false);
@@ -64,7 +64,7 @@ test("a press is the owner's choice on a post, answered with what Household tell
 });
 
 test("nothing comes in while it is not started (a reload between): the host is told to try again", async () => {
-  const channel = new WebChannel();
+  const channel = new WebChannel("work");
   await expect(channel.host!.write(place, "hello")).rejects.toThrow("The web chat is not open right now");
   const started = setup();
   await started.channel.stop();
@@ -72,7 +72,7 @@ test("nothing comes in while it is not started (a reload between): the host is t
 });
 
 test("what Household posts only mints a handle: every post its own; never into an inbox", async () => {
-  const channel = new WebChannel();
+  const channel = new WebChannel("work");
   const refs = [...await channel.post(place, "a reply"), ...await channel.notice(place, "a notice"), ...await channel.quote(place, "From:", "words"), ...await channel.noticeReply(place, "→ done", "web.x" as PostRef)];
   expect(new Set(refs).size).toBe(4);
   expect(refs.every((ref) => ref.startsWith("web."))).toBe(true);
@@ -85,11 +85,15 @@ test("what Household posts only mints a handle: every post its own; never into a
   await channel.delivered("web.m" as MessageRef);
   await channel.retitle(place);
   const contract: Channel = channel;
-  expect([contract.retainsIncomingSecrets, contract.oneWay, contract.placeLink, contract.sendAttachment]).toEqual([undefined, undefined, undefined, undefined]);
+  expect([contract.retainsIncomingSecrets, contract.oneWay, contract.sendAttachment]).toEqual([undefined, undefined, undefined]);
+  // Its place's page in the web admin, relative: an agent's own place only.
+  expect(await channel.placeLink(place)).toBe("/workspaces/work/chat/sibling");
+  expect(await new WebChannel("my home").placeLink({ ...place, id: "pet:sw-1@web:admin" })).toBe("/workspaces/my%20home/chat/sw-1");
+  expect(await channel.placeLink(inbox)).toBeUndefined();
 });
 
 test("a turn's status post and typing live in memory, per place, for the page to read", async () => {
-  const channel = new WebChannel();
+  const channel = new WebChannel("work");
   expect(channel.host!.live(place)).toEqual({ typing: false });
   const ref = await channel.postStatus(place, { state: "working", line: "Reading", stop: "Stop" });
   expect(channel.host!.live(place)).toEqual({ status: { ref, view: { state: "working", line: "Reading", stop: "Stop" } }, typing: false });

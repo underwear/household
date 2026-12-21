@@ -205,6 +205,24 @@ export function joining(channel: { pets: string[]; default?: string | null }, pe
   return pets.length > 1 ? { pets, default: channel.default ?? channel.pets[0] } : { pets };
 }
 
+/**
+ * The channel a bot's `home` names: `web` (the web chat), or the house's two-way channel of that chat that lists the
+ * bot. Undefined when it has none set, or one that names nothing of the sort any more (dangling: it counts as unset).
+ */
+export function homeChannel(kinds: ChannelKinds, house: House, pet: Pet): "web" | ChannelConfig | undefined {
+  if (pet.home === undefined) return undefined;
+  if (pet.home === "web") return "web";
+  return house.channels.find((channel) => channel.chat === pet.home && channel.pets.includes(pet.name) && !kinds.get(channel.kind)?.oneWay && !kinds.get(channel.kind)?.builtin);
+}
+
+/** Bots whose `home` names nothing it can be (a channel removed, the bot taken out of it): one line each, for a warning. */
+export function homeProblems(kinds: ChannelKinds, houses: House[]): string[] {
+  return houses.flatMap((house) => house.pets.flatMap((pet) =>
+    pet.home !== undefined && homeChannel(kinds, house, pet) === undefined
+      ? [`houses.${house.name}.pets.${pet.name}.home: '${pet.home}' is not the chat of a two-way channel this bot is in, nor web: its notices go where they would with none set`]
+      : []));
+}
+
 /** The channels of the house the pet is placed in, in config order. */
 export const channelsOf = (house: House, pet: string) => house.channels.filter((channel) => channel.pets.includes(pet));
 

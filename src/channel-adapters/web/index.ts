@@ -1,3 +1,4 @@
+import { parsePlaceKey } from "../../core/channels";
 import { HouseholdError } from "../../core/errors";
 import { StatusGone, type Channel, type Choices, type HostInput, type InboundMessage, type MessageRef, type Place, type PostRef, type SenderRef, type StatusView } from "../../core/channel";
 import { WEB_OWNER } from "./kind";
@@ -18,6 +19,9 @@ const minted = <T extends MessageRef | PostRef>() => `web.${crypto.randomUUID()}
  */
 export class WebChannel implements Channel {
   readonly inbox = "Web chat";
+
+  /** `house`: the workspace whose web chat it is (its pages' addresses name it). */
+  constructor(private readonly house: string) {}
   private onMessage?: (message: InboundMessage) => Promise<string | void>;
   /** The refs of the owner's messages the channel was asked to remove while they went in (`removeMessage`). */
   private readonly withheld = new Set<MessageRef>();
@@ -105,6 +109,15 @@ export class WebChannel implements Channel {
   async retitle(_place: Place): Promise<void> {}
 
   async ensurePlace(_place: Place): Promise<void> {}
+
+  /**
+   * The web admin's page of an agent's place, relative (`/workspaces/<workspace>/chat/<bot>`): Household attaches it
+   * only under a notice in this channel (a messenger cannot open it).
+   */
+  async placeLink(place: Place): Promise<string | undefined> {
+    const pet = place.kind === "pet-thread" ? parsePlaceKey(place.id)?.pet : undefined;
+    return pet === undefined ? undefined : `/workspaces/${encodeURIComponent(this.house)}/chat/${encodeURIComponent(pet)}`;
+  }
 
   /** Nothing of the owner's message was kept here: it is only marked, so `host.write` says it was withheld. */
   async removeMessage(ref: MessageRef): Promise<void> {
