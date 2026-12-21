@@ -687,3 +687,19 @@ test("a deleted bot's drafts go, whatever the config says: a bot made again unde
   f.drafts.forget("work", "sibling");
   expect((await f.drafts.views("work")).map(({ pet, scout }) => `${pet}:${scout}`)).toEqual(["other:gauge"]);
 });
+
+test("a draft's notice goes where the bot drafted it, taken as it drafts: a turn that starts while the draft is checked never moves it", async () => {
+  const root = tempDir(), path = join(root, "config.yaml");
+  await Bun.write(path, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: { allow: [] }\n    features: { scouts: true }\n    pets:\n      sibling: {}\n`);
+  const config = new ConfigStore(path), store = new SqliteStore(join(root, "state.db"));
+  let turn = "the DM";
+  const announced: unknown[] = [];
+  const drafts = new ScoutDrafts({ config, store, capabilities: new Capabilities(config, store, async () => {}), applied: async () => {},
+    admit: () => ({ place: turn }),
+    announce: async (_house, _pet, _text, at) => { announced.push(at); return undefined; },
+  });
+  const drafting = drafts.draft(sibling, meter());
+  turn = "the family group"; // the draft is still being checked
+  await drafting;
+  expect(announced).toEqual([{ place: "the DM" }]);
+});
