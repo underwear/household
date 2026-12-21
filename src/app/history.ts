@@ -38,6 +38,8 @@ export interface Conversation {
    * none is (its name has only retired incarnations), so nothing is found.
    */
   floor: number | undefined;
+  /** The incarnation the name has now (none for a scout run): a search is for that life only. */
+  life?: string;
 }
 
 /**
@@ -57,13 +59,20 @@ export class History {
     private readonly limits = HISTORY_LIMITS,
   ) {}
 
-  async find(house: string, pet: string, args: HistoryArgs): Promise<HistoryResult> {
+  /**
+   * `life`: the caller's incarnation as its call came in (`PetIdentity.incarnation`). The search is that life's only:
+   * nothing when another has the name, as it starts or once it has read (the journal is the name's: a successor
+   * meanwhile would have its own records found under the predecessor's floor).
+   */
+  async find(house: string, pet: string, args: HistoryArgs, life?: string): Promise<HistoryResult> {
     const conversation = this.conversation(house, pet);
     if (!conversation) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     const filter = this.filter(house, pet, conversation, args);
     if (!this.budget(house, pet).take()) throw new HouseholdError(`too many history searches (over ${this.limits.perMinute} a minute): wait a little`);
-    if (!filter || conversation.floor === undefined) return { messages: [], more: false };
+    const none = { messages: [], more: false };
+    if (!filter || conversation.floor === undefined || (life !== undefined && conversation.life !== life)) return none;
     const { records, more } = await this.runner.search(filter);
+    if (this.conversation(house, pet)?.life !== conversation.life) return none;
     const channel = conversation.channels.find(({ id }) => id === filter.channel)!; // checked by `filter`
     const messages = records.map((record) => historyItem(record, channel, this.from(house, pet, record, conversation, filter.channel)));
     return { messages, more };

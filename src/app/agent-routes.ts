@@ -95,9 +95,9 @@ function reactTool(chat: Pick<Chat, "react">): McpTool<PetIdentity> {
       required: ["channel", "message", "emoji"],
       additionalProperties: false,
     },
-    async call({ house, pet }, { channel, message, emoji }) {
+    async call({ house, pet, incarnation }, { channel, message, emoji }) {
       if (typeof emoji !== "string") throw new HouseholdError("emoji must be a string");
-      return JSON.stringify(await chat.react(house, pet, idArg("channel", channel), idArg("message", message), emoji));
+      return JSON.stringify(await chat.react(house, pet, idArg("channel", channel), idArg("message", message), emoji, incarnation));
     },
   };
 }
@@ -135,7 +135,8 @@ function historyTool(history: Pick<History, "find">): McpTool<PetIdentity> {
       required: ["channel"],
       additionalProperties: false,
     },
-    async call({ house, pet }, { query, channel, from, since, until, before, limit }) {
+    // The caller's life as its request came in: a search never returns what a successor under the name got.
+    async call({ house, pet, incarnation }, { query, channel, from, since, until, before, limit }) {
       if (limit !== undefined && typeof limit !== "number") throw new HouseholdError(`limit must be a whole number from 1 to ${maxResults}`);
       const id = (name: string, value: unknown) => (value === undefined ? undefined : idArg(name, value));
       const args: HistoryArgs = {
@@ -147,7 +148,7 @@ function historyTool(history: Pick<History, "find">): McpTool<PetIdentity> {
         before: id("before", before),
         limit,
       };
-      return renderHistory(await history.find(house, pet, args));
+      return renderHistory(await history.find(house, pet, args, incarnation));
     },
   };
 }
@@ -188,9 +189,9 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       channel: { type: "string", description: "Household channel id returned by reply" },
       text: { type: "string", description: "Complete replacement text in the original message format" },
     } },
-    async call({ house, pet }, { id, channel, text }) {
+    async call({ house, pet, incarnation }, { id, channel, text }) {
       if (typeof text !== "string") throw new HouseholdError("text must be a string");
-      return JSON.stringify(await chat.editReply!(house, pet, idArg("channel", channel), idArg("id", id), text));
+      return JSON.stringify(await chat.editReply!(house, pet, idArg("channel", channel), idArg("id", id), text, incarnation));
     },
   });
   if (chat.places) tools.push({ name: "places", description: "List your available chat places and supported sideworker and scout placement modes. Use their id in reply, send_file, scout_spawn and sideworker_spawn. No vendor ids or credentials.", inputSchema: { type: "object", properties: {}, additionalProperties: false }, call: async ({ house, pet }) => JSON.stringify(chat.places!(house, pet)) });

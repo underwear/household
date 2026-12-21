@@ -36,6 +36,9 @@ const STOP_COMMAND = /^\/stop$/i;
 /** What a stop came to, for the one who pressed the button. */
 const STOP_TOASTS = { stopped: "Stopped", idle: "Nothing to stop", failed: "Could not stop" };
 
+/** What the web chat's owner is told who presses, through one bot's place, what is not in that place. */
+const NOT_HERE = "That is not in this bot's chat";
+
 /** What a person who is not the owner is told when they press one of Household's cards. */
 const OWNER_ONLY = "Only the owner can answer";
 /** What a channel calls content Household cannot take yet, as people do. */
@@ -421,9 +424,21 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   }
 
   /** The owner's press on choice `index` (shown as `label`) of post `ref` in `pet`'s web chat place; resolves to what they are told. */
-  hostPress(house: string, pet: string, ref: PostRef, index: number, label: string): Promise<string | void> {
+  async hostPress(house: string, pet: string, ref: PostRef, index: number, label: string): Promise<string | void> {
     const { host, place } = this.hostSpot(house, pet);
+    // Only what is in this bot's own place: a post (its reply, Household's card) recorded there, or its live status.
+    if (this.records.recordByRef(house, ref)?.place !== place.id && host.live(place).status?.ref !== ref) throw new HouseholdError(NOT_HERE);
     return host.press(place, ref, index, label);
+  }
+
+  /**
+   * Whether post `ref` is in `pet`'s own place of built-in `channel`: a record there (a reply, a card), or the place's
+   * live status post now.
+   */
+  private inPlaceOf(house: string, pet: string, channel: Channel, ref: PostRef): boolean {
+    const spot = this.channels.spotsOf(house, pet).spots.find((candidate) => candidate.channel === channel && this.channels.isBuiltin(house, candidate.key));
+    if (!spot) return false;
+    return this.records.recordByRef(house, ref)?.place === spot.place.id || channel.host?.live(spot.place).status?.ref === ref;
   }
 
   /** `pet`'s own place in the house's built-in channel (the web chat), with the host's way in; throws when there is none open. */
@@ -660,7 +675,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   }
 
   /** Edit only a single text reply authored by this pet; never notices, files, or another pet's post. */
-  async editReply(house: string, pet: string, channel: string, id: string, text: string): Promise<{ id: string; channel: string }> {
+  /** `life`: as for `reply`. */
+  async editReply(house: string, pet: string, channel: string, id: string, text: string, life?: string): Promise<{ id: string; channel: string }> {
+    this.admitted(house, pet, life);
     if (!text.trim()) throw new HouseholdError("the text is empty");
     if (text.length > this.limits.replyChars) throw new HouseholdError(`the text is over ${this.limits.replyChars} characters: shorten it`);
     if (carriesHouseholdTag(text)) throw new HouseholdError("the text carries a Household tag (household-…): not edited");
@@ -730,7 +747,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * is no such message, another pet's, or Household's own notice: nothing to probe), too many reactions, or the
    * channel refusing the emoji.
    */
-  async react(house: string, pet: string, channel: string, id: string, emoji: string): Promise<{ id: string; reaction: string | null }> {
+  /** `life`: as for `reply`. */
+  async react(house: string, pet: string, channel: string, id: string, emoji: string, life?: string): Promise<{ id: string; reaction: string | null }> {
+    this.admitted(house, pet, life);
     const { found, spots } = this.channels.spotsOf(house, pet);
     if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     let spot = this.channels.chosen(house, spots, channel);
@@ -790,6 +809,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return {
       channels,
       floor: this.records.incarnations.historyFloor(house, pet),
+      life: this.records.incarnations.current(house, pet)?.id,
       canReadTopics: (id) => { const key = this.records.channelKeyOf(house, id); return !!key && this.channels.canUseTopics(house, pet, key); },
       // As a message through that channel is trusted now: an owner every house has counts only through its built-in channel.
       trust: (ref, channel) => this.channels.trust(house, ref, this.records.channelKeyOf(house, channel) ?? ""),
@@ -1166,8 +1186,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     // Adapter interactions belong to their original author, never a replacement default bot.
     if (message.kind === "text" && message.interaction) {
       const source = message.replyTo && routable(this.records.recordByRef(house, message.replyTo));
+      // And to that author's life: a widget a replaced bot posted reaches nobody (never its successor).
       if (!source || source.sender.kind !== "pet" || source.sender.name !== source.pet || parsePlaceKey(source.place)?.channel !== key ||
-          !config.pets.includes(source.pet) || !configured.pets.some(p => p.name === source.pet)) return;
+          !config.pets.includes(source.pet) || !configured.pets.some(p => p.name === source.pet) || !this.ownNow(house, source.pet, source)) return;
       message = { ...message, place: source.place, relayed: true, external: { ...message.external, interaction: { source: "adapter", on: source.id } } };
     }
     // Telegram General is not an agent destination, even for mentions, replies, edits or commands.
@@ -1255,12 +1276,20 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     };
     const where = { ...(unplaced ? {} : { place: place.id }), ...(message.kept && Object.keys(message.kept).length > 0 ? { facts: message.kept } : {}) };
     // A press goes by the post pressed, so a channel without pets resolves them too.
-    if (message.kind === "choice") return this.choose(house, channel, config, message, envelope, where);
+    if (message.kind === "choice") {
+      // In a built-in channel (the web chat) a press is its place's own agent's, on what is in that place only.
+      if (this.channels.isBuiltin(house, key)) return pet ? this.choose(house, channel, config, message, envelope, where, pet.name) : undefined;
+      return this.choose(house, channel, config, message, envelope, where);
+    }
     if (!pet) return this.events.error(`workspace ${house}: a message through channel ${channelName(knownChannelKinds(), config)}, which has no bots, was ignored`);
     if (message.kind === "reaction") return this.reacted(house, pet.name, message, on, envelope, where);
     // An edit is for the pet that got the message it changes; one that has left the channel gets nothing more of it.
     if (original && original.pet !== pet.name) {
       return this.events.info(`workspace ${house}: an edit of ${original.id} was dropped: ${original.pet || "no bot"} got it, and is not in channel ${channelName(knownChannelKinds(), config)} now`);
+    }
+    // One of a message a replaced bot got: the bot now under the name never had it.
+    if (original && !this.ownNow(house, pet.name, original)) {
+      return this.events.info(`workspace ${house}: an edit of ${original.id} was dropped: the ${pet.name} that got it was replaced`);
     }
     // `/stop` in the pet's own place (not relayed, not an edit): Household stops the pet; the pet never gets it.
     // Kept by its ref in no journal, so a channel replaying it stops nothing twice.
@@ -1467,6 +1496,15 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return life === undefined ? now : { name: pet, life };
   }
 
+  /**
+   * Whether `record` is in `pet`'s journal now, past the history floor of the life its name has now: what a press, a
+   * widget interaction or an edit on it may still reach. A predecessor's (or one whose every life is retired) is not.
+   */
+  private ownNow(house: string, pet: string, record: ChatRecord): boolean {
+    const at = parsePlaceKey(record.place);
+    return !!at && this.records.inJournal(house, pet, this.records.channelId(house, at.channel), record.id, this.records.incarnations.historyFloor(house, pet));
+  }
+
   /** The pet in the life its name has now (its live incarnation's id; none for a scout run or a name with none). */
   private bind(house: string, pet: string): Bound {
     return { name: pet, life: this.records.incarnations.current(house, pet)?.id };
@@ -1531,8 +1569,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * owner can answer). Anything else (a card from an earlier run, the post of a pet gone from the house or from
    * this channel) says it is stale.
    */
-  private async choose(house: string, channel: Channel, config: ChannelConfig, choice: Choice, envelope: Envelope, where: Pick<Message, "place" | "facts">): Promise<string | void> {
+  /** `only`: the press came through `only`'s own place of a built-in channel; it moves nothing that is not in that place. */
+  private async choose(house: string, channel: Channel, config: ChannelConfig, choice: Choice, envelope: Envelope, where: Pick<Message, "place" | "facts">, only?: string): Promise<string | void> {
     if (this.resolved.has(choice.answersTo)) return;
+    if (only !== undefined && !this.inPlaceOf(house, only, channel, choice.answersTo)) return NOT_HERE;
     // A live message's stop button: the owner's, answered with a toast only (its post is the live message's to change).
     // One whose turn is not the pet's current one stops nothing (never another turn).
     const live = this.live.owns(choice.answersTo);
@@ -1548,7 +1588,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (card?.house === house) return envelope.from.trust === "owner" ? card.onPress(choice.index, choice.label) : OWNER_ONLY;
     const post = this.records.recordByRef(house, choice.answersTo);
     if (post?.resolved) return this.resolve(house, channel, choice.answersTo, "Already answered");
-    if (post && this.petsReply(house, post) && config.pets.includes(post.pet)) return this.pressedReply(house, channel, post, choice, envelope, where);
+    // A reply of the bot under the name now: a replaced bot's buttons reach nobody (its successor never wrote them).
+    if (post && this.petsReply(house, post) && config.pets.includes(post.pet) && this.ownNow(house, post.pet, post)) return this.pressedReply(house, channel, post, choice, envelope, where);
     await this.resolve(house, channel, choice.answersTo, "No longer relevant");
   }
 
@@ -1563,8 +1604,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    */
   private async pressedReply(house: string, channel: Channel, post: ChatRecord, choice: Choice, envelope: Envelope, where: Pick<Message, "place" | "facts">): Promise<void> {
     const { label } = choice;
+    const who = this.bind(house, post.pet);
     this.records.markResolved(house, post.ref);
     await this.resolve(house, channel, choice.answersTo, label);
+    // Replaced while its buttons went: the choice is for the bot that asked, which is gone.
+    if (this.bind(house, post.pet).life !== who.life) return this.events.info(`workspace ${house}: a press on ${post.id} was dropped: ${post.pet} was replaced meanwhile`);
     const event: HeaderEvent = { kind: "button", label, on: { id: post.id, excerpt: post.excerpt } };
     this.delivery.send(house, post.pet, { text: label, origin: "chat", ref: choice.ref, header: { event, ...envelope }, ...where });
   }
