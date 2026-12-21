@@ -10,6 +10,8 @@ import { PlatformIcon } from "./icon";
 import { Cell, FormGrid, List, ListRow, Page, Section } from "./layout";
 import { OwnersSection } from "./owners";
 import { RowActions, type SectionProps } from "./section";
+import { Link } from "./link";
+import { workspacePath } from "../router";
 
 export interface ChannelsPageProps extends SectionProps {
   /** The kinds of channel, with their own fields. */
@@ -51,6 +53,20 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
     >
       <Section hint="Chats this workspace is in.">
         <List columns="minmax(0, 1fr) fit-content(50%) auto" empty="No channels.">
+          {kinds.filter((kind) => kind.builtin).map((kind) => (
+            <ListRow key={kind.kind} actions={<Link href={workspacePath(house.name, "chat")} className="btn small">Open</Link>}>
+              <Cell>
+                <PlatformIcon platforms={platforms} platform={kind.platform} />
+                <span className="cell-lines">
+                  <span className="strong ellipsis">{kind.label}</span>
+                  <span className="hint">Built in: every bot, always on. Talk to any bot here, and give it secrets.</span>
+                </span>
+              </Cell>
+              <Cell label="Bots" wrap>
+                <span className="faint">Every bot</span>
+              </Cell>
+            </ListRow>
+          ))}
           {house.channels.map((channel) => (
             <ListRow key={channel.chat} actions={<RowActions onEdit={() => setEditing(channel)} onRemove={() => remove(channel)} />}>
               <Cell>
