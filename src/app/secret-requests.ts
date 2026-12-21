@@ -1,4 +1,5 @@
 import { CLOCK, type Clock } from "../core/clock";
+import { secretCommandShape } from "../core/secret-command";
 import type { House } from "../core/household";
 import { isWholeInternet } from "../core/network-policy";
 import { NAME_PATTERN } from "../core/names";
@@ -48,14 +49,6 @@ export interface SecretRequestOptions {
 }
 interface Request { house: string; pet: string; name: string; reason: string; id: string; env: string; header: string; hosts: string[]; expiresAt: number; controller: AbortController; cancelTimer(): void }
 interface Confirmation { house: string; pet?: string; name: string; env: string; header: string; value: string; controller: AbortController; cancelTimer(): void }
-const COMMAND = /^\s*\/secret(?:@\w+)?(?:\s|$)/i;
-/** What looks like the command though it is not one (`/secretqa …`, `/Secret:…`): held back all the same. */
-const LOOKS_LIKE = /^\s*\/secret/i;
-/**
- * A path, not the command (`/secrets/config.ts`, `/secret/x`: a `/` further on in its first word). Only text written
- * with `/` can be one: a command written in a channel's own spelling never is (`InboundMessage.commandSpelling`).
- */
-const PATH = /^\s*\/secret\S*\//i;
 /** What the owner is told of such a message. */
 const UNREADABLE = "That looked like /secret but I couldn't read it: nothing was sent.";
 const TOKEN = /(?:^|[^\p{L}\p{N}_])(?:ghp_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{4,}|(?:xox[bp]|xapp)-[A-Za-z0-9-]{4,}|AKIA[A-Z0-9]{4,}|-----BEGIN)/u;
@@ -237,7 +230,7 @@ export class SecretRequests {
     // Something the owner wrote themselves that looks like the command but is none (a typo, no space after it): never
     // a message to the bot nor a line of the history, in any channel; it is taken out as a secret would be, and they
     // are told why. Anyone else's text (a guest's, an owner's forward) is routed as any of theirs is.
-    if (input.owner && !input.relayed && LOOKS_LIKE.test(input.text) && !COMMAND.test(input.text) && (input.commandSpelling || !PATH.test(input.text))) {
+    if (input.owner && !input.relayed && secretCommandShape(input.text, input.commandSpelling) === "malformed") {
       input.text = "";
       if (input.retainsIncomingSecrets) await input.notice(`${UNREADABLE} This chat cannot remove your message: delete it yourself. ${USAGE}`).catch(() => {});
       else try { await input.remove(); await input.notice(`${UNREADABLE} ${USAGE}`).catch(() => {}); } catch {
@@ -245,7 +238,7 @@ export class SecretRequests {
       }
       return true;
     }
-    const command = COMMAND.test(input.text);
+    const command = secretCommandShape(input.text) === "command";
     if (!command && !(input.owner && TOKEN.test(input.text))) return false;
     let raw = input.text;
     input.text = "";
