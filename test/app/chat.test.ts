@@ -54,7 +54,8 @@ const FROM = '"from":{"id":"p1","name":"Oleg","trust":"owner"}';
 /** work's channel (its DM), as a header shows it. */
 const CHANNEL = { id: "c1", kind: "telegram-private", name: "Telegram Bot DM (threaded)", audience: "private" as const };
 
-function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWaitMs = 1000 } = {}) {
+/** `refused`: keys of channels that cannot open (a refused token): each says why instead. */
+function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWaitMs = 1000, refused = new Set<string>() } = {}) {
   const calls: string[] = [];
   const headers: any[] = [];
   const stops: { status: "stopped" | "idle" | "failed"; leftover?: string }[] = [];
@@ -98,6 +99,7 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
   const webs = new Map<string, WebChannel>();
   const open = (house: House, config: ChannelConfig): Opened => {
     if (config.kind === "web") return { channel: webs.get(house.name) ?? webs.set(house.name, new WebChannel()).get(house.name)! };
+    if (refused.has(channelKey(config))) return { problem: "its token was refused" };
     const name = `${house.name}/${channelKey(config)}`;
     const known = byKey.get(name);
     if (known && bots.get(known) === config.token) return { channel: known };
@@ -3045,7 +3047,7 @@ test("replies with no place: the bot's one messenger chat, the web chat when it 
   await two.stop();
 });
 
-test("Household's notices for a bot with a messenger chat go there, never to the web chat, even never written to", async () => {
+test("Household's notices for a bot whose messenger chat is open go there, not to the web chat, even never written to", async () => {
   const { chat, opened, records } = setup();
   await chat.setHouses([work()]);
   await chat.notice("work", "sibling", "Sibling started.", "notice");
@@ -3070,5 +3072,103 @@ test("the owner's press in the web chat answers a card there: it is the owner's,
   await chat.hostPress("work", "sibling", card.ref as PostRef, 0, "Really send");
   await waitFor(() => answered !== undefined);
   expect(answered).toBe(3);
+  await chat.stop();
+});
+
+test("a bot whose messenger chat could not open (a refused token) and was never written to: its notices go to the web chat (unavailable → web)", async () => {
+  const { chat, records, lines } = setup({ refused: new Set([KEY]) });
+  await chat.setHouses([work()]);
+  expect(chat.problem("work", KEY)).toBe("its token was refused");
+  await chat.notice("work", "sibling", "Sibling started.", "notice");
+  expect(records.recordById("work", "c2", "m1")).toMatchObject({ place: webPlace("sibling"), text: "Sibling started.", look: { kind: "notice" } });
+  expect(lines.some((line) => line.includes("notice dropped"))).toBe(false);
+  await chat.stop();
+});
+
+test("a replaced bot's buttons, widgets and edits reach nobody, its successor least of all: pressed, they are no longer relevant", async () => {
+  const { chat, opened, records, calls, lines } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const { incarnations } = records;
+  const replace = () => { incarnations.retire(incarnations.current("work", "sibling")!.id); incarnations.ensure("work", "sibling", "bot"); };
+  const postOf = (words: string) => `post-${channel.calls.findIndex((call) => call.includes(words)) + 1}`;
+  incarnations.ensure("work", "sibling", "bot");
+  await chat.reply("work", "sibling", "Pick one: the secret plan", [["A", "B"]]);
+  const button = postOf("Pick one");
+  await channel.say(text("to the old one", { place: SIBLING, ref: ref("old-msg") }));
+  replace();
+  calls.length = 0;
+  // A press on its buttons (anyone's to press): resolved as stale, its excerpt never delivered.
+  await channel.press(button, 0, "A", { place: SIBLING });
+  expect(channel.calls.at(-1)).toBe(`resolve ${button}: No longer relevant`);
+  // A widget's interaction on its post: dropped.
+  await channel.say(text("clicked", { place: SIBLING, replyTo: button as PostRef, interaction: true, ref: ref("widget") }));
+  // An edit of the message it got: dropped, not the new bot's.
+  await channel.say(text("to the old one, edited", { place: SIBLING, edits: ref("old-msg"), ref: ref("old-msg-2") }));
+  expect(calls).toEqual([]);
+  expect(JSON.stringify(calls)).not.toContain("secret plan");
+  expect(lines.some((line) => line.includes("an edit of m2 was dropped: the sibling that got it was replaced"))).toBe(true);
+  // The bot now under the name: its own buttons work, unless it is replaced while their press is taken.
+  await chat.reply("work", "sibling", "Again?", [["Yes"], ["No"]]);
+  const fresh = postOf("Again?");
+  await channel.press(fresh, 0, "Yes", { place: SIBLING });
+  expect(calls.filter((call) => call.startsWith("send work/sibling press-"))).toHaveLength(1);
+  await chat.reply("work", "sibling", "Once more?", [["Yes"]]);
+  const third = postOf("Once more?");
+  const resolve = channel.resolve.bind(channel);
+  channel.resolve = async (at, outcome) => { replace(); await resolve(at, outcome); };
+  await channel.press(third, 0, "Yes", { place: SIBLING });
+  expect(calls.filter((call) => call.startsWith("send work/sibling press-"))).toHaveLength(1);
+  expect(lines.some((line) => line.includes("was dropped: sibling was replaced meanwhile"))).toBe(true);
+  await chat.stop();
+});
+
+test("the web chat's press moves only what is in that bot's own place there: another bot's card, a messenger's card, another bot's live Stop are refused", async () => {
+  const { chat, opened, records, webs, calls } = setup();
+  await chat.setHouses([work()]);
+  const web = webs.get("work")!;
+  const place = (pet: string) => ({ id: webPlace(pet), kind: "pet-thread" as const, title: pet });
+  const notHere = "That is not in this bot's chat";
+  // Sibling's card in its web place; another of sibling's in the Telegram chat.
+  void chat.ownerCard("work", "sibling", steps(), new AbortController().signal, "web:admin");
+  void chat.ownerCard("work", "sibling", steps(), new AbortController().signal);
+  await waitFor(() => records.recordById("work", "c2", "m1") !== undefined && opened[0]!.calls.length === 1);
+  const webCard = records.recordById("work", "c2", "m1")!.ref as PostRef;
+  const telegramCard = "post-1" as PostRef;
+  await expect(chat.hostPress("work", "chair", webCard, 0, "Send")).rejects.toThrow(notHere);
+  await expect(chat.hostPress("work", "sibling", telegramCard, 0, "Send")).rejects.toThrow(notHere);
+  // Straight through the channel, the same: a press is its place's own agent's.
+  expect(await web.host!.press(place("chair"), webCard, 0, "Send")).toBe(notHere);
+  expect(await web.host!.press(place("sibling"), telegramCard, 0, "Send")).toBe(notHere);
+  expect(records.recordById("work", "c2", "m1")!.look?.choices).toEqual([["Send"], ["Don't send"]]);
+  expect(opened[0]!.calls).toHaveLength(1);
+  // Chair's turn in the web chat: its live Stop is not sibling's to press.
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "chair", turn: "t1", messages: [message({}, webPlace("chair"))] });
+  chat.onDelivery({ kind: "progress", house: "work", pet: "chair", event: { kind: "tool-started", tool: "Bash", summary: "sleep 100", action: { kind: "run", says: "Sleeps" }, turn: "t1", call: "t1-c" } });
+  await waitFor(() => web.host!.live(place("chair")).status?.view.state === "working");
+  const stop = web.host!.live(place("chair")).status!.ref;
+  await expect(chat.hostPress("work", "sibling", stop, 0, "Stop")).rejects.toThrow(notHere);
+  expect(await web.host!.press(place("sibling"), stop, 0, "Stop")).toBe(notHere);
+  expect(calls.filter((call) => call.startsWith("interrupt"))).toEqual([]);
+  // In its own place: its card moves, its Stop stops.
+  await chat.hostPress("work", "sibling", webCard, 0, "Send");
+  await waitFor(() => records.recordById("work", "c2", "m1")!.look?.choices?.[0]?.[0] === "Yes, send");
+  expect(await chat.hostPress("work", "chair", stop, 0, "Stop")).toBe("Stopped");
+  await chat.stop();
+});
+
+test("edit_reply and react are their caller's as the call came in, as reply is: refused once another has the name", async () => {
+  const { chat, records } = setup();
+  await chat.setHouses([work()]);
+  const { incarnations } = records;
+  const old = incarnations.ensure("work", "sibling", "bot")!.id;
+  const sent = await chat.reply("work", "sibling", "mine");
+  incarnations.retire(old);
+  const now = incarnations.ensure("work", "sibling", "bot")!.id;
+  const replaced = "You were replaced while this call was under way: nothing was sent";
+  await expect(chat.editReply("work", "sibling", sent.channel, sent.id, "changed", old)).rejects.toThrow(replaced);
+  await expect(chat.react("work", "sibling", sent.channel, sent.id, "👍", old)).rejects.toThrow(replaced);
+  // The bot now under the name is admitted, and the floor keeps it off its predecessor's post.
+  await expect(chat.react("work", "sibling", sent.channel, sent.id, "👍", now)).rejects.toThrow("m1 is not one of your messages");
   await chat.stop();
 });

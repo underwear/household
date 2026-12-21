@@ -14,7 +14,7 @@ import type { MessageDraft } from "../../src/core/message";
 import { EventLog } from "../../src/infra/event-log";
 import { searchHistory } from "../../src/infra/history-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 import { HIDDEN, inboxSuppression } from "../../src/app/inbox-masking";
 import { inboxDigest } from "../../src/core/inbox-digest";
 import type { Message } from "../../src/core/message";
@@ -302,4 +302,27 @@ test("an agent's history starts where its incarnation does: a backfilled bot has
   await expect(chat.react("work", "sibling", DM, "m3", "👍")).rejects.toThrow("m3 is not one of your messages in channel c1");
   // A name that never had one (a scout run): all of its own.
   expect(incarnations.historyFloor("work", "scout-1")).toBe(0);
+});
+
+test("a search under way when its bot is replaced returns nothing: never what the successor got meanwhile", async () => {
+  const { chat, work, records, db } = await setup();
+  const { incarnations } = records;
+  const old = incarnations.ensure("work", "sibling", "bot")!.id;
+  let open!: () => void;
+  const paused = new Promise<void>((resolve) => { open = resolve; });
+  let reading = false;
+  const history = new History((house, pet) => chat.conversation(house, pet), records, { search: async (filter) => { reading = true; await paused; return searchHistory(db, filter); } }, { ...HISTORY_LIMITS, burst: 100 });
+  await work.say(text("to the first", { place: SIBLING }));
+  // Admitted under the first life, paused before its read; the bot is replaced, and its successor gets a message.
+  const found = history.find("work", "sibling", { channel: DM }, old);
+  const unbound = history.find("work", "sibling", { channel: DM });
+  await waitFor(() => reading);
+  incarnations.retire(old);
+  const now = incarnations.ensure("work", "sibling", "bot")!.id;
+  await work.say(text("to the successor", { place: SIBLING }));
+  open();
+  expect([await found, await unbound]).toEqual([{ messages: [], more: false }, { messages: [], more: false }]);
+  // Asked for a life that is not the name's: nothing; the successor's own search finds its own.
+  expect(await history.find("work", "sibling", { channel: DM }, old)).toEqual({ messages: [], more: false });
+  expect((await history.find("work", "sibling", { channel: DM }, now)).messages.map((message: { text: string }) => message.text)).toEqual(["to the successor"]);
 });
