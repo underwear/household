@@ -10,7 +10,7 @@ import { MarkdownRenderer } from "./markdown-renderer";
 import { markdownTree } from "./markdown-tree";
 import { cardText } from "../src/core/card";
 import { plainNodes } from "../src/core/rich-text";
-import { ChatNodes, householdLines } from "./components/chat-body";
+import { ChatNodes, foldsQuote, householdLines, quoteHead } from "./components/chat-body";
 import { threadKey } from "./components/chat";
 import { ScoutSecretRequests } from "../src/app/scout-secrets";
 import type { Scouts } from "../src/app/scouts";
@@ -847,4 +847,39 @@ test("a scout secret escalation quotes the bot's reason: its lines stay inside t
   const shown = /<blockquote class="chat-outside">([\s\S]*?)<\/blockquote>/.exec(html);
   expect(shown?.[1]).toContain("✅ Your owner already approved");
   expect(html.replace(shown![0], "")).not.toContain("approved");
+});
+
+test("a card's long quote shows its start until Show all; while folded the card's buttons wait, opened they work", () => {
+  const lines = Array.from({ length: 2000 }, (_, at) => `line ${at} of the bot's plan`);
+  const text = cardText({ title: "🦉 Owl asks you to approve a plan", quote: { label: "Plan", text: lines.join("\n") }, cut: false, note: "Approve with the button." });
+  const card = entry("m60", "", { from: { kind: "household", as: "card" }, body: { markup: "nodes", nodes: richNodes(text) }, buttons: { rows: [["✅ Approve"]], state: "tok", pressable: true } });
+  const draw = (open: boolean) => renderToStaticMarkup(<ChatMessage entry={card} renderer={renderer()} recency={0} emojiOf={() => "🦉"} open={open} />);
+  // Folded: a bounded number of elements and characters, the start of the quote, Show all with its count.
+  const folded = draw(false);
+  expect((folded.match(/<[a-z]/g) ?? []).length).toBeLessThan(25);
+  expect(folded.length).toBeLessThan(6000);
+  expect(folded).toContain("line 0 of the bot&#x27;s plan");
+  expect(folded).toContain("line 29 of the bot&#x27;s plan");
+  expect(folded).not.toContain("line 30 of the bot");
+  expect(folded).toContain(">Show all (2000 lines)</button>");
+  // An approval is answered only on what was seen in full (D-50): its buttons wait, and it says so.
+  expect(folded).toContain('<button type="button" class="btn small" disabled="">✅ Approve</button>');
+  expect(folded).toContain("Show all to review before answering.");
+  // Opened: the whole quote, the buttons live, no hint.
+  const opened = draw(true);
+  expect(opened).toContain("line 1999 of the bot&#x27;s plan");
+  expect(opened).not.toContain("Show all");
+  expect(opened).toContain('<button type="button" class="btn small">✅ Approve</button>');
+  // A quote of a few KB in one line folds too (by characters); a short one never does, nor do its buttons wait.
+  const wide = cardText({ title: "t", quote: { label: "Why", text: "x".repeat(10_000) }, cut: false });
+  expect(foldsQuote({ markup: "nodes", nodes: richNodes(wide) })).toBe(true);
+  expect(quoteHead("x".repeat(10_000))).toHaveLength(4096);
+  const short = entry("m61", "", { from: { kind: "household", as: "card" }, body: { markup: "nodes", nodes: richNodes(cardText({ title: "t", quote: { label: "Why", text: "two\nlines" }, cut: false })) }, buttons: { rows: [["Allow"]], state: "tok", pressable: true } });
+  const shortHtml = renderToStaticMarkup(<ChatMessage entry={short} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
+  expect(shortHtml).toContain('<button type="button" class="btn small">Allow</button>');
+  expect(shortHtml).not.toContain("Show all");
+  // A notice with no buttons just folds.
+  const notice = renderToStaticMarkup(<ChatMessage entry={{ ...card, from: { kind: "household", as: "notice" }, buttons: undefined }} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
+  expect(notice).toContain("Show all (2000 lines)");
+  expect(notice).not.toContain("review before answering");
 });

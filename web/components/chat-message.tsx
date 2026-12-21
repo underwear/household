@@ -1,7 +1,8 @@
 import { entryLinkAllowed } from "../../src/core/chat-view";
 import type { ChatEntryView } from "../api";
 import type { MarkdownRenderer } from "../markdown-renderer";
-import { ChatBodyView } from "./chat-body";
+import { useMemo, useState } from "react";
+import { ChatBodyView, foldsQuote, QuoteFold } from "./chat-body";
 import type { LocalBubble } from "./chat-session";
 import { Link } from "./link";
 
@@ -36,6 +37,8 @@ export interface ChatMessageProps {
   /** Its buttons changed under a press: it shows them as they are now, and says so. */
   changed?: boolean;
   onPress?: (index: number) => void;
+  /** Its long quotes start shown whole (a test's; the chat starts them folded). */
+  open?: boolean;
 }
 
 /**
@@ -48,11 +51,19 @@ export interface ChatMessageProps {
  * - content Household passed on (another bot's message, an inbox's event, outside text it relayed) quoted, under its
  *   source ("Household passed on" for relayed text), never as Household's words.
  * Then its buttons (pressable or not), what they came to, its link and reaction.
+ *
+ * A long quote in Household's frame (`quoteFolds`) shows its start until "Show all", so a page of long cards stays
+ * light; only then is the rest mounted. While it is folded, the card's buttons wait (D-50: an approval is answered only
+ * on what was seen in full), with a line saying so.
  */
-export function ChatMessage({ entry, renderer, recency, emojiOf, pressing, changed, onPress }: ChatMessageProps) {
+export function ChatMessage({ entry, renderer, recency, emojiOf, pressing, changed, onPress, open: startOpen = false }: ChatMessageProps) {
   const { from } = entry;
   const framed = from.kind === "household" && from.as !== "earlier";
-  const body = <ChatBodyView id={entry.id} body={entry.body} renderer={renderer} recency={recency} framed={framed} />;
+  const [open, setOpen] = useState(startOpen);
+  const folds = useMemo(() => framed && foldsQuote(entry.body), [framed, entry.body]);
+  const folded = folds && !open;
+  const fold = useMemo(() => ({ open: !folded, show: () => setOpen(true) }), [folded]);
+  const body = <QuoteFold.Provider value={fold}><ChatBodyView id={entry.id} body={entry.body} renderer={renderer} recency={recency} framed={framed} /></QuoteFold.Provider>;
   const tags = (
     <>
       {entry.relayed && <span className="tag" title="Someone else's words, passed on">passed on</span>}
@@ -70,7 +81,7 @@ export function ChatMessage({ entry, renderer, recency, emojiOf, pressing, chang
                 {row.map((label) => {
                   const mine = index++;
                   return (
-                    <button key={mine} type="button" className="btn small" disabled={!entry.buttons!.pressable || pressing} onClick={() => onPress?.(mine)}>
+                    <button key={mine} type="button" className="btn small" disabled={!entry.buttons!.pressable || pressing || folded} onClick={() => onPress?.(mine)}>
                       {label}
                     </button>
                   );
@@ -79,6 +90,7 @@ export function ChatMessage({ entry, renderer, recency, emojiOf, pressing, chang
             ));
           })()}
           {entry.buttons.note && <p className="hint">{entry.buttons.note}</p>}
+          {folded && <p className="hint busy" role="note">Show all to review before answering.</p>}
           {changed && <p className="hint busy" role="status">These buttons changed: look again.</p>}
         </div>
       )}

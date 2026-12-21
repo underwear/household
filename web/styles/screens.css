@@ -611,3 +611,6 @@ button.setup-head:hover .setup-name { color: var(--ink); }
 .chat-rich pre { margin: var(--space-2) 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--field); overflow-x: auto; font: 400 var(--text-md)/1.5 var(--font-mono); }
 /* Household's own words keep their line breaks (a card's fields, a quote's lines) without an element per line. */
 .chat-rich.chat-lines { white-space: pre-wrap; }
+/* Entries off screen are not laid out (a page of long cards stays light); their last size is remembered. */
+.chat-msg { content-visibility: auto; contain-intrinsic-size: auto 120px; }
+.chat-show-all { display: block; margin-top: var(--space-2); }

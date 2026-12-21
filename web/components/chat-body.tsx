@@ -1,7 +1,54 @@
-import { memo, startTransition, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, startTransition, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ChatBody, ChatNode } from "../../src/core/chat-view";
 import { isBlock, linkAllowed } from "../../src/core/chat-view";
+import { richText } from "../../src/core/rich-text";
 import { markdownKey, type MarkdownRenderer, type PageEntry } from "../markdown-renderer";
+
+/** A quote in Household's frame longer than this (lines, or characters) shows its start until "Show all". */
+export const QUOTE_LINES = 30;
+export const QUOTE_CHARS = 4096;
+
+/** How many lines `text` has. */
+const linesOf = (text: string) => { let lines = 1; for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) lines++; return lines; };
+
+/** Whether a quote's text is long enough to fold: past `QUOTE_LINES` lines or `QUOTE_CHARS` characters. */
+export const quoteFolds = (text: string) => text.length > QUOTE_CHARS || linesOf(text) > QUOTE_LINES;
+
+/** What a folded quote shows: its first `QUOTE_LINES` lines, at most `QUOTE_CHARS` characters. */
+export function quoteHead(text: string): string {
+  let end = 0;
+  for (let line = 0; line < QUOTE_LINES && end !== -1; line++) end = text.indexOf("\n", end + (line === 0 ? 0 : 1));
+  return text.slice(0, Math.min(end === -1 ? text.length : end, QUOTE_CHARS));
+}
+
+/** Whether a body holds a quote that folds (Household's own nodes: a card quoting a bot's long words). */
+export function foldsQuote(body: ChatBody): boolean {
+  if (body.markup !== "nodes") return false;
+  const walk = (nodes: readonly ChatNode[]): boolean => nodes.some((node) => node.t === "quote" ? quoteFolds(richText(node.c)) : "c" in node && walk(node.c));
+  return walk(body.nodes);
+}
+
+/**
+ * Whether a message's long quotes are shown whole (`open`), and how to show them (`show`). Without a provider, they are:
+ * only a message that folds them (`ChatMessage`) says otherwise.
+ */
+export const QuoteFold = createContext<{ open: boolean; show: () => void }>({ open: true, show: () => {} });
+
+/**
+ * A quote in Household's frame: outside content. A long one (`quoteFolds`) shows its start as text and "Show all (n
+ * lines)" until its message opens it; only then is the rest mounted.
+ */
+function FramedQuote({ node }: { node: { c: ChatNode[] } }) {
+  const fold = useContext(QuoteFold);
+  const text = useMemo(() => richText(node.c), [node]);
+  if (fold.open || !quoteFolds(text)) return <blockquote className="chat-outside">{node.c.map((child, at) => element(child, at, false))}</blockquote>;
+  return (
+    <blockquote className="chat-outside chat-folded">
+      {quoteHead(text)}…
+      <button type="button" className="text-btn chat-show-all" onClick={fold.show}>Show all ({linesOf(text)} lines)</button>
+    </blockquote>
+  );
+}
 
 /** A message's text, as plain text: its line breaks kept, nothing read as markup. */
 export function PlainText({ text }: { text: string }) {
@@ -134,7 +181,7 @@ function element(node: ChatNode, key: number, framed = false): ReactNode {
   const children = (inner = framed) => "c" in node ? node.c.map((child, at) => element(child, at, inner)) : null;
   switch (node.t) {
     case "text": return node.v;
-    case "quote": return framed ? <blockquote key={key} className="chat-outside">{children(false)}</blockquote> : <blockquote key={key}>{children()}</blockquote>;
+    case "quote": return framed ? <FramedQuote key={key} node={node} /> : <blockquote key={key}>{children()}</blockquote>;
     case "code": return framed ? <code key={key} className="chat-value">{node.v}</code> : <code key={key}>{node.v}</code>;
     case "p": return <p key={key}>{children()}</p>;
     case "h": { const Heading = HEADINGS[Math.min(Math.max((node.level ?? 3) - 1, 0), 5)]!; return <Heading key={key}>{children()}</Heading>; }
