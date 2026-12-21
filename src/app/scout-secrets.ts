@@ -2,7 +2,7 @@ import type { PetIdentity } from '../infra/agent-api';
 import type { McpTool } from '../infra/mcp-server';
 import { unquoted, type SecretInput } from './secret-requests';
 import type { Scouts } from './scouts';
-import { html } from '../core/card';
+import { cardText, html } from '../core/card';
 import { HouseholdError } from "../core/errors";
 import { quietly } from './quietly';
 /**
@@ -27,7 +27,9 @@ export class ScoutSecretRequests {
     timer.unref?.();
     this.pending.set(run.id,{key:k,expires:Date.now()+600_000,confirming:false,timer});
     try {
-      await this.notice(scout,`<b>${html(name)} asked ${html(pet)} for a secret, and ${html(pet)} asks you</b>\n\nSecret: <code>${k}</code>${reason?.trim()?`\nWhy: ${html(reason.trim())}`:''}\n\nTo give it, reply <code>/secret &lt;value&gt;</code> here, in this private chat with it: Household deletes your command and asks you to confirm. The value will be inside this scout's VM, for this run only. To refuse, ignore this: it expires in 10 minutes.`);
+      // The bot's reason is its words, never Household's: quoted under "Why", whatever lines it holds.
+      const why=typeof reason==='string'&&reason.trim()?{quote:{label:'Why',text:reason.trim()},cut:true as const}:{};
+      await this.notice(scout,cardText({title:`${html(name)} asked ${html(pet)} for a secret, and ${html(pet)} asks you`,...why,facts:[`Secret: <code>${html(k)}</code>`],note:"To give it, reply <code>/secret &lt;value&gt;</code> here, in this private chat with it: Household deletes your command and asks you to confirm. The value will be inside this scout's VM, for this run only. To refuse, ignore this: it expires in 10 minutes."}));
     } catch(error) { clearTimeout(timer);this.pending.delete(run.id);throw error; }
     return {status:'waiting_owner'};
   }

@@ -164,8 +164,11 @@ export interface OwnerCard<S> {
   text: string;
   format?: "plain" | "html";
   start: S;
-  /** Its look in `state`: choices to press, or its answer (`interim`: one it still works on, as «Sending…»). */
-  view(state: S): { choices: Choices; note?: string; text?: string } | { outcome: string; text?: string; interim?: boolean };
+  /**
+   * Its look in `state`: choices to press, or its answer (`interim`: one it still works on, as «Sending…»). The answer
+   * is written under its text, unless that text already says it (`said`: one result line, never two).
+   */
+  view(state: S): { choices: Choices; note?: string; text?: string } | { outcome: string; text?: string; interim?: boolean; said?: true };
   press(state: S, index: number): S;
   /** Optional asynchronous action after an owner press (e.g. opening an approved preview). */
   act?(state: S, index: number): Promise<S>;
@@ -748,7 +751,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     let split = false;
     let settled = false;
     let pressing = false;
-    const finish = (outcome?: string, replacement?: string, interim = false) => {
+    const finish = (outcome?: string, replacement?: string, interim = false, said = false) => {
       if (settled) return;
       settled = true;
       this.ownerChoices.get(channel)?.delete(abort);
@@ -760,7 +763,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         // A card replaced by its answer ends with it; one that cannot hold it (split over several posts) gets it in a
         // short notice of its own, its buttons gone: the answer is never lost.
         const line = outcome ?? (replacement === undefined ? "Request closed" : undefined);
-        const text = replacement === undefined ? undefined : line === undefined ? replacement : `${replacement}\n\n${card.format === "html" ? html(line) : line}`;
+        const text = replacement === undefined ? undefined : line === undefined || said ? replacement : `${replacement}\n\n${card.format === "html" ? html(line) : line}`;
         const at = ref;
         if (text !== undefined && split) void this.editCard(at, () => this.cardLine(house, who, channel, spot.place, at, line ?? "Request closed", headline, start));
         else if (text !== undefined) void this.editCard(at, () => channel.setChoices(at, [], undefined, { text, format: card.format }).catch(() => this.cardLine(house, who, channel, spot.place, at, line ?? "Request closed", headline, start)));
@@ -808,7 +811,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
             state = changed;
           } finally { pressing = false; }
           const next = card.view(state);
-          if ("outcome" in next) return finish(next.outcome, next.text, next.interim);
+          if ("outcome" in next) return finish(next.outcome, next.text, next.interim, next.said === true);
           shown = next;
           await channel.setChoices(posted, next.choices, next.note, next.text === undefined ? undefined : { text: next.text, format: card.format }).catch((error) => {
             // The buttons shown stay the ones that answer.
