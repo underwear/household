@@ -66,10 +66,11 @@ function replyTool(chat: Pick<Chat, "reply">): McpTool<PetIdentity> {
       additionalProperties: false,
     },
     // A channel is only ever Household's id, checked by Chat (one the pet is in).
-    async call({ house, pet }, { text, buttons, channel, format, place }) {
+    // Bound to the caller's incarnation as its request came in: a reply of an agent replaced meanwhile is refused.
+    async call({ house, pet, incarnation }, { text, buttons, channel, format, place }) {
       if (typeof text !== "string") throw new HouseholdError("text must be a string");
       if (format !== undefined && format !== "regular" && format !== "rich") throw new HouseholdError("format must be regular or rich");
-      const sent = await chat.reply(house, pet, text, rowsOf(buttons), channel === undefined ? undefined : idArg("channel", channel), format, place === undefined ? undefined : idArg("place", place));
+      const sent = await chat.reply(house, pet, text, rowsOf(buttons), channel === undefined ? undefined : idArg("channel", channel), format, place === undefined ? undefined : idArg("place", place), incarnation);
       return JSON.stringify(sent);
     },
   };
@@ -173,9 +174,9 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
     }, {
       name: "channel_tool", description: "Call an adapter tool discovered with channel_tools. Pass its exact name, arguments, and destination place. For tools targeting an own-post, pass the Household id returned by an earlier call. Widget clicks arrive as user messages; update widget data to respond.",
       inputSchema: { type: "object", properties: { name: { type: "string" }, arguments: { type: "object" }, place: { type: "string" }, id: { type: "string" } }, required: ["name", "arguments"], additionalProperties: false },
-      call: async ({ house, pet }, args, signal) => {
+      call: async ({ house, pet, incarnation }, args, signal) => {
         if (typeof args.name !== "string" || !args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments)) throw new HouseholdError("name and arguments are required");
-        return JSON.stringify(await chat.channelTool!(house, pet, args.name, args.arguments as Record<string, unknown>, textArg("place", args.place), textArg("id", args.id), signal));
+        return JSON.stringify(await chat.channelTool!(house, pet, args.name, args.arguments as Record<string, unknown>, textArg("place", args.place), textArg("id", args.id), signal, incarnation));
       },
     });
   }

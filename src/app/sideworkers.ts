@@ -314,8 +314,10 @@ export class Sideworkers {
    * (by its public id, so not the bot's later turns) to the same channel. Chat's applied view alone is not enough:
    * until a pending reload is done it keeps a channel the saved config dropped.
    */
-  private stillThere(caller: PetIdentity, captured: { channel: string; publicOrigin: string }, saved: House): boolean {
-    if (!saved.channels.some(channel => channelKey(channel) === captured.channel && channel.pets.includes(caller.pet))) return false;
+  private stillThere(caller: PetIdentity, captured: { channel: string; publicOrigin: string; ownPlace?: true }, saved: House): boolean {
+    // The web chat is in no config: every bot the saved config has is in it.
+    const listed = captured.ownPlace ? saved.pets.some(pet => pet.name === caller.pet) : saved.channels.some(channel => channelKey(channel) === captured.channel && channel.pets.includes(caller.pet));
+    if (!listed) return false;
     try { return this.deps.place(caller.house, caller.pet, captured.publicOrigin).channel === captured.channel; }
     catch { return false; }
   }

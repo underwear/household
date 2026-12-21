@@ -376,8 +376,9 @@ export class Scouts {
    * Chat still resolves it (by its public id, so not the pet's later turns) to the same channel. Chat's applied view
    * alone is not enough: until a pending reload is done it keeps a channel the saved config dropped.
    */
-  private stillThere(c:PetIdentity,captured:{channel:string;publicOrigin:string},saved:House) {
-    if(!saved.channels.some(ch=>channelKey(ch)===captured.channel&&ch.pets.includes(c.pet)))return false;
+  private stillThere(c:PetIdentity,captured:{channel:string;publicOrigin:string;ownPlace?:true},saved:House) {
+    // The web chat is in no config: every bot the saved config has is in it.
+    if(!(captured.ownPlace?saved.pets.some(p=>p.name===c.pet):saved.channels.some(ch=>channelKey(ch)===captured.channel&&ch.pets.includes(c.pet))))return false;
     try { return this.deps.place(c.house,c.pet,captured.publicOrigin).channel===captured.channel; }
     catch { return false; }
   }
