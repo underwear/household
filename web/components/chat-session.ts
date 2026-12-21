@@ -1,8 +1,11 @@
 import { ApiError, type ChatEntryView, type ChatLiveView, type ChatPageView, type ChatPress, type ChatSent, type ChatChannelsView } from "../api";
-import { ChatPoller, mergeEntries, type ChatPollOptions, type PollClock } from "./chat-poll";
+import { CHAT_POLL, ChatPoller, entrySeq, mergeEntries, type ChatPollOptions, type PollClock } from "./chat-poll";
 
-/** A draft that is a `/secret`: masked as it is typed, never stored, never shown again once sent. */
+/** A draft that starts like a `/secret`: from then on the composer is in secret mode (masked, never shown again once sent). */
 export const isSecretDraft = (text: string) => /^\s*\/secret/i.test(text);
+
+/** A well-formed `/secret` command, as Household takes one (`COMMAND` in `app/secret-requests.ts`). */
+export const isSecretCommand = (text: string) => /^\s*\/secret(?:@\w+)?(?:\s|$)/i.test(text);
 
 /** What a chat needs of the daemon's API (`api.chat…`; a test gives a fake). */
 export interface ChatSessionApi {
@@ -64,12 +67,22 @@ export function sentOutcome(sent: ChatSent): "delivered" | "withheld" | "rejecte
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+/** How many pages back a poll reads to close a gap after a long absence; past them it starts the chat from the newest. */
+const GAP_PAGES = 10;
+const MADE_AGAIN = "This bot was made again: this is its new conversation. Nothing was sent.";
+
 /**
  * One bot's web chat as the page shows it, outside React: what it holds (`state`, told to `subscribe`rs), the poll of
  * its newest page (`ChatPoller`), and what the owner does in it: load earlier messages, write, press a button, stop
- * the bot. Writes carry the incarnation the chat was opened on; a 409 for them opens it again ("This bot was made
- * again"). A press carries the token of what it was pressed on; a 409 swaps in the message as it shows now.
- * A `/secret` is never kept: its bubble says "Withheld", and the text is gone with the call.
+ * the bot.
+ * - Opening it reads which bot it is; a failure is tried again after 3 s, then every 10 s.
+ * - A poll whose page does not reach the newest message shown (many came while the tab was hidden) reads back to it
+ *   before merging, so no message is left out between them.
+ * - Every read carries a generation: one that started before a write, a press or a Stop came back is dropped, and a
+ *   fresh one follows, so an old page never undoes what the answer showed.
+ * - Writes carry the incarnation the chat was opened on; a 409 for them opens it again ("This bot was made again").
+ *   A press carries the token of what it was pressed on; a 409 swaps in the message as it shows now.
+ * - A `/secret` is never kept: its bubble says "Withheld", and the text is gone with the call.
  */
 export class ChatSession {
   state: ChatSessionState = initial();
@@ -79,6 +92,13 @@ export class ChatSession {
   private closed = false;
   /** The tab is visible: the poll made when the chat opens starts as it is. */
   private shown = true;
+  /** Bumped when a write, press or Stop comes back: reads started before it are stale. */
+  private generation = 0;
+  /** Opening failed this many times in a row; its retry. */
+  private openFailures = 0;
+  private retry?: unknown;
+  /** Opened again after a write's 409: the incarnation it had, and what the daemon said. */
+  private reopened?: { from: string | null; refusal: string };
 
   constructor(
     private readonly house: string,
@@ -86,7 +106,7 @@ export class ChatSession {
     private readonly api: ChatSessionApi,
     private readonly clock: PollClock,
     private readonly notify: (text: string, warning?: boolean) => void,
-    private readonly options?: ChatPollOptions,
+    private readonly options: ChatPollOptions = CHAT_POLL,
   ) {}
 
   subscribe(listener: () => void): () => void {
@@ -100,21 +120,34 @@ export class ChatSession {
     for (const listener of this.listeners) listener();
   }
 
-  /** Reads which bot it is (its incarnation now), then starts the poll of its newest page. */
+  /** Reads which bot it is (its incarnation now), then starts the poll of its newest page; tried again on failure. */
   async open(): Promise<void> {
     this.poller?.stop();
+    this.poller = undefined;
+    this.cancelRetry();
+    let view: ChatChannelsView;
     try {
-      const view = await this.api.chatChannels(this.house, this.pet);
-      const channel = view.channels[0];
-      this.set({ incarnation: view.incarnation, writable: channel?.writable ?? false, home: channel?.home ?? false });
+      view = await this.api.chatChannels(this.house, this.pet);
     } catch (error) {
+      if (this.closed) return;
+      this.openFailures++;
       this.set({ status: "failed", problem: message(error) });
+      const [first, later] = this.options.backoffMs;
+      this.retry = this.clock.setTimeout(() => { this.retry = undefined; void this.open(); }, this.openFailures === 1 ? first : later);
       return;
     }
     if (this.closed) return;
+    this.openFailures = 0;
+    const channel = view.channels[0];
+    const reopened = this.reopened;
+    this.reopened = undefined;
+    this.set({
+      incarnation: view.incarnation, writable: channel?.writable ?? false, home: channel?.home ?? false, problem: undefined,
+      ...(reopened ? { notice: view.incarnation !== reopened.from ? MADE_AGAIN : reopened.refusal } : {}),
+    });
     this.poller = new ChatPoller(
-      (signal) => this.api.chatMessages(this.house, this.pet, {}, signal),
-      { page: (view) => this.page(view), failed: (problem) => this.set({ problem }), idle: (idle) => this.set({ idle }) },
+      (signal) => this.read(signal),
+      { page: (page) => this.page(page), failed: (problem) => this.set({ problem }), idle: (idle) => this.set({ idle }) },
       this.clock,
       this.options,
     );
@@ -122,8 +155,15 @@ export class ChatSession {
     this.poller.start();
   }
 
+  private cancelRetry(): void {
+    if (this.retry === undefined) return;
+    this.clock.clearTimeout(this.retry);
+    this.retry = undefined;
+  }
+
   close(): void {
     this.poller?.stop();
+    this.cancelRetry();
     this.closed = true;
     this.listeners.clear();
   }
@@ -138,17 +178,53 @@ export class ChatSession {
     this.poller?.visible(shown);
   }
 
+  /** A write, press or Stop came back: reads under way are stale, and a fresh one follows. */
+  private changed(): void {
+    this.generation++;
+    this.poller?.refresh();
+  }
+
+  /** The newest page, with what it skipped read back to the newest message shown; undefined when it went stale meanwhile. */
+  private async read(signal: AbortSignal): Promise<ChatPage | undefined> {
+    const generation = this.generation;
+    const view = await this.api.chatMessages(this.house, this.pet, {}, signal);
+    const page = await this.filled(view, signal);
+    return generation === this.generation ? page : undefined;
+  }
+
+  /**
+   * `view` with the messages between it and the newest one shown (read back by `before`); when that is more than
+   * `GAP_PAGES` pages, the chat starts again from what was read (`reset`), with "Load earlier" for the rest.
+   */
+  private async filled(view: ChatPageView, signal: AbortSignal): Promise<ChatPage> {
+    const newest = this.state.entries.at(-1);
+    const shownSeq = newest && entrySeq(newest.id);
+    if (shownSeq === undefined) return view;
+    let earlier: ChatEntryView[] = [];
+    let more = view.more;
+    for (let pages = 0; ; pages++) {
+      const oldest = earlier[0] ?? view.entries[0];
+      const oldestSeq = oldest && entrySeq(oldest.id);
+      if (!oldest || oldestSeq === undefined || oldestSeq <= shownSeq || !more) return { ...view, entries: [...earlier, ...view.entries], more };
+      if (pages === GAP_PAGES) return { ...view, entries: [...earlier, ...view.entries], more, reset: true };
+      const back = await this.api.chatMessages(this.house, this.pet, { before: oldest.id }, signal);
+      earlier = [...back.entries, ...earlier];
+      more = back.more;
+    }
+  }
+
   /** The newest page, read again: merged in by id; the pending bubbles whose message came are gone. */
-  private page(view: ChatPageView): void {
+  private page(view: ChatPage): void {
     const { entries } = this.state;
-    const entriesNow = mergeEntries(entries, view.entries);
+    const entriesNow = view.reset ? mergeEntries([], view.entries) : mergeEntries(entries, view.entries);
     const ids = new Set(entriesNow.map((entry) => entry.id));
     // "Load earlier" is the first page's to say until earlier ones are loaded: then theirs.
     const oldest = entries[0]?.id;
-    const more = oldest === undefined || view.entries.some((entry) => entry.id === oldest) ? view.more : this.state.more;
+    const more = view.reset ? true : oldest === undefined || view.entries.some((entry) => entry.id === oldest) ? view.more : this.state.more;
     this.set({
       status: "ready",
       problem: undefined,
+      writable: view.channel.writable,
       entries: entriesNow,
       more,
       live: view.live,
@@ -171,7 +247,8 @@ export class ChatSession {
 
   /**
    * The owner's words to the bot. A pending bubble shows them until their message is read back; a `/secret` shows
-   * only "Withheld". What could not be sent comes back to the composer (`restore`), never a `/secret`'s.
+   * only "Withheld". What could not be sent comes back to the composer (`restore`), never a `/secret`'s. A 409 (the
+   * bot replaced, before or as it took them) opens the chat again.
    */
   async send(text: string): Promise<{ restore?: string }> {
     if (!text.trim()) return {};
@@ -194,24 +271,25 @@ export class ChatSession {
         return restore;
       } else if ("id" in sent && sent.id && !secret) swap({ key, kind: "pending", text, id: sent.id, ...(after ? { after } : {}) });
       else drop();
-      this.poller?.refresh();
       return {};
     } catch (error) {
       drop();
       if (error instanceof ApiError && error.status === 409) await this.reopen(message(error));
       else this.notify(message(error), true);
       return restore;
+    } finally {
+      this.changed();
     }
   }
 
   /** A write was refused for the incarnation it carried: the chat opens again, on the bot as it is now. */
   private async reopen(refusal: string): Promise<void> {
-    const before = this.state.incarnation;
+    const from = this.state.incarnation;
     this.poller?.stop();
-    this.state = { ...initial(), incarnation: before };
+    this.poller = undefined;
+    this.reopened = { from, refusal };
+    this.state = { ...initial(), incarnation: from };
     await this.open();
-    const again = this.state.incarnation !== before;
-    this.set({ notice: again ? "This bot was made again: this is its new conversation. Nothing was sent." : refusal });
   }
 
   /** A press on button `index` of `entry`; a 409 swaps in the message as it shows now, and says so. */
@@ -223,7 +301,6 @@ export class ChatSession {
     try {
       const { answer } = await this.api.chatPress(this.house, this.pet, { message: entry.id, index, state: buttons.state });
       if (answer) this.notify(answer);
-      this.poller?.refresh();
     } catch (error) {
       const now = conflictEntry(error);
       if (now) {
@@ -232,6 +309,7 @@ export class ChatSession {
       } else this.notify(message(error), true);
     } finally {
       this.set({ pressing: undefined });
+      this.changed();
     }
   }
 
@@ -243,11 +321,14 @@ export class ChatSession {
     try {
       const { answer } = await this.api.chatPress(this.house, this.pet, { status: ref });
       if (answer) this.notify(answer);
-      this.poller?.refresh();
     } catch (error) {
       this.notify(message(error), true);
     } finally {
       this.set({ pressing: undefined });
+      this.changed();
     }
   }
 }
+
+/** A newest page as a poll gives it: `reset` when what it skipped was too much to read back (the chat starts from it). */
+type ChatPage = ChatPageView & { reset?: true };

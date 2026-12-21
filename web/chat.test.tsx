@@ -4,13 +4,13 @@ import { ApiError, type BotView, type ChatEntryView, type ChatPageView } from ".
 import { chatListOrder, ChatList, agentState, type ChatAgent } from "./components/chat-list";
 import { ChatMessage, LocalMessage } from "./components/chat-message";
 import { ChatPoller, mergeEntries, type PollClock } from "./components/chat-poll";
-import { ChatSession, isSecretDraft, sentOutcome, type ChatSessionApi } from "./components/chat-session";
-import { ChatThread, Composer, composerField, draftKey, keepDraft, keptDraft, sendsOnKey, botNotice } from "./components/chat-thread";
+import { ChatSession, isSecretCommand, isSecretDraft, sentOutcome, type ChatSessionApi } from "./components/chat-session";
+import { attachSession, ChatThread, Composer, composerChange, composerField, composerSubmit, EMPTY_COMPOSER, MALFORMED_SECRET, sendsOnKey, botNotice } from "./components/chat-thread";
 import { MarkdownRenderer } from "./markdown-renderer";
 import { cardsFor } from "../src/app/dialog-cards";
 import { richNodes } from "../src/core/rich-text";
 
-const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+const flush = async () => { for (let i = 0; i < 200; i++) await Promise.resolve(); };
 
 /** Timers that run only when told (`advance`), and a clock that moves with them. */
 function fakeClock() {
@@ -38,11 +38,6 @@ function fakeClock() {
   return clock;
 }
 
-/** A Storage in memory. */
-function memoryStore() {
-  const items = new Map<string, string>();
-  return { items, getItem: (key: string) => items.get(key) ?? null, setItem: (key: string, value: string) => { items.set(key, value); }, removeItem: (key: string) => { items.delete(key); } };
-}
 
 const entry = (id: string, text: string, extra: Partial<ChatEntryView> = {}): ChatEntryView => ({ id, at: "2026-12-21T10:00:00.000Z", from: { kind: "bot", name: "owl", title: "Owl" }, place: "own", body: { markup: "plain", text }, ...extra });
 const page = (entries: ChatEntryView[], more = false): ChatPageView => ({ channel: { channel: { id: "c9", kind: "web", name: "Web chat", platform: "web", builtin: true, open: true }, writable: true, home: false }, entries, more });
@@ -64,35 +59,78 @@ function fakeApi(overrides: Partial<ChatSessionApi> = {}) {
   return api;
 }
 
-test("the composer's /secret: masked as typed (👁 shows it), no autocomplete or spellcheck, and its draft never kept", () => {
+test("the composer's /secret: masked as typed (👁 shows it), no autocomplete or spellcheck", () => {
   expect(isSecretDraft("/secret GITHUB_TOKEN abc github.com")).toBe(true);
   expect(isSecretDraft("  /SECRET abc")).toBe(true);
   expect(isSecretDraft("a /secret later")).toBe(false);
+  expect(isSecretCommand("/secret x")).toBe(true);
+  expect(isSecretCommand("/secret@household_bot x")).toBe(true);
+  expect(isSecretCommand("/secretX y")).toBe(false);
+  expect(isSecretCommand("secret X y")).toBe(false);
   expect(composerField(true, false)).toEqual({ className: "control chat-input masked", autoComplete: "off", spellCheck: false, autoCorrect: "off", autoCapitalize: "off" });
   expect(composerField(true, true).className).toBe("control chat-input"); // shown with 👁, still no autocomplete
   expect(composerField(true, true).autoComplete).toBe("off");
   expect(composerField(false, false)).toEqual({ className: "control chat-input", autoComplete: "on", spellCheck: true });
-  const store = memoryStore();
-  const key = draftKey("work", "owl");
-  keepDraft(store, key, "half a thought");
-  expect(store.items.get(key)).toBe("half a thought");
-  // Turning into a /secret drops the kept draft at once; nothing of it is stored.
-  keepDraft(store, key, "/secret hunter2hunter2");
-  expect(store.items.has(key)).toBe(false);
-  expect([...store.items.values()].join()).not.toContain("hunter2");
-  // A /secret somehow there is never brought back.
-  store.items.set(key, "/secret leaked");
-  expect(keptDraft(store, key)).toBe("");
-  const html = renderToStaticMarkup(<Composer house="work" bot="owl" title="Owl" store={store} onSend={async () => ({})} />);
-  expect(html).not.toContain("leaked");
+  const html = renderToStaticMarkup(<Composer title="Owl" onSend={async () => ({})} />);
   expect(html).toContain("Your words go to Owl as yours. <code>/stop</code> stops it. <code>/secret &lt;name&gt; &lt;value&gt; &lt;domain&gt;</code> stores a secret it never sees.");
   expect(html).toContain(">🔒 Secret</button>");
   expect(html).not.toContain("masked"); // empty: an ordinary field
-  store.items.set(key, "a draft");
-  expect(renderToStaticMarkup(<Composer house="work" bot="owl" title="Owl" store={store} onSend={async () => ({})} />)).toContain(">a draft</textarea>");
+  // A scout run's chat says where the value goes: into that run's VM.
+  expect(renderToStaticMarkup(<Composer title="Shopper" scout onSend={async () => ({})} />)).toContain("<code>/secret &lt;value&gt;</code> answers its request: the value goes into this run&#x27;s own VM.");
   expect(sendsOnKey({ key: "Enter", shiftKey: false })).toBe(true);
   expect(sendsOnKey({ key: "Enter", shiftKey: true })).toBe(false); // a new line
   expect(sendsOnKey({ key: "Enter", shiftKey: false, isComposing: true })).toBe(false);
+});
+
+/** The composer's state after typing each of `texts` in turn. */
+const typed = (...texts: string[]) => texts.reduce(composerChange, EMPTY_COMPOSER);
+
+test("secret mode is sticky: a broken prefix stays masked and is refused, never sent as words; emptied or sent, it ends", () => {
+  // The "/" deleted from a filled /secret: still masked, and sending is refused.
+  const broken = typed("/secret X hunter2hunter2 a.com", "secret X hunter2hunter2 a.com");
+  expect(broken.secret).toBe(true);
+  expect(composerField(broken.secret, broken.revealed).className).toContain("masked");
+  expect(composerSubmit(broken)).toEqual({ refuse: MALFORMED_SECRET });
+  expect(MALFORMED_SECRET).toBe("This looks like a secret but isn't a /secret command: fix it or clear the field");
+  // Mangled in other ways: refused too; put right, it goes as the command.
+  expect(composerSubmit(typed("/secret x", "/secretx y z"))).toEqual({ refuse: MALFORMED_SECRET });
+  expect(composerSubmit(typed("/secret x", "/secret X v a.com"))).toEqual({ send: "/secret X v a.com" });
+  // Pasted first, the prefix typed in front: masked from the moment it starts like one, and only the command is sent.
+  const pasted = typed("hunter2hunter2", "/hunter2hunter2", "/secret hunter2hunter2");
+  expect(typed("hunter2hunter2").secret).toBe(false);
+  expect(pasted.secret).toBe(true);
+  expect(composerSubmit(pasted)).toEqual({ send: "/secret hunter2hunter2" });
+  expect(composerSubmit(typed("hunter2hunter2", "/secret hunter2hunter2", "hunter2hunter2"))).toEqual({ refuse: MALFORMED_SECRET });
+  // 👁 stays as chosen while in secret mode; emptying the field ends the mode, and ordinary words go as they are.
+  expect(composerChange({ ...broken, revealed: true }, "secret X").revealed).toBe(true);
+  expect(typed("/secret x", "")).toEqual(EMPTY_COMPOSER);
+  expect(composerSubmit(typed("/secret x", "", "hello"))).toEqual({ send: "hello" });
+  expect(composerSubmit(typed("   "))).toEqual({});
+});
+
+test("nothing the composer or the chat holds goes to storage, at any point", async () => {
+  const writes: string[] = [];
+  const recording = { getItem: () => null, setItem: (key: string, value: string) => { writes.push(`${key}=${value}`); }, removeItem: () => {}, clear: () => {}, key: () => null, length: 0 };
+  const saved = { session: Object.getOwnPropertyDescriptor(globalThis, "sessionStorage"), local: Object.getOwnPropertyDescriptor(globalThis, "localStorage") };
+  Object.defineProperty(globalThis, "sessionStorage", { value: recording, configurable: true });
+  Object.defineProperty(globalThis, "localStorage", { value: recording, configurable: true });
+  try {
+    renderToStaticMarkup(<Composer title="Owl" onSend={async () => ({})} />);
+    composerSubmit(typed("/secret X hunter2hunter2 a.com", "secret X hunter2hunter2 a.com", "hunter2hunter2", "/secret X hunter2hunter2 a.com"));
+    const session = new ChatSession("work", "owl", fakeApi({ chatSend: async () => ({ withheld: true as const }) }), fakeClock(), () => {});
+    await session.open();
+    await session.send("/secret X hunter2hunter2 a.com");
+    expect(writes).toEqual([]);
+  } finally {
+    for (const [name, descriptor] of [["sessionStorage", saved.session], ["localStorage", saved.local]] as const) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete (globalThis as Record<string, unknown>)[name];
+    }
+  }
+  // And no chat file names a storage at all.
+  for (const file of ["chat.tsx", "chat-thread.tsx", "chat-session.ts", "chat-poll.ts", "chat-message.tsx", "chat-list.tsx", "chat-body.tsx"]) {
+    expect(await Bun.file(new URL(`./components/${file}`, import.meta.url)).text()).not.toMatch(/sessionStorage|localStorage|indexedDB|document\.cookie/);
+  }
 });
 
 test("a sent /secret shows only a 🔒 Withheld bubble, never its text, and is never given back to the composer", async () => {
@@ -356,4 +394,187 @@ test("a dialog card (Household's HTML, the bot's words in a quote) draws in Hous
     expect(finished).toMatch(/<button type="button" class="btn small" disabled="">/);
   }
   expect(renderToStaticMarkup(<ChatMessage entry={entry("m21", "", { from: { kind: "household", as: "card" }, body: { markup: "nodes", nodes: richNodes(cards[0]!.text) } })} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />)).toContain("Read &lt;b&gt;the&lt;/b&gt; code");
+});
+
+/** An API over a conversation of `messages` (m1 oldest), paged as the daemon pages it: 50 at most, `before` reads back. */
+function conversation(messages: ChatEntryView[]) {
+  const reads: (string | undefined)[] = [];
+  const api = fakeApi({
+    chatMessages: async (_house, _pet, read) => {
+      reads.push(read.before);
+      const end = read.before === undefined ? messages.length : messages.findIndex((each) => each.id === read.before);
+      const start = Math.max(0, end - (read.limit ?? 50));
+      return page(messages.slice(start, end), start > 0);
+    },
+  });
+  return { api, reads, messages };
+}
+const numbered = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, at) => entry(`m${from + at}`, `message ${from + at}`));
+
+test("59 messages while the tab was hidden: the poll reads back to the newest shown, so none is left out", async () => {
+  const clock = fakeClock();
+  const chat = conversation(numbered(1, 1));
+  const session = new ChatSession("work", "owl", chat.api, clock, () => {});
+  await session.open();
+  await flush();
+  expect(session.state.entries.map((each) => each.id)).toEqual(["m1"]);
+  session.visible(false);
+  chat.messages.push(...numbered(2, 60));
+  await clock.advance(60_000);
+  session.visible(true);
+  await clock.advance(10);
+  expect(session.state.entries.map((each) => each.id)).toEqual(numbered(1, 60).map((each) => each.id));
+  expect(chat.reads.slice(-2)).toEqual([undefined, "m11"]); // the newest page, then back from its oldest
+  expect(session.state.more).toBe(false);
+});
+
+test("a gap too long to read back starts the chat from the newest, with Load earlier for the rest; Load earlier sets more", async () => {
+  const clock = fakeClock();
+  const chat = conversation(numbered(1, 1));
+  const session = new ChatSession("work", "owl", chat.api, clock, () => {});
+  await session.open();
+  await flush();
+  session.visible(false);
+  chat.messages.push(...numbered(2, 700));
+  session.visible(true);
+  await clock.advance(10);
+  const ids = session.state.entries.map((each) => each.id);
+  expect(ids[0]).not.toBe("m1"); // no unreachable gap: the old one is gone, and Load earlier goes on from here
+  expect(ids.at(-1)).toBe("m700");
+  expect(session.state.more).toBe(true);
+  // Load earlier: what it says about "more" stands, and a poll does not undo it.
+  const small = conversation(numbered(1, 120));
+  const paged = new ChatSession("work", "owl", small.api, clock, () => {});
+  await paged.open();
+  await flush();
+  expect(paged.state.more).toBe(true);
+  await paged.loadEarlier();
+  expect(paged.state.entries[0]!.id).toBe("m21");
+  expect(paged.state.more).toBe(true);
+  await paged.loadEarlier();
+  expect(paged.state.entries[0]!.id).toBe("m1");
+  expect(paged.state.more).toBe(false);
+  await clock.advance(1500);
+  expect(paged.state.more).toBe(false);
+  expect(paged.state.entries).toHaveLength(120);
+});
+
+test("a read that started before a press came back is dropped, and a fresh one follows: an old page never undoes a 409", async () => {
+  const clock = fakeClock();
+  const card = entry("m4", "Allow github.com?", { from: { kind: "household", as: "card" }, buttons: { rows: [["Allow", "Deny"]], state: "tok-1", pressable: true } });
+  const now = { ...card, buttons: { rows: [["Allow for 15 minutes"]], state: "tok-2", pressable: true } };
+  let current = card;
+  const held: ((view: ChatPageView) => void)[] = [];
+  const api = fakeApi({
+    chatMessages: () => new Promise((done) => { held.push(done); }),
+    chatPress: async () => { current = now; throw new ApiError("this changed since you saw it: here it is now", 409, { entry: now }); },
+  });
+  const session = new ChatSession("work", "owl", api, clock, () => {});
+  await session.open();
+  held.shift()!(page([card]));
+  await flush();
+  await clock.advance(1500); // a poll starts, and waits
+  expect(held).toHaveLength(1);
+  const stale = held.shift()!;
+  await session.press(card, 0);
+  expect(session.state.entries[0]).toEqual(now);
+  stale(page([card])); // the old read answers late, with the old buttons
+  await flush();
+  expect(session.state.entries[0]).toEqual(now);
+  expect(held).toHaveLength(1); // and a fresh read is under way at once
+  held.shift()!(page([current]));
+  await flush();
+  expect(session.state.entries[0]).toEqual(now);
+});
+
+test("a chat that cannot open tries again (3 s, then 10 s); a scout run that ends while open turns read-only", async () => {
+  const clock = fakeClock();
+  let fails = 2;
+  const api = fakeApi();
+  const channels = api.chatChannels;
+  api.chatChannels = async (...args) => { if (fails-- > 0) throw new Error("the daemon is restarting"); return channels(...args); };
+  const session = new ChatSession("work", "owl", api, clock, () => {});
+  await session.open();
+  expect(session.state.status).toBe("failed");
+  expect(session.state.problem).toBe("the daemon is restarting");
+  expect(clock.pending()).toEqual([3000]);
+  await clock.advance(3000);
+  expect(clock.pending()).toEqual([10_000]);
+  await clock.advance(10_000);
+  expect(session.state.status).toBe("ready");
+  expect(session.state.problem).toBeUndefined();
+  expect(session.state.writable).toBe(true);
+  // A 409 reopen whose read fails is tried again too, and then says the bot was made again.
+  let down = true;
+  const reopening = fakeApi();
+  const read = reopening.chatChannels;
+  reopening.chatChannels = async (...args) => { if (reopening.calls.some((call) => call.method === "send") && down) { down = false; throw new Error("down"); } return read(...args); };
+  reopening.chatSend = async () => { throw new ApiError("owl was replaced since this chat was opened: reload it", 409, {}); };
+  const again = new ChatSession("work", "owl", reopening, clock, () => {});
+  await again.open();
+  await flush();
+  reopening.calls.push({ method: "send", args: [] });
+  reopening.replace("i2");
+  await again.send("hi");
+  expect(again.state.status).toBe("failed");
+  await clock.advance(3000);
+  expect(again.state.incarnation).toBe("i2");
+  expect(again.state.notice).toBe("This bot was made again: this is its new conversation. Nothing was sent.");
+  // Writable as each page says: a run that ended meanwhile.
+  let writable = true;
+  const scout = fakeApi({ chatMessages: async () => ({ ...page([]), channel: { ...page([]).channel, writable } }) });
+  const run = new ChatSession("work", "run-1", scout, clock, () => {});
+  await run.open();
+  await flush();
+  expect(run.state.writable).toBe(true);
+  writable = false;
+  await clock.advance(1500);
+  expect(run.state.writable).toBe(false);
+});
+
+test("a /secret refused for another incarnation (409) is not given back; back to the tab after 15 minutes reads at once", async () => {
+  const api = fakeApi({ chatSend: async () => { throw new ApiError("owl was replaced since this chat was opened: reload it", 409, {}); } });
+  const session = new ChatSession("work", "owl", api, fakeClock(), () => {});
+  await session.open();
+  await flush();
+  expect(await session.send("/secret X hunter2hunter2 a.com")).toEqual({});
+  expect(JSON.stringify(session.state)).not.toContain("hunter2");
+  // Visible again counts as input: no "Paused" over old messages.
+  const clock = fakeClock();
+  let reads = 0;
+  const idle: boolean[] = [];
+  const poller = new ChatPoller(async () => { reads++; return page([]); }, { page: () => {}, failed: () => {}, idle: (each) => idle.push(each) }, clock);
+  poller.start();
+  await flush();
+  poller.visible(false);
+  await clock.advance(20 * 60_000);
+  poller.visible(true);
+  await flush();
+  expect(idle).toEqual([]);
+  expect(reads).toBe(2);
+});
+
+test("a session is tied to the tab while its bot is open, and closed when another bot opens", async () => {
+  const listeners = { window: new Map<string, () => void>(), document: new Map<string, () => void>() };
+  const target = (map: Map<string, () => void>) => ({
+    addEventListener: (type: string, listener: EventListenerOrEventListenerObject | null) => { map.set(type, listener as () => void); },
+    removeEventListener: (type: string) => { map.delete(type); },
+  });
+  const doc = { ...target(listeners.document), visibilityState: "visible" };
+  const clock = fakeClock();
+  const api = fakeApi();
+  const session = new ChatSession("work", "owl", api, clock, () => {});
+  const detach = attachSession(session, { window: target(listeners.window), document: doc });
+  await flush();
+  expect([...listeners.window.keys()]).toEqual(["keydown", "pointerdown", "wheel", "touchstart"]);
+  expect([...listeners.document.keys()]).toEqual(["visibilitychange"]);
+  const reads = () => api.calls.filter((call) => call.method === "messages").length;
+  await clock.advance(1500);
+  const before = reads();
+  expect(before).toBe(2);
+  detach(); // another bot opens
+  expect(listeners.window.size + listeners.document.size).toBe(0);
+  await clock.advance(60_000);
+  expect(reads()).toBe(before);
+  expect(clock.pending()).toEqual([]);
 });

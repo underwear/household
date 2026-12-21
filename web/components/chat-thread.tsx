@@ -5,33 +5,34 @@ import { botPath, chatPath } from "../router";
 import { petState } from "./bot-state";
 import type { ChatAgent } from "./chat-list";
 import { ChatMessage, LocalMessage } from "./chat-message";
-import { ChatSession, isSecretDraft, type ChatSessionState, type LocalBubble } from "./chat-session";
+import { ChatSession, isSecretCommand, isSecretDraft, type ChatSessionState, type LocalBubble } from "./chat-session";
 import { Link } from "./link";
 
-/** Where a draft is kept between visits (the tab's session only): one per workspace and bot. */
-export const draftKey = (house: string, bot: string) => `household.chat-draft:${house}/${bot}`;
+/**
+ * The composer as it stands: its text, whether it is in secret mode, and whether 👁 shows the text. Secret mode is
+ * sticky: once the field started with `/secret`, it stays masked until it is emptied or sent, whatever is typed or
+ * deleted meanwhile. Nothing of it is stored anywhere: no draft outlives the field.
+ */
+export interface ComposerState { text: string; secret: boolean; revealed: boolean }
+export const EMPTY_COMPOSER: ComposerState = { text: "", secret: false, revealed: false };
 
-/** What a draft store needs (`sessionStorage` in the page). */
-export type DraftStore = Pick<Storage, "getItem" | "setItem" | "removeItem">;
-
-/** Keeps the draft as typed, so it is there when the owner comes back; a `/secret` never: any kept one goes. */
-export function keepDraft(store: DraftStore | undefined, key: string, text: string): void {
-  try {
-    if (!text || isSecretDraft(text)) store?.removeItem(key);
-    else store?.setItem(key, text);
-  } catch {
-    // Storage full or off: the draft just isn't kept.
-  }
+/** The composer after the field changed to `text`. */
+export function composerChange(state: ComposerState, text: string): ComposerState {
+  if (text === "") return EMPTY_COMPOSER;
+  const secret = state.secret || isSecretDraft(text);
+  return { text, secret, revealed: secret && state.revealed };
 }
 
-/** The draft kept for `key`; never a `/secret`. */
-export function keptDraft(store: DraftStore | undefined, key: string): string {
-  try {
-    const text = store?.getItem(key) ?? "";
-    return isSecretDraft(text) ? "" : text;
-  } catch {
-    return "";
-  }
+export const MALFORMED_SECRET = "This looks like a secret but isn't a /secret command: fix it or clear the field";
+
+/**
+ * What sending does: the text to send, or a refusal. In secret mode only a well-formed `/secret` command goes (the one
+ * Household takes as a secret); anything else is refused, never sent as ordinary words.
+ */
+export function composerSubmit(state: ComposerState): { send?: string; refuse?: string } {
+  if (!state.text.trim()) return {};
+  if (state.secret && !isSecretCommand(state.text)) return { refuse: MALFORMED_SECRET };
+  return { send: state.text };
 }
 
 /** Enter sends; Shift+Enter (and Enter while an input method composes) is a new line. */
@@ -48,40 +49,35 @@ export function composerField(secret: boolean, revealed: boolean): { className: 
 
 /**
  * Where the owner writes to the bot (the web chat only). Enter sends, Shift+Enter is a new line. "🔒 Secret" starts a
- * `/secret`: while the field starts with it, its text is masked (👁 shows it), and the draft is not kept; on send the
- * field clears at once. What could not be sent comes back (never a `/secret`).
+ * `/secret`: from then on the field is masked (👁 shows it) until it is emptied or sent, and only a well-formed
+ * `/secret` is sent from it. Nothing typed is stored. On send the field clears at once; what could not be sent comes
+ * back (never a `/secret`). `scout`: a scout run's chat, where a secret's value goes into its VM.
  */
-export function Composer({ house, bot, title, store, disabled, onSend, onInput }: {
-  house: string;
-  bot: string;
+export function Composer({ title, scout, disabled, onSend, onInput }: {
   title: string;
-  store?: DraftStore;
+  scout?: boolean;
   disabled?: boolean;
   onSend: (text: string) => Promise<{ restore?: string }>;
   onInput?: () => void;
 }) {
-  const key = draftKey(house, bot);
-  const [text, setText] = useState(() => keptDraft(store, key));
-  const [revealed, setRevealed] = useState(false);
+  const [state, setState] = useState(EMPTY_COMPOSER);
+  const [refused, setRefused] = useState<string>();
   const field = useRef<HTMLTextAreaElement>(null);
-  const secret = isSecretDraft(text);
   const change = (value: string) => {
-    setText(value);
-    keepDraft(store, key, value);
-    if (!isSecretDraft(value)) setRevealed(false);
+    setState((now) => composerChange(now, value));
+    setRefused(undefined);
     onInput?.();
   };
   const submit = async () => {
-    const sending = text;
-    if (!sending.trim() || disabled) return;
-    change("");
-    const { restore } = await onSend(sending);
-    if (restore !== undefined) {
-      setText((now) => (now === "" ? restore : now));
-      keepDraft(store, key, restore);
-    }
+    if (disabled) return;
+    const { send, refuse } = composerSubmit(state);
+    if (refuse) { setRefused(refuse); return; }
+    if (send === undefined) return;
+    setState(EMPTY_COMPOSER);
+    const { restore } = await onSend(send);
+    if (restore !== undefined) setState((now) => (now.text === "" ? composerChange(EMPTY_COMPOSER, restore) : now));
   };
-  const props = composerField(secret, revealed);
+  const props = composerField(state.secret, state.revealed);
   return (
     <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
       <div className="chat-compose-row">
@@ -89,9 +85,10 @@ export function Composer({ house, bot, title, store, disabled, onSend, onInput }
           ref={field}
           {...props}
           aria-label={`Message to ${title}`}
+          aria-invalid={refused ? true : undefined}
           placeholder={`Write to ${title}`}
           rows={2}
-          value={text}
+          value={state.text}
           disabled={disabled}
           onChange={(event) => change(event.target.value)}
           onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -100,20 +97,24 @@ export function Composer({ house, bot, title, store, disabled, onSend, onInput }
             void submit();
           }}
         />
-        {secret && (
-          <button type="button" className="icon-btn chat-reveal" aria-pressed={revealed} aria-label={revealed ? "Hide what you type" : "Show what you type"} onClick={() => setRevealed(!revealed)}>
+        {state.secret && (
+          <button type="button" className="icon-btn chat-reveal" aria-pressed={state.revealed} aria-label={state.revealed ? "Hide what you type" : "Show what you type"} onClick={() => setState((now) => ({ ...now, revealed: !now.revealed }))}>
             👁
           </button>
         )}
       </div>
+      {refused && <p className="hint danger" role="alert">{refused}</p>}
       <div className="chat-compose-actions">
         <p className="hint">
-          Your words go to {title} as yours. <code>/stop</code> stops it. <code>/secret &lt;name&gt; &lt;value&gt; &lt;domain&gt;</code> stores a secret it never sees.
+          Your words go to {title} as yours. <code>/stop</code> stops it.{" "}
+          {scout
+            ? <><code>/secret &lt;value&gt;</code> answers its request: the value goes into this run&apos;s own VM.</>
+            : <><code>/secret &lt;name&gt; &lt;value&gt; &lt;domain&gt;</code> stores a secret it never sees.</>}
         </p>
         <button type="button" className="btn small" disabled={disabled} onClick={() => { change("/secret "); field.current?.focus(); }}>
           🔒 Secret
         </button>
-        <button type="submit" className="btn small primary" disabled={disabled || !text.trim()}>
+        <button type="submit" className="btn small primary" disabled={disabled || !state.text.trim()}>
           Send
         </button>
       </div>
@@ -127,24 +128,38 @@ const bubblesAfter = (local: readonly LocalBubble[], after: string | undefined) 
 /** The page's own timers, for the poll. */
 const pageClock = { setTimeout: (run: () => void, ms: number) => window.setTimeout(run, ms), clearTimeout: (handle: unknown) => window.clearTimeout(handle as number), now: () => Date.now() };
 
-/** One session per bot, opened while its chat is shown and closed when it goes; the poll follows the tab's visibility and input. */
+/** Where a session listens for input and visibility (the window and the document in the page; fakes in a test). */
+export interface SessionSurroundings {
+  window: Pick<EventTarget, "addEventListener" | "removeEventListener">;
+  document: Pick<EventTarget, "addEventListener" | "removeEventListener"> & { readonly visibilityState: string };
+}
+
+/**
+ * Opens `session` and ties it to the tab: input restarts its idle wait, the document's visibility pauses and resumes its
+ * poll. Returns what unties and closes it (when the thread goes, or another bot opens).
+ */
+export function attachSession(session: ChatSession, around: SessionSurroundings): () => void {
+  void session.open();
+  const input = () => session.input();
+  const visibility = () => session.visible(around.document.visibilityState === "visible");
+  const events = ["keydown", "pointerdown", "wheel", "touchstart"] as const;
+  for (const event of events) around.window.addEventListener(event, input, { passive: true });
+  around.document.addEventListener("visibilitychange", visibility);
+  visibility();
+  return () => {
+    for (const event of events) around.window.removeEventListener(event, input);
+    around.document.removeEventListener("visibilitychange", visibility);
+    session.close();
+  };
+}
+
+/** One session per bot, opened while its chat is shown and closed when it goes or another bot opens. */
 function useChatSession(house: string, bot: string, notify: (text: string, warning?: boolean) => void): { session?: ChatSession; state?: ChatSessionState } {
   const [session, setSession] = useState<ChatSession>();
   useEffect(() => {
     const opened = new ChatSession(house, bot, api, pageClock, notify);
     setSession(opened);
-    void opened.open();
-    const input = () => opened.input();
-    const visibility = () => opened.visible(document.visibilityState === "visible");
-    const events = ["keydown", "pointerdown", "wheel", "touchstart"] as const;
-    for (const event of events) addEventListener(event, input, { passive: true });
-    document.addEventListener("visibilitychange", visibility);
-    visibility();
-    return () => {
-      for (const event of events) removeEventListener(event, input);
-      document.removeEventListener("visibilitychange", visibility);
-      opened.close();
-    };
+    return attachSession(opened, { window, document });
   }, [house, bot, notify]);
   const subscribe = useCallback((listener: () => void) => session?.subscribe(listener) ?? (() => {}), [session]);
   const snapshot = () => session?.state;
@@ -193,7 +208,6 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
   const notice = botNotice(pet);
   const working = state?.live?.status?.view.state === "working" ? state.live.status : undefined;
   const stop = working?.view.state === "working" ? working.view.stop : undefined;
-  const store = typeof sessionStorage === "undefined" ? undefined : sessionStorage;
   const empty = state?.status === "ready" && state.entries.length === 0 && state.local.length === 0 && !state.more;
   return (
     <section className="chat-thread" aria-label={`Chat with ${agent.title}`}>
@@ -253,7 +267,7 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
       {agent.ended || (state?.status === "ready" && !state.writable) ? (
         <p className="hint chat-readonly">This scout run has ended: its chat can be read, not written to.</p>
       ) : (
-        <Composer key={`${house}/${agent.name}`} house={house} bot={agent.name} title={agent.title} store={store} disabled={!session || state?.status !== "ready"} onSend={(text) => session ? session.send(text) : Promise.resolve(isSecretDraft(text) ? {} : { restore: text })} onInput={() => session?.input()} />
+        <Composer key={`${house}/${agent.name}`} title={agent.title} scout={agent.role === "scout"} disabled={!session || state?.status !== "ready"} onSend={(text) => session ? session.send(text) : Promise.resolve(isSecretDraft(text) ? {} : { restore: text })} onInput={() => session?.input()} />
       )}
     </section>
   );

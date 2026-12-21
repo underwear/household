@@ -37,8 +37,8 @@ export interface ChatPollOptions {
 }
 export const CHAT_POLL: ChatPollOptions = { everyMs: 1500, idleMs: 15 * 60_000, backoffMs: [3000, 10_000] };
 
-export interface ChatPollEvents {
-  page(view: ChatPageView): void;
+export interface ChatPollEvents<Page> {
+  page(view: Page): void;
   failed(message: string): void;
   /** It stopped for want of input (true), or goes on again (false). */
   idle(idle: boolean): void;
@@ -48,9 +48,10 @@ export interface ChatPollEvents {
  * Re-reads a chat's newest page while the tab is visible and the chat is shown (design §11): every `everyMs`, one read
  * at a time; after a failure, `backoffMs` (3 s, then 10 s) until one succeeds. With no input in the tab for `idleMs`
  * it stops (`idle`), to save requests; any input starts it again at once. Hidden, it waits; shown again, it reads at
- * once. `stop` ends it and cancels a read under way.
+ * once (that counts as input). A read that answers undefined went stale: another follows at once. `stop` ends it and
+ * cancels a read under way.
  */
-export class ChatPoller {
+export class ChatPoller<Page = ChatPageView> {
   private timer?: unknown;
   private reading?: AbortController;
   private failures = 0;
@@ -62,8 +63,9 @@ export class ChatPoller {
   private again = false;
 
   constructor(
-    private readonly read: (signal: AbortSignal) => Promise<ChatPageView>,
-    private readonly on: ChatPollEvents,
+    /** Reads the page; undefined: what it read went stale meanwhile (dropped, and read again at once). */
+    private readonly read: (signal: AbortSignal) => Promise<Page | undefined>,
+    private readonly on: ChatPollEvents<Page>,
     private readonly clock: PollClock,
     private readonly options: ChatPollOptions = CHAT_POLL,
   ) {
@@ -89,12 +91,14 @@ export class ChatPoller {
     this.tick();
   }
 
-  /** The tab was hidden or shown again. */
+  /** The tab was hidden or shown again; coming back counts as input (a read at once, never "Paused" over old messages). */
   visible(shown: boolean): void {
     if (shown === this.shown) return;
     this.shown = shown;
-    if (!shown) this.cancelTimer();
-    else this.tick();
+    if (!shown) { this.cancelTimer(); return; }
+    this.lastInput = this.clock.now();
+    if (this.idle) { this.idle = false; this.on.idle(false); }
+    this.tick();
   }
 
   stop(): void {
@@ -120,7 +124,12 @@ export class ChatPoller {
     const reading = new AbortController();
     this.reading = reading;
     this.read(reading.signal).then(
-      (view) => { if (!reading.signal.aborted) { this.failures = 0; this.on.page(view); } },
+      (view) => {
+        if (reading.signal.aborted) return;
+        this.failures = 0;
+        if (view === undefined) this.again = true;
+        else this.on.page(view);
+      },
       (error: unknown) => { if (!reading.signal.aborted) { this.failures++; this.on.failed(error instanceof Error ? error.message : String(error)); } },
     ).finally(() => {
       if (this.reading !== reading) return;
