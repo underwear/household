@@ -7,6 +7,8 @@ import { ChatPoller, mergeEntries, type PollClock } from "./components/chat-poll
 import { ChatSession, isSecretDraft, sentOutcome, type ChatSessionApi } from "./components/chat-session";
 import { ChatThread, Composer, composerField, draftKey, keepDraft, keptDraft, sendsOnKey, botNotice } from "./components/chat-thread";
 import { MarkdownRenderer } from "./markdown-renderer";
+import { cardsFor } from "../src/app/dialog-cards";
+import { richNodes } from "../src/core/rich-text";
 
 const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
 
@@ -314,23 +316,44 @@ test("a conversation: its messages a polite live log, the composer for a bot, re
     .toContain("Owl is disabled: what you write waits until you enable it.");
 });
 
-test("a write's outcome, as the daemon names it or flags it: a dropped one gives the words back and says so", async () => {
+test("a write's outcome as the daemon answers it (id, withheld, rejected, dropped): a dropped one gives the words back and says so", async () => {
   expect(sentOutcome({ id: "m2" })).toBe("delivered");
-  expect(sentOutcome({ outcome: "delivered", id: "m2" })).toBe("delivered");
   expect(sentOutcome({ withheld: true })).toBe("withheld");
-  expect(sentOutcome({ outcome: "withheld" })).toBe("withheld");
   expect(sentOutcome({ rejected: true })).toBe("rejected");
-  expect(sentOutcome({ outcome: "rejected" })).toBe("rejected");
-  expect(sentOutcome({ outcome: "dropped" })).toBe("dropped");
+  expect(sentOutcome({ dropped: true })).toBe("dropped");
   const notes: string[] = [];
-  const session = new ChatSession("work", "owl", fakeApi({ chatSend: async () => ({ outcome: "dropped" }) }), fakeClock(), (text) => notes.push(text));
+  const session = new ChatSession("work", "owl", fakeApi({ chatSend: async () => ({ dropped: true as const }) }), fakeClock(), (text) => notes.push(text));
   await session.open();
   expect(await session.send("hello?")).toEqual({ restore: "hello?" });
   expect(session.state.local).toEqual([]);
   expect(notes).toEqual(["Not passed on to the bot: nothing was sent."]);
   // A /secret the daemon dropped is not given back.
-  const secret = new ChatSession("work", "owl", fakeApi({ chatSend: async () => ({ outcome: "dropped" }) }), fakeClock(), () => {});
+  const secret = new ChatSession("work", "owl", fakeApi({ chatSend: async () => ({ dropped: true as const }) }), fakeClock(), () => {});
   await secret.open();
   expect(await secret.send("/secret abcdefgh12345678")).toEqual({});
   expect(secret.state.local).toEqual([]);
+});
+
+test("a dialog card (Household's HTML, the bot's words in a quote) draws in Household's frame with the bot's words as outside content; finished, it presses nothing", () => {
+  const cards = [
+    ...cardsFor("🦉 Owl", { kind: "plan", plan: "1. Read <b>the</b> code\n2. `rm -rf build`" }),
+    ...cardsFor("🦉 Owl", { kind: "questions", questions: [{ text: "Which one?", options: [{ label: "A" }, { label: "B" }], multiSelect: false }] }),
+    ...cardsFor("🦉 Owl", { kind: "permission", tool: "Bash", detail: "rm -rf /tmp/x" }, 30_000),
+  ];
+  expect(cards).toHaveLength(3);
+  for (const card of cards) {
+    const live = entry("m20", "", { from: { kind: "household", as: "card" }, body: { markup: "nodes", nodes: richNodes(card.text) }, buttons: { rows: card.choices, state: "tok", pressable: true } });
+    const html = renderToStaticMarkup(<ChatMessage entry={live} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
+    expect(html).toContain('class="chat-frame"');
+    const quoted = /<blockquote class="chat-outside">([\s\S]*?)<\/blockquote>/.exec(html);
+    expect(quoted).not.toBeNull();
+    // Household's own words stay outside the quote; the bot's inside it, escaped, never as markup or values.
+    expect(html.slice(0, quoted!.index)).toContain("Owl asks");
+    expect(quoted![1]).not.toContain("chat-value");
+    expect(html).not.toContain("<b>the</b>");
+    const finished = renderToStaticMarkup(<ChatMessage entry={{ ...live, buttons: { ...live.buttons!, pressable: false, state: "" } }} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
+    expect(finished).not.toMatch(/<button type="button" class="btn small">/);
+    expect(finished).toMatch(/<button type="button" class="btn small" disabled="">/);
+  }
+  expect(renderToStaticMarkup(<ChatMessage entry={entry("m21", "", { from: { kind: "household", as: "card" }, body: { markup: "nodes", nodes: richNodes(cards[0]!.text) } })} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />)).toContain("Read &lt;b&gt;the&lt;/b&gt; code");
 });
