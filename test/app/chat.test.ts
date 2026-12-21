@@ -1,4 +1,5 @@
 import { HouseholdError } from "../../src/core/errors";
+import { scoutDecision } from "../../src/app/scouts";
 import { SecretRequests } from "../../src/app/secret-requests";
 import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
@@ -1305,6 +1306,29 @@ test("a stop that finds the agent idle (it stopped in its terminal, no hook said
 /** A card its first press decides: its state is the index pressed (-1 before). */
 const oneStep = (text: string, choices: string[][]): OwnerCard<number> => ({
   text, start: -1, view: (state) => (state < 0 ? { choices } : { outcome: choices.flat()[state]! }), press: (_, index) => index,
+});
+
+test("a scout's decided cards end with one result line: done, launch, file and text", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const cards: [OwnerCard<"pending" | "yes" | "no">, number, string][] = [
+    [scoutDecision("<b>🏁 Reader #1 is done</b>", "Close", "Keep", "Closed.", "Kept: it waits for your messages.", true), 0, "<b>🏁 Reader #1 is done</b>\n\n<b>Closed.</b>"],
+    [scoutDecision("<b>Sibling wants to run Reader</b>", "Run", "Cancel", "▶ Launched.", "Cancelled.", true), 0, "<b>Sibling wants to run Reader</b>\n\n<b>▶ Launched.</b>"],
+    [scoutDecision("<b>Reader wants to send Sibling a file</b>", "Send to Sibling", "Skip", "Sent to Sibling: report.pdf", "Skipped: report.pdf"), 1, "<b>Skipped: report.pdf</b>"],
+    [scoutDecision("<b>Reader wants to tell Sibling</b>", "Pass text", "Drop", "Text passed to Sibling.", "Text dropped. Nothing of it was sent."), 0, "<b>Text passed to Sibling.</b>"],
+  ];
+  for (const [at, [card, press, end]] of cards.entries()) {
+    const answered = chat.ownerCard("work", "sibling", card, new AbortController().signal);
+    await waitFor(() => channel.calls.filter((line) => line.startsWith("notice ")).length === at + 1);
+    await Bun.sleep(0);
+    const shown = card.view("pending");
+    const label = "choices" in shown ? shown.choices.flat()[press]! : "";
+    await channel.press(`post-${channel.calls.findLastIndex((line) => line.startsWith("notice ")) + 1}`, press, label, { place: SIBLING });
+    await answered;
+    await waitFor(() => channel.replaced.length === at + 1);
+    expect(channel.replaced[at]!.text).toBe(end);
+  }
 });
 
 test("an answered card ends with its answer; one its channel cannot edit whole (split over posts) gets the answer, and later its result, in a short notice", async () => {
