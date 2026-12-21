@@ -603,3 +603,9 @@ button.setup-head:hover .setup-name { color: var(--ink); }
   .chat-back { display: inline; }
   .chat-msg { max-width: 94%; }
 }
+
+/* Tables and code blocks in the chat: framed, a table's header row apart. */
+.chat-rich table { border-collapse: collapse; margin: var(--space-2) 0; }
+.chat-rich th, .chat-rich td { border: 1px solid var(--line); padding: var(--space-1) var(--space-3); text-align: left; vertical-align: top; }
+.chat-rich th { background: var(--panel); font-weight: 600; }
+.chat-rich pre { margin: var(--space-2) 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--field); overflow-x: auto; font: 400 var(--text-md)/1.5 var(--font-mono); }

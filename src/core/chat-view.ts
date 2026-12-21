@@ -8,13 +8,13 @@ import type { Trust } from "./header";
  * - `nodes`: Household's own HTML, parsed on the server (`core/rich-text.ts`) into `ChatNode`s, masked leaf by leaf.
  * - `plain`: anything else, shown as written (line breaks kept).
  *
- * `ChatNode` blocks: `p`, `h` (`level` 1–6), `quote`, `ul` and `ol` (`start`: its first number, when not 1) of `li`, `table` of `row` of `cell`, `pre`
+ * `ChatNode` blocks: `p`, `h` (`level` 1–6), `quote`, `ul` and `ol` (`start`: its first number, when not 1) of `li`, `table` of `row` (`head`: its header row) of `cell`, `pre`
  * (code as written, `lang` only when it is a plain language name, `codeLanguage`), `hr`. Inline: `text`, `b`, `i`,
  * `s`, `u`, `code`, `a` (only a `linkAllowed` address), `br`, `image` (its description only: no address is loaded).
  * Only these fields: no positions, titles or other metadata a client could be talked into showing.
  */
 export type ChatNode =
-  | { t: "p" | "h" | "quote" | "li" | "cell" | "row" | "table" | "ul" | "ol"; c: ChatNode[]; level?: number; start?: number }
+  | { t: "p" | "h" | "quote" | "li" | "cell" | "row" | "table" | "ul" | "ol"; c: ChatNode[]; level?: number; start?: number; head?: true }
   | { t: "text"; v: string }
   | { t: "b" | "i" | "s" | "u"; c: ChatNode[] }
   | { t: "code"; v: string }
@@ -72,7 +72,7 @@ export function entryLinkAllowed(url: string): boolean {
 
 /** A bot, sideworker or scout of a workspace, as the chat lists them. */
 export interface ChatAgentsView {
-  agents: { name: string; title: string; role: "bot" | "sideworker" | "scout"; parent?: string; incarnation: string | null; ended?: true }[];
+  agents: { name: string; title: string; emoji: string; role: "bot" | "sideworker" | "scout"; parent?: string; incarnation: string | null; ended?: true }[];
 }
 export interface ChatChannelView {
   channel: { id: string; kind: string; name: string; platform: string; builtin: boolean; open: boolean };

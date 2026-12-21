@@ -16,11 +16,11 @@ test("blocks map to blocks and marks to marks, with no positions or other fields
     { t: "ul", c: [{ t: "li", c: [{ t: "p", c: [{ t: "text", v: "☑ done" }] }] }, { t: "li", c: [{ t: "p", c: [{ t: "text", v: "☐ open" }] }] }] },
     { t: "hr" },
     { t: "table", c: [
-      { t: "row", c: [{ t: "cell", c: [{ t: "text", v: "a" }] }, { t: "cell", c: [{ t: "text", v: "b" }] }] },
+      { t: "row", c: [{ t: "cell", c: [{ t: "text", v: "a" }] }, { t: "cell", c: [{ t: "text", v: "b" }] }], head: true },
       { t: "row", c: [{ t: "cell", c: [{ t: "text", v: "1" }] }, { t: "cell", c: [{ t: "text", v: "2" }] }] },
     ] },
   ]);
-  expect(new Set(keys(nodes))).toEqual(new Set(["t", "c", "v", "level"]));
+  expect(new Set(keys(nodes))).toEqual(new Set(["t", "c", "v", "level", "head"]));
 });
 
 test("a code block keeps its language only as a plain name, never its meta; `&&` stays `&&`", () => {

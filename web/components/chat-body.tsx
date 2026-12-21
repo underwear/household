@@ -1,6 +1,6 @@
-import { memo, startTransition, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, startTransition, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ChatBody, ChatNode } from "../../src/core/chat-view";
-import { linkAllowed } from "../../src/core/chat-view";
+import { isBlock, linkAllowed } from "../../src/core/chat-view";
 import { markdownKey, type MarkdownRenderer, type PageEntry } from "../markdown-renderer";
 
 /** A message's text, as plain text: its line breaks kept, nothing read as markup. */
@@ -91,10 +91,39 @@ export function ChatBodyView({ id, body, renderer, recency, framed }: { id: stri
     return () => { bound.unbind(); entry.current = undefined; registration.current = undefined; };
   }, [key, id, text, renderer]);
   useEffect(() => { entry.current?.reorder(recency); }, [recency]);
-  if (body.markup === "nodes") return <ChatNodes nodes={body.nodes} framed={framed} />;
+  if (body.markup === "nodes") return <HouseholdNodes nodes={body.nodes} framed={framed} />;
   const current = registration.current;
   const nodes = key !== undefined && current && same(current.binding, { renderer, id, text }) ? shownTree(current, state) : undefined;
   return nodes ? <ChatNodes nodes={nodes} /> : <PlainText text={text} />;
+}
+
+/** Household's own nodes, their line breaks drawn (`householdLines`), made again only for another tree. */
+function HouseholdNodes({ nodes, framed }: { nodes: readonly ChatNode[]; framed?: boolean }) {
+  const lines = useMemo(() => householdLines(nodes), [nodes]);
+  return <ChatNodes nodes={lines} framed={framed} />;
+}
+
+/**
+ * Household's own words (its HTML, as `richNodes` reads it) with their line breaks as `br`s: a card is written a field
+ * per line ("Secret: …", "For: …"), and HTML runs lines together. A break right next to a block (a quote) is the block's
+ * own edge, not a line of its own. A bot's Markdown never comes here: its soft breaks stay spaces.
+ */
+export function householdLines(nodes: readonly ChatNode[]): ChatNode[] {
+  const out: ChatNode[] = [];
+  nodes.forEach((node, at) => {
+    if (node.t === "text") {
+      const before = nodes[at - 1], after = nodes[at + 1];
+      let text = node.v;
+      if (before && isBlock(before)) text = text.replace(/^\n/, "");
+      if (after && isBlock(after)) text = text.replace(/\n$/, "");
+      text.split("\n").forEach((part, line) => {
+        if (line > 0) out.push({ t: "br" });
+        if (part) out.push({ t: "text", v: part });
+      });
+    } else if ("c" in node) out.push({ ...node, c: householdLines(node.c) } as ChatNode);
+    else out.push(node);
+  });
+  return out;
 }
 
 const HEADINGS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
@@ -111,8 +140,13 @@ function element(node: ChatNode, key: number, framed = false): ReactNode {
     case "ul": return <ul key={key}>{children()}</ul>;
     case "ol": return <ol key={key} start={Number.isSafeInteger(node.start) ? node.start : undefined}>{children()}</ol>;
     case "li": return <li key={key}>{children()}</li>;
-    case "table": return <div key={key} className="chat-table"><table><tbody>{children()}</tbody></table></div>;
-    case "row": return <tr key={key}>{children()}</tr>;
+    case "table": {
+      const head = node.c.filter((row) => row.t === "row" && row.head), body = node.c.filter((row) => !(row.t === "row" && row.head));
+      return <div key={key} className="chat-table"><table>{head.length > 0 && <thead>{head.map((row, at) => element(row, at, framed))}</thead>}<tbody>{body.map((row, at) => element(row, at, framed))}</tbody></table></div>;
+    }
+    case "row": return node.head
+      ? <tr key={key}>{node.c.map((cell, at) => cell.t === "cell" ? <th key={at}>{cell.c.map((child, inner) => element(child, inner, framed))}</th> : element(cell, at, framed))}</tr>
+      : <tr key={key}>{children()}</tr>;
     case "cell": return <td key={key}>{children()}</td>;
     case "b": return <strong key={key}>{children()}</strong>;
     case "i": return <em key={key}>{children()}</em>;
