@@ -521,3 +521,32 @@ test("no chat record is ever deleted, so a record's key is never given to anothe
   expect(scanned).toBeGreaterThan(100); // it looked at the sources
   expect(deletes).toEqual([]);
 });
+
+test("a bot's records in a channel: what it was shown and what is its own, past its floor, newest first, a page at a time; never an inbox event posted nowhere", () => {
+  const store = new SqliteStore(":memory:");
+  const DM_CHAIR = `pet:chair@${DM}`;
+  const at = (refs: string[], record: Partial<NewChatRecord>) => store.remember("work", { refs, place: DM_SIBLING, pet: "sibling", journals: [], sender: { kind: "household" }, text: refs[0]!, excerpt: refs[0]!, ...record });
+  const before = at(["before"], { journals: ["sibling"], sender: oleg }); // m1: before its floor
+  const floor = 1; // the first record's key (`chat_messages.id`, from 1 in a new database): every later record is this life's
+  at(["asked"], { journals: ["sibling"], sender: oleg }); // m2: the person's message, in its journal
+  at(["replied"], { journals: ["sibling"], sender: { kind: "pet", name: "sibling" } }); // m3: its reply
+  at(["notice"], { look: { kind: "notice" } }); // m4: Household's notice for it: its own, in no journal
+  at(["/stop"], { sender: oleg }); // m5: a /stop for it: its own, in no journal
+  at(["chair's"], { place: DM_CHAIR, pet: "chair", journals: ["chair"], sender: { kind: "pet", name: "chair" } }); // m6: another bot's
+  at(["house-inbox:alerts:1"], { place: DM_INBOX, pet: "chair", journals: ["chair", "sibling"], relayed: true, look: { kind: "inbox" } }); // m7: a silent inbox's event
+  at(["inbox-post", "house-inbox:alerts:2"], { place: DM_INBOX, pet: "chair", journals: ["chair", "sibling"], relayed: true, look: { kind: "inbox" } }); // m8: one posted, to both
+  at(["elsewhere"], { place: `pet:sibling@telegram-private:2`, journals: ["sibling"], sender: oleg }); // another channel's
+  const ids = (page: { floor: number; before?: number; limit: number }) => store.botRecords("work", "sibling", "c1", page);
+  expect(before.id).toBe("m1");
+  expect(ids({ floor: 0, limit: 20 }).records.map(({ id }) => id)).toEqual(["m8", "m5", "m4", "m3", "m2", "m1"]);
+  expect(ids({ floor, limit: 20 })).toMatchObject({ more: false, records: [{ id: "m8" }, { id: "m5" }, { id: "m4" }, { id: "m3" }, { id: "m2" }] });
+  // A page at a time, older than a message.
+  expect(ids({ floor, limit: 2 })).toMatchObject({ more: true, records: [{ id: "m8" }, { id: "m5" }] });
+  expect(ids({ floor, before: 5, limit: 2 })).toMatchObject({ more: true, records: [{ id: "m4" }, { id: "m3" }] });
+  expect(ids({ floor, before: 3, limit: 2 })).toMatchObject({ more: false, records: [{ id: "m2" }] });
+  // The records are whole: their look and sender as kept.
+  expect(ids({ floor, limit: 20 }).records.find(({ id }) => id === "m4")).toMatchObject({ sender: { kind: "household" }, look: { kind: "notice" }, pet: "sibling" });
+  // Another bot's: its own, not sibling's.
+  expect(store.botRecords("work", "chair", "c1", { floor: 0, limit: 20 }).records.map(({ id }) => id)).toEqual(["m8", "m6"]);
+  store.close();
+});

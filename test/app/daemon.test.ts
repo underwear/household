@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
 import { openChannels } from "../../src/app/channels";
+import type { Opened } from "../../src/app/chat";
+import { WebChannel } from "../../src/channel-adapters/web";
 import { ConfigStore } from "../../src/infra/config-store";
 import { callControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
@@ -1070,6 +1072,27 @@ async function callMcp(paths: ReturnType<typeof resolvePaths>, pet: string, body
   const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }) });
   return (await response.json()) as { result: any; error?: { code: number; message: string } };
 }
+
+test("every workspace has an open web chat that household.yaml does not list: each bot has its own place there", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.createHouse("home");
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  const real = openChannels({ state: deps.records, events: deps.events });
+  const opened: Map<string, Map<string, Opened>>[] = [];
+  const daemon = await startDaemon({ ...deps, openChannels: (houses: House[]) => { const result = real(houses); opened.push(result); return result; } });
+  try {
+    const last = opened.at(-1)!;
+    expect([...last.keys()].sort()).toEqual(["home", "work"]);
+    for (const house of ["home", "work"]) expect([house, [...last.get(house)!.keys()], last.get(house)!.get("web:admin")!.channel]).toEqual([house, ["web:admin"], expect.any(WebChannel)]);
+    expect(await Bun.file(paths.configFile).text()).not.toMatch(/kind: web|web:admin/);
+    const places = await callMcp(paths, "sibling", { method: "tools/call", params: { name: "places", arguments: {} } });
+    expect(JSON.parse(places.result.content[0].text)).toEqual([expect.objectContaining({ id: "pet:sibling@c1", kind: "pet-thread", channel: "c1", channelKind: "web", channelName: "Web chat", available: true, placement: ["thread"] })]);
+  } finally {
+    await daemon.stop();
+  }
+});
 
 test("a turn on the person's message gets its live message in the pet's thread; hooks are answered at once, the channel hanging or not", async () => {
   const { paths, config, runtime, deps, channels } = setup();

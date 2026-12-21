@@ -885,3 +885,12 @@ test("a name reused resets the session of its home as recorded when the spawn wa
   expect(resets).toEqual(["former"]);
   f.store.close();
 });
+
+test("a worker spawned from the web chat gets its own place there, even asked to share: no config lists that channel", async () => {
+  const web = { channel: "web:admin", origin: "pet:parent@web:admin", publicOrigin: "pet:parent@c9", ownPlace: true as const };
+  const f = fixture({ place: () => ({ ...web }) });
+  const worker = await spawned(f, parent, { ...task, placement: "same" });
+  expect(worker).toMatchObject({ channel: "web:admin", originPlace: "pet:parent@web:admin", place: "pet:sw-review@c9", placement: "thread" });
+  expect(new Sideworkers(f.deps).expanded(f.config).houses[0]!.pets.find((pet) => pet.name === worker.name)?.chatPlace).toBeUndefined();
+  f.store.close();
+});

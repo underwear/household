@@ -231,6 +231,8 @@ test("owners by platform: `owners: {telegram: [ids]}`; the old shapes say what t
   await expect(owners(" {telegram: [12345678901234567890]}\n")).rejects.toThrow("too large for a YAML number: quote it");
   expect(await owners(' {telegram: ["12345678901234567890"]}\n')).toEqual([{ platform: "telegram", id: "12345678901234567890" }]); // quoted: kept (the app's check refuses it)
   await expect(owners(" {telegram: ['']}\n")).rejects.toThrow("an owner id is a number or a string");
+  // The web chat is built in: no config lists it.
+  await expect(store(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: web, token: b, chat: admin}\n`).config.load()).rejects.toThrow("Invalid discriminator value. Expected 'telegram-private' | 'telegram-dm' | 'telegram-group' | 'telegram-plain-group' | 'slack-private' | 'http-endpoint'\n  → at houses.work.channels[0].kind");
   const chat = `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-private, token: b, chat: 12345678901234567890}\n`;
   await expect(store(chat).config.load()).rejects.toThrow("too large for a YAML number: quote it");
 });

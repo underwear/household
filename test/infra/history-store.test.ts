@@ -71,6 +71,10 @@ test("the scope: the pet's own journal in one channel (the only guard): never an
   expect(ids({ words: ["elephant"], pet: "chair" })).toEqual([shared, "m3", "m2"]); // the notice (m5) is in no journal
   expect(ids({ words: ["elephant"], channel: "c2" })).toEqual([group]);
   expect(group).toBe("m1"); // ids are per channel
+  // Only past the floor (the key of the newest record when the pet's incarnation was made): never a predecessor's.
+  expect(ids({ words: ["elephant"], floor: 5 })).toEqual([shared, reply, inbox]); // keys: 1 mine … 6 inbox, 7 reply, 8 shared
+  expect(ids({ words: ["elephant"], floor: 7 })).toEqual([shared]);
+  expect(ids({ words: ["elephant"], floor: 8 })).toEqual([]);
 });
 
 test("filters: who wrote, since/until, before with more; an edit is found by its latest text only", () => {
