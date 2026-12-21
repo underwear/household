@@ -3,6 +3,7 @@ import { Fragment, useState } from "react";
 import { houseFeatures } from "../../src/core/house-features";
 import { credentialWords } from "../../src/core/credentials";
 import { api, type ChannelFields, type ChannelKindView, type ChannelView, type WorkspaceView, type PlatformView } from "../api";
+import { ChatPicker } from "./chat-picker";
 import { Dialog } from "./dialog";
 import { CheckList, ChoiceList, SelectField, Switch, TextField } from "./fields";
 import { channelLabel } from "./workspaces";
@@ -315,6 +316,8 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                   )}
                 </Fragment>
               ))}
+            {/* A new group channel's chat: picked from the groups its bot sees, once its token is in (or typed below). */}
+            {!channel && spec.pickChat && <ChatPicker house={house.name} kind={spec.kind} token={own.token ?? ""} chat={chat} onPick={setChat} />}
             {(() => {
               const chatField = <TextField label={spec.chat.label} hint={spec.chat.hint} help={spec.chat.help} mono={spec.chat.mono} placeholder={spec.chat.placeholder} readOnly={channel !== undefined} value={chat} onChange={setChat} />;
               const narrow = spec.fields.filter((field) => !field.wide);
