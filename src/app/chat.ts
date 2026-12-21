@@ -1255,7 +1255,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       // Where someone wrote to the pet (an answer to them: a one-way channel's request too); an inbox's event, a CLI's or
       // an internal message, or a place that is gone: the pet's home, then the web chat. Never where it was last written to.
       const came = first.origin !== "chat" || first.place === undefined ? undefined : this.channels.spotOfMessage(house, pet, first.place);
-      void this.noticeTo(house, pet, came?.spot?.channel ? came : this.household(house, pet, undefined, false), text, [first, ...more].flatMap((message) => message.ref ? [message.ref] : []), "relay");
+      // Its place gone, the notice quoting what someone wrote there goes only where the owner alone reads (the private
+      // home: a private chat, else the web chat; else nowhere), never to a home that is a group.
+      const to = came?.spot?.channel ? came : came ? this.privateHome(house, pet) : this.household(house, pet, undefined, false);
+      void this.noticeTo(house, pet, to, text, [first, ...more].flatMap((message) => message.ref ? [message.ref] : []), "relay");
       return;
     }
     const fromChat = messages.filter((message) => message.origin === "chat");
@@ -1803,10 +1806,21 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /** Cards for the pet's dialogs (`household`), each through the channel it went to. */
   private board(house: string, pet: string, at: Admission): Board {
     const posted = new Map<PostRef, Channel>();
+    /**
+     * Where the dialog is asked: decided with its first card, and kept for every later one (its answers are taken only
+     * there). Gone by a later card (its channel removed or replaced, the bot taken out of it): the dialog closes, never
+     * moved elsewhere.
+     */
+    let pinned: Spot | undefined;
     const board: Board = {
       post: async (text, choices, onPress) => {
-        const { spot, problem } = this.admittedTarget(house, pet, at);
+        if (pinned) {
+          const still = pinned.channel && this.channels.accepts(house, pinned.key, pinned.channel) && this.channels.spotsOf(house, pet).spots.some((spot) => spot.key === pinned!.key);
+          if (!still) throw new HouseholdError("the place this dialog was asked in is gone");
+        }
+        const { spot, problem } = pinned ? { spot: pinned, problem: undefined } : this.admittedTarget(house, pet, at);
         if (!spot?.channel) throw new HouseholdError(problem ?? `workspace ${house} has no chat any more`);
+        pinned = spot;
         const live = this.live.turnOf(house, pet);
         const who = this.bind(house, pet);
         const refs = await spot.channel.notice(spot.place, text, choices);

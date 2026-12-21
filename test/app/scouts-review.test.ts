@@ -328,3 +328,16 @@ test("background card updates whose failure cannot be logged either: never an un
   }
   expect(rejections).toEqual([]);
 });
+test("the owner's scout secret is confirmed where they gave it, privately: never in the run's thread (a group's, maybe)", async () => {
+  const f = fixture();
+  const asked: unknown[][] = [];
+  const choose = f.deps.choose;
+  f.deps.choose = (caller, card, signal, channel, origin, privately) => { asked.push([caller.pet, channel, origin, privately]); return choose(caller, card, signal, channel, origin, privately); };
+  const run = f.scouts.run("work", "scout-test")!;
+  Object.assign(run, { channel: "telegram-plain-group:-5560911573", originPlace: "inbox@telegram-plain-group:-5560911573", placement: "same" });
+  const giving = f.scouts.ownerSecret(self, "token", "synthetic-value");
+  await settle();
+  expect(asked).toEqual([["scout-test", undefined, undefined, true]]);
+  f.decide("yes");
+  expect(await giving).toEqual({ status: "given" });
+});
