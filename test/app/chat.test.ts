@@ -3486,12 +3486,12 @@ test("a secret's request and prompts always go to the bot's private home, never 
 });
 
 test("a dialog of two questions is answered in its place until the whole dialog ends: the second by button, then the first by text", async () => {
-  const { chat, opened } = setup();
+  const { chat, opened, lines } = setup();
   await chat.setHouses([work()]);
   const dm = opened[0]!;
   const asked = chat.ask("work", "sibling", { kind: "questions", questions: [{ text: "What color?", options: [{ label: "Red" }, { label: "Green" }], multiSelect: false }, { text: "What size?", options: [{ label: "S" }, { label: "M" }], multiSelect: false }] });
   await waitFor(() => dm.calls.some((call) => call.includes("What size?")));
-  await Bun.sleep(1);
+  await waitFor(() => lines.some((line) => line.includes("dialog shown in the chat")));
   const second = `post-${dm.calls.findIndex((call) => call.includes("What size?")) + 1}`;
   await dm.press(second, 1, "M", { place: SIBLING });
   await dm.say(text("Green", { place: SIBLING, ref: ref("first-by-text") }));
@@ -3508,7 +3508,7 @@ test("in a group conversation, the owner's reply to the bot's dialog card answer
   chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "g", messages: [groupLine("Sibling, which color?", true)] });
   const asked = chat.ask("work", "sibling", color);
   await waitFor(() => group!.calls.some((call) => call.includes("What color?")));
-  await Bun.sleep(1); // the dialog takes its card's handle
+  await waitFor(() => lines.some((line) => line.includes("dialog shown in the chat"))); // its cards' handles are in
   const card = `post-${group!.calls.findIndex((call) => call.includes("What color?")) + 1}`;
   await group!.say(text("Green", { replyTo: card as PostRef, ref: ref("reply-to-card") }));
   expect(await asked).toMatchObject({ kind: "answers" });
