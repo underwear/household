@@ -25,6 +25,11 @@ export interface SecretInput {
   retainsIncomingSecrets?: boolean;
   notice(text: string): Promise<void>;
   choose(card: OwnerCard<SecretDecision>, signal: AbortSignal): Promise<SecretDecision | undefined>;
+  /**
+   * Any card where the message was written, given only when only its owner reads there (a private chat, the web chat):
+   * a secret's confirmation may go there.
+   */
+  privately?<S>(card: OwnerCard<S>, signal: AbortSignal): Promise<S | undefined>;
 }
 export interface SecretRequestOptions {
   house(name: string): House | undefined;
