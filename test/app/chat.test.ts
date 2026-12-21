@@ -3539,3 +3539,72 @@ test("a /stop typed in the DM while the group shows the turn's live message is c
   expect(group!.calls.filter((call) => call.includes("stopped"))).toEqual([]);
   await chat.stop();
 });
+
+test("what a bot asked in a conversation that is gone since goes only to its private home: a removed DM sends an approval to the web chat, never to a group home; a draft's notice keeps its DM; a replaced bot's admission posts nothing", async () => {
+  const { chat, opened, records, lines } = setup();
+  // Sibling's home is the group (it names it); it asks in the DM.
+  const homed = (channels: ChannelConfig[]): House => ({ ...work(channels), pets: [{ name: "sibling", title: "Sibling", home: FAMILY_GROUP.chat }, { name: "chair" }] });
+  await chat.setHouses([homed([DM, FAMILY_GROUP])]);
+  const [dm, group] = opened;
+  Object.assign(group!, { inInbox: () => true });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "dm", messages: [message({ ref: ref("in the dm") }, SIBLING)] });
+  const inDm = chat.admission("work", "sibling");
+  // A draft's notice, admitted in the DM, after a group turn started: the DM.
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "dm" });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "wife", messages: [groupLine("Sibling, what's for dinner?", true)] });
+  await chat.announce("work", "sibling", "<b>Sibling proposes scout “Meter”</b>\n\nWhy: my private reason", undefined, undefined, inDm);
+  expect(dm!.calls.filter((call) => call.includes("my private reason"))).toHaveLength(1);
+  // The DM removed while an approval was prepared: the web chat (c3), never the group home.
+  await chat.setHouses([homed([FAMILY_GROUP])]);
+  void chat.ownerCard("work", "sibling", steps(), new AbortController().signal, undefined, undefined, inDm);
+  await waitFor(() => records.recordById("work", "c3", "m1") !== undefined);
+  expect(records.recordById("work", "c3", "m1")).toMatchObject({ place: webPlace("sibling"), look: { kind: "card" } });
+  expect(group!.calls.filter((call) => call.includes("Send it?") || call.includes("private reason"))).toEqual([]);
+  // Private content with nowhere private to go (a bot in no private chat, and no web place: a probe) is refused, not put in a group.
+  expect(chat.privateAdmission("work", "nobody")).toEqual({ private: true });
+  // An admission of a bot replaced since posts nothing.
+  const { incarnations } = records;
+  const old = incarnations.ensure("work", "sibling", "bot")!;
+  const asked = chat.admission("work", "sibling");
+  incarnations.retire(old.id);
+  incarnations.ensure("work", "sibling", "bot");
+  await chat.notice("work", "sibling", "for the old one", "notice", asked);
+  expect(lines.some((line) => line.includes("was replaced since it asked: nothing of that is posted"))).toBe(true);
+  expect(await chat.ownerCard("work", "sibling", steps(), new AbortController().signal, undefined, undefined, asked)).toBeUndefined();
+  await chat.stop();
+});
+
+test("two dialogs open in two places: an answer in the web chat answers only the web chat's, and nothing is said in the group", async () => {
+  const { chat, opened, lines, webs } = setup();
+  await chat.setHouses([work([DM, FAMILY_GROUP])]);
+  const [, group] = opened;
+  Object.assign(group!, { inInbox: () => true });
+  // An older dialog in the group (an addressed group turn), a newer one from a web chat turn.
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "g", messages: [groupLine("Sibling, which color?", true)] });
+  const inGroup = chat.ask("work", "sibling", color);
+  await waitFor(() => lines.filter((line) => line.includes("dialog shown in the chat")).length === 1);
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "w", messages: [message({ ref: ref("from-web") }, webPlace("sibling"))] });
+  const inWeb = chat.ask("work", "sibling", { kind: "questions", questions: [{ text: "Which size?", options: [{ label: "S" }, { label: "M" }], multiSelect: false }] });
+  await waitFor(() => lines.filter((line) => line.includes("dialog shown in the chat")).length === 2);
+  const before = group!.calls.length;
+  await chat.hostWrite("work", "sibling", "M");
+  expect(await inWeb).toEqual({ kind: "answers", answers: [{ text: "M" }] });
+  expect(await Promise.race([inGroup, Bun.sleep(20).then(() => "waiting")])).toBe("waiting");
+  expect(group!.calls.slice(before)).toEqual([]);
+  expect(webs.get("work")).toBeDefined();
+  await chat.stop();
+});
+
+test("a scout's secret escalation asks in its private place: its own place in the web chat when its thread is in a group, never the group", async () => {
+  const { chat, opened, records } = setup();
+  const house = work([DM, { ...FAMILY_GROUP, pets: [...FAMILY_GROUP.pets, "scout-1"] }]);
+  house.pets.push({ name: "scout-1", originPlace: GROUP_INBOX, scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } });
+  await chat.setHouses([house]);
+  const group = opened[1]!;
+  Object.assign(group, { inInbox: () => true });
+  const posted = await chat.liveNotice("work", "scout-1", "<b>Scout asked Sibling for a secret</b>\n\nTo give it, reply <code>/secret &lt;value&gt;</code> here, in this private chat with it.", "relay", chat.privateAdmission("work", "scout-1"));
+  expect(posted).toBeDefined();
+  expect(group.calls).toEqual([]);
+  expect(records.recordById("work", "c3", "m1")).toMatchObject({ place: webPlace("scout-1") });
+  await chat.stop();
+});
