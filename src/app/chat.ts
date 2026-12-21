@@ -358,7 +358,7 @@ export class Chat {
   /**
    * Where Household's posts for `pet` that belong to no conversation go: for a bot, its own place in the channel its
    * `home` names (the web chat for `web`; one it is no longer in, two-way, or that is gone counts as unset), else in its
-   * single open two-way private chat, else the web chat; for a helper, its place in its origin channel when open and
+   * first open two-way private chat in config order (a private chat has no guests), else the web chat; for a helper, its place in its origin channel when open and
    * two-way, else the web chat. Never a group by default, never by where it was last written to.
    */
   home(house: string, pet: string): Target {
@@ -373,7 +373,7 @@ export class Chat {
     if (named === "web") return or(web);
     if (named) return or(spots.find((spot) => spot.key === channelKey(named)));
     const privates = spots.filter((spot) => spot.channel && !spot.channel.oneWay && !spec(spot)?.builtin && !spec(spot)?.oneWay && spec(spot)?.audience === "private");
-    return or(privates.length === 1 ? privates[0] : undefined);
+    return or(privates[0]);
   }
 
   /** The pet's own place in the house's built-in channel (the web chat); none for one not in it (a probe). */

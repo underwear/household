@@ -51,7 +51,7 @@ export interface Pet {
   aliases?: string[];
   /**
    * Where Household's posts that belong to no conversation go (its home place): `web`, or the `chat` of one of its
-   * two-way channels. Unset: its single private chat, else the web chat (`Chat.home`).
+   * two-way channels. Unset: its first open private chat in config order, else the web chat (`Chat.home`).
    */
   home?: string;
 }
