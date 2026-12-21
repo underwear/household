@@ -1,4 +1,4 @@
-import { html } from "../core/card";
+import { html, showsInFull, TOO_LONG_TO_REVIEW } from "../core/card";
 import { profileOf, roleOf } from "../core/agent-profile";
 import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
@@ -740,6 +740,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const referenced = (reference: string) => `${card.text}\n\n${card.format === "html" ? `<i>${reference}</i>` : reference}`;
     const reference = (channel.noticePosts?.(referenced(`Card ${this.cardNumber + 1}`), card.format) ?? 1) > 1 ? `Card ${++this.cardNumber}` : undefined;
     const posting = reference ? referenced(reference) : card.text;
+    // An approval is granted only for what the owner sees in full (D-50): one too long to show everywhere is never
+    // posted, and the request it is for is refused (its own failure path tells the bot).
+    if (!showsInFull(posting) || (first.text !== undefined && !showsInFull(first.text))) return Promise.reject(new HouseholdError(TOO_LONG_TO_REVIEW));
     const headline = `${reference ? `${reference} · ` : ""}${headlineOf(card.text, card.format)}`;
     /** Posted in several pieces: its whole text never goes into its last one (that would repeat the others). */
     let split = false;
@@ -1900,6 +1903,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
           const still = pinned.channel && this.channels.accepts(house, pinned.key, pinned.channel) && this.channels.spotsOf(house, pet).spots.some((spot) => spot.key === pinned!.key);
           if (!still) throw new HouseholdError("the place this dialog was asked in is gone");
         }
+        // A dialog's card is answered only when it shows in full (D-50): else it stays in the terminal, where it does.
+        if (!showsInFull(text)) throw new HouseholdError(TOO_LONG_TO_REVIEW);
         const { spot, problem } = pinned ? { spot: pinned, problem: undefined } : this.admittedTarget(house, pet, at);
         if (!spot?.channel) throw new HouseholdError(problem ?? `workspace ${house} has no chat any more`);
         pinned = spot;

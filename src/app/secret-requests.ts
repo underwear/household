@@ -139,7 +139,7 @@ export class SecretRequests {
       // Who asks and why (its own words, quoted), what it would be, then the one thing to do.
       const text = cardText({
         title: `${html(safeText(member.title ?? member.name))} asks for a secret`,
-        quote: { label: "Why", text: request.reason },
+        quote: { label: "Why", text: request.reason }, cut: false,
         facts: [`Secret: <code>${name}</code>`, `For: ${hostList(hosts)}`, `In: <code>$${env}</code>`, `Header: <code>${header}</code>`, "Expires in: 10 minutes"],
         note: "Reply <code>/secret &lt;value&gt;</code>. The bot never sees the value. Household removes your message where supported; otherwise delete it yourself.",
       });
@@ -193,8 +193,8 @@ export class SecretRequests {
     const before = [`Header: <code>${existing.header}</code>`, `For: ${hostList(formatHosts(existing.hosts))}`, `In: <code>$${existing.env}</code>`];
     const after = [`Header: <code>${fields.header ?? existing.header}</code>`, `For: ${hostList(fields.hosts ?? formatHosts(existing.hosts))}`, `In: <code>$${fields.env ?? existing.env}</code>`];
     const card: OwnerCard<SecretDecision> = {
-      text: cardText({ title: `${html(safeText(configured.pets.find(p => p.name === pet)!.title ?? pet))} asks to ${action} secret ${existing.name}`, quote: { label: "Why", text: args.reason as string },
-        facts: action === "delete" ? before : [`Before:\n${before.join("\n")}`, `After:\n${after.join("\n")}`],
+      text: cardText({ title: `${html(safeText(configured.pets.find(p => p.name === pet)!.title ?? pet))} asks to ${action} secret ${existing.name}`, quote: { label: "Why", text: args.reason as string }, cut: false,
+        facts: action === "delete" ? before : ["Before:", ...before, "After:", ...after], // a line each: a fact is one line
         note: action === "delete" ? "Removes this shared secret for all workspace members. Expires in 10 minutes." : "Keeps the existing value. Changes apply to all workspace members; the environment variable refreshes on VM start. Expires in 10 minutes." }),
       format: "html", start: "waiting",
       view: state => state === "waiting" ? { choices: [[action === "delete" ? "Yes, delete" : "Yes, update"], ["Cancel"]] } : { outcome: state === "save" ? "Approved" : "Cancelled" },

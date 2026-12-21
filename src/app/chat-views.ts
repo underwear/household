@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { RENDER_CAP, showsInFull } from "../core/card";
 import type { Choices, PostRef, SenderRef } from "../core/channel";
 import type { ChatAuthor, ChatBody, ChatEntryView } from "../core/chat-view";
 import type { Trust } from "../core/header";
@@ -7,7 +8,7 @@ import { richNodes } from "../core/rich-text";
 import type { LiveCard } from "./chat";
 
 /** How long an entry's text may be and still be rendered (Markdown in the browser, Household's HTML here); past it, plain. */
-export const RENDER_CAP = 64 * 1024;
+export { RENDER_CAP };
 
 /** The web chat's owner, as its channel refers to them (`WebChannel`): their own lines are the owner's. */
 const WEB_OWNER_REF = "web.owner";
@@ -42,10 +43,15 @@ export function pressState(key: Uint8Array, parts: { house: string; channel: str
   return createHmac("sha256", key).update(JSON.stringify([parts.house, parts.channel, parts.id, parts.rows, parts.note ?? null, parts.text])).digest("base64url").slice(0, 32);
 }
 
-/** What a press on a record would take: its buttons now and their token; undefined when nothing on it may be pressed. */
+/**
+ * What a press on a record would take: its buttons now and their token; undefined when nothing on it may be pressed.
+ * A card of Household's that does not show in full here (`TOO_LONG` in its place) takes no press (D-50): its buttons
+ * would approve what the owner cannot see.
+ */
 export function pressable(record: ChatRecord, ctx: ChatViewContext): { rows: Choices; note?: string; text: string; state: string } | undefined {
   // Household's card that this run follows: its live buttons. A bot's reply: its buttons until one was pressed.
   const live = record.sender.kind === "household" ? ctx.liveCard(record.ref as PostRef) : undefined;
+  if (live && !(showsInFull(live.text) && showsInFull(record.look?.text ?? record.text ?? record.excerpt))) return undefined;
   const shown = live ?? (record.sender.kind === "pet" && record.outgoing?.buttons && !record.resolved
     ? { rows: record.outgoing.buttons, text: record.text ?? record.excerpt } : undefined);
   if (!shown || shown.rows.length === 0) return undefined;
@@ -76,7 +82,7 @@ function authorOf(record: ChatRecord, ctx: ChatViewContext): ChatAuthor {
 }
 
 /** What Household's own notice or card too long to render shows instead: never its text as plain Household text. */
-export const TOO_LONG = "This is too long to show here: see it in the chat it was posted to, or in the log.";
+export const TOO_LONG = "Too long to show here.";
 
 /**
  * A record's body: a bot's words in the web chat as Markdown, Household's own HTML parsed, anything else plain. Past

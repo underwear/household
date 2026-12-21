@@ -363,7 +363,7 @@ export class ScoutDrafts {
     const keyWords = (key: DraftKey) => `<code>${html(key.env ?? key.secret)}</code> (${html(keyDetail(key))})`;
     return cardText({
       title: composed.current ? `${html(pet)} proposes a change to scout ${html(shown(composed.current))}` : `${html(pet)} proposes scout “${html(shown(draft.definition))}”`,
-      quote: { label: "Why", text: draft.reason },
+      quote: { label: "Why", text: draft.reason }, cut: true, // a notice: no button
       facts: [
         `Capabilities: ${capabilities}`, networkFact(network),
         ...(draft.own ? [`Install script of its own: ${draft.own.install.trim() ? lines(draft.own.install) : "none"}`] : []),

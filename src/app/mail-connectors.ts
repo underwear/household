@@ -334,7 +334,8 @@ export class MailConnectors {
         if (this.approval) void this.approval.ask(caller, this.sendView(s), controller.signal, at).then(answer => {
           if (answer && this.waiting.has(id)) this.decide(s.house, id, answer);
           else if (!answer && !controller.signal.aborted && this.waiting.has(id)) this.cancel(id, MAIL_NO_CHAT);
-        }).catch(() => {});
+        // A card that could not be put to the owner says why (too long to review here, D-50): it ends now, nothing sent.
+        }).catch((error: unknown) => { if (error instanceof HouseholdError && this.waiting.has(id)) this.cancel(id, error.message); });
         const answer = await decision;
         clearTimeout(timer); this.waiting.delete(id); controller.abort();
         s = this.send(id);

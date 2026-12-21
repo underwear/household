@@ -77,8 +77,8 @@ test("update and delete show before and after; delete only unmounts", async () =
   const volume: Volume = { name: "docs", path: dir, access: "read", bots: ["sibling"] };
   const s = setup([volume]);
   expect(await s.requests.request("work", "sibling", { action: "update", name: "docs", bots: ["sibling", "helper"], reason: "Helper needs them" })).toMatchObject({ restarts_vm_if_approved: false });
-  expect(s.card().text).toContain("Before:");
-  expect(s.card().text).toContain("After:");
+  // Each on a line of its own, as the blocks they are: never flattened into one line.
+  expect(s.card().text).toContain(`\n\nBefore:\nFolder: <code>${dir}</code>\nAccess: read-only\nBots: 🤖 Sibling\nIn their VMs: <code>/volumes/docs</code>\nAfter:\nFolder: <code>${dir}</code>\nHolds: empty\nAccess: read-only\nBots: 🤖 Sibling, 🤖 Helper\nIn their VMs: <code>/volumes/docs</code>\n\n`);
   s.decide("approve"); await s.requests.idle();
   expect(s.prepared).toEqual(["helper"]); // sibling's mounts did not change
   expect(s.written[0]).toEqual(["work", "docs", { name: "docs", path: dir, access: "read", bots: ["sibling", "helper"] }, volume]);

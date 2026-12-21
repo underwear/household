@@ -300,7 +300,8 @@ test("update and deletion require explicit approval and never show the stored va
     expect(s.changeCard().press("waiting", 1)).toBe("cancel");
     expect(s.changeCard().text).toContain("authorization");
     expect(s.changeCard().text).not.toContain("NEVER_SHOW_EXISTING_VALUE");
-    if (action === "update") { expect(s.changeCard().text).toContain("Before:"); expect(s.changeCard().text).toContain("x-api-key"); }
+    // Before and After as blocks, a line each: never flattened into one line.
+    if (action === "update") { expect(s.changeCard().text).toMatch(/\nBefore:\nHeader: <code>[^<]+<\/code>\nFor: .+\nIn: <code>\$[A-Z_]+<\/code>\nAfter:\nHeader: <code>x-api-key<\/code>\nFor: .+\nIn: <code>\$NEW_WEATHER_TOKEN<\/code>\n/); }
     expect(await s.requests.request("work", "worker", { name: "another", env: "ANOTHER_TOKEN", domains: ["api.example.com"], reason: "Test" })).toMatchObject({ status: "busy" });
     await s.requests.handle(s.input("/secret manual SYNTHETIC api.example.com"));
     expect(s.saved).toHaveLength(0);
