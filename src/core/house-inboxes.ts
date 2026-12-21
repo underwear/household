@@ -301,33 +301,45 @@ export function inboxUrlUnits(text: string, base = false): UrlUnits {
 
 /**
  * Whether a whole value is shaped as a credential, for the web chat (which masks credentials only): 16 characters or
- * more of letters, digits and `-_.~/=` only, letters and digits both, a part (between `-`, `_`, `.`, `/`) that mixes
- * them, and no date in it. Never a setting or a timestamp (`UTC+01:00`, `2024-01-01T00:00:00Z`, `when:24h`,
- * `application/vnd.github.v3+json`) or a slug with a number (`feed-2024`). With a colon only as Pinboard's
- * `user:HEX`.
+ * more of letters, digits and `-_.~/=` only, with a part (between `-`, `_`, `.`, `/`) of 8 or more that mixes letters
+ * and digits (`ghp_<…>`, `sk_live_<…>`, a UUID's `123e4567`, a JWT, `AKIA…`, hex), and no date or timestamp in it.
+ * Never a setting or a timestamp (`UTC+01:00`, `2024-01-01T00:00:00Z`, `20240101T000000Z`, `when:24h`,
+ * `application/vnd.github.v3+json`) or a slug whose mixed parts are short (`k8s-at-home-charts`, `whisper-large-v3`,
+ * `Llama-3.1-8B-Instruct`, `release-2024.01.05-rc1`). With a colon only as Pinboard's `user:HEX`, never a digest
+ * (`sha256:<hex>`).
  */
 export function credentialShaped(value: string): boolean {
-  if (/^[A-Za-z0-9_.-]+:[A-Fa-f0-9]{16,}$/.test(value)) return true;
-  return /^[A-Za-z0-9\-_.~/=]{16,}$/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value) && !/\d{4}-\d{2}-\d{2}/.test(value)
-    && value.split(/[-_./]/).some((part) => /[A-Za-z]/.test(part) && /\d/.test(part));
+  const pinboard = /^([A-Za-z0-9_.-]+):[A-Fa-f0-9]{16,}$/.exec(value);
+  if (pinboard) return !/^(?:sha\d*|sha3-?\d*|md5|blake\d*\w*|crc32|xxh\d*)$/i.test(pinboard[1]!);
+  return /^[A-Za-z0-9\-_.~/=]{16,}$/.test(value) && !/\d{4}-\d{2}-\d{2}|\d{8}T\d{4,6}/.test(value)
+    && value.split(/[-_./]/).some((part) => part.length >= 8 && /[A-Za-z]/.test(part) && /\d/.test(part));
 }
 
 /** The words of a name: `X-Api-Key` → x api key, `accessToken` → access token, `feed_token` → feed token. */
 const nameWords = (name: string) => name.trim().replace(/([a-z\d])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-/** A word that says credential, alone or as a name's last part of one (`apikey`, `feedtoken`, `clientsecret`). */
-const CREDENTIAL_WORD = /^(?:authorization|authentication|auth|oauth|cookie|jwt|assertion|sig|signature|pat|pin|otp|credentials?|pass(?:word|wd|code|phrase)?|session|secret|token|key|appid|[a-z]*(?:token|secret)|(?:api|access|secret|private|app|client|signing|master)key)$/;
-/** A word that makes a name a setting even beside a credential word: `X-Auth-Email`, `X-Session-Timezone`, `sort_key`. */
-const SETTING_WORD = /^(?:email|mail|timezone|tz|user|username|login|id|name|type|date|time|expires|expiry|version|lang|locale|region|url|uri|mode|sort|order|format|length|count|limit|field)$/;
+/** A word that says credential whatever its neighbours (`id_token`, `X-User-Token`, `login_token` too). */
+const STRONG_WORD = /^(?:authorization|authentication|oauth|cookie|jwt|assertion|sig|signature|pat|pin|otp|credentials?|pass(?:word|wd|code|phrase)?|pwd|secret|token|sessionid|appid|[a-z]*(?:token|secret)|(?:x?api|access|secret|private|auth|client|subscription|app|user)key)$/;
+/** What makes `key` a credential when it comes right after: `X-Api-Key`, `user_key`, `subscription-key` (never `sort_key`, `primary_key`, `X-Cache-Key`). */
+const KEY_QUALIFIER = /^(?:x?api|access|secret|private|auth|client|subscription|app|user)$/;
+/** A word that says credential unless a setting word stands beside it (`X-Auth-Email`, `X-Session-Timezone`). */
+const WEAK_WORD = /^(?:auth|session)$/;
+/** A word that makes a name a setting beside a weak word. */
+const SETTING_WORD = /^(?:email|mail|timezone|tz|user|username|login|name|type|date|time|expires|expiry|version|lang|locale|region|url|uri|mode|sort|order|format|length|count|limit|field)$/;
 
 /**
- * Whether a header's or a query parameter's name says it carries a credential: one of its words does
- * (`CREDENTIAL_WORD`: `Authorization`, `X-Api-Key`, `accessToken`, `clientSecret`, `feed_token`, `appid`), and none
- * makes it a setting (`SETTING_WORD`: never `X-Auth-Email`, `X-Session-Timezone`, `sort_key`; `X-Monkey` has no such
- * word). `code` alone counts too (an OAuth code), never as a part (`country_code`).
+ * Whether a header's or a query parameter's name says it carries a credential, by its words (`nameWords`):
+ * - a strong word anywhere (`STRONG_WORD`: `Authorization`, `accessToken`, `clientSecret`, `id_token`, `pwd`, `apikey`);
+ * - `key` right after a qualifier (`KEY_QUALIFIER`: `X-Api-Key`, `user_key`), or `key` alone;
+ * - `session` with `id` (`session_id`, `X-Session-Id`), `app` with `id` (`app_id`);
+ * - `auth` or `session` with no setting word beside it (never `X-Auth-Email`, `X-Session-Timezone`);
+ * - `code` or `pw` as the whole name (an OAuth code, a password), never as a part (`country_code`).
  */
 export function credentialName(name: string): boolean {
-  const words = nameWords(name);
-  return (words.some((word) => CREDENTIAL_WORD.test(word)) || (words.length === 1 && words[0] === "code")) && !words.some((word) => SETTING_WORD.test(word));
+  const words = nameWords(name), whole = words.join("");
+  if (words.length === 1 && /^(?:code|pw|key)$/.test(whole)) return true;
+  if (words.some((word) => STRONG_WORD.test(word))) return true;
+  if (words.some((word, at) => at > 0 && ((word === "key" && KEY_QUALIFIER.test(words[at - 1]!)) || (word === "id" && /^(?:session|app)$/.test(words[at - 1]!))))) return true;
+  return words.some((word) => WEAK_WORD.test(word)) && !words.some((word) => SETTING_WORD.test(word));
 }
 
 /**
