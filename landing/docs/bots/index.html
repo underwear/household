@@ -224,7 +224,8 @@
 <li><strong>By default</strong> it is your private chat with the bot (the first of them, in the order of your channels, if it has several), else the <a href="../chat/">web chat</a>. Never a group: a family chat doesn't get your bot's approvals because someone talked there last.</li>
 <li><strong>Choose another</strong> on the bot's <strong>Channels</strong> tab, or with <code>house bot set &lt;workspace&gt; &lt;bot&gt; --home &lt;chat|web|default&gt;</code>: the chat of a two-way channel the bot is in, or <code>web</code>. Write a negative chat id (a Telegram group's) as <code>--home=-100…</code>, or it is read as an option.</li>
 <li><strong>A group as home</strong> shows those notices and cards to everyone there; only owners can press them.</li>
-<li><strong>If it can't be reached</strong> (its channel is down or removed, or the bot left it), they go to the web chat, and the bot's page warns about a home that names nothing any more.</li>
+<li><strong>If its channel is down</strong>, they go to the web chat until it is back.</li>
+<li><strong>If its channel was removed, or the bot left it</strong>, it counts as no home set: they go to the default above, and the bot's Channels tab warns that the home names nothing any more.</li>
 </ul>
 <h2 id="set-it-up">Set it up</h2>
 <p>Add a bot under <strong>Workspace → Bots</strong> with a <a href="../keys/">key</a> and usually a <a href="../channels/">channel</a>. Mind three fields:</p>

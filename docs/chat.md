@@ -4,15 +4,17 @@ Every workspace has a chat with each of its bots built into the web admin and th
 
 ## Talk to any bot, no messenger needed
 
-Open **Chat** in a workspace and pick a bot. Its sideworkers and the scout runs it started are listed under it, so you can follow or answer them too; a scout run that has ended stays readable, not writable. Your words go to the bot as yours, the same as in your own private chat with it, and `/stop` stops it.
+Each workspace has a Chat page with all its bots. Their sideworkers and the scout runs they started sit under them, so you can follow or answer them too; a scout run that has ended stays readable, not writable. Your words go to the bot as yours, the same as in your own private chat with it, and `/stop` stops it.
 
 The web chat is one more [channel](../channels/), built in: every bot is in it, always, and only you, signed in to the admin or at this computer's terminal, can write there. Use it when you have no messenger set up yet, when a bot's messenger is down, or when you are at your computer anyway. A bot is one bot wherever you write to it: one memory, one conversation.
 
 ## Give a bot a secret
 
-> **`/secret` in the web chat is the way to give a bot a secret.** The value never reaches the bot, the chat's history or any messenger.
+> **`/secret` in the web chat is the way to give a bot a secret.** The value never reaches the bot, the chat's history or any messenger: it goes into the workspace's secrets, and the bot gets only a placeholder. The one exception is a scout run (below).
 
-Press **🔒 Secret**, and type `/secret <name> <value> <domain>` to save a secret for that host, or `/secret <value>` to answer a bot that asked for one. While you type it, the field shows dots (👁 shows the text), and the browser is told not to remember or spellcheck it. When you send it, Household keeps your message out of the chat (you see only "🔒 Withheld") and shows you a card to confirm the secret before it saves it. The bot gets a placeholder, never the value ([how secrets work](../network/#secrets)).
+The 🔒 Secret button starts `/secret <name> <value> <domain>`, which saves a secret for that host; `/secret <value>` answers a bot that asked for one. From the moment the field starts with `/secret` it shows dots (👁 shows the text) until you send it or clear it, the browser is told not to remember or spellcheck it, and nothing you type is stored. If you break the command while typing, it is refused, never sent as ordinary words. When you send it, Household keeps your message out of the chat (you see only "🔒 Withheld") and shows you a card to confirm the secret before it saves it. The bot gets a placeholder, never the value ([how secrets work](../network/#secrets)).
+
+**Scouts are the exception.** A scout run that asks for a secret in the middle of its errand needs the real value inside its own VM. When you answer such a request, that run's VM gets the value, for that run only, and the VM is deleted when the run ends ([scouts](../scouts/)). The bot that called the scout still never sees it.
 
 In Telegram, `/secret` works too, but there your message has already reached Telegram's servers: Household can only try to delete it afterwards, and in Slack you delete it yourself.
 
@@ -21,7 +23,7 @@ In Telegram, `/secret` works too, but there your message has already reached Tel
 - **In a conversation, the bot answers in it.** Write in the web chat, and the bot's answer, its questions and the cards for what it asks to do come back to the web chat. The same holds in any messenger.
 - **Later, it answers where it talks to you.** A message the bot sends on its own, after the conversation ended, goes to its only messenger, unless it names the web chat.
 - **What belongs to no conversation goes to the bot's home.** Household's own notices and approvals with no conversation to go to (a message from another bot, a restart, a scheduled task, an inbox event) go to one place you choose per bot: its [home place](../bots/#home-place). By default that is your private chat with the bot, else the web chat; never a group.
-- **A home that can't be reached falls back to the web chat.** A notice or card whose channel is down or removed comes here instead of getting lost.
+- **A home that is down falls back to the web chat.** While the home's channel can't be reached, its notices and cards come here instead of getting lost. A home whose channel you removed, or that the bot left, counts as no home set: they go to your private chat with the bot, else the web chat, and the bot's Channels tab warns about it.
 - **Private things never fall into a group.** A question asked in a private chat that is gone goes to another private place, your private chat or the web chat, never to a group.
 - **Guests see cards, never press them.** In a chat you share with others, everyone sees the cards there; only an owner's press counts.
 
