@@ -9,7 +9,7 @@ import { VOLUME_REQUEST_TOOL } from "../core/instructions";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
 import { ensureFolder, inspectFolder, overlapOf, volumeOverlap, type FolderInfo, type ProtectedFolder } from "../infra/volume-folders";
-import type { OwnerCard } from "./chat";
+import type { Admission, OwnerCard } from "./chat";
 import { botErrors, failureLog, type BotErrors } from "./bot-errors";
 
 type Decision = "waiting" | "approve" | "deny";
@@ -37,7 +37,9 @@ export interface VolumeRequestOptions {
   affected(house: string, bots: string[]): Promise<string[]>;
   /** Asks a bot to finish its turn before its VM restarts; the returned function lets delivery go on. */
   prepareRestart(house: string, pet: string, notice: string): Promise<() => void>;
-  choose(house: string, pet: string, card: OwnerCard<Decision>, signal: AbortSignal): Promise<Decision | undefined>;
+  choose(house: string, pet: string, card: OwnerCard<Decision>, signal: AbortSignal, at?: Admission): Promise<Decision | undefined>;
+  /** Where a request's card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while it is checked. */
+  admit?(house: string, pet: string): Admission;
   /** An internal message to a bot (queued: a restarting one gets it in its new session). */
   notify(house: string, pet: string, text: string): void;
   log(text: string): void;
@@ -69,6 +71,7 @@ export class VolumeRequests {
   }
 
   async request(house: string, pet: string, args: { action?: unknown; name?: unknown; path?: unknown; access?: unknown; bots?: unknown; reason?: unknown }): Promise<Record<string, unknown>> {
+    const at = this.options.admit?.(house, pet);
     const action = (args.action ?? "create") as Action;
     if (!["create", "update", "delete"].includes(action)) throw new HouseholdError("action must be create, update or delete");
     if (!volumeNameSchema.safeParse(args.name).success) throw new HouseholdError("name must start with a–z and contain only a–z, 0–9 or hyphens, up to 31 characters");
@@ -131,7 +134,7 @@ export class VolumeRequests {
     const task = (async () => {
       try {
         const aborted = new Promise<undefined>(resolve => pending.controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
-        const decision = await Promise.race([this.options.choose(house, pet, card, pending.controller.signal), aborted]);
+        const decision = await Promise.race([this.options.choose(house, pet, card, pending.controller.signal, at), aborted]);
         if (decision !== "approve" || pending.controller.signal.aborted || this.stopped) {
           this.notify(house, pet, `Household: your request to ${action} folder ${name} was ${decision === "deny" ? "denied" : "not answered"}. Nothing changed.`);
           this.options.log(`volume request ${decision === "deny" ? "denied" : "expired"}: ${house}/${pet} ${action} ${name}`);

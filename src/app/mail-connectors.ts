@@ -1,3 +1,4 @@
+import type { Admission } from "./chat";
 import { connectorOwner, profileOf } from "../core/agent-profile";
 import { connectorCallers } from "../core/connector-write-policy";
 import type { ConnectorWrites } from "./connector-writes";
@@ -23,7 +24,9 @@ export interface MailFiles {
 }
 export interface MailApproval {
   /** Shows the immutable message to the owner and returns a decision; no mail transport here. */
-  ask(caller: PetIdentity, send: MailSendView, signal: AbortSignal): Promise<"approved" | "denied" | undefined>;
+  ask(caller: PetIdentity, send: MailSendView, signal: AbortSignal, at?: Admission): Promise<"approved" | "denied" | undefined>;
+  /** Where its card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while the mail is composed. */
+  admit?(caller: PetIdentity): Admission;
   /** A send the owner was asked about is over, whichever way (`approved`: after their approval): its card says so. */
   settled?(caller: PetIdentity, send: MailSendView, approved: boolean): void;
 }
@@ -268,6 +271,7 @@ export class MailConnectors {
     return { ok: true };
   }
   async sendMessage(caller: PetIdentity, id: string, input: unknown, signal?: AbortSignal): Promise<MailSendView> {
+    const at = this.approval?.admit?.(caller);
     const c = this.allowed(caller, id);
     if ((c.sendPolicy === "disabled" || mailWritePolicy(c) === "disabled") || !c.smtp) throw new HouseholdError("Sending is disabled for this mail connection");
     const parsed = mailSendSchema.safeParse(input);
@@ -289,11 +293,11 @@ export class MailConnectors {
     const incarnation = this.incarnation(caller);
     const s: Send = { ...(incarnation ? { incarnation } : {}), id: requestId, connection: id, house: caller.house, pet: caller.pet, revision: c.revision, key, inputHash, from: c.email, to: params.to, cc: params.cc, bcc: params.bcc, subject: params.subject, text: params.text, attachments: [], state: "preparing", messageId: `<${requestId}@household.local>`, createdAt, expiresAt: new Date(this.now() + APPROVAL_MS).toISOString() };
     this.putSend(s);
-    const job = this.submit(caller, c, s.id, params, this.signal(id, signal));
+    const job = this.submit(caller, c, s.id, params, this.signal(id, signal), at);
     this.sending.set(s.id, job);
     try { return await job; } finally { this.sending.delete(s.id); }
   }
-  private async submit(caller: PetIdentity, c: Connection, id: string, params: MailSendInput, signal: AbortSignal): Promise<MailSendView> {
+  private async submit(caller: PetIdentity, c: Connection, id: string, params: MailSendInput, signal: AbortSignal, at?: Admission): Promise<MailSendView> {
     const cancelled = () => { if (["preparing", "pending"].includes(this.send(id).state)) this.cancel(id, "The originating call was cancelled."); };
     signal.addEventListener("abort", cancelled, { once: true });
     /** Whether the owner was asked (then the card says how the send ended, every way), and whether they approved. */
@@ -327,7 +331,7 @@ export class MailConnectors {
         const timer = setTimeout(() => this.cancel(id, "Approval expired before submission."), Math.max(0, Date.parse(s.expiresAt) - this.now()));
         // The owner decides in the bot's chat. No card there (a bot in no channel, a chat that went away): nothing
         // could approve this, so it ends now with why, instead of waiting out its ten minutes unseen.
-        if (this.approval) void this.approval.ask(caller, this.sendView(s), controller.signal).then(answer => {
+        if (this.approval) void this.approval.ask(caller, this.sendView(s), controller.signal, at).then(answer => {
           if (answer && this.waiting.has(id)) this.decide(s.house, id, answer);
           else if (!answer && !controller.signal.aborted && this.waiting.has(id)) this.cancel(id, MAIL_NO_CHAT);
         }).catch(() => {});
