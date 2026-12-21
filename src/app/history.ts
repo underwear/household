@@ -67,10 +67,12 @@ export class History {
   async find(house: string, pet: string, args: HistoryArgs, life?: string): Promise<HistoryResult> {
     const conversation = this.conversation(house, pet);
     if (!conversation) throw new HouseholdError(`unknown bot ${house}/${pet}`);
+    const none = { messages: [], more: false };
+    // Another life's call takes nothing from the budget of the bot now under the name.
+    if (life !== undefined && conversation.life !== life) return none;
     const filter = this.filter(house, pet, conversation, args);
     if (!this.budget(house, pet).take()) throw new HouseholdError(`too many history searches (over ${this.limits.perMinute} a minute): wait a little`);
-    const none = { messages: [], more: false };
-    if (!filter || conversation.floor === undefined || (life !== undefined && conversation.life !== life)) return none;
+    if (!filter || conversation.floor === undefined) return none;
     const { records, more } = await this.runner.search(filter);
     if (this.conversation(house, pet)?.life !== conversation.life) return none;
     const channel = conversation.channels.find(({ id }) => id === filter.channel)!; // checked by `filter`

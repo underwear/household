@@ -425,30 +425,31 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
 
   /** The owner's press on choice `index` (shown as `label`) of post `ref` in `pet`'s web chat place; resolves to what they are told. */
   async hostPress(house: string, pet: string, ref: PostRef, index: number, label: string): Promise<string | void> {
-    const { host, place } = this.hostSpot(house, pet);
-    // Only what is in this bot's own place: a post (its reply, Household's card) recorded there, or its live status.
-    if (this.records.recordByRef(house, ref)?.place !== place.id && host.live(place).status?.ref !== ref) throw new HouseholdError(NOT_HERE);
+    const { host, place, channel } = this.hostSpot(house, pet);
+    // Only what is in this bot's own place, and its own: its reply, Household's card for it, or its live status.
+    if (!this.inPlaceOf(house, pet, channel, ref)) throw new HouseholdError(NOT_HERE);
     return host.press(place, ref, index, label);
   }
 
   /**
-   * Whether post `ref` is in `pet`'s own place of built-in `channel`: a record there (a reply, a card), or the place's
-   * live status post now.
+   * Whether post `ref` is in `pet`'s own place of built-in `channel`, and `pet`'s: a record there of its conversation
+   * (its reply, Household's card for it), or the place's live status post now.
    */
   private inPlaceOf(house: string, pet: string, channel: Channel, ref: PostRef): boolean {
     const spot = this.channels.spotsOf(house, pet).spots.find((candidate) => candidate.channel === channel && this.channels.isBuiltin(house, candidate.key));
     if (!spot) return false;
-    return this.records.recordByRef(house, ref)?.place === spot.place.id || channel.host?.live(spot.place).status?.ref === ref;
+    const record = this.records.recordByRef(house, ref);
+    return (record?.place === spot.place.id && record.pet === pet) || channel.host?.live(spot.place).status?.ref === ref;
   }
 
   /** `pet`'s own place in the house's built-in channel (the web chat), with the host's way in; throws when there is none open. */
-  private hostSpot(house: string, pet: string): { host: NonNullable<Channel["host"]>; place: Place } {
+  private hostSpot(house: string, pet: string): { host: NonNullable<Channel["host"]>; place: Place; channel: Channel } {
     const { found, spots } = this.channels.spotsOf(house, pet);
     if (!found) throw new HouseholdError(`unknown bot ${house}/${pet}`);
     const spot = spots.find((candidate) => this.channels.isBuiltin(house, candidate.key));
     if (!spot) throw new HouseholdError(`${pet} has no place in the web chat`);
     if (!spot.channel?.host) throw new HouseholdError("The web chat is not open right now: try again in a moment");
-    return { host: spot.channel.host, place: spot.place };
+    return { host: spot.channel.host, place: spot.place, channel: spot.channel };
   }
 
   /** A bot being deleted: no message is routed to it any more (`ChatChannels.withdraw`). */
@@ -674,8 +675,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return this.publish(house, pet, text, buttons, channel, undefined, undefined, format, place, life);
   }
 
-  /** Edit only a single text reply authored by this pet; never notices, files, or another pet's post. */
-  /** `life`: as for `reply`. */
+  /** Edit only a single text reply authored by this pet; never notices, files, or another pet's post. `life`: as for `reply`. */
   async editReply(house: string, pet: string, channel: string, id: string, text: string, life?: string): Promise<{ id: string; channel: string }> {
     this.admitted(house, pet, life);
     if (!text.trim()) throw new HouseholdError("the text is empty");
@@ -725,6 +725,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       throw new HouseholdError(`${none}; the reply was not sent`);
     }
     const open = spot.channel;
+    // In a built-in channel (the web chat) a bot posts in its own place only: never in a helper's there.
+    if (this.channels.isBuiltin(house, spot.key) && spot.place.id !== this.channels.placeOf(found, spot.key).id) throw new HouseholdError("That place belongs to another bot; use places to list your destinations");
     const where = { ...spot.place, ...petPlace(found, spot.place.id), kind: spot.place.kind };
     if (!open) {
       const config = this.channels.house(house)?.channels.find((candidate) => channelKey(candidate) === spot.key);
@@ -745,9 +747,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * `channel` (Household's ids), one of the pet's own journal; an empty emoji takes it away. Throws when it
    * cannot: a channel the pet is not placed in (any more), a message not in its journal (one error, whether there
    * is no such message, another pet's, or Household's own notice: nothing to probe), too many reactions, or the
-   * channel refusing the emoji.
+   * channel refusing the emoji. `life`: as for `reply`.
    */
-  /** `life`: as for `reply`. */
   async react(house: string, pet: string, channel: string, id: string, emoji: string, life?: string): Promise<{ id: string; reaction: string | null }> {
     this.admitted(house, pet, life);
     const { found, spots } = this.channels.spotsOf(house, pet);
@@ -1289,7 +1290,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     }
     // One of a message a replaced bot got: the bot now under the name never had it.
     if (original && !this.ownNow(house, pet.name, original)) {
-      return this.events.info(`workspace ${house}: an edit of ${original.id} was dropped: the ${pet.name} that got it was replaced`);
+      return this.events.info(`workspace ${house}: an edit of ${original.id} was dropped: it is not in the journal of the ${pet.name} there now (a former life's, or kept in none)`);
     }
     // `/stop` in the pet's own place (not relayed, not an edit): Household stops the pet; the pet never gets it.
     // Kept by its ref in no journal, so a channel replaying it stops nothing twice.
@@ -1492,7 +1493,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    */
   private admitted(house: string, pet: string, life: string | undefined): Bound {
     const now = this.bind(house, pet);
-    if (life !== undefined && now.life !== life) throw new HouseholdError("You were replaced while this call was under way: nothing was sent");
+    if (life !== undefined && now.life !== life) throw new HouseholdError("You were replaced while this call was under way: nothing was done");
     return life === undefined ? now : { name: pet, life };
   }
 
