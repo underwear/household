@@ -119,6 +119,12 @@ test("Slack automatic domain links remain usable in secret commands; custom labe
   expect(s.received[1]).toMatchObject({ text: "example.com (https://evil.invalid) <literal>" });
 });
 
+test("any text starting with Slack's !secret reads as /secret, written well or not, so Household's check for a /secret it cannot read sees it; !stop only as the word", async () => {
+  const s = setup();
+  for (const [id, text] of [["EvA", "!secretqa SYNTHETIC example.com"], ["EvB", "!Secret:x"], ["EvC", " !SECRET"], ["EvD", "!stopping now"], ["EvE", "!stop"]]) await s.incoming(id!, { text });
+  expect(s.received.map((message) => (message as { text: string }).text)).toEqual(["/secretqa SYNTHETIC example.com", "/Secret:x", "/SECRET", "!stopping now", "/stop"]);
+});
+
 test("button indexes, owner identity and resolution survive a channel restart", async () => {
   const s = setup();
   const [post] = await s.channel.notice(pet, "Approve network?", [["Allow once"], ["Deny"]]);
