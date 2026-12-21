@@ -54,7 +54,7 @@ export interface PageEntry {
   /** It left the page. */
   release(): void;
 }
-interface Registered { seq: number; recency: number; size?: number; granted: boolean; onGrant: (granted: boolean) => void }
+interface Registered { seq: number; key: string; recency: number; size?: number; granted: boolean; onGrant: (granted: boolean) => void }
 
 /**
  * Renders bots' Markdown for the web chat in a Worker (markdown-worker.ts), one message at a time, newest first, so
@@ -72,7 +72,7 @@ interface Registered { seq: number; recency: number; size?: number; granted: boo
 export class MarkdownRenderer {
   private readonly cache = new Map<string, { text: string; result: RenderedMarkdown }>();
   private cachedNodes = 0;
-  private readonly waiting = new Map<string, { text: string; promise: Promise<RenderedMarkdown> }>();
+  private readonly waiting = new Map<string, { text: string; promise: Promise<RenderedMarkdown>; subscribers: number }>();
   private readonly queue: Job[] = [];
   private readonly retries: Job[] = [];
   private readonly entries = new Set<Registered>();
@@ -98,16 +98,42 @@ export class MarkdownRenderer {
   }
 
   render(id: string, text: string): Promise<RenderedMarkdown> {
+    return this.request(id, text).promise;
+  }
+
+  /**
+   * `render`, for a subscriber that may leave (a body that unmounts): `cancel` says it no longer wants the answer.
+   * When the last one leaves, a message still waiting (queued, or to be retried) is dropped and answered with plain
+   * text; one already in the worker finishes, and is kept.
+   */
+  request(id: string, text: string): { promise: Promise<RenderedMarkdown>; cancel: () => void } {
     const key = markdownKey(id, text);
-    if (key === undefined || this.disposed || this.broken) return Promise.resolve(PLAIN);
+    const answered = (result: RenderedMarkdown) => ({ promise: Promise.resolve(result), cancel: () => {} });
+    if (key === undefined || this.disposed || this.broken) return answered(PLAIN);
     const known = this.cached(id, text);
-    if (known) return Promise.resolve(known);
-    const pending = this.waiting.get(key);
-    if (pending?.text === text) return pending.promise;
-    const promise = new Promise<RenderedMarkdown>((done) => this.queue.push({ key, text, done, attempt: 1 }));
-    this.waiting.set(key, { text, promise });
-    this.pump();
-    return promise;
+    if (known) return answered(known);
+    let pending = this.waiting.get(key);
+    if (pending?.text !== text) {
+      const promise = new Promise<RenderedMarkdown>((done) => this.queue.push({ key, text, done, attempt: 1 }));
+      pending = { text, promise, subscribers: 0 };
+      this.waiting.set(key, pending);
+      this.pump();
+    }
+    const subscribed = pending;
+    subscribed.subscribers++;
+    let left = false;
+    return {
+      promise: subscribed.promise,
+      cancel: () => {
+        if (left) return;
+        left = true;
+        if (--subscribed.subscribers > 0 || this.waiting.get(key) !== subscribed) return;
+        for (const list of [this.queue, this.retries]) {
+          const at = list.findIndex((job) => job.key === key && job.text === text);
+          if (at !== -1) this.finish(list.splice(at, 1)[0]!, PLAIN, false);
+        }
+      },
+    };
   }
 
   /**
@@ -115,8 +141,8 @@ export class MarkdownRenderer {
    * to the newest entries whose size is known, while they fit in `pageNodes`; an older one never takes room a newer
    * one is waiting for.
    */
-  register(recency: number, onGrant: (granted: boolean) => void): PageEntry {
-    const entry: Registered = { seq: ++this.registered, recency, granted: false, onGrant };
+  register(key: string, recency: number, onGrant: (granted: boolean) => void): PageEntry {
+    const entry: Registered = { seq: ++this.registered, key, recency, granted: false, onGrant };
     this.entries.add(entry);
     return {
       resize: (size) => { if (this.entries.has(entry) && entry.size !== size) { entry.size = size; this.arbitrate(); } },
@@ -242,11 +268,16 @@ export class MarkdownRenderer {
     if (old) { this.cache.delete(key); this.cachedNodes -= size(old.result); }
     this.cache.set(key, { text, result });
     this.cachedNodes += size(result);
-    // The oldest go first, past either bound; the newest always stays.
-    for (const [oldest, value] of this.cache) {
-      if (oldest === key || (this.cache.size <= this.options.cacheEntries && this.cachedNodes <= this.options.cacheNodes)) break;
-      this.cache.delete(oldest);
-      this.cachedNodes -= size(value.result);
+    // Past either bound the oldest go, first those the page does not show as trees; the newest always stays.
+    const over = () => this.cache.size > this.options.cacheEntries || this.cachedNodes > this.options.cacheNodes;
+    const shown = new Set([...this.entries].filter((entry) => entry.granted).map((entry) => entry.key));
+    for (const spare of [true, false]) {
+      for (const [oldest, value] of this.cache) {
+        if (!over()) return;
+        if (oldest === key || (spare && shown.has(oldest))) continue;
+        this.cache.delete(oldest);
+        this.cachedNodes -= size(value.result);
+      }
     }
   }
 }
