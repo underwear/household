@@ -1,11 +1,15 @@
 import { ApiError, type ChatEntryView, type ChatLiveView, type ChatPageView, type ChatPress, type ChatSent, type ChatChannelsView } from "../api";
+import { secretCommandShape } from "../../src/core/secret-command";
 import { CHAT_POLL, ChatPoller, entrySeq, mergeEntries, type ChatPollOptions, type PollClock } from "./chat-poll";
 
-/** A draft that starts like a `/secret`: from then on the composer is in secret mode (masked, never shown again once sent). */
-export const isSecretDraft = (text: string) => /^\s*\/secret/i.test(text);
+/**
+ * Text the daemon holds back as a secret (`secretCommandShape`, the rule it uses itself): the `/secret` command, or
+ * what looks like it and is none (`/secretqa …`). A path that starts like it (`/secrets/config.ts`) is ordinary words.
+ */
+export const isSecretDraft = (text: string) => { const shape = secretCommandShape(text); return shape === "command" || shape === "malformed"; };
 
-/** A well-formed `/secret` command, as Household takes one (`COMMAND` in `app/secret-requests.ts`). */
-export const isSecretCommand = (text: string) => /^\s*\/secret(?:@\w+)?(?:\s|$)/i.test(text);
+/** A well-formed `/secret` command, as Household takes one. */
+export const isSecretCommand = (text: string) => secretCommandShape(text) === "command";
 
 /** What a chat needs of the daemon's API (`api.chat…`; a test gives a fake). */
 export interface ChatSessionApi {
@@ -97,6 +101,16 @@ export class ChatSession {
   /** Opening failed this many times in a row; its retry. */
   private openFailures = 0;
   private retry?: unknown;
+  /** A retry came due while the tab was hidden or idle: it waits for the tab to be shown or used. */
+  private retryDue = false;
+  /** Input in the tab, last (for the retry's idle wait; the poll keeps its own). */
+  private lastInput: number;
+  /** Each open's number: an open superseded by a later one (or by `close`) makes no poller. */
+  private opens = 0;
+  /** The reopen under way after a write's 409: every 409 meanwhile shares it. */
+  private reopening?: Promise<void>;
+  /** The history window's number: bumped when the chat starts over from the newest (a reset, a reopen). */
+  private window = 0;
   /** Opened again after a write's 409: the incarnation it had, and what the daemon said. */
   private reopened?: { from: string | null; refusal: string };
 
@@ -107,7 +121,9 @@ export class ChatSession {
     private readonly clock: PollClock,
     private readonly notify: (text: string, warning?: boolean) => void,
     private readonly options: ChatPollOptions = CHAT_POLL,
-  ) {}
+  ) {
+    this.lastInput = clock.now();
+  }
 
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
@@ -120,23 +136,34 @@ export class ChatSession {
     for (const listener of this.listeners) listener();
   }
 
-  /** Reads which bot it is (its incarnation now), then starts the poll of its newest page; tried again on failure. */
+  /**
+   * Reads which bot it is (its incarnation now), then starts the poll of its newest page. A failure is tried again
+   * after 3 s, then 10 s, but only while the tab is shown and in use: a retry due while it is hidden or idle waits for
+   * it to be shown or used. Only the latest open makes a poller.
+   */
   async open(): Promise<void> {
+    const mine = ++this.opens;
     this.poller?.stop();
     this.poller = undefined;
     this.cancelRetry();
+    this.retryDue = false;
     let view: ChatChannelsView;
     try {
       view = await this.api.chatChannels(this.house, this.pet);
     } catch (error) {
-      if (this.closed) return;
+      if (this.closed || mine !== this.opens) return;
       this.openFailures++;
       this.set({ status: "failed", problem: message(error) });
       const [first, later] = this.options.backoffMs;
-      this.retry = this.clock.setTimeout(() => { this.retry = undefined; void this.open(); }, this.openFailures === 1 ? first : later);
+      this.retry = this.clock.setTimeout(() => {
+        this.retry = undefined;
+        if (this.shown && !this.isIdle()) { void this.open(); return; }
+        this.retryDue = true;
+        if (this.shown) this.set({ idle: true });
+      }, this.openFailures === 1 ? first : later);
       return;
     }
-    if (this.closed) return;
+    if (this.closed || mine !== this.opens) return;
     this.openFailures = 0;
     const channel = view.channels[0];
     const reopened = this.reopened;
@@ -155,6 +182,18 @@ export class ChatSession {
     this.poller.start();
   }
 
+  private isIdle(): boolean {
+    return this.clock.now() - this.lastInput >= this.options.idleMs;
+  }
+
+  /** A retry that waited for the tab: now. */
+  private resume(): void {
+    if (!this.retryDue || this.closed) return;
+    this.retryDue = false;
+    this.set({ idle: false });
+    void this.open();
+  }
+
   private cancelRetry(): void {
     if (this.retry === undefined) return;
     this.clock.clearTimeout(this.retry);
@@ -162,19 +201,25 @@ export class ChatSession {
   }
 
   close(): void {
+    this.opens++;
     this.poller?.stop();
+    this.poller = undefined;
     this.cancelRetry();
     this.closed = true;
     this.listeners.clear();
   }
 
-  /** Input in the tab (the poll's idle stop starts over). */
+  /** Input in the tab (the poll's idle stop starts over; a retry that waited for it goes now). */
   input(): void {
+    this.lastInput = this.clock.now();
+    this.resume();
     this.poller?.input();
   }
 
+  /** The tab was hidden or shown; shown again counts as input. */
   visible(shown: boolean): void {
     this.shown = shown;
+    if (shown) { this.lastInput = this.clock.now(); this.resume(); }
     this.poller?.visible(shown);
   }
 
@@ -216,6 +261,7 @@ export class ChatSession {
   /** The newest page, read again: merged in by id; the pending bubbles whose message came are gone. */
   private page(view: ChatPage): void {
     const { entries } = this.state;
+    if (view.reset) this.window++;
     const entriesNow = view.reset ? mergeEntries([], view.entries) : mergeEntries(entries, view.entries);
     const ids = new Set(entriesNow.map((entry) => entry.id));
     // "Load earlier" is the first page's to say until earlier ones are loaded: then theirs.
@@ -232,16 +278,23 @@ export class ChatSession {
     });
   }
 
+  /**
+   * The page before the oldest message shown. An answer that comes after the chat started over from the newest (a
+   * reset, a reopen) is dropped: merged in, it would make a gap no "Load earlier" reaches.
+   */
   async loadEarlier(): Promise<void> {
     const oldest = this.state.entries[0]?.id;
     if (oldest === undefined || this.state.loadingEarlier) return;
+    const window = this.window;
+    const current = () => window === this.window && this.state.entries[0]?.id === oldest;
     this.set({ loadingEarlier: true });
     try {
       const view = await this.api.chatMessages(this.house, this.pet, { before: oldest });
-      this.set({ entries: mergeEntries(this.state.entries, view.entries), more: view.more, loadingEarlier: false });
+      if (current()) this.set({ entries: mergeEntries(this.state.entries, view.entries), more: view.more, loadingEarlier: false });
+      else this.set({ loadingEarlier: false });
     } catch (error) {
       this.set({ loadingEarlier: false });
-      this.notify(message(error), true);
+      if (current()) this.notify(message(error), true);
     }
   }
 
@@ -282,14 +335,20 @@ export class ChatSession {
     }
   }
 
-  /** A write was refused for the incarnation it carried: the chat opens again, on the bot as it is now. */
-  private async reopen(refusal: string): Promise<void> {
+  /**
+   * A write was refused for the incarnation it carried: the chat opens again, on the bot as it is now. 409s that come
+   * while a reopen is under way share it.
+   */
+  private reopen(refusal: string): Promise<void> {
+    if (this.reopening) return this.reopening;
     const from = this.state.incarnation;
     this.poller?.stop();
     this.poller = undefined;
+    this.window++;
     this.reopened = { from, refusal };
     this.state = { ...initial(), incarnation: from };
-    await this.open();
+    this.reopening = this.open().finally(() => { this.reopening = undefined; });
+    return this.reopening;
   }
 
   /** A press on button `index` of `entry`; a 409 swaps in the message as it shows now, and says so. */

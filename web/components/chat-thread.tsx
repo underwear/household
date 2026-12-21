@@ -9,19 +9,31 @@ import { ChatSession, isSecretCommand, isSecretDraft, type ChatSessionState, typ
 import { Link } from "./link";
 
 /**
- * The composer as it stands: its text, whether it is in secret mode, and whether 👁 shows the text. Secret mode is
- * sticky: once the field started with `/secret`, it stays masked until it is emptied or sent, whatever is typed or
- * deleted meanwhile. Nothing of it is stored anywhere: no draft outlives the field.
+ * The composer as it stands: its text, whether it is in secret mode, and whether 👁 shows the text. Nothing of it is
+ * stored anywhere: no draft outlives the field.
+ *
+ * The rule for secret mode, by the daemon's own reading of the text (`secretCommandShape`):
+ * - it starts once the first word is complete (a space after it) and the text is the `/secret` command or looks like
+ *   it (`/secretqa …`): what the daemon would hold back. A path that starts like it (`/secrets/config.ts should
+ *   change`) is ordinary words: never masked, never refused;
+ * - it is sticky: from then on the field stays masked until it is emptied or sent, whatever is typed or deleted
+ *   meanwhile, even an edit that turns it into a path. Only a well-formed `/secret` is sent from it (`composerSubmit`).
  */
 export interface ComposerState { text: string; secret: boolean; revealed: boolean }
 export const EMPTY_COMPOSER: ComposerState = { text: "", secret: false, revealed: false };
 
+/** Whether `text` starts secret mode: its first word written out, and the daemon would hold it back as a secret. */
+export const startsSecret = (text: string) => /^\s*\S+\s/.test(text) && isSecretDraft(text);
+
 /** The composer after the field changed to `text`. */
 export function composerChange(state: ComposerState, text: string): ComposerState {
   if (text === "") return EMPTY_COMPOSER;
-  const secret = state.secret || isSecretDraft(text);
+  const secret = state.secret || startsSecret(text);
   return { text, secret, revealed: secret && state.revealed };
 }
+
+/** What 🔒 Secret makes of the field: `/secret ` in front of what is there (once). */
+export const withSecretPrefix = (text: string) => (isSecretCommand(text) ? text : `/secret ${text.replace(/^\s+/, "")}`);
 
 export const MALFORMED_SECRET = "This looks like a secret but isn't a /secret command: fix it or clear the field";
 
@@ -111,7 +123,7 @@ export function Composer({ title, scout, disabled, onSend, onInput }: {
             ? <><code>/secret &lt;value&gt;</code> answers its request: the value goes into this run&apos;s own VM.</>
             : <><code>/secret &lt;name&gt; &lt;value&gt; &lt;domain&gt;</code> stores a secret it never sees.</>}
         </p>
-        <button type="button" className="btn small" disabled={disabled} onClick={() => { change("/secret "); field.current?.focus(); }}>
+        <button type="button" className="btn small" disabled={disabled} onClick={() => { change(withSecretPrefix(state.text)); field.current?.focus(); }}>
           🔒 Secret
         </button>
         <button type="submit" className="btn small primary" disabled={disabled || !state.text.trim()}>
@@ -166,6 +178,19 @@ function useChatSession(house: string, bot: string, notify: (text: string, warni
   const state = useSyncExternalStore(subscribe, snapshot, snapshot);
   return { session, state };
 }
+
+/**
+ * What a new conversation says: talk here, and how a secret goes. A bot or sideworker gets only a placeholder; a scout
+ * run's own VM gets the value it asked for.
+ */
+export function emptyChatLine(agent: Pick<ChatAgent, "title" | "role">, emoji: string): string {
+  return agent.role === "scout"
+    ? `Talk to ${emoji} ${agent.title} here: no messenger needed. To answer its request for a secret, use 🔒 Secret: the value goes into this run's own VM, never into the chat.`
+    : `Talk to ${emoji} ${agent.title} here: no messenger needed. To give it a secret, use 🔒 Secret: the value never reaches the bot or the chat.`;
+}
+
+/** What the thread says of a read that failed: it tries again, except while paused (then only "Paused" shows). */
+export const problemLine = (state: Pick<ChatSessionState, "problem" | "idle">) => (state.problem && !state.idle ? `Can't read the chat: ${state.problem}. Trying again.` : undefined);
 
 /** What the thread says above its messages: the bot is off, or its VM is not running. */
 export function botNotice(pet: Pick<BotView, "title" | "state" | "enabled"> | undefined): string | undefined {
@@ -222,7 +247,7 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
       </header>
       {notice && <div className="banner chat-banner" role="status">{notice}</div>}
       {state?.notice && <div className="banner chat-banner" role="status">{state.notice}</div>}
-      {state?.problem && <div className="banner danger chat-banner" role="alert">Can't read the chat: {state.problem}. Trying again.</div>}
+      {state && problemLine(state) && <div className="banner danger chat-banner" role="alert">{problemLine(state)}</div>}
       {state?.idle && (
         <div className="banner chat-banner" role="status">
           Paused after 15 minutes without input.
@@ -239,7 +264,7 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
         {state?.status === "loading" && <p className="faint chat-empty">Loading…</p>}
         {empty && (agent.ended
           ? <p className="faint chat-empty">Nothing was said in this run.</p>
-          : <p className="chat-empty">Talk to {emoji} {agent.title} here: no messenger needed. To give it a secret, use 🔒 Secret: the value never reaches the bot or the chat.</p>)}
+          : <p className="chat-empty">{emptyChatLine(agent, emoji)}</p>)}
         {state && bubblesAfter(state.local, undefined).map((bubble) => <LocalMessage key={bubble.key} bubble={bubble} />)}
         {state?.entries.map((entry, at) => (
           <Fragment key={entry.id}>
