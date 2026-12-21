@@ -22,6 +22,7 @@ import { callControl } from "../infra/control-socket";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, removalLines, runMore } from "./commands";
+import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { keptLines, subjectLine, storageLines } from "./status";
 import { connectCodex } from "../app/codex-login";
@@ -114,6 +115,7 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  also deletes a bot taken out of the config by hand whose VM is kept
   house bot attach <workspace> <bot> open the bot's harness session (detach: Ctrl-b d)
   house bot send <workspace> <bot> <text>  queue a message for the bot (delivered when no dialog is open)
+${CHAT_USAGE}
   house export [file]            back up the config (keys and tokens in it), the database and the bots' homes into one .tar.gz
   house import <file> [--force]  restore a backup (daemon stopped); --force moves the config and the database
                                  aside and replaces the bots' homes
@@ -598,6 +600,7 @@ async function main(argv: string[]): Promise<void> {
   if (await runInboxes(paths, command, args)) return;
   if (await runScouts(paths, command, args, values)) return;
   if (await runMigrate(paths, command, args, values)) return;
+  if (await runChat(paths, command, args, values)) return;
   if (await runMore(paths, command, args, values)) return;
   // None of the above. A command alone shows its own usage (`house bot`); one that is none at all is said in a line.
   const own = commandUsage(COMMANDS, givenCommand);

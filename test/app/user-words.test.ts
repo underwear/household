@@ -22,7 +22,7 @@ const LABELS = new Set(["label", "title", "placeholder", "aria-label", "hint", "
 function prose(text: string): string {
   return text
     .replace(/`[^`]*`|"[^"]*"|'[^']*'/g, " ")
-    .replace(/\bhouse (?=[a-z-]+\b)(?:status|doctor|kept|start|bot|dashboard|migrate|export|owner|features|scout|capability|onboard|update|key|workspace|channel|secret|volume|logs|import|reload|ls|help|timezone|skills|endpoint|connector|inbox|budget|--\S*)\b/g, " ")
+    .replace(/\bhouse (?=[a-z-]+\b)(?:status|doctor|kept|start|bot|dashboard|migrate|export|owner|features|scout|capability|onboard|update|key|workspace|channel|secret|volume|logs|import|reload|ls|help|timezone|skills|endpoint|connector|inbox|budget|chat|--\S*)\b/g, " ")
     .replace(/\bhouse (?=<|--)/g, " ") // `house <command> --help`
     .replace(/\bhouse\s*$/g, " ") // "house" then a command put in after it
     .replace(/\bhouses(?:\.<?[\w-]*>?)+|\.pets\b|\bhouses\.\.\S*/g, " ");
