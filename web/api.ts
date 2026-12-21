@@ -42,7 +42,8 @@ export interface VolumeFields { path: string; access: VolumeAccess; bots: string
 // The web UI's only way to the daemon: its JSON API. The types are the server's (type-only: nothing of it is bundled).
 import type { BotListenStatus, BotListenView, DeviceLoginStatus, DeviceLoginView } from "../src/app/web-views";
 export type { BotListenStatus, BotListenView, DeviceLoginStatus, DeviceLoginView };
-import type { AgentModelsView as HarnessModelsView, AgentView as HarnessView, AllowView, ChannelKindView, ChannelView, ClaudeSigninProgressView, ClaudeSigninView, HouseView as WorkspaceView, KeysView, KeyView, MeView, OwnerView, PetView as BotView, PlatformView, SecretView, SigninView, WriteView } from "../src/app/web-views";
+import type { AgentModelsView as HarnessModelsView, AgentView as HarnessView, AllowView, ChannelKindView, ChannelView, ChatWatchStartView, ChatWatchView, ClaudeSigninProgressView, ClaudeSigninView, HouseView as WorkspaceView, KeysView, KeyView, MeView, OwnerView, PetView as BotView, PlatformView, SecretView, SigninView, WriteView } from "../src/app/web-views";
+export type { ChatWatchStartView, ChatWatchView };
 
 import type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView } from "../src/core/chat-view";
 export type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView };
@@ -297,6 +298,10 @@ export const api = {
   /** Who is in a channel and who gets what is addressed to none, the rest of it as it is. */
   placeBots: (house: string, chat: string, pets: string[], first: string | null) => call<WriteView>("PATCH", under(house, "channels", chat), { pets, default: first }),
   removeChannel: (house: string, chat: string) => call<WriteView>("DELETE", under(house, "channels", chat)),
+  /** The groups a bot sees, for a new channel's chat: of a token typed for `kind`, or of the bot of the channel of chat `channel`. */
+  startChatWatch: (house: string, of: { kind: string; token: string } | { channel: string }) => call<ChatWatchStartView>("POST", `${housePath(house)}/chat-watches`, of),
+  chatWatch: (house: string, id: string) => call<ChatWatchView>("GET", under(house, "chat-watches", id)),
+  stopChatWatch: (house: string, id: string) => call<void>("DELETE", under(house, "chat-watches", id)),
   addOwner: (house: string, platform: string, id: string, note?: string | null) => call<WriteView>("POST", `${housePath(house)}/owners`, { platform, id, note }),
   updateOwner: (house: string, platform: string, id: string, note: string | null) => call<WriteView>("PATCH", `${under(house, "owners", platform)}/${encodeURIComponent(id)}`, { note }),
   removeOwner: (house: string, platform: string, id: string) => call<WriteView>("DELETE", `${under(house, "owners", platform)}/${encodeURIComponent(id)}`),
