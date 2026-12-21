@@ -70,7 +70,8 @@ import { homeProblems, channelKey, channelName, parsePlaceKey } from "../core/ch
 import { CLOCK, type Clock } from "../core/clock";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
-import { householdSecrets, redactSecrets } from "../core/redact";
+import { chatSecrets, householdSecrets, redactSecrets } from "../core/redact";
+import { chatRoutes } from "./chat-routes";
 import { botErrors, describeError, failureLog } from "./bot-errors";
 import { petDisplay, withoutPets, type House, type Household } from "../core/household";
 import { instructionsMovedNotice } from "../core/prompts";
@@ -579,6 +580,8 @@ export async function startDaemon(deps: DaemonDeps) {
   const inboxes = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   // The sign-ins' live tokens the gateway puts in (`SubscriptionKeys.tokens`), once the keepers exist below.
   let liveSubscriptionTokens: () => string[] = () => [];
+  /** The web chat's press key (`pressState`): this daemon's, made once at its start, never kept. */
+  const chatStateKey = new Uint8Array(randomBytes(32));
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
   const delivery = new Delivery(
     events,
@@ -1828,6 +1831,14 @@ export async function startDaemon(deps: DaemonDeps) {
           return undefined;
         },
         connectorSummaries: house => connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])),
+        chatRoutes: chatRoutes({
+          chat, records, stateKey: chatStateKey,
+          house: (name) => appliedHousehold?.houses.find((house) => house.name === name),
+          endedRuns: (house) => scouts.list(house).filter((run) => ["done", "failed", "cancelled"].includes(run.status))
+            .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, parent: run.parent })),
+          // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens.
+          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, [...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens()]) : [],
+        }),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,
             screen:async(house,id)=>{const current=placed.find(p=>p.house===house&&p.pet===id);return current?pets.terminalSnapshot(current):undefined;}}}),

@@ -1,0 +1,246 @@
+import { expect, test } from "bun:test";
+import { join } from "node:path";
+import { Chat, type OwnerCard } from "../../src/app/chat";
+import { CHAT_ROUTES, chatRoutes, type EndedRun } from "../../src/app/chat-routes";
+import { CHAT_MARKER } from "../../src/app/chat-mask";
+import { Dialogs } from "../../src/app/dialogs";
+import { WebChannel } from "../../src/channel-adapters/web";
+import { channelKey, type ChannelConfig } from "../../src/core/channels";
+import type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatPageView } from "../../src/core/chat-view";
+import { HouseholdError } from "../../src/core/errors";
+import type { House } from "../../src/core/household";
+import { promptText, type MessageDraft } from "../../src/core/message";
+import { NotFoundError } from "../../src/infra/config-store";
+import { EventLog } from "../../src/infra/event-log";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { tempDir, waitFor } from "../helpers";
+import { FakeChannel } from "./fake-channel";
+
+const DM: ChannelConfig = { kind: "telegram-private", token: "telegram-work", chat: "1", pets: ["sibling", "chair"], default: "sibling" };
+const work = (pets: House["pets"] = [{ name: "sibling", title: "Sibling" }, { name: "chair" }]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets, people: { owners: [{ platform: "telegram", id: "1" }] }, channels: [DM] });
+/** A value the chat masks: the workspace's secret, as `chatSecrets` gives it. */
+const SECRET = "sk-SYNTHETIC-chat-0123456789";
+
+/** A daemon's chat for work (its DM and its web chat, c2), and the web chat's API over it, answered as the web routes do. */
+async function setup() {
+  const records = new SqliteStore(":memory:");
+  const lines: string[] = [];
+  const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
+  const delivered: { pet: string; text: string; header: string }[] = [];
+  const delivery = {
+    send: (_house: string, pet: string, draft: MessageDraft) => {
+      delivered.push({ pet, text: draft.text, header: promptText({ ...draft, id: 0, status: "received" }).split("\n")[2]! });
+      return { activity: "idle" as const, queued: 1 };
+    },
+    answered: () => {},
+    interrupt: async () => ({ status: "stopped" as const }),
+    reject: () => true,
+  };
+  const dm = new FakeChannel();
+  const web = new WebChannel("work");
+  const chat = new Chat(delivery, (houses) => new Map(houses.map((house) => [house.name, new Map(house.channels.map((config) => [channelKey(config), { channel: config.kind === "web" ? web : dm }]))])), events, new Dialogs(events), records,
+    { replyChars: 32768, repliesPerMinute: 60, replyBurst: 20, dialogsPerMinute: 60, dialogBurst: 20, dialogWaitMs: 60_000, permissionWaitMs: 30_000, stopWaitMs: 1000 }, { timing: { chatGapMs: 10 } });
+  let house = work();
+  await chat.setHouses([house]);
+  const ended: EndedRun[] = [];
+  const stateKey = new Uint8Array(32).fill(7);
+  const router = chatRoutes({ chat, records, stateKey, house: (name) => (name === "work" ? house : undefined), endedRuns: () => ended, secrets: () => [SECRET] });
+  const call = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> => {
+    try {
+      const response = await router(new Request(`http://household/api/houses/work${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) }));
+      if (!response) return { status: 404, body: { error: "not found" } };
+      return { status: response.status, body: await response.json() };
+    } catch (error) {
+      if (error instanceof NotFoundError) return { status: 404, body: { error: error.message } };
+      if (error instanceof HouseholdError) return { status: 400, body: { error: error.message } };
+      throw error;
+    }
+  };
+  const page = async (pet = "sibling", query = "") => (await call("GET", `/pets/${pet}/chat/messages${query}`)).body as ChatPageView;
+  const incarnation = async (pet = "sibling") => ((await call("GET", `/pets/${pet}/chat`)).body as ChatChannelsView).incarnation;
+  const write = async (text: string, pet = "sibling") => call("POST", `/pets/${pet}/chat/messages`, { text, incarnation: await incarnation(pet) });
+  const reload = async (next: House) => { house = next; await chat.setHouses([next]); };
+  return { chat, records, dm, web, delivered, lines, call, page, write, incarnation, ended, reload, stateKey };
+}
+
+test("the workspace's agents and one agent's channels: every bot and helper in the web chat, ended scout runs readable", async () => {
+  const f = await setup();
+  await f.reload(work([{ name: "sibling", title: "Sibling" }, { name: "chair" }, { name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } }]));
+  f.records.incarnations.ensure("work", "sibling", "bot");
+  f.ended.push({ name: "scout-old", title: "Researcher #2", parent: "sibling" });
+  const agents = (await f.call("GET", "/chat")).body as ChatAgentsView;
+  expect(agents.agents).toEqual([
+    { name: "sibling", title: "Sibling", role: "bot", incarnation: f.records.incarnations.current("work", "sibling")!.id },
+    { name: "chair", title: "Chair", role: "bot", incarnation: null },
+    { name: "sw-1", title: "Sw-1", role: "sideworker", parent: "sibling", incarnation: null },
+    { name: "scout-old", title: "Researcher #2", role: "scout", parent: "sibling", incarnation: null, ended: true },
+  ]);
+  expect((await f.call("GET", "/pets/sibling/chat")).body).toEqual({
+    name: "sibling", title: "Sibling", incarnation: f.records.incarnations.current("work", "sibling")!.id,
+    // Its home is the DM (its one private chat): not the web chat.
+    channels: [{ channel: { id: "c2", kind: "web", name: "Web chat", platform: "web", builtin: true, open: true }, writable: true, home: false }],
+  });
+  expect((await f.call("GET", "/pets/scout-old/chat")).body.channels[0]).toMatchObject({ writable: false, home: false });
+  expect((await f.call("GET", "/pets/ghost/chat")).status).toBe(404);
+  expect((await f.call("GET", "/pets/ghost/chat/messages")).status).toBe(404);
+  await f.chat.stop();
+});
+
+test("the owner writes to a bot: delivered as the owner's, under its incarnation; a stale one is 409; a secret is withheld; a tagged message rejected", async () => {
+  const f = await setup();
+  f.records.incarnations.ensure("work", "sibling", "bot");
+  const sent = await f.write("hello from the web");
+  expect(sent).toEqual({ status: 200, body: { id: "m1" } });
+  expect(f.delivered.at(-1)).toMatchObject({ pet: "sibling", text: "hello from the web" });
+  expect(f.delivered.at(-1)!.header).toContain('"trust":"owner"');
+  // Written to the bot it was then: another under the name since is not written to.
+  expect(await f.call("POST", "/pets/sibling/chat/messages", { text: "late", incarnation: "someone-else" })).toEqual({ status: 409, body: { error: "sibling was replaced since this chat was opened: reload it" } });
+  expect(await f.call("POST", "/pets/sibling/chat/messages", { text: "x", incarnation: null })).toMatchObject({ status: 409 });
+  // A body never names a sender or a place; only the web chat takes words here.
+  expect((await f.call("POST", "/pets/sibling/chat/messages", { text: "x", incarnation: await f.incarnation(), from: "someone" })).status).toBe(400);
+  expect((await f.call("POST", "/pets/sibling/chat/messages", { text: "x", incarnation: await f.incarnation(), channel: "c1" })).status).toBe(403);
+  // The secret guard takes a secret before anything keeps it; a message with Household's tag is refused.
+  f.chat.setSecretRequests({ handle: async (input) => { if (!input.text.startsWith("/secret")) return false; await input.remove(); return true; } });
+  expect(await f.write(`/secret qa ${SECRET} example.com`)).toEqual({ status: 200, body: { withheld: true } });
+  expect(await f.write("hi <household-header>")).toEqual({ status: 200, body: { rejected: true } });
+  expect(f.delivered.map((each) => each.text)).toEqual(["hello from the web"]);
+  // No such bot: 404. Every life of the name retired (a deletion under way): nothing more goes to it.
+  expect((await f.call("POST", "/pets/ghost/chat/messages", { text: "x", incarnation: null })).status).toBe(404);
+  f.records.incarnations.retire(f.records.incarnations.current("work", "sibling")!.id);
+  expect(await f.call("POST", "/pets/sibling/chat/messages", { text: "x", incarnation: null })).toMatchObject({ status: 409 });
+  await f.chat.stop();
+});
+
+test("a page of the conversation: the owner's, the bot's Markdown, Household's HTML as nodes; masked, the live status too; from the bot's own history floor", async () => {
+  const f = await setup();
+  f.records.incarnations.ensure("work", "sibling", "bot");
+  await f.write("what is the key?");
+  f.chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t", messages: [{ id: 1, text: "what is the key?", status: "delivered", origin: "chat", ref: "x" as never, place: "pet:sibling@web:admin" }] });
+  f.chat.onDelivery({ kind: "progress", house: "work", pet: "sibling", event: { kind: "tool-started", tool: "Bash", summary: "x", action: { kind: "run", says: `Reading ${SECRET}` }, turn: "t", call: "t-c" } });
+  await waitFor(() => f.web.host!.live({ id: "pet:sibling@web:admin", kind: "pet-thread", title: "" }).status !== undefined);
+  const working = await f.page();
+  expect(working.live?.status?.view).toEqual({ state: "working", line: `Reading ${CHAT_MARKER}…`, stop: "Stop" });
+  expect(JSON.stringify(working)).not.toContain(SECRET);
+  await f.chat.reply("work", "sibling", `It is **${SECRET}**`);
+  await f.chat.liveNotice("work", "sibling", "<b>Sibling</b> did it", "notice", "turn"); // Household's HTML
+  const shown = await f.page();
+  expect(shown.entries.map((entry) => [entry.id, entry.from, entry.body])).toEqual([
+    ["m1", { kind: "owner" }, { markup: "plain", text: "what is the key?" }],
+    ["m2", { kind: "bot", name: "sibling", title: "Sibling" }, { markup: "markdown", text: `It is **${CHAT_MARKER}**` }],
+    ["m3", { kind: "household", as: "notice" }, { markup: "nodes", nodes: [{ t: "b", c: [{ t: "text", v: "Sibling" }] }, { t: "text", v: " did it" }] }],
+  ]);
+  expect(shown.entries.every((entry) => entry.place === "own")).toBe(true);
+  expect(JSON.stringify(shown)).not.toContain(SECRET);
+  // Pages: newest first, older ones by `before`.
+  expect((await f.page("sibling", "?limit=2")).entries.map((entry) => entry.id)).toEqual(["m2", "m3"]);
+  expect(await f.page("sibling", "?limit=2&before=m2")).toMatchObject({ entries: [{ id: "m1" }], more: false });
+  // Replaced: the bot now under the name sees nothing of its predecessor's.
+  f.records.incarnations.retire(f.records.incarnations.current("work", "sibling")!.id);
+  f.records.incarnations.ensure("work", "sibling", "bot");
+  expect((await f.page()).entries).toEqual([]);
+  await f.chat.stop();
+});
+
+/** An owner card with three steps (as `steps` in chat.test.ts), whose last step takes a while. */
+const slowSteps = (acted: string[]): OwnerCard<number> => ({
+  text: "<b>Send it?</b>", format: "html", start: 0, press: (state) => state + 1,
+  act: async (state, index) => { acted.push(`${state}:${index}`); if (state === 1) await Bun.sleep(80); return state + 1; },
+  view: (state) => (state === 0 ? { choices: [["Send"], ["Don't send"]] } : state === 1 ? { choices: [["Yes, send"]], note: "Sure?" } : { outcome: "Sent", text: "<b>Send it?</b>" }),
+});
+
+test("presses carry the token of what they were made on: a forged or stale one is 409 with the entry as it is now; the raw label is pressed; a long act is answered", async () => {
+  const f = await setup();
+  const acted: string[] = [];
+  let answered: number | undefined;
+  void f.chat.ownerCard("work", "sibling", slowSteps(acted), new AbortController().signal, "web:admin").then((state) => { answered = state; });
+  await waitFor(() => f.records.recordById("work", "c2", "m1") !== undefined);
+  const [card] = (await f.page()).entries as [ChatEntryView];
+  expect(card).toMatchObject({ id: "m1", from: { kind: "household", as: "card" }, buttons: { rows: [["Send"], ["Don't send"]], pressable: true } });
+  const state = card.buttons!.state;
+  expect(state).toMatch(/^[\w-]{32}$/);
+  // Forged: refused, with the entry as it shows now.
+  const forged = await f.call("POST", "/pets/sibling/chat/press", { message: "m1", index: 0, state: "x".repeat(32) });
+  expect(forged).toMatchObject({ status: 409, body: { entry: { id: "m1", buttons: { state } } } });
+  expect(acted).toEqual([]);
+  // The right one: pressed with its raw label; the card moved on, so the old token is stale now.
+  expect(await f.call("POST", "/pets/sibling/chat/press", { message: "m1", index: 0, state })).toEqual({ status: 200, body: {} });
+  expect(acted).toEqual(["0:0"]);
+  const stale = await f.call("POST", "/pets/sibling/chat/press", { message: "m1", index: 0, state });
+  expect(stale).toMatchObject({ status: 409, body: { entry: { buttons: { rows: [["Yes, send"]], note: "Sure?", pressable: true } } } });
+  // A long act is waited for and answered.
+  const started = Date.now();
+  expect(await f.call("POST", "/pets/sibling/chat/press", { message: "m1", index: 0, state: stale.body.entry.buttons.state })).toEqual({ status: 200, body: {} });
+  expect(Date.now() - started).toBeGreaterThanOrEqual(70);
+  await waitFor(() => answered !== undefined);
+  expect(answered).toBe(2);
+  // Over: nothing more to press.
+  expect((await f.call("POST", "/pets/sibling/chat/press", { message: "m1", index: 0, state })).status).toBe(409);
+  expect((await f.call("POST", "/pets/sibling/chat/press", { message: "m9", index: 0, state })).status).toBe(404);
+  await f.chat.stop();
+});
+
+test("a multi-select card changed by a press makes the token it was shown with stale; a bot's buttons are pressed with their raw label", async () => {
+  const f = await setup();
+  f.chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "w", messages: [{ id: 1, text: "x", status: "delivered", origin: "chat", ref: "w1" as never, place: "pet:sibling@web:admin" }] });
+  const asked = f.chat.ask("work", "sibling", { kind: "questions", questions: [{ text: "Which rooms?", options: [{ label: "Kitchen" }, { label: "Hall" }], multiSelect: true }] });
+  await waitFor(() => f.lines.some((line) => line.includes("dialog shown in the chat")));
+  const [card] = (await f.page()).entries as [ChatEntryView];
+  const first = card.buttons!.state;
+  expect((await f.call("POST", "/pets/sibling/chat/press", { message: card.id, index: 0, state: first })).status).toBe(200);
+  expect((await f.call("POST", "/pets/sibling/chat/press", { message: card.id, index: 1, state: first })).status).toBe(409); // its marks changed
+  const now = (await f.page()).entries.find((entry) => entry.id === card.id)!;
+  expect(now.buttons!.rows.flat()).toContain("✓ Kitchen");
+  const done = now.buttons!.rows.flat().findIndex((label) => /Done/.test(label));
+  expect((await f.call("POST", "/pets/sibling/chat/press", { message: card.id, index: done, state: now.buttons!.state })).status).toBe(200);
+  expect(await asked).toMatchObject({ kind: "answers" });
+  f.chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "w" });
+  // A bot's own buttons: the press goes to it as a message, with the label as it was given.
+  const reply = await f.chat.reply("work", "sibling", "Pick one", [[`A ${SECRET}`, "B"]], undefined, "regular", "pet:sibling@c2");
+  const entry = (await f.page()).entries.find((each) => each.id === reply.id)!;
+  expect(entry.buttons).toMatchObject({ rows: [[`A ${CHAT_MARKER}`, "B"]], pressable: true });
+  expect((await f.call("POST", "/pets/sibling/chat/press", { message: reply.id, index: 0, state: entry.buttons!.state })).status).toBe(200);
+  expect(f.delivered.at(-1)).toMatchObject({ pet: "sibling", text: `A ${SECRET}` });
+  expect((await f.page()).entries.find((each) => each.id === reply.id)!.buttons!.pressable).toBe(false);
+  await f.chat.stop();
+});
+
+test("the live status's Stop is pressed by its ref only; a predecessor's records are past the floor: not pressable, not found", async () => {
+  const f = await setup();
+  const old = f.records.incarnations.ensure("work", "sibling", "bot")!;
+  const reply = await f.chat.reply("work", "sibling", "Pick one", [["A"]], undefined, "regular", "pet:sibling@c2");
+  const state = (await f.page()).entries[0]!.buttons!.state;
+  f.chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t", messages: [{ id: 1, text: "x", status: "delivered", origin: "chat", ref: "t1" as never, place: "pet:sibling@web:admin" }] });
+  f.chat.onDelivery({ kind: "progress", house: "work", pet: "sibling", event: { kind: "tool-started", tool: "Bash", summary: "x", action: { kind: "run", says: "Working" }, turn: "t", call: "t-c" } });
+  await waitFor(() => (f.web.host!.live({ id: "pet:sibling@web:admin", kind: "pet-thread", title: "" }).status?.view.state ?? "") === "working");
+  const live = (await f.page()).live!.status!;
+  expect((await f.call("POST", "/pets/sibling/chat/press", { status: "web.not-it" })).status).toBe(409);
+  expect(await f.call("POST", "/pets/sibling/chat/press", { status: live.ref })).toEqual({ status: 200, body: { answer: "Stopped" } });
+  // Replaced: its predecessor's reply is not its own to press.
+  f.records.incarnations.retire(old.id);
+  f.records.incarnations.ensure("work", "sibling", "bot");
+  expect((await f.call("POST", "/pets/sibling/chat/press", { message: reply.id, index: 0, state })).status).toBe(404);
+  await f.chat.stop();
+});
+
+test("an ended scout run's chat is readable, never writable", async () => {
+  const f = await setup();
+  // The run was in the web chat while it ran; it has ended since.
+  await f.reload(work([{ name: "sibling", title: "Sibling" }, { name: "chair" }, { name: "scout-1", scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } }]));
+  await f.chat.reply("work", "scout-1", "my report", undefined, undefined, "regular", "pet:scout-1@c2");
+  await f.reload(work());
+  f.ended.push({ name: "scout-1", title: "Researcher", parent: "sibling" });
+  expect((await f.page("scout-1")).entries.map((entry) => entry.body)).toEqual([{ markup: "markdown", text: "my report" }]);
+  expect((await f.call("POST", "/pets/scout-1/chat/messages", { text: "more", incarnation: null })).status).toBe(403);
+  expect((await f.call("POST", "/pets/scout-1/chat/press", { status: "x" })).status).toBe(403);
+  await f.chat.stop();
+});
+
+test("the table lists every route the chat answers", () => {
+  expect(CHAT_ROUTES.map(({ method, pattern }) => `${method} ${pattern.source}`)).toEqual([
+    "GET ^\\/api\\/houses\\/[^/]+\\/chat$",
+    "GET ^\\/api\\/houses\\/[^/]+\\/pets\\/[^/]+\\/chat$",
+    "GET ^\\/api\\/houses\\/[^/]+\\/pets\\/[^/]+\\/chat\\/messages$",
+    "POST ^\\/api\\/houses\\/[^/]+\\/pets\\/[^/]+\\/chat\\/messages$",
+    "POST ^\\/api\\/houses\\/[^/]+\\/pets\\/[^/]+\\/chat\\/press$",
+  ]);
+});

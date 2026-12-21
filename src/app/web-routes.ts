@@ -76,6 +76,8 @@ export interface WebRoutesDeps {
   /** Every kind of connector and its accounts in a workspace, in the same words (the CLI's list, the admin's). */
   connectorSummaries?: (house: string) => ConnectorSummary[];
   scoutRoutes?: (request:Request)=>Promise<Response|undefined>;
+  /** The web chat's API (`chatRoutes`). */
+  chatRoutes?: (request: Request) => Promise<Response | undefined>;
   previews?: Pick<Previews, "list" | "close">;
   sideworkers?: Pick<Sideworkers, "list" | "closeForOwner" | "expanded">;
   auth: WebAuth;
@@ -1217,7 +1219,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** An API request's answer: its route's, or the failure its error stands for. */
   async function answer(request: Request, path: string): Promise<Response> {
     try {
-      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await api(request, path);
+      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await api(request, path);
     } catch (error) {
       if (error instanceof InstructionFileError) return failure(error.status, error.message);
       if (error instanceof MemoryError) return failure(error.status, error.message);
