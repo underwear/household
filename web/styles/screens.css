@@ -536,3 +536,70 @@ button.setup-head:hover .setup-name { color: var(--ink); }
 .chat-rich pre { white-space: pre-wrap; }
 .chat-table { overflow-x: auto; }
 .chat-image { color: var(--faint); }
+
+/* The web chat (components/chat*.tsx): the bots on one side, one conversation on the other. */
+.chat-layout { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: var(--space-5); height: calc(100dvh - 190px); min-height: 420px; }
+.chat-pick { align-self: center; justify-self: center; }
+.chat-list { overflow-y: auto; border-right: 1px solid var(--line); padding-right: var(--space-3); }
+.chat-list ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.chat-agent { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); color: var(--ink); text-decoration: none; min-width: 0; }
+.chat-agent:hover { background: var(--hover); }
+.chat-agent.current { background: var(--sel); }
+.chat-agent.helper { margin-left: var(--space-5); }
+.chat-agent.ended { opacity: 0.7; }
+.chat-agent-emoji { font-size: var(--text-lg); flex: none; }
+.chat-agent-state { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-xs); color: var(--muted); }
+.chat-thread { display: flex; flex-direction: column; gap: var(--space-3); min-height: 0; min-width: 0; }
+.chat-thread-head { display: flex; align-items: center; gap: var(--space-3); }
+.chat-thread-title { display: inline-flex; align-items: center; gap: var(--space-2); flex: 1; min-width: 0; font-size: var(--text-lg); }
+.chat-back { display: none; color: var(--muted); text-decoration: none; font-size: var(--text-sm); }
+.chat-banner { padding: var(--space-3) var(--space-4); font-size: var(--text-md); }
+.chat-log { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-3) var(--space-1); }
+.chat-earlier { align-self: center; }
+.chat-empty { align-self: center; max-width: 520px; margin: auto; text-align: center; color: var(--muted); }
+.chat-msg { display: flex; flex-direction: column; gap: var(--space-1); align-items: flex-start; max-width: min(720px, 88%); }
+.chat-msg.mine { align-self: flex-end; align-items: flex-end; }
+.chat-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--muted); }
+.chat-head .strong { color: var(--ink); }
+.chat-time { font-size: var(--text-xs); color: var(--faint); }
+.chat-bubble { padding: var(--space-3) var(--space-4); border-radius: var(--radius-lg); background: var(--panel); border: 1px solid var(--line); font-size: var(--text-base); line-height: 1.5; max-width: 100%; }
+.chat-msg.mine .chat-bubble { background: var(--sel); border-color: transparent; }
+.chat-msg.local .chat-bubble { opacity: 0.8; }
+.chat-msg.earlier .chat-bubble { background: none; border-style: dashed; color: var(--muted); }
+.chat-bubble > .chat-rich > :first-child, .chat-frame .chat-rich > :first-child { margin-top: 0; }
+.chat-bubble > .chat-rich > :last-child, .chat-frame .chat-rich > :last-child { margin-bottom: 0; }
+/* Household's own words: its frame, only for its notices and cards. */
+.chat-frame { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4); border: 1px solid var(--busy); border-left-width: 3px; border-radius: var(--radius-md); background: var(--side); font-size: var(--text-base); line-height: 1.5; }
+.chat-mark { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; background: var(--ink); color: var(--bg); font: 700 var(--text-xs)/1 var(--font-sans); }
+/* What is not Household's words inside its frame (a bot's words, a log line), and content it passed on: quoted, apart. */
+.chat-outside { margin: var(--space-2) 0; padding: var(--space-2) var(--space-4); border-left: 3px solid var(--line); background: var(--panel); border-radius: 0 var(--radius-md) var(--radius-md) 0; color: var(--ink); font-style: normal; }
+.chat-msg.quoted .chat-outside { margin: 0; }
+/* A value in Household's words (a folder, a branch): monospace, set apart. */
+.chat-value { font-family: var(--font-mono); font-size: var(--text-md); padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--field); white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-buttons { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-1); }
+.chat-buttons-row { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.chat-outcome { margin: 0; font-size: var(--text-sm); color: var(--muted); }
+.chat-reaction { font-size: var(--text-lg); line-height: 1; }
+.chat-link { align-self: flex-start; }
+.chat-withheld { color: var(--muted); }
+.chip.trust.owner { color: var(--idle); }
+.chip.trust.guest, .chip.trust.automation { color: var(--muted); }
+.chat-live { display: flex; align-items: center; gap: var(--space-3); font-size: var(--text-md); color: var(--muted); }
+.chat-composer { display: flex; flex-direction: column; gap: var(--space-2); }
+.chat-compose-row { display: flex; gap: var(--space-2); align-items: flex-start; }
+.chat-input { flex: 1; min-height: 64px; height: auto; padding: var(--space-3) var(--control-px); resize: vertical; font: 400 var(--control-font)/1.45 var(--font-sans); }
+/* A /secret as it is typed: shown as discs (a courtesy for a screen others see, not a lock). */
+.chat-input.masked { -webkit-text-security: disc; }
+.chat-compose-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
+.chat-compose-actions .hint { flex: 1 1 320px; }
+.chat-readonly { padding: var(--space-3) 0; }
+.home-select { border: 0; padding: 0; margin: 0; max-width: 480px; }
+
+@media (width < 1024px) {
+  .chat-layout { grid-template-columns: minmax(0, 1fr); height: calc(100dvh - 150px); }
+  .chat-list { border-right: 0; padding-right: 0; }
+  .chat-layout.open .chat-list { display: none; }
+  .chat-layout:not(.open) .chat-pick { display: none; }
+  .chat-back { display: inline; }
+  .chat-msg { max-width: 94%; }
+}

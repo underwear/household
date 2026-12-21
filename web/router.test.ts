@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { botPath, routeOf, workspacePath } from "./router";
+import { botPath, chatPath, routeOf, workspacePath, WORKSPACE_TABS } from "./router";
 
 test("workspace and bot bookmarks redirect to the renamed paths without rewriting names", () => {
   const paths = [
@@ -26,4 +26,14 @@ test("workspace and bot bookmarks redirect to the renamed paths without rewritin
 test("Secrets has a dedicated workspace route", () => {
   expect(workspacePath("work", "secrets")).toBe("/workspaces/work/secrets");
   expect(routeOf("/workspaces/work/secrets")).toEqual({ page: "workspace", name: "work", tab: "secrets" });
+});
+
+test("the web chat: a workspace tab after Overview, with a bot's conversation by its name", () => {
+  expect(WORKSPACE_TABS.slice(0, 2)).toEqual(["overview", "chat"]);
+  expect(chatPath("work")).toBe("/workspaces/work/chat");
+  expect(chatPath("my work", "a/b")).toBe("/workspaces/my%20work/chat/a%2Fb");
+  expect(routeOf("/workspaces/work/chat")).toEqual({ page: "workspace", name: "work", tab: "chat" });
+  expect(routeOf(chatPath("my work", "a/b"))).toEqual({ page: "workspace", name: "my work", tab: "chat", bot: "a/b" });
+  expect(routeOf("/houses/work/chat/owl")).toEqual({ page: "redirect", to: "/workspaces/work/chat/owl" });
+  expect(routeOf("/workspaces/work/chat/owl/more")).toEqual({ page: "missing" });
 });

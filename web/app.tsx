@@ -125,7 +125,7 @@ export function App() {
             <KeysSection keys={keys} houses={houses.map((each) => each.name)} providers={me.providers} noteMax={me.noteMax} refresh={refresh} notify={notify} />
           </Page>
         )}
-        {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} />}
+        {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} bot={route.bot} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} />}
         {route.page === "capability" && house && <CapabilityPage key={`${house.name}/${route.capability}`} house={house} name={route.capability} refresh={refresh} notify={notify} />}
         {route.page === "scout-draft" && house && <ScoutDraftPage key={`${house.name}/${route.draft}`} house={house} id={route.draft} refresh={refresh} notify={notify} />}
         {route.page === "scout" && house && <ScoutDetailPage key={`${house.name}/${route.scout}`} house={house} name={route.scout} tab={route.tab} agents={me.agents} keys={keys} refresh={refresh} notify={notify} />}

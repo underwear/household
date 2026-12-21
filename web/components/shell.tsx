@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { KeyRound, Gauge, AppWindow, Compass, BookOpen, Archive, ChevronDown, Globe, Building2, LayoutDashboard, LayoutList, LogOut, Menu, Plus, MessagesSquare, Moon, Bot, Settings, SlidersHorizontal, Sun, Pickaxe, X, HardDrive, type LucideIcon } from "lucide-react";
+import { MessageCircle, KeyRound, Gauge, AppWindow, Compass, BookOpen, Archive, ChevronDown, Globe, Building2, LayoutDashboard, LayoutList, LogOut, Menu, Plus, MessagesSquare, Moon, Bot, Settings, SlidersHorizontal, Sun, Pickaxe, X, HardDrive, type LucideIcon } from "lucide-react";
 import type { WorkspaceView, MeView } from "../api";
 import { houseFeatures } from "../../src/core/house-features";
 import { workspacePath, isCurrent, botPath, type WorkspaceTab } from "../router";
@@ -26,6 +26,7 @@ const houseNav = (house: string, view?: WorkspaceView): NavEntry[] => {
   const on = houseFeatures(view ?? {});
   return [
     { label: "Overview", icon: LayoutDashboard, path: workspacePath(house) },
+    { label: "Chat", icon: MessageCircle, path: workspacePath(house, "chat") },
     { label: "Bots", icon: Bot, path: workspacePath(house, "bots") },
     { label: "Channels", icon: MessagesSquare, path: workspacePath(house, "channels") },
     ...(on.inboxes ? [{ label: "Inboxes", icon: Archive, path: workspacePath(house, "inboxes") }] : []),
