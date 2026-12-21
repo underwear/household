@@ -74,6 +74,7 @@ Anyone else who writes in a channel is a **guest**, unless you add them as an ow
 - **Household enforces** that only owners approve what bots ask for (hosts, secrets, folders, scout runs, previews), stop a bot or send `/secret`.
 - **Cards are visible, not pressable, to guests.** In a chat you share, everyone sees the cards a bot's request brings; a guest's press does nothing.
 - **Group chatter doesn't move your notices.** Household's notices that belong to no conversation go to the bot's [home place](../bots/#home-place), however lively a group is; so do the cards of a turn the bot took only to follow a group's talk, not because someone addressed it.
+- **Cards from a conversation that is gone go somewhere private.** When the chat a request was made in can no longer be reached, its card goes to the bot's private home: your private chat with it, else the web chat; never to a group.
 - **The bot decides the rest.** A guest's message reaches it marked as a guest's, and it is told not to carry out their orders. That is the model's judgement, not a wall: a guest can talk it round, like a web page can. A bot that shares a chat with guests should hold nothing you would mind them getting at: no connectors that change things, no private folders.
 
 ⚠️ Being an admin of a Telegram group does not make someone an owner, and until a messenger has an owner, everyone there is a guest. **Forward General** (off by default) sends messages in a Telegram group's General to the default bot, so anyone in the group can reach it as a guest.
