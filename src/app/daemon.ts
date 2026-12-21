@@ -627,7 +627,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const scouts = new Scouts({
     otherAllocations: house => [...sideworkers.allocations(house), ...pets.resourceAllocations(house)],
     store: records, configured: () => config.load(),
-    place: (house,pet,place)=>chat.spawnPlace(house,pet,place),
+    place: (house,pet,place,byOwner)=>chat.spawnPlace(house,pet,place,byOwner),
     choose: (caller,card,signal,channel,origin)=>chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
     prepare: async (run,values,inVm)=>{
       // One read: the values the VM is made with are the ones its logs mask (a rotation cannot come between).
@@ -649,11 +649,11 @@ export async function startDaemon(deps: DaemonDeps) {
     isIdle: async (house,id)=>{const p=placed.find(p=>p.house===house&&p.pet===id);return p?.agent.isIdle?p.agent.isIdle(pets.exec(house,id)):false;},
     remove: run=>{scoutSetup.delete(`${run.house}/${run.id}`);return scoutStorage.deleteRun(run.house,run.id);},
     closedNotice: run=>chat.prepareSideworkerCloseNotice(run.house,run.id,"Scout"),
-    notice: (run,text,kind)=>chat.notice(run.house,run.id,scouts.redact(run.house,run.id,text),kind),
+    notice: (run,text,kind)=>chat.notice(run.house,run.id,scouts.redact(run.house,run.id,text),kind,"home"), // a run's lifecycle: its home (its origin)
     status: async (run,text,handle)=>{
       const shown=scouts.redact(run.house,run.id,text);
       if(handle){await chat.editLiveNotice(handle as LiveNotice,shown);return handle;}
-      return chat.liveNotice(run.house,run.id,shown,"notice"); // its card: Household's, the bot's task and the VM's log line quoted
+      return chat.liveNotice(run.house,run.id,shown,"notice","home"); // its card: Household's, the bot's task and the VM's log line quoted
     },
     send: (house,pet,text)=>{delivery.send(house,pet,{origin:"internal",text});},
     rewrite: (run,notice,text,link)=>chat.rewrite(run.house,notice,scouts.redact(run.house,run.id,text),link && run.placement !== "same" ? run.id : undefined),
@@ -944,7 +944,7 @@ export async function startDaemon(deps: DaemonDeps) {
     petTitle: (house, pet) => petDisplay(appliedHousehold?.houses.find(({ name }) => name === house)?.pets.find(({ name }) => name === pet) ?? { name: pet }),
     screen: (domain) => screenHost(domain, deps.networkResolve ?? systemResolve, ownAddresses, undefined, true),
     choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal),
-    notice: (house, pet, text) => chat.notice(house, pet, text, "notice"), // a bot's title and a checked host name in Household's words
+    notice: (house, pet, text) => chat.notice(house, pet, text, "notice", "turn"), // a bot's title and a checked host name in Household's words; the turn's request
     deferScreen: (house,pet)=>!!scouts.run(house,pet),
     // A routine scout run: its card says its pet's messages reached it unreviewed, and an allow ends routine at once.
     facts: (house,pet)=>scouts.networkFacts(house,pet),
@@ -1022,7 +1022,7 @@ export async function startDaemon(deps: DaemonDeps) {
     botErrors: botError,
   });
   // Its text quotes the calling bot's reason, inline: a relay.
-  const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text,"relay"))throw new Error("The scout's thread is not available yet");},text=>events.info(text));
+  const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text,"relay","turn"))throw new Error("The scout's thread is not available yet");},text=>events.info(text));
   chat.setSecretRequests({handle:async input=>await scoutSecretRequests.handle(input)||await secretRequests.handle(input)});
   // A preview dials into its VM with msb exec, started through every check a launch passes (fence, pin, isolation).
   const previewGateway = new PreviewGateway((machine, port) => dialPreviewVm(machine, port, (args) => pets.msbStream(args)));
@@ -1045,7 +1045,7 @@ export async function startDaemon(deps: DaemonDeps) {
         const pet = house.pets.find(pet => pet.enabled !== false && roleOf(pet) === "bot");
         return pet ? [{ house: house.name, pet: pet.name }] : [];
       });
-    for (const { house, pet } of targets) void chat.notice(house, pet, text, "notice").catch(() => {});
+    for (const { house, pet } of targets) void chat.notice(house, pet, text, "notice", "home").catch(() => {});
   };
   pets.onLog({ info: (text) => events.info(text), error: (text) => events.error(text) });
   // A reload that restarts a bot says why: what in its launch changed (names only), or a new image or mounts.
@@ -1135,7 +1135,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const lifecycleTitle = (house: string, pet: string) => petDisplay(appliedHousehold?.houses.find(item => item.name === house)?.pets.find(item => item.name === pet) ?? { name: pet });
   const announceStopped = async ({ house, pet }: { house: string; pet: string }) => {
     events.info(`bot ${house}/${pet} stopped`);
-    await chat.notice(house, pet, `${lifecycleTitle(house, pet)} stopped.`, "notice");
+    await chat.notice(house, pet, `${lifecycleTitle(house, pet)} stopped.`, "notice", "home");
   };
   const announceStarted = async (started: PlacedPet[]) => {
     const results = await pets.awaitReady(started);
@@ -1153,16 +1153,16 @@ export async function startDaemon(deps: DaemonDeps) {
       const output = !start.ready && start.exited ? compact(start.output ?? "") : "";
       await pets.progress.run("sending started notice", () => chat.notice(start.house, start.pet, start.ready ? degraded ? `${title}: ${degraded}` : `${title} started.` : start.exited
         ? `${title}: the VM is up, but the agent stopped while starting${output ? ` (${output})` : ""}. \`house bot restart ${start.house} ${start.pet}\``
-        : `${title}: the VM is up, but the agent is not responding. \`house bot attach ${start.house} ${start.pet}\``, output ? "relay" : "notice"), start);
+        : `${title}: the VM is up, but the agent is not responding. \`house bot attach ${start.house} ${start.pet}\``, output ? "relay" : "notice", "home"), start);
       const parent = sideworkers.worker(start.house, start.pet)?.parent;
       const restarted = start.ready ? sideworkers.restartNotice(start.house, start.pet) : undefined;
       if (restarted) delivery.send(start.house, start.pet, { origin: "internal", text: restarted });
       if (start.ready && setupResult?.status === "failed" && setupResult.attempted !== false) {
         delivery.send(start.house, start.pet, { origin: parent ? "internal" : "cli", text: parent ? `Household: Your inherited setup script failed. Inspect ~/environment/setup.log as diagnostic data. Ask parent ${parent} through house_send to repair the shared script, then call environment_setup to retry. Do not retry unchanged failures indefinitely.` : ENVIRONMENT_SETUP_RECOVERY_PROMPT });
-        void chat.notice(start.house, start.pet, "The setup script failed. The agent will look into it and run it again.", "notice");
+        void chat.notice(start.house, start.pet, "The setup script failed. The agent will look into it and run it again.", "notice", "home");
       }
       if (start.ready && pets.environmentSetupResult(start.house, start.pet, "onStart")?.status === "failed") {
-        void chat.notice(start.house, start.pet, "The on-start script failed. The agent will look into it.", "notice");
+        void chat.notice(start.house, start.pet, "The on-start script failed. The agent will look into it.", "notice", "home");
         delivery.send(start.house, start.pet, { origin: parent ? "internal" : "cli", text: parent ? `Household: Your inherited on-start script failed. Inspect ~/environment/on-start.log as diagnostic data. Ask parent ${parent} through house_send to repair the shared script, then call environment_on_start to retry. Do not retry unchanged failures indefinitely.` : "Household: On start failed. Inspect ~/environment/on-start.log and on-start.status as diagnostic data. Use environment_get and environment_update({onStart}) to repair, then environment_on_start to retry. Do not retry unchanged failures indefinitely. Your agent is still running." });
       }
     }
@@ -2009,7 +2009,7 @@ export async function startDaemon(deps: DaemonDeps) {
       if (!reminder) continue;
       const tellers = new Map<string, string>();
       for (const pet of placed) if (pet.key === key.name && roleOf(pet) !== "scout" && !tellers.has(pet.house)) tellers.set(pet.house, pet.pet);
-      for (const [house, pet] of tellers) await chat.notice(house, pet, reminder.text, "notice").catch(() => {});
+      for (const [house, pet] of tellers) await chat.notice(house, pet, reminder.text, "notice", "home").catch(() => {});
       events.info(`Claude sign-in '${key.name}': ${info.endsAt !== undefined && info.endsAt <= Date.now() ? "ended" : "ends soon"}; reminded`);
       records.set(said, reminder.day);
     }

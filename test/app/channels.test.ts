@@ -478,7 +478,7 @@ test("Telegram does exactly the same whether a post's look is recorded or the re
     await press("third");
     const answer = await sent;
     await waitFor(() => api.sent("editMessageText").some((edit) => String(edit.text).endsWith("Sent")));
-    const live = await chat.liveNotice("work", "sibling", "<b>Scout started</b>", "notice");
+    const live = await chat.liveNotice("work", "sibling", "<b>Scout started</b>", "notice", "turn");
     await chat.editLiveNotice(live!, "<b>Scout finished</b>");
     await waitFor(() => api.sent("editMessageText").some((edit) => String(edit.text).includes("Scout finished")));
     const shown = api.calls.filter((call) => ["sendMessage", "editMessageText", "editMessageReplyMarkup", "answerCallbackQuery", "setMessageReaction"].includes(call.method))
