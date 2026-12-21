@@ -7,13 +7,16 @@ import { HouseholdError } from "../core/errors";
 import { quietly } from './quietly';
 /**
  * A scout asks only its calling pet for a secret. The pet may hand the request to its human (`scout_secret_escalate`):
- * the owner types the value in the scout's thread. It belongs to that one run, never to the house vault or chat journal.
+ * the owner types the value in the scout's private place (a private chat, else the web chat). It belongs to that one run, never to the house vault or chat journal.
  */
 export class ScoutSecretRequests {
   private pending = new Map<string,{key:string;expires:number;confirming:boolean;timer:ReturnType<typeof setTimeout>}>();
   /** `log`: the owner's log, for what fails in the background (stderr without one; see `quietly`). */
   constructor(private scouts:Scouts,private notice:(c:PetIdentity,text:string)=>Promise<void>,private log?:(line:string)=>void){}
-  /** The calling pet escalates a pending request of its scout: the owner is asked for `/secret <value>` in the scout's thread. */
+  /**
+   * The calling pet escalates a pending request of its scout: the owner is asked for `/secret <value>` in the scout's
+   * private place (`notice`: its own place in a private chat, else in the web chat), never in a group's thread.
+   */
   async escalate(c:PetIdentity,id:unknown,key:unknown,reason?:unknown){
     if(typeof id!=='string')throw new HouseholdError('id: a scout run you called');
     if(reason!==undefined&&(typeof reason!=='string'||reason.length>300))throw new HouseholdError('reason must be at most 300 characters');
@@ -24,7 +27,7 @@ export class ScoutSecretRequests {
     timer.unref?.();
     this.pending.set(run.id,{key:k,expires:Date.now()+600_000,confirming:false,timer});
     try {
-      await this.notice(scout,`<b>${html(name)} asked ${html(pet)} for a secret, and ${html(pet)} asks you</b>\n\nSecret: <code>${k}</code>${reason?.trim()?`\nWhy: ${html(reason.trim())}`:''}\n\nTo give it, reply <code>/secret &lt;value&gt;</code> in this thread: Household deletes your command and asks you to confirm. The value will be inside this scout's VM, for this run only. To refuse, ignore this: it expires in 10 minutes.`);
+      await this.notice(scout,`<b>${html(name)} asked ${html(pet)} for a secret, and ${html(pet)} asks you</b>\n\nSecret: <code>${k}</code>${reason?.trim()?`\nWhy: ${html(reason.trim())}`:''}\n\nTo give it, reply <code>/secret &lt;value&gt;</code> here, in this private chat with it: Household deletes your command and asks you to confirm. The value will be inside this scout's VM, for this run only. To refuse, ignore this: it expires in 10 minutes.`);
     } catch(error) { clearTimeout(timer);this.pending.delete(run.id);throw error; }
     return {status:'waiting_owner'};
   }
@@ -41,5 +44,5 @@ export class ScoutSecretRequests {
     return true;
   }
   stop(){for(const request of this.pending.values())clearTimeout(request.timer);this.pending.clear();}
-  tool(enabled:(c:PetIdentity)=>boolean):McpTool<PetIdentity>{return {name:'scout_secret_escalate',description:"Hand a scout's pending secret request to your human, when you do not have the value or are not sure the scout should get it. Household asks them in the scout's thread; they supply the value for that run only (you never see it) or refuse. reason: one line for your human on why the scout needs it.",inputSchema:{type:'object',additionalProperties:false,required:['id','key'],properties:{id:{type:'string'},key:{type:'string'},reason:{type:'string'}}},available:enabled,call:async(c,a)=>JSON.stringify(await this.escalate(c,a.id,a.key,a.reason))};}
+  tool(enabled:(c:PetIdentity)=>boolean):McpTool<PetIdentity>{return {name:'scout_secret_escalate',description:"Hand a scout's pending secret request to your human, when you do not have the value or are not sure the scout should get it. Household asks them privately (a private chat, else the web chat); they supply the value for that run only (you never see it) or refuse. reason: one line for your human on why the scout needs it.",inputSchema:{type:'object',additionalProperties:false,required:['id','key'],properties:{id:{type:'string'},key:{type:'string'},reason:{type:'string'}}},available:enabled,call:async(c,a)=>JSON.stringify(await this.escalate(c,a.id,a.key,a.reason))};}
 }

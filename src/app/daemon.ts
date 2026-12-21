@@ -704,7 +704,8 @@ export async function startDaemon(deps: DaemonDeps) {
   const capabilities = new Capabilities(config, records, () => applyConfig());
   // Scouts bots propose: a notice in the bot's chat when one is saved, an internal notice to it once the owner decides.
   const scoutDrafts = new ScoutDrafts({ config, store: records, capabilities, applied: () => applyConfig(),
-    announce: (house, pet, text) => chat.announce(house, pet, text),
+    admit: (house, pet) => chat.admission(house, pet),
+    announce: (house, pet, text, at) => chat.announce(house, pet, text, undefined, undefined, at),
     rewrite: (house, notice, text) => chat.rewrite(house, notice, text),
     send: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
     title: (house, pet) => { const found = appliedHousehold?.houses.find(h => h.name === house)?.pets.find(p => p.name === pet); return found ? petDisplay(found) : pet; },
@@ -1026,7 +1027,7 @@ export async function startDaemon(deps: DaemonDeps) {
     botErrors: botError,
   });
   // Its text quotes the calling bot's reason, inline: a relay.
-  const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text,"relay","turn"))throw new Error("The scout's thread is not available yet");},text=>events.info(text));
+  const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text,"relay",chat.privateAdmission(c.house,c.pet)))throw new Error("The scout has no private chat to ask in");},text=>events.info(text));
   chat.setSecretRequests({handle:async input=>await scoutSecretRequests.handle(input)||await secretRequests.handle(input)});
   // A preview dials into its VM with msb exec, started through every check a launch passes (fence, pin, isolation).
   const previewGateway = new PreviewGateway((machine, port) => dialPreviewVm(machine, port, (args) => pets.msbStream(args)));

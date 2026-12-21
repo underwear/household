@@ -101,10 +101,11 @@ export class Dialogs {
   /**
    * What the person wrote in pet `pet`'s place. When a dialog of the pet waits (the oldest) and a card of it is
    * open, it is the answer: to the first question not answered yet, or a plan sent back with what to change.
-   * False when it answers nothing.
+   * False when it answers nothing. `board`: the dialog asked where the text was written; only that one takes it
+   * (another place's never).
    */
-  async text(pet: string, text: string): Promise<boolean> {
-    const pending = this.pending.find((open) => open.target.pet === pet);
+  async text(pet: string, text: string, board?: Board): Promise<boolean> {
+    const pending = this.pending.find((open) => open.target.pet === pet && (board === undefined || open.target.board === board));
     if (!pending || pending.dialog.kind === "permission") return false; // a permission is a button's: text goes to the pet
     if (pending.dialog.kind === "plan") {
       await this.finish(pending, { kind: "revise", text }, "sent back with changes", `Sent back: ${quote(text, 40)}`);

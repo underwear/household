@@ -233,7 +233,13 @@ export type NoticeScope = "turn" | "home" | Admission;
  * posted later (an approval after its preparation, its result) never follows a turn that started meanwhile: the
  * conversation it asked in (`place`, internal), or none (its home).
  */
-export interface Admission { readonly place?: string }
+export interface Admission {
+  readonly place?: string;
+  /** The bot's incarnation as it asked: a bot made since under its name never gets what this one asked for. */
+  readonly life?: string;
+  /** Content only its owner may read (a secret's request): only ever at a private place, else refused. */
+  readonly private?: true;
+}
 
 /**
  * Each house's chat with its people, through the channels it is in: a person's message goes to one pet (the
@@ -286,10 +292,11 @@ export class Chat {
   /** Cards whose end `endCard` has written (or is writing): a card posted after its request ended is not ended twice. */
   private readonly endedCards = new Set<PostRef>();
   /**
-   * Where each pet's open dialog is asked (by `house/pet`): its channel's key and the place its cards show in
-   * (`physicalPlace`), and its board. Its owner's words there, and only there, answer it; it goes when the dialog ends.
+   * Where each pet's open dialogs are asked (by `house/pet`, then by board): each one's channel key and the place its
+   * cards show in (`physicalPlace`). The owner's words in a place answer only the dialog asked there; each goes when
+   * its dialog ends.
    */
-  private readonly dialogPlaces = new Map<string, { key: string; physical: string; board: Board }>();
+  private readonly dialogPlaces = new Map<string, Map<Board, { key: string; physical: string }>>();
   /** Each pet's turn as it goes, in one status post (the live message). */
   private readonly live: Live;
 
@@ -397,7 +404,8 @@ export class Chat {
   /** Where Household's posts for what `pet` asks now belong (`Admission`): its turn's place when the turn is a conversation, else its home. */
   admission(house: string, pet: string): Admission {
     const turn = this.turnPlaces.get(`${house}/${pet}`);
-    return turn?.conversation && turn.place ? { place: turn.place } : {};
+    const life = this.bind(house, pet).life;
+    return { ...(turn?.conversation && turn.place ? { place: turn.place } : {}), ...(life === undefined ? {} : { life }) };
   }
 
   /**
@@ -406,13 +414,29 @@ export class Chat {
    */
   privateAdmission(house: string, pet: string): Admission {
     const { spot } = this.privateHome(house, pet);
-    return spot ? { place: spot.place.id } : {};
+    const life = this.bind(house, pet).life;
+    return { ...(spot ? { place: spot.place.id } : {}), ...(life === undefined ? {} : { life }), private: true };
   }
 
-  /** Where a post for an admitted ask goes (`Admission`): the place it was asked in while usable, else the pet's home, else the web chat. */
+  /**
+   * Where a post for an admitted ask goes (`Admission`): the place it was asked in while it can take it; one gone since
+   * (its channel removed or closed, the bot taken out of it) gives way only to the pet's private home (a private chat,
+   * else the web chat), never to a home that is a group: what was said there may be private. With no place taken (it
+   * belonged to no conversation), the pet's home. Refused (a problem) for a bot replaced since, and for private content
+   * with nowhere private to go.
+   */
   private admittedTarget(house: string, pet: string, at: Admission): Target {
+    if (at.life !== undefined && at.life !== this.bind(house, pet).life) return { problem: `${pet} was replaced since it asked: nothing of that is posted` };
     const place = at.place;
-    return this.household(house, pet, place === undefined ? undefined : () => ({ spot: this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: place, kind: "pet-thread", title: pet }).id) }), false);
+    if (place === undefined && !at.private) return this.household(house, pet, undefined, false);
+    let asked: Target = {};
+    if (place !== undefined) {
+      try { asked = { spot: this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: place, kind: "pet-thread", title: pet }).id) }; }
+      catch (error) { asked = { problem: (error as Error).message }; }
+    }
+    if (usable(asked)) return asked;
+    const fallback = this.privateHome(house, pet);
+    return usable(fallback) ? fallback : { problem: "the place it was asked in is gone, and there is no private chat to put it in" };
   }
 
   /** The target of a notice by its scope: the turn's (conversation, else home), the home, or an admitted ask's place. */
@@ -918,7 +942,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       return answer;
     } finally {
       // The dialog is over (answered, refused, given up): no text answers it now, whichever card was last.
-      if (this.dialogPlaces.get(name)?.board === board) this.dialogPlaces.delete(name);
+      const open = this.dialogPlaces.get(name);
+      open?.delete(board);
+      if (open?.size === 0) this.dialogPlaces.delete(name);
     }
   }
 
@@ -1066,9 +1092,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * (and its channel has such links). Resolves to its handle, to rewrite it later; undefined when it could not be
    * posted. Never throws.
    */
-  async announce(house: string, pet: string, text: string, linkTo?: string, origin?: string): Promise<PostedNotice | undefined> {
-    // At the origin it names while that is there (a helper's spawn notice in its parent's place); else the conversation or home.
-    const { spot } = this.household(house, pet, origin === undefined ? undefined : () => ({ spot: this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: origin, kind: "pet-thread", title: pet }).id) }));
+  async announce(house: string, pet: string, text: string, linkTo?: string, origin?: string, at?: Admission): Promise<PostedNotice | undefined> {
+    // At the origin it names while that is there (a helper's spawn notice in its parent's place); where it was admitted
+    // (`at`: a draft's notice, taken as the bot drafted); else the conversation or home.
+    const { spot } = at !== undefined && origin === undefined ? this.admittedTarget(house, pet, at)
+      : this.household(house, pet, origin === undefined ? undefined : () => ({ spot: this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: origin, kind: "pet-thread", title: pet }).id) }));
     if (!spot?.channel) return undefined;
     try {
       const who = this.bind(house, pet);
@@ -1478,8 +1506,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const { ref, edits, relayed, text, attachments } = message;
     // While a dialog of the pet waits, what its owner writes in the pet's place is the answer (a guest's is a message; files are never one).
     // Only in the place its card shows in, and never a group's line nobody addressed to it (people talk there).
-    const asking = this.dialogPlaces.get(`${house}/${pet.name}`);
-    if (asking?.key === key && asking.physical === physicalPlace(channel, key, place) && !(group && !group.addressed) && !message.interaction && !channel.oneWay && trust === "owner" && edits === undefined && !relayed && !attachments && (await this.dialogs.text(`${house}/${pet.name}`, text))) {
+    const here = physicalPlace(channel, key, place);
+    const asking = [...this.dialogPlaces.get(`${house}/${pet.name}`) ?? []].find(([, at]) => at.key === key && at.physical === here)?.[0];
+    if (asking && !(group && !group.addressed) && !message.interaction && !channel.oneWay && trust === "owner" && edits === undefined && !relayed && !attachments && (await this.dialogs.text(`${house}/${pet.name}`, text, asking))) {
       return this.seen(house, channel, ref);
     }
     const event: HeaderEvent = message.interaction && quoted
@@ -1786,7 +1815,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         const card = refs.at(-1)!; // the piece with the choices
         // What its owner writes where it shows, while the dialog waits, is its answer (`receive`).
         // Every card of the dialog is in the place of its first (one `Admission`): the dialog, not one card, is asked there.
-        keep(this.dialogPlaces, `${house}/${pet}`, () => this.dialogPlaces.set(`${house}/${pet}`, { key: spot.key, physical: physicalPlace(spot.channel!, spot.key, spot.place), board }));
+        const open = this.dialogPlaces.get(`${house}/${pet}`) ?? new Map<Board, { key: string; physical: string }>();
+        if (!open.has(board)) open.set(board, { key: spot.key, physical: physicalPlace(spot.channel!, spot.key, spot.place) });
+        keep(this.dialogPlaces, `${house}/${pet}`, () => this.dialogPlaces.set(`${house}/${pet}`, open));
         posted.set(card, spot.channel);
         const asking = this.asking.get(spot.channel) ?? this.asking.set(spot.channel, new Set()).get(spot.channel)!;
         keep(asking, board, () => asking.add(board)); // the newest MAX_CARDS: older dialogs are long over

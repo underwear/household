@@ -657,7 +657,7 @@
   },
   {
    "name": "scout_secret_escalate",
-   "description": "Hand a scout's pending secret request to your human, when you do not have the value or are not sure the scout should get it. Household asks them in the scout's thread; they supply the value for that run only (you never see it) or refuse. reason: one line for your human on why the scout needs it.",
+   "description": "Hand a scout's pending secret request to your human, when you do not have the value or are not sure the scout should get it. Household asks them privately (a private chat, else the web chat); they supply the value for that run only (you never see it) or refuse. reason: one line for your human on why the scout needs it.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,

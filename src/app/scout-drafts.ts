@@ -1,4 +1,5 @@
 import { roleOf } from "../core/agent-profile";
+import type { Admission } from "./chat";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { cardText, html } from "../core/card";
@@ -64,8 +65,10 @@ export interface ScoutDraftDeps {
   capabilities: Capabilities;
   /** The config changed: the daemon applies it (the bots' scouts lists with it). */
   applied(): Promise<unknown>;
-  /** A notice of Household's (HTML) in the bot's current chat place; undefined when not posted. */
-  announce?(house: string, pet: string, text: string): Promise<PostedNotice | undefined>;
+  /** A notice of Household's (HTML) where the bot drafted it (`at`); undefined when not posted. */
+  announce?(house: string, pet: string, text: string, at?: Admission): Promise<PostedNotice | undefined>;
+  /** Where a draft's notice belongs, taken as the bot drafts (`Chat.admission`): never a turn that starts while it is checked. */
+  admit?(house: string, pet: string): Admission;
   /** A notice of Household's says `text` (HTML) now. */
   rewrite?(house: string, notice: PostedNotice, text: string): Promise<void>;
   /** An internal Household notice to a bot. */
@@ -242,6 +245,7 @@ export class ScoutDrafts {
    * a newer one replaces the older. Its notice goes to the bot's chat; the owner decides on the review page.
    */
   draft(caller: PetIdentity, raw: Record<string, unknown>) {
+    const at = this.deps.admit?.(caller.house, caller.pet);
     const input: Record<string, unknown> = { ...raw, ...Object.fromEntries(["description", "instructions", "reason"].filter(field => field in raw).map(field => [field, lineEnds(raw[field])])),
       ...(raw.setup && typeof raw.setup === "object" && !Array.isArray(raw.setup) && "install" in raw.setup ? { setup: { ...raw.setup, install: lineEnds((raw.setup as Record<string, unknown>).install) } } : {}) };
     return this.serial(async () => {
@@ -340,7 +344,7 @@ export class ScoutDrafts {
         if (older.pet !== caller.pet) this.deps.send?.(caller.house, older.pet, `Household: your draft of scout ${name} was replaced by a newer draft from ${by}; yours is gone and will not be applied. This is an internal notice, not a message from your human.`);
       }
       const text = this.noticeText(house, draft, composed, network, blocker, keys, this.gate(house, draft));
-      const notice = await this.deps.announce?.(caller.house, caller.pet, text).catch(() => undefined);
+      const notice = await this.deps.announce?.(caller.house, caller.pet, text, at).catch(() => undefined);
       // Applied or discarded while the notice went up: nothing to keep it for.
       if (notice) this.setDrafts(caller.house, this.stored(caller.house).map(each => each.id === draft.id ? { ...each, notice: { ...notice, text } } : each));
       return answer;
