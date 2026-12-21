@@ -41,7 +41,7 @@ export type DeliveryUpdate =
   | { kind: "turn-lost"; house: string; pet: string; why: "failed" | "session"; turn?: string };
 
 /** Events never dropped over a pet's event rate: what turns and dialogs hang on. */
-const VITAL: AgentEvent["kind"][] = ["prompt-accepted", "turn-finished", "turn-failed", "session-started", "dialog-opened"];
+const VITAL: AgentEvent["kind"][] = ["prompt-accepted", "turn-finished", "turn-failed", "session-started", "dialog-opened", "dialog-hint"];
 
 /** A message with files not fetched yet: the pet gets it once they are (or once they failed). */
 const unfetched = (message: Message) => message.attachments?.some((attachment) => !fetched(attachment)) ?? false;
@@ -552,6 +552,10 @@ export class Delivery {
   private record(house: string, pet: string, box: Mailbox, event: AgentEvent): OpenDialog | undefined {
     box.lastEventAt = this.clock.now();
     this.watchCron(house, pet, box);
+    if (event.kind === "dialog-hint") {
+      void this.checkHint(house, pet, box, event);
+      return undefined;
+    }
     if (event.kind === "tool-finished") box.dialogState.finished(event);
     const opened = event.kind === "dialog-opened" ? box.dialogState.opened(event) : undefined;
     if (opened) {
@@ -572,8 +576,10 @@ export class Delivery {
         this.report({ kind: "dialog", house, pet, dialog: remaining.dialog, ...(remaining.input ? { input: remaining.input } : {}) });
         return;
       }
+      // All closed: a hint kept meanwhile may be about one drawn after them.
+      if (box.dialogHint) void this.checkHint(house, pet, box, box.dialogHint);
     }
-    if (event.kind === "session-started" && !event.continues) { box.dialogState.clear(); box.sessionEpoch++; }
+    if (event.kind === "session-started" && !event.continues) { box.dialogState.clear(); box.dialogHint = undefined; box.sessionEpoch++; }
     if (event.kind === "session-started") { box.memoryRevision = undefined; box.memoryEpoch++; }
     this.restarting.get(key(house, pet))?.(event);
     if (!box.inbox.observe(event)) {
@@ -626,6 +632,23 @@ export class Delivery {
     // Idle now: a relaunch waiting for it is held for before anything else is typed (`atIdle`).
     this.checkIdle(house, pet);
     return opened;
+  }
+
+  /**
+   * A late hint that something waits on screen is a dialog only if the screen shows one now. While other dialogs
+   * are open it may be about one of them or one after them: it is kept and looked at again once they all close.
+   * With the input box back (answered meanwhile, or nothing there), it goes quietly: no notice, nothing held.
+   */
+  private async checkHint(house: string, pet: string, box: Mailbox, hint: Extract<AgentEvent, { kind: "dialog-hint" }>): Promise<void> {
+    if (box.dialogState.open.length) { box.dialogHint = hint; return; }
+    if (box.dialogHint === hint) box.dialogHint = undefined;
+    const seen = box.dialogs;
+    const visible = await box.agent.dialogVisible(this.execIn(house, pet)).catch(() => undefined);
+    if (this.boxes.get(key(house, pet)) !== box) return;
+    // Dialogs opened or closed while the screen was looked at: the hint waits for them to close, or is looked at anew.
+    if (box.dialogs !== seen || box.dialogState.open.length) return this.checkHint(house, pet, box, hint);
+    if (visible !== true) return;
+    this.record(house, pet, box, { kind: "dialog-opened", dialog: "unknown", summary: hint.summary });
   }
 
   /**

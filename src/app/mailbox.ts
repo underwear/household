@@ -1,4 +1,5 @@
 import type { AgentAdapter } from "../core/agent";
+import type { AgentEvent } from "../core/agent-events";
 import { CLOCK, type Clock } from "../core/clock";
 import { PetInbox } from "../core/inbox";
 import type { Message } from "../core/message";
@@ -65,6 +66,8 @@ export class Mailbox {
   screenDialog?: OpenDialog;
   /** A dialog only seen on screen, read off it and put to the person (one at a time). */
   screenAsked?: OpenDialog;
+  /** A hint that something waits on screen, which came while other dialogs were open: looked at once they close. */
+  dialogHint?: Extract<AgentEvent, { kind: "dialog-hint" }>;
   private readonly events: TokenBucket;
   private dropped = 0;
   private report?: ReturnType<typeof setTimeout>;

@@ -9,7 +9,8 @@ export function redactAgentEvent(event: AgentEvent, redact: (text: string) => st
     case "turn-finished":
     case "notification": return { ...event, text: redact(event.text) };
     case "turn-failed": return { ...event, error: redact(event.error) };
-    case "dialog-opened": return { ...event, summary: redact(event.summary) };
+    case "dialog-opened":
+    case "dialog-hint": return { ...event, summary: redact(event.summary) };
     case "tool-started": return { ...event, summary: redact(event.summary), ...(event.action ? { action: { ...event.action, ...(event.action.target ? { target: redact(event.action.target) } : {}), ...(event.action.says ? { says: redact(event.action.says) } : {}) } } : {}) };
     default: return event;
   }

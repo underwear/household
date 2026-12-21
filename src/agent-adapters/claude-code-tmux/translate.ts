@@ -98,10 +98,11 @@ export function translateHook(payload: unknown): AgentEvent[] {
       return [{ kind: "dialog-opened", dialog: "form", summary: short(`${text(hook.mcp_server_name)}: ${text(hook.message)}`) }];
     case "Notification": {
       // A permission prompt: one that waits on its PermissionRequest hook is a dialog already (opening it again
-      // changes nothing); one claude asks without the hook is a dialog only seen on screen. So is whatever else
-      // claude says needs input (`agent_needs_input`: auto mode's billing notice, 2.1.354).
-      const waits = hook.notification_type === "permission_prompt" || hook.notification_type === "agent_needs_input";
-      const prompt = waits ? [{ kind: "dialog-opened", dialog: "unknown", summary: short(text(hook.message)) } as const] : [];
+      // changes nothing); one claude asks without the hook is a dialog only seen on screen. Whatever else claude
+      // says needs input (`agent_needs_input`: auto mode's billing notice, 2.1.354) comes some seconds late: a hint.
+      const summary = short(text(hook.message));
+      const prompt = hook.notification_type === "permission_prompt" ? [{ kind: "dialog-opened", dialog: "unknown", summary } as const]
+        : hook.notification_type === "agent_needs_input" ? [{ kind: "dialog-hint", summary } as const] : [];
       return [...prompt, { kind: "notification", text: text(hook.message) }];
     }
     case "Stop":

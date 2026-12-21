@@ -49,6 +49,11 @@ export type AgentEvent =
   | ({ kind: "dialog-opened"; dialog: DialogKind; summary: string } & DialogIdentity)
   /** No identity: all dialogs ended (a new session or an empty terminal). A turn may end while a subagent still asks. */
   | ({ kind: "dialog-closed" } & DialogIdentity)
+  /**
+   * The agent said, late and with no identity, that something may wait for an answer on its screen. Not a dialog
+   * until the screen shows one: by then it may be answered already, or belong to a dialog that is open anyway.
+   */
+  | { kind: "dialog-hint"; summary: string }
   | { kind: "notification"; text: string; audience?: "chat" }
   /** `text`: the turn's last message. */
   | { kind: "turn-finished"; text: string; turn?: string }

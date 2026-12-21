@@ -242,9 +242,9 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     expect(cancel.drawn).toContain("this session isn't eligible because your requests go through 127.0.0.1:18080");
     expect(await claudeCodeTmux.dialogVisible(exec)).toBe(true);
     expect((await claudeCodeTmux.send(exec, "must not acknowledge billing", () => true)).status).toBe("refused");
-    // No hook but a notification that claude waits for input, some seconds in.
+    // No hook but a notification that claude waits for input, some seconds in: a hint to look at the screen.
     await until(async () => (await hooks()).some(h => h.hook_event_name === "Notification" && h.notification_type === "agent_needs_input"), "billing notification");
-    expect(claudeCodeTmux.translate((await hooks()).find(h => h.notification_type === "agent_needs_input"))[0]).toMatchObject({ kind: "dialog-opened", dialog: "unknown" });
+    expect(claudeCodeTmux.translate((await hooks()).find(h => h.notification_type === "agent_needs_input"))[0]).toMatchObject({ kind: "dialog-hint" });
     expect(await claudeCodeTmux.screenDialog!.choose(exec, cancel, "cancel")).toBe(true);
     await idle();
     expect(await acknowledged()).toBeUndefined();
