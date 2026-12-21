@@ -302,13 +302,14 @@ export class Scouts {
   }
   /** An owner card's answer: "yes", "no", or "expired" when it got none (its time ran out, it was withdrawn). */
   /** `privately`: its card goes to the caller's private place (a secret's confirmation), never the run's thread in a group. */
-  private async ask(r:ScoutRun,caller:PetIdentity,text:string,yes:string,no:string,timeout?:number,signal?:AbortSignal,approved?:string,declined?:string,keep=false,posted?:(notice:PostedNotice)=>void,privately=false):Promise<"yes"|"no"|"expired"> {
+  private async ask(r:ScoutRun,caller:PetIdentity,text:string,yes:string,no:string,timeout?:number,signal?:AbortSignal,approved?:string,declined?:string,keep=false,posted?:(notice:PostedNotice)=>void,privately=false,here?:(card:OwnerCard<Decision>,signal:AbortSignal)=>Promise<Decision|undefined>):Promise<"yes"|"no"|"expired"> {
     const control=new AbortController(); const set=this.controls.get(r.id)??new Set(); set.add(control);this.controls.set(r.id,set);
     this.pending.set(r.id,(this.pending.get(r.id)??0)+1);
     if(r.status==="running")r.status="waiting_owner";
     const abort=()=>control.abort();signal?.addEventListener("abort",abort,{once:true});if(signal?.aborted)control.abort();
     const timer=timeout?setTimeout(()=>control.abort(),timeout):undefined;
-    try { const answer=await this.deps.choose(caller,{...scoutDecision(text,yes,no,approved,declined,keep),...(posted?{posted}:{})},control.signal,privately?undefined:r.channel,privately||!(caller.pet === r.parent || r.placement === "same")?undefined:r.originPlace,privately);
+    try { const card={...scoutDecision(text,yes,no,approved,declined,keep),...(posted?{posted}:{})};
+      const answer=here?await here(card,control.signal):await this.deps.choose(caller,card,control.signal,privately?undefined:r.channel,privately||!(caller.pet === r.parent || r.placement === "same")?undefined:r.originPlace,privately);
       // A card asked in its bot's name counts only for the bot the run started for (D-39): else as if it expired.
       if(caller.pet===r.parent&&this.deps.parentOf&&!this.deps.parentOf(r).valid())return "expired";
       return control.signal.aborted||(answer!=="yes"&&answer!=="no")?"expired":answer; }
@@ -567,11 +568,12 @@ export class Scouts {
     return {run:r,key:k,pet:this.title(r),scout:this.name(r)};
   }
   /** The owner's answer to an escalated request: the value they typed, given only on their Allow. */
-  async ownerSecret(c:PetIdentity,key:unknown,value:unknown,signal?:AbortSignal) {
+  /** `here`: puts its card where the owner typed the value (a private place, `ScoutSecretRequests`); else the run's private place. */
+  async ownerSecret(c:PetIdentity,key:unknown,value:unknown,signal?:AbortSignal,here?:(card:OwnerCard<Decision>,signal:AbortSignal)=>Promise<Decision|undefined>) {
     const r=this.self(c),k=secretKey(key),v=secretValues({[k]:value})[k]!;
     for(;;){
       const seen=this.uncertainty(r,k);
-      const answer=await this.ask(r,c,cardText({title:`Give ${html(r.scout)} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved among the workspace's secrets.`}),"Allow","Deny",10*60_000,signal,undefined,undefined,false,undefined,true); // where the owner typed it: privately
+      const answer=await this.ask(r,c,cardText({title:`Give ${html(r.scout)} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved among the workspace's secrets.`}),"Allow","Deny",10*60_000,signal,undefined,undefined,false,undefined,true,here); // where the owner typed it: privately
       const outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"supplied");
       // A stale card is asked again while the escalation lasts; past it, the request waits for its pet's decision.
       if(outcome==="stale"&&signal?.aborted)return {status:"undecided"};

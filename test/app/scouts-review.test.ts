@@ -341,3 +341,15 @@ test("the owner's scout secret is confirmed where they gave it, privately: never
   f.decide("yes");
   expect(await giving).toEqual({ status: "given" });
 });
+test("the owner's scout secret typed in a private place is confirmed there: the place it came through asks, not the run's", async () => {
+  const f = fixture();
+  const asked: string[] = [];
+  const choose = f.deps.choose;
+  f.deps.choose = (...args) => { asked.push("run's private place"); return choose(...args); };
+  let answer!: (decision: "yes" | "no" | undefined) => void;
+  const giving = f.scouts.ownerSecret(self, "token", "synthetic-value", undefined, async (card) => { asked.push(`here: ${card.text.split("\n")[0]}`); return new Promise((resolve) => { answer = resolve; }); });
+  await settle();
+  expect(asked).toEqual(["here: <b>Give expert a secret for this run?</b>"]);
+  answer("yes");
+  expect(await giving).toEqual({ status: "given" });
+});

@@ -3642,3 +3642,28 @@ test("a failed delivery's notice for a message whose place is gone goes only to 
   expect(group.calls).toEqual([]);
   await chat.stop();
 });
+
+test("a secret's confirmation goes where the owner typed it when only they read there: the web chat in, the web chat out; a DM in, the DM out", async () => {
+  const { chat, opened, records, webs } = setup();
+  const house = work([{ ...DM, pets: [...DM.pets, "scout-1"] }]);
+  house.pets.push({ name: "scout-1", originPlace: SIBLING, scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } });
+  await chat.setHouses([house]);
+  const dm = opened[0]!;
+  Object.assign(dm, { removeMessage: async () => {} });
+  // As the scout's secret requests do: the command withheld, then its Allow/Deny where it was typed, when private.
+  chat.setSecretRequests({ handle: async (input) => {
+    if (!input.text.startsWith("/secret")) return false;
+    await input.remove();
+    if (input.privately) void input.privately(steps(), new AbortController().signal);
+    return true;
+  } });
+  expect(await chat.hostWrite("work", "scout-1", "/secret synthetic-value")).toEqual({ withheld: true });
+  await waitFor(() => records.recordById("work", "c2", "m1") !== undefined);
+  expect(records.recordById("work", "c2", "m1")).toMatchObject({ place: webPlace("scout-1"), look: { kind: "card" } });
+  expect(dm.calls).toEqual([]);
+  await dm.say(text("/secret synthetic-value", { place: petPlaceKey("scout-1", KEY), ref: ref("in-dm") }));
+  await waitFor(() => dm.calls.some((call) => call.includes("Send it?")));
+  expect(records.recordByRef("work", "post-1")).toMatchObject({ place: petPlaceKey("scout-1", KEY), look: { kind: "card" } });
+  expect(webs.get("work")).toBeDefined();
+  await chat.stop();
+});

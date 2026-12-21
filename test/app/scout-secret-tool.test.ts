@@ -8,11 +8,11 @@ import type { PetIdentity } from "../../src/infra/agent-api";
 import { agentDirectory, mayUseTool, placementOf } from "../../src/core/agent-profile";
 
 test("a scout has no secret_request: only its calling pet asks the owner, with scout_secret_escalate", async () => {
-  const notices:string[]=[],unanswered:string[]=[],given:unknown[]=[];
+  const notices:string[]=[],unanswered:string[]=[],given:unknown[]=[],here:boolean[]=[];
   const isScout=(caller:PetIdentity)=>caller.pet==="scout-test";
   const scouts={isScout,
     escalation:(c:PetIdentity,id:string,key:string)=>{if(c.pet!=="sibling"||id!=="scout-test")throw new Error("Only the calling bot may do this");return {run:{id},key,pet:"🤖 Sibling",scout:"🧭 General #1"};},
-    ownerSecret:async(...args:unknown[])=>{given.push(args.slice(0,3));return {status:"given"};},
+    ownerSecret:async(...args:unknown[])=>{given.push(args.slice(0,3));here.push(typeof args[4]==="function");return {status:"given"};},
     secretUnanswered:(_:PetIdentity,key:string)=>{unanswered.push(key);}} as unknown as Scouts;
   const scoutRequests=new ScoutSecretRequests(scouts,async(c,text)=>{notices.push(`${c.pet}: ${text}`);});
   const requested:unknown[]=[];
@@ -42,6 +42,7 @@ test("a scout has no secret_request: only its calling pet asks the owner, with s
   expect(await scoutRequests.handle(input(true,"/secret 5550100"))).toBe(true);
   await new Promise(resolve=>setTimeout(resolve,0));
   expect(removed).toBe(1);expect(given).toEqual([[{house:"work",pet:"scout-test"},"phone","5550100"]]);
+  expect(here).toEqual([false]); // typed where others may read (no private chooser given): the run's private place asks
   expect(await scoutRequests.handle(input(true,"/secret again"))).toBe(true);expect(said.at(-1)).toContain("No active secret request");
   expect(unanswered).toEqual([]);
   scoutRequests.stop();

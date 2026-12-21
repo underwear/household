@@ -1430,6 +1430,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         await this.receive(house, key, channel, { ...rawEnvelope!, text }, pet.name);
       },
       retainsIncomingSecrets: channel.retainsIncomingSecrets,
+      ...(audienceOf(knownChannelKinds(), config.kind) === "private" ? { privately: <S>(card: OwnerCard<S>, signal: AbortSignal) => this.ownerCardAt(house, pet?.name ?? "", { key, channel, place }, card, signal, secretFor) } : {}),
       remove: async () => {
         if (!channel.removeMessage) throw new Error("This channel cannot remove sensitive messages");
         await channel.removeMessage(incomingRef);
