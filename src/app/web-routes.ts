@@ -25,7 +25,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelKey, channelName, defaultPet } from "../core/channels";
+import { callerOwner, channelKey, channelName, defaultPet, homeChannel } from "../core/channels";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
 import { PET_NAME_PATTERN } from "../core/names";
@@ -1279,11 +1279,13 @@ function assertHome(household: Household, kinds: ChannelKinds, house: string, pe
   const found = findHouse(household, house);
   if (!found) throw new NotFoundError(`unknown workspace '${house}'`);
   if (!found.pets.some((each) => each.name === pet)) throw new NotFoundError(`workspace '${house}' has no bot '${pet}'`);
-  if (home === "web") return;
-  const channel = found.channels.find((each) => each.chat === home);
-  if (!channel) throw new HouseholdError(`home must be web or the chat of one of ${pet}'s channels: workspace ${house} has no channel of chat '${home}'`);
-  if (kinds.get(channel.kind)?.oneWay || kinds.get(channel.kind)?.builtin) throw new HouseholdError(`${channelName(kinds, channel)} only answers its requests: it cannot be a home`);
-  if (!channel.pets.includes(pet)) throw new HouseholdError(`${pet} is not in ${channelName(kinds, channel)}: add it there first, or choose another home`);
+  // Accepted exactly as it would resolve (`homeChannel`, what Chat follows): two channels may share a chat.
+  if (homeChannel(kinds, found, { name: pet, home }) !== undefined) return;
+  const channels = found.channels.filter((each) => each.chat === home);
+  if (channels.length === 0) throw new HouseholdError(`home must be web or the chat of one of ${pet}'s channels: workspace ${house} has no channel of chat '${home}'`);
+  const twoWay = channels.filter((each) => !kinds.get(each.kind)?.oneWay && !kinds.get(each.kind)?.builtin);
+  if (twoWay.length === 0) throw new HouseholdError(`${channelName(kinds, channels[0]!)} only answers its requests: it cannot be a home`);
+  throw new HouseholdError(`${pet} is not in ${channelName(kinds, twoWay[0]!)}: add it there first, or choose another home`);
 }
 
 /**

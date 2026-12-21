@@ -1274,7 +1274,7 @@ test("claude's permission card retires old progress, preserves its waiting state
     const hook = event({ hook_event_name: "PermissionRequest", permission_mode: "bypassPermissions", tool_name: "Bash", tool_input });
     await waitFor(() => channel.calls.some((call) => call.includes("Sibling asks for permission")));
     const permissionRef = `post-${channel.calls.length}`;
-    expect(channel.calls.at(-1)).toBe('notice General: 🤖 Sibling asks for permission (an action inside its VM):\n\nBash: rm "$x/$f.gz"\n(Remove the extracted archive)\n\nNo answer in 30 s means no. {Yes|No}');
+    expect(channel.calls.at(-1)).toBe('notice General: 🤖 Sibling asks for permission (an action inside its VM):\n\n<blockquote>Bash: rm &quot;$x/$f.gz&quot;\n(Remove the extracted archive)</blockquote>\n\nNo answer in 30 s means no. {Yes|No}');
     await waitFor(() => channel.statuses.at(-1) === "drop status-1", 5_000);
     // The permission card remains answerable. Further work gets a new status below it,
     // retaining the real outstanding permission instead of completing that call.

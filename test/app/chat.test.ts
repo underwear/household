@@ -682,7 +682,7 @@ test("permissions are not counted with dialogs: an agent that asks often still g
   const channel = opened[0]!;
   for (let i = 0; i < 4; i++) void chat.ask("work", "sibling", { kind: "permission", tool: "Bash", detail: `rm ${i}` }); // over the dialog burst of 2
   await waitFor(() => channel.calls.filter((call) => call.includes("asks for permission")).length === 4);
-  expect(channel.calls[0]).toBe("notice 🤖 Sibling: 🤖 Sibling asks for permission (an action inside its VM):\n\nBash: rm 0\n\nNo answer in 30 s means no. {Yes|No}");
+  expect(channel.calls[0]).toBe("notice 🤖 Sibling: 🤖 Sibling asks for permission (an action inside its VM):\n\n<blockquote>Bash: rm 0</blockquote>\n\nNo answer in 30 s means no. {Yes|No}");
   // A dialog seen only on screen (after a restart, or asked without the hook): the person is told where to answer.
   chat.onDelivery({ kind: "dialog", house: "work", pet: "sibling", dialog: "unknown" });
   await waitFor(() => channel.calls.some((call) => call.includes("is waiting for an answer in the terminal")));
@@ -2509,7 +2509,7 @@ test("the recording wrapper: a card's steps, note and end, a dialog's board, a l
   await waitFor(() => channel.calls.some((call) => call.includes("asks:")));
   await Bun.sleep(1);
   const question = postOf((call) => call.includes("asks:"));
-  expect(look(question)).toEqual({ kind: "card", format: "plain", choices: [["Red"], ["Green"]] });
+  expect(look(question)).toEqual({ kind: "card", format: "html", choices: [["Red"], ["Green"]] });
   await channel.press(question, 0, "Red", { place: SIBLING });
   await asked;
   expect(look(question)).toMatchObject({ kind: "card", choices: [], outcome: expect.any(String) });
@@ -2984,7 +2984,7 @@ test("the web chat's owner is built in and counts only through it: another chann
   const { chat, opened, webs, calls, headers } = setup();
   // No configured owner at all: the web chat's admin is still the owner there.
   await chat.setHouses([{ ...work(), people: { owners: [] } }]);
-  expect(await chat.hostWrite("work", "sibling", "hello from the admin")).toEqual({ id: "m1" });
+  expect(await chat.hostWrite("work", "sibling", "hello from the admin")).toEqual({ outcome: "delivered", id: "m1" });
   expect(headers.at(-1)).toMatchObject({ from: { name: "Owner", trust: "owner" }, channel: { id: "c2", kind: "web", name: "Web chat", audience: "private" }, place: { id: "pet:sibling@c2" } });
   expect(calls.at(-1)).toStartWith("send work/sibling web.");
   // Another adapter's message from the same handle is a guest's, owners configured or not.
@@ -2997,7 +2997,7 @@ test("the web chat's owner is built in and counts only through it: another chann
   const conversation = chat.conversation("work", "sibling")!;
   expect([conversation.trust("web.owner" as SenderRef, "c2"), conversation.trust("web.owner" as SenderRef, "c1"), conversation.trust(OWNER, "c1"), conversation.trust(OWNER, "c2")]).toEqual(["owner", "guest", "owner", "owner"]);
   // A web chat message goes to its place's own bot only, whatever it says.
-  expect(await chat.hostWrite("work", "chair", "Sibling, are you there?")).toEqual({ id: "m2" });
+  expect(await chat.hostWrite("work", "chair", "Sibling, are you there?")).toEqual({ outcome: "delivered", id: "m2" });
   expect(calls.at(-1)).toStartWith("send work/chair web.");
   expect(webs.get("work")!.host).toBeDefined();
   await expect(chat.hostWrite("work", "ghost", "x")).rejects.toThrow("unknown bot work/ghost");
@@ -3011,7 +3011,7 @@ test("a /secret in the web chat is withheld: no record, no delete notice, never 
   const service = new SecretRequests({ house: () => work(), secrets: () => [], save: async (...args) => { saved.push(args); }, notice: async () => {}, choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal), notify: () => {}, log: (line) => lines.push(line) });
   chat.setSecretRequests(service);
   const marker = "sk-SYNTHETIC_WEB_SECRET_0123456789";
-  expect(await chat.hostWrite("work", "sibling", `/secret qa ${marker} example.com`)).toEqual({ withheld: true });
+  expect(await chat.hostWrite("work", "sibling", `/secret qa ${marker} example.com`)).toEqual({ outcome: "withheld" });
   expect(calls).toEqual([]);
   expect(records.recordById("work", "c2", "m1")?.text ?? "").not.toContain(marker);
   expect(JSON.stringify([lines, records.recordById("work", "c2", "m1"), records.recordById("work", "c2", "m2")])).not.toContain(marker);
@@ -3657,7 +3657,7 @@ test("a secret's confirmation goes where the owner typed it when only they read 
     if (input.privately) void input.privately(steps(), new AbortController().signal);
     return true;
   } });
-  expect(await chat.hostWrite("work", "scout-1", "/secret synthetic-value")).toEqual({ withheld: true });
+  expect(await chat.hostWrite("work", "scout-1", "/secret synthetic-value")).toEqual({ outcome: "withheld" });
   await waitFor(() => records.recordById("work", "c2", "m1") !== undefined);
   expect(records.recordById("work", "c2", "m1")).toMatchObject({ place: webPlace("scout-1"), look: { kind: "card" } });
   expect(dm.calls).toEqual([]);

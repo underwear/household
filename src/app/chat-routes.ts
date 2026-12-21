@@ -54,12 +54,19 @@ const writeBody = z.strictObject({ text: z.string().min(1, "the text is empty").
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
 
-async function bodyOf<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
-  let raw: unknown;
-  try { raw = await request.json(); } catch { throw new HouseholdError("the body must be JSON"); }
-  const parsed = schema.safeParse(raw);
-  if (!parsed.success) throw new HouseholdError(parsed.error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; "));
-  return parsed.data;
+async function jsonOf(request: Request): Promise<unknown> {
+  try { return await request.json(); } catch { throw new HouseholdError("the body must be JSON"); }
+}
+
+function parsed<T>(raw: unknown, schema: z.ZodType<T>): T {
+  const result = schema.safeParse(raw);
+  if (!result.success) throw new HouseholdError(result.error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; "));
+  return result.data;
+}
+
+/** A path's part decoded; a malformed one (a lone `%`) is the client's mistake, a 400, never a failure of the daemon's. */
+function decoded(part: string): string {
+  try { return decodeURIComponent(part); } catch { throw new HouseholdError("the address is not valid: a % that is no escape"); }
 }
 
 /**
@@ -75,14 +82,18 @@ export function chatRoutes(deps: ChatRoutesDeps) {
     const url = new URL(request.url);
     const match = /^\/api\/houses\/([^/]+)(?:\/pets\/([^/]+))?\/chat(?:\/(messages|press))?$/.exec(url.pathname);
     if (!match) return undefined;
-    const house = decodeURIComponent(match[1]!);
+    // A body is read before anything is checked against the daemon's state: no wait comes between a check and its use.
+    const body = request.method === "POST" ? await jsonOf(request) : undefined;
+    const house = decoded(match[1]!);
     if (!deps.house(house)) throw new NotFoundError(`unknown workspace '${house}'`);
     const web = deps.chat.builtinChannel(house);
     if (!web) throw new NotFoundError(`workspace '${house}' has no web chat`);
-    if (match[2] === undefined) return json(agentsView(house));
-    const name = decodeURIComponent(match[2]);
-    const live = deps.chat.chatAgents(house).find((pet) => pet.name === name);
-    const ended = live ? undefined : deps.endedRuns(house).find((run) => run.name === name);
+    const mask = chatMasker(deps.secrets(house));
+    if (match[2] === undefined) return json(agentsView(house, mask.text));
+    const name = decoded(match[2]);
+    // A run that has ended is read-only at once, still placed or not (its place goes at the next reconciliation).
+    const ended = deps.endedRuns(house).find((run) => run.name === name);
+    const live = ended ? undefined : deps.chat.chatAgents(house).find((pet) => pet.name === name);
     if (!live && !ended) throw new NotFoundError(`workspace '${house}' has no bot '${name}' in its web chat`);
     const incarnation = deps.records.incarnations.current(house, name)?.id ?? null;
     const channel: ChatChannelView = {
@@ -97,10 +108,9 @@ export function chatRoutes(deps: ChatRoutesDeps) {
       liveCard: (ref) => deps.chat.liveCard(house, ref),
       stateKey: deps.stateKey,
     };
-    const masker = () => chatMasker(deps.secrets(house));
     const area = match[3];
     if (area === undefined) {
-      const view: ChatChannelsView = { name, title: live ? petTitle(live) : ended!.title, incarnation, channels: [channel] };
+      const view: ChatChannelsView = { name, title: mask.text(live ? petTitle(live) : ended!.title), incarnation, channels: [channel] };
       return json(view);
     }
     // Where its history starts (`historyFloor`): undefined (only retired lives under the name) shows nothing.
@@ -113,7 +123,6 @@ export function chatRoutes(deps: ChatRoutesDeps) {
       const before = url.searchParams.get("before");
       const seq = before === null ? undefined : messageSeq(before);
       const page = floor === undefined ? { records: [], more: false } : deps.records.botRecords(house, name, web.id, { floor, limit, ...(seq === undefined ? {} : { before: seq }) });
-      const mask = masker();
       const shown = live ? deps.chat.hostLive(house, name) : undefined;
       const view: ChatPageView = {
         channel,
@@ -126,38 +135,46 @@ export function chatRoutes(deps: ChatRoutesDeps) {
     if (!live) return json({ error: `${name} has ended: its chat can be read, not written to` }, 403);
     if (floor === undefined) return json({ error: `${name} is being removed: nothing more goes to it` }, 409);
     if (area === "messages") {
-      const body = await bodyOf(request, writeBody);
-      if (body.channel !== undefined && body.channel !== web.id) return json({ error: "only the web chat takes your words here" }, 403);
-      if (body.incarnation !== incarnation) return json({ error: `${name} was replaced since this chat was opened: reload it` }, 409);
-      const sent = await deps.chat.hostWrite(house, name, body.text);
-      return json(sent.withheld ? { withheld: true } : sent.id ? { id: sent.id } : { rejected: true });
+      const write = parsed(body, writeBody);
+      if (write.channel !== undefined && write.channel !== web.id) return json({ error: "only the web chat takes your words here" }, 403);
+      const replaced = { error: `${name} was replaced since this chat was opened: reload it` };
+      if (write.incarnation !== incarnation) return json(replaced, 409);
+      // Checked again as the channel takes it, with no wait between (`hostWrite`): never the bot that replaced it.
+      const sent = await deps.chat.hostWrite(house, name, write.text, write.incarnation);
+      switch (sent.outcome) {
+        case "delivered": return json({ id: sent.id });
+        case "withheld": return json({ withheld: true });
+        case "rejected": return json({ rejected: true });
+        case "replaced": return json(replaced, 409);
+        case "dropped": return json({ dropped: true });
+      }
     }
-    const body = await bodyOf(request, pressBody);
-    if ("status" in body) {
+    const press = parsed(body, pressBody);
+    if ("status" in press) {
       const status = deps.chat.hostLive(house, name)?.status;
-      if (!status || status.ref !== body.status || status.view.state !== "working" || !status.view.stop) return json({ error: "that turn is over: nothing to stop" }, 409);
+      if (!status || status.ref !== press.status || status.view.state !== "working" || !status.view.stop) return json({ error: "that turn is over: nothing to stop" }, 409);
       const answer = await deps.chat.hostPress(house, name, status.ref, 0, status.view.stop);
       return json(typeof answer === "string" ? { answer } : {});
     }
-    const record = ownRecord(house, name, web.id, floor, body.message);
-    if (!record) throw new NotFoundError(`no message ${body.message} in ${name}'s chat`);
-    const press = pressable(record, ctx);
-    const entry = (): ChatEntryView => masker().entry(entryOf(record, ctx));
-    if (!press || press.state !== body.state) return json({ error: "this changed since you saw it: here it is now", entry: entry() }, 409);
-    const label = press.rows.flat()[body.index];
-    if (label === undefined) throw new HouseholdError(`there is no button ${body.index} on ${body.message}`);
-    const answer = await deps.chat.hostPress(house, name, record.ref as PostRef, body.index, label);
+    const record = ownRecord(house, name, web.id, floor, press.message);
+    if (!record) throw new NotFoundError(`no message ${press.message} in ${name}'s chat`);
+    const now = pressable(record, ctx);
+    const entry = (): ChatEntryView => mask.entry(entryOf(record, ctx));
+    if (!now || now.state !== press.state) return json({ error: "this changed since you saw it: here it is now", entry: entry() }, 409);
+    const label = now.rows.flat()[press.index];
+    if (label === undefined) throw new HouseholdError(`there is no button ${press.index} on ${press.message}`);
+    const answer = await deps.chat.hostPress(house, name, record.ref as PostRef, press.index, label);
     return json(typeof answer === "string" ? { answer } : {});
   });
 
   /** The workspace's agents in the web chat now, and its scout runs that ended (readable). */
-  function agentsView(house: string): ChatAgentsView {
-    const agents = deps.chat.chatAgents(house).map((pet) => {
+  function agentsView(house: string, text: (value: string) => string): ChatAgentsView {
+    const endedRuns = deps.endedRuns(house);
+    const agents = deps.chat.chatAgents(house).filter((pet) => !endedRuns.some((run) => run.name === pet.name)).map((pet) => {
       const role = roleOf(pet), parent = profileOf(pet).parent;
-      return { name: pet.name, title: petTitle(pet), role, ...(role !== "bot" && parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
+      return { name: pet.name, title: text(petTitle(pet)), role, ...(role !== "bot" && parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
     });
-    const ended = deps.endedRuns(house).filter((run) => !agents.some((agent) => agent.name === run.name))
-      .map((run) => ({ name: run.name, title: run.title, role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
+    const ended = endedRuns.map((run) => ({ name: run.name, title: text(run.title), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
     return { agents: [...agents, ...ended] };
   }
 

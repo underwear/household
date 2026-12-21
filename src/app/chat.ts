@@ -8,6 +8,7 @@ import { DownloadRefused, type Channel, type Choices, type ReplyMode, type Inbou
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
+import { emojiOf } from "../core/emoji";
 import { headAndTail } from "../core/excerpt";
 import type { Header, HeaderEvent, Trust } from "../core/header";
 import { petDisplay, petPlace, petTitle, type House, type Pet } from "../core/household";
@@ -147,8 +148,8 @@ function addressedTo(pet: string, message: InboundMessage, quoted: ChatRecord | 
 interface Card {
   house: string;
   onPress: (index: number, label: string) => Promise<string | void>;
-  /** What it shows now, as Household last asked (its buttons, the note under them, its text): what a press is checked against. */
-  view: () => LiveCard;
+  /** What it shows now, as Household last asked (its buttons, the note under them, its text): what a press is checked against; undefined once it has ended (nothing on it may be pressed). */
+  view: () => LiveCard | undefined;
 }
 
 /** A followed card of Household's as it shows now (`Chat.liveCard`), raw: its buttons, the note asking them, its text. */
@@ -222,6 +223,14 @@ function checkButtons(rows: Choices): Choices {
 
 /** An address that opens a pet's place (`Chat.placeLink`), and the key of the channel it is in: what decides where a button may carry it. */
 export interface PlaceLink { url: string; channel: string }
+
+/**
+ * What became of the owner's words written through the host (`Chat.hostWrite`): `delivered` (kept, its record `id`: to
+ * the bot, as a dialog's answer or a /stop), `withheld` (a secret the guard took: nothing kept), `rejected` (it carries
+ * a Household tag), `replaced` (the bot it was written to is not the one under the name now), `dropped` (anything else:
+ * a channel closing in a reload, a bot gone meanwhile).
+ */
+export type HostWritten = { outcome: "delivered"; id: string } | { outcome: "withheld" | "rejected" | "replaced" | "dropped"; id?: undefined };
 
 /** A notice of Household's that it rewrites in place: where it was posted, and its handle there. */
 export interface LiveNotice { channel: Channel; ref: PostRef }
@@ -302,6 +311,8 @@ export class Chat {
    * its dialog ends.
    */
   private readonly dialogPlaces = new Map<string, Map<Board, { key: string; physical: string }>>();
+  /** Messages the security system refused (a Household tag in them), the newest: what a host's write tells its writer. */
+  private readonly rejectedRefs = new Set<MessageRef>();
   /** Each pet's turn as it goes, in one status post (the live message). */
   private readonly live: Live;
 
@@ -540,15 +551,18 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /**
    * The owner's words to `pet` in its own place of the web chat, as the host authenticated them (the admin's page,
    * the CLI over the control socket): through the channel, so they take Household's one path (trust, the secret
-   * guard, routing). Resolves to the message's record id once taken; `withheld` when the secret guard took it (nothing
-   * of it was kept). Throws when the pet has no place there now.
+   * guard, routing). Resolves to what became of them (`HostWritten`). Throws when the pet has no place there now.
    */
-  async hostWrite(house: string, pet: string, text: string): Promise<{ id?: string; withheld?: true }> {
+  async hostWrite(house: string, pet: string, text: string, life?: string | null): Promise<HostWritten> {
     const { host, place } = this.hostSpot(house, pet);
+    // Bound to the bot it was written to (`life`: its incarnation, null for one with none), checked with no wait before
+    // the channel takes it: Household's path binds it from there on (`receive`).
+    if (life !== undefined && (this.bind(house, pet).life ?? null) !== life) return { outcome: "replaced" };
     const { ref, withheld } = await host.write(place, text);
-    if (withheld) return { withheld: true };
+    if (withheld) return { outcome: "withheld" };
     const record = this.records.recordByRef(house, ref);
-    return record ? { id: record.id } : {};
+    if (record) return { outcome: "delivered", id: record.id };
+    return { outcome: this.rejectedRefs.has(ref) ? "rejected" : "dropped" };
   }
 
   /** The owner's press on choice `index` (shown as `label`) of post `ref` in `pet`'s web chat place; resolves to what they are told. */
@@ -777,7 +791,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       }
       this.follow(posted, {
         house,
-        view: () => ({ rows: shown.choices, ...(shown.note !== undefined ? { note: shown.note } : {}), text: shown.text ?? posting }),
+        // Ended (answered, cancelled, closed, its end written elsewhere): nothing on it is pressable any more.
+        view: () => (settled || pressing ? undefined : { rows: shown.choices, ...(shown.note !== undefined ? { note: shown.note } : {}), text: shown.text ?? posting }),
         onPress: async (index, label) => {
           // A press on buttons the card has since replaced (a second one before they changed) moves nothing.
           if (settled || pressing || shown.choices.flat()[index] !== label) return;
@@ -955,8 +970,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (parsePlaceKey(record.place)?.topic && !this.channels.canUseTopics(house, pet, spot.key)) throw new HouseholdError("Only the channel default bot can access topics");
     const open = spot.channel;
     if (!open) throw new HouseholdError(`channel ${channel} is not open now (see the daemon's log)`);
+    const given = emoji.trim() || undefined;
+    // One emoji, or none: never text that could read as something else where reactions are shown.
+    const reaction = given === undefined ? undefined : emojiOf(given);
+    if (given !== undefined && reaction === undefined) throw new HouseholdError("a reaction is one emoji (e.g. 👍), or empty to take yours away");
     if (!this.budget("reactions", house, pet).take()) throw new HouseholdError(`too many reactions (over ${REACTIONS_PER_MINUTE} a minute): wait a little`);
-    const reaction = emoji.trim() || undefined;
     await open.react(record.ref, reaction);
     return { id: record.id, reaction: reaction ?? null };
   }
@@ -1683,6 +1701,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * ever names it), logged, and the person is told in the place they wrote it; a repeat of it, only dropped.
    */
   private async rejected(house: string, pet: string, spot: { channel: Channel; place: Place }, message: InboundMessage): Promise<void> {
+    keep(this.rejectedRefs, message.ref, () => this.rejectedRefs.add(message.ref));
     if (!this.delivery.reject(house, pet, { text: textOf(message), origin: "chat", ref: message.ref })) return;
     this.events.error(`workspace ${house}: a ${message.kind} from ${message.from.ref} was rejected by the security system: it carries a Household tag`);
     await this.noticeIn(house, pet, spot, REJECTED, [message.ref]);
@@ -1881,9 +1900,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         pinned = spot;
         const live = this.live.turnOf(house, pet);
         const who = this.bind(house, pet);
-        const refs = await spot.channel.notice(spot.place, text, choices);
+        // A dialog's card is Household's HTML, the bot's words quoted in it (`dialog-cards.ts`).
+        const refs = await spot.channel.notice(spot.place, text, choices, "html");
         this.live.replied(live, { channel: spot.channel, place: spot.place });
-        this.posted(house, who, spot.place, refs, { kind: "household" }, text, "card");
+        this.posted(house, who, spot.place, refs, { kind: "household" }, text, "card", { format: "html" });
         const card = refs.at(-1)!; // the piece with the choices
         // What its owner writes where it shows, while the dialog waits, is its answer (`receive`).
         // Every card of the dialog is in the place of its first (one `Admission`): the dialog, not one card, is asked there.

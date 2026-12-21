@@ -39,7 +39,7 @@ test("a question is a card; a button answers it, and the card shows the choice; 
   const { calls, lines, press, ask } = setup();
   const answer = ask(color);
   await Bun.sleep(0);
-  expect(calls).toEqual(["post card-1: Sibling asks:\n\nWhich color?\n\n• Red — warm\n• Green\n\nAnswer with a button or in text. {Red}{Green}"]);
+  expect(calls).toEqual(["post card-1: Sibling asks:\n\n<blockquote>Which color?\n\n• Red — warm\n• Green</blockquote>\n\nAnswer with a button or in text. {Red}{Green}"]);
   await press("card-1", 1);
   expect(await answer).toEqual({ kind: "answers", answers: [{ chosen: ["Green"] }] });
   await press("card-1", 0);
@@ -68,9 +68,9 @@ test('several questions are a card each; a multi-select marks with ✓ until "Do
     ],
   });
   await Bun.sleep(0);
-  expect(calls[0]).toStartWith("post card-1: Sibling asks (1 of 2):\n\nWhich colors?");
+  expect(calls[0]).toStartWith("post card-1: Sibling asks (1 of 2):\n\n<blockquote>Which colors?");
   expect(calls[0]).toEndWith('Tick what fits and press "Done", or answer in text. {Red}{Green}{Blue}{Done}');
-  expect(calls[1]).toStartWith("post card-2: Sibling asks (2 of 2):\n\nWhich size?");
+  expect(calls[1]).toStartWith("post card-2: Sibling asks (2 of 2):\n\n<blockquote>Which size?");
   await press("card-1", 3); // "Done" with nothing marked: nothing happens
   for (const index of [0, 1, 0, 2]) await press("card-1", index);
   expect(calls.slice(2)).toEqual([
@@ -90,7 +90,7 @@ test("a plan is approved with its button, or sent back with what the person writ
   const { calls, dialogs, press, ask } = setup();
   const approved = ask({ kind: "plan", plan: "# Plan\n\n1. README" });
   await Bun.sleep(0);
-  expect(calls[0]).toBe("post card-1: Sibling asks you to approve a plan:\n\n# Plan\n\n1. README\n\nApprove with the button or write what to change. {✅ Approve}");
+  expect(calls[0]).toBe("post card-1: Sibling asks you to approve a plan:\n\n<blockquote># Plan\n\n1. README</blockquote>\n\nApprove with the button or write what to change. {✅ Approve}");
   await press("card-1", 0);
   expect(await approved).toEqual({ kind: "approve" });
   expect(calls.at(-1)).toBe("resolve card-1: Approved");
@@ -152,7 +152,7 @@ test("a permission is a Yes / No card waited on 30 s, House's own timer: then Ho
   const ask = () => dialogs.ask({ pet: "work/sibling", title: "Sibling", board, waitMs: 30_000 }, rm);
   const allowed = ask();
   await Bun.sleep(0);
-  expect(calls.at(-1)).toBe('post card-1: Sibling asks for permission (an action inside its VM):\n\nBash: rm "$x/$f.gz"\n(Remove the archive)\n\nNo answer in 30 s means no. {Yes|No}');
+  expect(calls.at(-1)).toBe('post card-1: Sibling asks for permission (an action inside its VM):\n\n<blockquote>Bash: rm &quot;$x/$f.gz&quot;\n(Remove the archive)</blockquote>\n\nNo answer in 30 s means no. {Yes|No}');
   expect(timer.ms).toBe(30_000);
   await press("card-1", 0);
   expect(await allowed).toEqual({ kind: "allow" });
