@@ -5,8 +5,12 @@ import { WorkspaceOverviewPage } from "./components/workspace-overview";
 import { BotsPage } from "./components/bots";
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { WorkspaceView, BotView } from "./api";
-import { BotChannels, placing } from "./components/bot-channels";
+import { web, webChat } from "../src/channel-adapters/web/kind";
+import { telegram, telegramPrivate } from "../src/channel-adapters/telegram";
+import type { WorkspaceView, BotView, ChannelKindView, ChannelView } from "./api";
+import { ChannelsPage } from "./components/channels";
+import { OwnerDialog } from "./components/owners";
+import { BotChannels, homeChoices, placing, saveHome } from "./components/bot-channels";
 import { BotDetailPage, RemoveBotDialog } from "./components/bot-detail";
 import { DeleteWorkspaceDialog } from "./components/workspace";
 import { retryBody } from "./components/workspaces";
@@ -197,3 +201,54 @@ test("confirming a removal that took a bot's files says its files go too", () =>
   expect(retryBody({ ...vm, deletion: { state: "needs-owner", files: "delete" } })).toContain("its home folder is deleted");
   expect(retryBody({ ...vm, deletion: { state: "needs-owner" } })).not.toContain("home folder");
 });
+
+const homeBot: BotView = { ...owl, homePlace: { channel: "c1", name: "DM", default: true } };
+const channelView = (chat: string, kind: string, pets: string[], name = chat): ChannelView => ({ kind, platform: "telegram", label: "Telegram Bot DM (threaded)", name, ownName: name, note: null, fields: {}, secrets: {}, shown: {}, chat, pets, default: null, forwardGeneral: false, problem: null });
+const homeHouse: WorkspaceView = { name: "work", allow: [], owners: [], pets: [homeBot], channels: [channelView("100", "telegram-private", ["owl"], "DM"), channelView("101", "telegram-private", ["owl"], "DM again"), channelView("8080", "http-endpoint", ["owl"], "Hook"), channelView("200", "telegram-private", [], "Other")] };
+const homeKinds: Pick<ChannelKindView, "kind" | "oneWay" | "builtin">[] = [{ kind: "telegram-private" }, { kind: "http-endpoint", oneWay: true }, { kind: "web", builtin: true }];
+
+test("the home select: the default as it resolves, each two-way channel the bot is in, the web chat; PATCH home; a dangling one warned", async () => {
+  const choices = homeChoices(homeHouse, homeBot, homeKinds);
+  expect(choices.options).toEqual([
+    { value: "", label: "Default: DM" },
+    { value: "100", label: "DM · Telegram Bot DM (threaded)" },
+    { value: "101", label: "DM again · Telegram Bot DM (threaded)" },
+    { value: "web", label: "Web chat" },
+  ]); // never the HTTP endpoint, nor a channel it is not in
+  expect(choices.value).toBe("");
+  expect(homeChoices(homeHouse, { ...homeBot, home: "web", homePlace: { channel: "c9", name: "Web chat", default: false } }, homeKinds).options[0]).toEqual({ value: "", label: "Default" });
+  const dangling = homeChoices(homeHouse, { ...homeBot, home: "200" }, homeKinds);
+  expect(dangling.dangling).toBe("200");
+  expect(dangling.options.at(-1)).toEqual({ value: "200", label: "200 (not available)", disabled: true });
+  const tab = renderToStaticMarkup(<BotChannels house={homeHouse} pet={{ ...homeBot, home: "200" }} platforms={[]} kinds={homeKinds as never} refresh={async () => {}} notify={() => {}} />);
+  expect(tab).toContain("Household&#x27;s notices go to");
+  expect(tab).toContain("Notices and approvals that belong to no conversation go here: bot-to-bot messages, restarts, scheduled tasks. Ones from a conversation stay in it.");
+  expect(tab).toContain("Its home is set to chat 200, which is not a two-way channel Owl is in any more");
+  const original = globalThis.fetch;
+  const sent: { url: string; method: string; body: unknown }[] = [];
+  try {
+    globalThis.fetch = (async (url, options) => { sent.push({ url: String(url), method: options!.method!, body: JSON.parse(options!.body as string) }); return Response.json({}); }) as typeof fetch;
+    await saveHome("work", "owl", "web");
+    await saveHome("work", "owl", "");
+  } finally {
+    globalThis.fetch = original;
+  }
+  expect(sent).toEqual([
+    { url: "/api/houses/work/pets/owl", method: "PATCH", body: { home: "web" } },
+    { url: "/api/houses/work/pets/owl", method: "PATCH", body: { home: null } },
+  ]);
+});
+
+test("Add owner never offers a platform whose owner is built in (the web chat's); Channels shows the web chat as built in", () => {
+  const platforms = [{ platform: web.platform, label: web.label, icon: web.icon, ownerId: web.ownerId, implicitOwner: web.implicitOwner }, { platform: telegram.platform, label: telegram.label, icon: telegram.icon, ownerId: telegram.ownerId }];
+  const adding = renderToStaticMarkup(<OwnerDialog platforms={platforms} onClose={() => {}} save={async () => {}} />);
+  expect(adding).toMatch(/<select[^>]*><option value="telegram" selected="">Telegram<\/option><\/select>/);
+  expect(adding).not.toContain("Web chat");
+  const page = renderToStaticMarkup(<ChannelsPage house={homeHouse} ask={() => {}} save={async () => {}} kinds={[webChat, telegramPrivate]} platforms={platforms} />);
+  expect(page).toContain("Built in: every bot, always on.");
+  expect(page).toContain('<a href="/workspaces/work/chat" class="btn small">Open</a>');
+  // A bot's page opens its chat.
+  const bot = renderToStaticMarkup(<BotDetailPage house={homeHouse} pet={homeBot} agents={[]} keys={[]} capacity={{ host: { cpus: 4, memoryMiB: 8192 }, houses: [homeHouse] }} refresh={async () => {}} notify={() => {}} />);
+  expect(bot).toContain('<a href="/workspaces/work/chat/owl" class="btn">Chat</a>');
+});
+

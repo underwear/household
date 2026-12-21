@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { joining } from "../../src/core/channels";
-import { api, type ChannelView, type WorkspaceView, type BotView, type PlatformView } from "../api";
+import { api, type ChannelKindView, type ChannelView, type WorkspaceView, type BotView, type PlatformView } from "../api";
+import { SelectField, type SelectOption } from "./fields";
 import { written } from "./section";
 import { channelLabel } from "./workspaces";
 import { PlatformIcon } from "./icon";
@@ -23,11 +24,66 @@ export function placing(channel: Pick<ChannelView, "pets" | "default">, pet: str
 }
 
 /**
+ * Where a bot's home may be (`home`): the default (named as it resolves now, when it does), each two-way channel it is
+ * in (by chat: two of one chat are one home), and the web chat. A home set that is none of these any more (its channel
+ * gone, the bot taken out of it) is `dangling`: shown, not offered.
+ */
+export function homeChoices(house: Pick<WorkspaceView, "channels">, pet: Pick<BotView, "name" | "home" | "homePlace">, kinds: readonly Pick<ChannelKindView, "kind" | "oneWay" | "builtin">[]): { options: SelectOption[]; value: string; dangling?: string } {
+  const twoWay = (channel: ChannelView) => { const kind = kinds.find((each) => each.kind === channel.kind); return !kind?.oneWay && !kind?.builtin; };
+  const chats = house.channels.filter((channel) => channel.pets.includes(pet.name) && twoWay(channel)).filter((channel, at, all) => all.findIndex((each) => each.chat === channel.chat) === at);
+  const resolved = pet.homePlace?.default ? pet.homePlace.name : undefined;
+  const options: SelectOption[] = [
+    { value: "", label: resolved ? `Default: ${resolved}` : "Default" },
+    ...chats.map((channel) => ({ value: channel.chat, label: channelLabel(channel) })),
+    { value: "web", label: "Web chat" },
+  ];
+  const value = pet.home ?? "";
+  if (value === "" || options.some((option) => option.value === value)) return { options, value };
+  return { options: [...options, { value, label: `${value} (not available)`, disabled: true }], value, dangling: value };
+}
+
+/** A home chosen (`homeChoices`): `PATCH … { home }`, null for the default. */
+export const saveHome = (house: string, pet: string, value: string) => api.updateBot(house, pet, { home: value === "" ? null : value });
+
+/**
+ * Where Household's notices for the bot go when they belong to no conversation (its home), through `PATCH home`; one
+ * set that cannot be any more is a warning.
+ */
+export function HomeSelect({ house, pet, kinds, refresh, notify }: { house: WorkspaceView; pet: BotView; kinds: readonly ChannelKindView[]; refresh: () => Promise<void>; notify: (text: string, warning?: boolean) => void }) {
+  const [busy, setBusy] = useState(false);
+  const { options, value, dangling } = homeChoices(house, pet, kinds);
+  const choose = async (next: string) => {
+    setBusy(true);
+    try {
+      const warning = await written(saveHome(house.name, pet.name, next));
+      notify(warning ?? `${pet.title}'s notices go to ${options.find((option) => option.value === next)?.label ?? next}`, warning !== undefined);
+    } catch (e) {
+      notify((e as Error).message, true);
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  };
+  return (
+    <Section title="Household's notices" hint="Notices and approvals that belong to no conversation go here: bot-to-bot messages, restarts, scheduled tasks. Ones from a conversation stay in it.">
+      <fieldset className="home-select" disabled={busy}>
+        <SelectField label="Household's notices go to" value={value} onChange={(next) => void choose(next)} options={options} />
+      </fieldset>
+      {dangling && (
+        <p className="hint danger" role="status">
+          Its home is set to chat {dangling}, which is not a two-way channel {pet.title} is in any more: notices go {pet.homePlace ? `to ${pet.homePlace.name}` : "where they would with none set"} until you choose another.
+        </p>
+      )}
+    </Section>
+  );
+}
+
+/**
  * A bot's channels: every channel of its workspace, with whether the bot is in it (a switch) and, where it shares it,
  * whether it gets what is addressed to no bot (its default). The channel's own settings stay on the workspace's
  * Channels page.
  */
-export function BotChannels({ house, pet, platforms, refresh, notify }: { house: WorkspaceView; pet: BotView; platforms: PlatformView[]; refresh: () => Promise<void>; notify: (text: string, warning?: boolean) => void }) {
+export function BotChannels({ house, pet, platforms, kinds = [], refresh, notify }: { house: WorkspaceView; pet: BotView; platforms: PlatformView[]; kinds?: readonly ChannelKindView[]; refresh: () => Promise<void>; notify: (text: string, warning?: boolean) => void }) {
   const [busy, setBusy] = useState<string>();
   const titles = new Map(house.pets.map((each) => [each.name, each]));
   const place = async (channel: ChannelView, pets: string[], first: string | null, done: string) => {
@@ -44,6 +100,7 @@ export function BotChannels({ house, pet, platforms, refresh, notify }: { house:
     }
   };
   return (
+    <>
     <Section
       hint={
         <>
@@ -124,5 +181,7 @@ export function BotChannels({ house, pet, platforms, refresh, notify }: { house:
         })}
       </List>
     </Section>
+    <HomeSelect house={house} pet={pet} kinds={kinds} refresh={refresh} notify={notify} />
+    </>
   );
 }

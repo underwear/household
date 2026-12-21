@@ -19,8 +19,9 @@ import { BotChannels } from "./bot-channels";
 import { BotInboxes, useWorkspaceInboxes } from "./workspace-inboxes";
 import { Stat } from "./workspace-overview";
 import { useEffect, useState } from "react";
-import { api, type HarnessView, type WorkspaceView, type KeyView, type BotView, type PlatformView } from "../api";
-import { workspacePath, navigate, botPath, type BotTab } from "../router";
+import { api, type HarnessView, type WorkspaceView, type KeyView, type BotView, type PlatformView, type ChannelKindView } from "../api";
+import { workspacePath, navigate, botPath, chatPath, type BotTab } from "../router";
+import { Link } from "./link";
 import { useDialog } from "./dialog";
 import { Cell, Cluster, List, ListRow, Page, Panel, Section, Stack, Tabs } from "./layout";
 import { petState, workersOf } from "./bot-state";
@@ -46,6 +47,8 @@ export interface BotDetailPageProps {
   capacity: Capacity;
   /** The platforms (their icons, by the channels). */
   platforms?: PlatformView[];
+  /** The kinds of channel (which can be a bot's home). */
+  kinds?: ChannelKindView[];
   refresh: () => Promise<void>;
   notify: (text: string, warning?: boolean) => void;
 }
@@ -55,7 +58,7 @@ export interface BotDetailPageProps {
  * glance: its channels, scheduled tasks and resources; its state, what it runs, disabling and removing it), Harness
  * (what runs it), Channels, Tasks, …, and Resources (what its VM uses and is given).
  */
-export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capacity, platforms = [], refresh, notify }: BotDetailPageProps) {
+export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capacity, platforms = [], kinds = [], refresh, notify }: BotDetailPageProps) {
   // A sideworker's page: what it is and does, read-only; what runs it, its channels and its tasks are its parent's.
   const worker = pet.sideworker;
   const parent = worker && house.pets.find((each) => each.name === worker.parent);
@@ -126,6 +129,7 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
       }
       actions={
         <>
+          <Link href={chatPath(house.name, pet.name)} className="btn">Chat</Link>
           {terminal && <button type="button" className="btn" disabled={!enabled || toggling} onClick={() => setConsoleBot(identity)}>Console</button>}
           <button type="button" className="btn" onClick={() => setLogsOpen(true)}>Logs</button>
           {!worker && <button type="button" className="btn" disabled={!enabled || toggling} onClick={() => setRestarting(true)}>
@@ -259,7 +263,7 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
       )}
       {tab === "instructions" && <BotInstructions key={`${house.name}/${pet.name}`} house={house.name} pet={pet} />}
       {tab === "lifecycle" && <BotLifecycleTab key={`${house.name}/${pet.name}`} house={house.name} pet={pet} refresh={refresh} notify={notify} />}
-      {tab === "channels" && <BotChannels house={house} pet={pet} platforms={platforms} refresh={refresh} notify={notify} />}
+      {tab === "channels" && <BotChannels house={house} pet={pet} platforms={platforms} kinds={kinds} refresh={refresh} notify={notify} />}
       {tab === "inboxes" && (inboxesOn
         ? <BotInboxes house={house} pet={pet} inboxes={inboxes} notify={notify} />
         : <FeatureOff house={house.name} text="Inboxes are off in this workspace: this bot gets no events from them." />)}

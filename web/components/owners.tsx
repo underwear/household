@@ -67,6 +67,7 @@ export function OwnersSection({ house, ask, save, platforms, noteMax }: SectionP
 /**
  * An owner's form: the platform (a select, even with one) and the id it knows them by, as the platform describes it,
  * then a note for the owner only (never told to a bot). Editing changes only the note: another id is another owner.
+ * A platform with a built-in owner (`implicitOwner`: the web chat's) is never offered.
  */
 export function OwnerDialog({
   platforms,
@@ -81,7 +82,9 @@ export function OwnerDialog({
   onClose: () => void;
   save: (owner: { platform: string; id: string; note: string }) => Promise<void>;
 }) {
-  const [platform, setPlatform] = useState(owner?.platform ?? platforms[0]?.platform ?? "");
+  // A platform whose one owner is built in (the web chat's signed-in admin) takes no owner from a form.
+  const offered = platforms.filter((each) => !each.implicitOwner);
+  const [platform, setPlatform] = useState(owner?.platform ?? offered[0]?.platform ?? "");
   const [id, setId] = useState(owner?.id ?? "");
   const [note, setNote] = useState(owner?.note ?? "");
   const spec = platforms.find((candidate) => candidate.platform === platform);
@@ -96,7 +99,7 @@ export function OwnerDialog({
           <>
             {!owner && (
               <>
-                <SelectField label="Platform" value={platform} onChange={setPlatform} options={platforms.map((each) => ({ value: each.platform, label: each.label }))} />
+                <SelectField label="Platform" value={platform} onChange={setPlatform} options={offered.map((each) => ({ value: each.platform, label: each.label }))} />
                 <TextField label={spec?.ownerId.label ?? "Owner id"} hint={spec?.ownerId.hint} mono value={id} onChange={setId} placeholder={spec?.ownerId.placeholder} />
               </>
             )}
