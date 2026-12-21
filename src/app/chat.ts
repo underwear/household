@@ -4,12 +4,12 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice } from "../core/channel";
+import { DownloadRefused, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type StatusView } from "../core/channel";
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
 import { headAndTail } from "../core/excerpt";
-import type { Header, HeaderEvent } from "../core/header";
+import type { Header, HeaderEvent, Trust } from "../core/header";
 import { petDisplay, petPlace, petTitle, type House, type Pet } from "../core/household";
 import { expectId } from "../core/ids";
 import { batchable, type ChannelFacts, type ChatRecord, type ChatSender, type HouseholdKind, type Message, type NewChatMessage, type NoticeKind, type PostLook } from "../core/message";
@@ -147,7 +147,12 @@ function addressedTo(pet: string, message: InboundMessage, quoted: ChatRecord | 
 interface Card {
   house: string;
   onPress: (index: number, label: string) => Promise<string | void>;
+  /** What it shows now, as Household last asked (its buttons, the note under them, its text): what a press is checked against. */
+  view: () => LiveCard;
 }
+
+/** A followed card of Household's as it shows now (`Chat.liveCard`), raw: its buttons, the note asking them, its text. */
+export interface LiveCard { rows: Choices; note?: string; text: string }
 
 /**
  * A card of Household's its owner answers in steps, on one post, as a small state machine: `text` stays, each
@@ -554,6 +559,40 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return host.press(place, ref, index, label);
   }
 
+  /** What `pet`'s own place in the web chat shows live now: its turn's status post, and whether it types; none for no place there. */
+  hostLive(house: string, pet: string): { status?: { ref: PostRef; view: StatusView }; typing: boolean } | undefined {
+    const spot = this.webSpot(house, pet);
+    return spot?.channel?.host?.live(spot.place);
+  }
+
+  /** A card of Household's this run follows (one a press still moves), as it shows now; undefined for any other post. */
+  liveCard(house: string, ref: PostRef): LiveCard | undefined {
+    const card = this.cards.get(ref);
+    return card?.house === house ? card.view() : undefined;
+  }
+
+  /** The house's built-in channel (the web chat): its key and Household's id of it; none for a house Chat does not follow. */
+  builtinChannel(house: string): { key: string; id: string; name: string } | undefined {
+    const config = this.channels.house(house)?.channels.find((candidate) => this.channels.isBuiltin(house, channelKey(candidate)));
+    return config && { key: channelKey(config), id: this.records.channelId(house, channelKey(config)), name: channelName(knownChannelKinds(), config) };
+  }
+
+  /** Whether `pet`'s home (`home`) is its place in the web chat now. */
+  homeIsBuiltin(house: string, pet: string): boolean {
+    const key = this.home(house, pet).spot?.key;
+    return key !== undefined && this.channels.isBuiltin(house, key);
+  }
+
+  /** The agents the house's web chat has a place for now (every bot, and every helper of one but a probe). */
+  chatAgents(house: string): Pet[] {
+    return this.channels.house(house)?.pets.filter((pet) => this.webSpot(house, pet.name) !== undefined) ?? [];
+  }
+
+  /** How far a sender of the house is trusted, by the channel (Household's id) it wrote through. */
+  trustOf(house: string, ref: SenderRef, channel: string): Trust {
+    return this.channels.trust(house, ref, this.records.channelKeyOf(house, channel) ?? "");
+  }
+
   /**
    * Whether post `ref` is in `pet`'s own place of built-in `channel`, and `pet`'s: a record there of its conversation
    * (its reply, Household's card for it), or the place's live status post now.
@@ -723,6 +762,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       }
       this.follow(posted, {
         house,
+        view: () => ({ rows: shown.choices, ...(shown.note !== undefined ? { note: shown.note } : {}), text: shown.text ?? posting }),
         onPress: async (index, label) => {
           // A press on buttons the card has since replaced (a second one before they changed) moves nothing.
           if (settled || pressing || shown.choices.flat()[index] !== label) return;
@@ -1807,6 +1847,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /** Cards for the pet's dialogs (`household`), each through the channel it went to. */
   private board(house: string, pet: string, at: Admission): Board {
     const posted = new Map<PostRef, Channel>();
+    /** What each of its cards shows now (`LiveCard`), raw. */
+    const shown = new Map<PostRef, LiveCard>();
     /**
      * Where the dialog is asked: decided with its first card, and kept for every later one (its answers are taken only
      * there). Gone by a later card (its channel removed or replaced, the bot taken out of it): the dialog closes, never
@@ -1836,10 +1878,13 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         posted.set(card, spot.channel);
         const asking = this.asking.get(spot.channel) ?? this.asking.set(spot.channel, new Set()).get(spot.channel)!;
         keep(asking, board, () => asking.add(board)); // the newest MAX_CARDS: older dialogs are long over
-        this.follow(card, { house, onPress });
+        shown.set(card, { rows: choices ?? [], text });
+        this.follow(card, { house, onPress, view: () => shown.get(card) ?? { rows: [], text } });
         return card;
       },
       setChoices: async (ref, choices) => {
+        const was = shown.get(ref);
+        if (was) shown.set(ref, { ...was, rows: choices });
         await posted
           .get(ref)
           ?.setChoices(ref, choices)
