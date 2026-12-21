@@ -3,7 +3,7 @@ import { checkFields } from "../../src/app/channel-fields";
 import { withBuiltinChannels } from "../../src/app/channels";
 import { hostProblems, implicitOwners, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems } from "../../src/app/kinds";
 import { isTelegramId } from "../../src/channel-adapters/telegram";
-import { audienceOf, platformOf, type ChannelConfig } from "../../src/core/channels";
+import { audienceOf, BUILTIN_OWNER_PLATFORMS, ownerPlatformNames, platformOf, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 
 const dm: ChannelConfig = { kind: "telegram-private", token: "b", chat: "100200300", pets: [] };
@@ -50,6 +50,9 @@ test("pets given more than the host has: a line per pet and resource, the defaul
 
 test("the web chat's owner is built in: every workspace has it, and a config that lists one is refused", () => {
   expect(implicitOwners()).toEqual([{ platform: "web", id: "admin" }]);
+  // The config's own list of them (what an owner is told it may name) is the registry's.
+  expect(BUILTIN_OWNER_PLATFORMS).toEqual(implicitOwners().map(({ platform }) => platform));
+  expect(ownerPlatformNames()).toBe("telegram, slack, http");
   const builtIn = "Web chat's owner is built in: whoever signs in to Household is it, and no config lists one";
   expect(ownerProblem(knownPlatforms(), { platform: "web", id: "admin" })).toBe(builtIn);
   expect(ownerProblems(knownPlatforms(), [house([{ platform: "web", id: "admin" }])])).toEqual([`houses.work.people.owners.web: ${builtIn}`]);

@@ -5,7 +5,7 @@ import { houseFeaturesSchema, previewSettingsSchema } from "../core/house-featur
 import { workspaceResourcesSchema, workspaceBudget, petCpuSchema, petMemorySchema } from "../core/resources";
 import { validTimezone } from "../core/timezone";
 import { z } from "zod";
-import { botProblems, channelProblems, PLATFORMS, type Platform } from "../core/channels";
+import { botProblems, channelProblems, ownerPlatformNames, PLATFORMS, type Platform } from "../core/channels";
 import { emojiOf } from "../core/emoji";
 import { environmentSetupProblem } from "../core/environment";
 import { lifecycleSchema } from "../core/lifecycle";
@@ -158,7 +158,7 @@ const owners = z.unknown().transform((value, ctx): Owner[] => {
   const found: Owner[] = [];
   for (const [platform, ids] of Object.entries(value)) {
     if (!(PLATFORMS as readonly string[]).includes(platform)) {
-      ctx.addIssue({ code: "custom", path: [platform], message: `unknown platform '${platform}' (known: ${PLATFORMS.join(", ")})` });
+      ctx.addIssue({ code: "custom", path: [platform], message: `unknown platform '${platform}' (known: ${ownerPlatformNames()})` });
       continue;
     }
     const items = ownerItems(ids);
