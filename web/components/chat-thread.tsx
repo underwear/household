@@ -7,23 +7,28 @@ import type { ChatAgent } from "./chat-list";
 import { ChatMessage, LocalMessage } from "./chat-message";
 import { ChatSession, isSecretCommand, isSecretDraft, type ChatSessionState, type LocalBubble } from "./chat-session";
 import { Link } from "./link";
+import { secretCommandShape } from "../../src/core/secret-command";
 
 /**
  * The composer as it stands: its text, whether it is in secret mode, and whether 👁 shows the text. Nothing of it is
  * stored anywhere: no draft outlives the field.
  *
- * The rule for secret mode, by the daemon's own reading of the text (`secretCommandShape`):
- * - it starts once the first word is complete (a space after it) and the text is the `/secret` command or looks like
- *   it (`/secretqa …`): what the daemon would hold back. A path that starts like it (`/secrets/config.ts should
- *   change`) is ordinary words: never masked, never refused;
+ * The rule for secret mode, by the daemon's own reading of the text (`secretCommandShape`), chosen to be safe first:
+ * - it starts the moment the text is the `/secret` command or looks like it (`command` or `malformed`: `/secret`,
+ *   `/Secret:value`), with no wait for a space: a value written right after the prefix is masked from its first
+ *   character. Only `path` and `none` leave the field as it is;
  * - it is sticky: from then on the field stays masked until it is emptied or sent, whatever is typed or deleted
- *   meanwhile, even an edit that turns it into a path. Only a well-formed `/secret` is sent from it (`composerSubmit`).
+ *   meanwhile (deleting the prefix, an edit into a path). Only a well-formed `/secret` is sent from it; anything else,
+ *   and any `malformed` text even outside the mode, is refused (`composerSubmit`), never sent as words.
+ * - The price: a path that starts with `/secret` (`/secrets/config.ts should change`) typed letter by letter passes
+ *   `/secret` on the way and stays masked, and sending it is refused. Pasted whole it is a path from the start and goes
+ *   as words; the way out of the mode is to empty the field (then paste it, or start the message with other words).
  */
 export interface ComposerState { text: string; secret: boolean; revealed: boolean }
 export const EMPTY_COMPOSER: ComposerState = { text: "", secret: false, revealed: false };
 
-/** Whether `text` starts secret mode: its first word written out, and the daemon would hold it back as a secret. */
-export const startsSecret = (text: string) => /^\s*\S+\s/.test(text) && isSecretDraft(text);
+/** Whether `text` starts secret mode: the daemon would hold it back as a secret (the command, or what looks like it). */
+export const startsSecret = (text: string) => isSecretDraft(text);
 
 /** The composer after the field changed to `text`. */
 export function composerChange(state: ComposerState, text: string): ComposerState {
@@ -43,7 +48,7 @@ export const MALFORMED_SECRET = "This looks like a secret but isn't a /secret co
  */
 export function composerSubmit(state: ComposerState): { send?: string; refuse?: string } {
   if (!state.text.trim()) return {};
-  if (state.secret && !isSecretCommand(state.text)) return { refuse: MALFORMED_SECRET };
+  if ((state.secret || isSecretDraft(state.text)) && !isSecretCommand(state.text)) return { refuse: MALFORMED_SECRET };
   return { send: state.text };
 }
 
@@ -115,7 +120,7 @@ export function Composer({ title, scout, disabled, onSend, onInput }: {
           </button>
         )}
       </div>
-      {refused && <p className="hint danger" role="alert">{refused}</p>}
+      {refused && <p className="hint danger" role="alert">{refused}{secretCommandShape(state.text) === "path" ? ". A path that starts with /secret: empty the field and paste it whole, or start with other words." : ""}</p>}
       <div className="chat-compose-actions">
         <p className="hint">
           Your words go to {title} as yours. <code>/stop</code> stops it.{" "}

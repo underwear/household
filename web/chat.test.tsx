@@ -597,21 +597,35 @@ test("a Household card too long to show draws its one line in Household's frame,
   expect(JSON.stringify(session.state)).not.toContain("hunter2");
 });
 
-test("a path that starts like /secret is ordinary words, typed or pasted; a real secret draft stays masked even edited into a path", () => {
-  // Typed letter by letter, and pasted whole: never masked, never refused.
-  const path = "/secrets/config.ts should change";
+test("secret mode starts at the prefix: /Secret:x is masked at once and stays so with its prefix deleted; a pasted path is words", () => {
+  // A one-word malformed /secret: masked from its first character, spellcheck off; the prefix deleted: still masked; refused.
+  const oneWord = typed("/Secret:synthetic-value");
+  expect(oneWord.secret).toBe(true);
+  expect(composerField(oneWord.secret, oneWord.revealed)).toMatchObject({ className: "control chat-input masked", spellCheck: false, autoComplete: "off" });
+  const stripped = composerChange(oneWord, "synthetic-value");
+  expect(stripped.secret).toBe(true);
+  expect(composerField(stripped.secret, stripped.revealed).className).toContain("masked");
+  expect(composerSubmit(oneWord)).toEqual({ refuse: MALFORMED_SECRET });
+  expect(composerSubmit(stripped)).toEqual({ refuse: MALFORMED_SECRET });
+  // Letter by letter: masked from "/secret" on.
   let state = EMPTY_COMPOSER;
-  for (let at = 1; at <= path.length; at++) {
-    state = composerChange(state, path.slice(0, at));
-    expect([path.slice(0, at), state.secret]).toEqual([path.slice(0, at), false]);
-  }
-  expect(composerSubmit(state)).toEqual({ send: path });
+  for (const text of ["/", "/s", "/se", "/sec", "/secr", "/secre"]) { state = composerChange(state, text); expect([text, state.secret]).toEqual([text, false]); }
+  state = composerChange(state, "/secret");
+  expect(state.secret).toBe(true);
+  // Malformed text is refused even outside the mode.
+  expect(composerSubmit({ text: "/secretqa hunter2hunter2", secret: false, revealed: false })).toEqual({ refuse: MALFORMED_SECRET });
+  // A path: pasted whole it is words, never masked or refused; typed letter by letter it passes "/secret" and stays
+  // masked (the safe side), and sending it is refused: empty the field and paste it.
+  const path = "/secrets/config.ts should change";
+  expect(typed(path).secret).toBe(false);
   expect(composerSubmit(typed(path))).toEqual({ send: path });
   expect(isSecretDraft(path)).toBe(false); // sent, it shows as words, not as "Withheld"
-  // A secret draft: masked once its first word is written out; edited into a path, still masked and refused.
-  expect(startsSecret("/secret")).toBe(false);
-  expect(startsSecret("/secret ")).toBe(true);
-  expect(startsSecret("/secretqa v")).toBe(true);
+  let letters = EMPTY_COMPOSER;
+  for (let at = 1; at <= path.length; at++) letters = composerChange(letters, path.slice(0, at));
+  expect(letters.secret).toBe(true);
+  expect(composerSubmit(letters)).toEqual({ refuse: MALFORMED_SECRET });
+  expect(composerSubmit(composerChange(composerChange(letters, ""), path))).toEqual({ send: path }); // the way out
+  // A real secret draft edited into a path: still masked and refused.
   const edited = typed("/secret X hunter2hunter2 a.com", "/secrets/X hunter2hunter2 a.com");
   expect(edited.secret).toBe(true);
   expect(composerSubmit(edited)).toEqual({ refuse: MALFORMED_SECRET });
@@ -620,6 +634,7 @@ test("a path that starts like /secret is ordinary words, typed or pasted; a real
   expect(withSecretPrefix("  hunter2hunter2")).toBe("/secret hunter2hunter2");
   expect(withSecretPrefix("/secret X v a.com")).toBe("/secret X v a.com");
   expect(typed(withSecretPrefix("hunter2hunter2")).secret).toBe(true);
+  expect(startsSecret("/secret")).toBe(true);
 });
 
 test("a new conversation says where a secret goes, by who it is with: a bot never sees it, a scout run's VM gets it", () => {
