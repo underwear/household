@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-import { normalizeCliArgs, normalizeCommand, operand } from "./terminology";
+import { cliArgs, normalizeCommand, operands } from "./terminology";
+import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
@@ -307,98 +308,16 @@ async function status(paths: Paths): Promise<void> {
   for (const line of keptLines(report)) console.log(line);
 }
 
-const OPTIONS = {
-  help: { type: "boolean", short: "h" },
-  version: { type: "boolean" },
-  title: { type: "string" },
-  emoji: { type: "string" },
-  aliases: { type: "string" },
-  agent: { type: "string" },
-  model: { type: "string" },
-  "reasoning-effort": { type: "string" },
-  mode: { type: "string" },
-  setting: { type: "string", multiple: true },
-  "allow-overage": { type: "string" },
-  kind: { type: "string" },
-  token: { type: "string" },
-  "app-token": { type: "string" },
-  "forward-general": { type: "string" },
-  key: { type: "string" },
-  provider: { type: "string" },
-  value: { type: "string" },
-  note: { type: "string" },
-  chat: { type: "string" },
-  pets: { type: "string" },
-  default: { type: "string" },
-  name: { type: "string" },
-  force: { type: "boolean" },
-  local: { type: "boolean" },
-  link: { type: "boolean" },
-  code: { type: "string" },
-  "no-open": { type: "boolean" },
-  cpus: { type: "string" },
-  memory: { type: "string" },
-  now: { type: "boolean" },
-  at: { type: "string" },
-  cron: { type: "string" },
-  text: { type: "string" },
-  grep: { type: "string" },
-  deleted: { type: "boolean" },
-  source: { type: "string" },
-  lines: { type: "string", short: "n" },
-  follow: { type: "boolean", short: "f" },
-  house: { type: "string" },
-  pet: { type: "string" },
-  problems: { type: "boolean" },
-  host: { type: "string" },
-  header: { type: "string" },
-  env: { type: "string" },
-  houses: { type: "string" },
-  json: { type: "boolean" },
-  description: { type: "string" },
-  install: { type: "string" },
-  network: { type: "string" },
-  "install-hosts": { type: "string" },
-  capabilities: { type: "string" },
-  routine: { type: "string" },
-  "keep-keys": { type: "boolean" },
-  "keep-value": { type: "boolean" },
-  reviewed: { type: "string" },
-  "drop-keys": { type: "boolean" },
-  instructions: { type: "string" },
-  repo: { type: "string" },
-  branch: { type: "string" },
-  max: { type: "string" },
-  task: { type: "string" },
-  place: { type: "string" },
-  placement: { type: "string" },
-  wait: { type: "boolean" },
-  via: { type: "string" },
-  path: { type: "string" },
-  access: { type: "string" },
-  yes: { type: "boolean", short: "y" },
-  "keep-files": { type: "boolean" },
-  "delete-files": { type: "boolean" },
-  port: { type: "string" },
-  listen: { type: "string" },
-  "wait-seconds": { type: "string" },
-  reply: { type: "string" },
-  guest: { type: "boolean" },
-  owner: { type: "boolean" },
-  home: { type: "string" },
-  state: { type: "string" },
-  incarnation: { type: "string" },
-} as const;
-
 async function main(argv: string[]): Promise<void> {
-  let parsed;
+  let parsed, cli!: ReturnType<typeof cliArgs>;
   try {
-    parsed = parseArgs({ args: normalizeCliArgs(argv), allowPositionals: true, options: OPTIONS, tokens: true });
+    cli = cliArgs(argv, OPTIONS);
+    parsed = parseArgs({ args: cli.args, allowPositionals: true, options: OPTIONS, tokens: true });
   } catch (error) {
     throw optionError(error, OPTIONS);
   }
   const { values, tokens } = parsed;
-  const positionals = parsed.positionals.map(operand);
+  const positionals = operands(cli, tokens);
   // `house`, `house help [<command>]`, `house <command> help` and `house [<command>] --help`: the usage asked for, on
   // stdout; the usage of a command that is none is the unknown command's answer. `help` asks only right after `house`,
   // or as the one word after a command, with nothing else given; past `--`, and among a command's operands, it is a
@@ -622,7 +541,8 @@ function unknownCommand(command: string): void {
 function helpFor(argv: string[]): string {
   let command: string | undefined;
   try {
-    command = parseArgs({ args: normalizeCliArgs(argv), allowPositionals: true, strict: false, options: OPTIONS }).positionals.map(operand)[0];
+    const cli = cliArgs(argv, OPTIONS);
+    command = operands(cli, parseArgs({ args: cli.args, allowPositionals: true, strict: false, options: OPTIONS, tokens: true }).tokens)[0];
   } catch {
     command = undefined;
   }
