@@ -41,6 +41,8 @@ export type DeliveryUpdate =
   | { kind: "turn-lost"; house: string; pet: string; why: "failed" | "session"; turn?: string };
 
 /** Events never dropped over a pet's event rate: what turns and dialogs hang on. */
+/** The least time between two looks at a bot's screen for its hints. */
+const HINT_LOOK_MS = 2_000;
 const VITAL: AgentEvent["kind"][] = ["prompt-accepted", "turn-finished", "turn-failed", "session-started", "dialog-opened", "dialog-hint"];
 
 /** A message with files not fetched yet: the pet gets it once they are (or once they failed). */
@@ -343,6 +345,7 @@ export class Delivery {
     box.sessionEpoch++;
     for (const asking of box.asking) asking.controller.abort();
     box.dialogState.clear();
+    box.dialogHint = undefined; // a look still running belongs to the old session: its answer is dropped
     // The new process waits for input, even when it resumes the old session: a `session-started` that continues
     // keeps the activity it finds (a compaction mid-turn), so a turn cut off here would hold back scheduled prompts
     // for good.
@@ -553,7 +556,8 @@ export class Delivery {
     box.lastEventAt = this.clock.now();
     this.watchCron(house, pet, box);
     if (event.kind === "dialog-hint") {
-      void this.checkHint(house, pet, box, event);
+      box.dialogHint = event;
+      this.lookForHint(house, pet, box);
       return undefined;
     }
     if (event.kind === "tool-finished") box.dialogState.finished(event);
@@ -577,7 +581,7 @@ export class Delivery {
         return;
       }
       // All closed: a hint kept meanwhile may be about one drawn after them.
-      if (box.dialogHint) void this.checkHint(house, pet, box, box.dialogHint);
+      this.lookForHint(house, pet, box);
     }
     if (event.kind === "session-started" && !event.continues) { box.dialogState.clear(); box.dialogHint = undefined; box.sessionEpoch++; }
     if (event.kind === "session-started") { box.memoryRevision = undefined; box.memoryEpoch++; }
@@ -638,17 +642,32 @@ export class Delivery {
    * A late hint that something waits on screen is a dialog only if the screen shows one now. While other dialogs
    * are open it may be about one of them or one after them: it is kept and looked at again once they all close.
    * With the input box back (answered meanwhile, or nothing there), it goes quietly: no notice, nothing held.
+   * A bot sends hints at will, past the event rate: one look at a time, at most one every HINT_LOOK_MS, and hints
+   * that come meanwhile make one more look after it.
    */
-  private async checkHint(house: string, pet: string, box: Mailbox, hint: Extract<AgentEvent, { kind: "dialog-hint" }>): Promise<void> {
-    if (box.dialogState.open.length) { box.dialogHint = hint; return; }
-    if (box.dialogHint === hint) box.dialogHint = undefined;
-    const seen = box.dialogs;
+  private lookForHint(house: string, pet: string, box: Mailbox): void {
+    if (!box.dialogHint || box.hintLooking || box.dialogState.open.length) return;
+    box.hintLooking = true;
+    const wait = box.hintLookedAt + HINT_LOOK_MS - this.clock.now();
+    if (wait <= 0) return void this.lookAtHint(house, pet, box);
+    box.cancelHintLook = this.clock.after(wait, () => void this.lookAtHint(house, pet, box));
+  }
+
+  private async lookAtHint(house: string, pet: string, box: Mailbox): Promise<void> {
+    box.cancelHintLook = undefined;
+    const hint = box.dialogHint;
+    if (this.boxes.get(key(house, pet)) !== box || !hint || box.dialogState.open.length) { box.hintLooking = false; return; }
+    box.dialogHint = undefined;
+    box.hintLookedAt = this.clock.now();
+    const epoch = box.sessionEpoch, seen = box.dialogs;
     const visible = await box.agent.dialogVisible(this.execIn(house, pet)).catch(() => undefined);
-    if (this.boxes.get(key(house, pet)) !== box) return;
+    box.hintLooking = false;
+    // A restart meanwhile: what was on the old session's screen is nothing now.
+    if (this.boxes.get(key(house, pet)) !== box || box.sessionEpoch !== epoch) return this.lookForHint(house, pet, box);
     // Dialogs opened or closed while the screen was looked at: the hint waits for them to close, or is looked at anew.
-    if (box.dialogs !== seen || box.dialogState.open.length) return this.checkHint(house, pet, box, hint);
-    if (visible !== true) return;
-    this.record(house, pet, box, { kind: "dialog-opened", dialog: "unknown", summary: hint.summary });
+    if (box.dialogs !== seen || box.dialogState.open.length) box.dialogHint ??= hint;
+    else if (visible === true) this.record(house, pet, box, { kind: "dialog-opened", dialog: "unknown", summary: hint.summary });
+    this.lookForHint(house, pet, box);
   }
 
   /**

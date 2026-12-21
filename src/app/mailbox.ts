@@ -66,8 +66,16 @@ export class Mailbox {
   screenDialog?: OpenDialog;
   /** A dialog only seen on screen, read off it and put to the person (one at a time). */
   screenAsked?: OpenDialog;
-  /** A hint that something waits on screen, which came while other dialogs were open: looked at once they close. */
+  /**
+   * The latest hint that something waits on screen, not yet looked at: while other dialogs are open, until they
+   * close; while a look runs or the last one was too recent, until the next one. Many hints make one look.
+   */
   dialogHint?: Extract<AgentEvent, { kind: "dialog-hint" }>;
+  /** A look at the screen for a hint is running or scheduled (one at a time). */
+  hintLooking = false;
+  /** When the last look for a hint started (the clock's time). */
+  hintLookedAt = -Infinity;
+  cancelHintLook?: () => void;
   private readonly events: TokenBucket;
   private dropped = 0;
   private report?: ReturnType<typeof setTimeout>;
@@ -133,6 +141,8 @@ export class Mailbox {
     this.retry.cancel();
     this.watch.cancel();
     this.cancelBatch?.();
+    this.cancelHintLook?.();
+    this.dialogHint = undefined;
     clearTimeout(this.report);
   }
 }

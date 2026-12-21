@@ -2058,6 +2058,42 @@ test("a hint that comes while a permission waits is kept, and the screen is look
   } finally { s.delivery.stop(); }
 });
 
+test("a burst of hints makes one look at the screen, and one more after it at most every 2 s", async () => {
+  let looks = 0;
+  const gate = Promise.withResolvers<void>();
+  const s = setup({ visible: async () => { looks++; await gate.promise; return false; } });
+  try {
+    for (let i = 0; i < 50; i++) await s.post({ kind: "dialog-hint", summary: `hint ${i}` });
+    await waitFor(() => looks === 1);
+    gate.resolve();
+    await Bun.sleep(20);
+    expect(looks).toBe(1); // the hints that came meanwhile wait for the rate
+    s.clock.tick(2_000);
+    await waitFor(() => looks === 2);
+    s.clock.tick(10_000);
+    await Bun.sleep(20);
+    expect(looks).toBe(2);
+    expect(s.updates.filter(update => update.kind === "dialog")).toEqual([]);
+  } finally { s.delivery.stop(); }
+});
+
+test("a look at the screen for a hint that returns after a restart opens no dialog and tells nobody", async () => {
+  let looks = 0;
+  const seen = Promise.withResolvers<boolean>();
+  const s = setup({ visible: async () => { looks++; return seen.promise; }, screenDialog: { read: async () => ({ question: "Billing?", options: [{ key: "a", label: "A" }, { key: "b", label: "B" }] }), choose: async () => true } });
+  try {
+    await s.post({ kind: "dialog-hint", summary: "Auto mode has a classifier billing notice to acknowledge" });
+    await waitFor(() => looks === 1);
+    s.delivery.restarted("work", "sibling");
+    seen.resolve(true); // the old session's screen
+    await Bun.sleep(30);
+    expect(s.updates.filter(update => update.kind === "dialog")).toEqual([]);
+    expect(s.asked).toEqual([]);
+    expect(s.delivery.activity("work", "sibling")).not.toBe("dialog");
+    expect(looks).toBe(1);
+  } finally { s.delivery.stop(); }
+});
+
 /** An agent with a screen-only dialog Household can read (`drawn`), and the keys pressed into it. */
 function screenSetup(answer: (signal?: AbortSignal) => Promise<DialogAnswer | undefined> | DialogAnswer | undefined) {
   const state = { visible: true, pressed: [] as string[] };
