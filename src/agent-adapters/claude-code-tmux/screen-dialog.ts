@@ -38,16 +38,30 @@ function workspaceTrustOf(plain: string): { dialog: ScreenDialog; selected: stri
 
 // 2.1.341 and later, in auto mode when the server's free safety checks don't reach the session (an API key or an
 // Enterprise sign-in, a gateway in the way): a notice before the first action that needs a check, which waits.
-// Enter goes on in auto mode with Claude Code's own classifier requests, billed to the account as before; Esc
-// cancels, so that action doesn't run and the turn stops (the notice comes back before the next one). Claude Code
-// records an Enter (`autoModeClassifierBillingNoticeAcknowledgedAt`): only the owner may give it. No hook brings it
-// but a Notification (`agent_needs_input`) some seconds later. Seen live in 2.1.354 behind a gateway.
-const BILLING_OPENING = "We're changing auto mode to no longer charge for classifier requests in Claude Code.";
+// No hook brings it but a Notification (`agent_needs_input`) some seconds later. Seen live in 2.1.354 behind a gateway.
+// What each answer does, from https://code.claude.com/docs/en/auto-mode-classifier-billing:
+//   "Press Enter to continue: the paused action and the rest of the session use Claude Code's own classifier
+//   requests, billed as token usage as before [...] The notice doesn't appear again in that session. When the notice
+//   named a gateway, acknowledging it keeps it from reappearing on this machine for 24 hours."
+//   "Press Esc or Ctrl+C to cancel: the paused action doesn't run and the current turn stops, with the session still
+//   in auto mode. The notice appears again before the next checked action."
+// Claude Code records an Enter (`autoModeClassifierBillingNoticeAcknowledgedAt`). Household never presses it on its
+// own; only the owner's answer does.
+//
+// Read only when every paragraph is the one captured from 2.1.354 (test/agent-adapters/screens/classifier-billing-2.1.354.txt),
+// wrapped anywhere; only the gateway it names may differ. Any other text stays in the terminal.
+const BILLING_NOTICE = [
+  /^We're changing auto mode to no longer charge for classifier requests in Claude Code\.$/,
+  /^However, this session isn't eligible because your requests go through [\w.:[\]-]{1,255}, which isn't compatible with this update\.$/,
+  /^Auto mode works for now, and its classifier requests are billed as before\. These classifier requests will end by February 16, 2027\. After that, in sessions like this one, actions that need a check ask you first or don't run\. Auto mode will need a Claude model\. Otherwise, use another permission mode\.$/,
+  /^To fix it and access the new version of auto mode, ask your gateway to implement: https:\/\/code\.claude\.com\/docs\/en\/auto-mode-classifier-billing$/,
+  /^enter to continue · esc to cancel$/,
+];
 const BILLING_QUESTION = "This bot's Claude Code session can't reach auto mode's free safety checks. To stay in auto mode, Claude Code "
   + "would check actions with its own classifier requests, which may be billed to the account of the bot's key. The action "
   + "that needs the check waits for your answer.";
 const BILLING_OPTIONS = [
-  { key: "continue", label: "Continue", description: "Stay in auto mode; Claude Code's own classifier requests may be billed to the key's account." },
+  { key: "continue", label: "Continue", description: "Stay in auto mode for the rest of this session: Claude Code's classifier requests may be billed to the key's account, and it won't ask again in this session (on this bot, for up to a day)." },
   { key: "cancel", label: "Cancel", description: "The action that needs the check doesn't run and the bot's turn stops; the notice comes back before the next such action." },
 ];
 
@@ -55,13 +69,10 @@ function classifierBillingOf(plain: string): ScreenDialog | undefined {
   const lines = plain.trimEnd().split("\n");
   const top = lines.findLastIndex(line => RULE.test(line));
   if (top < 0) return;
-  const body = lines.slice(top + 1);
-  // Nothing on it to select: a notice, not a menu.
-  if (body.some(line => /^\s*❯/.test(line) || OPTION.test(line))) return;
   // Its paragraphs, each one's wrapped lines joined again (a narrower window wraps them elsewhere).
-  const paragraphs = body.join("\n").split(/\n\s*\n/).map(paragraph => paragraph.split("\n").map(line => line.trim()).filter(Boolean).join(" ")).filter(Boolean);
-  if (paragraphs[0] !== BILLING_OPENING || !paragraphs[1]?.startsWith("However, this session isn't eligible")) return;
-  if (paragraphs.length > 8 || !/^enter to continue · esc to cancel$/i.test(paragraphs.at(-1) ?? "")) return;
+  const paragraphs = lines.slice(top + 1).join("\n").split(/\n\s*\n/)
+    .map(paragraph => paragraph.split("\n").map(line => line.trim()).filter(Boolean).join(" ")).filter(Boolean);
+  if (paragraphs.length !== BILLING_NOTICE.length || paragraphs.some((paragraph, at) => !BILLING_NOTICE[at]!.test(paragraph))) return;
   return { question: BILLING_QUESTION, options: BILLING_OPTIONS.map(option => ({ ...option })), drawn: paragraphs.join("\n") };
 }
 

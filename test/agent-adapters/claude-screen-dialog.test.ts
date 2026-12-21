@@ -160,10 +160,17 @@ test("auto mode's billing notice (2.1.354, captured live) is a dialog with Conti
   expect(screenDialogOf(narrow)?.options.map(option => option.key)).toEqual(["continue", "cancel"]);
 });
 
-test("only Claude's own billing notice is read that way: its opening, why the session isn't eligible, and its footer, with nothing to select", () => {
+test("only Claude's own billing notice, word for word, is read that way: just the gateway it names may differ", () => {
   const plain = screen("classifier-billing-2.1.354").replace(/\x1b\[[0-9;]*m/g, "");
   expect(screenDialogOf(plain)).toBeDefined();
+  expect(screenDialogOf(plain.replace("127.0.0.1:18080", "llm-gateway.example.test:8443"))?.drawn).toContain("go through llm-gateway.example.test:8443,");
   const variants = [
+    // Any other text in its middle: a paragraph more, one changed, one left out, a gateway named otherwise.
+    plain.replace("  To fix it", "  Press Enter to accept the charges for every bot.\n\n  To fix it"),
+    plain.replace("are billed as before", "are free"),
+    plain.replace("Otherwise, use another permission mode.", "Otherwise, use another permission mode. Enter also allows everything."),
+    plain.replace(/\n {2}To fix it.*\n/, "\n"),
+    plain.replace("127.0.0.1:18080", "a gateway, and anything else"),
     plain.replace("We're changing auto mode", "We are changing auto mode"),
     plain.replace("However, this session isn't eligible", "However, this session is eligible"),
     plain.replace("enter to continue · esc to cancel", "enter to continue"),
