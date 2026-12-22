@@ -161,6 +161,30 @@ test("a bot that cannot run now: the request is answered at once that its messag
   expect([plain.status, await plain.text()]).toEqual([202, "Queued: the bot can't run right now. Your message is kept, and reaches it once it can."]);
 });
 
+test("answered without waiting for a turn (no wait, or behind a waiting request): a bot that cannot run is said at once; a slow handover is waited for a moment only", async () => {
+  const unavailable = "Queued: the bot can't run right now. Your message is kept, and reaches it once it can.";
+  const zero = setup({ waitSeconds: 0 });
+  zero.channel.start(async () => QUEUED_UNAVAILABLE);
+  const at = await zero.ask("turn on the lights");
+  expect([at.status, await at.text()]).toEqual([202, unavailable]);
+  // Behind a request that waits: the same.
+  const { channel, ask, received } = setup({ slug: "kitchen", waitSeconds: 30 });
+  let unable = false;
+  channel.start(async (message) => { received.push(message); return unable ? QUEUED_UNAVAILABLE : undefined; });
+  const first = ask();
+  await waitFor(() => received.length === 1);
+  unable = true;
+  const second = await ask({ text: "and the fans" }, { authorization: `Bearer ${TOKEN}`, accept: "application/json" });
+  expect([second.status, await second.json()]).toEqual([202, { reply: unavailable, answered: false, queued: true, unavailable: true }]);
+  void channel.stop();
+  await first;
+  // A handover that takes long: the reply text once the moment is over.
+  const slow = setup({ slug: "hall", waitSeconds: 0, admissionMs: 50 });
+  slow.channel.start(() => new Promise(() => {}));
+  const late = await slow.ask("turn on the lights");
+  expect([late.status, await late.text()]).toEqual([200, "Got it."]);
+});
+
 test("a turn already going on when the request came is not its answer: its posts are late; the next turn's are", async () => {
   const { ask, received, turn, channel } = setup();
   const before = turn(["telegram.earlier" as MessageRef]); // the bot is busy with something else in this place

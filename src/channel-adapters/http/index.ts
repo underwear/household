@@ -41,6 +41,11 @@ export interface HttpEndpointOptions {
   /** 0: the request is answered at once with `replyText`; more: up to that long for the bot's turn to end. */
   waitSeconds: number;
   log: Log;
+  /**
+   * How long a request answered without waiting for a turn (`waitSeconds` 0, or one behind a waiting request) waits
+   * for its message to be taken, to say whether its bot can run now (2 s unless given).
+   */
+  admissionMs?: number;
 }
 
 /** A request held for its bot's turn: the words it gets, and the turn they come from once it starts. */
@@ -411,10 +416,12 @@ export class HttpChannel implements Channel {
       void deliver().catch(() => {});
       return status(503, "No bot is listening on this endpoint");
     }
-    // Nothing to wait for: answered at once.
+    // Nothing to wait for: answered once its message is taken (a moment, at most `admissionMs`), with the reply text,
+    // or, its bot unable to run now, that it is queued.
     if (this.waitSeconds === 0 || this.waiter) {
-      void deliver().catch(() => {});
-      return this.respond([], json);
+      const delivering = deliver();
+      delivering.catch(() => {});
+      return (await this.admitted(delivering)) === QUEUED_UNAVAILABLE ? this.queuedUnavailable(json) : this.respond([], json);
     }
     const { promise, resolve } = Promise.withResolvers<string[]>();
     const waiter: Waiter = {
@@ -436,11 +443,24 @@ export class HttpChannel implements Channel {
       waiter.finish();
     }, waiter.finish);
     const texts = await promise;
-    if (waiter.unavailable) {
-      if (json) return Response.json({ reply: UNAVAILABLE_REPLY, answered: false, queued: true, unavailable: true }, { status: 202, headers: { "cache-control": "no-store" } });
-      return status(202, UNAVAILABLE_REPLY);
+    return waiter.unavailable ? this.queuedUnavailable(json) : this.respond(texts, json);
+  }
+
+  /** What the handler made of a message, waited for at most `admissionMs`: undefined if it failed or takes longer. */
+  private async admitted(delivering: Promise<string | void>): Promise<string | void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), this.options.admissionMs ?? 2000); });
+    try {
+      return await Promise.race([delivering.catch(() => undefined), late]);
+    } finally {
+      clearTimeout(timer);
     }
-    return this.respond(texts, json);
+  }
+
+  /** Its bot cannot run now: the message is kept and queued (never why). */
+  private queuedUnavailable(json: boolean): Response {
+    if (json) return Response.json({ reply: UNAVAILABLE_REPLY, answered: false, queued: true, unavailable: true }, { status: 202, headers: { "cache-control": "no-store" } });
+    return status(202, UNAVAILABLE_REPLY);
   }
 
   private respond(texts: string[], json: boolean): Response {
