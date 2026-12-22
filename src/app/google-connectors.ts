@@ -305,9 +305,14 @@ export class GoogleConnectors {
         if (draft) {
           // Sent: the draft goes, so it is not sent twice, but only the revision sent; a newer one (edited meanwhile)
           // stays. A draft that stays is said so, never an error (the email went).
-          const unchanged = await this.draftRevision(draft.id, draft.access).then((revision) => revision === draft!.revision, () => false);
-          const removed = unchanged && await call(new URL(`/gmail/v1/users/me/drafts/${encodeURIComponent(draft.id)}`, "https://www.googleapis.com"), { method: "DELETE" }).then(async (response) => { await response.body?.cancel(); return response.ok; }, () => false);
-          data = { ...data, draft: removed ? "deleted" : unchanged ? "kept: Household could not delete it; delete it in Gmail so it is not sent again" : "kept: it was edited after it was sent; the newer version stays in your drafts" };
+          // The email went: a cleanup cut off (its bot's access ended meanwhile) or failing keeps the draft, said so,
+          // never an "outcome unknown".
+          let cleanup: "deleted" | "kept" | "edited" | "unchecked" = "unchecked";
+          try {
+            const unchanged = (await this.draftRevision(draft.id, draft.access, signal)) === draft.revision;
+            cleanup = !unchanged ? "edited" : await call(new URL(`/gmail/v1/users/me/drafts/${encodeURIComponent(draft.id)}`, "https://www.googleapis.com"), { method: "DELETE" }).then(async (response) => { await response.body?.cancel(); return response.ok; }, () => false) ? "deleted" : "kept";
+          } catch { /* unchecked */ }
+          data = { ...data, draft: cleanup === "deleted" ? "deleted" : cleanup === "kept" ? "kept: Household could not delete it; delete it in Gmail so it is not sent again" : cleanup === "edited" ? "kept: it was edited after it was sent; the newer version stays in your drafts" : "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again" };
         }
         // A change went through even if access was revoked meanwhile: say what happened rather than hide it.
         if (!write) this.allowed(caller, id, spec.service);
@@ -383,11 +388,11 @@ export class GoogleConnectors {
         return composed.review;
       } : undefined;
       // Approved: the draft is read again, and sent only if it is still the revision the owner saw.
-      const recheck = async () => {
+      const recheck = async (signal: AbortSignal) => {
         if (!draft) return;
         const access = await this.access(this.allowed(caller, id, "gmail", true));
         draft.access = access;
-        const revision = await this.draftRevision(draft.id, access).catch(() => { throw new HouseholdError("Household could not check the draft again before sending it, so it didn't send it. Ask again shortly."); });
+        const revision = await this.draftRevision(draft.id, access, signal).catch(() => { throw new HouseholdError("Household could not check the draft again before sending it, so it didn't send it. Ask again shortly."); });
         if (revision !== draft.revision) throw new HouseholdError("The draft changed (or was removed) after you were asked to approve it, so Household didn't send it. Nothing was sent; ask again to send it as it is now.");
       };
       try {
@@ -401,9 +406,11 @@ export class GoogleConnectors {
     return execute(signal);
   }
   /** A draft's current revision (its message id, new with every edit), or undefined when it is gone. */
-  private async draftRevision(draftId: string, access: string): Promise<string | undefined> {
+  private async draftRevision(draftId: string, access: string, signal?: AbortSignal): Promise<string | undefined> {
+    // Fenced as every provider request of the call is: checked first, and aborted with it.
+    signal?.throwIfAborted();
     try {
-      const now = await googleJson(this.fetcher, `https://www.googleapis.com/gmail/v1/users/me/drafts/${encodeURIComponent(draftId)}?format=minimal`, { headers: { authorization: `Bearer ${access}` } });
+      const now = await googleJson(this.fetcher, `https://www.googleapis.com/gmail/v1/users/me/drafts/${encodeURIComponent(draftId)}?format=minimal`, { headers: { authorization: `Bearer ${access}` }, ...(signal ? { signal } : {}) });
       return typeof now.message?.id === "string" ? now.message.id : undefined;
     } catch (error) {
       if (error instanceof GoogleHttpError && error.status === 404) return undefined;
