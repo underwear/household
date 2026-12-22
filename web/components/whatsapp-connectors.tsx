@@ -51,6 +51,26 @@ export function WhatsAppSkipped({ skipped }: { skipped: { bot: string; why: stri
 }
 
 /**
+ * A pairing under way, as its last poll said: the code or QR code to use, or that it is connecting; once paired, that
+ * it is connected (with the bots left out, if any), and nothing of its progress any more.
+ */
+export function WhatsAppPairing({ state, error }: { state?: WhatsAppPollView; error: string }) {
+  const pending = state?.status === "pending" ? state : undefined;
+  if (state?.status === "connected") return state.skipped?.length ? <WhatsAppSkipped skipped={state.skipped} /> : <p className="hint" role="status">Connected. Loading recent chats…</p>;
+  return <>
+    {pending?.code ? <>
+      <p className="dialog-text">On the phone: WhatsApp → Settings → Linked devices → Link a device → <b>Link with phone number instead</b>, and type this code.</p>
+      <FormGroup title="Pairing code"><p className="microsoft-signin-code">{pending.code.length === 8 ? `${pending.code.slice(0, 4)}-${pending.code.slice(4)}` : pending.code}</p></FormGroup>
+    </> : pending?.qr ? <>
+      <p className="dialog-text">On the phone: WhatsApp → Settings → Linked devices → Link a device, and scan this code. It renews itself; keep this dialog open.</p>
+      <img className="whatsapp-qr" src={pending.qr} alt="WhatsApp pairing QR code" width={264} height={264} />
+    </> : !error && <p className="hint" role="status">Connecting to WhatsApp…{pending?.lastClose ? ` Last attempt: ${pending.lastClose}; retrying.` : ""}</p>}
+    {error ? <p className="error" role="alert">{error}</p>
+      : pending && (pending.qr || pending.code) && <p className="hint" role="status">Waiting for the phone… Expires at {new Date(pending.expiresAt).toLocaleTimeString()}.</p>}
+  </>;
+}
+
+/**
  * Pairing Household as a linked device: the owner's choices, then a QR code (or a pairing code) that the host keeps
  * fresh; the dialog asks for it every two seconds and closes once the phone approves (or, when some bots chosen were
  * not given access, once the owner has read which).
@@ -100,7 +120,6 @@ export function WhatsAppSetup({ house, existing, options, onClose, saved, back }
     setPairing(undefined); setState(undefined); setError("");
     if (id) void api.cancelWhatsApp(house, id).catch(() => {});
   };
-  const pending = state?.status === "pending" ? state : undefined;
   const skipped = state?.status === "connected" ? state.skipped ?? [] : [];
   return <Dialog onClose={onClose} spec={{
     title: existing ? `Pair ${existing.name} again` : "Connect WhatsApp",
@@ -115,20 +134,7 @@ export function WhatsAppSetup({ house, existing, options, onClose, saved, back }
       current.current = result.id; setError(""); setState(undefined); setPairing(result.id);
       return "stay";
     },
-    children: pairing ? <>
-      {pending?.code ? <>
-        <p className="dialog-text">On the phone: WhatsApp → Settings → Linked devices → Link a device → <b>Link with phone number instead</b>, and type this code.</p>
-        <FormGroup title="Pairing code"><p className="microsoft-signin-code">{pending.code.length === 8 ? `${pending.code.slice(0, 4)}-${pending.code.slice(4)}` : pending.code}</p></FormGroup>
-      </> : pending?.qr ? <>
-        <p className="dialog-text">On the phone: WhatsApp → Settings → Linked devices → Link a device, and scan this code. It renews itself; keep this dialog open.</p>
-        <img className="whatsapp-qr" src={pending.qr} alt="WhatsApp pairing QR code" width={264} height={264} />
-      </> : !error && <p className="hint" role="status">Connecting to WhatsApp…{pending?.lastClose ? ` Last attempt: ${pending.lastClose}; retrying.` : ""}</p>}
-      {error ? <p className="error" role="alert">{error}</p>
-        : pending && (pending.qr || pending.code) && <p className="hint" role="status">Waiting for the phone… Expires at {new Date(pending.expiresAt).toLocaleTimeString()}.</p>}
-      {state?.status === "connected" && (skipped.length
-        ? <WhatsAppSkipped skipped={skipped} />
-        : <p className="hint" role="status">Connected. Loading recent chats…</p>)}
-    </> : <>
+    children: pairing ? <WhatsAppPairing state={state} error={error} /> : <>
       <p className="dialog-text">{existing ? "Link this account again: it keeps its history. These choices replace its name, access and bots." : "Household joins your WhatsApp as a linked device, like WhatsApp Web, and keeps what it sees from then on (plus the recent history WhatsApp shares when linking). Add more numbers the same way."}</p>
       <Choices name={name} setName={setName} access={access} setAccess={setAccess} pets={pets} setPets={setPets} options={withBound(options, existing?.pets)} placeholder={existing?.account ?? "Personal"} />
       <ChoiceList label="Pair with" value={method} onChange={v => setMethod(v as "qr" | "code")} options={METHODS} />
