@@ -10,7 +10,7 @@ import type { RelayedPet } from "../../src/infra/agent-api";
 import type { PetIdentity } from "../../src/infra/agent-api";
 import { ConfigStore } from "../../src/infra/config-store";
 import { callControl } from "../../src/infra/control-socket";
-import { waitFor } from "../helpers";
+import { listenerCount, waitFor } from "../helpers";
 import { petPlaceKey } from "../../src/core/channels";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, householdFixture, type HouseholdFixture } from "./household-fixture";
 import { Revocations } from "../../src/app/revocations";
@@ -177,6 +177,20 @@ test("every tool call's work is fenced by its bot's admission as the call is tak
   revocations.revoke([{ house: "work", pet: "sibling" }]);
   revocations.lift([{ house: "work", pet: "sibling" }]);
   expect(seen!.aborted).toBe(true);
+});
+
+test("tool calls that are over leave nothing on their bot's admission signal", async () => {
+  const revocations = new Revocations();
+  const directory = agentDirectory([{ house: "work", pet: "sibling" }], [], [{ house: "work", pet: "sibling", placement: "bot", sha256: "digest-sibling" }]);
+  const quick = { name: "memory_get", description: "quick", inputSchema: { type: "object" as const, properties: {}, additionalProperties: false }, call: async () => "" };
+  const routes = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) },
+    (caller) => directory.profileOfCaller(caller), undefined, undefined, undefined, undefined, [quick], undefined, undefined, undefined, (caller, signal) => revocations.fence(caller, signal));
+  const held = listenerCount(revocations.admit({ house: "work", pet: "sibling" }).signal);
+  for (let i = 0; i < 200; i++) {
+    const answer = await routes({ house: "work", pet: "sibling", placement: "bot", generation: "digest-sibling" } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name: "memory_get", arguments: {} } }) }));
+    await answer.text();
+  }
+  expect(held()).toBe(0);
 });
 
 /** What the relay answers a VM's token: its HTTP status, and the tool names when it lets the request through. */

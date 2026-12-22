@@ -519,10 +519,10 @@ test("a send whose bot loses its access while its recipient is looked up sends n
   s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "auto" });
   // As the agent API takes the call: its signal fenced by the bot's admission then.
   s.hooks.resolving = () => { revocations.revoke([caller]); revocations.lift([caller]); };
-  await expect(s.service.request(caller, id, "messages.send", { to: "+34600111222", text: "hi" }, revocations.fence(caller))).rejects.toThrow();
+  await expect(s.service.request(caller, id, "messages.send", { to: "+34600111222", text: "hi" }, revocations.fence(caller).signal)).rejects.toThrow();
   expect(client.sent).toEqual([]);
   // Admitted again, a new call sends.
   s.hooks.resolving = undefined;
-  await s.service.request(caller, id, "messages.send", { to: "+34600111222", text: "hi" }, revocations.fence(caller));
+  await s.service.request(caller, id, "messages.send", { to: "+34600111222", text: "hi" }, revocations.fence(caller).signal);
   expect(client.sent).toEqual([{ chat: "34600111222@s.whatsapp.net", text: "hi" }]);
 });

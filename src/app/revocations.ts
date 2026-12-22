@@ -22,8 +22,22 @@ export interface CallerGate {
   admit(caller: { house: string; pet: string }): Admission;
   /** Whether work admitted with `admission` may go on: its agent not revoked, nor revoked, lifted or pruned since. */
   admitted(admission: Admission): boolean;
-  /** `signals` and the caller's admission signal, as one: it aborts when the admission no longer holds. */
-  fence(caller: { house: string; pet: string }, ...signals: (AbortSignal | undefined)[]): AbortSignal;
+  /**
+   * One call's work fenced by the caller's admission now (`fenced`): its signal aborts with `signal` or once the
+   * admission no longer holds. `release` it once the call is over: until then it is registered on the agent's signal.
+   */
+  fence(caller: { house: string; pet: string }, signal?: AbortSignal): Fence;
+  /** One call's work fenced by `admission` (captured before), as `fence`. */
+  fenced(admission: Admission, signal?: AbortSignal): Fence;
+}
+
+/**
+ * A call's own signal, aborted with what it was given or when its admission ends; `release` takes it off the agent's
+ * long-lived signal (never `AbortSignal.any` with that one: every call would stay referenced until a revocation).
+ */
+export interface Fence {
+  readonly signal: AbortSignal;
+  release(): void;
 }
 
 /** What admitted work carries: its agent's admission generation, and a signal aborted once that no longer holds. */
@@ -86,8 +100,26 @@ export class Revocations implements CallerGate {
     return !this.names.has(name) && this.current.get(name)?.generation === admission.generation;
   }
 
-  fence(caller: { house: string; pet: string }, ...signals: (AbortSignal | undefined)[]): AbortSignal {
-    return AbortSignal.any([this.admit(caller).signal, ...signals.filter((signal): signal is AbortSignal => signal !== undefined)]);
+  fence(caller: { house: string; pet: string }, signal?: AbortSignal): Fence {
+    return this.fenced(this.admit(caller), signal);
+  }
+
+  fenced(admission: Admission, signal?: AbortSignal): Fence {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (admission.signal.aborted || signal?.aborted) {
+      controller.abort();
+      return { signal: controller.signal, release: () => {} };
+    }
+    admission.signal.addEventListener("abort", abort, { once: true });
+    signal?.addEventListener("abort", abort, { once: true });
+    return {
+      signal: controller.signal,
+      release: () => {
+        admission.signal.removeEventListener("abort", abort);
+        signal?.removeEventListener("abort", abort);
+      },
+    };
   }
 
   /** The agents revoked now, by `house/pet`. */

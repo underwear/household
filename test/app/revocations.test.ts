@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Revocations } from "../../src/app/revocations";
+import { listenerCount } from "../helpers";
 
 const chair = { house: "work", pet: "chair" };
 
@@ -29,4 +30,20 @@ test("pruning drops what is kept for an agent no longer anyone's: its entry goes
   // One made again under the name starts on a fresh admission; the old one never matches it.
   const fresh = revocations.admit(chair);
   expect([revocations.admitted(fresh), revocations.admitted(old), fresh.generation > old.generation]).toEqual([true, false, true]);
+});
+
+test("a fence is released once its call is over: thousands of calls leave nothing on the bot's signal, and a revoke still aborts the one in flight", () => {
+  const revocations = new Revocations();
+  const held = listenerCount(revocations.admit(chair).signal);
+  for (let i = 0; i < 5_000; i++) {
+    const call = new AbortController();
+    const fence = revocations.fence(chair, call.signal);
+    fence.release();
+  }
+  expect(held()).toBe(0);
+  const inFlight = revocations.fence(chair);
+  expect([held(), inFlight.signal.aborted]).toEqual([1, false]);
+  revocations.revoke([chair]);
+  expect(inFlight.signal.aborted).toBe(true);
+  inFlight.release();
 });

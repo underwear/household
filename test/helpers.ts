@@ -115,3 +115,15 @@ export function fakeSpawnPlace(applied: () => Household) {
       : { channel: key, origin: petPlaceKey(pet, key), publicOrigin: petPlaceKey(pet, at.channel) };
   };
 }
+
+/**
+ * How many listeners `signal` has from now on, as its add and remove calls count them: what a long-lived signal still
+ * holds once the calls fenced by it are over.
+ */
+export function listenerCount(signal: AbortSignal): () => number {
+  let count = 0;
+  const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+  signal.addEventListener = ((...args: Parameters<AbortSignal["addEventListener"]>) => { count++; add(...args); }) as AbortSignal["addEventListener"];
+  signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => { count--; remove(...args); }) as AbortSignal["removeEventListener"];
+  return () => count;
+}
