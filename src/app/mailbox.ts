@@ -83,6 +83,8 @@ export class Mailbox {
 
   /** Where this session’s own home is mounted inside its VM. */
   home: string;
+  /** The incarnation of the bot it was made for (D-37); none known in tests that have none. */
+  incarnation?: string;
 
   constructor(
     public agent: AgentAdapter,
