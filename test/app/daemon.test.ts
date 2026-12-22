@@ -1134,7 +1134,8 @@ test("a send in flight as the pausing edit leaves its bot out settles once: ackn
     // By hand, while it is being typed: a wrong owner, and chair left out.
     await Bun.write(paths.configFile, houses(workspace("work", { owners: ["@oleg"], pets: ["sibling: {key: claude}"] })));
     const reloading = callControl<ReloadReport>(paths.socket, "/reload");
-    await Bun.sleep(100);
+    // The reload has decided the pause (and waits for the send to settle) before the send is let finish.
+    await untilPaused(paths, "work");
     release();
     await reloading;
     expect(await pausedOf(paths)).toEqual(["work"]);
@@ -1143,7 +1144,9 @@ test("a send in flight as the pausing edit leaves its bot out settles once: ackn
     await Bun.write(paths.configFile, houses(workspace("work", { pets: ["sibling: {key: claude}", "chair: {key: claude}"] })));
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(await pausedOf(paths)).toEqual([]);
-    await Bun.sleep(300);
+    // A message sent now is typed after anything still queued for chair: once it is, a replay would have come first.
+    await callControl(paths.socket, "/send", { house: "work", pet: "chair", text: "after the fix" });
+    await waitFor(() => runtime.execs.some((line) => line.includes("< after the fix")), 5_000);
     expect(typedOf()).toBe(1);
   } finally {
     await daemon.stop();
@@ -1151,7 +1154,7 @@ test("a send in flight as the pausing edit leaves its bot out settles once: ackn
 }, 15_000);
 
 test("a grant whose publication reads a config that would pause its workspace is withheld, though the approval's own check passed", async () => {
-  const { paths, runtime, deps, channels } = setup();
+  const { paths, runtime, deps, channels, config } = setup();
   runtime.output = () => READY;
   const chat = `    channels:\n      - {kind: telegram-private, token: "${BOT}", chat: 1, pets: [sibling]}\n`;
   await Bun.write(paths.configFile, houses(workspace("work", { more: chat, pets: ["sibling: {key: claude}"] }), workspace("home", { pets: ["cat: {key: claude}"] })));
@@ -1172,8 +1175,13 @@ test("a grant whose publication reads a config that would pause its workspace is
     const reloading = callControl<ReloadReport>(paths.socket, "/reload");
     await inside;
     // The owner approves while the config is still valid: the approval's check passes, the grant is staged ...
+    const load = config.load.bind(config);
+    let checked!: () => void;
+    const read = new Promise<void>((resolve) => { checked = resolve; });
+    const loads = spyOn(config, "load").mockImplementation(async () => { const result = await load(); checked(); return result; });
     await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
-    await Bun.sleep(100);
+    await read; // the approval's own check has read the valid config
+    loads.mockRestore();
     // ... then, before it is published, the config turns invalid by hand.
     await Bun.write(paths.configFile, houses(workspace("work", { more: `    resources: {cpus: 1, memoryMiB: 1024}\n${chat}`, pets: ["sibling: {key: claude}"] }), workspace("home", { pets: ["cat: {key: claude}"] })));
     release();
@@ -1282,6 +1290,114 @@ test("readers that keep finding a config that would pause a workspace ask no mor
     // The first refusal asked one reload, which stopped short; the others, for the same config, asked none that ran.
     expect(reloads() - start).toBeLessThanOrEqual(2);
     moved.mockRestore();
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("a staged grant is published only by the publication that validates it: a secret update queued before it never carries it", async () => {
+  const { paths, runtime, deps, channels, config } = setup();
+  runtime.output = () => READY;
+  const chat = `    channels:\n      - {kind: telegram-private, token: "${BOT}", chat: 1, pets: [sibling]}\n`;
+  await Bun.write(paths.configFile, houses(workspace("work", { more: chat, pets: ["sibling: {key: claude}"] }), workspace("home", { pets: ["cat: {key: claude}"] })));
+  const daemon = await startDaemon({ ...deps, networkResolve: async () => ["140.82.112.6"] });
+  const plane = planes.get(paths.stateDir)!;
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    const channel = channels.get("work")!;
+    const before = channel.calls.length;
+    const pending = callMcp(paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain: "api.github.com", reason: "GitHub API for the requested issue lookup" } } });
+    await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach api.github.com</b>")));
+    // Every publication from now is recorded; the first (a reload's) is held, so the queue waits behind it.
+    const original = plane.reconcile.bind(plane);
+    const published: string[][] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => { entered = resolve; });
+    let first = true;
+    const spy = spyOn(plane, "reconcile").mockImplementation(async (...args: Parameters<typeof plane.reconcile>) => {
+      published.push(args[0].flatMap((spec) => (spec.grants ?? []).map(({ pet, entry }) => `${pet} ${entry.host}`)));
+      if (first) { first = false; entered(); await gate; }
+      return original(...args);
+    });
+    const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+    await inside;
+    // A secret update queued behind it (for the other workspace) ...
+    const saving = api("POST", "/api/houses/home/secrets", { name: "qa", value: "qa-home-one", hosts: ["h.example.com"], env: "SECRET_QA" });
+    await waitFor(() => readFileSync(paths.configFile, "utf8").includes("SECRET_QA"), 5_000);
+    // ... then the owner approves, the config still valid; then, before anything is published, work's goes invalid.
+    const load = config.load.bind(config);
+    let checked!: () => void;
+    const read = new Promise<void>((resolve) => { checked = resolve; });
+    const loads = spyOn(config, "load").mockImplementation(async () => { const result = await load(); checked(); return result; });
+    await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
+    await read; // the approval's own check has read the valid config
+    loads.mockRestore();
+    const yaml = await import("yaml");
+    const edited = yaml.parse(await Bun.file(paths.configFile).text());
+    edited.houses.work.people.owners.telegram = ["@oleg"];
+    await Bun.write(paths.configFile, yaml.stringify(edited));
+    release();
+    await reloading;
+    expect((await saving)!.status).toBe(201);
+    expect(JSON.parse((await pending).result.content[0].text)).toMatchObject({ status: "unavailable" });
+    // No publication ever carried it: not the secret update's, not its own.
+    expect(published.flat().filter((grant) => grant.includes("api.github.com"))).toEqual([]);
+    spy.mockRestore();
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("a reload records the digest of the very config it read: a newer edit written while it read is still reloaded", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await Bun.write(paths.configFile, `version: ${CONFIG_VERSION}\n${await Bun.file(paths.configFile).text()}`);
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.addScout("work", { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: [] });
+  const daemon = await startDaemon(deps);
+  const plane = planes.get(paths.stateDir)!;
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    const valid = await Bun.file(paths.configFile).text();
+    const invalid = valid.replace("houses:\n  work:\n", "houses:\n  work:\n    people: {owners: {telegram: ['@oleg']}}\n");
+    // The next reload fails in its publication; and right as it has read the (valid) config, the invalid edit lands.
+    const original = plane.reconcile.bind(plane);
+    const failing = spyOn(plane, "reconcile").mockImplementation(async () => { failing.mockRestore(); throw new Error("the certificates could not be made"); });
+    const digest = config.digest.bind(config);
+    const loadWithDigest = config.loadWithDigest.bind(config);
+    let armed = true;
+    const landing = async () => { if (armed) { armed = false; await Bun.write(paths.configFile, invalid); } };
+    const digests = spyOn(config, "digest").mockImplementation(async () => { await landing(); return digest(); });
+    const reads = spyOn(config, "loadWithDigest").mockImplementation(async () => { const read = await loadWithDigest(); await landing(); return read; });
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
+    digests.mockRestore(); reads.mockRestore();
+    expect(await Bun.file(paths.configFile).text()).toBe(invalid);
+    void original;
+    // A reader finds the invalid config and asks for a reload: never skipped as the config that failed.
+    expect(JSON.stringify((await api("POST", "/api/houses/work/scouts/breaker/runs", { task: "look" }))!.body)).toContain("This workspace is paused");
+    await untilPaused(paths, "work");
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("pausing keeps a store-only mailbox of a bot its edit left out: what is sent to it is stored, never refused as an unknown bot", async () => {
+  const { paths, runtime, deps } = setup();
+  runtime.output = () => READY;
+  // odd runs on a harness this Household doesn't have: unavailable from the start, with no mailbox (store-only).
+  await Bun.write(paths.configFile, houses(workspace("work", { pets: ["sibling: {key: claude}", "odd: {key: claude, agent: tester}"] })));
+  const daemon = await startDaemon(deps);
+  try {
+    expect(await callControl(paths.socket, "/send", { house: "work", pet: "odd", text: "first" })).toMatchObject({ waiting: true });
+    await Bun.write(paths.configFile, houses(workspace("work", { owners: ["@oleg"], pets: ["sibling: {key: claude}"] })));
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    expect(await callControl(paths.socket, "/send", { house: "work", pet: "odd", text: "second" })).toMatchObject({ waiting: true });
+    expect(deps.messages.unfinished("work", "odd").map(({ text }) => text)).toEqual(["first", "second"]);
   } finally {
     await daemon.stop();
   }

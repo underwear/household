@@ -149,17 +149,19 @@ export class Delivery {
     const flush = options.flush !== false;
     for (const pet of pets) if (pet.enabled === false) this.suspended.add(key(pet.house, pet.pet));
     const wanted = new Map(pets.map((pet) => [key(pet.house, pet.pet), pet]));
+    const frozen = (name: string) => options.frozen?.has(name.slice(0, name.indexOf("/"))) === true;
     const kept = new Map(held.filter((each) => !wanted.has(key(each.house, each.pet))).map((each) => [key(each.house, each.pet), each]));
     for (const [name, box] of this.boxes) {
       if (wanted.has(name) || kept.has(name)) continue;
       // A paused workspace's (`frozen`): kept as it is, held, whatever its config lists now.
-      if (options.frozen?.has(name.slice(0, name.indexOf("/")))) { this.held.add(name); this.suspended.add(name); continue; }
+      if (frozen(name)) { this.held.add(name); this.suspended.add(name); continue; }
       box.close();
       this.boxes.delete(name);
       this.suspended.delete(name);
       this.held.delete(name);
     }
-    for (const name of this.waiting) if (!kept.has(name) || this.boxes.has(name)) this.waiting.delete(name);
+    // A paused workspace's bot with no mailbox yet stays as it is too: what reaches it is still stored.
+    for (const name of this.waiting) if ((!kept.has(name) && !frozen(name)) || this.boxes.has(name)) this.waiting.delete(name);
     for (const [name, each] of kept) {
       this.held.add(name);
       this.suspended.add(name);

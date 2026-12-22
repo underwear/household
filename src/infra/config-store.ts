@@ -466,6 +466,16 @@ export class ConfigStore {
   }
 
   /** The digest of the config file's text now (`configDigest`; "" text when there is none). */
+  /**
+   * The config and its `digest`, of one and the same read of the file, under the lock: what a reload goes by and the
+   * evidence it records of it (never a later edit's digest beside an earlier edit's config).
+   */
+  async loadWithDigest(): Promise<{ household: Household; digest: string }> {
+    const take = async () => { const { household, text } = await this.read(); return { household, digest: configDigest(text) }; };
+    if (!existsSync(dirname(this.path))) return take();
+    return withFileLock(this.path, take);
+  }
+
   async digest(): Promise<string> {
     const read = async () => configDigest(existsSync(this.path) ? await Bun.file(this.path).text() : "");
     if (!existsSync(dirname(this.path))) return read();
@@ -817,14 +827,15 @@ export class ConfigStore {
     return { household, entry: text, changed };
   }
 
-  private async read(): Promise<{ doc: Document; household: Household }> {
+  private async read(): Promise<{ doc: Document; household: Household; text: string }> {
     const file = Bun.file(this.path);
-    const doc = parseDocument((await file.exists()) ? await file.text() : "");
+    const text = (await file.exists()) ? await file.text() : "";
+    const doc = parseDocument(text);
     // Its first line only: the rest quotes the file, and the file holds tokens and keys.
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}${wildcardHint(doc.errors[0]!.message)}`);
     const version = configVersionOf(doc);
     if (version > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION}): update Household, or restore the backup taken before it migrated (house migrate backups)`);
-    return { doc, household: parseHousehold(plainOf(doc, this.path), this.path) };
+    return { doc, household: parseHousehold(plainOf(doc, this.path), this.path), text };
   }
 
   /** The config's version: the last config migration it has had (0: none yet, or no config at all). */

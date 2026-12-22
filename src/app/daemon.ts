@@ -118,7 +118,7 @@ import type { AgentApiAccess, SubjectSpec } from "./gateway";
 import { HostNetworkPlane } from "./host-network-plane";
 import { KeyAllowances } from "./key-allowances";
 import { runtimeServices } from "./runtime-services";
-import { NetworkRequests } from "./network-requests";
+import { NetworkRequests, type StagedGrant } from "./network-requests";
 import { KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
 import { REPO_ROOT, VERSION } from "./version";
 import { COMPILED, releaseShare } from "../infra/release";
@@ -1103,13 +1103,19 @@ export async function startDaemon(deps: DaemonDeps) {
   let directoryOf: { pets: PlacedPet[]; utilities: { house: string; pet: string }[]; tokens: Awaited<ReturnType<typeof network.reconcile>>["tokens"] } = { pets: [], utilities: [], tokens: [] };
   /** Names whose old VM a deletion just removed: their next token is a new one (`WantedToken.fresh`), once published. */
   const freshTokens = new Set<string>();
-  /** `paused`: the workspaces paused as this publication is decided (a reload's own verdict; else as last reloaded). */
-  const specsOf = (household: Household, wanted: PlacedPet[], paused: ReadonlySet<string> | ReadonlyMap<string, string> = heldHouses) => [...household.houses.map((house) => {
-    const spec = houseSubject(house, wanted);
-    // A paused workspace publishes no grant: its bots have no token. One that runs again publishes its grants in force
-    // in the same reload that places its bots.
-    return { ...spec, grants: paused.has(house.name) ? [] : networkRequests.petGrants(house.name).filter(g=>!scouts.isScout({house:house.name,pet:g.pet})) };
-  }), ...agentSubjects(wanted, settingUp).map((spec) => ({ ...spec, grants: paused.has(spec.subject.house) ? [] : networkRequests.petGrants(spec.subject.house).filter((g) => g.pet === spec.subject.pet) }))];
+  /**
+   * `paused`: the workspaces paused as this publication is decided (a reload's own verdict; else as last reloaded).
+   * `staged`: a grant this publication is to validate (an approval's), published by it alone, never by another.
+   */
+  const specsOf = (household: Household, wanted: PlacedPet[], paused: ReadonlySet<string> | ReadonlyMap<string, string> = heldHouses, staged?: StagedGrant) => {
+    const grantsOf = (house: string) => [...networkRequests.petGrants(house), ...(staged?.house === house ? [{ pet: staged.pet, entry: staged.entry }] : [])];
+    return [...household.houses.map((house) => {
+      const spec = houseSubject(house, wanted);
+      // A paused workspace publishes no grant: its bots have no token. One that runs again publishes its grants in force
+      // in the same reload that places its bots.
+      return { ...spec, grants: paused.has(house.name) ? [] : grantsOf(house.name).filter(g=>!scouts.isScout({house:house.name,pet:g.pet})) };
+    }), ...agentSubjects(wanted, settingUp).map((spec) => ({ ...spec, grants: paused.has(spec.subject.house) ? [] : grantsOf(spec.subject.house).filter((g) => g.pet === spec.subject.pet) }))];
+  };
   /**
    * Pauses the agents `held` at once (before the caller's next await): the start of a placement transition, which
    * `applyPlacement` completes, or rolls back if it fails. One already held is not this transition's to let go.
@@ -1151,7 +1157,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * the reload that stops its VMs. A publication that fails leaves the old one in force: an agent paused here that ran on
    * it goes on, and one found unready stays held, said so. Resolves to the agents placed.
    */
-  const applyPlacement = async (household: Household, candidates: PlacedPet[], held: readonly UnplacedPet[] = [], options: { grow?: boolean; pausing?: Pausing; paused?: ReadonlySet<string> } = {}): Promise<PlacedPet[]> => {
+  const applyPlacement = async (household: Household, candidates: PlacedPet[], held: readonly UnplacedPet[] = [], options: { grow?: boolean; pausing?: Pausing; paused?: ReadonlySet<string>; staged?: StagedGrant } = {}): Promise<PlacedPet[]> => {
     const before = placed;
     const was = (each: { house: string; pet: string }) => before.some((pet) => pet.house === each.house && pet.pet === each.pet);
     const offered = options.grow ? candidates : candidates.filter(was);
@@ -1183,7 +1189,7 @@ export async function startDaemon(deps: DaemonDeps) {
         ...staging.pets.map(each => ({ ...each, ...placement(each.house, each.pet), ...(freshTokens.has(`${each.house}/${each.pet}`) ? { fresh: true as const } : {}) })),
         ...own.map(({ subject }) => ({ house: subject.house, pet: subject.pet, credentials: [], placement: placementOf(PROFILES.utility) })),
       ] };
-      const result = await network.reconcile([...specsOf(household, wanted, options.paused), ...own], credentials, access);
+      const result = await network.reconcile([...specsOf(household, wanted, options.paused, options.staged), ...own], credentials, access);
       for (const pet of wanted) freshTokens.delete(`${pet.house}/${pet.pet}`);
       // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
       // is in it, and only the token published for it now, issued for the placement it has there, gets its profile.
@@ -1346,7 +1352,7 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     // A scout's grants last for its run only: its card has no "forever" (its network is its capabilities').
     permanent: async (house, domain, pet, lan) => { if (pet && scouts.run(house, pet)) throw new Error("A scout's network comes from its capabilities"); await (lan ? config.allowHost(house, domain) : config.grantHost(house, domain)); },
-    changed: () => enqueue(async () => {
+    changed: (staged) => enqueue(async () => {
       if (!appliedHousehold) return new Set<string>();
       const latest = await config.load();
       lastRead = latest;
@@ -1360,8 +1366,12 @@ export async function startDaemon(deps: DaemonDeps) {
         paused.add(house.name);
         return house;
       }) };
-      await applyPlacement(household, placed, [], { paused });
+      // A grant staged for this publication goes into it alone, unless its workspace is paused by this read; in force
+      // (`accept`) once published, in this same step, before any other publication can run.
+      const carried = staged && !paused.has(staged.house) ? staged : undefined;
+      await applyPlacement(household, placed, [], { paused, ...(carried ? { staged: carried } : {}) });
       appliedHousehold = household;
+      carried?.accept();
       return paused;
     }),
   });
@@ -1991,9 +2001,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
-      const written = await config.load();
+      const { household: written, digest } = await config.loadWithDigest();
       lastRead = written;
-      const digest = await config.digest();
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
       failedOn = digest;
       await credentials.now();
