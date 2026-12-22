@@ -118,7 +118,7 @@ export function SlackSetup({ house, spec, channel, onClose, back, save }: {
                 )}
                 {channel && (
                   <>
-                    <ChannelIssues channel={channel} />
+                    <ChannelIssues channel={channel} shown={["token", "appToken", spec.chat.key]} />
                     {tokens}
                     <TextField label={spec.chat.label} mono readOnly value={chat ?? ""} onChange={() => {}} hint={channel.chat ? <>Your DM with the bot. {link(slackUrl(channel.chat), "Open in Slack")}</> : undefined} error={chatIssue(channel, spec.chat.key)} />
                   </>

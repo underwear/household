@@ -116,8 +116,11 @@ export function fieldIssueWords(issue: ConfigIssue): string {
   return field ? `${field}: ${said}` : said;
 }
 
+/** How a field a channel's kind doesn't have is said (`fieldIssueMessage`): never by its name, which may be anything. */
+export const UNKNOWN_FIELD = "a field its kind doesn't have";
+
 /** What a channel's kind says of a field it refuses, without the field: a field it doesn't have is said, not named. */
-export const fieldIssueMessage = (issue: ConfigIssue): string => (/^Unrecognized keys?:/.test(issue.message) ? "a field its kind doesn't have" : issue.message);
+export const fieldIssueMessage = (issue: ConfigIssue): string => (/^Unrecognized keys?:/.test(issue.message) ? UNKNOWN_FIELD : issue.message);
 
 /** What pauses workspace `house`, by `workspaceProblems` of `houses` (the config it is read with): one line each, none when it applies. */
 export const workspaceProblemReasons = (houses: House[], house: string): string[] =>

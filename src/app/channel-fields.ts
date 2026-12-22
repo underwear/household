@@ -5,7 +5,7 @@ import { channelName, issueField, type ChannelConfig, type ChannelKinds, type Ch
 import { HouseholdError } from "../core/errors";
 import type { House, Household } from "../core/household";
 import type { FoundGroup, WatchBot } from "../core/onboarding";
-import { fieldIssueMessage, type ConfigIssue } from "../core/workspace-problems";
+import { fieldIssueMessage, UNKNOWN_FIELD, type ConfigIssue } from "../core/workspace-problems";
 import { ConfigInvalid } from "../infra/config-schema";
 import type { AlsoChannel } from "../infra/config-store";
 import { channelBotKey, inboxBotKey, knownChannelKinds } from "./kinds";
@@ -170,7 +170,8 @@ export function fieldRefusal(spec: Pick<ChannelKindSpec, "chat" | "fields"> | un
   const said = error.list.map((issue) => {
     const key = issueField(issue);
     const message = fieldIssueMessage(issue);
-    if (key === undefined) return `The channel has ${message}: remove it in household.yaml`;
+    // Of the channel as a whole: a field its kind doesn't have is the file's to lose; anything else is said as it is.
+    if (key === undefined) return message === UNKNOWN_FIELD ? `The channel has ${message}: remove it in household.yaml` : message;
     const label = key === spec?.chat.key ? spec.chat.label : spec?.fields.find((field) => field.key === key)?.label ?? key;
     return message === "required" ? `${label} is required` : `${label}: ${message}`;
   });

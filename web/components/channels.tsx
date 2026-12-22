@@ -194,6 +194,13 @@ export function EndpointCaller({ owner, onChange, path }: { owner: boolean | und
   );
 }
 
+/**
+ * The Forward General switch as a save sends it: a new channel's always (its kind having one); an edit's only when the
+ * owner changed it, so a switch left alone is never written (one whose kind refused its settings keeps its own).
+ */
+export const forwardingSent = (spec: Pick<ChannelKindView, "forwardsGeneral">, channel: Pick<ChannelView, "forwardGeneral"> | undefined, on: boolean): { forwardGeneral?: boolean } =>
+  (spec.forwardsGeneral && (!channel || on !== channel.forwardGeneral) ? { forwardGeneral: on } : {});
+
 /** What a kind's form starts with: its fields' defaults. */
 const initialFields = (spec: ChannelKindView | undefined) => Object.fromEntries((spec?.fields ?? []).flatMap((field) => (field.initial === undefined ? [] : [[field.key, field.initial]])));
 
@@ -294,7 +301,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
             pets: chosen.map((pet) => pet.name),
             // Only with two bots or more: one is the default anyway.
             default: chosen.length > 1 && pets.includes(first) ? first : null,
-            ...(spec.forwardsGeneral ? { forwardGeneral } : {}),
+            ...forwardingSent(spec, channel, forwardGeneral),
             ...(!channel && spec.kind === "http-endpoint" && callerOwns !== undefined ? { owner: callerOwns } : {}),
           }),
         children: (
@@ -305,7 +312,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
             {spec.kind === "telegram-private" && <p className="hint">{betaTag}{" "}Threaded Mode is in beta. Topic behavior may vary between Telegram clients.</p>}
             {spec.kind === "http-endpoint" && <p className="hint">{betaTag}{" "}Keep the endpoint on your network, or behind HTTPS at your router.</p>}
             {spec.kind === "http-endpoint" && !channel && <EndpointCaller owner={callerOwns} onChange={setCallerOwns} path={chat.trim()} />}
-            <ChannelIssues channel={channel} />
+            <ChannelIssues channel={channel} shown={[spec.chat.key, ...spec.fields.map((field) => field.key)]} />
             {spec.fields
               .filter((field) => field.wide)
               .map((field) => (
