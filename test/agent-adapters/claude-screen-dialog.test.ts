@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { chooseOnScreen, claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 import type { Exec, ScreenDialog } from "../../src/core/agent";
-import { sameAsked, sameScreenDialog, screenDialogOf, unnumberedKeys } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
+import { sameAsked, sameScreenDialog, screenDialogComplete, screenDialogOf, unnumberedKeys } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
 
 const screen = (name: string) => readFileSync(join(import.meta.dir, "screens", `${name}.txt`), "utf8");
 const plainOf = (raw: string) => raw.replace(/\x1b\[[0-9;]*m/g, "");
@@ -245,6 +245,19 @@ test("after the press: an option wrapped otherwise, or a menu drawn only in part
   const half = fakePane(perm, (_keys, pane) => { pane.shown = partial; });
   expect(await chooseFast(half.exec, read, "1")).toBe("not-taken");
   expect(half.pane.keys).toHaveLength(1);
+});
+
+test("after the press: the same dialog partly redrawn, options blank and its footer still there, is no successor", async () => {
+  const perm = screen("perm");
+  const read = screenDialogOf(perm)!;
+  // Sol's replay: the press dropped, then two captures with options 3 and 4 blank under the original footer.
+  const blanked = perm.split("\n").map(line => (/[34]\. (Yes, and switch|No)/.test(plainOf(line)) ? "" : line)).join("\n");
+  expect(blanked).not.toBe(perm);
+  expect(screenDialogOf(blanked)?.options.map(option => option.key)).toEqual(["1", "2"]);
+  expect(screenDialogComplete(plainOf(blanked))).toBe(true);
+  const redrawn = fakePane(perm, (_keys, pane) => { pane.frames.push(blanked, blanked); pane.shown = blanked; });
+  expect(await chooseFast(redrawn.exec, read, "1")).toBe("not-taken");
+  expect(redrawn.pane.keys).toEqual([["-l", "1"]]);
 });
 
 test("before the press: a dialog dismissed while it settles is gone, and nothing is pressed", async () => {

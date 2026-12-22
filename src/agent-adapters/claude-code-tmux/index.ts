@@ -5,7 +5,7 @@ import { parseSigninMarker, SIGNIN_PREFIX, SIGNIN_SCOPES } from "./signin";
 import { readAnthropicAllowance } from "./allowance";
 import { answerFor, askOf } from "./dialogs";
 import { translateHook } from "./translate";
-import { sameAsked, sameScreenDialog, screenDialogComplete, screenDialogOf, screenDialogRegion, trustSelection, unnumberedKeys } from "./screen-dialog";
+import { sameAsked, sameScreenDialog, screenDialogComplete, screenDialogOf, screenDialogRegion, showsMore, trustSelection, unnumberedKeys } from "./screen-dialog";
 
 /**
  * Placeholder in the shape of a `claude setup-token` OAuth token (a subscription's). Claude Code sends it as
@@ -176,15 +176,15 @@ async function paneFree(exec: Exec): Promise<boolean> {
 
 /**
  * Watches whether `dialog` has gone, one look after another: at once when the input box is back, or when two looks
- * in a row show the same other dialog, drawn whole (its footer there) and other by what it says (not merely wrapped
- * otherwise). A miss, a blank, torn, partly drawn or unknown frame, or that dialog redrawn tells nothing, however
- * often it repeats.
+ * in a row show the same other dialog, drawn whole (its footer there) and showing something this one did not (a
+ * question or an option of its own). A miss, a blank, torn, partly drawn or unknown frame, or this dialog redrawn,
+ * wrapped otherwise or with options blanked tells nothing, however often it repeats.
  */
 function goneWatch(dialog: ScreenDialog) {
   let other: ScreenDialog | undefined;
   return (seen: Look | undefined): boolean => {
     if (seen?.box) return true;
-    const next = seen?.dialog && seen.complete && !sameAsked(seen.dialog, dialog) ? seen.dialog : undefined;
+    const next = seen?.dialog && seen.complete && showsMore(seen.dialog, dialog) ? seen.dialog : undefined;
     const twice = !!next && !!other && sameAsked(next, other);
     other = next;
     return twice;
