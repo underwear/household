@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { roleOf } from "./agent-profile";
 
 /** House-owned capabilities. Skills stay discoverable even when their capability is disabled. */
 export const HOUSE_FEATURES = {
@@ -24,6 +25,13 @@ export const isHouseFeature = (name: string): name is HouseFeature => Object.has
 /** The workspace's features this build has: each as its config sets it, else its registered default. */
 export const houseFeatures = (house: { features?: FeatureSwitches }): HouseFeatures =>
   Object.fromEntries(FEATURE_NAMES.map((name) => [name, (house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined) ?? HOUSE_FEATURES[name].default])) as HouseFeatures;
+/**
+ * Whether the workspace feature is on for `caller`: a bot configured in its workspace (one of `houses`, as last
+ * applied) whose features have it on. A helper (a sideworker, a scout run) is no configured bot, and a name no
+ * workspace configures has no workspace: neither gets a workspace feature's tools.
+ */
+export const featureEnabled = (houses: readonly { name: string; features?: FeatureSwitches; pets: readonly { name: string; scout?: unknown; sideworker?: unknown }[] }[] | undefined, caller: { house: string; pet: string }, feature: HouseFeature): boolean =>
+  !!houses?.some((house) => house.name === caller.house && houseFeatures(house)[feature] && house.pets.some((pet) => pet.name === caller.pet && roleOf(pet) === "bot"));
 /** The names in the workspace's `features` that this build does not have, in the config's order. */
 export const unknownFeatures = (house: { features?: FeatureSwitches }): string[] => Object.keys(house.features ?? {}).filter((name) => !isHouseFeature(name));
 export const previewSettings = (house: { preview?: PreviewSettings }): PreviewSettings => ({ ...DEFAULT_PREVIEW_SETTINGS, ...house.preview });

@@ -2,7 +2,7 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, spyOn, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentRoutes } from "../../src/app/agent-routes";
+import { agentRoutes, chatTools } from "../../src/app/agent-routes";
 import { UTILITY_SUBJECT } from "../../src/app/claude-signins";
 import { Scouts } from "../../src/app/scouts";
 import { Sideworkers } from "../../src/app/sideworkers";
@@ -141,8 +141,8 @@ test("the profile is asked first: a tool's own condition is never asked for a ca
   const directory = agentDirectory([{ house: "work", pet: "sibling" }, { house: "work", pet: "sw-one", sideworker: { parent: "sibling" } }], [{ house: UTILITY_SUBJECT, pet: "u-1" }],
     [["work", "sibling"], ["work", "sw-one"], [UTILITY_SUBJECT, "u-1"]].map(([house, pet]) => ({ house: house!, pet: pet!, placement: placements[pet!], sha256: `digest-${pet}` })));
   const events: string[] = [];
-  const routes = agentRoutes({ onPayload: async (_house, pet) => { events.push(pet); return { taken: true }; } }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) },
-    (caller) => directory.profileOfCaller(caller), undefined, undefined, undefined, undefined, [tool("cron_list"), tool("memory_get")]);
+  const routes = agentRoutes({ delivery: { onPayload: async (_house, pet) => { events.push(pet); return { taken: true }; } },
+    profileOfCaller: (caller) => directory.profileOfCaller(caller), providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, { id: "test", tools: () => [tool("cron_list"), tool("memory_get")] }] });
   const rpc = async (house: string, pet: string, body: object) => (await (await routes({ house, pet, placement: placements[pet], generation: `digest-${pet}` } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }) }))).json()) as { result?: { tools: Tools }; error?: { code: number } };
   const listed = async (house: string, pet: string) => (await rpc(house, pet, { method: "tools/list" })).result!.tools.map((each) => each.name);
   expect(await listed("work", "sibling")).toEqual(["reply", "react", "history", "cron_list", "memory_get"]);
@@ -164,14 +164,46 @@ test("the profile is asked first: a tool's own condition is never asked for a ca
   expect([...new Set(asked)].sort()).toEqual(["sibling cron_list", "sibling memory_get", "sw-one memory_get"]);
 });
 
+test("a provider's workspace feature is asked after the profile and before the tool's own condition; providers list in their order", async () => {
+  const asked: string[] = [];
+  const tool = (name: string, available?: (caller: PetIdentity) => boolean) => ({ name, description: name, inputSchema: { type: "object" as const, properties: {}, additionalProperties: false }, ...(available ? { available } : {}), call: async () => name });
+  const own = (name: string) => (caller: PetIdentity) => { asked.push(`${caller.pet} ${name}`); return caller.pet !== "picky"; };
+  const placements: Record<string, string> = { sibling: "bot", picky: "bot", "sw-one": "sideworker/sibling", ghost: "bot" };
+  const directory = agentDirectory([{ house: "work", pet: "sibling" }, { house: "work", pet: "picky" }, { house: "work", pet: "sw-one", sideworker: { parent: "sibling" } }], [],
+    ["sibling", "picky", "sw-one"].map((pet) => ({ house: "work", pet, placement: placements[pet], sha256: `digest-${pet}` })));
+  const on = new Set(["work/sibling scouts", "work/picky scouts", "work/sw-one inboxes"]);
+  const providers = [
+    { id: "first", tools: () => [tool("memory_get")] },
+    { id: "scouts", feature: "scouts" as const, tools: () => [tool("scout_spawn", own("scout_spawn")), tool("scouts")] },
+    { id: "inboxes", feature: "inboxes" as const, tools: () => [tool("inbox_list", own("inbox_list"))] },
+    { id: "last", tools: () => [tool("house_send")] },
+  ];
+  const routesOf = (featureEnabled?: (caller: PetIdentity, feature: string) => boolean) => agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: (caller) => directory.profileOfCaller(caller), providers,
+    ...(featureEnabled ? { featureEnabled: (caller: PetIdentity, feature: string) => { asked.push(`${caller.pet} feature ${feature}`); return featureEnabled(caller, feature); } } : {}) });
+  const listed = async (routes: ReturnType<typeof agentRoutes>, pet: string) => ((await (await routes({ house: "work", pet, placement: placements[pet], generation: `digest-${pet}` } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }))).json()) as { result: { tools: Tools } }).result.tools.map((each) => each.name);
+  const routes = routesOf((caller, feature) => on.has(`${caller.house}/${caller.pet} ${feature}`));
+  expect(await listed(routes, "sibling")).toEqual(["memory_get", "scout_spawn", "scouts", "house_send"]);
+  // Its own condition narrows what the feature allows.
+  expect(await listed(routes, "picky")).toEqual(["memory_get", "scouts", "house_send"]);
+  // A sideworker's profile denies the bot's scout and inbox tools: their feature is never asked for it, whatever it says.
+  expect(await listed(routes, "sw-one")).toEqual(["memory_get", "house_send"]);
+  expect(await listed(routes, "ghost")).toEqual([]);
+  expect(asked).toEqual([
+    "sibling feature scouts", "sibling scout_spawn", "sibling feature scouts", "sibling feature inboxes",
+    "picky feature scouts", "picky scout_spawn", "picky feature scouts", "picky feature inboxes",
+  ]);
+  // With no way to tell, a feature's tools are offered to no one.
+  expect(await listed(routesOf(), "sibling")).toEqual(["memory_get", "house_send"]);
+});
+
 test("every tool call's work is fenced by its bot's admission as the call is taken: a revocation stops it, a recovery never revives it", async () => {
   const revocations = new Revocations();
   const directory = agentDirectory([{ house: "work", pet: "sibling" }], [], [{ house: "work", pet: "sibling", placement: "bot", sha256: "digest-sibling" }]);
   let seen: AbortSignal | undefined;
   const { promise: never } = Promise.withResolvers<void>();
   const waits = { name: "memory_get", description: "waits", inputSchema: { type: "object" as const, properties: {}, additionalProperties: false }, call: async (_caller: PetIdentity, _args: unknown, signal?: AbortSignal) => { seen = signal; await never; return ""; } };
-  const routes = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) },
-    (caller) => (revocations.revoked(caller) ? undefined : directory.profileOfCaller(caller)), undefined, undefined, undefined, undefined, [waits], undefined, undefined, undefined, (caller, signal) => revocations.fence(caller, signal));
+  const routes = agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: (caller) => (revocations.revoked(caller) ? undefined : directory.profileOfCaller(caller)),
+    providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, { id: "test", tools: () => [waits] }], fence: (caller, signal) => revocations.fence(caller, signal) });
   void routes({ house: "work", pet: "sibling", placement: "bot", generation: "digest-sibling" } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_get", arguments: {} } }) })).catch(() => {});
   await waitFor(() => seen !== undefined);
   expect(seen!.aborted).toBe(false);
@@ -184,8 +216,8 @@ test("tool calls that are over leave nothing on their bot's admission signal", a
   const revocations = new Revocations();
   const directory = agentDirectory([{ house: "work", pet: "sibling" }], [], [{ house: "work", pet: "sibling", placement: "bot", sha256: "digest-sibling" }]);
   const quick = { name: "memory_get", description: "quick", inputSchema: { type: "object" as const, properties: {}, additionalProperties: false }, call: async () => "" };
-  const routes = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) },
-    (caller) => directory.profileOfCaller(caller), undefined, undefined, undefined, undefined, [quick], undefined, undefined, undefined, (caller, signal) => revocations.fence(caller, signal));
+  const routes = agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: (caller) => directory.profileOfCaller(caller),
+    providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, { id: "test", tools: () => [quick] }], fence: (caller, signal) => revocations.fence(caller, signal) });
   const held = listenerCount(revocations.admit({ house: "work", pet: "sibling" }).signal);
   for (let i = 0; i < 200; i++) {
     const answer = await routes({ house: "work", pet: "sibling", placement: "bot", generation: "digest-sibling" } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name: "memory_get", arguments: {} } }) }));

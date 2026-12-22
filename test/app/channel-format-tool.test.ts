@@ -1,13 +1,18 @@
 import { expect, test } from "bun:test";
-import { agentRoutes } from "../../src/app/agent-routes";
+import { agentRoutes, chatTools, placeTools, type AgentRoutesOptions } from "../../src/app/agent-routes";
 import { PROFILES } from "../../src/core/agent-profile";
 import { HouseholdError } from "../../src/core/errors";
+
+/** The agent API with the chat's tools alone, over `chat`. */
+const routesFor = (chat: Parameters<typeof chatTools>[0] & Parameters<typeof placeTools>[0], profileOfCaller: AgentRoutesOptions["profileOfCaller"]) => agentRoutes({
+  delivery: { onPayload: async () => ({}) }, profileOfCaller,
+  providers: [{ id: "chat", tools: () => chatTools(chat, { find: async () => ({ messages: [], more: false }) }) }, { id: "places", tools: () => placeTools(chat) }],
+});
 
 test("channel_format resolves the authenticated pet's default or requested channel and returns adapter instructions", async () => {
   const calls: unknown[][] = [];
   const format = { name: "test-format", instructions: "Use <b>bold</b>." };
-  const routes = agentRoutes(
-    { onPayload: async () => ({}) },
+  const routes = routesFor(
     {
       reply: async () => ({ id: "m1", channel: "c1" }),
       react: async () => ({ id: "m1", reaction: null }),
@@ -17,7 +22,6 @@ test("channel_format resolves the authenticated pet's default or requested chann
         return { channel: channel ?? "c1", ...format };
       },
     },
-    { find: async () => ({ messages: [], more: false }) },
     () => PROFILES.bot,
   );
   const rpc = async (method: string, params: object = {}) => {
@@ -42,11 +46,11 @@ test("channel_format resolves the authenticated pet's default or requested chann
 
 test("reply rich mode and edit_reply use authenticated identity and opaque ids", async () => {
   const calls: unknown[][] = [];
-  const routes = agentRoutes({ onPayload: async () => ({}) }, {
+  const routes = routesFor({
     reply: async (...args) => { calls.push(args); return { id: "m9", channel: "c2" }; },
     editReply: async (...args) => { calls.push(args); return { id: "m9", channel: "c2" }; },
     react: async () => ({ id: "m1", reaction: null }),
-  }, { find: async () => ({ messages: [], more: false }) }, () => PROFILES.bot);
+  }, () => PROFILES.bot);
   async function call(name: string, args: object) {
     return (await (await routes({ house: "work", pet: "sibling" }, new Request("http://house/mcp", {
       method: "POST", body: JSON.stringify({ id: 1, method: "tools/call", params: { name, arguments: args } }),
@@ -65,7 +69,7 @@ test("reply rich mode and edit_reply use authenticated identity and opaque ids",
 
 test("place_create uses the caller's identity and validates title and destination", async () => {
   const calls:unknown[][]=[];
-  const routes=agentRoutes({onPayload:async()=>({})},{reply:async()=>({id:"m1",channel:"c1"}),react:async()=>({id:"m1",reaction:null}),createPlace:async(...args)=>{calls.push(args);return {id:"topic:new@c1",kind:"topic",title:args[2],channel:"c1"};}},{find:async()=>({messages:[],more:false})},()=>PROFILES.bot);
+  const routes=routesFor({reply:async()=>({id:"m1",channel:"c1"}),react:async()=>({id:"m1",reaction:null}),createPlace:async(...args)=>{calls.push(args);return {id:"topic:new@c1",kind:"topic",title:args[2],channel:"c1"};}},()=>PROFILES.bot);
   const call=async(args:object)=>(await (await routes({house:"work",pet:"sibling"},new Request("http://house/mcp",{method:"POST",body:JSON.stringify({id:1,method:"tools/call",params:{name:"place_create",arguments:args}})}))).json() as any).result;
   expect(JSON.parse((await call({title:"Project",place:"inbox@c1"})).content[0].text)).toMatchObject({id:"topic:new@c1"});
   expect(calls).toEqual([["work","sibling","Project","inbox@c1"]]);
@@ -75,11 +79,11 @@ test("place_create uses the caller's identity and validates title and destinatio
 
 test("channel tools expose schemas and pass authenticated identity; malformed calls and sideworkers are refused", async () => {
   const calls: unknown[][] = [];
-  const routes = agentRoutes({ onPayload: async () => ({}) }, {
+  const routes = routesFor({
     reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }),
     channelTools: (...args) => { calls.push(args); return []; },
     channelTool: async (...args) => { calls.push(args.slice(0, 7)); return { id: "m7", channel: "c1", place: "chair@c1", text: "sent" }; },
-  }, { find: async () => ({ messages: [], more: false }) }, caller => caller.pet === "helper" ? PROFILES.sideworker : PROFILES.bot);
+  }, caller => caller.pet === "helper" ? PROFILES.sideworker : PROFILES.bot);
   async function rpc(method: string, params: object = {}, pet = "chair") {
     return await (await routes({ house: "work", pet }, new Request("http://house/mcp", {
       method: "POST", body: JSON.stringify({ id: 1, method, params }),

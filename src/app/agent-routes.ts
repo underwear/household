@@ -1,7 +1,3 @@
-import type { PetMemory } from "./memory";
-import { memoryTools } from "./memory-tools";
-import type { Crons } from "./crons";
-import { cronTools } from "./cron-tools";
 import type { Choices } from "../core/channel";
 import { renderHistory } from "../core/history";
 import { ENVIRONMENT_GET_TOOL, ENVIRONMENT_UPDATE_TOOL, ENVIRONMENT_SETUP_TOOL, HISTORY_TOOL, MCP_SERVER, NETWORK_LIST_TOOL, NETWORK_REQUEST_TOOL, REACT_TOOL, REPLY_TOOL } from "../core/instructions";
@@ -17,6 +13,46 @@ import { HouseholdError } from "../core/errors";
 import { mayUseTool, type AgentProfile } from "../core/agent-profile";
 import type { FailureLog } from "./bot-errors";
 import type { Fence } from "./revocations";
+import type { HouseFeature } from "../core/house-features";
+
+/**
+ * One source of the tools Household's MCP server serves bots: the chat's, memory, crons, scouts, the connectors, and
+ * so on. `tools()` is asked once, as the agent API is built; its tools are listed in the order given, provider after
+ * provider. With a `feature`, its tools are a workspace feature's (`HouseFeatures`): offered to a caller only while
+ * that feature is on for it (`AgentRoutesOptions.featureEnabled`), after its profile allows the tool and before the
+ * tool's own condition.
+ *
+ * App, not core: a provider hands out `McpTool`s (`infra/mcp-server`), with their calls into app services; core
+ * imports no IO module. The pure question of whether a workspace feature is on for a caller is core's
+ * (`featureEnabled` in `core/house-features.ts`).
+ */
+export interface ToolProvider {
+  /** Names it, one per provider, e.g. "memory", "scouts": for logs and, once a provider can fail alone, its status. */
+  id: string;
+  /** The workspace feature that switches its tools on, if any. */
+  feature?: HouseFeature;
+  tools(): McpTool<PetIdentity>[];
+}
+
+/** What the agent API is built from: who a caller is, its tools by provider, and what wraps each call. */
+export interface AgentRoutesOptions {
+  /** Where hook events go: the caller's mailbox. */
+  delivery: Pick<Delivery, "onPayload">;
+  /** The caller's profile as Household placed it, or none: then it gets no tool, and its hook events are not taken. */
+  profileOfCaller: (caller: RelayedPet) => AgentProfile | undefined;
+  /** Every tool served, provider by provider, in the order `tools/list` lists them. */
+  providers: readonly ToolProvider[];
+  /** Whether a workspace feature is on for the caller; without it, no provider with a `feature` offers anything. */
+  featureEnabled?: (caller: PetIdentity, feature: HouseFeature) => boolean;
+  /** A scout's text checked before it leaves (`reply`, `edit_reply`, `network_request`, `send_file`), and its replies seen. */
+  guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller: PetIdentity, text: string): void };
+  /** Where an unexpected tool failure goes (`toolFailureLog`). */
+  failed?: (failure: McpFailure<PetIdentity>) => void;
+  /** The caller's incarnation as its request comes in. */
+  incarnationOf?: (caller: RelayedPet) => string | undefined;
+  /** Each call's work fenced by its bot's admission (`Revocations.fence`). */
+  fence?: (caller: PetIdentity, signal?: AbortSignal) => Fence;
+}
 
 const isLabels = (value: unknown): value is string[] => Array.isArray(value) && value.every((label) => typeof label === "string");
 
@@ -160,14 +196,68 @@ export function toolFailureLog(failures: FailureLog) {
 }
 
 /**
- * What the agent API answers, per path: hook events at /events, Household's MCP server (tools `reply`, `react`, `history`) at /mcp.
+ * What the agent API answers, per path: hook events at /events, Household's MCP server (its providers' tools) at /mcp.
  * What a caller may use is its profile's (`profileOfCaller`, the agents Household has placed, asked once per request
  * with the placement and generation of the caller's token, when the request is dispatched: after its body is read, so
  * a token revoked meanwhile counts as revoked), decided before each tool's own conditions, which can only narrow it: a
- * caller with no profile gets no tool, listed or called by name. Tools get the caller's identity alone.
+ * caller with no profile gets no tool, listed or called by name. A provider's workspace feature comes next, the tool's own
+ * condition last. Tools get the caller's identity alone.
  */
-export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, profileOfCaller: (caller: RelayedPet) => AgentProfile | undefined, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void, incarnationOf?: (caller: RelayedPet) => string | undefined, fence?: (caller: PetIdentity, signal?: AbortSignal) => Fence) {
-  const tools = [replyTool(chat), reactTool(chat), historyTool(history), ...extraTools];
+export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabled, guard, failed, incarnationOf, fence }: AgentRoutesOptions) {
+  const tools = providers.flatMap((provider) => provider.tools().map((tool) => ({ tool, feature: provider.feature })));
+  // Each request's caller, as the relay vouched for it, and the profile it was given: asked once, at the first tool
+  // check, which comes after the request's body has been read and parsed. A caller not in it has none.
+  const relayed = new WeakMap<PetIdentity, RelayedPet>();
+  const profiles = new WeakMap<PetIdentity, AgentProfile | null>();
+  const profileFor = (caller: PetIdentity): AgentProfile | undefined => {
+    if (!profiles.has(caller)) { const vouched = relayed.get(caller); profiles.set(caller, (vouched && profileOfCaller(vouched)) ?? null); }
+    return profiles.get(caller) ?? undefined;
+  };
+  const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(({ tool, feature }) => ({ ...tool, available: caller => {
+    // Its profile first, then the workspace feature of its provider, then the tool's own condition: each only narrows.
+    const profile = profileFor(caller);
+    return profile !== undefined && mayUseTool(profile, tool.name) && (feature === undefined || !!featureEnabled?.(caller, feature)) && (!tool.available || tool.available(caller));
+  }, call: async (caller,args,given)=>{
+    // Fenced by its bot's admission as the call is taken (`revocations`): every tool's work, an approval pending in it
+    // included, stops when its bot loses its access, and never goes on after, whatever recovers since.
+    const fenced = fence?.(caller, given);
+    const signal = fenced ? fenced.signal : given;
+    // Released once the call is over: the fence is never left on its bot's signal.
+    try {
+      const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);
+      return result;
+    } finally { fenced?.release(); }
+  } })), failed);
+  return async (pet: RelayedPet, request: Request): Promise<Response> => {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/mcp") {
+      const incarnation = incarnationOf?.(pet);
+      const caller: PetIdentity = { house: pet.house, pet: pet.pet, ...(incarnation ? { incarnation } : {}) };
+      relayed.set(caller, pet);
+      return mcp(caller, request);
+    }
+    // Hook events report what the caller's own session did, into the mailbox Delivery holds under its name; they reach
+    // no tool. Delivery has mailboxes only for placed bots and helpers and answers any other name {} without acting,
+    // and a caller whose token is not the one published for that placement now (an old VM's, a revoked one, checked
+    // once the payload is read) gets the same answer here, so it never speaks for the agent placed under that name.
+    if (pathname === "/events" && request.method === "POST") {
+      const payload = await request.json().catch(() => undefined);
+      if (!profileOfCaller(pet)) return Response.json({});
+      // The answer may wait for the person; the signal aborts when the agent stops waiting.
+      return Response.json(await delivery.onPayload(pet.house, pet.pet, payload, request.signal));
+    }
+    return new Response("not found\n", { status: 404 });
+  };
+}
+
+/** The chat's tools: to reply to its human, react to a message, and search its own past messages. */
+export function chatTools(chat: Pick<Chat, "reply" | "react">, history: Pick<History, "find">): McpTool<PetIdentity>[] {
+  return [replyTool(chat), reactTool(chat), historyTool(history)];
+}
+
+/** The tools of what its chat can do besides: a channel's own tools, edit a reply, its places, a new topic, the reply format. */
+export function placeTools(chat: Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>): McpTool<PetIdentity>[] {
+  const tools: McpTool<PetIdentity>[] = [];
   if (chat.channelTools && chat.channelTool) {
     tools.push({
       name: "channel_tools", description: "Discover adapter-specific tools and their argument schemas for a destination (e.g. Telegram widgets). Omitted place uses the current request destination.",
@@ -216,10 +306,13 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       return JSON.stringify(chat.replyFormat!(house, pet, channel === undefined ? undefined : idArg("channel", channel), place === undefined ? undefined : idArg("place", place)));
     },
   });
-  if (memory) tools.push(...memoryTools(memory));
-  if (crons) tools.push(...cronTools(crons));
-  if (network) tools.push(...networkTools(network));
-  if (environment) tools.push({
+  return tools;
+}
+
+/** Its saved environment's tools: run its setup or onStart script, read and save them. */
+export function environmentTools(environment: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>): McpTool<PetIdentity>[] {
+  const tools: McpTool<PetIdentity>[] = [];
+  tools.push({
     name: ENVIRONMENT_SETUP_TOOL,
     description: "Explicitly run your saved setup script inside your current bot VM (normally attempted only once per newly created VM, never automatically retried on restart), as your normal user, with a five-minute limit. Use after repairing a failed setup. Your harness keeps running. Returns complete, failed or skipped and guest paths to the private log and status; inspect the log for failures.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -228,7 +321,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       catch { throw new HouseholdError("Environment setup could not run. Inspect ~/environment/setup.status and ~/environment/setup.log; retry when your bot VM is running."); }
     },
   });
-  if (environment) tools.push({
+  tools.push({
     name: "environment_on_start",
     description: "Run your saved onStart Bash script now in your running VM, without restarting the harness. This script also runs at every VM start. Five-minute limit; return status and private guest log paths. Use for starting services, not installing packages. Background long-lived processes and redirect their output.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -237,7 +330,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       catch { throw new HouseholdError("On start could not run. Inspect ~/environment/on-start.status and ~/environment/on-start.log; retry when your VM is running."); }
     },
   });
-  if (environment?.getEnvironment) tools.push({
+  if (environment.getEnvironment) tools.push({
     name: ENVIRONMENT_GET_TOOL,
     description: "Get your saved setup (once per VM) and onStart (every boot) scripts and last run statuses. Only your own bot is accessible. The script is saved in Household configuration; guest setup files are generated copies.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -246,7 +339,7 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       catch { throw new HouseholdError("Your saved environment is unavailable."); }
     },
   });
-  if (environment?.updateEnvironment) tools.push({
+  if (environment.updateEnvironment) tools.push({
     name: ENVIRONMENT_UPDATE_TOOL,
     description: "Save your own Bash environment scripts without executing them. setup installs/prepares once per new VM; failed setup is not automatically retried. onStart starts services at every VM boot. Omitted fields stay unchanged; empty string or null clears a field. Use environment_setup or environment_on_start for explicit execution of the saved version. Updating setup does not reset its once-per-VM marker. Never embed credentials. Keep both safe to retry after partial failures.",
     inputSchema: { type: "object", properties: { setup: { type: ["string", "null"], maxLength: ENVIRONMENT_SETUP_MAX_BYTES }, onStart: { type: ["string", "null"], maxLength: ENVIRONMENT_SETUP_MAX_BYTES } }, additionalProperties: false },
@@ -267,48 +360,11 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
       catch { throw new HouseholdError("Your environment scripts could not be saved. Check their size and retry."); }
     },
   });
-  // Each request's caller, as the relay vouched for it, and the profile it was given: asked once, at the first tool
-  // check, which comes after the request's body has been read and parsed. A caller not in it has none.
-  const relayed = new WeakMap<PetIdentity, RelayedPet>();
-  const profiles = new WeakMap<PetIdentity, AgentProfile | null>();
-  const profileFor = (caller: PetIdentity): AgentProfile | undefined => {
-    if (!profiles.has(caller)) { const vouched = relayed.get(caller); profiles.set(caller, (vouched && profileOfCaller(vouched)) ?? null); }
-    return profiles.get(caller) ?? undefined;
-  };
-  const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(tool => ({ ...tool, available: caller => { const profile = profileFor(caller); return profile !== undefined && mayUseTool(profile, tool.name) && (!tool.available || tool.available(caller)); }, call: async (caller,args,given)=>{
-    // Fenced by its bot's admission as the call is taken (`revocations`): every tool's work, an approval pending in it
-    // included, stops when its bot loses its access, and never goes on after, whatever recovers since.
-    const fenced = fence?.(caller, given);
-    const signal = fenced ? fenced.signal : given;
-    // Released once the call is over: the fence is never left on its bot's signal.
-    try {
-      const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);
-      return result;
-    } finally { fenced?.release(); }
-  } })), failed);
-  return async (pet: RelayedPet, request: Request): Promise<Response> => {
-    const { pathname } = new URL(request.url);
-    if (pathname === "/mcp") {
-      const incarnation = incarnationOf?.(pet);
-      const caller: PetIdentity = { house: pet.house, pet: pet.pet, ...(incarnation ? { incarnation } : {}) };
-      relayed.set(caller, pet);
-      return mcp(caller, request);
-    }
-    // Hook events report what the caller's own session did, into the mailbox Delivery holds under its name; they reach
-    // no tool. Delivery has mailboxes only for placed bots and helpers and answers any other name {} without acting,
-    // and a caller whose token is not the one published for that placement now (an old VM's, a revoked one, checked
-    // once the payload is read) gets the same answer here, so it never speaks for the agent placed under that name.
-    if (pathname === "/events" && request.method === "POST") {
-      const payload = await request.json().catch(() => undefined);
-      if (!profileOfCaller(pet)) return Response.json({});
-      // The answer may wait for the person; the signal aborts when the agent stops waiting.
-      return Response.json(await delivery.onPayload(pet.house, pet.pet, payload, request.signal));
-    }
-    return new Response("not found\n", { status: 404 });
-  };
+  return tools;
 }
 
-function networkTools(network: Pick<NetworkRequests, "list" | "request">): McpTool<PetIdentity>[] {
+/** Its network's tools: what it may reach, and asking its human for a host. */
+export function networkTools(network: Pick<NetworkRequests, "list" | "request">): McpTool<PetIdentity>[] {
   return [
     {
       name: NETWORK_LIST_TOOL,

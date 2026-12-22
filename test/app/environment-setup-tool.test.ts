@@ -1,14 +1,16 @@
 import { expect, test } from "bun:test";
-import { agentRoutes } from "../../src/app/agent-routes";
+import { agentRoutes, chatTools, environmentTools } from "../../src/app/agent-routes";
 import { PROFILES } from "../../src/core/agent-profile";
 
 function setup(run: (house: string, pet: string) => Promise<{ status: "complete" | "failed" | "skipped"; logPath: string; statusPath: string }>) {
-  const routes = agentRoutes(
-    { onPayload: async () => ({}) },
-    { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) },
-    { find: async () => ({ messages: [], more: false }) },
-    () => PROFILES.bot, undefined, { runEnvironmentSetup: run },
-  );
+  const routes = agentRoutes({
+    delivery: { onPayload: async () => ({}) },
+    profileOfCaller: () => PROFILES.bot,
+    providers: [
+      { id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) },
+      { id: "environment", tools: () => environmentTools({ runEnvironmentSetup: run }) },
+    ],
+  });
   return async (args: object) => {
     const response = await routes({ house: "work", pet: "sibling" }, new Request("http://house/mcp", {
       method: "POST", body: JSON.stringify({ id: 1, method: "tools/call", params: { name: "environment_setup", arguments: args } }),

@@ -12,7 +12,7 @@ import { askRedactedDialog, logSafeAgentEvent } from "./scout-redaction";
 import { ScoutSecretRequests } from "./scout-secrets";
 import { budgetProblems, type HostCapacity } from "../core/resources";
 import { pausedWords, unavailable as unavailableState } from "../core/resource-state";
-import { Scouts, scoutTools } from "./scouts";
+import { Scouts, scoutRunTools, scoutTools } from "./scouts";
 import { agentDirectory, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf } from "../core/agent-profile";
 import { AMBIGUOUS_PLACEMENT, subjectHouse, type AgentSubject } from "../core/egress";
 import { ScoutStorage } from "../infra/scout-storage";
@@ -23,7 +23,7 @@ import { CapabilityTests } from "./capability-test";
 import { scoutsBlock, scoutInstallHosts, scoutNetwork } from "../core/scouts";
 import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
-import { houseFeatures } from "../core/house-features";
+import { featureEnabled } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
 import { Previews, previewTools } from "./previews";
 import { dialPreviewVm, PreviewGateway } from "../infra/preview-gateway";
@@ -89,7 +89,9 @@ import { guardedHomes, HomeLocks } from "./home-locks";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
-import { agentRoutes, toolFailureLog } from "./agent-routes";
+import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type ToolProvider } from "./agent-routes";
+import { memoryTools } from "./memory-tools";
+import { cronTools } from "./cron-tools";
 import type { AgentAdapter } from "../core/agent";
 import { DEFAULT_AGENT, hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placeEffective, readiness, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
@@ -2505,22 +2507,52 @@ export async function startDaemon(deps: DaemonDeps) {
       const loaded = await config.load();
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
       deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
-      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined), {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => connectors.flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))), ...connectorTools(connectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesRoot(paths)), chat, events, (house,pet)=>{ // home-paths: the stores' folder: they write only through handles
-        // A scout's home is in its run's storage, not among the pets' homes.
-        const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
-        return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
-      }, (caller)=>homeAccess.bound(caller.house,caller.pet,caller.incarnation)), diskStatusTool({ last: (house, pet) => monitoring?.last(house, pet), now: Date.now, boot: (house, pet) => pets.bootOf(house, pet), nextSampleAt: () => monitoring?.nextSampleAt() ?? Date.now() + METRICS_INTERVAL_MS, placed: async (house, pet) => {
-        // Who is placed under the name now, in which VM; a sideworker works in its parent's home, mounted where Household placed it.
-        const agent = placed.find(p => p.house === house && p.pet === pet);
-        if (!agent) return undefined;
-        const worker = agent.sideworker;
-        return { placement: placementOf(profileOf(agent)), vm: await pets.vmIncarnation(house, pet), ...(worker ? { parent: { pet: worker.parent, home: worker.parentHome ?? agent.agent.home } } : {}) };
-      } })], {redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
-        toolFailureLog(failures),
+      // Every tool bots are served, provider by provider, in the order they are listed.
+      const toolProviders: ToolProvider[] = [
+        { id: "chat", tools: () => chatTools(chat, histories) },
+        { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => connectors.flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
+        { id: "connectors", tools: () => connectorTools(connectors) },
+        { id: "inboxes", feature: "inboxes", tools: () => inboxTools(deps.inboxEvents, houseInboxes) },
+        { id: "scout-secrets", feature: "scouts", tools: () => [scoutSecretRequests.tool()] },
+        { id: "capabilities", tools: () => capabilityTools(capabilities, (house, secret) => appliedHousehold?.houses.find(item => item.name === house)?.secrets?.find(item => item.name === secret)?.env, drafting) },
+        { id: "scout-drafts", tools: () => scoutDraftTools(scoutDrafts, drafting) },
+        { id: "scouts", feature: "scouts", tools: () => scoutTools(scouts) },
+        { id: "scout-runs", tools: () => scoutRunTools(scouts) },
+        { id: "previews", tools: () => previewTools(previews) },
+        { id: "secret-requests", tools: () => [secretRequestTool(secretRequests)] },
+        { id: "volume-requests", tools: () => [volumeRequestTool(volumeRequests)] },
+        { id: "sideworkers", tools: () => sideworkerTools(sideworkers) },
+        { id: "house-messages", tools: () => houseMessageTools(houseMessages) },
+        { id: "outbox", tools: () => [outboxTool(new PetOutboxFiles(homesRoot(paths)), chat, events, (house, pet) => { // home-paths: the stores' folder: they write only through handles
+          // A scout's home is in its run's storage, not among the pets' homes.
+          const home = placed.find(p => p.house === house && p.pet === pet)?.scout?.homePath;
+          return home ? { files: new PetOutboxFiles(dirname(home)), volume: basename(home) } : undefined;
+        }, (caller) => homeAccess.bound(caller.house, caller.pet, caller.incarnation))] },
+        { id: "disk-status", tools: () => [diskStatusTool({ last: (house, pet) => monitoring?.last(house, pet), now: Date.now, boot: (house, pet) => pets.bootOf(house, pet), nextSampleAt: () => monitoring?.nextSampleAt() ?? Date.now() + METRICS_INTERVAL_MS, placed: async (house, pet) => {
+          // Who is placed under the name now, in which VM; a sideworker works in its parent's home, mounted where Household placed it.
+          const agent = placed.find(p => p.house === house && p.pet === pet);
+          if (!agent) return undefined;
+          const worker = agent.sideworker;
+          return { placement: placementOf(profileOf(agent)), vm: await pets.vmIncarnation(house, pet), ...(worker ? { parent: { pet: worker.parent, home: worker.parentHome ?? agent.agent.home } } : {}) };
+        } })] },
+        { id: "places", tools: () => placeTools(chat) },
+        { id: "memory", tools: () => (memory ? memoryTools(memory) : []) },
+        { id: "crons", tools: () => (crons ? cronTools(crons) : []) },
+        { id: "network", tools: () => networkTools({ list: (h, p) => networkRequests.list(h, p), request: async (h, p, d, r, port, signal) => { scouts.accessFact(h, p, d, "pending"); const result = await networkRequests.request(h, p, d, r, port, signal); scouts.accessFact(h, p, d, result.status); return result; } }) },
+        { id: "environment", tools: () => environmentTools(environment) },
+      ];
+      agentApi = serveAgentApi({ port, secret, handle: agentRoutes({
+        delivery,
+        profileOfCaller: caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined),
+        providers: toolProviders,
+        featureEnabled: (caller, feature) => featureEnabled(appliedHousehold?.houses, caller, feature),
+        guard: { redact: (c, payload) => scouts.redactPayload(c, payload), replied: (c, text) => scouts.recordReply(c, text) },
+        failed: toolFailureLog(failures),
         // Its incarnation as its request comes in: what it then writes into its home is bound to it (`homeAccess.bound`).
-        (caller) => records.incarnations.current(caller.house, caller.pet)?.id,
+        incarnationOf: (caller) => records.incarnations.current(caller.house, caller.pet)?.id,
         // Every tool call's work fenced by its bot's admission (`revocations`).
-        (caller, signal) => revocations.fence(caller, signal)) });
+        fence: (caller, signal) => revocations.fence(caller, signal),
+      }) });
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
       deps.reservedPorts?.add(agentApi.port);
       try {

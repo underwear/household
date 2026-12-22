@@ -10,8 +10,8 @@
  * Next:
  * - Workspace connectors: `connectors: "workspace"`, with a connection's status kept apart from the profile.
  * - B15: parent and disk ownership on agent records, an explicit authority for secrets, scout and utility egress
- *   told apart, and fields for the checks still written as `roleOf(pet) === "bot"` (the tools' own conditions among
- *   them, and the instructions and network grants that still ask the scout and sideworker services).
+ *   told apart, and fields for the checks still written as `roleOf(pet) === "bot"` (the workspace features' tools,
+ *   `featureEnabled`, among them, and the instructions and network grants that still ask the scout and sideworker services).
  */
 export type AgentRole = "bot" | "sideworker" | "scout" | "utility";
 

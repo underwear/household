@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { agentRoutes, toolFailureLog } from "../../src/app/agent-routes";
+import { agentRoutes, chatTools, toolFailureLog } from "../../src/app/agent-routes";
 import { PROFILES } from "../../src/core/agent-profile";
 import { failureLog } from "../../src/app/bot-errors";
 import { HouseMessages, houseMessageTools } from "../../src/app/house-messages";
@@ -15,13 +15,15 @@ import { join } from "node:path";
 /** The agent API's MCP route with `tools` besides its own, logging unexpected failures as the daemon does. */
 function routes(tools: McpTool<PetIdentity>[], secrets: string[] = [], scoutSecrets: string[] = []) {
   const logged: string[] = [];
-  const handle = agentRoutes(
-    { onPayload: async () => ({}) },
-    { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) },
-    { find: async () => ({ messages: [], more: false }) },
-    () => PROFILES.bot, undefined, undefined, undefined, undefined, tools, undefined,
-    toolFailureLog(failureLog((text) => logged.push(text), (_house, pet) => pet === "sibling" ? [...secrets, ...scoutSecrets] : secrets)),
-  );
+  const handle = agentRoutes({
+    delivery: { onPayload: async () => ({}) },
+    profileOfCaller: () => PROFILES.bot,
+    providers: [
+      { id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) },
+      { id: "test", tools: () => tools },
+    ],
+    failed: toolFailureLog(failureLog((text) => logged.push(text), (_house, pet) => pet === "sibling" ? [...secrets, ...scoutSecrets] : secrets)),
+  });
   const call = async (name: string, args: object = {}) => {
     const response = await handle({ house: "work", pet: "sibling" }, new Request("http://house/mcp", {
       method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),

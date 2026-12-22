@@ -1055,8 +1055,13 @@ export class Scouts {
 }
 function mergeFiles(a:ScoutFile[],b:ScoutFile[]){return [...new Map([...a,...b].map(f=>[f.id,f])).values()];}
 
-export function scoutTools(s:Scouts,enabled:(c:PetIdentity)=>boolean):McpTool<PetIdentity>[] {
-  const make=(name:string,description:string,properties:Record<string,unknown>,required:string[],call:(c:PetIdentity,a:Record<string,unknown>,signal?:AbortSignal)=>unknown,self=false):McpTool<PetIdentity>=>({name,description,inputSchema:{type:'object',additionalProperties:false,properties,required},...(self?{}:{available:enabled}),call:async(c,a,signal)=>JSON.stringify(await call(c,a,signal))});
+/** A bot's tools for scouts: find, call and follow its scout runs. The workspace's scouts feature switches them on (its provider's). */
+export function scoutTools(s:Scouts):McpTool<PetIdentity>[] {return allScoutTools(s).filter(each=>!each.self).map(each=>each.tool);}
+/** A scout run's own tools: to its calling bot, and to say it is done. Its profile alone allows them, whatever the workspace's features. */
+export function scoutRunTools(s:Scouts):McpTool<PetIdentity>[] {return allScoutTools(s).filter(each=>each.self).map(each=>each.tool);}
+/** Every scout tool, each with whether it is a run's own (`self`) or its calling bot's. */
+function allScoutTools(s:Scouts):{tool:McpTool<PetIdentity>;self:boolean}[] {
+  const make=(name:string,description:string,properties:Record<string,unknown>,required:string[],call:(c:PetIdentity,a:Record<string,unknown>,signal?:AbortSignal)=>unknown,self=false)=>({self,tool:{name,description,inputSchema:{type:'object',additionalProperties:false,properties,required},call:async(c,a,signal)=>JSON.stringify(await call(c,a,signal))} satisfies McpTool<PetIdentity>});
   const str={type:'string'},id={id:str};
   /** The run an argument names: one that is no string names none (as an unknown id). */
   const runId=(a:Record<string,unknown>)=>{if(typeof a.id!=="string")throw new HouseholdError("Unknown scout run");return a.id;};

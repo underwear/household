@@ -1,0 +1,80 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { HouseFeatures } from "../../src/core/house-features";
+import { waitFor } from "../helpers";
+import { FAKE_HARNESS, FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
+
+/**
+ * What `tools/list` answers each kind of caller of the fixture's daemon, per workspace feature switch and per caller
+ * state: its bot, its sideworker, a scout run (when scouts are on), a name it never placed; a bot revoked, disabled
+ * or whose harness is gone. Each list as its tool names, in order, and the SHA-256 of its whole descriptors as
+ * `tools/list` answers them, so a change in content or order shows.
+ *
+ * Pinned at the commit before the tool providers (C2), and unchanged by them.
+ */
+const SNAPSHOT = join(import.meta.dir, "fixtures", "tools-list-profiles.json");
+type Tools = { name: string }[];
+type Listed = Record<string, { names: string[]; sha256: string }>;
+const pinned = JSON.parse(readFileSync(SNAPSHOT, "utf8")) as Record<string, Listed>;
+
+const WORKER_VM = `household.${FIXTURE.house}.${FIXTURE.worker}`;
+/** The fixture's own switches: scouts, sideworkers, inboxes and previews on, HTTP channels off (their default). */
+const FIXTURE_FEATURES: HouseFeatures = { scouts: true, sideworkers: true, inboxes: true, preview: true, httpChannels: false };
+const featuresOf = (features: HouseFeatures) => ({ features, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+
+/** The lists of the callers the scenario has, its daemon started on the fixture as `prepare` left it. */
+async function listed(prepare: (f: HouseholdFixture) => Promise<void>, before: (f: HouseholdFixture) => Promise<void> = async () => {}): Promise<Listed> {
+  const f = await householdFixture();
+  await before(f);
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  try {
+    const harness = f.agents.has(FAKE_HARNESS);
+    if (harness) await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    const features = (await f.config.load()).houses.find((house) => house.name === FIXTURE.house)!.features ?? {};
+    if (harness && features.sideworkers !== false) await waitFor(() => f.runtime.containers.has(WORKER_VM), 5000);
+    const callers: Record<string, string> = { bot: FIXTURE.bot, sideworker: FIXTURE.worker, unplaced: "ghost" };
+    if (harness && features.scouts) {
+      const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scouts/meter/runs`, { task: "Read the meter" });
+      expect(answer!.status).toBe(201);
+      const scout = (answer!.body as { id: string }).id;
+      await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`), 5000);
+      callers.scout = scout;
+    }
+    await prepare(f);
+    const lists: Listed = {};
+    for (const [kind, pet] of Object.entries(callers)) {
+      const tools = (await f.mcp(pet, { method: "tools/list" })).result.tools as Tools;
+      lists[kind] = { names: tools.map((tool) => tool.name), sha256: createHash("sha256").update(JSON.stringify(tools)).digest("hex") };
+    }
+    return lists;
+  } finally {
+    await daemon.stop();
+  }
+}
+
+const switched = (changes: Partial<HouseFeatures>) => async (f: HouseholdFixture) => { await f.config.setHouseFeatures(FIXTURE.house, featuresOf({ ...FIXTURE_FEATURES, ...changes })); };
+const scenarios: Record<string, { before?: (f: HouseholdFixture) => Promise<void>; prepare?: (f: HouseholdFixture) => Promise<void> }> = {
+  "fixture features": {},
+  "scouts off": { before: switched({ scouts: false }) },
+  "preview off": { before: switched({ preview: false }) },
+  "sideworkers off": { before: switched({ sideworkers: false }) },
+  "inboxes off": { before: switched({ inboxes: false }) },
+  "http channels on": { before: switched({ httpChannels: true }) },
+  "every feature off": { before: switched({ scouts: false, preview: false, sideworkers: false, inboxes: false, httpChannels: false }) },
+  "bot revoked": { prepare: async (f) => { f.revocations.revoke([{ house: FIXTURE.house, pet: FIXTURE.bot }]); } },
+  "bot disabled": { prepare: async (f) => { await f.config.updatePet(FIXTURE.house, FIXTURE.bot, { enabled: false }); await f.reload(); } },
+  "harness gone": { before: async (f) => { f.agents.delete(FAKE_HARNESS); } },
+};
+
+for (const [name, { before, prepare }] of Object.entries(scenarios)) {
+  test(`tools/list per caller: ${name}`, async () => {
+    expect(await listed(prepare ?? (async () => {}), before)).toEqual(pinned[name]!);
+  }, 30_000);
+}
+
+test("the snapshot names no scenario this file does not run", () => {
+  expect(Object.keys(pinned).sort()).toEqual(Object.keys(scenarios).sort());
+});

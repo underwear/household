@@ -22,7 +22,7 @@ test("a scout has no secret_request: only its calling pet asks the owner, with s
   const placementFor=(pet:string)=>pet==="scout-test"?placementOf({role:"scout",parent:"sibling"}):"bot";
   const directory=agentDirectory([{house:"work",pet:"sibling"},{house:"work",pet:"other"},{house:"work",pet:"scout-test",scout:{parent:"sibling"}}],[],["sibling","other","scout-test"].map(pet=>({house:"work",pet,placement:placementFor(pet),sha256:`digest-${pet}`})));
   const profile=(caller:PetIdentity)=>directory.profileOfCaller({...caller,placement:placementFor(caller.pet),generation:`digest-${caller.pet}`});
-  const handler=mcpHandler({name:"test",version:"1"},[scoutRequests.tool(()=>true),secretRequestTool(petRequests)].map(tool=>({...tool,available:(caller:PetIdentity)=>{const found=profile(caller);return found!==undefined&&mayUseTool(found,tool.name)&&(!tool.available||tool.available(caller));}})));
+  const handler=mcpHandler({name:"test",version:"1"},[scoutRequests.tool(),secretRequestTool(petRequests)].map(tool=>({...tool,available:(caller:PetIdentity)=>{const found=profile(caller);return found!==undefined&&mayUseTool(found,tool.name)&&(!tool.available||tool.available(caller));}})));
   const rpc=async(pet:string,method:string,params?:unknown)=>await (await handler({house:"work",pet},new Request("http://localhost/mcp",{method:"POST",body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})}))).json();
   expect((await rpc("scout-test","tools/list")).result.tools).toEqual([]);
   expect((await rpc("sibling","tools/list")).result.tools.map((tool:{name:string})=>tool.name)).toEqual(["scout_secret_escalate","secret_request"]);
