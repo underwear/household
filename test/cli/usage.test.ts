@@ -249,7 +249,8 @@ test("the endpoint, connector and inbox commands go to the daemon: without one, 
   expect((await house("channel", "add", "work", "--kind", "http-endpoint", "--chat", "x")).err).toContain("house endpoint add");
   // A bot token on the command line stays in the shell's history: it is pasted or piped in.
   expect((await house("channel", "add", "work", "--kind", "telegram-dm", "--chat", "1", "--token", `4242:${"A".repeat(35)}`)).err).toContain("a bot token never goes on the command line");
-}, forRuns(7));
+  expect((await house("channel", "add", "work", "--kind", "slack-private", "--chat", "x", "--app-token", `xapp-1-${"2".repeat(24)}`)).err).toContain("an app-level token never goes on the command line");
+}, forRuns(8));
 
 test("an endpoint's callers are said, never assumed: add needs --owner or --guest", async () => {
   for (const args of [[], ["--owner", "--guest"]]) {

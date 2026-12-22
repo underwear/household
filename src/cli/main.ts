@@ -30,7 +30,8 @@ import { connectCodex } from "../app/codex-login";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
 import { update } from "./update";
-import { consoleTerminal } from "./terminal";
+import { consoleTerminal, hiddenLine } from "./terminal";
+import { daemonWatch } from "./telegram/setup-watch";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
@@ -87,11 +88,12 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  add or remove an allowlist entry: host, host:port (443 when left out),
                                  '*.example.com' (its subdomains at any depth, not example.com itself), or
                                  '*' / '*:*' (any public host on 443 / any port; never private addresses)
-  house channel add <workspace> --kind telegram-dm|telegram-private|telegram-group|telegram-plain-group|slack-private [--app-token <xapp-token>] --chat <id> [--bots a,b] [--default a] [--name <name>] [--note <text>]
+  house channel add <workspace> --kind telegram-dm|telegram-private|telegram-group|telegram-plain-group|slack-private [--app-token -] --chat <id> [--bots a,b] [--default a] [--name <name>] [--note <text>]
                                  a chat of the workspace: a private chat with a bot (its token from @BotFather, pasted
                                  when asked or piped in, never on the command line; checked with Telegram as the web UI does; chat:
                                  your Telegram user id), its bots (default: who gets unaddressed messages, and General
-                                 with --forward-general on; needed with two or more)
+                                 with --forward-general on; needed with two or more); a Slack DM takes --app-token -:
+                                 both its tokens asked for (hidden), or piped in one per line
   house channel rm <workspace> <chat>  remove the workspace's channel of that chat
   house owner add|rm <workspace> <platform> <id> [--note <text>]
                                  an owner of the workspace on a platform, by the id it knows them by
@@ -167,7 +169,8 @@ async function startOnboarding(paths: Paths, config: ConfigStore, refresher: Log
       const found = await messengers.memberDm(checked.own.token!, member);
       return { ...checked, chat: found.chat, owner: found.owner };
     },
-    watch: messengers.watch,
+    // With a daemon running, its own setup wait watches the bot (one reader per bot); without one, nothing else reads it.
+    watch: async (token, options) => ((await callControl(paths.socket, "/status")) !== undefined ? daemonWatch(paths)(token, options) : messengers.watch(token, options)),
     checkGroup: messengers.checkGroup,
     codexLogin: (name) => connectCodex(paths, config, name, console.log, refresher),
     claudeSignin: (name, terminal) => signInClaude(terminal, paths, name),
@@ -210,6 +213,17 @@ async function keyValue(given: string | undefined): Promise<string> {
 }
 
 /** All of stdin; typed on a terminal, without echo. */
+/**
+ * An app's two tokens (its bot token and its app-level one), never from the command line: asked for one after the
+ * other on a terminal (hidden), else piped in, one per line.
+ */
+async function appTokens(): Promise<{ token: string; appToken: string }> {
+  if (process.stdin.isTTY) return { token: await hiddenLine("Bot token, xoxb-… (hidden): "), appToken: await hiddenLine("App-level token, xapp-… (hidden): ") };
+  const [token = "", appToken = ""] = (await Bun.stdin.text()).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (!appToken) throw new UsageError("pipe in both tokens, one per line: the bot token (xoxb-…), then the app-level token (xapp-…)");
+  return { token, appToken };
+}
+
 async function readStdin(): Promise<string> {
   if (!process.stdin.isTTY) return Bun.stdin.text();
   const stty = (mode: string) => Bun.spawnSync(["stty", mode], { stdin: "inherit" });
@@ -445,11 +459,14 @@ async function main(argv: string[]): Promise<void> {
     if (kind === "http-endpoint") throw new UsageError("an HTTP endpoint (beta) has its own commands: house endpoint add");
     // The shell's history and the process list keep a command line: a bot token is pasted (hidden) or piped in.
     if (values.token !== undefined) throw new UsageError("a bot token never goes on the command line, where the shell's history and the process list keep it: leave --token out, and paste it when asked (hidden) or pipe it in");
+    // A kind whose app also has an app-level token (Socket Mode) takes both as secrets.
+    const twoTokens = knownChannelKinds().get(kind)?.fields.some((field) => field.key === "appToken") === true;
+    if (values["app-token"] !== undefined && (values["app-token"] !== "-" || !twoTokens)) throw new UsageError(twoTokens ? "an app-level token never goes on the command line, where the shell's history and the process list keep it: give --app-token - and paste it when asked (hidden), or pipe both tokens in, one per line" : `--app-token is not one of ${kind}'s`);
     const household = await config.load();
     if (!findHouse(household, args[1]!)) throw new HouseholdError(`unknown workspace '${args[1]}'`); // before Telegram is asked
     // The web's checks: the token's shape, then Telegram (the bot, Threaded Mode), one bot per house by its id.
-    if (kind === "slack-private" && !values["app-token"]) throw new UsageError("Slack requires --app-token (xapp-…). You can also configure it through Channels in the admin.");
-    const given = { token: await readStdin(), ...(kind === "slack-private" ? { appToken: values["app-token"]! } : {}) };
+    if (twoTokens && !values["app-token"]) throw new UsageError("this kind needs its app-level token too: give --app-token - and paste it when asked (hidden). You can also configure it through Channels in the admin.");
+    const given = twoTokens ? await appTokens() : { token: await readStdin() };
     const { own, also } = await checkFields(knownChannelKinds(), channelChecks(process.env.HOUSEHOLD_TELEGRAM_API), kind, given, { household, house: args[1]! });
     await config.addChannel(args[1]!, { kind, ...own, chat: chat.trim(), pets, default: first, name, note: values.note?.trim() || undefined }, also);
     console.log(`workspace '${args[1]}' is in chat ${chat} (bots: ${pets?.join(", ") || "none yet"})`);

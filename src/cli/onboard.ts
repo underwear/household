@@ -334,7 +334,7 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
     const said = new Set<string>();
     const stop = new AbortController();
     const watching = deps.watch(token, {
-      group: needsGroup,
+      group: needsGroup, house, kind: chosen.kind,
       signal: stop.signal,
       onContact: (found) => { contact = found; t.say(`${green("✓")} message from ${found.name}${found.username ? ` (@${found.username})` : ""}`); },
       onGroup: (found) => {

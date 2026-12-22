@@ -26,7 +26,7 @@
       "src/app/web-routes.ts": 61,
       "src/app/web-views.ts": 2,
       "src/cli/claude-signin.ts": 15,
-      "src/cli/main.ts": 29,
+      "src/cli/main.ts": 27,
       "src/cli/onboard.ts": 37,
       "src/core/agent.ts": 1,
       "src/core/channels.ts": 11,
