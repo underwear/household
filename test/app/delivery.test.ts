@@ -2333,7 +2333,10 @@ test("a submission in flight as the bot becomes unavailable settles as ever: sen
       delivery.setPets([], [pet]);
       finish(outcome === "sent" ? { status: "sent" } : outcome === "stuck" ? { status: "stuck", reason: "uncertain" } : { status: "refused", reason: "busy" });
       await holding;
-      expect(store.byRef("work", "r1" as MessageRef)?.status).toBe(status === "delivered" ? "failed" : status); // a turn lost with the session, once delivered
+      expect(store.byRef("work", "r1" as MessageRef)?.status).toBe(status);
+      // Its VM stopped: a turn lost with the session, once delivered.
+      delivery.stopped("work", "sibling");
+      expect(store.byRef("work", "r1" as MessageRef)?.status).toBe(status === "delivered" ? "failed" : status);
       // Placed again and resumed: only a refusal is typed again.
       delivery.setPets([pet]);
       delivery.resume("work", "sibling");
@@ -2341,6 +2344,30 @@ test("a submission in flight as the bot becomes unavailable settles as ever: sen
       expect(sent.length).toBe(replayed ? 2 : 1);
     } finally { delivery.stop(); }
   }
+});
+
+test("a hold only stops new submissions, and its rollback restores exactly what was: the turn under way stays, a bot paused for its own reason stays paused", async () => {
+  const { delivery, sent, send, store } = setup();
+  try {
+    send("typed", "r1");
+    await waitFor(() => sent.length === 1);
+    await delivery.hold("work", "sibling");
+    // Nothing of its turn is lost by the hold itself: its VM may run on (a publication that fails rolls it back).
+    expect(store.byRef("work", "r1" as MessageRef)?.status).toBe("delivered");
+    send("while held", "r2");
+    await Bun.sleep(5);
+    expect(sent).toHaveLength(1);
+    delivery.release("work", "sibling");
+    await waitFor(() => sent.length === 2);
+    expect(store.byRef("work", "r1" as MessageRef)?.status).toBe("delivered");
+    // Paused for its own reason (disabled, not ready yet): a hold and its rollback leave it paused.
+    await delivery.suspend("work", "sibling");
+    await delivery.hold("work", "sibling");
+    delivery.release("work", "sibling");
+    send("still paused", "r3");
+    await Bun.sleep(5);
+    expect([sent.length, delivery.isSuspended("work", "sibling")]).toEqual([2, true]);
+  } finally { delivery.stop(); }
 });
 
 test("a late outcome never rewrites a row its bot's deletion failed: status changes are conditional", async () => {
