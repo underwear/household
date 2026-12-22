@@ -1852,6 +1852,32 @@ test("a task due while its bot cannot run waits, and fires once when it runs aga
   } finally { await daemon.stop(); }
 }, 15_000);
 
+test("a task never fires for a bot held by the reload that makes it unavailable, while that reload is still publishing", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester());
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", agent: "tester" });
+  await config.setTimezone("UTC");
+  const daemon = await startDaemon({ ...deps, agents, crons: deps.messages.crons });
+  const plane = planes.get(paths.stateDir)!;
+  const publish = plane.reconcile.bind(plane);
+  const { promise: held, resolve: letGo } = Promise.withResolvers<void>();
+  let publishing = false;
+  try {
+    const created = await callMcp(paths, "sibling", { method: "tools/call", params: { name: "cron_create", arguments: { name: "Scheduled probe", body: "Read your own notes silently.", at: new Date(Date.now() + 1_000).toISOString().slice(0, -1) } } });
+    expect(created.result.isError).toBeUndefined();
+    agents.delete("tester");
+    spyOn(plane, "reconcile").mockImplementation(async (...args) => { publishing = true; await held; return publish(...args); });
+    const reloading = callControl(paths.socket, "/reload");
+    await waitFor(() => publishing);
+    await Bun.sleep(2_000); // past its time, the bot still placed but held
+    expect(deps.messages.unfinished("work", "sibling").filter(({ origin }) => origin === "cron")).toEqual([]);
+    letGo();
+    await reloading;
+  } finally { letGo(); await daemon.stop(); }
+}, 15_000);
+
 test("disabled pets stay stopped across daemon restart and enable reuses the same VM", async () => {
   const { paths, config, runtime, deps, network, channels } = setup();
   runtime.output = () => READY;

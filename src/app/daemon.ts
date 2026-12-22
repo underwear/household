@@ -925,7 +925,8 @@ export async function startDaemon(deps: DaemonDeps) {
     (house, pet) => placed.some((item) => item.house === house && item.pet === pet && profileOf(item).crons)
       || unavailable.some((item) => item.house === house && item.pet === pet && profileOf(appliedHousehold?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet) ?? {}).crons),
     (message) => events.info(message), undefined,
-    (house, pet) => placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && active.name(house, pet)) : undefined;
+    // Not while it is held either: a reload making it unavailable holds it before it is no longer placed.
+    (house, pet) => placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && !delivery.isHeld(house, pet) && active.name(house, pet)) : undefined;
   let subjects: StatusReport["subjects"] = [];
   const modelCatalog = new AgentModels({
     agents, configured: () => config.load(), applied: () => ({ keys: appliedHousehold?.keys ?? [], pets: placed }),
