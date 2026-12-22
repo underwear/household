@@ -349,7 +349,12 @@ listed from that channel (`Channel.seenChats`), never polled a second time; any 
 daemon holds one reservation per bot (`channelBotKey`/`inboxBotKey` in `app/kinds.ts`, from `PlatformSpec.botOf`). The
 applied config's channels and inboxes own their bots (`BotReservations.own`, at each reload before they read); the
 setup's wait and a chat list take only a bot nothing owns, and stop (their last confirmation included) before anything
-else reads it, in any workspace. A new reader of a bot goes through it.
+else reads it, in any workspace. A new reader of a bot goes through it. While a reload runs it owns the bots of the
+config before and of the new one together (`ownedDuring`), and lets a bot go to its new owner only once the old readers
+have stopped (the channels that went, the inbox polls `HouseInboxes.drained` waits for), so a reload that fails half
+way leaves nothing that may still read a bot without its reservation. A reader that takes a bot over says the
+subscription it wants (`allowed_updates`): Telegram keeps the last one a reader gave. `house onboard` watches a new
+bot through the daemon's own setup wait when a daemon runs.
 Today: Telegram (several kinds), Slack, an HTTP endpoint, and the built-in web chat.
 
 The flow of a message:
