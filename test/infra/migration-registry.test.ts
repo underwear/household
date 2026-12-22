@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseSync } from "oxc-parser";
 import { inspectMigrations } from "../../src/app/migrations";
 import { HouseholdError } from "../../src/core/errors";
-import { CORE_OWNER, MigrationRegistry, type OwnerMigration } from "../../src/infra/migration-registry";
+import { CORE_OWNER, MigrationRegistry, type OwnerMigration, type StepDatabase, type StepStatement } from "../../src/infra/migration-registry";
 import { CORE_MIGRATIONS, coreMigrations, SCHEMA_HISTORY } from "../../src/infra/sqlite-schema";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
@@ -20,7 +20,8 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex").sl
 /**
  * The source text of a frozen step or helper, as its meaning: its syntax tree (top-level declaration `name` of
  * infra/sqlite-schema.ts, read from the file so that it does not depend on how Bun prints a function) without
- * positions, raw spellings or comments, whitespace in its strings collapsed. Reformatting it changes nothing here.
+ * positions, raw spellings (`'a'` or `"a"`) or comments; every literal's value exactly. Reformatting it changes nothing
+ * here, a string's content does.
  */
 function declaration(program: { body: unknown[] }, name: string): string {
   type Node = { type: string; id?: { name?: string }; declaration?: Node; declarations?: { id: { name?: string } }[] };
@@ -29,13 +30,46 @@ function declaration(program: { body: unknown[] }, name: string): string {
   const node = (program.body as Node[]).find(named);
   if (!node) throw new Error(`no declaration ${name} in sqlite-schema.ts`);
   const found = node.declaration && named(node.declaration) ? node.declaration : node; // `export` is no part of it
-  return JSON.stringify(found, (key, value: unknown) =>
-    ["start", "end", "range", "loc", "raw"].includes(key) ? undefined : typeof value === "string" ? value.replace(/\s+/g, " ").trim() : value,
-  );
+  return JSON.stringify(found, (key, value: unknown) => (["start", "end", "range", "loc", "raw"].includes(key) ? undefined : value));
 }
 
-/** SQL as its meaning: without `--` comments, whitespace collapsed. */
-const sqlOf = (sql: string) => sql.replace(/--[^\n]*/g, " ").replace(/\s+/g, " ").trim();
+/**
+ * SQL as its meaning: outside quotes ('…', "…", `…`), without comments (`--`, `/* *\/`) and with only the spaces that
+ * separate two words; quoted text exactly as it is.
+ */
+function sqlOf(sql: string): string {
+  let out = "", space = false, at = 0;
+  const word = (char: string | undefined) => char !== undefined && /[\w$]/.test(char);
+  const emit = (text: string) => {
+    if (space && word(out.at(-1)) && word(text[0])) out += " ";
+    out += text;
+    space = false;
+  };
+  while (at < sql.length) {
+    const char = sql[at]!;
+    if (char === "'" || char === '"' || char === "`") {
+      let end = at + 1;
+      while (end < sql.length && !(sql[end] === char && sql[end + 1] !== char)) end += sql[end] === char ? 2 : 1; // '' is a quote
+      emit(sql.slice(at, end + 1));
+      at = end + 1;
+    } else if (sql.startsWith("--", at)) {
+      const end = sql.indexOf("\n", at);
+      at = end < 0 ? sql.length : end;
+      space = true;
+    } else if (sql.startsWith("/*", at)) {
+      const end = sql.indexOf("*/", at + 2);
+      at = end < 0 ? sql.length : end + 2;
+      space = true;
+    } else if (/\s/.test(char)) {
+      at++;
+      space = true;
+    } else {
+      emit(char);
+      at++;
+    }
+  }
+  return out;
+}
 
 const schemaSource = () => {
   const path = join(import.meta.dir, "../../src/infra/sqlite-schema.ts");
@@ -44,12 +78,12 @@ const schemaSource = () => {
 
 /** The frozen history's steps, by position: SQL by its text, a function by its source (`name:hash`). */
 const HISTORY_HASHES = [
-  "78c2f2f1a624c3eb", "bc80066fa617934a", "2553789e8d951fb7", "1e448548da982765", "22ef38e8a2be28f1",
-  "ca665c7586a9331e", "placeAndPersonIds:36df8bf0eca30b97", "85642da896ef7f39", "3ff0da4b9e4cf6f8",
-  "recordKeysAndSenders:1f0b81bf2c45f9a3", "recordChannels:574d4a4c2987ed76", "33796a5a81531ea3",
-  "journalsAndChannels:e2ec9d5b31ca256b", "bdeb2c8ebc0ce57e", "5701298cbe15f3d5", "40aa77f4e87dd75e",
-  "8256990fcdcb6e12", "94737dee1ad7897e", "e64d484ad815aa9e", "c65211760209b297", "6dcded1474daf0a3",
-  "8662f05025807896", "5dc00745eb04a98e", "a55fd90c580333e4", "b73c48966fb952d6",
+  "178fd5ec3d16a90c", "87a1105994289d8f", "2553789e8d951fb7", "f1c11916ab3d6aa5", "b7eb33dd4f9a7f7e",
+  "c40e08d919c52350", "placeAndPersonIds:2320bedb2b11c863", "eb5626d640e2bcdc", "d79e3063efe8b878",
+  "recordKeysAndSenders:a09797cf4add3e1a", "recordChannels:03e3ea71119c9dbb", "e4263462f11ae12e",
+  "journalsAndChannels:b3bda1fdc925ade0", "18285a8c4435f07e", "fea5cc1d63ecaa9d", "40aa77f4e87dd75e",
+  "8256990fcdcb6e12", "528552d619d9ed01", "81a6939ed4dc31e1", "d8880d7795414c42", "a585dcc0655223ad",
+  "8662f05025807896", "7ccb05ac8b199a98", "7daed1727f4acaed", "f97cdb790efcae43",
 ];
 
 /**
@@ -59,7 +93,7 @@ const HISTORY_HASHES = [
 const HELPER_HASHES: Record<string, string> = {
   mint: "ba84c8531ec96b1f",
   houseOf: "eacc12d534f14a6c",
-  CHAT_SEARCH: "3d407449586cb1df",
+  CHAT_SEARCH: "50233615658bce1f",
   CHANNEL_MAX: "3f55202992054da8",
   OldChannel: "5d93b0bfe2ebd976",
   channelColumn: "721476faeb321d6c",
@@ -78,9 +112,19 @@ const HELPER_HASHES: Record<string, string> = {
 test("the shared history is frozen: no step is edited, moved or added (a new one goes into CORE_MIGRATIONS)", () => {
   const program = schemaSource();
   const hashes = SCHEMA_HISTORY.map((step) => (typeof step === "string" ? sha(sqlOf(step)) : `${step.name}:${sha(declaration(program, step.name))}`));
-  expect(hashes).toEqual(HISTORY_HASHES);
+  const helpers = Object.fromEntries(Object.keys(HELPER_HASHES).map((name) => [name, sha(declaration(program, name))]));
+  const changed = [
+    ...hashes.flatMap((hash, at) => (hash === HISTORY_HASHES[at] ? [] : [`step ${at + 1}`])),
+    ...(hashes.length === HISTORY_HASHES.length ? [] : [`${hashes.length} steps, not ${HISTORY_HASHES.length}`]),
+    ...Object.keys(HELPER_HASHES).flatMap((name) => (helpers[name] === HELPER_HASHES[name] ? [] : [name])),
+  ];
+  if (changed.length > 0) {
+    throw new Error(
+      `the frozen history changed (${changed.join(", ")}): a past step never changes, a new one goes into CORE_MIGRATIONS. ` +
+        "If only oxc-parser was upgraded (its syntax tree changed), check with git that no step or helper of sqlite-schema.ts changed, then pin the new hashes.",
+    );
+  }
   expect(SCHEMA_VERSION).toBe(HISTORY_HASHES.length);
-  expect(Object.fromEntries(Object.keys(HELPER_HASHES).map((name) => [name, sha(declaration(program, name))]))).toEqual(HELPER_HASHES);
   // Nothing the history runs comes from elsewhere: from other files it takes types only (the registry is no step's).
   type Import = { type: string; importKind?: string; source: { value: string } };
   const imported = (program.body as Import[]).filter((node) => node.type === "ImportDeclaration" && node.importKind !== "type").map((node) => node.source.value);
@@ -89,10 +133,21 @@ test("the shared history is frozen: no step is edited, moved or added (a new one
 
 test("the frozen hashes ignore formatting and comments, not meaning", () => {
   const parse = (source: string) => parseSync("x.ts", source, { sourceType: "module", lang: "ts", preserveParens: false }).program;
-  const base = declaration(parse("function f(db: D) {\n  db.run(`SELECT  1;`);\n}"), "f");
-  expect(declaration(parse("// a note\nexport function f(db: D) { /* why */ db.run(`SELECT 1;`) }"), "f")).toBe(base);
+  const base = declaration(parse("function f(db: D) {\n  db.run(`SELECT 1;`);\n}"), "f");
+  expect(declaration(parse("// a note\nexport function f(db: D) { /* why */ db.run('SELECT 1;') }"), "f")).not.toBe(base); // a template is no string
+  expect(declaration(parse("// a note\nexport function f( db : D ) { /* why */ db.run(`SELECT 1;`,) }"), "f")).toBe(base);
+  expect(declaration(parse("function f(db: D) { db.run(`SELECT  1;`); }"), "f")).not.toBe(base);
   expect(declaration(parse("function f(db: D) { db.run(`SELECT 2;`); }"), "f")).not.toBe(base);
-  expect(sqlOf("CREATE TABLE t (a);\n  -- a note\n  CREATE INDEX i ON t(a);")).toBe(sqlOf("CREATE TABLE t (a); CREATE INDEX i ON t(a);"));
+  expect(sqlOf("CREATE TABLE t (a);\n  -- a note\n  CREATE INDEX i ON t(a);")).toBe(sqlOf("CREATE TABLE t(a); /* why */ CREATE  INDEX i ON t ( a );"));
+  // Whitespace inside a JavaScript string, or inside a quoted SQL value, is meaning.
+  const placeKey = (source: string) => sha(declaration(parse(source), "parsePlaceKey"));
+  const frozen = readFileSync(join(import.meta.dir, "../../src/infra/sqlite-schema.ts"), "utf8");
+  expect(placeKey(frozen)).toBe(HELPER_HASHES.parsePlaceKey!);
+  expect(frozen).toContain('key?.indexOf("@")');
+  expect(placeKey(frozen.replace('key?.indexOf("@")', 'key?.indexOf(" @ ")'))).not.toBe(HELPER_HASHES.parsePlaceKey!);
+  expect(sqlOf("INSERT INTO owner_versions VALUES ('core', 0)")).not.toBe(sqlOf("INSERT INTO owner_versions VALUES ('core ', 0)"));
+  expect(sqlOf("SELECT 'a -- b', \"x  y\" FROM t")).toBe("SELECT'a -- b',\"x  y\"FROM t");
+  expect(sqlOf("SELECT 'it''s  here'")).toBe("SELECT'it''s  here'");
 });
 
 /** Runs the history's steps up to `version` as the Household of that version did (one transaction each). */
@@ -250,31 +305,59 @@ test("a step is synchronous: an async one does not type-check, and one that retu
   // @ts-expect-error: a step returns undefined, never a promise
   const typed: OwnerMigration = async () => {};
   expect(typeof typed).toBe("function");
-  let finished = false;
-  const later = (async (db: Database) => {
+  let late: unknown;
+  const later = (async (db: StepDatabase) => {
+    db.run("INSERT INTO p_seen VALUES ('in the transaction')");
     await Promise.resolve();
-    db.run("INSERT INTO p_notes VALUES ('too late')");
-    finished = true;
+    try {
+      db.run("INSERT INTO p_seen VALUES ('after it')"); // outside any transaction, were it allowed
+    } catch (error) {
+      late = error;
+    }
   }) as unknown as OwnerMigration;
   const path = join(tempDir(), "household.db");
-  const store = new SqliteStore(path, registryOf([], { owner: "notes", migrations: ["CREATE TABLE p_notes (a TEXT)", later] }, { owner: "after", migrations: ["CREATE TABLE p_after (a TEXT)"] }));
+  const store = new SqliteStore(path, registryOf([], { owner: "first", migrations: ["CREATE TABLE p_seen (a TEXT)"] }, { owner: "notes", migrations: ["CREATE TABLE p_notes (a TEXT)", later] }, { owner: "after", migrations: ["CREATE TABLE p_after (a TEXT)"] }));
   expect(store.dataProblems.map(({ owner, kind, error }) => ({ owner, kind, message: error.message }))).toEqual([
     { owner: "notes", kind: "failed", message: "the data of notes could not be upgraded from version 0 to 2 (a step returned a promise: steps run synchronously, inside the transaction): it is left as it was; the next start tries again" },
   ]);
-  await Bun.sleep(0);
+  await Bun.sleep(0); // the step goes on after its await, the store still open
+  expect((late as Error).message).toBe("a migration step's database is used after the step returned: its transaction has ended");
   store.close();
-  expect(finished).toBe(false); // what it did after the transaction found the connection closed
   const db = new Database(path);
-  expect(ownerVersions(db)).toEqual([{ owner: "after", version: 1 }, { owner: "core", version: 0 }]);
+  expect(db.query("SELECT a FROM p_seen").all()).toEqual([]); // neither its write in the transaction nor the late one
+  expect(ownerVersions(db)).toEqual([{ owner: "after", version: 1 }, { owner: "core", version: 0 }, { owner: "first", version: 1 }]);
   expect(tables(db)).not.toContain("p_notes");
   db.close();
 });
 
-test("a step that throws what is not an Error (null) fails its owner only: the database opens, the others migrate", () => {
+test("a step's handle and its statements stop working when the step returns", () => {
+  let kept: { db?: StepDatabase; statement?: StepStatement<{ a: string }> } = {};
   const path = join(tempDir(), "household.db");
-  const store = new SqliteStore(path, registryOf([], { owner: "odd", migrations: [() => { throw null; }] }, { owner: "after", migrations: ["CREATE TABLE p_after (a TEXT)"] }));
+  const store = new SqliteStore(path, registryOf([], { owner: "notes", migrations: ["CREATE TABLE p_notes (a TEXT)", (db) => {
+    const statement = db.query<{ a: string }>("SELECT a FROM p_notes");
+    db.prepare("INSERT INTO p_notes VALUES (?)").run("one");
+    expect(statement.all()).toEqual([{ a: "one" }]);
+    kept = { db, statement };
+    return undefined;
+  }] }));
+  expect(store.dataProblems).toEqual([]);
+  const ended = "a migration step's database is used after the step returned: its transaction has ended";
+  expect(() => kept.db!.run("INSERT INTO p_notes VALUES ('two')")).toThrow(ended);
+  expect(() => kept.db!.query("SELECT 1")).toThrow(ended);
+  expect(() => kept.statement!.get()).toThrow(ended);
+  store.close();
+});
+
+test("a step that throws what is not an Error (null, an object with no prototype) fails its owner only: the database opens, the others migrate", () => {
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path, registryOf([],
+    { owner: "odd", migrations: [() => { throw null; }] },
+    { owner: "bare", migrations: [() => { throw Object.create(null); }] },
+    { owner: "after", migrations: ["CREATE TABLE p_after (a TEXT)"] },
+  ));
   expect(store.dataProblems.map(({ owner, error }) => [owner, error.message])).toEqual([
     ["odd", "the data of odd could not be upgraded from version 0 to 1 (null): it is left as it was; the next start tries again"],
+    ["bare", "the data of bare could not be upgraded from version 0 to 1 (an unknown error): it is left as it was; the next start tries again"],
   ]);
   store.close();
   const db = new Database(path);
@@ -282,60 +365,107 @@ test("a step that throws what is not an Error (null) fails its owner only: the d
   db.close();
 });
 
+test("the store waits for another opener's lock only while it migrates: then its connection waits for none, as before", () => {
+  const store = new SqliteStore(join(tempDir(), "household.db"));
+  expect((store as unknown as { db: Database }).db.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 0 });
+  store.close();
+});
+
+/** Waits (without blocking) until file `path` exists. */
+async function until(path: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!(await Bun.file(path).exists())) {
+    if (Date.now() > deadline) throw new Error(`${path} never came`);
+    await Bun.sleep(2);
+  }
+}
+
 /**
- * Two processes running `body` (TypeScript, given `path`, `MigrationRegistry`, `SqliteStore`, `Database`, `coreMigrations`
- * and `notes`: an owner whose second step holds its transaction 400 ms, so the other comes while it runs) on the
- * database at `path` at once; each prints what it left behind.
+ * A process that waits for file `go`, writes file `ready`, then runs `body` (TypeScript, given `path`, `Database`,
+ * `SqliteStore`, `MigrationRegistry`, `notes`: an owner of one step that inserts a seed) on the database at `path`,
+ * and prints what it left behind.
  */
-async function twice(path: string, body: string): Promise<{ code: number; out: string; err: string }[]> {
+async function second(path: string, files: { go: string; ready: string }, body: string) {
   const src = (file: string) => JSON.stringify(join(import.meta.dir, "../../src/infra", file));
   const script = join(tempDir(), "open.ts");
   await Bun.write(script, `
     import { Database } from "bun:sqlite";
+    import { existsSync, writeFileSync } from "node:fs";
     import { SqliteStore } from ${src("sqlite-store.ts")};
     import { MigrationRegistry } from ${src("migration-registry.ts")};
-    import { coreMigrations } from ${src("sqlite-schema.ts")};
-    const path = process.argv[2];
-    const slow = (db) => { db.run("INSERT INTO p_notes_seeds VALUES (1)"); Bun.sleepSync(400); return undefined; };
-    const notes = { owner: "notes", migrations: ["CREATE TABLE IF NOT EXISTS p_notes_seeds (n INTEGER)", slow] };
+    const path = ${JSON.stringify(path)};
+    const notes = { owner: "notes", migrations: [(db) => { db.run("INSERT INTO p_notes_seeds VALUES (1)"); return undefined; }] };
+    while (!existsSync(${JSON.stringify(files.go)})) Bun.sleepSync(2);
+    writeFileSync(${JSON.stringify(files.ready)}, "");
     ${body}
   `);
-  const runs = [0, 1].map(() => Bun.spawn([process.execPath, script, path], { stdout: "pipe", stderr: "pipe" }));
-  return Promise.all(runs.map(async (run) => ({ code: await run.exited, out: (await new Response(run.stdout).text()).trim(), err: await new Response(run.stderr).text() })));
+  const run = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "pipe" });
+  return async () => ({ code: await run.exited, out: (await new Response(run.stdout).text()).trim(), err: await new Response(run.stderr).text() });
 }
 
 const CLEAN = { code: 0, out: "[]", err: "" };
 
-test("two connections migrating an owner at once: its version is read under the write lock, so its steps run exactly once", async () => {
-  const path = join(tempDir(), "household.db");
-  new SqliteStore(path).close(); // the history and core done: only the owner's steps are left to race
-  const results = await twice(path, `
+test("two connections migrating an owner at once: its version is read under the write lock, so its step runs exactly once", async () => {
+  const dir = tempDir();
+  const path = join(dir, "household.db"), files = { go: join(dir, "go"), ready: join(dir, "ready") };
+  const store = new SqliteStore(path, registryOf([], { owner: "seeds", migrations: ["CREATE TABLE p_notes_seeds (n INTEGER)"] }));
+  store.close();
+  // The other connection starts its migration while this one is inside its step, holding the write lock, and only then
+  // does this one commit: the other must read the version this one records, never the one before.
+  const other = await second(path, files, `
     const db = new Database(path);
     db.run("PRAGMA busy_timeout = 5000");
-    const problems = new MigrationRegistry([coreMigrations(), notes]).migrate(db);
-    console.log(JSON.stringify(problems.map((problem) => problem.error.message)));
+    console.log(JSON.stringify(new MigrationRegistry([notes]).migrate(db).map((problem) => problem.error.message)));
     db.close();
   `);
-  expect(results).toEqual([CLEAN, CLEAN]);
   const db = new Database(path);
-  expect(db.query("SELECT count(*) AS n FROM p_notes_seeds").get()).toEqual({ n: 1 });
-  expect(ownerVersions(db)).toEqual([{ owner: "core", version: 0 }, { owner: "notes", version: 2 }]);
+  const waitForOther = (step: StepDatabase) => {
+    step.run("INSERT INTO p_notes_seeds VALUES (1)");
+    writeFileSync(files.go, "");
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(files.ready)) {
+      if (Date.now() > deadline) throw new Error("the other connection never came");
+      Bun.sleepSync(2);
+    }
+    Bun.sleepSync(20); // past its file, into its migration
+    return undefined;
+  };
+  expect(new MigrationRegistry([{ owner: "notes", migrations: [waitForOther] }]).migrate(db)).toEqual([]);
   db.close();
+  expect(await other()).toEqual(CLEAN);
+  const after = new Database(path);
+  expect(after.query("SELECT count(*) AS n FROM p_notes_seeds").get()).toEqual({ n: 1 });
+  expect(ownerVersions(after).find(({ owner }) => owner === "notes")).toEqual({ owner: "notes", version: 1 });
+  after.close();
 });
 
-test("two stores opening a new database at once: each step of the history and of an owner runs exactly once", async () => {
-  const path = join(tempDir(), "household.db");
-  const results = await twice(path, `
-    const store = new SqliteStore(path, new MigrationRegistry([coreMigrations(), notes]));
-    console.log(JSON.stringify(store.dataProblems.map((problem) => problem.error.message)));
+test("two connections migrating the frozen history at once: each step runs exactly once", async () => {
+  const dir = tempDir();
+  const path = join(dir, "household.db"), files = { go: join(dir, "go"), ready: join(dir, "ready") };
+  const db = new Database(path);
+  db.run("PRAGMA journal_mode = WAL");
+  historyTo(db, V015 - 1);
+  // This connection holds the write lock while the other starts opening at 23, then runs step 24 itself and commits.
+  db.run("BEGIN IMMEDIATE");
+  const other = await second(path, files, `
+    const store = new SqliteStore(path);
+    console.log(JSON.stringify(store.dataProblems));
     store.close();
   `);
-  expect(results).toEqual([CLEAN, CLEAN]);
-  const db = new Database(path);
-  expect(db.query("SELECT count(*) AS n FROM p_notes_seeds").get()).toEqual({ n: 1 });
-  expect(ownerVersions(db)).toEqual([{ owner: "core", version: 0 }, { owner: "notes", version: 2 }]);
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
+  writeFileSync(files.go, "");
+  await until(files.ready);
+  await Bun.sleep(20); // past its file, into its migration
+  const step = SCHEMA_HISTORY[V015 - 1]!;
+  if (typeof step === "string") db.run(step);
+  else step(db);
+  db.run(`PRAGMA user_version = ${V015}`);
+  db.run("COMMIT");
   db.close();
+  expect(await other()).toEqual(CLEAN);
+  const after = new Database(path);
+  expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
+  expect(ownerVersions(after)).toEqual([{ owner: "core", version: 0 }]);
+  after.close();
 });
 
 test("house migrate lists an owner's steps still to run, backs up for them, and never refuses a database for a plugin's newer data", () => {

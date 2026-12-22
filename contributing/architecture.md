@@ -571,9 +571,10 @@ change them in the repository. Calling details of a tool belong in its MCP descr
   `owner_versions`; from there each owner of tables has its own ordered list and version (`infra/migration-registry.ts`):
   Household's core in `CORE_MIGRATIONS` (append new schema changes there), each plugin later. The frozen steps call
   only what is pinned with them: frozen copies of the core helpers they used live in `sqlite-schema.ts`. Steps are
-  synchronous. An owner's pending steps run in one `BEGIN IMMEDIATE` transaction that reads its version, runs them and
+  synchronous, and a function step gets a handle (`StepDatabase`) that stops working when it returns, never the
+  connection. An owner's pending steps run in one `BEGIN IMMEDIATE` transaction that reads its version, runs them and
   records the new version (each history step likewise), so two connections opening the database at once never run a
-  step twice. An owner whose data is newer than the code, or whose upgrade fails, is left as it is, and the database
+  step twice; the store waits for another opener's lock only while it migrates. An owner whose data is newer than the code, or whose upgrade fails, is left as it is, and the database
   still opens (`SqliteStore.dataProblems`, shown by `house status` and `house doctor`); only the core is required
   (newer or failing, the database does not open), and required owners come first. Config migrations
   (`infra/config-migrations.ts`) and state migrations (`app/migrations.ts`) share one append-only id sequence. They

@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Changes, Database, SQLQueryBindings } from "bun:sqlite";
 import { HouseholdError } from "../core/errors";
 
 /*
@@ -17,12 +17,30 @@ import { HouseholdError } from "../core/errors";
 /** Household's own owner: its schema after the frozen history (infra/sqlite-schema.ts `CORE_MIGRATIONS`). */
 export const CORE_OWNER = "core";
 
+/** A statement of a step's handle: usable while the step runs, never after. */
+export interface StepStatement<Row> {
+  get(...params: SQLQueryBindings[]): Row | null;
+  all(...params: SQLQueryBindings[]): Row[];
+  run(...params: SQLQueryBindings[]): Changes;
+}
+
 /**
- * One step of an owner's schema: SQL, or code given the database (inside the owner's transaction). Synchronous: the
- * return type `undefined` makes an async function a type error, and a step that returns a promise anyway fails (it
- * could not finish inside the transaction).
+ * What a function step is given: the database inside its owner's transaction, and only while the step runs. Once it
+ * has returned every call throws (with the statements it made), so nothing it does later can write outside the
+ * transaction. Never the connection itself.
  */
-export type OwnerMigration = string | ((db: Database) => undefined);
+export interface StepDatabase {
+  run(sql: string, params?: SQLQueryBindings[]): Changes;
+  query<Row = unknown>(sql: string): StepStatement<Row>;
+  prepare<Row = unknown>(sql: string): StepStatement<Row>;
+}
+
+/**
+ * One step of an owner's schema: SQL, or code given the database (`StepDatabase`, inside the owner's transaction).
+ * Synchronous: the return type `undefined` makes an async function a type error, and a step that returns a promise
+ * anyway fails (it could not finish inside the transaction).
+ */
+export type OwnerMigration = string | ((db: StepDatabase) => undefined);
 
 /** An owner's steps, in order. */
 export interface OwnerMigrations {
@@ -122,7 +140,13 @@ export class MigrationRegistry {
             db.run(step);
             continue;
           }
-          const result: unknown = step(db);
+          const handle = stepHandle(db);
+          let result: unknown;
+          try {
+            result = step(handle.db);
+          } finally {
+            handle.expire();
+          }
           if (isThenable(result)) {
             result.then(undefined, () => {}); // its own failure is no one's to handle: the step has failed already
             throw new Error("a step returned a promise: steps run synchronously, inside the transaction");
@@ -132,7 +156,7 @@ export class MigrationRegistry {
       }).immediate();
       return newer;
     } catch (cause) {
-      const why = cause instanceof Error ? cause.message : String(cause);
+      const why = describe(cause);
       const from = version === undefined ? "" : ` from version ${version}`;
       const error = new HouseholdError(`${data} could not be upgraded${from} to ${known} (${why}): it is left as it was; the next start tries again`);
       return { owner, kind: "failed", version: version ?? 0, known, error };
@@ -143,3 +167,39 @@ export class MigrationRegistry {
 /** Whether a step's result is a promise (or any thenable): what a synchronous step never returns. */
 const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";
+
+/** What a thrown value says, whatever it is: formatting it never throws. */
+function describe(cause: unknown): string {
+  try {
+    return cause instanceof Error ? cause.message : String(cause);
+  } catch {
+    return "an unknown error";
+  }
+}
+
+/** `db` for one step, until `expire`: then it and its statements throw. */
+function stepHandle(db: Database): { db: StepDatabase; expire(): void } {
+  let live = true;
+  const check = () => {
+    if (!live) throw new Error("a migration step's database is used after the step returned: its transaction has ended");
+  };
+  const statement = <Row>(sql: string): StepStatement<Row> => {
+    check();
+    const prepared = db.prepare<Row, SQLQueryBindings[]>(sql);
+    return {
+      get: (...params) => (check(), prepared.get(...params)),
+      all: (...params) => (check(), prepared.all(...params)),
+      run: (...params) => (check(), prepared.run(...params)),
+    };
+  };
+  return {
+    db: {
+      run: (sql, params = []) => (check(), db.run(sql, params)),
+      query: statement,
+      prepare: statement,
+    },
+    expire: () => {
+      live = false;
+    },
+  };
+}

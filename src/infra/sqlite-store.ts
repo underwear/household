@@ -273,10 +273,16 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   /** `registry`: whose schema it migrates as it opens, after the frozen history; Household's own core unless given. */
   constructor(path: string, registry = new MigrationRegistry([coreMigrations()])) {
     this.db = new Database(path, { create: true, strict: true });
-    // Another connection migrating it as it opens (`migrate`) holds the write lock a while: wait for it.
+    // Another connection migrating it as it opens (`migrate`) holds the write lock a while: wait for it, while this one
+    // migrates only. Then as before: the daemon's writes never block its event loop waiting for a lock.
+    const { timeout } = this.db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!;
     this.db.run("PRAGMA busy_timeout = 5000");
-    this.walMode();
-    this.dataProblems = migrate(this.db, registry);
+    try {
+      this.walMode();
+      this.dataProblems = migrate(this.db, registry);
+    } finally {
+      this.db.run(`PRAGMA busy_timeout = ${timeout}`);
+    }
     this.crons = new CronStore(this.db);
     this.memory = new MemoryStore(this.db);
     this.inboxEvents = new InboxEventStore(this.db);
