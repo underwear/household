@@ -20,7 +20,11 @@ export interface MessageStore {
   cronEvent?(ids: number[], event: AgentEvent): void;
   /** A new message, `received` unless said otherwise (a rejected one is kept as `rejected`). */
   add(house: string, pet: string, draft: MessageDraft, status?: MessageStatus): Message;
-  setStatus(id: number, status: MessageStatus): void;
+  /**
+   * Sets a message's status; with `expected`, only while it still has that one (a bot's deletion failing its queue
+   * meanwhile wins over a late outcome). Whether it was set.
+   */
+  setStatus(id: number, status: MessageStatus, expected?: MessageStatus): boolean;
   setText(id: number, text: string): void;
   /** The message's files, as Household has fetched them now. */
   setAttachments(id: number, attachments: Attachment[]): void;
@@ -286,8 +290,11 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     return toMessage(row);
   }
 
-  setStatus(id: number, status: MessageStatus): void {
-    this.db.run("UPDATE messages SET status = ?, updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id = ?", [status, id]);
+  setStatus(id: number, status: MessageStatus, expected?: MessageStatus): boolean {
+    const changed = expected === undefined
+      ? this.db.run("UPDATE messages SET status = ?, updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id = ?", [status, id])
+      : this.db.run("UPDATE messages SET status = ?, updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id = ? AND status = ?", [status, id, expected]);
+    return changed.changes > 0;
   }
 
   setText(id: number, text: string): void {

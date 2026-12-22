@@ -81,6 +81,16 @@ export type AskPerson = (house: string, pet: string, dialog: DialogQuestion, sig
 export class Delivery {
   private readonly boxes = new Map<string, Mailbox>();
   private readonly suspended = new Set<string>();
+  /**
+   * Bots that cannot run now (unavailable, `hold`): their mailboxes are kept, paused, until a reload places them
+   * again; what reaches them meanwhile is stored and queued, never submitted. Only `setPets` placing one lets go.
+   */
+  private readonly held = new Set<string>();
+  /**
+   * Unavailable bots this run never had a mailbox for (a harness unknown since the start): what reaches them is only
+   * stored, and the mailbox a reload makes once they are placed takes it up from the store.
+   */
+  private readonly waiting = new Set<string>();
   private readonly restarting = new Map<string, (event: AgentEvent) => void>();
   /** How each restart notice's wait (`prepareRestart`) ends at once, by bot. */
   private readonly noticeEnds = new Map<string, () => void>();
@@ -105,43 +115,114 @@ export class Delivery {
     private readonly deliveryPolicy?: (house: string, pet: string) => { blocked: boolean; firstRef?: Message["ref"] },
     /** What a pet may read of a failure (app/bot-errors.ts); the owner's log has the rest. */
     private readonly botErrors: BotErrors = botErrorsOf(failureLog((text) => events.error(text))),
+    /**
+     * The bot's live incarnation (D-37): a mailbox is bound to the one it was made for, and an outcome that comes back
+     * after that one was retired (its bot deleted) changes nothing.
+     */
+    private readonly incarnationOf: (house: string, pet: string) => string | undefined = () => undefined,
   ) {}
+
+  /** Whether nothing goes out to the bot now: held for a restart (`suspend`) or as it cannot run (`hold`). */
+  private paused(name: string): boolean {
+    return this.suspended.has(name) || this.held.has(name);
+  }
+
+  /** Whether `box` is still the bot's mailbox, made for its live incarnation: what any late outcome must check first. */
+  private live(house: string, pet: string, box: Mailbox): boolean {
+    return this.boxes.get(key(house, pet)) === box && box.incarnation === this.incarnationOf(house, pet);
+  }
 
   /**
    * Follows the configured pets; inboxes of pets that stay keep their messages. A pet new to this run gets its
    * queued messages back from the store. Those it had been given before are not typed again (a duplicate is
    * worse than asking the person to repeat): they fail as interrupted. Retained inboxes use the pet's current
    * adapter, including when a reload changes its agent.
+   *
+   * `held`: the bots of the config that cannot run now (unavailable). Each keeps its mailbox, paused (`hold`), its
+   * queue with it; one with no mailbox yet gets one, paused, on the adapter given (none: what reaches it is only stored
+   * until it is placed). A bot placed again resumes on its own mailbox, once its restart lets it (`resume`); queued inbox
+   * events no longer `eligible` for it are taken out first, never given to it. `flush: false` makes the mailboxes
+   * without sending anything yet (`retry` starts each): a reload makes them before the chat routes to them.
    */
-  setPets(pets: PlacedPet[]): void {
+  setPets(pets: PlacedPet[], held: readonly { house: string; pet: string; agent?: PlacedPet["agent"] }[] = [], options: { flush?: boolean; eligible?: (house: string, pet: string, message: Message) => boolean } = {}): void {
+    const flush = options.flush !== false;
     for (const pet of pets) if (pet.enabled === false) this.suspended.add(key(pet.house, pet.pet));
     const wanted = new Map(pets.map((pet) => [key(pet.house, pet.pet), pet]));
+    const kept = new Map(held.filter((each) => !wanted.has(key(each.house, each.pet))).map((each) => [key(each.house, each.pet), each]));
     for (const [name, box] of this.boxes) {
-      if (wanted.has(name)) continue;
+      if (wanted.has(name) || kept.has(name)) continue;
       box.close();
       this.boxes.delete(name);
       this.suspended.delete(name);
+      this.held.delete(name);
+    }
+    for (const name of this.waiting) if (!kept.has(name) || this.boxes.has(name)) this.waiting.delete(name);
+    for (const [name, each] of kept) {
+      this.held.add(name);
+      this.suspended.add(name);
+      if (this.boxes.has(name)) continue;
+      if (!each.agent) { this.waiting.add(name); continue; }
+      this.waiting.delete(name);
+      this.open(each.house, each.pet, each.agent, each.agent.home, false, options.eligible);
     }
     for (const [name, placed] of wanted) {
       const { house, pet, agent } = placed;
       const home = effectivePetHome(placed, agent.home);
+      this.waiting.delete(name);
       const existing = this.boxes.get(name);
       if (existing) {
         existing.agent = agent;
         existing.home = home;
+        // One made before its bot had an incarnation (an upgrade) is that incarnation's from now on.
+        existing.incarnation ??= this.incarnationOf(house, pet);
+        if (this.held.delete(name) && options.eligible) this.withdraw(house, pet, (message) => message.origin === "inbox" && !options.eligible!(house, pet, message));
         continue;
       }
-      const onDropped = (count: number) => this.events.error(`bot ${house}/${pet}: dropped ${count} events over ${this.timing.eventsPerSecond}/s`);
-      const box = new Mailbox(agent, this.timing, onDropped, this.clock);
-      box.home = home;
-      this.boxes.set(name, box);
-      const unfinished = this.store.unfinished(house, pet);
-      for (const message of unfinished) if (message.origin === "inbox" && message.status !== "received") this.mark(message, "received");
-      this.restore(house, pet, box, unfinished.filter((message) => message.status === "received"));
-      this.fail(house, pet, unfinished.filter((message) => message.status !== "received"), "interrupted");
-      if (box.inbox.size > 0) this.events.info(`bot ${house}/${pet}: ${box.inbox.size} queued message(s) from before the restart`);
-      void this.flush(house, pet);
+      this.held.delete(name);
+      this.open(house, pet, agent, home, flush, options.eligible);
     }
+  }
+
+  /** Makes a pet's mailbox and takes up its queue from the store (inbox events no longer `eligible` are rejected). */
+  private open(house: string, pet: string, agent: PlacedPet["agent"], home: string, flush: boolean, eligible?: (house: string, pet: string, message: Message) => boolean): void {
+    const name = key(house, pet);
+    const onDropped = (count: number) => this.events.error(`bot ${house}/${pet}: dropped ${count} events over ${this.timing.eventsPerSecond}/s`);
+    const box = new Mailbox(agent, this.timing, onDropped, this.clock);
+    box.home = home;
+    box.incarnation = this.incarnationOf(house, pet);
+    this.boxes.set(name, box);
+    const unfinished = this.store.unfinished(house, pet);
+    for (const message of unfinished) if (message.origin === "inbox" && message.status !== "received") this.mark(message, "received");
+    const stale = eligible ? unfinished.filter((message) => message.origin === "inbox" && message.status === "received" && !eligible(house, pet, message)) : [];
+    for (const message of stale) this.mark(message, "rejected");
+    this.restore(house, pet, box, unfinished.filter((message) => message.status === "received"));
+    this.fail(house, pet, unfinished.filter((message) => message.status !== "received" && message.status !== "rejected"), "interrupted");
+    if (box.inbox.size > 0) this.events.info(`bot ${house}/${pet}: ${box.inbox.size} queued message(s) from before the restart`);
+    if (flush) void this.flush(house, pet);
+  }
+
+  /**
+   * The bot cannot run now (unavailable): nothing more goes out to it, from this moment (synchronously, before the
+   * caller's next await), and its mailbox stays, paused, with its queue. What was being typed settles as ever (sent,
+   * stuck, or refused and kept), then the rest of its session counts as lost, as for a restart. Only `setPets` placing
+   * it lets go.
+   */
+  async hold(house: string, pet: string): Promise<void> {
+    this.held.add(key(house, pet));
+    await this.suspend(house, pet);
+  }
+
+  /** Whether the bot is held as unavailable (`hold`). */
+  isHeld(house: string, pet: string): boolean {
+    return this.held.has(key(house, pet)) || this.waiting.has(key(house, pet));
+  }
+
+  /** A bot no longer held (a placement that failed to publish): delivery goes on as before. */
+  release(house: string, pet: string): void {
+    const name = key(house, pet);
+    if (!this.held.delete(name)) return;
+    this.suspended.delete(name);
+    void this.flush(house, pet);
   }
 
   /**
@@ -178,7 +259,7 @@ export class Delivery {
    */
   async onPayload(house: string, pet: string, payload: unknown, signal?: AbortSignal): Promise<unknown> {
     const box = this.boxes.get(key(house, pet));
-    if (!box || this.suspended.has(key(house, pet))) return {};
+    if (!box || this.paused(key(house, pet))) return {};
     const { dialogs } = box.agent;
     const dialog = dialogs?.ask(payload);
     const events = box.agent.translate(payload);
@@ -234,11 +315,17 @@ export class Delivery {
    * repeat (a channel replaying) and is dropped. An edit (`edits`) of a message still queued for that pet
    * replaces its text; otherwise it goes as a new message, marked as an edit.
    */
-  send(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued: number } {
+  send(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued: number; waiting?: true } {
     if (draft.ref !== undefined && this.store.byRef(house, draft.ref)) return this.state(house, pet);
     if (draft.edits === undefined) return this.queue(house, pet, draft);
     const latest = this.store.byRef(house, draft.edits);
     const box = this.boxes.get(key(house, pet));
+    // Kept in the store only (a bot with no mailbox yet, held): a queued message just changes there.
+    if (!box && this.waiting.has(key(house, pet)) && latest?.pet === pet && latest.status === "received") {
+      this.store.setText(latest.id, draft.text);
+      this.events.info(`bot ${house}/${pet}: queued message edited`);
+      return this.state(house, pet);
+    }
     // Unseen by the pet, the original just changes (an earlier edit's copy stays an edit). Only the text: the
     // header stays the original's, same sender and place; the edit's own facts (its date) are not shown.
     if (latest?.pet === pet && latest.status === "received" && !box?.sending.some((sending) => sending.id === latest.id) && box?.replace(latest.id, draft.text)) {
@@ -255,7 +342,12 @@ export class Delivery {
    */
   withdraw(house: string, pet: string, match: (message: Message) => boolean): number {
     const box = this.boxes.get(key(house, pet));
-    if (!box) return 0;
+    if (!box) {
+      // Stored only (held with no mailbox yet): taken out in the store, so its mailbox never takes them up.
+      if (!this.waiting.has(key(house, pet))) return 0;
+      const taken = this.store.unfinished(house, pet).filter((message) => message.status === "received" && match(message));
+      return taken.filter((message) => this.mark(message, "rejected")).length;
+    }
     // What is being typed now is handed out already: it stays.
     const taken = box.inbox.withdraw((message) => !box.sending.some(({ id }) => id === message.id) && match(message));
     for (const message of taken) this.mark(message, "rejected");
@@ -379,12 +471,16 @@ export class Delivery {
     this.boxes.get(name)?.close();
     this.boxes.delete(name);
     this.suspended.delete(name);
+    this.held.delete(name);
+    this.waiting.delete(name);
   }
 
   stop(): void {
     for (const box of this.boxes.values()) box.close();
     this.boxes.clear();
     this.suspended.clear();
+    this.held.clear();
+    this.waiting.clear();
   }
 
   /** What the bot is doing as its events tell (idle, busy, dialog); undefined for one Household delivers nothing to. */
@@ -426,7 +522,7 @@ export class Delivery {
   private checkIdle(house: string, pet: string): void {
     const name = key(house, pet);
     const entry = this.idleWaiters.get(name);
-    if (!entry || entry.waiter.held || this.restarting.has(name) || this.suspended.has(name) || !this.idle(house, pet)) return;
+    if (!entry || entry.waiter.held || this.restarting.has(name) || this.paused(name) || !this.idle(house, pet)) return;
     entry.waiter.held = true;
     entry.waiter.idle();
   }
@@ -478,7 +574,7 @@ export class Delivery {
       if (this.restarting.get(name) === observe) this.restarting.delete(name);
       void this.flush(house, pet);
     };
-    const current = () => active && this.boxes.get(name) === box && !this.suspended.has(name);
+    const current = () => active && this.boxes.get(name) === box && !this.paused(name);
     const canSubmit = () => current() && box.inbox.activity === "idle";
     const exec: Exec = (command, stdin) => {
       if (!current()) return Promise.resolve({ ok: false, output: "restart preparation ended" });
@@ -486,7 +582,7 @@ export class Delivery {
     };
     const notify = async () => {
       while (active) {
-        if (this.boxes.get(name) !== box || this.suspended.has(name)) { finish(); return; }
+        if (this.boxes.get(name) !== box || this.paused(name)) { finish(); return; }
         if (!box.flushing && canSubmit() && await box.agent.isIdle?.(exec)) {
           if (!canSubmit()) continue;
           this.events.info(`bot ${house}/${pet}: notifying harness before VM restart`);
@@ -515,24 +611,34 @@ export class Delivery {
 
   /** Admit an already persisted scheduler message; the scheduler commits it atomically with its run. */
   acceptScheduled(house: string, pet: string, message: Message): void {
+    // Its row is the scheduler's: a bot with no mailbox yet takes it up from the store once it has one.
+    if (!this.boxes.has(key(house, pet)) && this.waiting.has(key(house, pet))) return;
     this.box(house, pet).queue(message);
     void this.flush(house, pet);
   }
 
-  private queue(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued: number } {
+  private queue(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued: number; waiting?: true } {
+    if (!this.boxes.has(key(house, pet)) && this.waiting.has(key(house, pet))) {
+      this.store.add(house, pet, draft);
+      this.events.info(`bot ${house}/${pet}: message stored (bot unavailable)`);
+      return this.state(house, pet);
+    }
     const box = this.box(house, pet);
     const message = this.store.add(house, pet, draft);
     box.queue(message);
     if (unfetched(message)) void this.fetch(house, pet, box, message);
-    if (draft.origin === "inbox" && (this.suspended.has(key(house, pet)) || box.inbox.activity !== "idle")) box.inbox.markInboxCatchup();
+    if (draft.origin === "inbox" && (this.paused(key(house, pet)) || box.inbox.activity !== "idle")) box.inbox.markInboxCatchup();
     this.events.info(`bot ${house}/${pet}: message queued (bot is ${box.inbox.activity}, ${box.inbox.size} waiting)`);
     void this.flush(house, pet);
     return this.state(house, pet);
   }
 
-  private state(house: string, pet: string): { activity: Activity; queued: number } {
+  private state(house: string, pet: string): { activity: Activity; queued: number; waiting?: true } {
+    if (!this.boxes.has(key(house, pet)) && this.waiting.has(key(house, pet))) {
+      return { activity: "idle", queued: this.store.unfinished(house, pet).filter((message) => message.status === "received").length, waiting: true };
+    }
     const { inbox } = this.box(house, pet);
-    return { activity: inbox.activity, queued: inbox.size };
+    return { activity: inbox.activity, queued: inbox.size, ...(this.held.has(key(house, pet)) ? { waiting: true as const } : {}) };
   }
 
   private box(house: string, pet: string): Mailbox {
@@ -541,9 +647,18 @@ export class Delivery {
     return box;
   }
 
-  private mark(message: Message, status: MessageStatus): void {
+  /**
+   * Moves a message on from the status it has: never from one it has been given meanwhile (its bot's deletion failing
+   * its queue), which stays. Whether it moved.
+   */
+  private mark(message: Message, status: MessageStatus): boolean {
+    if (message.status === status) return true;
+    if (!this.store.setStatus(message.id, status, message.status)) {
+      this.events.info(`message ${message.id}: not marked ${status}: its status changed meanwhile`);
+      return false;
+    }
     message.status = status;
-    this.store.setStatus(message.id, status);
+    return true;
   }
 
   private fail(house: string, pet: string, messages: Message[], why: "stuck" | "interrupted"): void {
@@ -754,7 +869,7 @@ export class Delivery {
     if (!current()) return;
     box.cancelCronWatch = undefined;
     if (!box.awaiting.some(message => message.origin === "cron")) return;
-    const blocked = () => box.flushing || this.suspended.has(key(house, pet)) || this.restarting.has(key(house, pet)) || box.inbox.activity === "dialog" || box.asking.length > 0;
+    const blocked = () => box.flushing || this.paused(key(house, pet)) || this.restarting.has(key(house, pet)) || box.inbox.activity === "dialog" || box.asking.length > 0;
     if (blocked()) return this.watchCron(house, pet, box);
     const agent = box.agent;
     let idle = false;
@@ -842,7 +957,7 @@ export class Delivery {
    */
   private async flush(house: string, pet: string): Promise<void> {
     const box = this.boxes.get(key(house, pet));
-    if (!box || box.flushing || this.suspended.has(key(house, pet)) || this.restarting.has(key(house, pet)) || this.heldForRelaunch(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
+    if (!box || box.flushing || this.paused(key(house, pet)) || this.restarting.has(key(house, pet)) || this.heldForRelaunch(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
     const firstRef = this.deliveryPolicy?.(house, pet).firstRef;
     if (firstRef) box.inbox.prioritize(firstRef);
     box.flushing = true;
@@ -850,7 +965,7 @@ export class Delivery {
     const name = `bot ${house}/${pet}`;
     try {
       for (let next = box.inbox.next(this.timing.batchMax); next.messages.length > 0; next = box.inbox.next(this.timing.batchMax)) {
-        if (this.suspended.has(key(house, pet)) || this.restarting.has(key(house, pet)) || this.heldForRelaunch(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
+        if (this.paused(key(house, pet)) || this.restarting.has(key(house, pet)) || this.heldForRelaunch(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
         if (next.messages[0]?.origin === "cron" && box.awaiting.some(message => message.origin === "cron")) return;
         if (next.messages[0]?.origin === "inbox" && box.awaiting.some(message => message.origin === "inbox")) { box.inbox.markInboxCatchup(); return; }
         // A fresh mailbox cannot know whether the surviving VM is still working. Probe before
@@ -858,7 +973,7 @@ export class Delivery {
         if (next.messages[0]?.origin === "cron" || next.messages[0]?.origin === "inbox") {
           let idle = false;
           try { idle = await box.agent.isIdle?.(this.execIn(house, pet)) ?? false; } catch { /* retry */ }
-          if (this.boxes.get(key(house, pet)) !== box || this.suspended.has(key(house, pet))) return;
+          if (this.boxes.get(key(house, pet)) !== box || this.paused(key(house, pet))) return;
           if (!idle || box.inbox.activity !== "idle") {
             box.inbox.markInboxCatchup();
             box.retry.schedule(() => void this.flush(house, pet));
@@ -892,7 +1007,7 @@ export class Delivery {
           const sessionEpoch = box.sessionEpoch;
           const needsIdle = scheduled.length > 0 || messages.some(m => m.origin === "inbox");
           const active = () => this.boxes.get(key(house, pet)) === box && box.agent === agent && box.sessionEpoch === sessionEpoch &&
-            !this.suspended.has(key(house, pet)) && !this.restarting.has(key(house, pet)) && !this.heldForRelaunch(key(house, pet)) && !this.deliveryPolicy?.(house, pet).blocked;
+            !this.paused(key(house, pet)) && !this.restarting.has(key(house, pet)) && !this.heldForRelaunch(key(house, pet)) && !this.deliveryPolicy?.(house, pet).blocked;
           const canWait = () => active() && box.inbox.activity !== "dialog";
           result = await agent.send(this.execIn(house, pet), typed.text, () => canWait() && (!needsIdle || box.inbox.activity === "idle"), needsIdle ? {
             canWait,
@@ -913,7 +1028,8 @@ export class Delivery {
         if (typed.accepted) result = { status: "sent" };
         box.sending = [];
         if (result.status !== "sent") box.awaiting = box.awaiting.filter(message => !scheduled.includes(message));
-        if (this.boxes.get(key(house, pet)) !== box) return;
+        // Settled for the mailbox it was typed from, of the incarnation it was typed to: never for one deleted since.
+        if (!this.live(house, pet, box)) return;
         if (result.status !== "sent") box.typed = box.typed.filter((each) => each !== typed);
         if (result.status === "refused") {
           if (messages.some(m => m.origin === "inbox")) box.inbox.markInboxCatchup();

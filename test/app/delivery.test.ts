@@ -55,6 +55,8 @@ function setup(
     /** What runs in the pet's VM (the agent's own calls through Household). */
     exec?: Exec;
     screenDialog?: AgentAdapter["screenDialog"];
+    /** The bot's live incarnation, as the daemon's records have it. */
+    incarnation?: () => string | undefined;
   } = {},
 ) {
   const sends = [...(options.sends ?? [])];
@@ -99,7 +101,7 @@ function setup(
     return options.answer?.(signal);
   };
   const clock = fakeClock();
-  const delivery = new Delivery(log, () => options.exec ?? (async () => ({ ok: true, output: "" })), store, (update) => updates.push(update), ask, timing, clock, undefined, options.memory, options.attachments, options.sanitizeEvent, options.deliveryPolicy);
+  const delivery = new Delivery(log, () => options.exec ?? (async () => ({ ok: true, output: "" })), store, (update) => updates.push(update), ask, timing, clock, undefined, options.memory, options.attachments, options.sanitizeEvent, options.deliveryPolicy, undefined, options.incarnation);
   const pet = { house: "work", pet: "sibling", agent, model: "m", key: "k", keyUse: { kind: "test", env: {}, wire: [] } };
   delivery.setPets([pet]);
   const post = (event: AgentEvent) => delivery.onPayload("work", "sibling", event);
@@ -115,7 +117,7 @@ function setup(
     delivery.send("work", "sibling", { text: `text ${n}`, origin: "chat", ref: `r${n}` as MessageRef, header: fromChat(n, relayed), place });
   /** What each send carried, by Household's ids. */
   const prompts = () => sent.map(({ text }) => idsIn(text));
-  return { delivery, pet, sent, lines, post, has, send, edit, store, updates, statuses, asked, clock, say, prompts, interrupts };
+  return { delivery, pet, agent, sent, lines, post, has, send, edit, store, updates, statuses, asked, clock, say, prompts, interrupts };
 }
 
 test("automatic review decisions remain inline progress after ordinary events exhaust the budget and never become notices", async () => {
@@ -2237,4 +2239,124 @@ test("withdraw takes inbox events still queued out of the pet's queue, kept as r
   expect(sent.map((one) => one.text).join("\n")).toContain("owner's");
   expect(sent.map((one) => one.text).join("\n")).not.toContain("cve");
   delivery.stop();
+});
+
+test("an unavailable bot keeps its mailbox, paused: what reaches it is stored, deduplicated and editable, never submitted, and goes once it is placed again", async () => {
+  const { delivery, pet, sent, send, edit, statuses } = setup();
+  try {
+    await delivery.hold("work", "sibling");
+    delivery.setPets([], [pet]);
+    expect(send("first", "r1")).toMatchObject({ waiting: true, queued: 1 });
+    expect(send("first again", "r1")).toMatchObject({ waiting: true, queued: 1 }); // a channel replaying: dropped
+    edit("r1", "r1e", "first, edited");
+    await Bun.sleep(5);
+    expect(sent).toHaveLength(0);
+    expect(statuses()).toEqual(["first, edited:received"]);
+    // Placed again: its restart resumes it, on the same mailbox.
+    delivery.setPets([pet]);
+    expect(delivery.isHeld("work", "sibling")).toBe(false);
+    delivery.resume("work", "sibling");
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]!.text).toContain("first, edited");
+  } finally { delivery.stop(); }
+});
+
+test("a resume meant for a restart never lets an unavailable bot's queue out", async () => {
+  const { delivery, pet, sent, send } = setup();
+  try {
+    await delivery.hold("work", "sibling");
+    delivery.setPets([], [pet]);
+    send("waits", "r1");
+    delivery.resume("work", "sibling");
+    await Bun.sleep(5);
+    expect(sent).toHaveLength(0);
+    expect(delivery.isHeld("work", "sibling")).toBe(true);
+  } finally { delivery.stop(); }
+});
+
+test("a bot unavailable with no mailbox yet has its messages stored only: edits, withdrawals, then its mailbox takes them up, minus what is no longer for it", async () => {
+  const { delivery, pet, sent, store } = setup();
+  try {
+    delivery.setPets([]);
+    delivery.setPets([], [{ house: "work", pet: "sibling" }]);
+    expect(delivery.send("work", "sibling", { text: "hello", origin: "chat", ref: "r1" as MessageRef })).toMatchObject({ waiting: true, queued: 1 });
+    delivery.send("work", "sibling", { text: "hello, edited", origin: "chat", ref: "r1e" as MessageRef, edits: "r1" as MessageRef });
+    delivery.send("work", "sibling", { text: "event 1", origin: "inbox", ref: "i1" as MessageRef });
+    delivery.send("work", "sibling", { text: "event 2", origin: "inbox", ref: "i2" as MessageRef });
+    // An inbox left meanwhile: its event is taken out in the store.
+    expect(delivery.withdraw("work", "sibling", (message) => message.ref === "i1")).toBe(1);
+    const queued = () => store.unfinished("work", "sibling").map((m) => `${m.text}:${m.status}`);
+    expect(queued()).toEqual(["hello, edited:received", "event 2:received"]);
+    // Placed: what is still for it goes; an inbox event no longer eligible is rejected before anything is dispatched.
+    delivery.setPets([pet], [], { eligible: (_house, _pet, message) => message.ref !== "i2" });
+    delivery.resume("work", "sibling"); // as its restart does
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]!.text).toContain("hello, edited");
+    expect(sent.some(({ text }) => text.includes("event"))).toBe(false);
+    expect(store.byRef("work", "i2" as MessageRef)?.status).toBe("rejected");
+  } finally { delivery.stop(); }
+});
+
+test("a held bot coming back has its queued inbox events checked for eligibility before anything goes", async () => {
+  const { delivery, pet, sent, store } = setup();
+  try {
+    await delivery.hold("work", "sibling");
+    delivery.setPets([], [pet]);
+    delivery.send("work", "sibling", { text: "event 1", origin: "inbox", ref: "i1" as MessageRef });
+    delivery.setPets([pet], [], { eligible: () => false });
+    delivery.resume("work", "sibling");
+    await Bun.sleep(5);
+    expect(sent).toHaveLength(0);
+    expect(store.byRef("work", "i1" as MessageRef)?.status).toBe("rejected");
+  } finally { delivery.stop(); }
+});
+
+test("a submission in flight as the bot becomes unavailable settles as ever: sent is delivered (never replayed), stuck fails, refused stays for later", async () => {
+  for (const [outcome, status, replayed] of [["sent", "delivered", false], ["stuck", "failed", false], ["refused", "received", true]] as const) {
+    let finish!: (result: SendResult) => void;
+    const { delivery, pet, sent, send, store } = setup({ sends: [new Promise<SendResult>((done) => { finish = done; })] });
+    try {
+      send("in flight", "r1");
+      await waitFor(() => sent.length === 1);
+      const holding = delivery.hold("work", "sibling");
+      delivery.setPets([], [pet]);
+      finish(outcome === "sent" ? { status: "sent" } : outcome === "stuck" ? { status: "stuck", reason: "uncertain" } : { status: "refused", reason: "busy" });
+      await holding;
+      expect(store.byRef("work", "r1" as MessageRef)?.status).toBe(status === "delivered" ? "failed" : status); // a turn lost with the session, once delivered
+      // Placed again and resumed: only a refusal is typed again.
+      delivery.setPets([pet]);
+      delivery.resume("work", "sibling");
+      await Bun.sleep(5);
+      expect(sent.length).toBe(replayed ? 2 : 1);
+    } finally { delivery.stop(); }
+  }
+});
+
+test("a late outcome never rewrites a row its bot's deletion failed: status changes are conditional", async () => {
+  let finish!: (result: SendResult) => void;
+  const { delivery, sent, send, store } = setup({ sends: [new Promise<SendResult>((done) => { finish = done; })] });
+  try {
+    send("in flight", "r1");
+    await waitFor(() => sent.length === 1);
+    // The deletion's records first (its queue fails), its mailbox not forgotten yet: the send comes back then.
+    store.forgetBot("work", "sibling");
+    finish({ status: "sent" });
+    await Bun.sleep(5);
+    expect(store.byRef("work", "r1" as MessageRef)?.status).toBe("failed");
+  } finally { delivery.stop(); }
+});
+
+test("a late outcome settles nothing for an incarnation retired since its mailbox was made", async () => {
+  let finish!: (result: SendResult) => void;
+  let life: string | undefined = "life-1";
+  const { delivery, sent, send, store, updates } = setup({ sends: [new Promise<SendResult>((done) => { finish = done; })], incarnation: () => life });
+  try {
+    send("in flight", "r1");
+    await waitFor(() => sent.length === 1);
+    life = "life-2"; // its bot deleted and made again under its name
+    finish({ status: "sent" });
+    await Bun.sleep(5);
+    expect(store.byRef("work", "r1" as MessageRef)?.status).toBe("received");
+    expect(updates.some((update) => update.kind === "delivered")).toBe(false);
+  } finally { delivery.stop(); }
 });
