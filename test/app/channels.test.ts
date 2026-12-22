@@ -38,7 +38,7 @@ test("a second channel on the same bot is dispatched by chat: one poller, each c
       sent.push(`${house}/${pet} ${draft.header?.channel.name} ${draft.place?.split("@")[0]} ${draft.text}`);
       return { activity: "idle" as const, queued: 1 };
     },
-    answered: () => {},
+    answered: () => {}, fenced: () => undefined,
       interrupt: async () => ({ status: "idle" as const }),
     reject: () => true,
   };
@@ -76,7 +76,7 @@ test("hot reload with a real bot: a channel added hears at once, one removed sto
   const lines: string[] = [];
   const events = new EventLog(join(dir, "events.jsonl"), (line) => lines.push(line));
   const sent: string[] = [];
-  const delivery = { send: (_: string, pet: string, draft: MessageDraft) => (sent.push(`${pet} ${draft.text}`), { activity: "idle" as const, queued: 1 }), answered: () => {},
+  const delivery = { send: (_: string, pet: string, draft: MessageDraft) => (sent.push(`${pet} ${draft.text}`), { activity: "idle" as const, queued: 1 }), answered: () => {}, fenced: () => undefined,
       interrupt: async () => ({ status: "idle" as const }), reject: () => true };
   const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
   stops.push(() => chat.stop());
@@ -170,7 +170,7 @@ test("forum channel delivers group audience and owner trust independently of mem
   const api = fakeTelegram(TOKEN); stops.push(api.stop);
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
   const drafts: MessageDraft[] = [];
-  const delivery = {send: (_h:string,_p:string,draft:MessageDraft) => { drafts.push(draft); return {activity:"idle" as const,queued:1}; }, answered:()=>{}, interrupt:async()=>({status:"idle" as const}), reject:()=>true};
+  const delivery = {send: (_h:string,_p:string,draft:MessageDraft) => { drafts.push(draft); return {activity:"idle" as const,queued:1}; }, answered:()=>{}, fenced: () => undefined, interrupt:async()=>({status:"idle" as const}), reject:()=>true};
   const chat = new Chat(delivery,openChannels({state:records,events,telegramApi:api.url}),events,new Dialogs(events),records);
   stops.push(() => chat.stop());
   const groupId = -1001234567890;
@@ -189,7 +189,7 @@ test("a human-created topic is a place for the default bot and replies and live 
   const api = fakeTelegram(TOKEN); stops.push(api.stop);
   const events = new EventLog(join(tempDir(),"events.jsonl"),()=>{});
   const drafts: {pet:string;draft:MessageDraft}[] = [];
-  const delivery = {send:(_h:string,pet:string,draft:MessageDraft)=>{drafts.push({pet,draft});return {activity:"idle" as const,queued:1};}, answered:()=>{}, interrupt:async()=>({status:"idle" as const}),reject:()=>true};
+  const delivery = {send:(_h:string,pet:string,draft:MessageDraft)=>{drafts.push({pet,draft});return {activity:"idle" as const,queued:1};}, answered:()=>{}, fenced: () => undefined, interrupt:async()=>({status:"idle" as const}),reject:()=>true};
   const chat = new Chat(delivery,openChannels({state:records,events,telegramApi:api.url}),events,new Dialogs(events),records); stops.push(()=>chat.stop());
   const groupId=-1001234567890;
   const house:House={name:"work",network:{kind:"allowlist",allow:[]},pets:[{name:"sibling"},{name:"chair"}],people:{owners:[{platform:"telegram",id:String(OLEG)}]},channels:[{kind:"telegram-group",token:TOKEN,chat:String(groupId),pets:["chair","sibling"],default:"sibling"}]};
@@ -248,7 +248,7 @@ for (const kind of ["telegram-private", "telegram-group"] as const) test(kind + 
   const events = new EventLog(join(tempDir(),"events.jsonl"),()=>{});
   const drafts:MessageDraft[]=[];
   let interrupts=0;
-  const delivery={send:(_h:string,_p:string,draft:MessageDraft)=>{drafts.push(draft);return {activity:"idle" as const,queued:1};},answered:()=>{},interrupt:async()=>{interrupts++;return {status:"idle" as const};},reject:()=>true};
+  const delivery={send:(_h:string,_p:string,draft:MessageDraft)=>{drafts.push(draft);return {activity:"idle" as const,queued:1};},answered:()=>{}, fenced: () => undefined,interrupt:async()=>{interrupts++;return {status:"idle" as const};},reject:()=>true};
   const chat=new Chat(delivery,openChannels({state:records,events,telegramApi:api.url}),events,new Dialogs(events),records); stops.push(()=>chat.stop());
   const chatId=kind==="telegram-group"?-1001234567890:OLEG;
   await chat.setHouses([{name:"work",network:{kind:"allowlist",allow:[]},pets:[{name:"sibling"}],people:{owners:[{platform:"telegram",id:String(OLEG)}]},channels:[{kind,token:TOKEN,chat:String(chatId),pets:["sibling"]}]}]);
@@ -298,7 +298,7 @@ test("ordinary Telegram DM routes by default, name and reply without forwarding 
   const drafts: { pet: string; draft: MessageDraft }[] = [];
   const delivery = {
     send: (_h: string, pet: string, draft: MessageDraft) => { drafts.push({ pet, draft }); return { activity: "idle" as const, queued: 1 }; },
-    answered: () => {}, interrupt: async () => ({ status: "idle" as const }), reject: () => true,
+    answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true,
   };
   const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
   stops.push(() => chat.stop());
@@ -332,7 +332,7 @@ test("a solo bot's response to an inbound DM stays unprefixed through the turn's
   const drafts: MessageDraft[] = [];
   const chat = new Chat({
     send: (_house, _pet, draft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; },
-    answered: () => {}, interrupt: async () => ({ status: "idle" as const }), reject: () => true,
+    answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true,
   }, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
   stops.push(() => chat.stop());
   await chat.setHouses([{ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [] },
@@ -399,7 +399,7 @@ test("ordinary DM Stop buttons and /stop target the default, including replies t
   const interrupted: string[] = [];
   const delivery = {
     send: (_h: string, _pet: string, draft: MessageDraft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; },
-    answered: () => {}, interrupt: async (_h: string, pet: string) => { interrupted.push(pet); return { status: "idle" as const }; }, reject: () => true,
+    answered: () => {}, fenced: () => undefined, interrupt: async (_h: string, pet: string) => { interrupted.push(pet); return { status: "idle" as const }; }, reject: () => true,
   };
   const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
   stops.push(() => chat.stop());
@@ -454,7 +454,7 @@ test("Telegram does exactly the same whether a post's look is recorded or the re
     const api = fakeTelegram(TOKEN); stops.push(api.stop);
     const lines: string[] = [];
     const events = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
-    const delivery = { send: () => ({ activity: "idle" as const, queued: 1 }), answered: () => {}, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
+    const delivery = { send: () => ({ activity: "idle" as const, queued: 1 }), answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
     const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
     stops.push(() => chat.stop());
     const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }],
@@ -511,7 +511,7 @@ test("an HTTP endpoint: a request is its owner's message to the bot, under the c
   const records = new SqliteStore(":memory:"); stops.push(() => records.close());
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
   const drafts: MessageDraft[] = [];
-  const delivery = { send: (_h: string, _p: string, draft: MessageDraft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; }, answered: () => {}, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
+  const delivery = { send: (_h: string, _p: string, draft: MessageDraft) => { drafts.push(draft); return { activity: "idle" as const, queued: 1 }; }, answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
   const chat = new Chat(delivery, openChannels({ state: records, events }), events, new Dialogs(events), records);
   stops.push(() => chat.stop());
   const port = freePort();

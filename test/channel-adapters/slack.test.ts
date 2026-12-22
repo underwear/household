@@ -342,7 +342,7 @@ test("a card Slack posts in two pieces gets a reference even when short: Sol's 2
   const config = { kind: "slack-private" as const, token: "xoxb-synthetic", appToken: "xapp-synthetic", chat: "TTEST:DTEST", pets: ["sibling"], default: "sibling" };
   channel.setMainPlace(petPlaceKey("sibling", channelKey(config)));
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, people: { owners: [{ platform: "slack", id: "TTEST:UOWNER" }] }, pets: [{ name: "sibling" }], channels: [config] };
-  const chat = new Chat({ send: () => ({ activity: "idle", queued: 1 }), answered() {}, reject: () => true, interrupt: async () => ({ status: "stopped" }) }, () => new Map([["work", new Map([[channelKey(config), { channel }]])]]), log, new Dialogs(log), state);
+  const chat = new Chat({ send: () => ({ activity: "idle", queued: 1 }), answered() {}, fenced: () => undefined, reject: () => true, interrupt: async () => ({ status: "stopped" }) }, () => new Map([["work", new Map([[channelKey(config), { channel }]])]]), log, new Dialogs(log), state);
   const card = (lines: number, pad: string) => approvalCard(whatsappApprovalPreview("messages.send", { to: "Ann", address: "+34600111222", text: `${Array.from({ length: lines }, () => "ok").join("\n")}${pad}` })!, { account: "me", expiresAt: "2026-12-20T10:00:00.000Z", now: Date.parse("2026-12-20T09:41:00Z") });
   const text = card(720, "x".repeat(2292 - card(720, "").text.length)).text;
   expect(text.length).toBe(2292); // under any fixed threshold of 2,500

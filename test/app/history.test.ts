@@ -51,7 +51,7 @@ async function setup(limits = { ...HISTORY_LIMITS, burst: 100 }) {
       drafts.set(String(draft.ref), draft);
       return { activity: "idle" as const, queued: 1 };
     },
-    answered: () => {},
+    answered: () => {}, fenced: () => undefined,
       interrupt: async () => ({ status: "idle" as const }),
     reject: () => true,
   };

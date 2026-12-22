@@ -1,4 +1,5 @@
 import { HouseholdError } from "../../src/core/errors";
+import { PAUSED_FENCE } from "../../src/app/delivery";
 import { scoutDecision } from "../../src/app/scouts";
 import { SecretRequests } from "../../src/app/secret-requests";
 import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
@@ -77,6 +78,8 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
       return { activity: "idle" as const, queued: 1 };
     },
     answered: (house: string, pet: string) => void calls.push(`answered ${house}/${pet}`),
+    /** Why an answer for the bot may not reach it now (`Delivery.fenced`): none here unless a test says. */
+    fenced: (_house: string, _pet: string): string | undefined => undefined,
     /** Stops as the agent would (`stops`: what it comes to, in turn; then stopped), answering a dialog of Household's first. */
     interrupt: async (house: string, pet: string, answerDialogs: () => Promise<boolean>) => {
       if (await answerDialogs()) {
@@ -618,7 +621,7 @@ test("a channel that cannot open says why, and opens on a later reload", async (
   let problem: string | undefined = "bot secret 'telegram-work' is missing or unreadable";
   const channel = new FakeChannel();
   const late = new Chat(
-    { send: () => (calls.push("send"), { activity: "idle" as const, queued: 1 }), answered: () => {}, reject: () => true, interrupt: async () => ({ status: "idle" as const }) },
+    { send: () => (calls.push("send"), { activity: "idle" as const, queued: 1 }), answered: () => {}, fenced: () => undefined, reject: () => true, interrupt: async () => ({ status: "idle" as const }) },
     (houses) => new Map(houses.map((house) => [house.name, new Map([[KEY, problem ? { problem } : { channel }]])])),
     new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     new Dialogs(new EventLog(join(tempDir(), "events.jsonl"), () => {})),
@@ -689,6 +692,25 @@ test("permissions are not counted with dialogs: an agent that asks often still g
   chat.onDelivery({ kind: "dialog", house: "work", pet: "sibling", dialog: "unknown" });
   await waitFor(() => channel.calls.some((call) => call.includes("is waiting for an answer in the terminal")));
   expect(channel.calls.at(-1)).toBe("notice 🤖 Sibling: Sibling is waiting for an answer in the terminal. Send `/stop` here to cancel the request, or open `house bot attach work sibling`. Messages are kept in the queue until this request is resolved.");
+  await chat.stop();
+});
+
+test("a held bot's dialog (its workspace paused) takes no answer: a press answers why and does nothing, its owner's words are a message", async () => {
+  const { chat, calls, opened, delivery } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  let answered = false;
+  void chat.ask("work", "sibling", color).then((answer) => { answered = answer !== undefined; });
+  await waitFor(() => channel.calls.length === 1);
+  await Bun.sleep(1);
+  // The pause is decided: its bot is held, fenced.
+  delivery.fenced = (house: string, pet: string) => (house === "work" && pet === "sibling" ? PAUSED_FENCE : undefined);
+  expect(await channel.press("post-1", 0, "Red", { place: SIBLING })).toBe(PAUSED_FENCE);
+  await channel.say(text("red", { place: SIBLING }));
+  await Bun.sleep(5);
+  expect(answered).toBe(false);
+  expect(channel.calls.filter((call) => call.startsWith("resolve post-1"))).toEqual([]);
+  expect(calls.map((call) => call.split(":")[0])).toEqual(["send work/sibling red"]);
   await chat.stop();
 });
 

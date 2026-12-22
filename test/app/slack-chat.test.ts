@@ -51,7 +51,7 @@ test("real Socket Mode + Web API SDK → House routing, replies, owner buttons a
   let interrupted: string | undefined;
   const chat = new Chat({
     send: (_house, pet, draft) => { drafts.push({ pet, draft }); return { activity: "idle", queued: 1 }; },
-    answered() {}, reject: () => true,
+    answered() {}, fenced: () => undefined, reject: () => true,
     interrupt: async (_house, pet) => { interrupted = pet; return { status: "stopped" }; },
   }, () => new Map([["work", new Map([[channelKey(config), { channel }]])]]), log, new Dialogs(log), state);
   let envelope = 0;

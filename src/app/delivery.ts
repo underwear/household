@@ -78,6 +78,10 @@ export type AskPerson = (house: string, pet: string, dialog: DialogQuestion, sig
  * with are fetched into the pet's home as it is queued (or, after a restart, as it is due): it waits for them,
  * and so do the messages behind it, never the channel.
  */
+/** What an answer meant for a held bot is told (`Delivery.fenced`): one that can't run, one of a paused workspace. */
+export const HELD_FENCE = "The bot can't run right now: nothing reaches it until it can.";
+export const PAUSED_FENCE = "The workspace is paused: nothing reaches its bots until it runs again.";
+
 export class Delivery {
   private readonly boxes = new Map<string, Mailbox>();
   private readonly suspended = new Set<string>();
@@ -86,6 +90,11 @@ export class Delivery {
    * again; what reaches them meanwhile is stored and queued, never submitted. Only `setPets` placing one lets go.
    */
   private readonly held = new Set<string>();
+  /**
+   * Why each held bot is held, as an answer meant for it is refused (`fenced`): nothing the owner answers (a dialog's
+   * card, its words to a dialog, a stop) reaches its VM while it is held, its VM about to be stopped or stopped.
+   */
+  private readonly fences = new Map<string, string>();
   /**
    * Unavailable bots this run never had a mailbox for (a harness unknown since the start): what reaches them is only
    * stored, and the mailbox a reload makes once they are placed takes it up from the store.
@@ -154,16 +163,18 @@ export class Delivery {
     for (const [name, box] of this.boxes) {
       if (wanted.has(name) || kept.has(name)) continue;
       // A paused workspace's (`frozen`): kept as it is, held, whatever its config lists now.
-      if (frozen(name)) { this.held.add(name); this.suspended.add(name); continue; }
+      if (frozen(name)) { this.held.add(name); this.fences.set(name, PAUSED_FENCE); this.suspended.add(name); continue; }
       box.close();
       this.boxes.delete(name);
       this.suspended.delete(name);
       this.held.delete(name);
+      this.fences.delete(name);
     }
     // A paused workspace's bot with no mailbox yet stays as it is too: what reaches it is still stored.
     for (const name of this.waiting) if ((!kept.has(name) && !frozen(name)) || this.boxes.has(name)) this.waiting.delete(name);
     for (const [name, each] of kept) {
       this.held.add(name);
+      this.fences.set(name, frozen(name) ? PAUSED_FENCE : HELD_FENCE);
       this.suspended.add(name);
       if (this.boxes.has(name)) continue;
       if (!each.agent) { this.waiting.add(name); continue; }
@@ -214,9 +225,10 @@ export class Delivery {
    * (sent, stuck, or refused and kept), and its turn stays as it is until its VM is really stopped (`stopped`), so a
    * hold rolled back (`release`) leaves everything as it was. Only `setPets` placing it lets go for good.
    */
-  async hold(house: string, pet: string): Promise<void> {
+  async hold(house: string, pet: string, why: string = HELD_FENCE): Promise<void> {
     const name = key(house, pet);
     this.held.add(name);
+    this.fences.set(name, why);
     const box = this.boxes.get(name);
     if (!box) return;
     box.retry.cancel();
@@ -229,6 +241,15 @@ export class Delivery {
     if (!this.held.has(name)) return;
     this.restarted(house, pet);
     this.boxes.get(name)?.inbox.markInboxCatchup();
+  }
+
+  /**
+   * Why nothing answered for the bot may reach its VM now, as the owner is told: it is held (`hold`, a paused
+   * workspace's or one that can't run), from the moment that is decided. Undefined while it may.
+   */
+  fenced(house: string, pet: string): string | undefined {
+    const name = key(house, pet);
+    return this.held.has(name) ? this.fences.get(name) ?? HELD_FENCE : undefined;
   }
 
   /** Whether the bot is held as unavailable (`hold`). */
@@ -327,6 +348,8 @@ export class Delivery {
     try {
       if (combined.aborted) return undefined;
       const answer = await this.askPerson(house, pet, dialog, combined);
+      // Held meanwhile (its workspace paused, say): no answer goes to its VM; the dialog stays in its session.
+      if (this.fenced(house, pet) !== undefined) return undefined;
       return combined.aborted ? undefined : answer;
     } finally {
       box.asking.splice(box.asking.indexOf(pending), 1);
@@ -408,7 +431,8 @@ export class Delivery {
   async interrupt(house: string, pet: string, answerDialogs: () => Promise<boolean>): Promise<{ status: "stopped" | "idle" | "failed"; leftover?: string }> {
     const box = this.boxes.get(key(house, pet));
     const name = `bot ${house}/${pet}`;
-    if (!box) return { status: "idle" };
+    // Held: nothing is pressed in its VM (stopped, or about to be): it does nothing meanwhile.
+    if (!box || this.fenced(house, pet) !== undefined) return { status: "idle" };
     // A dialog only seen on screen is not the agent's to be refused: its card goes, and the agent is interrupted.
     const screenOnly = box.asking.length > 0 && box.asking.every(asking => asking.dialog !== undefined && asking.dialog === box.screenAsked);
     if (box.asking.length > 0 && (await answerDialogs()) && !screenOnly) {
@@ -495,6 +519,7 @@ export class Delivery {
     this.boxes.delete(name);
     this.suspended.delete(name);
     this.held.delete(name);
+    this.fences.delete(name);
     this.waiting.delete(name);
   }
 
@@ -503,6 +528,7 @@ export class Delivery {
     this.boxes.clear();
     this.suspended.clear();
     this.held.clear();
+    this.fences.clear();
     this.waiting.clear();
   }
 
@@ -845,6 +871,11 @@ export class Delivery {
         // Not answered with an option (no answer in time, words instead, refused): only the terminal can answer it now.
         this.events.info(`${name}: the dialog on screen was not answered with an option; it stays in the terminal`);
         this.report({ kind: "dialog", house, pet, dialog: "unknown" });
+        return;
+      }
+      // Held since it was asked (its workspace paused): nothing is pressed in its VM.
+      if (this.fenced(house, pet) !== undefined) {
+        this.events.info(`${name}: the dialog on screen was answered after the bot was held; nothing pressed`);
         return;
       }
       // A choice that failed midway may or may not have pressed its key: unknown, and not counted as answered.

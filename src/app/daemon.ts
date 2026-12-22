@@ -110,7 +110,7 @@ import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reserva
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
 import { channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
-import { Delivery } from "./delivery";
+import { Delivery, PAUSED_FENCE } from "./delivery";
 import type { ConnectorSummary } from "../core/connectors";
 import { Dialogs } from "./dialogs";
 import { History, HISTORY_LIMITS } from "./history";
@@ -440,7 +440,8 @@ export async function startDaemon(deps: DaemonDeps) {
     const gone = placed.filter((pet) => reasons.has(pet.house)).map(({ house, pet }) => ({ house, pet }));
     // Held at once (nothing more goes out); what is being typed to them settles on its own, and the caller waits for it
     // before any mailbox may change.
-    const holds = gone.map(({ house, pet }) => delivery.hold(house, pet).catch(() => {}));
+    // Fenced at once too: no answer of its owner's (a dialog's card, a stop) reaches its VM from now (`Delivery.fenced`).
+    const holds = gone.map(({ house, pet }) => delivery.hold(house, pet, PAUSED_FENCE).catch(() => {}));
     const off = (house: string) => unavailableState("workspace", reasons.get(house)!);
     unavailable = [...unavailable.map((each) => (reasons.has(each.house) ? { ...each, state: off(each.house) } : each)), ...gone.map(({ house, pet }): UnplacedPet => ({ house, pet, state: off(house) }))];
     if (gone.length) dropAccess(gone, false, false);
@@ -2039,12 +2040,9 @@ export async function startDaemon(deps: DaemonDeps) {
       const frozen: ReadonlySet<string> = new Set(holding.keys());
       /** The workspaces whose channels and inboxes run: all but those paused. */
       const running = (houses: House[]) => holding.size ? houses.filter((house) => !holding.has(house.name)) : houses;
-      /**
-       * The workspaces as Chat follows them: those running whole, a paused one with its web chat alone (built in, on
-       * this host): its owner reads its history and writes there, and what they write is kept for its bots, which wait,
-       * as for any bot that can't run. None of its other channels opens.
-       */
-      const followed = (houses: House[]) => holding.size ? houses.map((house) => (holding.has(house.name) ? { ...house, channels: [], inboxes: [] } : house)) : houses;
+      /** The paused workspaces' inboxes as written, with why each is paused: what their owner sees (`HouseInboxes.setPaused`). */
+      const pausedInboxes = (paused: ReadonlyMap<string, string>) => new Map(written.houses.filter((house) => paused.has(house.name)).map((house) => [house.name, { reason: paused.get(house.name)!, inboxes: house.inboxes ?? [] }]));
+
       const { household: allowed, clashes } = placeable(configured);
       for (const clash of clashes) events.error(clash);
       // The helpers as this config leaves them, before the deletions run: one whose bot is gone from it (a kept
@@ -2183,13 +2181,16 @@ export async function startDaemon(deps: DaemonDeps) {
         // in the background, and holds it for its whole run, so two never read one bot, whatever order this reload stops
         // and starts them in; the reload waits on no lock. (What the written config gives away is followed by
         // `refreshWritten` and every write, never set here from this read, which a later write may have passed.)
-        houseInboxes.setHouses(running(houses).map((house) => {
+        // A workspace paused until this reload starts its inboxes only at its end, once its publication is in force: a
+        // recovery that fails leaves them unread, shown paused.
+        houseInboxes.setHouses(running(houses).filter((house) => !heldHouses.has(house.name)).map((house) => {
           const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
         }));
         withdrawInboxEvents(running(houses));
-        // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile.
-        houseInboxes.setPaused(new Map(written.houses.filter((house) => holding.has(house.name)).map((house) => [house.name, { reason: holding.get(house.name)!, inboxes: house.inboxes ?? [] }])));
+        // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile. One
+        // this reload is to let go stays so until its end (`heldHouses` until then).
+        houseInboxes.setPaused(pausedInboxes(new Map([...heldHouses, ...holding])));
         for (const pet of configuredWanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
         // A pet gone from the config keeps no grant: the network applied next has none of its. One withheld for an
         // overlapping share only (a temporary hold), or unavailable, keeps its grants and its requests waiting: it is still
@@ -2224,7 +2225,9 @@ export async function startDaemon(deps: DaemonDeps) {
         const agent = agentNamed(household, house, pet);
         return { house, pet, ...(agent ? { agent } : {}) };
       }), { flush: false, frozen, eligible: (house, pet, message) => { const found = houses.find((each) => each.name === house); return !!found && inboxStillFor(found, pet, message.ref); } });
-      await pets.progress.run("opening chat channels", () => chat.setHouses(followed(houses), frozen));
+      // A paused workspace keeps its channels as configured, but only its web chat opens (built in, on this host): its
+      // owner reads its history and writes there, what they write kept for its bots, which wait as any that can't run.
+      await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
@@ -2270,6 +2273,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // Relaunched (or no longer to be): delivery goes on, into the new session once it is ready.
       awaitRelaunches(deferred);
       houseInboxes.setHouses(running(houses));
+      houseInboxes.setPaused(pausedInboxes(holding));
       withdrawInboxEvents(running(houses));
       failedOn = undefined;
       return warnings;

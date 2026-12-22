@@ -9,7 +9,7 @@ import type { Header } from "../../src/core/header";
 import type { Message } from "../../src/core/message";
 import type { DialogAnswer, DialogQuestion } from "../../src/core/dialog";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
-import { Delivery, type AskPerson, type DeliveryUpdate } from "../../src/app/delivery";
+import { Delivery, PAUSED_FENCE, type AskPerson, type DeliveryUpdate } from "../../src/app/delivery";
 import type { AttachmentFetcher } from "../../src/app/attachments";
 import type { Attachment, FileRef } from "../../src/core/attachment";
 import { EventLog } from "../../src/infra/event-log";
@@ -1977,6 +1977,32 @@ test("a dialog only seen on screen is read off it and put to the person; their c
     expect(s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown")).toEqual([{ kind: "dialog", house: "work", pet: "sibling", dialog: "unknown", screen: true }]);
     await waitFor(() => s.updates.some(update => update.kind === "dialog" && update.dialog === undefined));
     expect(s.has("dialog on screen answered from the chat (1)")).toBe(1);
+  } finally { s.delivery.stop(); }
+});
+
+test("a bot held while its dialog waits (its workspace paused) gets no answer: nothing is pressed in its VM, a stop presses nothing, and why is said", async () => {
+  const drawn: ScreenDialog = { question: "Bash command\ndate > now.txt\nDo you want to proceed?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
+  const pressed: string[] = [];
+  const { promise: chosen, resolve: choose } = Promise.withResolvers<DialogAnswer>();
+  const s = setup({ visible: async () => true, answer: () => chosen, screenDialog: {
+    read: async () => drawn,
+    choose: async (_exec, _dialog, key) => { pressed.push(key); return "taken"; },
+  } });
+  try {
+    await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" });
+    await waitFor(() => s.asked.length === 1);
+    expect(s.delivery.fenced("work", "sibling")).toBeUndefined();
+    // The pause is decided as the person answers.
+    await s.delivery.hold("work", "sibling", PAUSED_FENCE);
+    expect(s.delivery.fenced("work", "sibling")).toBe(PAUSED_FENCE);
+    choose({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] });
+    await Bun.sleep(20);
+    expect(pressed).toEqual([]);
+    expect(await s.delivery.interrupt("work", "sibling", async () => false)).toEqual({ status: "idle" });
+    expect(s.interrupts).toEqual([]);
+    // Let go (a hold rolled back): answers reach it again.
+    s.delivery.release("work", "sibling");
+    expect(s.delivery.fenced("work", "sibling")).toBeUndefined();
   } finally { s.delivery.stop(); }
 });
 
