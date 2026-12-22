@@ -142,10 +142,10 @@ export interface DaemonDeps {
   keepers?: ReadonlyMap<string, Keeper>;
   network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut" | "gate">;
   /**
-   * Who has lost access now, shared with the gateway (`HostNetworkPlaneOptions.gate`): every point that admits an
-   * agent's request checks it. One of its own when not given (the gateway then checks only what it publishes).
+   * Who has lost access now, the one the gateway checks (`HostNetworkPlaneOptions.gate`): every point that admits an
+   * agent's request checks it.
    */
-  revocations?: Revocations;
+  revocations: Revocations;
   pets: PetPlane;
   events: EventLog;
   messages: MessageStore;
@@ -326,8 +326,9 @@ export async function startDaemon(deps: DaemonDeps) {
    * Who has lost access now (`Revocations`): every point that admits an agent's request checks it. The gateway's own,
    * one and the same: a gateway checking another set would admit what the daemon revokes.
    */
-  const revocations = deps.revocations ?? (network.gate instanceof Revocations ? network.gate : new Revocations());
-  if (network.gate && network.gate !== revocations) throw new Error("the gateway checks another revocation set than the daemon's");
+  const { revocations } = deps;
+  // Required at the boundary: a gateway with no gate, or another set, would admit what the daemon revokes.
+  if (network.gate !== revocations) throw new Error(network.gate ? "the gateway checks another revocation set than the daemon's" : "the gateway checks no revocation set: give it the daemon's");
   // The database's schema migrated when it opened; the config's and the records' go here, in their order.
   // This install's own key: what is noted of a credential or a URL (times, provenance, a rename's plan) is keyed with it.
   const credentialKey = installKey(installKeyFile(paths.stateDir));

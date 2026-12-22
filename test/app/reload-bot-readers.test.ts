@@ -105,7 +105,7 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
     return digest();
   };
   const running = await startDaemon({
-    paths, config, agents: knownAgents(), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), pets: services.pets, events,
+    paths, config, agents: knownAgents(), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), revocations: services.revocations, pets: services.pets, events,
     messages: store, records: store, history: { search: async () => ({ records: [], more: false }) },
     openChannels: openChannels({ state: store, events, telegramApi: api.url, reservations }), channelChecks: new Map(), telegramApi: api.url, sessions: store, inboxPoller, reservations, writtenBots,
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
