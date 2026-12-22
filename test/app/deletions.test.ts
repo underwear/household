@@ -1257,3 +1257,21 @@ test("a sideworker cut off mid-start by the upgrade starts after it: its task go
     expect(tasks()).toBe(1);
   } finally { await again.stop(); }
 }, 30_000);
+
+test("records the upgrade could not read are in the status (house doctor) until the owner drops them through the API; the rest moved", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  backToV016(f.paths.database);
+  const raw = new Database(f.paths.database);
+  raw.run("UPDATE state SET value = 'not a list' WHERE key = 'scouts.runs.v1'");
+  raw.close();
+  const status = async () => (await callControl<StatusReport>(f.paths.socket, "/status"))!.unreadableAgents;
+  const daemon = await f.start();
+  try {
+    expect(await status()).toBe(1);
+    expect(f.read((store) => storedWorkers(store.agentRecords).map(({ name }) => name))).toEqual([FIXTURE.worker]);
+    expect((await f.api("DELETE", "/api/unreadable-agents"))!.body).toEqual({ forgotten: 1 });
+    expect(await status()).toBeUndefined();
+    expect((await f.api("DELETE", "/api/unreadable-agents"))!.body).toEqual({ forgotten: 0 });
+  } finally { await daemon.stop(); }
+}, 20_000);

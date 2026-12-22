@@ -3,11 +3,11 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { unreadableAgents } from "../../src/app/agent-records";
+import { daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "../../src/app/agent-records";
+import { vmFindings } from "../../src/app/doctor";
 import { inspectMigrations } from "../../src/app/migrations";
 import { Scouts } from "../../src/app/scouts";
 import { scoutProjection, sideworkerProjection, workspaceAllocations } from "../../src/core/agent-records";
-import { HouseholdError } from "../../src/core/errors";
 import { workspaceBudget, type ResourceAllocation } from "../../src/core/resources";
 import { CORE_OWNER, MigrationRegistry, type StepDatabase } from "../../src/infra/migration-registry";
 import { CORE_MIGRATIONS, UNREADABLE_AGENTS_KEY } from "../../src/infra/sqlite-schema";
@@ -134,27 +134,65 @@ test("a second record for a name or a run id, or one with no workspace or name, 
       { key: "scouts.runs.v1", why: "no workspace or id", entry: { house: "work" } },
     ]);
     // Said by count, never by what they hold.
-    const said = unreadableAgents(store)!;
-    expect(said).toStartWith("5 record(s) of sideworkers or scout runs from before this version could not be read");
-    expect(said).not.toContain("/elsewhere");
-    expect(unreadableAgents(new SqliteStore(":memory:"))).toBeUndefined();
+    // `house doctor` says how many, never what they hold, and how to drop them once looked at.
+    expect(unreadableAgentCount(store)).toBe(5);
+    const [finding] = vmFindings({ unreadableAgents: unreadableAgentCount(store) });
+    expect(finding).toEqual({ ok: true, warning: true, text: unreadableAgentsLine(5) });
+    expect(finding!.text).toStartWith("5 record(s) of sideworkers or scout runs from before this version could not be read");
+    expect(finding!.text).toContain("house migrate forget-unreadable");
+    expect(finding!.text).not.toContain("/elsewhere");
+    expect(forgetUnreadableAgents(store)).toBe(5);
+    expect([unreadableAgentCount(store), store.get(UNREADABLE_AGENTS_KEY), vmFindings({})]).toEqual([0, undefined, []]);
   } finally { store.close(); }
 });
 
-test("records that are no list stop the move with the key's name only, never its value; the database stays as it was", () => {
-  for (const raw of ["{ half a record sk-secret-value", "null", "{}", '"text sk-secret-value"']) {
+test("records that are no list are set aside whole, as their text: the move goes on, the start is never stopped by them", () => {
+  for (const raw of ["{ half a record", "null", "{}", '"text"']) {
     const path = join(tempDir(), "household.db");
-    v016Database(path, { "scouts.runs.v1": raw });
-    let error: unknown;
-    try { new SqliteStore(path).close(); } catch (caught) { error = caught; }
-    expect(error).toBeInstanceOf(HouseholdError);
-    expect((error as Error).message).toContain("the records under scouts.runs.v1 are not a list Household can read");
-    expect((error as Error).message).not.toContain("sk-secret-value");
-    expect(ownerVersion(path)).toBe(0);
-    const db = new Database(path, { readonly: true });
-    expect(db.query<{ value: string }, []>("SELECT value FROM state WHERE key = 'scouts.runs.v1'").get()!.value).toBe(raw);
-    db.close();
+    v016Database(path, { "scouts.runs.v1": raw, "sideworkers.v1": JSON.stringify(WORKERS.slice(0, 1)) });
+    const store = new SqliteStore(path);
+    try {
+      expect(ownerVersion(path)).toBe(CORE_MIGRATIONS.length);
+      expect(store.agentRecords.list().map(({ name }) => name)).toEqual([WORKERS[0]!.name]);
+      expect(JSON.parse(store.get(UNREADABLE_AGENTS_KEY)!)).toEqual([{ key: "scouts.runs.v1", why: "not a list", entry: raw }]);
+      expect(store.get("scouts.runs.v1")).toBeUndefined();
+    } finally { store.close(); }
   }
+});
+
+test("a budget reads only a workspace's agents not ended, their envelope alone, in the order they came", () => {
+  const path = join(tempDir(), "household.db");
+  legacy(path);
+  const store = new SqliteStore(path);
+  try {
+    const live = store.agentRecords.live("work");
+    expect(live.map(({ name }) => name)).toEqual(["sw-old", "sw-new", "sw-closing", "scout-cleanup", "scout-probe", "scout-live"]);
+    expect(live.every((row) => !("data" in row) && !("agentId" in row))).toBe(true);
+    expect(store.agentRecords.live("home").map(({ name }) => name)).toEqual(["sw-orphan"]);
+    expect(workspaceAllocations(live, "work")).toEqual(workspaceAllocations(store.agentRecords.list(), "work"));
+  } finally { store.close(); }
+});
+
+test("the daemon's config checks a save against what runs now, from the database open then: none open, nothing runs", async () => {
+  const dir = tempDir();
+  const path = join(dir, "household.yaml");
+  await Bun.write(path, "houses:\n  work:\n    resources: { cpus: 4, memoryMiB: 8192 }\n    network: { allow: [] }\n    pets:\n      sibling: { cpus: 2, memoryMiB: 1024 }\n");
+  const store = new SqliteStore(join(dir, "household.db"));
+  let open: SqliteStore | undefined;
+  const config = daemonConfig(path, () => open?.agentRecords, () => []);
+  try {
+    store.agentRecords.insert({ agentId: "agt-1", house: "work", name: "sw-one", role: "sideworker", parent: "sibling", created: 1 }, sideworkerProjection({ cpus: 2, memoryMiB: 1024 }), "{}");
+    // No database open (before the daemon's): nothing counts.
+    await config.updatePet("work", "sibling", { cpus: 3 });
+    await config.updatePet("work", "sibling", { cpus: 2 });
+    open = store;
+    await expect(config.updatePet("work", "sibling", { cpus: 3 })).rejects.toThrow("its enabled bots and the sideworkers and scouts running now would take 5 vCPU");
+    await expect(config.addPet("work", "sw-one")).rejects.toThrow("'sw-one' is the name of a sideworker or scout running in workspace 'work'");
+    // Being closed, it holds its name, no longer the budget.
+    store.agentRecords.update("agt-1", sideworkerProjection({ closing: true, cpus: 2, memoryMiB: 1024 }), "{}");
+    await config.updatePet("work", "sibling", { cpus: 3 });
+    await expect(config.addPet("work", "sw-one")).rejects.toThrow("is the name of a sideworker or scout");
+  } finally { store.close(); }
 });
 
 test("v0.16 refuses the moved database in plain words: as it opens, at a start's check, and the moved records stay", () => {

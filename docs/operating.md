@@ -20,6 +20,8 @@ house migrate restore <backup>
 
 An older release refuses a config or database a newer one has changed, so restore the copy too.
 
+If an update finds records of sideworkers or scout runs it cannot read, it keeps them aside, as they were, and runs without them; `house doctor` says how many. Once you have looked, `house migrate forget-unreadable` drops them.
+
 ## Run it in the background
 
 To keep Household running after you log out and after a reboot, run `house start` as a launchd service on a Mac or a systemd user service on Linux. The service must:

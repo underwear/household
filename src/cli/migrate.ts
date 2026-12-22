@@ -10,12 +10,15 @@ import type { Paths } from "../infra/paths";
 import { SqliteStore } from "../infra/sqlite-store";
 import { installKey, installKeyFile } from "../infra/secrets";
 import { noSuchForm } from "./usage";
+import { api } from "./commands";
 
 export const MIGRATE_USAGE = `  house migrate                  where the config and the database stand against this Household, and what is to run
                                  (the daemon runs it when it starts, after copying both aside)
   house migrate apply            run it now (daemon stopped): the config and the database are copied aside first
   house migrate backups          the copies taken before migrating, newest first
-  house migrate restore <backup> put one back (daemon stopped); the current config and database are moved aside`;
+  house migrate restore <backup> put one back (daemon stopped); the current config and database are moved aside
+  house migrate forget-unreadable  drop the sideworkers' and scout runs' records from before this version that could
+                                 not be read (house doctor says how many; Household runs without them)`;
 
 async function daemonRunning(paths: Paths): Promise<boolean> {
   return (await callControl(paths.socket, "/status")) !== undefined;
@@ -75,6 +78,11 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     const aside = restoreBackup(paths, name);
     console.log(`restored ${name}; the config and database it replaced are in ${aside}`);
     console.log("a backup from before an update needs the Household it was taken with: check out that version before you start");
+    return true;
+  }
+  if (verb === "forget-unreadable" && !name) {
+    const { forgotten } = await api<{ forgotten: number }>(paths, "DELETE", "/api/unreadable-agents");
+    console.log(forgotten ? `${forgotten} unreadable record(s) dropped` : "no unreadable records");
     return true;
   }
   throw noSuchForm("migrate", args, MIGRATE_USAGE);

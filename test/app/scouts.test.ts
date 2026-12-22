@@ -1016,3 +1016,15 @@ test('a start ends every run a restart cut off in one write: one that cannot be 
  expect(registry.list().map(r=>r.state)).toEqual(['cleanup','cleanup']);
  await scouts.stop();
 });
+
+test('a run waiting for its owner is recorded so: the budget and workspace_resources show it waiting, then running again',async()=>{
+ const {scouts,cards,registry}=fixture();
+ const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
+ const shown=()=>[storedRuns(registry).find(r=>r.id===id)!.status,workspaceAllocations(registry.live('work'),'work').find(a=>a.name===id)!.state];
+ expect(shown()).toEqual(['running','running']);
+ await scouts.parentSend({house:'work',pet:id},'Result');await settle();
+ expect(shown()).toEqual(['waiting_owner','waiting_owner']);
+ cards[0]!.resolve('no');await settle();
+ expect(shown()).toEqual(['running','running']);
+ await scouts.stop();
+});

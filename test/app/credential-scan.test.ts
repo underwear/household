@@ -373,6 +373,7 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("DELETE", `${W}/pets/chair?files=keep`, undefined, 200);
   await scan("DELETE", "/api/keys/api", undefined, 200);
   await scan("DELETE", "/api/kept-vms/work/old?vm=id:o", undefined, 200);
+  await scan("DELETE", "/api/unreadable-agents", undefined, 200);
   await scan("DELETE", "/api/houses/spare?files=keep", undefined, 200);
   await scan("DELETE", "/api/houses/lab?files=keep", undefined, 200);
 

@@ -50,6 +50,9 @@ export interface AgentProjection {
 /** One record: its envelope, and the role's data as JSON (`data`), the role's alone. */
 export interface AgentRecord extends AgentIdentity, AgentProjection { data: string }
 
+/** What a workspace's budget reads of a record: its envelope's name, role, state and resources. */
+export type AgentAllocationRow = Pick<AgentRecord, "house" | "name" | "role" | "state" | "status" | "cpus" | "memoryMiB">;
+
 /** A number, or 0 where a record from before has none (a guard: no such record holds a budget). */
 const amount = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
 
@@ -85,7 +88,7 @@ export function scoutProjection(run: { status?: unknown; cleanupPending?: boolea
  * The configured bots themselves are added by `workspaceBudget` and `liveTake`. One function for every check: a save's
  * (`ConfigStore`), a spawn's admission, and what the owner and the bots are shown.
  */
-export function workspaceAllocations(records: readonly Pick<AgentRecord, "house" | "name" | "role" | "state" | "status" | "cpus" | "memoryMiB">[], house: string, resident: readonly ResourceAllocation[] = []): ResourceAllocation[] {
+export function workspaceAllocations(records: readonly AgentAllocationRow[], house: string, resident: readonly ResourceAllocation[] = []): ResourceAllocation[] {
   const held = records.filter((record) => record.house === house && record.state !== "ended");
   const of = (role: AgentRole) => held.filter((record) => record.role === role).map((record): ResourceAllocation => ({
     name: record.name, kind: role, cpus: record.cpus, memoryMiB: record.memoryMiB,

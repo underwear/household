@@ -18,7 +18,7 @@ const forgets = (scope: string) => ({ forgets: scope });
 
 export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "agents.last-placement.", scope: "bot", forget: forgets("placement record") },
-  { prefix: "agents.unreadable.v1", scope: "workspace", forget: kept("entries from before the agents' records that could not become one, kept as they were for the owner (the daemon's log says so at each start)") },
+  { prefix: "agents.unreadable.v1", scope: "workspace", forget: kept("entries from before the agents' records that could not become one, kept as they were for the owner: house doctor counts them, house migrate forget-unreadable drops them") },
   { prefix: "capabilities.drafts.v1.", scope: "workspace", forget: forgets("capability drafts") },
   { prefix: "capabilities.revisions.v1.", scope: "workspace", forget: kept("the owner's history of a capability: names the bot whose draft the owner applied; no bot reads it") },
   { prefix: "capabilities.tests.v1.", scope: "workspace", forget: kept("a capability's test results (from before v2, migrated)") },
