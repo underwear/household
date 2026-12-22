@@ -71,7 +71,7 @@ A reload (`house reload`, any CLI or web edit) re-reads the config and applies i
 and key (`placeEffective` in `app/agents.ts`), publish the gateway policy, reconcile the VMs, reopen what changed in the
 channels. A config that does not parse stops it before anything is touched. Past that, a problem stays where it is: a
 bot whose harness, model or key is wrong runs on its last working model or is unavailable (stopped and kept), and the
-rest apply. A workspace whose config cannot apply as a whole (an owner its platform cannot have, its enabled bots
+rest apply. A workspace whose config cannot apply as a whole (an owner its platform cannot have, on a platform it has, its enabled bots
 past its budget, what else `workspaceProblems` in `core/workspace-problems.ts` finds: a channel's fields its kind
 refuses, its channels' bots and defaults, a bot two workspaces share, its volumes, capabilities and scout blueprints,
 two secrets on one variable: `workspaceVerdict` in `app/daemon.ts`, from the config alone, the same rules `ConfigStore`
@@ -585,6 +585,14 @@ change them in the repository. Calling details of a tool belong in its MCP descr
   checks that need the adapters (harness, model, key, host capacity, owners) are `configCheck` in `app/kinds.ts`.
   What keeps one workspace from applying is never a reason to refuse the file (`workspaceProblems`): the daemon pauses
   that workspace, and an edit that adds such a problem is refused with the check's own words.
+  What only an adapter or a registry can read is opaque to the schema, so a build without it still reads the file: a
+  key's `provider` (any name; `keyFor` makes a key no harness takes unavailable, so its value goes nowhere), an owner's
+  platform (any name; one without a `PlatformSpec` is kept, matches nobody and pauses nothing), a workspace's
+  `features` (a record of switches: `HOUSE_FEATURES` registers the names and defaults, any other is kept and ignored),
+  and `plugins` (top level and per workspace: maps core reads nothing in, reserved for `plugins.<id>`). `configWarnings`
+  in `app/kinds.ts` says what is kept unused (the reload's warnings, `house doctor`). Saving still refuses such a
+  provider, platform or feature with the words it always had (`ConfigStore`'s `providerOf`, `ownerOf`, the strict
+  `houseFeatureSettingsSchema`); an edit keeps what it does not touch, comments included.
 - **State**: `HOUSEHOLD_STATE_DIR` (default `~/.local/state/household`): the socket, `household.db` (SQLite in WAL mode;
   the history process only reads it), `events.jsonl` (rotating), gateway ports and secrets, TLS, bot homes, workspace skills,
   `metrics.db`.
