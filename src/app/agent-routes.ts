@@ -34,6 +34,8 @@ export interface ToolProvider {
   label?: string;
   /** The workspace feature that switches its tools on, if any. */
   feature?: HouseFeature;
+  /** The secret values it keeps, if any (a connector's tokens): what a log line on its failure is redacted of. */
+  secrets?: () => readonly string[];
   tools(): McpTool<PetIdentity>[];
 }
 

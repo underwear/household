@@ -2585,7 +2585,8 @@ export async function startDaemon(deps: DaemonDeps) {
             if (error instanceof ConnectorNotWorking) return;
             const what = provider.label ?? `bot tools (${provider.id})`;
             providerHealth.degrade(toolsKey(provider.id), what, "its tools could not be made, so bots don't get them");
-            logFailure(() => `${what}: not offered: ${loggable(error)}`);
+            // Redacted of its own secrets too (a connector's tokens), when it has any.
+            logFailure(() => `${what}: not offered: ${loggable(error, provider.secrets)}`);
           },
           recovered: (provider) => { providerHealth.recover(toolsKey(provider.id)); },
         },

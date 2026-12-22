@@ -129,9 +129,9 @@ export class GoogleConnectors {
     this.write(items);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
   secretValues(): string[] { return this.read().flatMap(c => [c.accessToken, c.refreshToken]); }
-  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   /** The connection a sign-in reconnects, of this workspace. */
   private target(house: string, id: string | undefined) {
     if (id === undefined) return undefined;

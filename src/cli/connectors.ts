@@ -54,7 +54,8 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
   }
   if (verb === "add" && house && kind && args.length <= 4) {
     const found = await kindOf(paths, house, kind);
-    if (found.trouble) throw new HouseholdError(`${found.label} isn't working right now: ${found.trouble}`);
+    // Refused only while the connector itself is not working: its tools failing alone take nothing from connecting.
+    if (found.notWorking) throw new HouseholdError(`${found.label} isn't working right now: ${found.trouble}`);
     if (!found.ready) throw new HouseholdError(`${found.label} is not set up on this computer: see the admin's Connectors page`);
     const access = values.access === undefined ? undefined : ACCESS[values.access];
     if (values.access !== undefined && !access) throw new UsageError("--access read, ask or full");

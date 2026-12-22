@@ -21,6 +21,11 @@ export interface ConnectorSummary {
    * failed, and what its bots may do meanwhile. A reload that finds it working again clears it.
    */
   trouble?: string;
+  /**
+   * Set when the connector itself is not working (it refuses its bots, and cannot be connected to now); unset when only
+   * its tools for bots are (`trouble` then says so) or nothing is.
+   */
+  notWorking?: true;
 }
 
 export interface ConnectorAccount {

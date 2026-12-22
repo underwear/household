@@ -335,9 +335,9 @@ export class WhatsAppConnectors {
     this.write(items);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   /** The secret values it keeps in its connections: none (a linked device's keys are in its store, never in a message). */
   secretValues(): string[] { return []; }
-  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
   private seconds(value?: string) { return value ? Math.floor(Date.parse(value) / 1000) : undefined; }
   /** The message a reply or reaction points at, as WhatsApp needs it. */

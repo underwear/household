@@ -32,7 +32,7 @@ function kinds(failing: Failing, updated: string[]) {
           updated.push(kind.provider);
         },
         tools: () => {
-          if (kind.provider === "google" && failing.tools) throw new Error("the Google tools could not be made");
+          if (kind.provider === "google" && failing.tools) throw new Error("the Google tools could not be made: access token fake-access-token");
           return service.tools();
         },
         stop: () => {
@@ -121,7 +121,14 @@ test("a connector whose tools cannot be made: the others' tools are listed, its 
     expect(names).toContain("reply");
     expect((await status(f))!.degraded).toEqual([{ what: "connector Google's tools", reason: "its tools could not be made, so bots don't get them" }]);
     const summaries = (await f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as ConnectorSummary[];
-    expect(summaries.find((each) => each.kind === "google")!.trouble).toBe("its tools could not be made, so bots don't get them");
+    expect(summaries.find((each) => each.kind === "google")).toMatchObject({ trouble: "its tools could not be made, so bots don't get them" });
+    expect(summaries.find((each) => each.kind === "google")).not.toHaveProperty("notWorking");
+    // Logged redacted of the connector's own tokens.
+    expect(f.lines.some((line) => line.includes("connector Google's tools: not offered: the Google tools could not be made: access token"))).toBe(true);
+    expect(f.lines.filter((line) => line.includes("fake-access-token"))).toEqual([]);
+    // Its tools failing alone take nothing from connecting an account: `house connector add` answers as it would
+    // without (the fixture has no Google sign-in client), never that it isn't working.
+    await expect(runConnectors(f.paths, "connector", ["add", FIXTURE.house, "google"], {})).rejects.toThrow("Google is not set up on this computer");
 
     failing.tools = false;
     await f.reload();
@@ -152,6 +159,8 @@ test("a connector that cannot be made: the start succeeds, one line says so ever
     await runConnectors(f.paths, "connector", ["ls", FIXTURE.house], {});
     expect(said.filter((line) => line.startsWith("Google"))).toEqual([`Google (google)  not working: ${reason}`]);
     expect(said[said.indexOf(`Google (google)  not working: ${reason}`) + 1]).not.toBe("  no accounts");
+    // `house connector add` refuses it, with why.
+    await expect(runConnectors(f.paths, "connector", ["add", FIXTURE.house, "google"], {})).rejects.toThrow(`Google isn't working right now: ${reason}`);
     // Its admin paths say why.
     const answer = await f.api("GET", `/api/houses/${FIXTURE.house}/connectors/google`);
     expect(answer!.status).toBe(503);
