@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { runOutcome } from "../../src/core/cron";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -2294,6 +2294,17 @@ test("a bot unavailable with no mailbox yet has its messages stored only: edits,
     expect(sent[0]!.text).toContain("hello, edited");
     expect(sent.some(({ text }) => text.includes("event"))).toBe(false);
     expect(store.byRef("work", "i2" as MessageRef)?.status).toBe("rejected");
+  } finally { delivery.stop(); }
+});
+
+test("a bot with no mailbox yet: what it is sent is counted in the store, never read back to count it", () => {
+  const { delivery, store } = setup();
+  try {
+    delivery.setPets([]); // its mailbox from the start gone: none made since
+    delivery.setPets([], [{ house: "work", pet: "sibling" }]);
+    const unfinished = spyOn(store, "unfinished");
+    for (let i = 1; i <= 50; i++) expect(delivery.send("work", "sibling", { text: `note ${i}`, origin: "internal" })).toMatchObject({ waiting: true, queued: i });
+    expect(unfinished).not.toHaveBeenCalled();
   } finally { delivery.stop(); }
 });
 

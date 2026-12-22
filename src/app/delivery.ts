@@ -635,7 +635,8 @@ export class Delivery {
 
   private state(house: string, pet: string): { activity: Activity; queued: number; waiting?: true } {
     if (!this.boxes.has(key(house, pet)) && this.waiting.has(key(house, pet))) {
-      return { activity: "idle", queued: this.store.unfinished(house, pet).filter((message) => message.status === "received").length, waiting: true };
+      // Counted in the store (its index): a queue that grows while the bot cannot run is never read to count it.
+      return { activity: "idle", queued: this.store.queuedCount(house, pet), waiting: true };
     }
     const { inbox } = this.box(house, pet);
     return { activity: inbox.activity, queued: inbox.size, ...(this.held.has(key(house, pet)) ? { waiting: true as const } : {}) };
