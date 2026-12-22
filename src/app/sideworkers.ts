@@ -259,7 +259,7 @@ export class Sideworkers {
   }
   list(house: string): SideworkerRecord[] { return this.records.filter(item => item.house === house).map(item => structuredClone(item)); }
   /** What runs in the workspace besides its configured bots (`SideworkerDeps.allocations`). */
-  private allocations(house: string): ResourceAllocation[] { return this.deps.allocations?.(house) ?? workspaceAllocations(this.deps.registry.list(), house); }
+  private allocations(house: string): ResourceAllocation[] { return this.deps.allocations?.(house) ?? workspaceAllocations(this.deps.registry.live(house), house); }
   async resources(caller: PetIdentity) {
     const house = (await this.deps.configured()).houses.find(h => h.name === caller.house);
     if (!house) throw new HouseholdError("Unknown workspace");

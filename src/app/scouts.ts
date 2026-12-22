@@ -289,7 +289,7 @@ export class Scouts {
   /** Blueprints a pet may call by name: what they are for, the shared capabilities they tick (their own stays unnamed), and whether it runs them as routine. */
   async catalog(c: PetIdentity) { const house=await this.house(c); return (house.scouts??[]).map(scout=>({name:scout.name,title:scout.title,description:scout.description,capabilities:scout.capabilities,network:scoutNetworkWords(scout,house.capabilities??[]),...(routineFor(scout,house.capabilities??[],c.pet)?{routine:true}:{})})); }
   /** What runs in the workspace besides its configured bots (`ScoutDeps.allocations`). */
-  private allocations(house: string): ResourceAllocation[] { return this.deps.allocations?.(house) ?? workspaceAllocations(this.deps.registry.list(), house); }
+  private allocations(house: string): ResourceAllocation[] { return this.deps.allocations?.(house) ?? workspaceAllocations(this.deps.registry.live(house), house); }
   list(house: string) { return this.runs.filter(r=>r.house===house && !r.probe).map(r=>structuredClone(r)); }
   /** Only Household's own facts: a fixed status, counts, tool names from a fixed list, neutral file handles. No domain names, no text. */
   status(c: PetIdentity,id:string) {
@@ -354,7 +354,9 @@ export class Scouts {
   private async ask(r:ScoutRun,caller:PetIdentity,text:string,yes:string,no:string,timeout?:number,signal?:AbortSignal,approved?:string,declined?:string,keep=false,posted?:(notice:PostedNotice)=>void,privately=false,here?:(card:OwnerCard<Decision>,signal:AbortSignal)=>Promise<Decision|undefined>):Promise<"yes"|"no"|"expired"> {
     const control=new AbortController(); const set=this.controls.get(r.id)??new Set(); set.add(control);this.controls.set(r.id,set);
     this.pending.set(r.id,(this.pending.get(r.id)??0)+1);
-    if(r.status==="running")r.status="waiting_owner";
+    // Written, as every change to a run: the budget and `workspace_resources` read it from the records. A failed write
+    // leaves it running (shown so), nothing else.
+    if(r.status==="running")try{this.update(r,n=>{n.status="waiting_owner";});}catch{this.log(`scout ${r.house}/${r.id}: its status could not be recorded`);}
     const abort=()=>control.abort();signal?.addEventListener("abort",abort,{once:true});if(signal?.aborted)control.abort();
     const timer=timeout?setTimeout(()=>control.abort(),timeout):undefined;
     try { const card={...scoutDecision(text,yes,no,approved,declined,keep),...(posted?{posted}:{})};

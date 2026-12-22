@@ -1,4 +1,3 @@
-import { knownChannelKinds } from "../../src/app/kinds";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
@@ -7,7 +6,6 @@ import type { HostNetworkPlane } from "../../src/app/host-network-plane";
 import type { AgentAdapter } from "../../src/core/agent";
 import { channelKey } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
-import { ConfigStore } from "../../src/infra/config-store";
 import { callControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
@@ -16,7 +14,7 @@ import { tempDir } from "../helpers";
 import { FakeChannel } from "./fake-channel";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
-import { agentAllocations } from "../../src/app/agent-records";
+import { daemonConfig } from "../../src/app/agent-records";
 import { setWorkers } from "../agent-records-helpers";
 
 /** The harness of the fixture's bot: a test's own, so a test can take it away (`Fixture.agents`). */
@@ -66,7 +64,7 @@ export async function householdFixture() {
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
   /** The running daemon's database: what the config's checks read of the sideworkers and scout runs (as `runDaemon` gives them). */
   let live: SqliteStore | undefined;
-  const config = new ConfigStore(paths.configFile, knownChannelKinds(), undefined, (house) => (live ? agentAllocations(live.agentRecords, (name) => services.pets.resourceAllocations(name))(house) : []));
+  const config = daemonConfig(paths.configFile, () => live?.agentRecords, (house) => services.pets.resourceAllocations(house));
   await config.createHouse(FIXTURE.house);
   await config.addPet(FIXTURE.house, FIXTURE.bot, { title: "Sibling", agent: FAKE_HARNESS, key: "fake" });
   await config.addOwner(FIXTURE.house, "telegram", FIXTURE.chat);

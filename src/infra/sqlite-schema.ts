@@ -551,10 +551,9 @@ const frozenScout = (run: Entry) => {
  * Core's step 1 (B15): the spawned agents' records move out of the key-value records into the table `agents`, in one
  * transaction with the table made and core's version recorded (a crash leaves the database as it was; the next open
  * runs it again). Each entry keeps its order and becomes one row, its data exactly as it was. Set aside, as it was,
- * under `UNREADABLE_AGENTS_KEY` (reported at the start): an entry with no house or name (a scout run: id), and a second
- * entry for a sideworker's house and name or a scout run's id (the first is moved). A key that is not a JSON list
- * stops the step with its name only (never its value): the database is not opened, as the services' own read would
- * have stopped the start before.
+ * under `UNREADABLE_AGENTS_KEY` (`house doctor` says how many; `house migrate forget-unreadable` drops them): an entry
+ * with no house or name (a scout run: id), a second entry for a sideworker's house and name or a scout run's id (the
+ * first is moved), and a key's whole text when it is no JSON list.
  */
 function agentsFromRecords(db: StepDatabase): undefined {
   db.run(`CREATE TABLE agents (
@@ -575,15 +574,17 @@ function agentsFromRecords(db: StepDatabase): undefined {
     data TEXT NOT NULL
   )`);
   db.run("CREATE INDEX agents_by_name ON agents (house, name)");
+  const unreadable: { key: string; why: string; entry: unknown }[] = [];
+  // Records that are no list (not JSON, or another value) are set aside whole, as their text: nothing of them moves.
   const read = (key: string): unknown[] => {
     const raw = db.query<{ value: string }>("SELECT value FROM state WHERE key = ?").get(key)?.value;
     if (raw === undefined) return [];
     let parsed: unknown;
     try { parsed = JSON.parse(raw); } catch { parsed = undefined; }
-    if (!Array.isArray(parsed)) throw new Error(`the records under ${key} are not a list Household can read; fix or remove them, or restore a backup`);
-    return parsed;
+    if (Array.isArray(parsed)) return parsed;
+    unreadable.push({ key, why: "not a list", entry: raw });
+    return [];
   };
-  const unreadable: { key: string; why: string; entry: unknown }[] = [];
   const insert = db.prepare("INSERT INTO agents (agent_id, house, name, role, parent, incarnation, parent_incarnation, created, state, status, cpus, memory_mib, launch, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   // A sideworker's own id, made here as the services make one (`agt-` and 24 hex digits; the history imports nothing).
   const sideworker = db.prepare("INSERT INTO agents (agent_id, house, name, role, parent, incarnation, parent_incarnation, created, state, status, cpus, memory_mib, launch, data) VALUES ('agt-' || lower(hex(randomblob(12))), ?, ?, 'sideworker', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");

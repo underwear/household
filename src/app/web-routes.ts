@@ -75,6 +75,11 @@ const newSkill = (path: string) => /^([^/]+)\/SKILL\.md$/.exec(path)?.[1];
 
 export interface WebRoutesDeps {
   resourceAllocations?(house: string): ResourceAllocation[];
+  /**
+   * Drops the records from before the agents' records that core's first migration set aside (the owner looked at
+   * them, `house doctor`): how many there were.
+   */
+  forgetUnreadableAgents?(): number;
   connectorRoutes?: (request: Request) => Promise<Response | undefined>;
   /** Every kind of connector and its accounts in a workspace, in the same words (the CLI's list, the admin's). */
   connectorSummaries?: (house: string) => ConnectorSummary[];
@@ -946,6 +951,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // The VMs of this Household kept, stopped, since their bots left the config by hand, and what is left of those being
     // deleted: each to delete (the route below) or put back.
     ["GET", /^\/api\/kept-vms$/, async () => json(deps.removal.kept())],
+    // The sideworkers' and scout runs' records from before this version that could not move, dropped once looked at.
+    ["DELETE", /^\/api\/unreadable-agents$/, async () => json({ forgotten: deps.forgetUnreadableAgents?.() ?? 0 })],
     // One kept VM, the one listed (`vm`): never a config edit. `retry` or `forget` act on the deletion recorded for it
     // (whatever the config says now); `delete` (the default) is refused (409) while its name is a bot again or the VM
     // under it is no longer that one.

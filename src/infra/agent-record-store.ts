@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { AgentIdentity, AgentLaunch, AgentProjection, AgentRecord, AgentRole, AgentState } from "../core/agent-records";
+import type { AgentAllocationRow, AgentIdentity, AgentLaunch, AgentProjection, AgentRecord, AgentRole, AgentState } from "../core/agent-records";
 
 /**
  * The spawned agents' records (core/agent-records.ts), kept in the database's table `agents` (made by core's first
@@ -9,6 +9,11 @@ export interface AgentRecordStore {
   /** Every record (of `role`), in the order they were registered. */
   list(role?: AgentRole): AgentRecord[];
   get(agentId: string): AgentRecord | undefined;
+  /**
+   * What the workspace's budget reads of its agents not ended, in the order they were registered: their envelope only
+   * (no role's data, no scout run kept as history).
+   */
+  live(house: string): AgentAllocationRow[];
   /** A new record: its identity, as given, and its envelope projected from `data` (JSON). */
   insert(identity: AgentIdentity, projection: AgentProjection, data: string): void;
   /** The record's envelope and data, by its id; its identity stays. None by that id: nothing changes (false). */
@@ -42,6 +47,12 @@ export class SqliteAgentRecords implements AgentRecordStore {
       ? this.db.query<Row, []>("SELECT * FROM agents ORDER BY seq").all()
       : this.db.query<Row, [string]>("SELECT * FROM agents WHERE role = ? ORDER BY seq").all(role);
     return rows.map(toRecord);
+  }
+
+  live(house: string): AgentAllocationRow[] {
+    return this.db.query<{ house: string; name: string; role: string; state: string; status: string | null; cpus: number; memory_mib: number }, [string]>(
+      "SELECT house, name, role, state, status, cpus, memory_mib FROM agents WHERE house = ? AND state != 'ended' ORDER BY seq",
+    ).all(house).map((row) => ({ house: row.house, name: row.name, role: row.role as AgentRole, state: row.state as AgentState, ...(row.status !== null ? { status: row.status } : {}), cpus: row.cpus, memoryMiB: row.memory_mib }));
   }
 
   get(agentId: string): AgentRecord | undefined {

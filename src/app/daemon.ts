@@ -95,7 +95,7 @@ import { MigrationRegistry } from "../infra/migration-registry";
 import { coreMigrations } from "../infra/sqlite-schema";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { AgentRecordStore } from "../infra/agent-record-store";
-import { agentAllocations, unreadableAgents } from "./agent-records";
+import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
 import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
@@ -111,7 +111,7 @@ import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
 import { workspaceProblems } from "../core/workspace-problems";
-import { channelBotKey, configCheck, configWarnings, householdConfig, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
+import { channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
 import type { ConnectorSummary } from "../core/connectors";
@@ -292,6 +292,8 @@ export interface StatusReport {
    * upgrade failed), one line each.
    */
   dataProblems?: string[];
+  /** How many records from before the agents' records core's first migration set aside (`house doctor`). */
+  unreadableAgents?: number;
   /**
    * What pins the daemon's msb processes, with its essential folders' identities: a command that runs msb itself while
    * it runs uses the same storage, held to the same folders.
@@ -1110,6 +1112,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
       ...(deps.dataProblems?.length ? { dataProblems: [...deps.dataProblems] } : {}),
+      ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -2387,6 +2390,7 @@ export async function startDaemon(deps: DaemonDeps) {
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
         resourceAllocations: allocationsOf,
+        forgetUnreadableAgents: () => forgetUnreadableAgents(records),
         connectorRoutes: async request => {
           for (const route of connectorRouters) {
             const answer = await route(request);
@@ -2694,8 +2698,10 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   if (backup) events.info(`to migrate: ${report.pending.map((each) => each.name).join("; ")}; the config and the database are backed up to ${backup}`);
   const store = new SqliteStore(paths.database, registry);
   for (const problem of store.dataProblems) events.error(problem.error.message);
-  const unreadable = unreadableAgents(store);
-  if (unreadable) events.error(unreadable);
+  // Records the migration set aside, said once, by the start that migrated: then `house doctor` shows them until the
+  // owner drops them (`house migrate forget-unreadable`).
+  const unreadable = backup ? unreadableAgentCount(store) : 0;
+  if (unreadable) events.error(unreadableAgentsLine(unreadable));
   const history = new HistoryRunner(paths.database, HISTORY_LIMITS.timeoutMs);
   const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API; // a fake Bot API, for the e2e run
   const reservedPorts = new Set<number>();
@@ -2718,7 +2724,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   try {
     daemon = await startDaemon({
       paths,
-      config: householdConfig(paths.configFile, configCheck(knownAgents()), agentAllocations(store.agentRecords, (house) => pets.resourceAllocations(house))),
+      config: daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), configCheck(knownAgents())),
       agents: knownAgents(),
       network,
       revocations,

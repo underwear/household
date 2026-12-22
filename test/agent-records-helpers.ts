@@ -32,7 +32,7 @@ export const storedRuns = (records: Pick<AgentRecordStore, "list">): ScoutRun[] 
 export function failingAgents(records: AgentRecordStore, failing: (role: string) => boolean): AgentRecordStore {
   const roleOf = (agentId: string) => records.get(agentId)?.role ?? "";
   return {
-    list: (role) => records.list(role), get: (id) => records.get(id), identify: (id, ids) => records.identify(id, ids), transaction: (work) => records.transaction(work),
+    list: (role) => records.list(role), live: (house) => records.live(house), get: (id) => records.get(id), identify: (id, ids) => records.identify(id, ids), transaction: (work) => records.transaction(work),
     insert: (identity, projection, data) => { if (failing(identity.role)) throw new Error("disk full"); records.insert(identity, projection, data); },
     update: (id, projection, data) => { if (failing(roleOf(id))) throw new Error("disk full"); return records.update(id, projection, data); },
     delete: (id) => { if (failing(roleOf(id))) throw new Error("disk full"); records.delete(id); },
