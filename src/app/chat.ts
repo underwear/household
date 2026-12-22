@@ -424,12 +424,14 @@ export class Chat {
     const or = (spot: Spot | undefined): Target => (usable({ spot }) ? { spot: spot! } : web ? { spot: web } : {});
     const kinds = knownChannelKinds();
     const spec = (spot: Spot) => kinds.get(this.channels.configOf(house, spot.key)?.kind ?? "");
-    if (profileOf(found).home === "origin") return or(spots.find((spot) => spot.key === parsePlaceKey(found.originPlace)?.channel));
-    const named = homeChannel(kinds, this.channels.house(house)!, found);
-    if (named === "web") return or(web);
-    if (named) return or(spots.find((spot) => spot.key === channelKey(named)));
-    const privates = spots.filter((spot) => spot.channel && !spot.channel.oneWay && !spec(spot)?.builtin && !spec(spot)?.oneWay && spec(spot)?.audience === "private");
-    return or(privates[0]);
+    if (profileOf(found).home === "own") {
+      const named = homeChannel(kinds, this.channels.house(house)!, found);
+      if (named === "web") return or(web);
+      if (named) return or(spots.find((spot) => spot.key === channelKey(named)));
+      const privates = spots.filter((spot) => spot.channel && !spot.channel.oneWay && !spec(spot)?.builtin && !spec(spot)?.oneWay && spec(spot)?.audience === "private");
+      return or(privates[0]);
+    }
+    return or(spots.find((spot) => spot.key === parsePlaceKey(found.originPlace)?.channel));
   }
 
   /** Where Household's posts for what `pet` asks now belong (`Admission`): its turn's place when the turn is a conversation, else its home. */
