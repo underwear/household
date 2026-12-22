@@ -579,8 +579,11 @@ test("an IPv6 address is counted by its /64, an IPv4-mapped one as IPv4", () => 
 test("a full backlog is a flood from however many addresses: a problem line, once per window; more within it are information", async () => {
   let clock = 0;
   const written: string[] = [];
+  /** The lines the log was asked to write: one more than `written` while it waits on the disk. */
+  const asked: string[] = [];
   let gate = Promise.withResolvers<void>();
   const slowly = (level: string) => async (line: string) => {
+    asked.push(line);
     await gate.promise; // the disk is slow
     written.push(`(${level}) ${line}`);
   };
@@ -591,17 +594,25 @@ test("a full backlog is a flood from however many addresses: a problem line, onc
   const a = setup({ slug: "a", waitSeconds: 0 }, listener);
   const b = setup({ slug: "b", waitSeconds: 0 }, listener);
   const wrong = { authorization: "Bearer a-wrong-token-0123456789" };
-  // Three refusals of three reasons each round (none folded): one written, one waiting, the rest left out.
-  const round = async (requests: [string, Record<string, string>][]) => {
-    const before = written.length;
-    for (const [to, headers] of requests) expect((await fetch(to, { method: "POST", body: "hi", headers })).status).toBe(401);
-    await Bun.sleep(20);
-    gate.resolve();
-    await waitFor(() => written.slice(before).some((line) => line.includes("log backlog")));
+  const refuse = async ([to, headers]: [string, Record<string, string>]) => expect((await fetch(to, { method: "POST", body: "hi", headers })).status).toBe(401);
+  // Three refusals of three reasons each round (none folded): the first being written, the second waiting, the third
+  // left out. The rest come only once the log holds the first, whenever its flush fires: a flush between the second
+  // and the third would say the backlog twice (a line taken, then one more left out), rightly, but not this test's.
+  const round = async ([opening, ...rest]: [string, Record<string, string>][]) => {
     gate = Promise.withResolvers<void>();
-    return written.slice(before).filter((line) => line.includes("log backlog"));
+    const before = written.length;
+    await refuse(opening!);
+    await waitFor(() => asked.length > before);
+    for (const request of rest) await refuse(request);
+    gate.resolve();
+    await waitFor(() => written.length >= before + 3);
+    expect(asked).toHaveLength(written.length); // nothing more under way
+    const lines = written.slice(before);
+    expect(lines).toHaveLength(3);
+    expect(lines.filter((line) => !line.includes("log backlog")).every((line) => line.startsWith("(info)"))).toBe(true);
+    return lines.filter((line) => line.includes("log backlog"));
   };
-  const backlog = (level: string) => new RegExp(`^\\(${level}\\) HTTP endpoints on port ${listener.port}: \\d+ refusals were not logged \\(log backlog\\)$`);
+  const backlog = (level: string) => new RegExp(`^\\(${level}\\) HTTP endpoints on port ${listener.port}: 1 refusals were not logged \\(log backlog\\)$`);
   const first = await round([[`${url}-probe`, {}], [url, {}], [url, wrong]]);
   expect(first).toHaveLength(1);
   expect(first[0]).toMatch(backlog("error"));
@@ -611,6 +622,7 @@ test("a full backlog is a flood from however many addresses: a problem line, onc
   expect(second[0]).toMatch(backlog("info")); // the same window: said, but no second problem
   clock += 6 * 60_000;
   const third = await round([[`${url}-probe`, {}], [url, {}], [url, wrong]]);
+  expect(third).toHaveLength(1);
   expect(third[0]).toMatch(backlog("error")); // a window later: a problem again
   expect(written.filter((line) => line.startsWith("(error)") && !line.includes("log backlog"))).toEqual([]); // the refusals themselves stay information
 });
