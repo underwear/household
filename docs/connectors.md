@@ -14,7 +14,7 @@ A connector gives chosen bots one of your outside accounts, as you: a mailbox, a
 
 **Per account and per bot.** Each account belongs to one workspace and stays private until you pick bots. Sideworkers get their parent's access; [scouts](../scouts/) never get any. A bot in a family group shouldn't hold your work mailbox: what it reads can end up in that chat.
 
-**Access stays with the bot until you change it or delete the bot.** A bot you disable, or one Household doesn't start for now, can't use its accounts meanwhile, and uses them again once it runs: nothing to pick again. Only your own choice under **Bot access**, or deleting the bot, takes its access away; deleting a workspace removes its accounts.
+**Access stays with the bot until you change it or delete the bot.** A bot you disable, or one Household doesn't start for now, can't use its accounts meanwhile, and uses them again once it runs: nothing to pick again, and reconnecting or pairing an account again keeps it. Only your own choice under **Bot access**, or deleting the bot, takes its access away; deleting a workspace removes its accounts. A bot you took out of `household.yaml` by hand keeps its access, shown under **Bot access** as unavailable: turn it off there, or delete the bot with `house bot remove`.
 
 **Access: Read only, Ask me first or Full access.** One choice per account, made when you connect it and changed under **Bot access**:
 

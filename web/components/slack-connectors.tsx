@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { api, type SlackConnectionView } from "../api";
 import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
 import { Dialog } from "./dialog";
-import { ChoiceList, FormGroup, SwitchList, TextField } from "./fields";
+import { ChoiceList, FormGroup, SwitchList, TextField, type SwitchOption } from "./fields";
+import { withBound } from "./connector-bots";
 
 /** A workspace's Slack connections, loaded apart from Google's (either may fail alone), and how to reload them. */
 export function useSlackConnections(house: string) {
@@ -47,7 +48,7 @@ export function resultProblem(text: string): string | undefined {
   }
 }
 
-type Options = { value: string; label: string }[];
+type Options = SwitchOption[];
 const toggle = (values: string[], value: string) => (values.includes(value) ? values.filter((v) => v !== value) : [...values, value]);
 
 /**
@@ -78,7 +79,7 @@ export function SlackSetup({ house, existing, options, back, onClose, saved }: {
         back: step !== "access" ? () => setStep("access") : back,
         onConfirm: async () => {
           if (step === "access") {
-            const { url } = await api.authorizeSlack(house, pets, access !== "disabled", access);
+            const { url } = await api.authorizeSlack(house, pets, access !== "disabled", access, existing?.id);
             setAuthorizeUrl(url);
             setResult("");
             setStep("sign-in");
@@ -90,7 +91,7 @@ export function SlackSetup({ house, existing, options, back, onClose, saved }: {
             await api.completeSlack(house, result.trim());
           } else {
             if (!token.trim() || tokenProblem) throw new Error("Paste a Slack user token (xoxp-…).");
-            await api.connectSlack(house, token.trim(), pets, access !== "disabled", access);
+            await api.connectSlack(house, token.trim(), pets, access !== "disabled", access, existing?.id);
           }
           await saved();
         },
@@ -117,7 +118,7 @@ export function SlackSetup({ house, existing, options, back, onClose, saved }: {
                 </p>
                 <ChoiceList label="Access" value={access} onChange={(value) => setAccess(value as ConnectorWritePolicy)} options={[...ACCESS]} />
                 <FormGroup title="Bot access">
-                  <SwitchList label="Bot access" options={options} on={pets} onToggle={(name) => setPets(toggle(pets, name))} />
+                  <SwitchList label="Bot access" options={withBound(options, existing?.pets)} on={pets} onToggle={(name) => setPets(toggle(pets, name))} />
                   <p className="hint">Optional: with none, the connection stays private until you grant access. Sideworkers get their parent’s; scouts never have any.</p>
                 </FormGroup>
                 <p className="hint">

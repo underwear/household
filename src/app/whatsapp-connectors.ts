@@ -1,5 +1,4 @@
-import { connectorOwner } from "../core/agent-profile";
-import { callersLost, ownerBindings, workspacePets } from "../core/connector-bindings";
+import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { createHash, randomUUID } from "node:crypto";
 import QRCode from "qrcode";
 import type { ConnectorWritePolicy } from "../core/connector-write-policy";
@@ -33,6 +32,8 @@ interface Connection {
 interface Link { auth: string; connection: string; client: WhatsAppClient; status: WhatsAppLink; /** Why it last closed. */ lastClose?: string }
 interface Pairing {
   house: string; binding: string; name?: string; pets: string[]; writePolicy: ConnectorWritePolicy;
+  /** The bots chosen, each as it was then (`chosenIncarnations`). */
+  chosen: ReadonlyMap<string, string | undefined>;
   /** The connection paired again, if any. */
   target?: string; phone?: string; link: Link; expires: number; timer: ReturnType<typeof setTimeout>;
   qr?: string; code?: string; codeAsked?: boolean; connected?: string; error?: string;
@@ -50,7 +51,7 @@ export class WhatsAppConnectors {
   private budgets = new Map<string, TokenBucket>();
   private started = false;
   private stopped = false;
-  constructor(private store: KeyValueStore, private data: WhatsAppStore, private files?: WhatsAppConnectorFiles, private writes?: ConnectorWrites, private factory: WhatsAppClientFactory = baileysClients(), private now = Date.now, private log?: (text: string) => void) {}
+  constructor(private store: KeyValueStore, private data: WhatsAppStore, private files?: WhatsAppConnectorFiles, private writes?: ConnectorWrites, private factory: WhatsAppClientFactory = baileysClients(), private now = Date.now, private log?: (text: string) => void, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {}
 
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
@@ -70,10 +71,10 @@ export class WhatsAppConnectors {
     return chosen;
   }
 
-  /** Starts the saved connections on the first call; later, cuts off bots and workspaces that are gone. */
   /**
-   * A reload: a removed workspace's accounts go; the bindings of the rest stay as the owner left them
-   * (`core/connector-bindings.ts`), and work under way through one stops only when it lost a caller.
+   * Starts the saved connections on the first call. On each, a reload: a removed workspace's accounts go (unlinked,
+   * forgotten) with its pairings; the bindings of the rest stay as the owner left them (`core/connector-bindings.ts`),
+   * and work under way through one stops only when it lost a caller.
    */
   setHouses(houses: House[]) {
     const before = this.houses;
@@ -131,15 +132,19 @@ export class WhatsAppConnectors {
     if (this.stopped) throw new HouseholdError("Household is stopping");
     const parsed = whatsappConnectSchema.safeParse(input);
     if (!parsed.success) throw new HouseholdError(parsed.error.issues[0]?.message.startsWith("a phone") ? "Enter the phone number in international format, like +34600111222" : "Select access and bots for this connection");
-    const pets = this.pets(house, parsed.data.pets);
-    if (parsed.data.connection && !this.read().some(c => c.house === house && c.id === parsed.data.connection)) throw new HouseholdError("Connection not found");
+    this.house(house);
+    const target = parsed.data.connection === undefined ? undefined : this.read().find(c => c.house === house && c.id === parsed.data.connection);
+    if (parsed.data.connection !== undefined && !target) throw new HouseholdError("Connection not found");
+    // Pairing again keeps the bots bound to it already, though disabled or not placed now.
+    const pets = this.pets(house, parsed.data.pets, target?.pets);
+    const chosen = chosenIncarnations(pets, pet => this.incarnation({ house, pet }));
     for (const [id, p] of this.pairings) if (p.binding === binding && p.house === house) this.drop(id);
     if (this.pairings.size >= 5) throw new HouseholdError("Too many WhatsApp pairings in progress; retry in a few minutes");
     const id = randomUUID(), auth = randomUUID();
     // A pairing keeps what it sees apart until it is known to be the right account: it never writes into another's history.
     const link: Link = { auth, connection: randomUUID(), status: "connecting", client: undefined as unknown as WhatsAppClient };
     const p: Pairing = {
-      house, binding, pets, writePolicy: parsed.data.writePolicy, link, expires: this.now() + PAIRING_MS, timer: setTimeout(() => this.drop(id), PAIRING_MS),
+      house, binding, pets, chosen, writePolicy: parsed.data.writePolicy, link, expires: this.now() + PAIRING_MS, timer: setTimeout(() => this.drop(id), PAIRING_MS),
       ...(parsed.data.name ? { name: parsed.data.name } : {}), ...(parsed.data.connection ? { target: parsed.data.connection } : {}),
       ...(parsed.data.phone ? { phone: phoneDigits(parsed.data.phone) } : {}),
     };
@@ -185,8 +190,12 @@ export class WhatsAppConnectors {
       if (old) { this.links.delete(target.id); if (old.auth !== p.link.auth) void old.client.logout().catch(() => {}).finally(() => old.client.end()); else old.client.end(); }
       if (target.auth !== p.link.auth) this.data.authClear(target.auth);
     }
+    // The bots it binds, as they are now: still the ones chosen (one deleted or made again meanwhile is not), each one it
+    // may bind now or bound to the connection it pairs again; any other is left out, never a stale grant.
+    const placed = workspacePets(this.houses, p.house);
+    const pets = stillChosen(p.pets, p.chosen, pet => this.incarnation({ house: p.house, pet })).filter(name => ownerBindings(placed, [name], target?.pets) !== undefined);
     const c: Connection = {
-      id: p.link.connection, house: p.house, phone: me.phone, jid: me.jid, auth: p.link.auth, writePolicy: p.writePolicy, pets: p.pets,
+      id: p.link.connection, house: p.house, phone: me.phone, jid: me.jid, auth: p.link.auth, writePolicy: p.writePolicy, pets,
       connectedAt: new Date(this.now()).toISOString(), needsReconnect: false,
       ...(p.name ? { name: p.name } : target?.name ? { name: target.name } : {}), ...(me.name ? { account: me.name } : target?.account ? { account: target.account } : {}),
     };
@@ -228,8 +237,10 @@ export class WhatsAppConnectors {
   setAccess(house: string, id: string, input: unknown) {
     const parsed = whatsappAccessSchema.safeParse(input);
     if (!parsed.success) throw new HouseholdError("bots must be a list of this workspace's bot names");
-    const items = this.read(), c = items.find(c => c.house === house && c.id === id), pets = this.pets(house, parsed.data.pets, c?.pets);
+    this.house(house);
+    const items = this.read(), c = items.find(c => c.house === house && c.id === id);
     if (!c) throw new HouseholdError("Connection not found");
+    const pets = this.pets(house, parsed.data.pets, c.pets);
     c.pets = pets;
     if (parsed.data.writePolicy) c.writePolicy = parsed.data.writePolicy;
     if (parsed.data.name !== undefined) c.name = parsed.data.name;
@@ -245,21 +256,18 @@ export class WhatsAppConnectors {
     await this.forget(c);
   }
 
-  private parent(caller: PetIdentity) {
-    const house = this.houses.find(h => h.name === caller.house), pet = house?.pets.find(p => p.name === caller.pet);
-    return pet ? connectorOwner(pet, house!.pets) : undefined;
-  }
-  available(caller: PetIdentity) { return this.parent(caller) !== undefined; }
+  available(caller: PetIdentity) { return mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
+  /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
+  private usable(caller: PetIdentity, c: Connection) { return c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
   accounts(caller: PetIdentity) {
-    const parent = this.parent(caller);
-    return parent ? this.read().filter(c => c.house === caller.house && c.pets.includes(parent)).map(c => {
+    return this.read().filter(c => this.usable(caller, c)).map(c => {
       const v = this.view(c);
       return { id: v.id, name: v.name, phone: v.phone, writePolicy: v.writePolicy, link: v.link, needsReconnect: v.needsReconnect, chats: v.chats, messages: v.messages };
-    }) : [];
+    });
   }
   catalog(caller: PetIdentity) { const accounts = this.accounts(caller); return accounts.length ? whatsappCatalog(accounts.some(c => c.writePolicy !== "disabled")) : []; }
   private allowed(caller: PetIdentity, id: string, write = false) {
-    const parent = this.parent(caller), c = parent && this.read().find(c => c.id === id && c.house === caller.house && c.pets.includes(parent));
+    const c = this.read().find(c => c.id === id && this.usable(caller, c));
     if (!c) throw new HouseholdError("WhatsApp connection unavailable to this bot");
     if (write && c.writePolicy === "disabled") throw new HouseholdError("This WhatsApp account is read only; the owner can choose Ask me first or Full access in Connectors");
     return c;
@@ -275,12 +283,16 @@ export class WhatsAppConnectors {
    * its name anew); work under way for it is cancelled.
    */
   forgetBot(house: string, pet: string) {
+    // A pairing under way binds it no more either.
+    for (const p of this.pairings.values()) if (p.house === house) p.pets = p.pets.filter(name => name !== pet);
     const items = this.read();
     const bound = items.filter(c => c.house === house && c.pets.includes(pet));
     if (!bound.length) return;
     for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); this.abort(c.id); }
     this.write(items);
   }
+  /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
   private seconds(value?: string) { return value ? Math.floor(Date.parse(value) / 1000) : undefined; }
   /** The message a reply or reaction points at, as WhatsApp needs it. */

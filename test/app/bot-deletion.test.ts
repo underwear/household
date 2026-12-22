@@ -635,6 +635,27 @@ test("`house bot remove` of a bot taken out by hand whose VM is gone still delet
   } finally { await daemon.stop(); }
 }, 30_000);
 
+test("a bot taken out by hand with nothing left but a connector binding can be deleted: its binding goes", async () => {
+  const f = await householdFixture();
+  // A bot no longer in the config (its VM, home and records gone) still bound to the fixture's connection.
+  f.read((store) => {
+    const connections = JSON.parse(store.get("house.connectors.google.v1")!) as { pets: string[] }[];
+    connections[0]!.pets.push("ghost");
+    store.set("house.connectors.google.v1", JSON.stringify(connections));
+  });
+  const bound = () => f.read((store) => (JSON.parse(store.get("house.connectors.google.v1")!) as { pets: string[] }[])[0]!.pets);
+  const daemon = await running(f);
+  try {
+    // A reload leaves the binding as it is.
+    await callControl(f.paths.socket, "/reload");
+    expect(bound()).toEqual([FIXTURE.bot, "ghost"]);
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/ghost?files=delete`))!.status).toBe(200);
+    expect(bound()).toEqual([FIXTURE.bot]);
+    // Nothing of it left: the name is unknown again.
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/ghost?files=delete`))!.status).toBe(404);
+  } finally { await daemon.stop(); }
+}, 30_000);
+
 test("a second deletion of a name whose first one is still carried out is refused: the first goes on", async () => {
   const f = await householdFixture();
   const daemon = await running(f);

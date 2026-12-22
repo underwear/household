@@ -1,5 +1,4 @@
-import { connectorOwner } from "../core/agent-profile";
-import { bindable, callersLost, ownerBindings, workspacePets } from "../core/connector-bindings";
+import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorWrites } from "./connector-writes";
 import { randomUUID } from "node:crypto";
@@ -14,7 +13,13 @@ import { TokenBucket } from "./token-bucket";
 
 const KEY = "house.connectors.microsoft.v1";
 interface Connection extends MicrosoftConnectionView { house: string; subject: string; clientId: string; accessToken: string; refreshToken: string; expiresAt: number }
-interface Pending { house: string; pets: string[]; write: boolean; writePolicy: ConnectorWritePolicy; binding: string; deviceCode?: string; expires: number; interval: number; nextPoll: number; busy: boolean; controller: AbortController }
+interface Pending {
+  house: string; pets: string[]; write: boolean; writePolicy: ConnectorWritePolicy; binding: string; deviceCode?: string; expires: number; interval: number; nextPoll: number; busy: boolean; controller: AbortController;
+  /** The bots chosen, each as it was then (`chosenIncarnations`). */
+  chosen: ReadonlyMap<string, string | undefined>;
+  /** The connection this sign-in reconnects, if any: its bots bound already stay choosable though disabled or not placed now. */
+  connection?: string;
+}
 const grantedScopes = (value: unknown) => new Set(typeof value === "string" ? value.split(" ").map(s => s.replace(/^https:\/\/graph.microsoft.com\//i, "").toLowerCase()) : []);
 const canRead = (scopes: Set<string>) => scopes.has("tasks.read") || scopes.has("tasks.readwrite");
 
@@ -25,7 +30,7 @@ export class MicrosoftConnectors {
   private refreshes = new Map<string, Promise<string>>();
   private active = new Map<string, AbortController>();
   private budgets = new Map<string, TokenBucket>();
-  constructor(private store: KeyValueStore, private client = microsoftClient(), private fetcher: MicrosoftFetch = fetch, private now = Date.now, private writes?: ConnectorWrites) {}
+  constructor(private store: KeyValueStore, private client = microsoftClient(), private fetcher: MicrosoftFetch = fetch, private now = Date.now, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {}
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
   private view(c: Connection): MicrosoftConnectionView { return { writePolicy: connectorWritePolicy(c.writePolicy, c.writable), id: c.id, account: c.account, displayName: c.displayName, writable: c.writable, pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect || c.clientId !== this.client.id }; }
@@ -48,7 +53,8 @@ export class MicrosoftConnectors {
     for (const c of saved) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
     this.write(kept);
     for (const [id, p] of this.pending) {
-      if (p.expires <= this.now() || !houses.some(h => h.name === p.house && p.pets.every(name => h.pets.some(pet => pet.name === name && bindable(pet, { enabled: true }))))) this.drop(id);
+      if (p.expires <= this.now()) { this.drop(id); continue; }
+      try { this.granted(p); } catch { this.drop(id); }
     }
   }
   list(house: string) { this.house(house); return { ready: !!this.client.id, connections: this.read().filter(c => c.house === house).map(c => this.view(c)) }; }
@@ -57,18 +63,36 @@ export class MicrosoftConnectors {
     const p = this.pending.get(id);
     if (!p || p.house !== house || p.binding !== binding) throw new HouseholdError("Microsoft sign-in does not match this dashboard; start again");
     if (p.expires <= this.now()) { this.drop(id); throw new HouseholdError("Microsoft sign-in expired; start again"); }
-    this.pets(house, p.pets); return p;
+    p.pets = this.granted(p); return p;
+  }
+  /** The connection a sign-in reconnects, of this workspace. */
+  private target(house: string, id: string | undefined) {
+    if (id === undefined) return undefined;
+    this.house(house);
+    const c = this.read().find(c => c.house === house && c.id === id);
+    if (!c) throw new HouseholdError("Connection not found");
+    return c;
+  }
+  /**
+   * The bots a sign-in under way binds, checked again: still the bots chosen (one deleted or made again meanwhile is
+   * not), each an enabled bot it may bind now or one bound to the connection it reconnects as that is now.
+   */
+  private granted(p: Pending) {
+    const target = p.connection === undefined ? undefined : this.read().find(c => c.house === p.house && c.id === p.connection);
+    return this.pets(p.house, stillChosen(p.pets, p.chosen, pet => this.incarnation({ house: p.house, pet })), target?.pets);
   }
   async begin(house: string, input: unknown, binding: string): Promise<MicrosoftAuthorizationView> {
     const parsed = microsoftConnectSchema.safeParse(input);
     if (!parsed.success) throw new HouseholdError("Select access and bots for this connection");
-    const pets = this.pets(house, parsed.data.pets);
+    const target = this.target(house, parsed.data.connection);
+    const pets = this.pets(house, parsed.data.pets, target?.pets);
     const writePolicy = connectorWritePolicy(parsed.data.writePolicy, parsed.data.write);
     if (!this.client.id) throw new HouseholdError("Microsoft OAuth is not configured on this host");
     for (const [id, p] of this.pending) if (p.expires <= this.now()) this.drop(id);
     if (this.pending.size >= 20) throw new HouseholdError("Too many pending connections; retry later");
     const id = randomUUID();
-    const p: Pending = { house, pets, write: writePolicy !== "disabled", writePolicy, binding, expires: this.now() + 900_000, interval: 5, nextPoll: 0, busy: false, controller: new AbortController() };
+    const chosen = chosenIncarnations(pets, pet => this.incarnation({ house, pet }));
+    const p: Pending = { house, pets, chosen, ...(target ? { connection: target.id } : {}), write: writePolicy !== "disabled", writePolicy, binding, expires: this.now() + 900_000, interval: 5, nextPoll: 0, busy: false, controller: new AbortController() };
     this.pending.set(id, p);
     try {
       const data = await microsoftJson(this.fetcher, `${MICROSOFT_AUTHORITY}/devicecode`, { method: "POST", body: new URLSearchParams({ client_id: this.client.id, scope: `offline_access User.Read ${p.write ? "Tasks.ReadWrite" : "Tasks.Read"}` }), signal: AbortSignal.any([p.controller.signal, AbortSignal.timeout(30_000)]) });
@@ -121,8 +145,10 @@ export class MicrosoftConnectors {
   }
   private expiry(seconds: unknown) { return this.now() + (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds : 3600) * 1000; }
   setPets(house: string, id: string, pets: string[], policy?: ConnectorWritePolicy) {
-    const items = this.read(), c = items.find(c => c.house === house && c.id === id), allowed = this.pets(house, pets, c?.pets);
+    this.house(house);
+    const items = this.read(), c = items.find(c => c.house === house && c.id === id);
     if (!c) throw new HouseholdError("Connection not found");
+    const allowed = this.pets(house, pets, c.pets);
     if (policy !== undefined) c.writePolicy = connectorWritePolicySchema.parse(policy);
     c.pets = allowed; this.write(items); this.abort(id); return this.view(c);
   }
@@ -131,12 +157,16 @@ export class MicrosoftConnectors {
    * its name anew); work under way for it is cancelled.
    */
   forgetBot(house: string, pet: string) {
+    // A sign-in under way binds it no more either.
+    for (const p of this.pending.values()) if (p.house === house) p.pets = p.pets.filter(name => name !== pet);
     const items = this.read();
     const bound = items.filter(c => c.house === house && c.pets.includes(pet));
     if (!bound.length) return;
     for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); this.abort(c.id); }
     this.write(items);
   }
+  /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
   disconnect(house: string, id: string) {
     this.house(house); const items = this.read();
@@ -144,15 +174,13 @@ export class MicrosoftConnectors {
     this.abort(id); this.write(items.filter(c => c.house !== house || c.id !== id));
     // Local removal; account-wide provider consent revocation is a separate owner action.
   }
-  private parent(caller: PetIdentity) {
-    const house = this.houses.find(h => h.name === caller.house), pet = house?.pets.find(p => p.name === caller.pet);
-    return pet ? connectorOwner(pet, house!.pets) : undefined;
-  }
-  available(caller: PetIdentity) { return this.parent(caller) !== undefined; }
-  accounts(caller: PetIdentity) { const parent = this.parent(caller); return parent ? this.read().filter(c => c.house === caller.house && c.pets.includes(parent)).map(c => this.view(c)) : []; }
+  available(caller: PetIdentity) { return mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
+  /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
+  private usable(caller: PetIdentity, c: Connection) { return c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  accounts(caller: PetIdentity) { return this.read().filter(c => this.usable(caller, c)).map(c => this.view(c)); }
   catalog(caller: PetIdentity) { const accounts = this.accounts(caller); return accounts.length ? microsoftCatalog(accounts.some(c => c.writable && c.writePolicy !== "disabled")) : []; }
   private allowed(caller: PetIdentity, id: string, write = false) {
-    const parent = this.parent(caller), c = parent && this.read().find(c => c.id === id && c.house === caller.house && c.pets.includes(parent));
+    const c = this.read().find(c => c.id === id && this.usable(caller, c));
     if (!c) throw new HouseholdError("Microsoft connection unavailable to this bot");
     if (c.needsReconnect || c.clientId !== this.client.id) throw new HouseholdError("Reconnect this Microsoft account in Connectors");
     if (write && (!c.writable || connectorWritePolicy(c.writePolicy, c.writable) === "disabled")) throw new HouseholdError("This Microsoft account is read only; choose Ask me first or Full access; reconnect if write permission was not granted");

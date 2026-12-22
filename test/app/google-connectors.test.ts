@@ -265,14 +265,16 @@ function setup(approval?: ConnectorWriteApproval) {
     read: async (_caller: unknown, path: string, max: number) => { const bytes = outbox.get(path); if (!bytes) throw new Error("no such file"); if (bytes.length > max) throw new Error("file too large"); return bytes; },
     save: async (_caller: unknown, name: string, bytes: Uint8Array) => { const path = `.household/inbox/2026-11-24/${name}`; inbox.set(path, bytes); return path; },
   };
-  const service = new GoogleConnectors(store, { id: "client-id", secret: "client-secret" }, fetcher, () => now, writes, files);
+  /** Each bot's live incarnation, by name (none unless a test sets one). */
+  const lives = new Map<string, string>();
+  const service = new GoogleConnectors(store, { id: "client-id", secret: "client-secret" }, fetcher, () => now, writes, files, (c) => lives.get(c.pet));
   service.setHouses([house, { ...house, name: "other" }]);
   const begin = (write = false) => new URL(service.begin("home", { services: ["gmail", "drive", "calendar"], pets: ["alice"], write }, origin, "session").url);
   const callback = (start: URL) => new URL(`${start.searchParams.get("redirect_uri")}?code=code&state=${start.searchParams.get("state")}`);
   const connect = async (write = false) => { await service.finish(callback(begin(write)), "session"); return service.list("home").connections.at(-1)!.id; };
   /** A second service over the same accounts and approvals: another way in, past what one service keeps in memory. */
   const twin = () => { const other = new GoogleConnectors(store, { id: "client-id", secret: "client-secret" }, fetcher, () => now, writes, files); other.setHouses([house, { ...house, name: "other" }]); return other; };
-  return { outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
+  return { lives, outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
 }
 
 test("OAuth uses PKCE, state, exact loopback callback and selected scopes; rejects wrong session and replay", async () => {
@@ -325,6 +327,32 @@ test("isolates houses and pets; sideworker inherits current grants, scout never 
   s.service.setPets("home", id, ["bob"]);
   expect(s.service.accounts({ ...caller, pet: "worker" })).toEqual([]);
   expect(() => s.service.setPets("home", id, ["scout"])).toThrow("configured bots");
+});
+
+test("Reconnect keeps a bound bot that is held back now; a new connection still can't bind one", async () => {
+  const s = setup(), id = await s.connect();
+  s.service.setHouses([{ ...s.house, pets: s.house.pets.filter(p => p.name !== "alice" && p.name !== "worker") }, { ...s.house, name: "other" }]);
+  expect(() => s.service.begin("home", { services: ["gmail"], pets: ["alice"] }, origin, "session")).toThrow("Select configured bots");
+  expect(() => s.service.begin("home", { services: ["gmail"], pets: ["alice"], connection: crypto.randomUUID() }, origin, "session")).toThrow("Connection not found");
+  expect(() => s.service.begin("other", { services: ["gmail"], pets: ["alice"], connection: id }, origin, "session")).toThrow("Connection not found");
+  const start = new URL(s.service.begin("home", { services: ["gmail"], pets: ["alice", "bob"], connection: id }, origin, "session").url);
+  await s.service.finish(s.callback(start), "session");
+  expect(s.service.list("home").connections.map(c => c.pets)).toEqual([["alice", "bob"]]);
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(s.service.accounts(caller)).toHaveLength(1);
+});
+
+test("a sign-in under way binds no bot deleted meanwhile, nor one made again under its name", async () => {
+  const s = setup();
+  s.lives.set("alice", "alice-1"); s.lives.set("bob", "bob-1");
+  const start = new URL(s.service.begin("home", { services: ["gmail"], pets: ["alice", "bob"] }, origin, "session").url);
+  // alice deleted, and a new alice made under her name; bob's incarnation replaced with no forgetBot seen.
+  s.service.forgetBot("home", "alice"); s.lives.set("alice", "alice-2");
+  s.lives.set("bob", "bob-2");
+  await s.service.finish(s.callback(start), "session");
+  expect(s.service.list("home").connections[0]!.pets).toEqual([]);
+  expect(s.service.accounts(caller)).toEqual([]);
+  expect(s.service.accounts({ ...caller, pet: "bob" })).toEqual([]);
 });
 
 test("closed API registry rejects SSRF, traversal, arbitrary parameters, sharing, permanent deletes and excessive pages", () => {

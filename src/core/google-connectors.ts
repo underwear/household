@@ -25,6 +25,8 @@ export const googleConnectSchema = z.strictObject({
   /** Ask for the write scopes too; false (the old clients' default) asks to read only. */
   writePolicy: connectorWritePolicySchema.optional(),
   write: z.boolean().default(false),
+  /** The connection this sign-in reconnects (Reconnect): its bots bound already stay choosable. */
+  connection: z.uuid().optional(),
 });
 export interface GoogleConnectionView {
   writePolicy?: ConnectorWritePolicy;

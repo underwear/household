@@ -4,7 +4,7 @@ import { z } from "zod";
 import { MAIL_NO_CHAT, mailWritePolicy } from "../../src/core/mail-connectors";
 import { api, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailEndpoint, type MailSendPolicy, type MailSendView } from "../api";
 import { Dialog } from "./dialog";
-import { ChoiceList, Field, Fold, FormGroup, SwitchList, TextField } from "./fields";
+import { ChoiceList, Field, Fold, FormGroup, SwitchList, TextField, type SwitchOption } from "./fields";
 import { Cluster, FormGrid } from "./layout";
 
 type Security = MailEndpoint["security"];
@@ -105,7 +105,7 @@ const toggle = (values: string[], value: string) => (values.includes(value) ? va
  * which bots. Editing one shows the same parts as tabs, saved at once; sending can be set up or removed there.
  */
 export function MailSetup({ house, existing, options, waiting = 0, onClose, saved, back }: {
-  house: string; existing?: MailConnectionView; options: { value: string; label: string }[];
+  house: string; existing?: MailConnectionView; options: SwitchOption[];
   /** Emails waiting for approval on this connection: saving cancels them. */ waiting?: number;
   onClose: () => void; saved: () => Promise<void>; back?: () => void;
 }) {

@@ -8,6 +8,8 @@ export const slackConnectSchema = z.strictObject({
   writePolicy: connectorWritePolicySchema.optional(),
   allowWrite: z.boolean().default(false),
   pets: z.array(z.string().min(1).max(64)).max(100),
+  /** The connection this token reconnects (Reconnect): its bots bound already stay choosable. */
+  connection: z.uuid().optional(),
 });
 export interface SlackConnectionView {
   writePolicy?: ConnectorWritePolicy;

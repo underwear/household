@@ -1,6 +1,6 @@
 import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { expect, test } from "bun:test";
-import { SlackConnectors, slackClientId, type SlackConnectorFiles } from "../../src/app/slack-connectors";
+import { SLACK_REDIRECT, SlackConnectors, slackClientId, type SlackConnectorFiles } from "../../src/app/slack-connectors";
 import { slackConnectorRoutes } from "../../src/app/slack-connector-routes";
 import { slackConnectorTools } from "../../src/app/slack-connector-tools";
 import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
@@ -87,14 +87,16 @@ function setup(files?: SlackConnectorFiles, approval?: ConnectorWriteApproval) {
   let auth: Record<string, unknown> = { ok: true, team_id: "T123", team: "Personal", user_id: "U123", user: "igor" };
   let api: SlackFetch = async () => Response.json({ ok: true, messages: [{ text: "external" }], response_metadata: { next_cursor: "next" } });
   const writes = new ConnectorWrites(store, approval);
+  /** Each bot's live incarnation, by name (none unless a test sets one). */
+  const lives = new Map<string, string>();
   const service = new SlackConnectors(store, async (url, init) => {
     calls.push({ url: String(url), init });
     if (new URL(url).pathname.endsWith("auth.test")) return Response.json(auth, { headers: { "x-oauth-scopes": scopes.join(",") } });
     return api(url, init);
-  }, undefined, undefined, files, writes);
+  }, undefined, undefined, files, writes, (c) => lives.get(c.pet));
   service.setHouses([house, { ...house, name: "other" }]);
   const connect = async (home = "home") => (await service.connect(home, { token: "xoxp-private-token", pets: ["alice"] })).id;
-  return { writes, house, store, calls, service, connect, api: (f: SlackFetch) => { api = f; }, scopes: (s: string[]) => { scopes = s; }, auth: (value: Record<string, unknown>) => { auth = value; } };
+  return { lives, writes, house, store, calls, service, connect, api: (f: SlackFetch) => { api = f; }, scopes: (s: string[]) => { scopes = s; }, auth: (value: Record<string, unknown>) => { auth = value; } };
 }
 
 test("Slack enrollment validates user identity and allowed scopes without exposing tokens", async () => {
@@ -169,6 +171,48 @@ test("sideworkers inherit live parent grants; scouts and disabled bots cannot re
   expect(s.service.accounts({ ...caller, pet: "worker" })).toEqual([]);
   s.service.setHouses([{ ...s.house, pets: s.house.pets.map(p => p.name === "bob" ? { ...p, enabled: false } : p) }]);
   expect(s.service.accounts({ ...caller, pet: "bob" })).toEqual([]);
+});
+
+test("Reconnect keeps a bound bot that is held back now, by token or sign-in; a new connection still can't bind one", async () => {
+  const s = setup(), id = await s.connect();
+  s.service.setHouses([{ ...s.house, pets: s.house.pets.filter(p => p.name !== "alice" && p.name !== "worker") }, { ...s.house, name: "other" }]);
+  await expect(s.service.connect("home", { token: "xoxp-private-token", pets: ["alice"] })).rejects.toThrow("Select configured bots");
+  await expect(s.service.connect("home", { token: "xoxp-private-token", pets: ["alice"], connection: crypto.randomUUID() })).rejects.toThrow("Connection not found");
+  expect(() => s.service.begin("home", { pets: ["alice"] }, "", "session")).toThrow("Select configured bots");
+  const again = await s.service.connect("home", { token: "xoxp-private-token", pets: ["alice", "bob"], connection: id });
+  expect(again.pets).toEqual(["alice", "bob"]);
+  s.api(async (url) => String(url).endsWith("oauth.v2.access") ? Response.json({ ok: true, team: { id: "T123" }, authed_user: { id: "U123", token_type: "user", access_token: "xoxp-oauth", refresh_token: "private-refresh", expires_in: 3600 } }) : Response.json({ ok: true }));
+  const start = new URL(s.service.begin("home", { pets: ["alice"], connection: again.id }, "", "session").url);
+  await s.service.finish(new URL(`${SLACK_REDIRECT}?state=${start.searchParams.get("state")}&code=code`), "session");
+  expect(s.service.list("home").connections.map(c => c.pets)).toEqual([["alice"]]);
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(s.service.accounts(caller)).toHaveLength(1);
+});
+
+test("a sign-in under way binds no bot deleted meanwhile, nor one made again under its name", async () => {
+  const s = setup();
+  s.lives.set("alice", "alice-1"); s.lives.set("bob", "bob-1");
+  s.api(async (url) => String(url).endsWith("oauth.v2.access") ? Response.json({ ok: true, team: { id: "T123" }, authed_user: { id: "U123", token_type: "user", access_token: "xoxp-oauth", refresh_token: "private-refresh", expires_in: 3600 } }) : Response.json({ ok: true }));
+  const start = new URL(s.service.begin("home", { pets: ["alice", "bob"] }, "", "session").url);
+  s.service.forgetBot("home", "alice"); s.lives.set("alice", "alice-2");
+  s.lives.set("bob", "bob-2");
+  await s.service.finish(new URL(`${SLACK_REDIRECT}?state=${start.searchParams.get("state")}&code=code`), "session");
+  expect(s.service.list("home").connections[0]!.pets).toEqual([]);
+  expect(s.service.accounts(caller)).toEqual([]);
+  expect(s.service.accounts({ ...caller, pet: "bob" })).toEqual([]);
+});
+
+test("a reload where a bot gains access leaves reads in progress alone", async () => {
+  const s = setup(), id = await s.connect();
+  const off = [{ ...s.house, pets: s.house.pets.map(p => p.name === "bob" ? { ...p, enabled: false } : p) }, { ...s.house, name: "other" }];
+  s.service.setHouses(off);
+  s.service.setPets("home", id, ["alice", "bob"]);
+  let release!: () => void;
+  s.api((_url, init) => new Promise((resolve, reject) => { release = () => resolve(Response.json({ ok: true, messages: [] })); init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))); }));
+  const reading = s.service.request(caller, id, "search.messages", { query: "x" }); await Bun.sleep(5);
+  // bob enabled: a caller gained, none lost.
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  release(); await expect(reading).resolves.toBeDefined();
 });
 
 test("closed registry rejects unsupported operations, arbitrary URLs, credentials, traversal and oversized pages", () => {

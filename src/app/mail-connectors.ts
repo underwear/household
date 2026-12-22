@@ -1,6 +1,5 @@
 import type { Admission } from "./chat";
-import { connectorOwner } from "../core/agent-profile";
-import { callersLost, ownerBindings, workspacePets } from "../core/connector-bindings";
+import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import type { ConnectorWrites } from "./connector-writes";
 import { createHash, randomUUID } from "node:crypto";
 import { MAIL_NO_CHAT, mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
@@ -87,19 +86,15 @@ export class MailConnectors {
     if (!chosen) throw new HouseholdError("Select enabled bots from this workspace");
     return chosen;
   }
-  private parent(caller: PetIdentity) {
-    const h = this.houses.find(h => h.name === caller.house), p = h?.pets.find(p => p.name === caller.pet);
-    if (!p || this.stopped) return;
-    return connectorOwner(p, h!.pets);
-  }
-  available(caller: PetIdentity) { return !!this.parent(caller); }
+  available(caller: PetIdentity) { return !this.stopped && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
+  /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
+  private usable(caller: PetIdentity, c: Connection) { return !this.stopped && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
   accounts(caller: PetIdentity) {
-    const parent = this.parent(caller);
-    return parent ? this.connections().filter(c => c.house === caller.house && c.pets.includes(parent)).map(c => ({ id: c.id, title: c.title, email: c.email, sendPolicy: c.sendPolicy, writePolicy: mailWritePolicy(c), allowManage: c.allowManage, draftsFolder: c.draftsFolder, trashFolder: c.trashFolder })) : [];
+    return this.connections().filter(c => this.usable(caller, c)).map(c => ({ id: c.id, title: c.title, email: c.email, sendPolicy: c.sendPolicy, writePolicy: mailWritePolicy(c), allowManage: c.allowManage, draftsFolder: c.draftsFolder, trashFolder: c.trashFolder }));
   }
   catalog(caller: PetIdentity) { const accounts = this.accounts(caller); return accounts.length ? mailCatalog(accounts.some(c => c.allowManage && mailWritePolicy(c) !== "disabled")) : []; }
   private allowed(caller: PetIdentity, id: string, manage = false) {
-    const parent = this.parent(caller), c = parent && this.connections().find(c => c.id === id && c.house === caller.house && c.pets.includes(parent));
+    const c = this.connections().find(c => c.id === id && this.usable(caller, c));
     if (!c) throw new HouseholdError("Mail connection unavailable to this bot");
     if (manage && (!c.allowManage || mailWritePolicy(c) === "disabled")) throw new HouseholdError("Mailbox changes are disabled for this connection");
     return c;
@@ -131,6 +126,8 @@ export class MailConnectors {
     const sends = this.sends();
     if (sends.some(s => own(s) && s.incarnation === undefined)) this.store.set(SENDS, JSON.stringify(sends.map(s => own(s) && s.incarnation === undefined ? { ...s, incarnation: incarnation ?? "retired" } : s)));
   }
+  /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  boundBots(house: string) { return [...new Set(this.connections().filter(c => c.house === house).flatMap(c => c.pets))]; }
   private abort(id: string) {
     this.active.get(id)?.abort(); this.active.delete(id);
     for (const s of this.sends()) if (s.connection === id && ["pending", "preparing"].includes(s.state)) this.cancel(s.id, "Connection access changed.");
@@ -145,7 +142,7 @@ export class MailConnectors {
     const all = this.connections(), kept = all.filter(c => houses.some(h => h.name === c.house));
     for (const c of all) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
     this.store.set(KEY, JSON.stringify(kept));
-    for (const s of this.sends()) if (["preparing", "pending"].includes(s.state) && !this.parent({ house: s.house, pet: s.pet })) this.cancel(s.id, "The requesting bot is no longer available.");
+    for (const s of this.sends()) if (["preparing", "pending"].includes(s.state) && !this.available({ house: s.house, pet: s.pet })) this.cancel(s.id, "The requesting bot is no longer available.");
   }
   list(house: string): MailConnectorsView { this.house(house); return { connections: this.connections().filter(c => c.house === house).map(c => this.view(c)), sends: this.sends().filter(s => s.house === house).reverse().sort((a, b) => Number(terminal(a)) - Number(terminal(b)) || b.createdAt.localeCompare(a.createdAt)).map(s => this.sendView(s)) }; }
   private input(house: string, input: unknown, old?: Connection): MailConnectionInput {
@@ -180,9 +177,12 @@ export class MailConnectors {
     const old = id ? this.connections().find(c => c.id === id && c.house === house) : undefined;
     if (id && !old) throw new HouseholdError("Mail connection not found");
     const config = this.input(house, input, old);
+    // The bots chosen, as they are now: one deleted or made again while the server is tried is not bound.
+    const chosen = chosenIncarnations(config.pets, pet => this.incarnation({ house, pet }));
     await this.driver(config, "probe", {});
-    this.house(house); this.pets(house, config.pets, old?.pets);
-    const all = this.connections();
+    this.house(house);
+    const all = this.connections(), now = old && all.find(c => c.id === old.id && c.house === house);
+    config.pets = this.pets(house, stillChosen(config.pets, chosen, pet => this.incarnation({ house, pet })), now?.pets);
     if (old && !all.some(c => c.id === old.id && c.revision === old.revision)) throw new HouseholdError("Connection changed while testing; reopen it");
     if (!old && all.filter(c => c.house === house).length >= 20) throw new HouseholdError("Maximum 20 mail connections per workspace");
     const c: Connection = { ...config, id: old?.id ?? randomUUID(), house, revision: randomUUID(), connectedAt: old?.connectedAt ?? new Date(this.now()).toISOString() };
