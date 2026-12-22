@@ -68,6 +68,10 @@ const CRON_QUIET_MS = 60_000;
  */
 export type AskPerson = (house: string, pet: string, dialog: DialogQuestion, signal?: AbortSignal) => Promise<DialogAnswer | undefined>;
 
+/** What an answer meant for a held bot is told (`Delivery.fenced`): one that can't run, one of a paused workspace. */
+export const HELD_FENCE = "The bot can't run right now: nothing reaches it until it can.";
+export const PAUSED_FENCE = "The workspace is paused: nothing reaches its bots until it runs again.";
+
 /**
  * Messages to pets and what pets report back. Each pet has an inbox; its agent's events move the pet between
  * idle, busy and dialog, and queued messages go out whenever no dialog is open. New messages the person sends in
@@ -78,10 +82,6 @@ export type AskPerson = (house: string, pet: string, dialog: DialogQuestion, sig
  * with are fetched into the pet's home as it is queued (or, after a restart, as it is due): it waits for them,
  * and so do the messages behind it, never the channel.
  */
-/** What an answer meant for a held bot is told (`Delivery.fenced`): one that can't run, one of a paused workspace. */
-export const HELD_FENCE = "The bot can't run right now: nothing reaches it until it can.";
-export const PAUSED_FENCE = "The workspace is paused: nothing reaches its bots until it runs again.";
-
 export class Delivery {
   private readonly boxes = new Map<string, Mailbox>();
   private readonly suspended = new Set<string>();
@@ -426,13 +426,16 @@ export class Delivery {
    * Stops what the pet's agent is doing (its turn), as its person asked: `idle` when it is doing nothing (nothing
    * is pressed: a key on an idle agent would do something else), `stopped` once it is seen waiting for input
    * (`leftover`: text it left in its input, which nothing is pasted over), `failed` when that cannot be seen. A
-   * dialog Household is asking for it is answered instead (`answerDialogs`: refused with an interrupt).
+   * dialog Household is asking for it is answered instead (`answerDialogs`: refused with an interrupt). `fenced`, with
+   * why (`fenced`), for a bot held, or held before its key went: nothing is pressed in its VM.
    */
-  async interrupt(house: string, pet: string, answerDialogs: () => Promise<boolean>): Promise<{ status: "stopped" | "idle" | "failed"; leftover?: string }> {
+  async interrupt(house: string, pet: string, answerDialogs: () => Promise<boolean>): Promise<{ status: "stopped" | "idle" | "failed"; leftover?: string } | { status: "fenced"; reason: string }> {
     const box = this.boxes.get(key(house, pet));
     const name = `bot ${house}/${pet}`;
-    // Held: nothing is pressed in its VM (stopped, or about to be): it does nothing meanwhile.
-    if (!box || this.fenced(house, pet) !== undefined) return { status: "idle" };
+    // Held: nothing is pressed in its VM (stopped, or about to be); its person is told why.
+    const fence = this.fenced(house, pet);
+    if (fence !== undefined) return { status: "fenced", reason: fence };
+    if (!box) return { status: "idle" };
     // A dialog only seen on screen is not the agent's to be refused: its card goes, and the agent is interrupted.
     const screenOnly = box.asking.length > 0 && box.asking.every(asking => asking.dialog !== undefined && asking.dialog === box.screenAsked);
     if (box.asking.length > 0 && (await answerDialogs()) && !screenOnly) {
@@ -441,15 +444,22 @@ export class Delivery {
       return { status: "stopped" };
     }
     if (box.inbox.activity === "idle" || !box.agent.interrupt) return { status: box.agent.interrupt ? "idle" : "failed" };
-    const result = await box.agent.interrupt(this.execIn(house, pet));
+    // The fence goes into the press itself: a hold that lands while the adapter reads its screen sends no key.
+    const result = await box.agent.interrupt(this.execIn(house, pet), () => this.fenced(house, pet) === undefined);
+    if (result.status === "fenced") {
+      const reason = this.fenced(house, pet) ?? HELD_FENCE;
+      this.events.info(`${name}: not stopped, nothing pressed: ${reason}`);
+      return { status: "fenced", reason };
+    }
     if (result.status === "stopped") {
       this.record(house, pet, box, { kind: "dialog-closed" });
       box.inbox.stopped();
       box.retry.reset();
       if (box.inbox.size) box.retry.schedule(() => void this.flush(house, pet));
     }
-    this.events.info(`${name}: ${{ stopped: "stopped by its person", idle: "was doing nothing to stop", failed: "could not be stopped" }[result.status]}`);
-    return result;
+    const { status, leftover } = result;
+    this.events.info(`${name}: ${{ stopped: "stopped by its person", idle: "was doing nothing to stop", failed: "could not be stopped" }[status]}`);
+    return { status, ...(leftover === undefined ? {} : { leftover }) };
   }
 
   /** Hold queued messages and ignore old session events while its VM is restarting. */
@@ -873,13 +883,15 @@ export class Delivery {
         this.report({ kind: "dialog", house, pet, dialog: "unknown" });
         return;
       }
-      // Held since it was asked (its workspace paused): nothing is pressed in its VM.
-      if (this.fenced(house, pet) !== undefined) {
-        this.events.info(`${name}: the dialog on screen was answered after the bot was held; nothing pressed`);
+      // Held since it was asked (its workspace paused): nothing is pressed in its VM, now or while the adapter reads
+      // its screen before a key (the fence goes into the press itself: `still`).
+      const still = () => this.fenced(house, pet) === undefined;
+      // A choice that failed midway may or may not have pressed its key: unknown, and not counted as answered.
+      const choice = still() ? await screen.choose(this.execIn(house, pet), read, chosen.key, still).catch(() => "unknown" as const) : "fenced";
+      if (choice === "fenced") {
+        this.events.info(`${name}: the dialog on screen was answered after the bot was held; nothing pressed: ${this.fenced(house, pet) ?? HELD_FENCE}`);
         return;
       }
-      // A choice that failed midway may or may not have pressed its key: unknown, and not counted as answered.
-      const choice = await screen.choose(this.execIn(house, pet), read, chosen.key).catch(() => "unknown" as const);
       if (choice !== "taken" && choice !== "gone") {
         // It still waits in the terminal, and the person is told so.
         this.events.info(choice === "not-pressed"

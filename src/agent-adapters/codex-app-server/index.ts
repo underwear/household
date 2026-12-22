@@ -85,7 +85,9 @@ export const codexAppServer: AgentAdapter = {
     return result.sent ? { status: "sent" } : { status: "refused", reason: "Codex declined the input" };
   },
   sessionFile: ".household-codex-thread",
-  async interrupt(exec) {
+  async interrupt(exec, still) {
+    // Asked right before the request goes: one held meanwhile is not interrupted (nothing reaches it).
+    if (still && !still()) return { status: "fenced" };
     const result = await control(exec, "interrupt");
     return { status: result?.status === "stopped" ? "stopped" : result?.status === "idle" ? "idle" : "failed" };
   },

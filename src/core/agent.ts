@@ -91,9 +91,17 @@ export interface ScreenDialog {
  * `gone`, it had already gone (answered in the terminal, say) before any key that could answer it was pressed;
  * `not-pressed`, nothing pressed and the dialog may still wait (it changed, never held still, or the key is not one
  * of its options); `not-taken`, a key went (or may have gone) to it, but the same dialog is still drawn or nothing
- * conclusive was seen: the answer may be lost. Never pressed again.
+ * conclusive was seen: the answer may be lost; `fenced`, its caller's guard (`CommitGuard`) refused a key right before
+ * it went: nothing answering it was pressed (an arrow, at most, that answers nothing). Never pressed again.
  */
-export type ScreenChoice = "taken" | "gone" | "not-pressed" | "not-taken";
+export type ScreenChoice = "taken" | "gone" | "not-pressed" | "not-taken" | "fenced";
+
+/**
+ * Whether an irreversible step may still be taken: asked synchronously immediately before it, after its last await
+ * (a bot held meanwhile, its workspace paused, say). False: the step is not taken. An adapter asks it right before
+ * every key it sends a dialog or a stop: one refused there sends nothing more (`fenced`).
+ */
+export type CommitGuard = () => boolean;
 
 /** Recovery of a scheduled draft already pasted, but not submitted, while another native turn runs. */
 export interface SubmissionWait {
@@ -190,9 +198,10 @@ export interface AgentAdapter {
   /**
    * Stops what the agent is doing (its turn), as a person would in its session, once, and sees that it did:
    * `stopped` (it waits for input; `leftover`: text it left in its input), `idle` (it was doing nothing: nothing
-   * was pressed), `failed` (it could not tell it stopped). Absent: the agent cannot be stopped from outside.
+   * was pressed), `failed` (it could not tell it stopped), `fenced` (`still` refused right before a key: nothing was
+   * pressed). Absent: the agent cannot be stopped from outside.
    */
-  interrupt?(exec: Exec): Promise<{ status: "stopped" | "idle" | "failed"; leftover?: string }>;
+  interrupt?(exec: Exec, still?: CommitGuard): Promise<{ status: "stopped" | "idle" | "failed" | "fenced"; leftover?: string }>;
   /** Resume pointer filename in home; detached while the VM is stopped on explicit restart. */
   readonly sessionFile?: string;
   /** Whether a dialog is on screen; undefined when it cannot tell. Unknown is blocked, never proof of a dialog's appearance. */
@@ -200,11 +209,12 @@ export interface AgentAdapter {
   /**
    * A dialog no hook brought (one only seen on screen), read off the screen so its person can answer it from the
    * chat: its question and options. `read` is undefined when no such dialog is drawn or it cannot be
-   * read; `choose` selects the option only while that same dialog is still drawn, and says what came of it.
+   * read; `choose` selects the option only while that same dialog is still drawn, and says what came of it; `still`
+   * is asked right before each key (`fenced` once it refuses).
    */
   readonly screenDialog?: {
     read(exec: Exec): Promise<ScreenDialog | undefined>;
-    choose(exec: Exec, dialog: ScreenDialog, key: string): Promise<ScreenChoice>;
+    choose(exec: Exec, dialog: ScreenDialog, key: string, still?: CommitGuard): Promise<ScreenChoice>;
   };
   /** Interactive command (with a TTY) that puts a person into the agent's session, if it has one. */
   readonly attach?: string[];

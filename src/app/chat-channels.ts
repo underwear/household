@@ -50,9 +50,10 @@ const INITIAL_LOOKS = 1000;
 /** Whether a channel key (`channelKey`: its kind, then its chat) is a built-in channel's (the web chat's). */
 const builtinKey = (key: string) => knownChannelKinds().get(key.slice(0, key.indexOf(":")))?.builtin === true;
 
-/** Where a pet was last written to: persisted across daemon restarts. */
 /** Why a paused workspace's channel is not open (`setHouses`' `held`). */
 const HELD_CHANNEL = "not open while its workspace is paused";
+
+/** Where a pet was last written to: persisted across daemon restarts. */
 const lastPlaceKey = (house: string, pet: string) => `chat.last-place.${house}/${pet}`;
 
 /** Configured channel connections and pet addressing; conversation state stays in Chat. */

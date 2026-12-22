@@ -1417,13 +1417,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * Stops the pet's turn (its stop button, `/stop`): the agent is interrupted, and its live message collapses as
    * stopped (no agent reports an interruption). False when it is in no turn; a failure is told in its place.
    */
-  private async stopPet(house: string, pet: string, who = this.bind(house, pet), at?: { channel: Channel; place: Place }): Promise<"stopped" | "idle" | "failed"> {
+  private async stopPet(house: string, pet: string, who = this.bind(house, pet), at?: { channel: Channel; place: Place }): Promise<{ status: "stopped" | "idle" | "failed" } | { status: "fenced"; reason: string }> {
     const turn = this.live.turnOf(house, pet); // the turn being stopped: not one that starts meanwhile
     // Where it is told, decided before the stop is awaited: its result where `/stop` was typed (else as any notice of
     // the turn); its unsent draft, the owner's own words, only at a private home: never in a group, whatever turn ran.
     const told: Target = at ? { spot: { key: parsePlaceKey(at.place.id)?.channel ?? "", ...at } } : this.household(house, pet);
     const draftTo = this.privateHome(house, pet);
-    const { status, leftover } = await this.delivery.interrupt(house, pet, () => this.dialogs.halt(`${house}/${pet}`));
+    const stopped = await this.delivery.interrupt(house, pet, () => this.dialogs.halt(`${house}/${pet}`));
+    // Held (its workspace paused): nothing was pressed; its person is told why, where they asked.
+    if (stopped.status === "fenced") return stopped;
+    const { status, leftover } = stopped;
     const title = petTitle(this.channels.spotsOf(house, pet).found ?? { name: pet });
     // Its notices are for the pet that was stopped (`who`, bound before the wait): never for one replaced meanwhile.
     // One replaced while it stopped: what is told of it (its leftover draft above all) never goes where its successor is.
@@ -1433,12 +1436,12 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       : void this.noticeTo(house, who, to, text, undefined, kind);
     if (status === "failed") tell(`${title} did not stop: \`house bot attach\``, "notice");
     if (status === "idle" && turn) this.live.ended(turn); // it was over already (stopped in its terminal, say)
-    if (status !== "stopped") return status;
+    if (status !== "stopped") return { status };
     // Its live message says so where it is; where /stop was typed, if that is elsewhere, a notice says so too.
     const shownAt = turn?.spot?.place.id;
     if (!(turn && this.live.halt(turn)) || (at !== undefined && shownAt !== at.place.id)) tell(`${title} stopped`, "notice");
     if (leftover) tell(`${quote(leftover)} was left unsent in ${title}'s input: \`house bot attach\``, "relay", draftTo);
-    return status;
+    return { status };
   }
 
   async stop(): Promise<void> {
@@ -1583,7 +1586,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       const who = this.bind(house, stopping.name);
       if (trust !== "owner") return this.noticeIn(house, who, at, "Only the owner can stop it", [message.ref]);
       this.seen(house, channel, message.ref);
-      if ((await this.stopPet(house, stopping.name, who, at)) === "idle") await this.noticeIn(house, who, at, `${petTitle(stopping)} is not doing anything right now`, [message.ref]);
+      const stopped = await this.stopPet(house, stopping.name, who, at);
+      if (stopped.status === "idle") await this.noticeIn(house, who, at, `${petTitle(stopping)} is not doing anything right now`, [message.ref]);
+      else if (stopped.status === "fenced") await this.noticeIn(house, who, at, stopped.reason, [message.ref]);
       return;
     }
     // Routed to the pet as it was when the message came (`secretFor`): one that replaced it while the secret guard waited gets none of it.
@@ -1876,7 +1881,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if (live !== this.live.turnOf(house, live.pet)) return "Already finished";
       const stopping = channel.stopDefaultPet ? defaultPet(config) : live.pet;
       if (!stopping || !config.pets.includes(stopping)) return STOP_TOASTS.idle;
-      return STOP_TOASTS[await this.stopPet(house, stopping)];
+      const stopped = await this.stopPet(house, stopping);
+      return stopped.status === "fenced" ? stopped.reason : STOP_TOASTS[stopped.status];
     }
     const card = this.cards.get(choice.answersTo);
     // Household's own cards (a pet's dialogs) are its owner's to answer; a pet's own buttons are anyone's. One whose

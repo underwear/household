@@ -359,3 +359,23 @@ test("only Claude's own billing notice, word for word, is read that way: just th
   expect(unnumberedKeys(plain, "Enter")).toBeUndefined();
   expect(unnumberedKeys(plain, "cancel")).toEqual(["Escape"]);
 });
+
+test("a hold that lands while the screen is read sends no key: the guard is asked right before each key, the arrow and Enter included", async () => {
+  // Held after a few looks at the screen (settling, then the look right before the key): no key goes.
+  const perm = screenDialogOf(screen("perm"))!;
+  const { pane, exec } = fakePane(screen("perm"));
+  let looks = 0;
+  pane.view = () => { looks++; return screen("perm"); };
+  expect(await chooseOnScreen(exec, perm, "1", { settleMs: 1, lookMs: 1 }, () => looks < 3)).toBe("fenced");
+  expect(pane.keys).toEqual([]);
+  // The trust menu: the arrow went, then the hold: no Enter.
+  const raw = screen("first-run-trust-2.1.323");
+  const trust = screenDialogOf(plainOf(raw))!;
+  const menu = trustMenu(plainOf(raw));
+  const moving = fakePane(menu.no, trustReact(menu));
+  expect(await chooseOnScreen(moving.exec, trust, "trust", { settleMs: 1, lookMs: 1 }, () => moving.pane.keys.length === 0)).toBe("fenced");
+  expect(moving.pane.keys).toEqual([["Down"]]);
+  // Not held: as ever.
+  const free = fakePane(screen("perm"));
+  expect(await chooseOnScreen(free.exec, perm, "1", { settleMs: 1, lookMs: 1 }, () => true)).toBe("taken");
+});

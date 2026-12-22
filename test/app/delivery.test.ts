@@ -55,6 +55,8 @@ function setup(
     /** What runs in the pet's VM (the agent's own calls through Household). */
     exec?: Exec;
     screenDialog?: AgentAdapter["screenDialog"];
+    /** What a stop waits for before its key (the adapter reading its screen): a hold may land meanwhile. */
+    interrupting?: () => Promise<void>;
     /** The bot's live incarnation, as the daemon's records have it. */
     incarnation?: () => string | undefined;
   } = {},
@@ -85,7 +87,10 @@ function setup(
     },
     dialogVisible: options.visible ?? (async () => false),
     ...(options.screenDialog ? { screenDialog: options.screenDialog } : {}),
-    async interrupt() {
+    async interrupt(_exec, still) {
+      await options.interrupting?.();
+      // Asked right before the key, as an adapter does.
+      if (still && !still()) return { status: "fenced" };
       interrupts.push("Escape");
       return { status: "stopped" };
     },
@@ -1980,29 +1985,43 @@ test("a dialog only seen on screen is read off it and put to the person; their c
   } finally { s.delivery.stop(); }
 });
 
-test("a bot held while its dialog waits (its workspace paused) gets no answer: nothing is pressed in its VM, a stop presses nothing, and why is said", async () => {
+test("a bot held while its dialog's answer is being pressed (its workspace paused) gets no key: the fence goes into the press, and into a stop's; why is said", async () => {
   const drawn: ScreenDialog = { question: "Bash command\ndate > now.txt\nDo you want to proceed?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
   const pressed: string[] = [];
-  const { promise: chosen, resolve: choose } = Promise.withResolvers<DialogAnswer>();
-  const s = setup({ visible: async () => true, answer: () => chosen, screenDialog: {
+  // The adapter reads its screen before its key: the hold lands meanwhile.
+  const { promise: reading, resolve: readingNow } = Promise.withResolvers<void>();
+  const { promise: read, resolve: readDone } = Promise.withResolvers<void>();
+  const stopping = { reading: Promise.withResolvers<void>(), read: Promise.withResolvers<void>() };
+  const s = setup({ visible: async () => true, answer: () => ({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] }), interrupting: async () => { stopping.reading.resolve(); await stopping.read.promise; }, screenDialog: {
     read: async () => drawn,
-    choose: async (_exec, _dialog, key) => { pressed.push(key); return "taken"; },
+    choose: async (_exec, _dialog, key, still) => {
+      readingNow();
+      await read;
+      if (still && !still()) return "fenced";
+      pressed.push(key);
+      return "taken";
+    },
   } });
   try {
     await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" });
-    await waitFor(() => s.asked.length === 1);
+    await reading;
     expect(s.delivery.fenced("work", "sibling")).toBeUndefined();
-    // The pause is decided as the person answers.
     await s.delivery.hold("work", "sibling", PAUSED_FENCE);
     expect(s.delivery.fenced("work", "sibling")).toBe(PAUSED_FENCE);
-    choose({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] });
-    await Bun.sleep(20);
+    readDone();
+    await waitFor(() => s.has("answered after the bot was held; nothing pressed") === 1);
     expect(pressed).toEqual([]);
-    expect(await s.delivery.interrupt("work", "sibling", async () => false)).toEqual({ status: "idle" });
-    expect(s.interrupts).toEqual([]);
-    // Let go (a hold rolled back): answers reach it again.
+    // A stop while held: nothing pressed, and why.
+    expect(await s.delivery.interrupt("work", "sibling", async () => false)).toEqual({ status: "fenced", reason: PAUSED_FENCE });
+    // A stop under way as the hold lands: its key is not sent either.
     s.delivery.release("work", "sibling");
     expect(s.delivery.fenced("work", "sibling")).toBeUndefined();
+    const stop = s.delivery.interrupt("work", "sibling", async () => false);
+    await stopping.reading.promise;
+    await s.delivery.hold("work", "sibling", PAUSED_FENCE);
+    stopping.read.resolve();
+    expect(await stop).toEqual({ status: "fenced", reason: PAUSED_FENCE });
+    expect(s.interrupts).toEqual([]);
   } finally { s.delivery.stop(); }
 });
 

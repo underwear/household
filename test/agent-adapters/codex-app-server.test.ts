@@ -393,3 +393,10 @@ test("a failed Codex bridge answers status with its reason instead of nothing", 
   expect(await codexAppServer.isReady(exec)).toEqual({ ready: false, output: status.failure });
   expect(await codexAppServer.dialogVisible(exec)).toBeUndefined();
 });
+
+test("a stop for a bot held meanwhile sends Codex nothing: the guard is asked right before the request", async () => {
+  const calls: string[][] = [];
+  const exec = async (argv: string[]) => { calls.push(argv); return { ok: true, output: "{}" }; };
+  expect(await codexAppServer.interrupt!(exec, () => false)).toEqual({ status: "fenced" });
+  expect(calls).toEqual([]);
+});

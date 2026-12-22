@@ -576,6 +576,17 @@ test("stopping claude: out of copy mode, Escape once on a claude that works, and
   const stuck = await run([BUSY]);
   expect(stuck.result).toEqual({ status: "failed" });
   expect(stuck.calls.filter((call) => call.includes("Escape"))).toHaveLength(1);
+  // Held while its screen was read: no key, copy mode's cancel or Escape.
+  const held = async (inMode: string, allowed: (calls: string[]) => boolean) => {
+    const calls: string[] = [];
+    const exec: Exec = async (command) => {
+      calls.push(command.join(" "));
+      return { ok: true, output: command.includes("capture-pane") ? BUSY : command.includes("display-message") ? `${inMode}\n` : "" };
+    };
+    return { result: await claudeCodeTmux.interrupt!(exec, () => allowed(calls)), keys: calls.filter((call) => call.includes("send-keys")) };
+  };
+  expect(await held("0", (calls) => !calls.some((call) => call.includes("capture-pane")))).toEqual({ result: { status: "fenced" }, keys: [] });
+  expect(await held("1", () => false)).toEqual({ result: { status: "fenced" }, keys: [] });
 }, 10_000);
 
 test("Claude's pinned Anthropic aliases expose native effort levels and pass only an explicit selection in its native environment", () => {

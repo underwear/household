@@ -1,3 +1,4 @@
+import type { CommitGuard } from "../core/agent";
 import type { EnvironmentPhase } from "../core/environment";
 import type { EnvironmentSetupResult } from "./environment-setup";
 import type { HomeVolume } from "../core/names";
@@ -60,11 +61,8 @@ export interface ContainerSpec {
   still?: CommitGuard;
 }
 
-/**
- * Whether an irreversible step may still be taken: asked synchronously immediately before it, after its last await
- * (a bot that lost its access meanwhile, say). False: the step is not taken.
- */
-export type CommitGuard = () => boolean;
+/** The commit guard (core's `CommitGuard`): asked synchronously right before an irreversible step. */
+export type { CommitGuard };
 
 /** A step its commit guard (`CommitGuard`) refused right before it was taken: nothing of it was done. */
 export class Lapsed extends Error {

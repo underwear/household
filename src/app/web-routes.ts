@@ -1172,8 +1172,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       const found = findHouse(await config.load(), house!);
       if (!found) throw new NotFoundError("Workspace not found");
-      // Paused: nothing of its inboxes is read, a test's either (it would poll the source). Saving needs none.
-      const paused = deps.heldWorkspace?.(house!) ?? deps.pausedBy?.(found);
+      // Paused: nothing of its inboxes is read, a test's either (it would poll the source). Saving needs none. By the
+      // pause state its inbox list shows (`HouseInboxes.pausedReason`), or a config as written that pauses it.
+      const paused = deps.houseInboxes.pausedReason(house!) ?? deps.pausedBy?.(found);
       if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)} Its inboxes are not read meanwhile, a test's either: save it untested, and it is checked once the workspace runs.`);
       // Testing an inbox being edited: what its form left empty is the saved one's (only to where that one went).
       const saved = (raw: unknown) => (found.inboxes ?? []).find(each => each.name === (raw as { name?: unknown } | null)?.name)?.source;
