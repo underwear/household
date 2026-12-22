@@ -76,8 +76,13 @@ past its budget: `workspaceVerdict` in `app/daemon.ts`, from `workspaceOwnerProb
 on every reload until fixed, through the same unavailable path (`withHeldWorkspaces`): its agents unavailable
 (`needs: "workspace"`, stopped and kept, revoked), its channels and inboxes closed, its network empty, no scout or
 sideworker admitted (`pausedReason`, asked by their admission and by a scout's `prepare` on the same read as its
-secrets), no grant or secret update between reloads reaching it. Nothing of a paused workspace is ever merged with
-an earlier config. Every other workspace applies. Edits reach the
+secrets), no grant or secret update between reloads reaching it. A pause takes effect where it is decided (a reload,
+an approval, a grant or secret update, an admission: `pauseWorkspaces`), before anything is published, and is never
+rolled back; only a reload that finds the config fixed lifts it. Its config drives no cleanup meanwhile: a bot the
+same edit removed keeps its name (sideworkers, grants, drafts, mailbox), and the scout timer ends none of its runs.
+The budget check is absolute: enabled bots at their configured sizes, helpers, and other VMs still running. Pause
+reasons name fields by place, never a value of the config. Nothing of a paused workspace is ever merged with an
+earlier config. Every other workspace applies. Edits reach the
 config in two ways: most web-admin features are `/api` routes that the CLI calls too, over the control socket
 (`cli/commands.ts`); older CLI commands still edit through `ConfigStore` in-process (`cli/main.ts`) and then ask the
 daemon to reload. New features take the first way.
