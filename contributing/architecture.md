@@ -72,8 +72,10 @@ and key (`placeEffective` in `app/agents.ts`), publish the gateway policy, recon
 channels. A config that does not parse stops it before anything is touched. Past that, a problem stays where it is: a
 bot whose harness, model or key is wrong runs on its last working model or is unavailable (stopped and kept), and the
 rest apply. A workspace whose config cannot apply as a whole (an owner its platform cannot have, its enabled bots
-past its budget: `workspaceVerdict` in `app/daemon.ts`, from `workspaceOwnerProblems` and `budgetProblems`, from
-the config alone, the same rule `ConfigStore` refuses a save by) is paused by the reload, and only by it, on every
+past its budget, what else `workspaceProblems` in `core/workspace-problems.ts` finds: a channel's fields its kind
+refuses, its channels' bots and defaults, a bot two workspaces share, its volumes, capabilities and scout blueprints,
+two secrets on one variable: `workspaceVerdict` in `app/daemon.ts`, from the config alone, the same rules `ConfigStore`
+refuses a save by, each said by its place, never with a value) is paused by the reload, and only by it, on every
 reload until fixed, through the same unavailable path (`withHeldWorkspaces`): its agents unavailable (`needs:
 "workspace"`, revoked as the verdict is in, before publication, never rolled back), its channels and inboxes closed,
 its network and grants unpublished. A reader outside the reload (an approval, the grant and secret updates, an
@@ -351,7 +353,11 @@ Three checks, each in its own place:
 the inbox), posting and editing, notices, buttons (`Choices`) and their resolution, the live status message,
 reactions, downloads, sender checks. References (`MessageRef`, `PostRef`) are opaque strings only the adapter reads.
 A kind of channel is described by a `ChannelKindSpec` and its messenger by a `PlatformSpec` (`core/channels.ts`); the
-web form and the config check are drawn from these descriptions.
+web form and the config check are drawn from these descriptions. A channel in household.yaml is an envelope: the
+config's schema reads its `kind` (any name) and what every channel has (`name`, `note`, `pets`, `default`) and passes
+the rest through; its kind's `ChannelKindSpec.schema` reads that rest (`parseHousehold`, with the registry's kinds that
+`ConfigStore` is given). A channel of a kind the build does not have is kept, `unavailable` (closed, its places kept,
+read-only in the admin); one whose fields its kind refuses pauses its workspace.
 
 Registered in `CHANNEL_KINDS` and `PLATFORMS` (`core/channels.ts`), `KINDS` and `PLATFORM_SPECS` (`app/kinds.ts`), opened per config by `openChannels` (`app/channels.ts`),
 field checks (a bot token asked of its service) and `messengerSetup` (a new bot's first contact, a member's DM, `house doctor`'s look at the configured bots) in `app/channel-fields.ts`, config shape in `infra/config-schema.ts`.
@@ -575,8 +581,10 @@ change them in the repository. Calling details of a tool belong in its MCP descr
 - **Config**: `household.yaml` in `HOUSEHOLD_CONFIG_DIR` (default `~/.config/household`). It is the source of truth and
   holds keys and bot tokens, so it is always written with mode 600. `ConfigStore` edits it through the `yaml`
   Document API (comments and order survive), one edit at a time under a lock file, written to a temp file and renamed
-  over. The shape is zod (`infra/config-schema.ts`); checks that need the adapters (harness, model, key, host
-  capacity, owners) are `configCheck` in `app/kinds.ts`.
+  over. The shape is zod (`infra/config-schema.ts`), a channel's own fields its kind's (`ChannelKindSpec.schema`);
+  checks that need the adapters (harness, model, key, host capacity, owners) are `configCheck` in `app/kinds.ts`.
+  What keeps one workspace from applying is never a reason to refuse the file (`workspaceProblems`): the daemon pauses
+  that workspace, and an edit that adds such a problem is refused with the check's own words.
 - **State**: `HOUSEHOLD_STATE_DIR` (default `~/.local/state/household`): the socket, `household.db` (SQLite in WAL mode;
   the history process only reads it), `events.jsonl` (rotating), gateway ports and secrets, TLS, bot homes, workspace skills,
   `metrics.db`.
@@ -621,7 +629,7 @@ events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs t
 | To add | Implement | Register |
 |---|---|---|
 | A harness | `AgentAdapter` in `agent-adapters/<name>/` with its Dockerfile | `knownAgents()` in `app/agents.ts`; release image in `.github/workflows/images.yml` |
-| A messenger or channel kind | `Channel`, `ChannelKindSpec`, `PlatformSpec` in `channel-adapters/<name>/` | `CHANNEL_KINDS`, `PLATFORMS` in `core/channels.ts`; `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; `openChannels` in `app/channels.ts`; `app/channel-fields.ts`; `infra/config-schema.ts` |
+| A messenger or channel kind | `Channel`, `ChannelKindSpec` (its `schema` reads its channels' own fields), `PlatformSpec` in `channel-adapters/<name>/` | `CHANNEL_KINDS`, `PLATFORMS` in `core/channels.ts`; `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; `openChannels` in `app/channels.ts`; `app/channel-fields.ts` |
 | A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | the tool list passed to `agentRoutes` in `app/daemon.ts` |
 | A VM runtime | `ContainerRuntime` in `infra/runtime.ts` | `app/runtime-services.ts` |
 | An inbox source | a `Poller` handler | the source kind in `core/house-inboxes.ts`, the registry in `infra/inbox-pollers.ts` |
