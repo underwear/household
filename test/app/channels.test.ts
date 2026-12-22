@@ -46,7 +46,8 @@ test("a second channel on the same bot is dispatched by chat: one poller, each c
   const anya: ChannelConfig = { kind: "telegram-private", name: "Vera", token: TOKEN, chat: "777", pets: ["sibling"] };
   const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
   stops.push(() => chat.stop());
-  const work: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }], people: { owners: [{ platform: "telegram", id: String(OLEG) }] }, channels: [dm, anya] };
+  // Vera's id is an owner's on platforms this build doesn't have (a messenger removed, a name typed otherwise): no one's.
+  const work: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }], people: { owners: [{ platform: "telegram", id: String(OLEG) }, { platform: "whatsapp", id: "777" }, { platform: "Telegram", id: "777" }] }, channels: [dm, anya] };
   await chat.setHouses([work]);
 
   await waitFor(() => api.topics.size === 2);
@@ -58,7 +59,7 @@ test("a second channel on the same bot is dispatched by chat: one poller, each c
   await waitFor(() => sent.length === 2 && lines.some((line) => line.includes("chat 999 is no channel of this workspace")));
   expect(sent).toEqual(["work/sibling Telegram Bot DM (threaded) pet:sibling how is it?", "work/sibling Vera pet:sibling hi"]);
   expect(chat.conversation("work", "sibling")!.trust(oleg, "c1")).toBe("owner");
-  expect(chat.conversation("work", "sibling")!.trust("telegram.user.777" as SenderRef, "c2")).toBe("guest");
+  expect(chat.conversation("work", "sibling")!.trust("telegram.user.777" as SenderRef, "c2")).toBe("guest"); // grants nothing
   chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [{ ...drafts[1]!, id: 2, status: "delivered" }] });
   expect(api.sent("sendMessage")).toHaveLength(0);
   expect(api.sent("createForumTopic")).toHaveLength(2);

@@ -1,7 +1,7 @@
 import { roleOf } from "./agent-profile";
 import type { HouseInbox } from "./house-inboxes";
 import type { CapabilityDefinition, ScoutAgent, ScoutDefinition, ScoutLimits } from "./scouts";
-import type { HouseFeatures, PreviewSettings } from "./house-features";
+import type { FeatureSwitches, PreviewSettings } from "./house-features";
 import type { Place } from "./channel";
 import type { ChannelConfig, Platform } from "./channels";
 import type { PetEnvironment } from "./environment";
@@ -57,9 +57,13 @@ export interface Pet {
   home?: string;
 }
 
-/** An owner, on one platform, by the id it knows them by (`telegram`: a Telegram user id; later a phone number). */
+/**
+ * An owner, on one platform, by the id it knows them by (`telegram`: a Telegram user id; later a phone number). The
+ * platform is any name household.yaml holds: one this build has no description of (`PlatformSpec`: its messenger
+ * removed, or the config from a newer Household) is kept as written and never matched, so it makes nobody an owner.
+ */
 export interface Owner {
-  platform: Platform;
+  platform: Platform | (string & {});
   id: string;
   /** The owner's own words about it («my wife's phone»): for the web UI only, never told to a pet or a chat. */
   note?: string;
@@ -96,7 +100,8 @@ export interface House {
   scoutLimits?: Partial<ScoutLimits>;
   /** The agent of every scout of the house that does not set its own. */
   scoutAgent?: ScoutAgent;
-  features?: Partial<HouseFeatures>;
+  /** Its features' switches as written (`core/house-features.ts`): those this build has are read, any other kept and ignored. */
+  features?: FeatureSwitches;
   preview?: PreviewSettings;
   sideworkerProfiles?: SideworkerProfile[];
   /** Host folders shared with some of its bots (core/volumes.ts), in the config's order. */

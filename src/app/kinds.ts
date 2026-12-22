@@ -3,6 +3,8 @@ import { slack, slackPrivate } from "../channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
 import { web, webChat } from "../channel-adapters/web";
 import { channelName, type ChannelKinds, type ChannelKindSpec, type Platform, type PlatformSpec } from "../core/channels";
+import { unknownFeatures } from "../core/house-features";
+import { shownName } from "../core/names";
 import type { House, Household, Owner } from "../core/household";
 import { beyondHost, petResources, type HostCapacity } from "../core/resources";
 import { ConfigStore } from "../infra/config-store";
@@ -10,7 +12,8 @@ import { hostCapacity } from "../infra/host";
 import { agentCheck, type Agents } from "./agents";
 
 export type { ChannelKinds };
-export type Platforms = ReadonlyMap<Platform, PlatformSpec>;
+/** The platforms this build has, by name (a config may name any: `Owner.platform`). */
+export type Platforms = ReadonlyMap<string, PlatformSpec>;
 
 /** The kinds of channel this build knows, as their adapters describe them. A new kind is one more entry here (and a branch in `openChannels`). */
 const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint, webChat];
@@ -19,7 +22,7 @@ const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, http, web];
 
 /** Exactly one description for every platform a kind is on: checked once, when the build starts. */
 function registry(): { kinds: ChannelKinds; platforms: Platforms } {
-  const platforms = new Map<Platform, PlatformSpec>();
+  const platforms = new Map<string, PlatformSpec>();
   for (const spec of PLATFORM_SPECS) {
     if (platforms.has(spec.platform)) throw new Error(`two descriptions of platform '${spec.platform}'`);
     platforms.set(spec.platform, spec);
@@ -99,7 +102,7 @@ export function botKeyProblems(houses: House[]): string[] {
  * The owners every workspace has without any config, one per platform that has one (`PlatformSpec.implicitOwner`: the
  * web chat's admin). Each is an owner only through a built-in channel of its platform (`ChatChannels.trust`).
  */
-export const implicitOwners = (platforms: Platforms = knownPlatforms()): Owner[] =>
+export const implicitOwners = (platforms: Platforms = knownPlatforms()): (Owner & { platform: Platform })[] =>
   [...platforms.values()].flatMap((spec) => (spec.implicitOwner === undefined ? [] : [{ platform: spec.platform, id: spec.implicitOwner }]));
 
 /**
@@ -108,10 +111,13 @@ export const implicitOwners = (platforms: Platforms = knownPlatforms()): Owner[]
  */
 const idHint = (hint: string | undefined): string => (hint ? ` (${hint.replace(/\.$/, "")})` : "");
 
-/** What is wrong with one owner: a platform this build does not know, an id that is not one of the platform's. */
+/**
+ * What is wrong with one owner: a platform this build does not know (then it is kept, and matches nobody: a warning,
+ * `configWarnings`), an id that is not one of the platform's.
+ */
 export function ownerProblem(platforms: Platforms, { platform, id }: Owner): string | undefined {
   const spec = platforms.get(platform);
-  if (!spec) return `unknown platform '${platform}' (known: ${[...platforms.values()].filter((each) => each.implicitOwner === undefined).map((each) => each.platform).join(", ")})`;
+  if (!spec) return `unknown platform '${shownName(platform, "platform")}' (known: ${[...platforms.values()].filter((each) => each.implicitOwner === undefined).map((each) => each.platform).join(", ")})`;
   if (spec.implicitOwner !== undefined) return `${spec.label}'s owner is built in: whoever signs in to Household is it, and no config lists one`;
   if (!spec.valid(id)) return `'${id}' is not a ${spec.ownerId.label}${idHint(spec.ownerId.hint)}`;
   return undefined;
@@ -122,7 +128,7 @@ export function ownerProblems(platforms: Platforms, houses: House[]): string[] {
   return houses.flatMap((house) =>
     house.people.owners.flatMap((owner) => {
       const problem = ownerProblem(platforms, owner);
-      return problem === undefined ? [] : [`houses.${house.name}.people.owners.${owner.platform}: ${problem}`];
+      return problem === undefined ? [] : [`houses.${house.name}.people.owners.${shownName(owner.platform, "platform")}: ${problem}`];
     }),
   );
 }
@@ -131,16 +137,33 @@ export function ownerProblems(platforms: Platforms, houses: House[]): string[] {
  * The workspace's owners that are wrong, one line each: what pauses it (the daemon) and what doctor says of it. Each
  * is named by its place in the list and said in this build's words, never with what the config holds (an id typed
  * wrong may be anything, a secret pasted in the wrong field too): these lines reach logs and warnings as they are.
+ * An owner on a platform this build does not have pauses nothing: it is kept and matches nobody (`configWarnings`).
  */
 export const workspaceOwnerProblems = (platforms: Platforms, house: House): string[] =>
   house.people.owners.flatMap((owner, index) => {
-    if (ownerProblem(platforms, owner) === undefined) return [];
     const spec = platforms.get(owner.platform);
+    if (!spec || ownerProblem(platforms, owner) === undefined) return [];
     const which = `owner ${index + 1}`;
-    if (!spec) return [`${which} is on a platform this Household doesn't know`];
     if (spec.implicitOwner !== undefined) return [`${which} is on ${spec.label}, whose owner is built in (whoever signs in to Household): no config lists one`];
     return [`${which} (on ${spec.label}) is not a valid ${spec.ownerId.label}${idHint(spec.ownerId.hint)}`];
   });
+
+/**
+ * What of the config this build keeps as written and does not use, one line each: an owner on a platform it does not
+ * have (it makes nobody an owner), a key of a provider no harness of it takes (no bot runs on it: its bots are
+ * unavailable, needing a key), a feature it does not have (ignored). None of it pauses anything. Each is named by its
+ * place or its own name, never by what the file holds there, unless that is a plain name (`shownName`).
+ */
+export function configWarnings(platforms: Platforms, agents: Agents, household: Pick<Household, "houses" | "keys">): string[] {
+  const taken = new Set([...agents.values()].flatMap((agent) => agent.providers));
+  return [
+    ...household.keys.filter((key) => !taken.has(key.provider)).map((key) => `key ${key.name}: no harness of this Household takes its provider '${shownName(key.provider, "provider")}' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it`),
+    ...household.houses.flatMap((house) => [
+      ...house.people.owners.flatMap((owner, index) => platforms.has(owner.platform) ? [] : [`workspace ${house.name}: owner ${index + 1} is on a platform this Household doesn't have, '${shownName(owner.platform, "platform")}' (one removed, or the config is from a newer Household): it is kept as written, and makes nobody an owner`]),
+      ...unknownFeatures(house).map((feature) => `workspace ${house.name}: feature '${shownName(feature, "feature")}' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored`),
+    ]),
+  ];
+}
 
 /** A pet given more than `host` has, one line per resource: its VM could not start there. */
 export const hostProblems = (host: HostCapacity, houses: House[]) =>

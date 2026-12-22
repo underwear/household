@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { checkFields } from "../../src/app/channel-fields";
 import { withBuiltinChannels } from "../../src/app/channels";
-import { botKeyProblems, channelBotKey, configCheck, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
+import { botKeyProblems, channelBotKey, configCheck, configWarnings, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
 import { pausedWords } from "../../src/core/resource-state";
 import { isTelegramId } from "../../src/channel-adapters/telegram";
 import { audienceOf, BUILTIN_OWNER_PLATFORMS, ownerPlatformNames, platformOf, type ChannelConfig } from "../../src/core/channels";
@@ -113,4 +113,26 @@ test("a config whose bot runs on two tokens (left so by an older Household) stil
   expect(household.houses[0]!.channels.map((channel) => channel.chat)).toEqual(["100200300", "-42"]);
   // ...while one that adds such a problem is refused.
   await expect(store.addChannel("work", { kind: "telegram-group", token: `4242:${"D".repeat(35)}`, chat: "-100123456789", pets: [] })).rejects.toThrow("another token of a bot this workspace already runs");
+});
+
+test("an owner on a platform this build doesn't have pauses nothing: kept, said as a warning, by its name only when that is a plain name", () => {
+  const owners = [{ platform: "telegram", id: "1" }, { platform: "whatsapp", id: "+34600000000" }, { platform: "what\nsapp", id: "2" }];
+  expect(workspaceOwnerProblems(knownPlatforms(), house(owners))).toEqual([]);
+  // Saving one is refused as it always was (the app's check), its name shown only when plain.
+  expect(ownerProblems(knownPlatforms(), [house(owners)])).toEqual([
+    "houses.work.people.owners.whatsapp: unknown platform 'whatsapp' (known: telegram, slack, http)",
+    "houses.work.people.owners.(a platform that is not a plain name): unknown platform '(a platform that is not a plain name)' (known: telegram, slack, http)",
+  ]);
+  // A wrong id on a platform this build has still pauses.
+  expect(workspaceOwnerProblems(knownPlatforms(), house([...owners, { platform: "telegram", id: "@oleg" }]))).toEqual(["owner 4 (on Telegram) is not a valid Telegram user id (A number; @userinfobot tells yours)"]);
+  const household = { keys: [{ name: "claude", provider: "anthropic", value: "v" }, { name: "gem", provider: "gemini", value: "g-secret" }], houses: [{ ...house(owners), features: { scouts: true, teleport: true, "tele\nport": false } }] };
+  const warnings = configWarnings(knownPlatforms(), knownAgents(), household);
+  expect(warnings).toEqual([
+    "key gem: no harness of this Household takes its provider 'gemini' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it",
+    "workspace work: owner 2 is on a platform this Household doesn't have, 'whatsapp' (one removed, or the config is from a newer Household): it is kept as written, and makes nobody an owner",
+    "workspace work: owner 3 is on a platform this Household doesn't have, '(a platform that is not a plain name)' (one removed, or the config is from a newer Household): it is kept as written, and makes nobody an owner",
+    "workspace work: feature 'teleport' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored",
+    "workspace work: feature '(a feature that is not a plain name)' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored",
+  ]);
+  expect(warnings.join("\n")).not.toContain("g-secret");
 });

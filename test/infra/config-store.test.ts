@@ -7,6 +7,7 @@ import { ENVIRONMENT_SETUP_MAX_BYTES } from "../../src/core/environment";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { workspaceProblems } from "../../src/core/workspace-problems";
 import { HouseholdError } from "../../src/core/errors";
+import { houseFeatures, unknownFeatures } from "../../src/core/house-features";
 import { callerOwner, channelKey, channelName } from "../../src/core/channels";
 import { capabilityDefinitionSchema, issuesText, scoutDefinitionSchema } from "../../src/infra/config-schema";
 import { tempDir } from "../helpers";
@@ -255,7 +256,9 @@ test("owners by platform: `owners: {telegram: [ids]}`; the old shapes say what t
   const replacement = "owners are listed by platform now; write:\n  owners:\n    telegram:\n      - 100200300\n      - 42";
   await expect(owners("\n        - 100200300\n        - telegram: 42\n")).rejects.toThrow(replacement); // a bare id (before platforms), or a pair (7040098)
   await expect(owners("\n        - 12345678901234567890\n")).rejects.toThrow('- "<the id, quoted>"'); // never a rounded number
-  await expect(owners(" {Telegram: [1]}\n")).rejects.toThrow("unknown platform 'Telegram' (known: telegram, slack, http)");
+  // A platform this build does not have is kept as written (its ids read as any): it matches nobody (the app's check says so).
+  expect(await owners(" {Telegram: [1]}\n")).toEqual([{ platform: "Telegram", id: "1" }]);
+  await expect(owners(" {whatsapp: [12345678901234567890]}\n")).rejects.toThrow("too large for a YAML number: quote it");
   await expect(owners(" {telegram: [12345678901234567890]}\n")).rejects.toThrow("too large for a YAML number: quote it");
   expect(await owners(' {telegram: ["12345678901234567890"]}\n')).toEqual([{ platform: "telegram", id: "12345678901234567890" }]); // quoted: kept (the app's check refuses it)
   await expect(owners(" {telegram: ['']}\n")).rejects.toThrow("an owner id is a number or a string");
@@ -1180,4 +1183,92 @@ test("a store given a link to the config and one given the file itself share its
   await expect(daemon.removeChannel("work", web)).rejects.toThrow("the page is out of date");
   expect(readFileSync(real, "utf8")).toBe(before);
   expect(readdirSync(dir).sort()).toEqual(["household.yaml", "real.yaml", "real.yaml.writes"]);
+});
+
+
+test("a key provider, owner platform and feature this build lacks, and plugins' sections, load; edits elsewhere keep them with their comments", async () => {
+  // Written by a newer Household (or one with a harness, messenger or feature removed): each part as it was written.
+  const keys = `keys:
+  # a key for a harness this build lacks
+  gem:
+    provider: gemini
+    value: g-not-a-real-key
+  claude:
+    provider: anthropic
+    value: sk-ant-api03-not-a-real-key
+`;
+  const plugins = `plugins:
+  # Household-wide settings of a plugin
+  weather:
+    city: Lisbon # where
+    units:
+      - c
+      - f
+`;
+  const features = `    features:
+      scouts: true
+      teleport: true # a feature from a newer build
+`;
+  const owners = `    people:
+      owners:
+        whatsapp:
+          - "+34600000000" # Vera's phone
+        telegram:
+          - 100200300
+`;
+  const own = `    plugins:
+      weather:
+        alerts: true # this workspace's own
+`;
+  const { config, text } = store(`version: ${CONFIG_VERSION}\n${keys}${plugins}houses:\n  work:\n    network: { allow: [] }\n${features}${owners}${own}    pets:\n      sibling:\n        key: claude\n`);
+  const household = await config.load();
+  expect(household.keys.map(({ name, provider }) => [name, provider])).toEqual([["gem", "gemini"], ["claude", "anthropic"]]);
+  const [house] = household.houses;
+  expect(house!.people.owners).toEqual([{ platform: "whatsapp", id: "+34600000000" }, { platform: "telegram", id: "100200300" }]);
+  expect(house!.features).toEqual({ scouts: true, teleport: true });
+  // The features this build has keep their meaning and defaults; another is ignored.
+  expect(houseFeatures(house!)).toEqual({ scouts: true, preview: false, sideworkers: true, inboxes: false, httpChannels: false });
+  expect(unknownFeatures(house!)).toEqual(["teleport"]);
+  expect(house).not.toHaveProperty("plugins"); // core reads nothing in them
+  expect(workspaceProblems(household.houses)).toEqual([]);
+  // Unrelated edits: each part stays as it was written, comments and all.
+  await config.addPet("work", "chair");
+  await config.allowHost("work", "example.com");
+  await config.setTimezone("Europe/Madrid");
+  await config.addOwner("work", "telegram", "777");
+  await config.addKey("api", { provider: "anthropic", value: "sk-ant-api03-another" });
+  await config.updateKey("gem", { provider: "gemini", note: "kept" }); // its provider given as it is: kept
+  await config.updateKey("gem", { note: null });
+  for (const part of [keys, plugins, features, own]) expect(await text()).toContain(part);
+  expect(await text()).toContain(`        whatsapp:\n          - "+34600000000" # Vera's phone\n        telegram:\n          - 100200300\n          - 777\n`);
+  // Saving a feature keeps one this build lacks, in its place.
+  await config.setHouseFeatures("work", { features: { scouts: false, preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  expect(await text()).toContain("    features:\n      scouts: false\n      teleport: true # a feature from a newer build\n      preview: true\n");
+  for (const part of [keys, plugins, own]) expect(await text()).toContain(part);
+  // An owner on a platform this build lacks is removed (never edited).
+  await config.removeOwner("work", "whatsapp", "+34600000000");
+  expect((await config.load()).houses[0]!.people.owners.map(({ platform }) => platform)).toEqual(["telegram", "telegram"]);
+});
+
+test("saving refuses a key provider, owner platform or feature this build lacks, in the words it always had", async () => {
+  const { config, text } = store(`keys:\n  gem:\n    provider: gemini\n    value: g-not-a-real-key\nhouses:\n  work:\n    network: { allow: [] }\n    features: { teleport: true }\n    people:\n      owners:\n        whatsapp: [1]\n`);
+  const before = await text();
+  await expect(config.addKey("gpt", { provider: "mistral", value: "x" })).rejects.toThrow("unknown provider 'mistral' (known: anthropic, openai)");
+  await expect(config.addKey("gem2", { provider: "gemini", value: "x" })).rejects.toThrow("unknown provider 'gemini' (known: anthropic, openai)");
+  await expect(config.updateKey("gem", { provider: "mistral", value: "x" })).rejects.toThrow("unknown provider 'mistral' (known: anthropic, openai)");
+  await expect(config.addOwner("work", "whatsapp", "2")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, slack, http)");
+  await expect(config.updateOwner("work", "whatsapp", "1", "Vera")).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, slack, http)");
+  await expect(config.addChannel("work", { kind: "telegram-private", token: "1:a", chat: "1" }, [], { platform: "whatsapp", id: "2" })).rejects.toThrow("unknown platform 'whatsapp' (known: telegram, slack, http)");
+  await expect(config.setHouseFeatures("work", { features: { teleport: true } as never, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).rejects.toThrow(JSON.stringify([{ code: "unrecognized_keys", keys: ["teleport"], path: ["features"], message: 'Unrecognized key: "teleport"' }], null, 2)); // as it always was: zod's
+  expect(await text()).toBe(before);
+});
+
+test("plugins' sections: maps core reads nothing in; a number YAML has rounded in one is refused where it is", async () => {
+  const yaml = (section: string, own = "") => `${section}houses:\n  work:\n    network: { allow: [] }\n${own}`;
+  expect((await store(yaml("plugins:\n  weather: { anything: [1, {deep: x}] }\n", "    plugins:\n")).config.load()).houses).toHaveLength(1);
+  await expect(store(yaml("plugins: [weather]\n")).config.load()).rejects.toThrow("→ at plugins");
+  await expect(store(yaml("plugins:\n  weather: { id: 12345678901234567890 }\n")).config.load()).rejects.toThrow("✖ too large for a YAML number: quote it\n  → at plugins.weather.id");
+  await expect(store(yaml("", "    plugins:\n      weather: [12345678901234567890]\n")).config.load()).rejects.toThrow("✖ too large for a YAML number: quote it\n  → at houses.work.plugins.weather[0]");
+  // A feature is a switch, whatever its name.
+  await expect(store(yaml("", "    features: { teleport: yes }\n")).config.load()).rejects.toThrow("→ at houses.work.features.teleport");
 });

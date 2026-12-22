@@ -18,7 +18,11 @@ export type ChannelKindView = Omit<ChannelKindSpec, "schema">;
 /** A platform: its label, and what an owner's id there is (a form renders it as it is; the check is the server's). */
 export type PlatformView = Omit<PlatformSpec, "valid" | "botOf">;
 /** An owner of a house, on a platform; what is wrong with it (an id that is not one of the platform's), or null. */
-export type OwnerView = Omit<Owner, "note"> & { note: string | null; problem: string | null };
+/**
+ * An owner as the admin shows it. `unknownPlatform`: on a platform this build does not have (shown by its name only when
+ * that is a plain name): kept as written, of no use, removed and never edited.
+ */
+export type OwnerView = Omit<Owner, "note"> & { note: string | null; problem: string | null; unknownPlatform?: true };
 
 export interface MeView {
   version: string;
@@ -84,6 +88,11 @@ export interface KeyView {
   accountConnectors: boolean;
   /** A sign-in Household holds: whose, and until when (epoch ms); null for a pasted key. */
   signin: SigninView | null;
+  /**
+   * Why no bot can run on it, when that is the key's own fault: its provider is one no harness of this Household takes
+   * (then `provider` is its name only when that is a plain name, and nothing of its value is shown). Absent otherwise.
+   */
+  problem?: string;
 }
 
 /** A Claude sign-in as the owner sees it: the account, its current token's end (renewed before), the sign-in's end. */

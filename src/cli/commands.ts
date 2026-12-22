@@ -243,7 +243,7 @@ async function showHouse(paths: Paths, house: string): Promise<void> {
   }
   // Its id names it to `house channel set`; one this Household cannot read shows no chat.
   for (const channel of view.channels) console.log(`  channel ${channel.name}  ${channel.kind}  ${channel.unavailable ? "" : `chat ${channel.chat}  `}id ${channel.id}  bots: ${channel.pets.join(", ") || "-"}${channel.problem ? `  ! ${channel.problem}` : ""}`);
-  for (const owner of view.owners) console.log(`  owner ${owner.platform} ${owner.id}${owner.note ? `  (${owner.note})` : ""}`);
+  for (const owner of view.owners) console.log(`  owner ${owner.platform} ${owner.id}${owner.note ? `  (${owner.note})` : ""}${owner.problem ? `  ! ${owner.problem}` : ""}`);
   console.log(`  allow: ${view.allow.map((entry) => entry.host + (entry.byAgent ? " (harness)" : "")).join(", ") || "-"}`);
   for (const grant of view.temporary ?? []) console.log(`  temporary: ${JSON.stringify(grant)}`);
 }

@@ -923,6 +923,49 @@ test("a paused workspace with a channel of a kind Household doesn't have: that o
   }
 }, 15_000);
 
+test("a key provider, owner platform and feature this Household doesn't have, and plugins' sections: the daemon starts, nothing is paused, the rest runs; each is kept, said once, and grants nothing", async () => {
+  const { paths, runtime, deps, lines } = setup();
+  runtime.output = () => READY;
+  const GEM = "g-not-a-real-key-of-a-harness-this-build-lacks";
+  const keys = `keys:\n  claude: {provider: anthropic, value: ${KEY}}\n  gem: {provider: gemini, value: ${GEM}} # a newer Household's\n`;
+  const plugins = "plugins:\n  weather: {city: Lisbon} # a plugin's\n";
+  const work = "  work:\n    network: {allow: []}\n    features: {teleport: true, sideworkers: false}\n    people: {owners: {telegram: ['1'], whatsapp: ['+34600000000']}}\n    plugins: {weather: {alerts: true}}\n    pets:\n      sibling: {key: claude}\n      chair: {key: gem}\n";
+  await Bun.write(paths.configFile, `version: ${CONFIG_VERSION}\ndaemon:\n  agentPort: 0\n  webPort: 0\n${keys}${plugins}houses:\n${work}${workspace("home", { pets: ["cat: {key: claude}"] })}`);
+  const daemon = await startDaemon(deps);
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    // Nothing paused: the bot on the key no harness takes is unavailable, needing a key; every other bot runs.
+    expect(await pausedOf(paths)).toEqual([]);
+    expect(await placement(paths)).toEqual({ unavailable: ["chair: key"], onLast: [], states: ["sibling running", "cat running", "chair unavailable"] });
+    const said = [
+      "key gem: no harness of this Household takes its provider 'gemini' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it",
+      "workspace work: owner 2 is on a platform this Household doesn't have, 'whatsapp' (one removed, or the config is from a newer Household): it is kept as written, and makes nobody an owner",
+      "workspace work: feature 'teleport' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored",
+    ];
+    for (const line of said) expect(lines.filter((each) => each.includes(line))).toHaveLength(1);
+    // A reload says them again in its warnings, and logs them no more.
+    const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
+    for (const line of said) expect(warnings).toContain(line);
+    expect(warnings).toContain("workspace work: bot chair is unavailable: needs its key: key 'gem' is of a provider no harness of this Household takes (one of: claude)");
+    for (const line of said) expect(lines.filter((each) => each.includes(line))).toHaveLength(1);
+    // The key's value reaches no gateway, no log, no view: only the bots on the other key have one.
+    expect(access(paths, "work", []).keys).toEqual(["sibling"]);
+    const view = (await api("GET", "/api/houses/work"))!.body as HouseView;
+    const keyViews = (await api("GET", "/api/keys"))!.body as { name: string; problem?: string; credential: { last4: string | null } }[];
+    expect(keyViews.find(({ name }) => name === "gem")).toMatchObject({ problem: expect.stringContaining("no bot runs on it"), credential: { last4: null } });
+    const stateFiles = readdirSync(paths.stateDir, { recursive: true, withFileTypes: true }).filter((each) => each.isFile()).map((each) => readFileSync(join(each.parentPath, each.name), "latin1"));
+    expect([...lines, ...warnings, JSON.stringify(policyOf(paths)), JSON.stringify(view), JSON.stringify(keyViews), ...stateFiles].filter((text) => text.includes(GEM))).toEqual([]);
+    // The owner on a platform this build lacks is shown, kept, of no use; the features this build has keep their meaning.
+    expect(view.paused).toBeUndefined();
+    expect(view.owners).toEqual([{ platform: "telegram", id: "1", note: null, problem: null }, { platform: "whatsapp", id: "+34600000000", note: null, problem: expect.stringContaining("makes nobody an owner"), unknownPlatform: true }]);
+    expect(view.features?.sideworkers).toBe(false);
+    // Each part stays in the file as written.
+    for (const part of [`gem: {provider: gemini, value: ${GEM}} # a newer Household's`, plugins, "features: {teleport: true, sideworkers: false}", "whatsapp: ['+34600000000']", "plugins: {weather: {alerts: true}}"]) expect(await Bun.file(paths.configFile).text()).toContain(part);
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
 test("each check of a workspace's config that once made the whole config unreadable pauses only its workspace now; once fixed it applies", async () => {
   const { paths, runtime, deps } = setup();
   runtime.output = () => READY;

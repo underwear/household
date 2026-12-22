@@ -109,7 +109,7 @@ import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
 import { workspaceProblems } from "../core/workspace-problems";
-import { channelBotKey, configCheck, householdConfig, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
+import { channelBotKey, configCheck, configWarnings, householdConfig, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
 import type { ConnectorSummary } from "../core/connectors";
@@ -970,6 +970,8 @@ export async function startDaemon(deps: DaemonDeps) {
   // Noted from every write of the config under its lock, and from the current config at each reload: never a snapshot.
   const credentials = reconcileCredentials(config, credentialTimes, generatedTokens);
   let appliedHousehold: Household | undefined;
+  /** What of the config the last reload kept as written and does not use (`configWarnings`): each said once, as it becomes so. */
+  let keptUnused: ReadonlySet<string> = new Set();
   // One reader per messenger bot (`BotReservations`), and what the config as last written gives a channel or an inbox
   // (`WrittenBots`): a list of a bot's groups or the setup's wait never gets the lock of a bot so given, and stops the
   // moment a config write gives it so (`followWrittenConfig`, whatever wrote it).
@@ -2034,6 +2036,11 @@ export async function startDaemon(deps: DaemonDeps) {
       readCount++;
       const { household: written, digest } = await config.loadWithDigest();
       lastRead = written;
+      // What this build keeps as written and does not use (an owner on a platform it does not have, a key of a provider
+      // no harness takes, a feature it does not have): it pauses nothing; said in the log once, and in each reload's warnings.
+      const unused = configWarnings(knownPlatforms(), agents, written);
+      for (const warning of unused) if (!keptUnused.has(warning)) events.error(warning);
+      keptUnused = new Set(unused);
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
       failedOn = digest;
       await credentials.now();
@@ -2271,7 +2278,7 @@ export async function startDaemon(deps: DaemonDeps) {
         ...onLast.map(({ house, pet, state }) => `workspace ${house}: bot ${pet} runs on its last working ${state.needs}: ${state.reason}`),
       ];
       for (const warning of placementWarnings) events.error(warning);
-      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...placementWarnings, ...homes, ...running(houses).flatMap((house) =>
+      const warnings = [...unused, ...clashes, ...deletionWarnings, ...guarded.warnings, ...placementWarnings, ...homes, ...running(houses).flatMap((house) =>
         house.channels.flatMap((channel) => {
           const problem = chat.problem(house.name, channelKey(channel));
           return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];

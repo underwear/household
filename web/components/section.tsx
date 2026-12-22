@@ -83,9 +83,10 @@ export interface ListSectionProps {
   empty: string;
   /**
    * The entries, by key; one with a `tag` shows it instead of Remove (it cannot be removed here); a `warning` (in
-   * the danger tone) shows before its actions; a `note` (the owner's own words) and a `problem` show under it.
+   * the danger tone) shows before its actions; a `note` (the owner's own words) and a `problem` show under it. One
+   * `readOnly` has Remove and no Edit (shown as it is).
    */
-  items: { key: string; lead?: ReactNode; label: ReactNode; sub?: ReactNode; mono?: boolean; tag?: string; warning?: string; note?: string | null; problem?: string | null }[];
+  items: { key: string; lead?: ReactNode; label: ReactNode; sub?: ReactNode; mono?: boolean; tag?: string; warning?: string; note?: string | null; problem?: string | null; readOnly?: true }[];
   onRemove: (key: string) => void;
   removeLabel?: string;
   /** Edit on each entry (its note, …), when there is anything to edit. */
@@ -99,7 +100,7 @@ export function ListSection({ title, hint, form, actions, empty, items, onRemove
     <Section title={title} hint={hint} actions={actions} width={width}>
       {form}
       <List empty={empty}>
-        {items.map(({ key, lead, label, sub, mono, tag, warning, note, problem }) => (
+        {items.map(({ key, lead, label, sub, mono, tag, warning, note, problem, readOnly }) => (
           <ListRow
             key={key}
             actions={
@@ -108,7 +109,7 @@ export function ListSection({ title, hint, form, actions, empty, items, onRemove
                 {tag ? (
                   <span className="tag">{tag}</span>
                 ) : onEdit ? (
-                  <RowActions onEdit={() => onEdit(key)} onRemove={() => onRemove(key)} />
+                  <RowActions {...(readOnly ? {} : { onEdit: () => onEdit(key) })} onRemove={() => onRemove(key)} />
                 ) : (
                   <button className="text-btn" onClick={() => onRemove(key)}>
                     {removeLabel}

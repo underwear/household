@@ -85,6 +85,7 @@ export function KeysSection({ keys, houses, providers, noteMax, refresh, notify 
                 {key.houses ? ` · ${key.houses.join(", ")} only` : houses.length > 1 ? " · every workspace" : ""}
               </span>
               {key.note && <span className="hint">{key.note}</span>}
+              {key.problem && <span className="error">{key.problem}</span>}
             </Cell>
             <Cell lines>
               {key.signin ? (
@@ -199,7 +200,8 @@ export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, s
       spec={{
         title: keyView ? `Edit key ${keyView.name}` : "Add key",
         confirmLabel: keyView ? "Save" : "Add key",
-        onConfirm: async () => { if (moved) throw new Error(moved); await save(name.trim(), { provider, ...(keyView && !value.trim() ? {} : { value: value.trim() }), note: note.trim() || null, houses: only.length ? only : null, allowOverage }); },
+        // Its provider only when chosen anew: one kept is never sent back (one no harness takes is shown, not echoed).
+        onConfirm: async () => { if (moved) throw new Error(moved); await save(name.trim(), { ...(keyView && provider === keyView.provider ? {} : { provider }), ...(keyView && !value.trim() ? {} : { value: value.trim() }), note: note.trim() || null, houses: only.length ? only : null, allowOverage }); },
         children: (
           <>
             {!keyView && <TextField label="Name" mono value={name} onChange={setName} placeholder="claude" />}
@@ -207,7 +209,7 @@ export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, s
               <p className="hint">A sign-in: its tokens stay with Household. To change the account, use Sign in again.</p>
             ) : (
               <>
-                <SelectField label="Provider" value={provider} onChange={setProvider} options={providers.map((each) => ({ value: each, label: each }))} />
+                <SelectField label="Provider" value={provider} onChange={setProvider} options={[...(keyView && !providers.includes(keyView.provider) ? [{ value: keyView.provider, label: `${keyView.provider} (no harness takes it)` }] : []), ...providers.map((each) => ({ value: each, label: each }))]} />
                 <TextField label={keyView ? "New value" : "Value"} mono type="password" value={value} onChange={setValue} error={moved}
                   placeholder={keyView ? `Saved: ${credentialWords(keyView.credential)}` : provider === "anthropic" ? "sk-ant-oat01-… or sk-ant-api03-…" : provider === "openai" ? "sk-…" : "Key or token"}
                   hint={keyView ? "Leave empty to keep the current one for the same provider; another provider takes the value again. Household never shows a saved value: keep your own copy." : <KeyHelp provider={provider} />}

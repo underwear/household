@@ -268,7 +268,8 @@ export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: stri
   }
   const settings = settingsOf(agent, pet.settings);
   if ("problem" in settings) return settings;
-  const key = keyFor(keys, pet.key, agent.providers, name, house);
+  // A key of a provider no harness takes (`taken`) is said to be of none: never by the name its file holds.
+  const key = keyFor(keys, pet.key, agent.providers, name, house, [...agents.values()].flatMap((each) => each.providers));
   if ("problem" in key) return { needs: "key", problem: key.problem };
   const use = agent.useKey(key.provider, key.value);
   if ("problem" in use) return { needs: "key", problem: `key '${key.name}': ${use.problem}` };
@@ -342,8 +343,10 @@ export function keyKind(agents: Agents, key: AgentKey): string | undefined {
  * The agent whose subscription marker `key`'s value is (it starts with the marker's prefix), the marker and the
  * account it names (undefined when malformed); undefined for a value that is a credential.
  */
-export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value">): { agent: AgentAdapter; marker: SubscriptionMarker; account: string | undefined } | undefined {
+export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value"> & Partial<Pick<AgentKey, "provider">>): { agent: AgentAdapter; marker: SubscriptionMarker; account: string | undefined } | undefined {
   for (const agent of agents.values()) {
+    // A key of a provider the harness does not take is never its sign-in (one no harness takes is nobody's).
+    if (key.provider !== undefined && !agent.providers.includes(key.provider)) continue;
     const marker = subscriptionMarker(agent, key.value);
     if (marker) return { agent, marker, account: marker.account(key.value) };
   }

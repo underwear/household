@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import type { SeenChat } from "./channel";
 import { markHidden } from "./hidden-text";
+import { shownName } from "./names";
 import type { House, Pet } from "./household";
 import { petTitle } from "./household";
 import type { ConfigIssue } from "./workspace-problems";
@@ -244,7 +245,7 @@ export interface ChannelConfig {
  * A channel's kind as it may be shown (a warning, a log line, the admin): as the config writes it when that is a plain
  * name; any other (one this build does not know may be anything) is said, not shown.
  */
-export const shownKind = (kind: string) => (/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,63}$/.test(kind) ? kind : "(a kind that is not a plain name)");
+export const shownKind = (kind: string) => shownName(kind, "kind");
 
 /** The channel's name: the config's, or its kind's label. Shown to pets in the header, and in the UI. */
 export const channelName = (kinds: ChannelKinds, channel: ChannelConfig) => channel.name ?? kinds.get(channel.kind)?.label ?? shownKind(channel.kind);

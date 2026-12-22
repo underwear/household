@@ -352,11 +352,16 @@ export class ConfigStore {
     return this.edit((doc) => { setIn(doc, ["timezone"], doc.createNode(timezone)); });
   }
 
+  /**
+   * Sets the features this build has (`HOUSE_FEATURES`; any other name is refused) and the preview settings. Each switch
+   * given is set in place: the others, a feature this build does not have among them, stay as written, comments too.
+   */
   async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures>; preview: PreviewSettings }): Promise<Household> {
     const value = houseFeatureSettingsSchema.parse(settings);
     return this.edit((doc, household) => {
       const house = knownHouse(household, name);
-      setIn(doc, ["houses", name, "features"], doc.createNode(value.features));
+      if (!isMap(doc.getIn(["houses", name, "features"], true))) setIn(doc, ["houses", name, "features"], doc.createNode({}));
+      for (const [feature, on] of Object.entries(value.features)) if (on !== undefined) setIn(doc, ["houses", name, "features", feature], doc.createNode(on));
       setIn(doc, ["houses", name, "preview"], doc.createNode(value.preview));
       // Scouts turned on for the first time: the open tools and the General scout made of them, on a pet's agent.
       if (value.features.scouts && !house.capabilities?.length && !house.scouts?.length) {
@@ -598,12 +603,13 @@ export class ConfigStore {
   /**
    * Changes a key's provider, value or note (the pets on it run on the new value from their next request). Values are
    * write-only: a blank one keeps the key's, but only for the same provider; another provider takes the value again.
+   * Its provider given as it is keeps it, whatever it is (one no harness of this build takes, written by hand).
    */
   async updateKey(name: string, { provider, value, note, houses, allowOverage }: KeyFields): Promise<Household> {
     return this.edit((doc, household) => {
       const current = knownKey(household, name);
       const given = value?.trim() || undefined;
-      const to = provider === undefined ? undefined : providerOf(provider);
+      const to = provider === undefined || provider.trim() === current.provider ? undefined : providerOf(provider);
       if (to !== undefined && to !== current.provider && given === undefined) throw new HouseholdError(KEY_MOVED);
       // Off is the default: written only when on.
       setFields(doc, ["keys", name], { provider: to, value: given, note, houses: housesOf(household, houses), allowOverage: allowOverage === undefined ? undefined : allowOverage || null });
@@ -868,11 +874,14 @@ export class ConfigStore {
     });
   }
 
-  /** Removes an owner of the house on a platform (its id read as the schema reads it); one it lacks: nothing. */
+  /**
+   * Removes an owner of the house on a platform (its id read as the schema reads it); one it lacks: nothing. One on a
+   * platform this build does not have, as the config holds it, can be removed too (never added or edited).
+   */
   async removeOwner(house: string, platform: string, id: string): Promise<Household> {
-    const owner = ownerOf(platform, id);
     return this.edit((doc, household) => {
-      knownHouse(household, house);
+      const held = knownHouse(household, house).people.owners.find((each) => each.platform === platform.trim() && each.id === id.trim());
+      const owner = held && !(PLATFORMS as readonly string[]).includes(held.platform) ? held : ownerOf(platform, id);
       const path = ["houses", house, "people", "owners", owner.platform];
       ownerList(doc, path);
       removeItems(doc, path, (item) => itemOwnerId(item) === owner.id);

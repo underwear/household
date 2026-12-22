@@ -5,11 +5,15 @@ import { sameEndpoint } from "../core/network-policy";
 import type { PetKeys } from "./gateway";
 import type { KeyView, SecretView, SigninView } from "./web-views";
 import { formatHosts, secretPlaceholder } from "../core/secrets";
+import { shownName } from "../core/names";
 import { keyKind, subscriptionOf, type Agents, type PlacedPet } from "./agents";
 import { subscriptionMarker } from "../core/agent";
 import { keySecret, ownSecret } from "./gateway";
 import type { CredentialRule } from "../core/egress";
 import { describeCredential, keyCredentialKind, keyScope, secretScope, type CredentialTimesView } from "./credentials";
+
+/** What the admin says of a key whose provider no harness of this Household takes. */
+const UNKNOWN_PROVIDER_KEY = "No harness of this Household takes this key's provider (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it.";
 
 /** When each key or secret (by its scope, `credentials.ts`) was added and last replaced; none: Household keeps no times here. */
 export type CredentialTimesOf = (scope: string) => CredentialTimesView;
@@ -58,11 +62,13 @@ export function keyViews(agents: Agents, household: Household, allowances?: (key
   for (const house of household.houses) {
     for (const pet of house.pets) if (pet.key !== undefined) users.set(pet.key, [...(users.get(pet.key) ?? []), `${house.name}/${pet.name}`]);
   }
+  const taken = new Set([...agents.values()].flatMap((agent) => agent.providers));
   return household.keys.map((key) => ({
     name: key.name,
-    provider: key.provider,
+    // A provider no harness takes: kept as written, its key of no use, and nothing of its value described.
+    provider: taken.has(key.provider) ? key.provider : shownName(key.provider, "provider"),
     kind: keyKind(agents, key) ?? null,
-    credential: describeCredential(key.value, keyCredentialKind(key.value)),
+    credential: describeCredential(key.value, taken.has(key.provider) ? keyCredentialKind(key.value) : "opaque"),
     ...times(keyScope(key.name)),
     note: key.note ?? null,
     pets: users.get(key.name) ?? [],
@@ -71,6 +77,7 @@ export function keyViews(agents: Agents, household: Household, allowances?: (key
     allowance: allowances?.(key.name) ?? null,
     accountConnectors: keyUseOf(agents, key)?.accountConnectors === true,
     signin: signinView(subscriptionOf(agents, key) ? signins?.(key.name) : undefined),
+    ...(taken.has(key.provider) ? {} : { problem: UNKNOWN_PROVIDER_KEY }),
   }));
 }
 

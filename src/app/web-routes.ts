@@ -29,7 +29,7 @@ import { HouseholdError, OwnerError } from "../core/errors";
 import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, shownKind, type WatchChats } from "../core/channels";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
-import { PET_NAME_PATTERN } from "../core/names";
+import { PET_NAME_PATTERN, shownName } from "../core/names";
 import { formatAllowEntry, sameEndpoint } from "../core/network-policy";
 import { NOTE_MAX } from "../infra/config-schema";
 import { NotFoundError, type ConfigStore } from "../infra/config-store";
@@ -215,6 +215,8 @@ const setupBody = z.strictObject({
     z.strictObject({ slack: z.strictObject({ token: z.string(), appToken: z.string(), member: z.string() }) }),
   ]).nullish(),
 });
+/** What the admin says of an owner on a platform this Household does not have. */
+const UNKNOWN_PLATFORM_OWNER = "This Household doesn't have this platform (one removed, or the config is from a newer Household): the owner is kept as written and makes nobody an owner. Remove it, or add the platform back.";
 const ownerBody = z.strictObject({ platform: z.string(), id: z.string(), note: z.string().nullish() });
 const ownerNoteBody = z.strictObject({ note: z.string().nullable() });
 // A field left out stays as it is; null (or "") removes it. The config's own rules check the values.
@@ -374,7 +376,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ],
       ...(deps.networkRequests ? { temporary: deps.networkRequests.active(house.name) } : {}),
       ...((paused) => (paused === undefined ? {} : { paused }))(deps.heldWorkspace?.(house.name)),
-      owners: house.people.owners.map((owner) => ({ platform: owner.platform, id: owner.id, note: owner.note ?? null, problem: ownerProblem(deps.platforms, owner) ?? null })),
+      // One on a platform this build does not have is shown as kept and of no use (by its name only when that is a plain
+      // name): it can be removed, never edited.
+      owners: house.people.owners.map((owner) => deps.platforms.has(owner.platform)
+        ? { platform: owner.platform, id: owner.id, note: owner.note ?? null, problem: ownerProblem(deps.platforms, owner) ?? null }
+        : { platform: shownName(owner.platform, "platform"), id: owner.id, note: owner.note ?? null, problem: UNKNOWN_PLATFORM_OWNER, unknownPlatform: true as const }),
       // One this build cannot read (its kind unknown, its fields refused) shows none of what its fields hold, its chat and
       // token included: only its kind, its own name, note and bots, and why. Every one is named by its id (`channelRef`).
       channels: house.channels.map((channel, index) => { const read = !channel.unavailable; return {

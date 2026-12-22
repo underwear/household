@@ -8,18 +8,29 @@ export const HOUSE_FEATURES = {
   inboxes: { label: "Inboxes", description: "Household watches outside sources (mail, feeds, alerts) and delivers their events to subscribed bots.", default: false },
   httpChannels: { label: "HTTP channels (beta)", description: "A bot answers HTTP requests at an endpoint of its own (a voice shortcut, a script), with a token for each.", default: false },
 } as const;
-export type HouseFeatures = { -readonly [K in keyof typeof HOUSE_FEATURES]: boolean };
+export type HouseFeature = keyof typeof HOUSE_FEATURES;
+export type HouseFeatures = { -readonly [K in HouseFeature]: boolean };
+/**
+ * A workspace's `features` as household.yaml has them: a switch (true or false) by name. The names `HOUSE_FEATURES`
+ * registers are read, each with its default when absent; any other (a feature this build does not have: removed, or
+ * the config from a newer Household) is kept as written and ignored (`unknownFeatures`).
+ */
+export type FeatureSwitches = Record<string, boolean>;
 export interface PreviewSettings { bindAddress: string; publicHost: string }
 export const DEFAULT_PREVIEW_SETTINGS: PreviewSettings = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
-export const houseFeatures = (house: { features?: Partial<HouseFeatures> }): HouseFeatures => ({
-  scouts: house.features?.scouts ?? HOUSE_FEATURES.scouts.default,
-  preview: house.features?.preview ?? HOUSE_FEATURES.preview.default,
-  sideworkers: house.features?.sideworkers ?? HOUSE_FEATURES.sideworkers.default,
-  inboxes: house.features?.inboxes ?? HOUSE_FEATURES.inboxes.default,
-  httpChannels: house.features?.httpChannels ?? HOUSE_FEATURES.httpChannels.default,
-});
+const FEATURE_NAMES = Object.keys(HOUSE_FEATURES) as HouseFeature[];
+/** Whether `name` is a feature this build has (a registered one, never one an object has from its prototype). */
+export const isHouseFeature = (name: string): name is HouseFeature => Object.hasOwn(HOUSE_FEATURES, name);
+/** The workspace's features this build has: each as its config sets it, else its registered default. */
+export const houseFeatures = (house: { features?: FeatureSwitches }): HouseFeatures =>
+  Object.fromEntries(FEATURE_NAMES.map((name) => [name, (house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined) ?? HOUSE_FEATURES[name].default])) as HouseFeatures;
+/** The names in the workspace's `features` that this build does not have, in the config's order. */
+export const unknownFeatures = (house: { features?: FeatureSwitches }): string[] => Object.keys(house.features ?? {}).filter((name) => !isHouseFeature(name));
 export const previewSettings = (house: { preview?: PreviewSettings }): PreviewSettings => ({ ...DEFAULT_PREVIEW_SETTINGS, ...house.preview });
+/** The features a save sets: only those this build has, each a switch; any other name is refused (as it always was). */
 export const houseFeaturesSchema = z.strictObject({ scouts: z.boolean().optional(), preview: z.boolean().optional(), sideworkers: z.boolean().optional(), inboxes: z.boolean().optional(), httpChannels: z.boolean().optional() });
+/** `features` as household.yaml has them (`FeatureSwitches`): any name, each a switch. */
+export const featureSwitchesSchema = z.record(z.string(), z.boolean());
 // Owner-selected hostname or IP only: no scheme, path, credentials or port. IPv6 is entered without brackets.
 const host = z.string().trim().min(1).max(253).refine(value => {
   if (value.includes(":")) {

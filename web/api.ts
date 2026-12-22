@@ -105,7 +105,8 @@ export interface SetupFields {
 
 /** A key as the forms send it: `note` null for none. */
 export interface KeyFields {
-  provider: string;
+  /** Left out on an edit: the key keeps its own. */
+  provider?: string;
   /** Write-only: left out on an edit, the key keeps its value. */
   value?: string;
   note: string | null;
