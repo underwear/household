@@ -61,8 +61,15 @@ function setup(saved = new Map<string, string>(), clock = fakeClock(), deferred 
     choose: (_, __, card, signal) => new Promise((done) => cards.push(show(card, signal, done))),
     notice: async (_, __, text) => { notices.push(text); },
     permanent: async (_, domain, pet, lan) => { permanentCallers.push(pet); permanentLan.push(lan); permanent.push(domain); const [host, port] = domain.split(":"); base.allow.push({ host: host!, port: Number(port) }); },
-    // A publication accepts the grant staged for it (`StagedGrant.accept`) once it is published, as the daemon's does.
-    changed: async (staged) => { applications++; extra.changed?.(); if (failApply) throw new Error("gateway unavailable"); staged?.accept(); applied = service.effective("work", "sibling", base); },
+    // A publication takes the grant staged for it as the daemon's does: still asked, kept (saved), published, and taken
+    // back if publishing fails.
+    changed: async (staged) => {
+      applications++; extra.changed?.();
+      const carried = staged?.stillAsked() ? staged : undefined;
+      carried?.keep();
+      if (failApply) { carried?.drop(); throw new Error("gateway unavailable"); }
+      applied = service.effective("work", "sibling", base);
+    },
     clock, waitMs: 1000, ...(extra.facts ? { facts: extra.facts } : {}), ...(extra.allowed ? { allowed: extra.allowed } : {}),
   });
   return { service, cards, notices, screened, clock, saved, permanent, permanentCallers, permanentLan, base, applied: () => applied, applications: () => applications, removePet: () => { available = false; }, failApply: (value: boolean) => { failApply = value; } };
@@ -265,7 +272,7 @@ test("a saved permanent approval reports pending on application failure, and shu
     screen: async () => ({ address: GITHUB, addresses: [GITHUB] }), notice: async () => {},
     choose: async () => selected.promise,
     permanent: async () => { saving = true; await gate.promise; },
-    changed: async (staged) => { staged?.accept(); applied = true; },
+    changed: async (staged) => { if (staged?.stillAsked()) staged.keep(); applied = true; },
   });
   const request = service.request("work", "sibling", "api.github.com", reason);
   selected.resolve({ step: "resolved", decision: "permanent" });
@@ -291,7 +298,7 @@ test("a persistence failure at expiry retries rather than leaving an unhandled t
     policy: () => ({ kind: "allowlist", allow: [] }), petTitle: () => "Sibling", clock,
     screen: async () => ({ address: GITHUB, addresses: [GITHUB] }), notice: async () => {},
     choose: () => new Promise((resolve) => { choice = resolve; }), permanent: async () => {},
-    changed: async (staged) => { staged?.accept(); applied++; },
+    changed: async (staged) => { if (staged?.stillAsked()) staged.keep(); applied++; },
   });
   const request = service.request("work", "sibling", "api.github.com", reason);
   await settle(); // its domain screened, its card up
