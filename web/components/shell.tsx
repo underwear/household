@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import { MessageCircle, KeyRound, Gauge, AppWindow, Compass, BookOpen, Archive, ChevronDown, Globe, Building2, LayoutDashboard, LayoutList, LogOut, Menu, Plus, MessagesSquare, Moon, Bot, Settings, SlidersHorizontal, Sun, Pickaxe, X, HardDrive, type LucideIcon } from "lucide-react";
 import type { WorkspaceView, MeView } from "../api";
 import { houseFeatures } from "../../src/core/house-features";
+import { keptText } from "../../src/core/kept-workspace";
 import { workspacePath, isCurrent, botPath, type WorkspaceTab } from "../router";
 import type { Theme } from "../theme";
 import { focusables, useFocusTrap } from "./focus-trap";
@@ -72,10 +73,12 @@ export interface ShellProps {
  * From 1024px: the sidebar (the workspace switcher, a workspace's screens or Household's, Household's card) next to the
  * page. Narrower: a top bar with a menu button and the switcher; the menu opens the rest as a drawer (the focus
  * stays in it; Escape or a click outside closes it, back to the menu button; a link in it closes it, to the page).
- * A problem reaching the daemon shows above the page.
+ * A problem reaching the daemon shows above the page, and so does a workspace on screen whose config cannot apply (on
+ * each of its pages and its bots'): kept at its last working config, or not started.
  */
 export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTheme, onSignOut, onNewWorkspace, children }: ShellProps) {
   const nav = house ? houseNav(house, houses.find((each) => each.name === house)) : HOUSEHOLD_NAV;
+  const kept = house ? houses.find((each) => each.name === house)?.kept : undefined;
   const [open, setOpen] = useState(false);
   const drawer = useRef<HTMLDivElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
@@ -180,6 +183,13 @@ export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTh
           <div className="shell-notice">
             <div className="banner danger" role="alert">
               {problem}
+            </div>
+          </div>
+        )}
+        {kept && (
+          <div className="shell-notice">
+            <div className="banner danger" role="status">
+              This workspace is {keptText(kept)}.
             </div>
           </div>
         )}

@@ -15,6 +15,7 @@ import { BotDetailPage, RemoveBotDialog } from "./components/bot-detail";
 import { DeleteWorkspaceDialog } from "./components/workspace";
 import { retryBody } from "./components/workspaces";
 import { botPath } from "./router";
+import { Shell } from "./components/shell";
 
 test("joining and leaving a channel: who stays the default", () => {
   expect(placing({ pets: [], default: null }, "owl", true)).toEqual({ pets: ["owl"], default: null }); // alone: the default by being alone
@@ -107,6 +108,21 @@ test("a bot that cannot run as configured says so on its card and its page: unav
   expect(cards).toContain("Unavailable: needs its key: key &#x27;sub&#x27;: Claude sign-in is not signed in (no token). It is stopped;");
   const page = renderToStaticMarkup(<BotDetailPage house={{ ...house, pets: [off, cat] }} pet={off} agents={[]} keys={[]} capacity={capacity} refresh={async () => {}} notify={() => {}} />);
   expect(page).toContain('<p class="error" role="status">Unavailable: needs its harness.');
+});
+
+test("a workspace whose config cannot apply says so above each of its pages and its bots': kept at its last working config, or not started", () => {
+  const view: WorkspaceView = { name: "work", allow: [], owners: [], channels: [], pets: [owl] };
+  const shell = (house: WorkspaceView, path: string) => renderToStaticMarkup(
+    <Shell me={{} as never} houses={[house, { ...view, name: "home" }]} house={house.name} pet={path.includes("/bots/") ? "owl" : undefined} path={path} theme="dark" onToggleTheme={() => {}} onSignOut={() => {}} onNewWorkspace={() => {}}>{null}</Shell>,
+  );
+  const reason = "an owner on telegram: '@oleg' is not a Telegram user id";
+  for (const path of ["/workspaces/work", "/workspaces/work/network", botPath("work", "owl")]) {
+    expect(shell({ ...view, kept: { reason, last: true } }, path)).toContain(`<div class="banner danger" role="status">This workspace is kept at its last working config: ${reason.replace(/'/g, "&#x27;")} (what you add or change waits until this is fixed; what you remove goes at once).</div>`);
+  }
+  expect(shell({ ...view, kept: { reason, last: false } }, "/workspaces/work")).toContain("This workspace is not started: an owner on telegram:");
+  // Another workspace, or one that applies, shows nothing of it.
+  expect(shell(view, "/workspaces/work")).not.toContain("This workspace is");
+  expect(shell({ ...view, name: "home" }, "/workspaces/home")).not.toContain("This workspace is");
 });
 
 test("a bot's Harness tab: what runs it, saved together; nothing to save until something changes", async () => {
