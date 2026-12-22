@@ -416,8 +416,9 @@ export class SecretRequests {
     this.notify(request.house, request.pet, `Secret ${request.name} request ${status}. No value was supplied.`);
     this.options.log(`secret request ${status}: ${request.house}/${request.pet} ${request.name}`);
   }
-  setPets(pets: { house: string; pet: string }[]): void {
-    this.drop((house, pet) => !pets.some(p => p.house === house && p.pet === pet));
+  /** `frozen`: the workspaces whose config drives no cleanup now (paused): nothing of theirs is dropped. */
+  setPets(pets: { house: string; pet: string }[], frozen: ReadonlySet<string> = new Set()): void {
+    this.drop((house, pet) => !frozen.has(house) && !pets.some(p => p.house === house && p.pet === pet));
   }
   /** A deleted bot's requests go, whatever the config says now (a bot made again under its name asked none of them). */
   forget(house: string, pet: string): void { this.drop((h, p) => h === house && p === pet); }

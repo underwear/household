@@ -91,9 +91,9 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
     // A workspace whose config cannot apply holds up no other: said on its own (what the daemon did with it, below,
-    // replaces this when it runs). Its helpers are the daemon's to count: here its bots alone.
+    // replaces this when it runs).
     for (const house of household.houses) {
-      const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house, [])];
+      const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house)];
       if (problems.length) findings.push({ ok: false, text: `${configCannotApply(house.name)}${problems.join("; ")} (Household pauses it until this is fixed: its bots wait)` });
     }
     // Each bot that cannot run as configured holds up nothing else: said on its own, with what it needs.

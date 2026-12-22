@@ -174,9 +174,10 @@ export class ScoutDrafts {
     if (all.some(draft => draft.pet === pet)) this.setDrafts(house, all.filter(draft => draft.pet !== pet));
   }
   /** The daemon applies a config: drafts of bots, scouts and workspaces gone from it go now, not when next read. */
-  prune(household: Household) {
-    for (const name of this.houses()) if (!household.houses.some(house => house.name === name)) this.setDrafts(name, []);
-    for (const house of household.houses) this.standing(house);
+  /** `frozen`: the workspaces whose config drives no cleanup now (paused): their drafts stay as they are. */
+  prune(household: Household, frozen: ReadonlySet<string> = new Set()) {
+    for (const name of this.houses()) if (!frozen.has(name) && !household.houses.some(house => house.name === name)) this.setDrafts(name, []);
+    for (const house of household.houses) if (!frozen.has(house.name)) this.standing(house);
   }
 
   /**
