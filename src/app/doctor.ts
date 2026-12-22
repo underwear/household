@@ -91,7 +91,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
     // Each bot that cannot run as configured holds up nothing else: said on its own, with what it needs.
     for (const { house, pet, state } of unavailable) {
-      findings.push({ ok: false, text: `bot ${house}/${pet}: unavailable, needs its ${state.needs}: ${state.reason} (one that ran before keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
+      findings.push({ ok: false, text: `bot ${house}/${pet}: unavailable, needs its ${state.needs}: ${state.reason} (one that has run since Household last started keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
     }
     for (const house of household.houses) {
       for (const channel of house.channels) {
