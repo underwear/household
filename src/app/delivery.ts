@@ -840,12 +840,15 @@ export class Delivery {
         this.report({ kind: "dialog", house, pet, dialog: "unknown" });
         return;
       }
-      const choice = await screen.choose(this.execIn(house, pet), read, chosen.key).catch(() => "not-taken" as const);
+      // A choice that failed midway may or may not have pressed its key: unknown, and not counted as answered.
+      const choice = await screen.choose(this.execIn(house, pet), read, chosen.key).catch(() => "unknown" as const);
       if (choice !== "taken") {
-        // Either way it still waits in the terminal, and the person is told so: never counted as answered.
+        // It still waits in the terminal, and the person is told so.
         this.events.info(choice === "not-pressed"
           ? `${name}: the dialog on screen changed before its answer came; nothing pressed`
-          : `${name}: the answer from the chat did not take on screen (${chosen.key}); the dialog stays in the terminal`);
+          : choice === "not-taken"
+            ? `${name}: the answer from the chat did not take on screen (${chosen.key}); the dialog stays in the terminal`
+            : `${name}: answering the dialog on screen failed; whether ${chosen.key} was pressed is unknown, and the dialog stays in the terminal`);
         this.report({ kind: "dialog", house, pet, dialog: "unknown" });
         return;
       }

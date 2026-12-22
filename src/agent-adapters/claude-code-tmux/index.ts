@@ -5,7 +5,7 @@ import { parseSigninMarker, SIGNIN_PREFIX, SIGNIN_SCOPES } from "./signin";
 import { readAnthropicAllowance } from "./allowance";
 import { answerFor, askOf } from "./dialogs";
 import { translateHook } from "./translate";
-import { repeatable, sameScreenDialog, screenDialogOf, unnumberedKeys } from "./screen-dialog";
+import { sameScreenDialog, screenDialogOf, trustSelection, unnumberedKeys } from "./screen-dialog";
 
 /**
  * Placeholder in the shape of a `claude setup-token` OAuth token (a subscription's). Claude Code sends it as
@@ -150,42 +150,84 @@ async function interrupt(exec: Exec): Promise<{ status: "stopped" | "idle" | "fa
   return { status: "failed" };
 }
 
-/** After a press, the dialog should be gone within this many looks, this far apart (about a second). */
-const TAKE_LOOKS = 5;
-const TAKE_LOOK_MS = 200;
-/** Presses of one answer at most: the first, and again while the very same dialog is still drawn. */
-const PRESSES = 3;
+/** How long `choose` waits and looks: a dialog must be drawn the same twice `settleMs` apart before a key goes to it. */
+export interface ChooseTiming { settleMs: number; lookMs: number }
+const TIMING: ChooseTiming = { settleMs: 300, lookMs: 200 };
+/** Bounds, in looks: settling (about 3 s), the trust menu's highlight moving, and the dialog going (about 2 s). */
+const SETTLE_LOOKS = 10;
+const HIGHLIGHT_LOOKS = 10;
+const OUTCOME_LOOKS = 10;
 
-/** That dialog as drawn now (its plain screen), or undefined when it is not (`gone`) or the screen cannot be read. */
-async function drawnNow(exec: Exec, dialog: ScreenDialog): Promise<{ plain: string } | "gone" | undefined> {
-  const shown = await screen(exec);
-  if (shown === undefined) return undefined;
-  const now = inputBox(shown) !== undefined ? undefined : screenDialogOf(plainScreen(shown));
-  return now && sameScreenDialog(now, dialog) ? { plain: plainScreen(shown) } : "gone";
+/** One look at the pane: the screen as drawn, whether the input box is there, and the dialog it shows, if any. */
+type Look = { raw: string; plain: string; box: boolean; dialog?: ScreenDialog };
+async function look(exec: Exec): Promise<Look | undefined> {
+  const raw = await screen(exec);
+  if (raw === undefined) return undefined;
+  const plain = plainScreen(raw), box = inputBox(raw) !== undefined;
+  const dialog = box ? undefined : screenDialogOf(plain);
+  return { raw, plain, box, ...(dialog ? { dialog } : {}) };
+}
+const showing = (seen: Look | undefined, dialog: ScreenDialog) => !!seen?.dialog && sameScreenDialog(seen.dialog, dialog);
+async function paneFree(exec: Exec): Promise<boolean> {
+  const mode = await exec(["tmux", "display-message", "-p", "-t", PANE, "#{pane_in_mode}"]);
+  return mode.ok && mode.output.trim() === "0";
 }
 
 /**
- * Presses `key` on `dialog` only while that very dialog is drawn and the pane is not in copy mode, then looks
- * that it went: Claude drops keys that reach a dialog in the moment it is first drawn, and tmux taking a key is
- * no proof that Claude did. Where a second press can answer nothing else, it presses again (the selection read
- * anew each time); otherwise, and when it is still there in the end, the answer did not take.
+ * Presses `key` on `dialog`, once, and says whether Claude took it. Claude drops keys that reach a dialog in the
+ * moment it is first drawn, and tmux taking a key is no proof that Claude did; a key pressed twice could answer
+ * the next dialog, which the bot may arrange. So: wait until the dialog is drawn the same on two looks apart,
+ * check copy mode, read, press; on the trust menu, send the arrow alone and Enter only once the highlight sits on
+ * the owner's option. Taken only when the input box is back, or two looks agree on a screen without that dialog
+ * (another dialog, say); still drawn, or nothing conclusive, is not taken. Nothing is ever pressed again.
  */
-export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: string, lookMs = TAKE_LOOK_MS): Promise<ScreenChoice> {
+export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: string, timing: ChooseTiming = TIMING): Promise<ScreenChoice> {
   if (!dialog.options.some(option => option.key === key)) return "not-pressed";
-  let now = await drawnNow(exec, dialog);
-  for (let press = 0; press < PRESSES; press++) {
-    const mode = await exec(["tmux", "display-message", "-p", "-t", PANE, "#{pane_in_mode}"]);
-    if (typeof now !== "object" || !mode.ok || mode.output.trim() !== "0") return press ? "not-taken" : "not-pressed";
-    if (press && !repeatable(now.plain, key)) return "not-taken";
-    const keys = unnumberedKeys(now.plain, key) ?? (/^\d$/.test(key) ? ["-l", key] : undefined);
-    if (!keys) return press ? "not-taken" : "not-pressed";
-    if (!(await exec(["tmux", "send-keys", "-t", PANE, ...keys])).ok) return press ? "not-taken" : "not-pressed";
-    for (let look = 0; look < TAKE_LOOKS; look++) {
-      await Bun.sleep(lookMs);
-      now = await drawnNow(exec, dialog);
-      if (now === "gone") return "taken";
+  // Settled: drawn the same, character for character, on two looks `settleMs` apart.
+  // Another screen Household knows (the input box, another dialog) means it is gone; a torn frame or a miss, not yet.
+  const elsewhere = (seen: Look | undefined) => !!seen && (seen.box || (!!seen.dialog && !showing(seen, dialog)));
+  let before = await look(exec);
+  for (let settle = 0; ; settle++) {
+    if (elsewhere(before)) return "not-pressed";
+    if (settle === SETTLE_LOOKS) return "not-pressed";
+    await Bun.sleep(timing.settleMs);
+    const again = await look(exec);
+    if (showing(again, dialog) && again!.raw === before?.raw) break;
+    before = again;
+  }
+  // Copy mode, then the screen, then the key: nothing slow in between.
+  if (!(await paneFree(exec))) return "not-pressed";
+  const now = await look(exec);
+  if (!now || !showing(now, dialog)) return "not-pressed";
+  const unnumbered = unnumberedKeys(now.plain, key);
+  let confirm = unnumbered ?? (/^\d$/.test(key) ? ["-l", key] : undefined);
+  if (!confirm) return "not-pressed";
+  const [arrow, enter] = unnumbered?.length === 2 ? unnumbered : [];
+  if (arrow && enter) {
+    // The trust menu: the arrow alone, then Enter only once `❯` sits on the owner's option.
+    if (!(await exec(["tmux", "send-keys", "-t", PANE, arrow])).ok) return "not-taken";
+    confirm = [enter];
+    for (let at = 0; ; at++) {
+      if (at === HIGHLIGHT_LOOKS) return "not-taken";
+      await Bun.sleep(timing.lookMs);
+      if (!(await paneFree(exec))) return "not-taken";
+      const moved = await look(exec);
+      if (elsewhere(moved)) return "not-taken";
+      if (showing(moved, dialog) && trustSelection(moved!.plain) === key) break;
     }
-    // Still drawn after a second, or the screen could not be read last (then it is not pressed blind again).
+  }
+  // A failed exec may still have delivered the key: from here on, never "not pressed".
+  if (!(await exec(["tmux", "send-keys", "-t", PANE, ...confirm])).ok) return "not-taken";
+  let gone: string | undefined;
+  for (let at = 0; at < OUTCOME_LOOKS; at++) {
+    await Bun.sleep(timing.lookMs);
+    const after = await look(exec);
+    if (!after || showing(after, dialog)) { gone = undefined; continue; }
+    if (after.box) return "taken";
+    // Another dialog, or a screen Household does not know: it may be a frame being redrawn, unless the next look
+    // shows the same.
+    if (gone === after.raw) return "taken";
+    gone = after.raw;
   }
   return "not-taken";
 }

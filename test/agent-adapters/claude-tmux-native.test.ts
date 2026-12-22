@@ -307,7 +307,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
       return (await claudeCodeTmux.screenDialog!.read(exec))!;
     };
     const decline = await untrust();
-    // Claude may drop a key sent as its dialog is first drawn: the adapter looks that it took, and presses again.
+    // Claude drops a key sent as its dialog is first drawn: the adapter waits for it to hold still, and presses once.
     expect(await claudeCodeTmux.screenDialog!.choose(exec, decline, "decline")).toBe("taken");
     await until(async () => (await claudeCodeTmux.isReady(exec)).ready, "decline project permissions");
     expect(JSON.parse(await run(["cat", "/home/worker/.claude.json"])).projects[repository]?.hasTrustDialogAccepted).not.toBe(true);

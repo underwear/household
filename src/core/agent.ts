@@ -89,7 +89,8 @@ export interface ScreenDialog {
 /**
  * What came of choosing an option of a dialog on screen: `taken`, pressed and that dialog is no longer drawn;
  * `not-pressed`, nothing pressed (that dialog was no longer drawn, or the key is not one of its options);
- * `not-taken`, pressed, but the same dialog is still drawn, or it could not be looked at again: the answer may be lost.
+ * `not-taken`, a key went (or may have gone) to it, but the same dialog is still drawn or nothing conclusive was seen:
+ * the answer may be lost. Never pressed again.
  */
 export type ScreenChoice = "taken" | "not-pressed" | "not-taken";
 
