@@ -573,3 +573,18 @@ test("house migrate lists an owner's steps still to run, backs up for them, and 
   core.close();
   expect(() => inspectMigrations(paths, tempDir(), undefined, registry)).toThrow("is from a newer Household (Household's own data at version 4); update Household");
 });
+
+test("a step's statements are finalized as it returns: the store's connection then closes whole, its write-ahead log checkpointed", () => {
+  const path = join(tempDir(), "household.db");
+  const step = (db: StepDatabase): undefined => {
+    db.run("CREATE TABLE p_notes (a TEXT)");
+    db.prepare("INSERT INTO p_notes VALUES (?)").run("kept");
+    db.query<{ n: number }>("SELECT count(*) AS n FROM p_notes").get();
+    return undefined;
+  };
+  new SqliteStore(path, registryOf([], { owner: "notes", migrations: [step] })).close();
+  // What a crash leaves beside it is never needed to read it (a backup's import reads it so).
+  writeFileSync(`${path}-wal`, "crash leftovers");
+  const db = new Database(path, { readonly: true });
+  try { expect(db.query("SELECT a FROM p_notes").all()).toEqual([{ a: "kept" }]); } finally { db.close(); }
+});

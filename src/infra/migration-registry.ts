@@ -281,6 +281,8 @@ export function controlFree(sql: string): string {
 /** `db` for one step, until `expire`: then it and its statements throw. */
 function stepHandle(db: Database): { db: StepDatabase; expire(): void } {
   let live = true;
+  /** The statements the step prepared: finalized as it ends (one left open keeps the connection from closing whole). */
+  const made: { finalize(): void }[] = [];
   const check = () => {
     if (!live) throw new Error("a migration step's database is used after the step returned: its transaction has ended");
     stillInTransaction(db);
@@ -288,6 +290,7 @@ function stepHandle(db: Database): { db: StepDatabase; expire(): void } {
   const statement = <Row>(sql: string): StepStatement<Row> => {
     check();
     const prepared = db.prepare<Row, SQLQueryBindings[]>(controlFree(sql));
+    made.push(prepared);
     return {
       get: (...params) => (check(), prepared.get(...params)),
       all: (...params) => (check(), prepared.all(...params)),
@@ -302,6 +305,7 @@ function stepHandle(db: Database): { db: StepDatabase; expire(): void } {
     },
     expire: () => {
       live = false;
+      for (const prepared of made) prepared.finalize();
     },
   };
 }
