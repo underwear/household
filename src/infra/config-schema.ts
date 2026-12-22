@@ -192,10 +192,9 @@ const secretValue = z.string().trim().min(1, "a secret's value is empty").max(CR
  */
 const COMMON = new Set(["kind", "name", "note", "pets", "default"]);
 const channel = z.looseObject({
-  // Any name: one this build does not know makes the channel unavailable (`readChannel`), never the config unreadable.
-  // Never a `:`: a channel's key is `kind:chat` (`channelKey`), so `slack-private:T1` with chat D1 would be the key of
-  // slack-private T1:D1, another channel's places.
-  kind: z.string().min(1, "a channel's kind is empty").max(64, "a channel's kind is 64 characters at most").refine((kind) => !kind.includes(":"), "a channel's kind has no ':'"),
+  // Any name: one this build does not know makes the channel unavailable (`readChannel`), never the config unreadable;
+  // one with a `:` or past 64 characters has a key of its own kind (`channelKey`), and is shown as no name (`shownKind`).
+  kind: z.string().min(1, "a channel's kind is empty"),
   name: z.string().trim().min(1).max(64).optional(),
   note,
   pets: list(petName),
@@ -390,17 +389,20 @@ export function unknownKindIssue(kinds: ChannelKinds, path: PropertyKey[]): Conf
 }
 
 /**
- * A digest of a channel's block, all of it: its values in a fixed order, keys sorted, each map or list once (an alias
- * may name one inside itself).
+ * A digest of a channel's block, all of it: its values in a fixed order, keys sorted, what an alias names written out
+ * wherever it is named. Only an alias that names a map or list it is inside (`&a [*a]`) is not: it is written as how
+ * many levels up that one is, whose content is written already.
  */
 function blockDigest(block: unknown): string {
-  const seen = new Set<object>();
+  const above: object[] = [];
   const text = (at: unknown): string => {
     if (at === null || typeof at !== "object") return JSON.stringify(at) ?? "undefined";
-    if (seen.has(at)) return "*";
-    seen.add(at);
-    if (Array.isArray(at)) return `[${at.map(text).join(",")}]`;
-    return `{${Object.keys(at).sort().map((key) => `${JSON.stringify(key)}:${text((at as Record<string, unknown>)[key])}`).join(",")}}`;
+    const up = above.lastIndexOf(at);
+    if (up >= 0) return `*${above.length - up}`;
+    above.push(at);
+    const written = Array.isArray(at) ? `[${at.map(text).join(",")}]` : `{${Object.keys(at).sort().map((key) => `${JSON.stringify(key)}:${text((at as Record<string, unknown>)[key])}`).join(",")}}`;
+    above.pop();
+    return written;
   };
   return createHash("sha256").update(text(block)).digest("hex");
 }

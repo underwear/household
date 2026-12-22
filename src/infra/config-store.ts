@@ -99,9 +99,12 @@ export interface SecretFields {
 }
 
 /** Another channel of the house changed in the same edit (its bot's new token, say). */
-/** Another channel an edit changes too: at its place in its house's list as the caller read it (`index`), of `chat`. */
+/**
+ * Another channel an edit changes too: by its id as the caller read it (`channelRef`), taken before anything it waited
+ * on, so one changed meanwhile is refused, never overwritten; `chat`: what it is called in what is said of it.
+ */
 export interface AlsoChannel {
-  index: number;
+  id: string;
   chat: string;
   fields: ChannelFields;
 }
@@ -154,6 +157,18 @@ export class ConfigStore {
   /** The id of the channel at `index` of a house's `channels` (as read from this store): what its edits name it by. */
   channelRef(index: number, channels: readonly Pick<ChannelConfig, "kind" | "chat" | "block">[]): string {
     return this.ids.ref(index, channels);
+  }
+
+  /**
+   * Where the channel another edit names (`AlsoChannel`) is: the one its id names, as it was read (its token as it
+   * was), and one this build reads; else refused, never another one taken for it nor one changed meanwhile overwritten.
+   */
+  private alsoIndex(household: Household, house: string, other: AlsoChannel): number {
+    const { channels } = knownHouse(household, house);
+    const index = Number(other.id.split(".")[0]);
+    const channel = channels[index];
+    if (!channel || channel.unavailable || this.ids.ref(index, channels) !== other.id) throw new HouseholdError(`workspace '${house}': its channel of chat ${other.chat}, which the new token goes to as well, changed meanwhile: look again and retry`);
+    return index;
   }
 
   /** The house's channel `address` names (its id, or the chat of the one channel this build reads there), in `household`. */
@@ -611,7 +626,9 @@ export class ConfigStore {
       setPetLifecycle(doc, ["houses", house, "pets", pet], lifecycle);
       setPetEnvironment(doc, ["houses", house, "pets", pet], environment);
       for (const chat of chats) {
-        const index = this.ids.find(household, house, chat).index;
+        const { index, channel } = this.ids.find(household, house, chat);
+        // One this build cannot read is shown as it is and never changed here, as an edit of it is refused.
+        if (channel.unavailable) throw new HouseholdError(`channel ${index + 1} of workspace '${house}' is unavailable (its kind is none this Household has, or its settings are not ones its kind takes): a bot can't join it here`);
         setFields(doc, ["houses", house, "channels", index], joining(knownHouse(household, house).channels[index]!, pet));
       }
     });
@@ -707,7 +724,7 @@ export class ConfigStore {
         }
       }
       const { channels } = knownHouse(household, house);
-      for (const other of also) setFields(doc, ["houses", house, "channels", alsoIndex(household, house, other)], other.fields);
+      for (const other of also) setFields(doc, ["houses", house, "channels", this.alsoIndex(household, house, other)], other.fields);
       append(doc, ["houses", house, "channels"], { kind });
       // Its chat as Telegram has it: a number (YAML's), when it is one.
       const fields = Object.fromEntries(Object.entries(own).map(([key, value]) => [key, key === "chat" && typeof value === "string" ? idValue(value.trim()) : value]));
@@ -722,7 +739,7 @@ export class ConfigStore {
   async updateChannel(house: string, address: string, fields: ChannelFields, also: AlsoChannel[] = []): Promise<Household> {
     return this.edit((doc, household) => {
       setFields(doc, ["houses", house, "channels", this.ids.find(household, house, address).index], fields);
-      for (const other of also) setFields(doc, ["houses", house, "channels", alsoIndex(household, house, other)], other.fields);
+      for (const other of also) setFields(doc, ["houses", house, "channels", this.alsoIndex(household, house, other)], other.fields);
     });
   }
 
@@ -746,6 +763,9 @@ export class ConfigStore {
       // cannot read has as its address only what the file holds there, which nothing may echo or choke on.
       const gone = knownHouse(read, house).people.owners.find((other) => other.platform === named.platform && other.id === named.id.trim());
       if (!gone) return;
+      // Kept while a channel this build reads still gives that owner (another endpoint at the same path): its trust stays.
+      const still = knownHouse(read, house).channels.some((other, at) => at !== index && !other.unavailable && owner?.(other)?.platform === gone.platform && owner?.(other)?.id.trim() === gone.id);
+      if (still) return;
       const path = ["houses", house, "people", "owners", gone.platform];
       ownerList(doc, path);
       removeItems(doc, path, (item) => itemOwnerId(item) === gone.id);
@@ -1152,7 +1172,8 @@ function channelIds(key: Uint8Array): ChannelIds {
       const index = Number(given.split(".")[0]);
       const channel = channels[index];
       if (channel && ref(index, channels) === given) return { index, channel };
-      throw new NotFoundError(`workspace '${house}' has no such channel now (it was changed or removed meanwhile): look again and retry`);
+      // Ids are this run's (`channelIds`): one from before a restart is refused as one from before a change is.
+      throw new NotFoundError(`the page is out of date (Household restarted, or workspace '${house}''s channels changed): look again`);
     }
     const readable = channels.flatMap((channel, index) => (channel.unavailable ? [] : [{ index, channel }]));
     const found = readable.filter(({ channel }) => channel.chat === given);
@@ -1163,15 +1184,6 @@ function channelIds(key: Uint8Array): ChannelIds {
   return { ref, find };
 }
 
-/**
- * Where the channel another edit names (`AlsoChannel`) is: at the place its caller read it, still of that chat and one
- * this build reads (under the lock); else refused, never another one taken for it.
- */
-function alsoIndex(household: Household, house: string, other: AlsoChannel): number {
-  const channel = knownHouse(household, house).channels[other.index];
-  if (!channel || channel.unavailable || channel.chat !== other.chat) throw new NotFoundError(`workspace '${house}' has changed its channels meanwhile: look again and retry`);
-  return other.index;
-}
 
 /**
  * Sets the given fields of the map at `path` (its other keys and comments kept); null or "" removes one. A list

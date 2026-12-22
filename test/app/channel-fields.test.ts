@@ -14,11 +14,13 @@ afterAll(() => telegram.stop());
 const channel = (chat: string, token: string): ChannelConfig => ({ kind: "telegram-private", token, chat, pets: [] });
 const house = (name: string, channels: ChannelConfig[]): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels });
 const household = (...houses: House[]): Household => ({ daemon: {}, keys: [], houses });
+/** A channel's id as a store would give it: here, only where it is. */
+const ref = (index: number) => `channel ${index}`;
 
 test("a token given is checked with Telegram and kept trimmed; one the channel has is not asked about again; empty is refused", async () => {
   const checks = channelChecks(telegram.url);
   const kinds = knownChannelKinds();
-  const at = { household: household(house("work", [channel("1", TOKEN)])), house: "work" };
+  const at = { household: household(house("work", [channel("1", TOKEN)])), house: "work", ref };
   expect(await checkFields(kinds, checks, "telegram-private", { token: ` ${OTHER} ` }, at)).toEqual({ own: { token: OTHER }, also: [] });
   await expect(checkFields(kinds, checks, "telegram-private", { token: "not a token" }, at)).rejects.toThrow("that is not a bot token");
   await expect(checkFields(kinds, checks, "telegram-private", { token: "  " }, at)).rejects.toThrow("Bot token is required");
@@ -31,9 +33,9 @@ test("one bot, one house: another house's bot is refused; this house's other cha
   const checks = channelChecks(telegram.url);
   const kinds = knownChannelKinds();
   const both = household(house("work", [channel("1", TOKEN), channel("2", TOKEN)]), house("home", [channel("3", OTHER)]));
-  await expect(checkFields(kinds, checks, "telegram-private", { token: OTHER }, { household: both, house: "work" })).rejects.toThrow("is workspace home's bot, and a bot serves one workspace");
-  const rotated = await checkFields(kinds, checks, "telegram-private", { token: NEW }, { household: both, house: "work", chat: "1" });
-  expect(rotated).toEqual({ own: { token: NEW }, also: [{ index: 1, chat: "2", fields: { token: NEW } }] });
+  await expect(checkFields(kinds, checks, "telegram-private", { token: OTHER }, { household: both, house: "work", ref })).rejects.toThrow("is workspace home's bot, and a bot serves one workspace");
+  const rotated = await checkFields(kinds, checks, "telegram-private", { token: NEW }, { household: both, house: "work", chat: "1", ref });
+  expect(rotated).toEqual({ own: { token: NEW }, also: [{ id: "channel 1", chat: "2", fields: { token: NEW } }] });
 });
 
 test("a token shows as its bot: its id at once, its @username once Telegram told", async () => {
@@ -49,7 +51,7 @@ test("ordinary Telegram DM accepts a bot with Threaded Mode off", async () => {
   api.botInfo.has_topics_enabled = false;
   try {
     const checks = channelChecks(api.url);
-    const at = { household: household(house("work", [])), house: "work" };
+    const at = { household: household(house("work", [])), house: "work", ref };
     expect((await checkFields(knownChannelKinds(), checks, "telegram-dm", { token: TOKEN }, at)).own).toEqual({ token: TOKEN });
     await expect(checkFields(knownChannelKinds(), checks, "telegram-private", { token: TOKEN }, at)).rejects.toThrow("threads off");
   } finally { api.stop(); }
