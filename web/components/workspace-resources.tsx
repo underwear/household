@@ -131,17 +131,29 @@ export function ResourcesPage({ house, host, refresh, notify }: { house: Workspa
   );
 }
 
-/** The workspace's total CPU and RAM: up to this machine's, and not below what bots, scouts and sideworkers hold now (the daemon refuses it). */
+/**
+ * Why capacity `value` would be refused for resource `key`, by the server's rule (`floor`: the workspace's enabled bots,
+ * then the scouts and sideworkers running, as `house workspace budget` is held to); none when it is taken. A disabled
+ * bot is not counted. A save that changes nothing is never refused: it adds no problem.
+ */
+export function capacityProblem(budget: Pick<WorkspaceBudget, "total" | "enabled" | "floor">, value: PetResources, key: Key): string | undefined {
+  if (value.cpus === budget.total.cpus && value.memoryMiB === budget.total.memoryMiB) return undefined;
+  if (value[key] < budget.enabled[key]) return `Enabled bots alone take ${amount(key, budget.enabled[key])}: make one smaller or turn one off first.`;
+  if (value[key] < budget.floor[key]) return `${amount(key, budget.floor[key])} is held now: close a scout or sideworker first, or wait for one to finish.`;
+  return undefined;
+}
+
+/**
+ * The workspace's total CPU and RAM: up to this machine's, and not below what the server's rule holds it to
+ * (`capacityProblem`). The server refuses the same.
+ */
 export function CapacityDialog({ house, budget, host, onClose, save }: { house: string; budget: WorkspaceBudget; host: HostCapacity; onClose: () => void; save: (value: PetResources) => Promise<void> }) {
   // Up to this machine's, in whole steps of RAM; a total beyond it (the 8 vCPU · 8 GiB default on a small host) opens at the host's.
   const maxRam = hostRamMiB(host) / 1024;
   const [cpus, setCpus] = useState(String(Math.min(budget.total.cpus, host.cpus)));
   const [ram, setRam] = useState(String(Math.min(budget.total.memoryMiB / 1024, maxRam)));
   const value = { cpus: Number(cpus), memoryMiB: Number(ram) * 1024 };
-  const held = { cpus: budget.reserved.cpus + budget.helpers.cpus, memoryMiB: budget.reserved.memoryMiB + budget.helpers.memoryMiB };
-  const below = (key: Key) =>
-    value[key] < budget.reserved[key] ? `Bots alone hold ${amount(key, budget.reserved[key])}: make one smaller first.`
-      : value[key] < held[key] ? `${amount(key, held[key])} is held now: close a scout or sideworker first, or wait for one to finish.` : undefined;
+  const below = (key: Key) => capacityProblem(budget, value, key);
   return (
     <Dialog onClose={onClose} spec={{
       title: `Capacity of ${house}`,

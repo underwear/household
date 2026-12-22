@@ -82,7 +82,7 @@ test("the schema is versioned: an M3 database gets the new columns and its threa
   expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
   db.run("PRAGMA user_version = 99");
   db.close();
-  expect(() => new SqliteStore(fresh)).toThrow("newer than this Household knows");
+  expect(() => new SqliteStore(fresh)).toThrow("is from a newer Household (schema 99); update Household");
 });
 
 test("key-value state is kept and overwritten", () => {

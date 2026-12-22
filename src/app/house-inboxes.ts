@@ -8,6 +8,7 @@ import { maskItem, type Maskers } from "./inbox-masking";
 import { redactValues } from "../core/redact";
 import type { House } from "../core/household";
 import { houseFeatures } from "../core/house-features";
+import { pausedWords } from "../core/resource-state";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { pollInbox, type Poller } from "../infra/inbox-pollers";
 
@@ -84,6 +85,19 @@ export class HouseInboxes {
   }
   /** The inbox's subscribers admitted now (`admits`). */
   private audience(house: string, pets: readonly string[]): string[] { return pets.filter((pet) => this.admits(house, pet)); }
+  /**
+   * The paused workspaces' inboxes as their config is written, each workspace with why it is paused (`setPaused`): for
+   * the owner to see and edit only. Never checked, polled, leased or delivered from: no bot of it has access.
+   */
+  private paused = new Map<string, { reason: string; inboxes: readonly HouseInbox[] }>();
+  /** The paused workspaces (by name: why, and their inboxes as written), as the reload that pauses them leaves them. */
+  setPaused(paused: ReadonlyMap<string, { reason: string; inboxes: readonly HouseInbox[] }>) {
+    this.paused = new Map(paused);
+  }
+  /** Why the workspace is paused, if it is one `setPaused` holds and no running one of its name is set. */
+  private pausedReason(house: string): string | undefined {
+    return this.houses.some(h => h.name === house) ? undefined : this.paused.get(house)?.reason;
+  }
   setHouses(houses: House[]) {
     this.houses = houses;
     // Bound to who they are now. A bot held back (its name's earlier deletion still under way) has no incarnation yet:
@@ -149,8 +163,10 @@ export class HouseInboxes {
     return !this.hold || this.noBot.get(key) === JSON.stringify(source);
   }
 
-  private config(house: string, name: string) {
-    const inbox = this.houses.find(h => h.name === house)?.inboxes?.find(i => i.name === name);
+  /** The inbox as set to run; `orPaused`: or as written in a paused workspace (for an owner's edit, never a check). */
+  private config(house: string, name: string, orPaused = false) {
+    const inbox = this.houses.find(h => h.name === house)?.inboxes?.find(i => i.name === name)
+      ?? (orPaused && this.pausedReason(house) !== undefined ? this.paused.get(house)?.inboxes.find(i => i.name === name) : undefined);
     if (!inbox) throw new HouseholdError("Inbox not found");
     return inbox;
   }
@@ -165,8 +181,14 @@ export class HouseInboxes {
     const lease = this.leases.get(key);
     return lease && !lease.release && lease.waiting ? { waiting: `waiting for ${lease.waiting} to stop reading this bot` } : {};
   }
+  /**
+   * The workspace's inboxes with how each stands. A paused workspace's are its config's as written, with its state as
+   * kept and why it is paused (`status.paused`): shown, never checked meanwhile.
+   */
   list(house: string): InboxView[] {
-    return (this.houses.find(h => h.name === house)?.inboxes ?? []).map(inbox => {
+    const paused = this.pausedReason(house);
+    const inboxes = paused === undefined ? this.houses.find(h => h.name === house)?.inboxes ?? [] : this.paused.get(house)!.inboxes;
+    return inboxes.map(inbox => {
       // Served as kept: masked once, as it came in (`redact`).
       const { cursor, seen, pending, fingerprint, notifications, ...status } = this.state(house, inbox);
       const source = inbox.source;
@@ -177,7 +199,7 @@ export class HouseInboxes {
         target: inboxTarget(source) ?? null,
         urlHidden: "url" in source && inboxUrlView(source.url).hidden,
         credentials: Object.fromEntries(sourceCredentials(source).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
-        status: { ...status, pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)) },
+        status: { ...status, pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)), ...(paused === undefined ? {} : { paused }) },
       };
     });
   }
@@ -230,7 +252,7 @@ export class HouseInboxes {
     }
   }
   assertChange(house: string, input: HouseInbox) {
-    const old = this.config(house, input.name);
+    const old = this.config(house, input.name, true);
     if ((this.state(house, old).pending.length || this.state(house, old).notifications?.length) && (input.channel !== old.channel || sourceIdentity(input.source) !== sourceIdentity(old.source)))
       throw new HouseholdError("Deliver pending events before changing the source or channel, or remove this inbox to discard its pending events.");
   }
@@ -273,6 +295,8 @@ export class HouseInboxes {
   }
   async run(house: string, name: string) {
     if (this.stopped) throw new HouseholdError("Household is stopping"); // nothing is admitted once it is
+    const paused = this.pausedReason(house);
+    if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
     const inbox = this.config(house, name);
     if (!houseFeatures(this.houses.find(h => h.name === house)!).inboxes) throw new HouseholdError("Inboxes are off in this workspace. Turn them on in Settings.");
     if (!inbox.enabled) throw new HouseholdError("Resume this inbox before polling");

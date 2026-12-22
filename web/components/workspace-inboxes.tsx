@@ -39,6 +39,8 @@ export function everyWords(seconds: number): string {
 
 /** An inbox's state in a word, and its tone (the design's state colours). */
 export function inboxState({ inbox, status }: InboxView): { tone: string; label: string } {
+  // Its workspace is paused (the banner above says why): not checked until that is fixed.
+  if (status.paused !== undefined) return { tone: "off", label: "Workspace paused" };
   if (!inbox.enabled) return { tone: "off", label: "Paused" };
   if (status.running) return { tone: "busy", label: "Checking…" };
   // Its messenger bot is still read by another part of Household: it reads the moment that stops.
@@ -159,7 +161,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                 key={inbox.name}
                 actions={
                   <>
-                    {inbox.enabled && <button
+                    {inbox.enabled && status.paused === undefined && <button
                       className="text-btn plain"
                       disabled={working || status.running}
                       onClick={() =>
@@ -222,6 +224,11 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                         })
                       )}
                     </span>
+                    {status.paused !== undefined && (
+                      <span className="inbox-problem">
+                        <span className="faint">Not checked while the workspace is paused: {status.paused}. It goes on once that is fixed.</span>
+                      </span>
+                    )}
                     {status.waiting && inbox.enabled && (
                       <span className="inbox-problem">
                         <span className="faint">{status.waiting}: it reads the moment that stops.</span>
@@ -247,7 +254,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                   </span>
                   <span className="faint inbox-times">
                     {status.lastCheck ? `checked ${relative(status.lastCheck, now)}` : "not checked yet"}
-                    {inbox.enabled && status.nextCheck > 0 && (status.nextCheck - now >= 30_000 ? ` · next ${relative(new Date(status.nextCheck).toISOString(), now)}` : " · due now")}
+                    {inbox.enabled && status.paused === undefined && status.nextCheck > 0 && (status.nextCheck - now >= 30_000 ? ` · next ${relative(new Date(status.nextCheck).toISOString(), now)}` : " · due now")}
                   </span>
                 </Cell>
               </ListRow>

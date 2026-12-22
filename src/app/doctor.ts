@@ -98,7 +98,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     }
     // Each bot that cannot run as configured holds up nothing else: said on its own, with what it needs.
     for (const { house, pet, state } of unavailable) {
-      findings.push({ ok: false, text: `bot ${house}/${pet}: unavailable, needs its ${state.needs}: ${state.reason} (one that has run since Household last started keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
+      findings.push({ ok: false, text: `${unavailableBot(house, pet)}${state.needs}: ${state.reason} (one that has run since Household last started keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
     }
     for (const house of household.houses) {
       for (const channel of house.channels) {
@@ -136,6 +136,12 @@ export async function doctor({ paths, config, agents, run, messengers, released,
       // The daemon's word on a workspace it paused replaces the config check's on it.
       for (const { house } of status.workspacesHeld ?? []) {
         const at = findings.findIndex((finding) => finding.text.startsWith(configCannotApply(house)));
+        if (at >= 0) findings.splice(at, 1);
+      }
+      // So does its word on a bot it runs on its last working settings: the config check, which knows no last working
+      // model, finds it unavailable; the daemon's warning (below) is what holds.
+      for (const { house, pet } of status.onLast ?? []) {
+        const at = findings.findIndex((finding) => finding.text.startsWith(unavailableBot(house, pet)));
         if (at >= 0) findings.splice(at, 1);
       }
       findings.push(...vmFindings(status), ...placementFindings(status, findings), ...paused);
@@ -193,6 +199,9 @@ export function placementFindings(status: Pick<StatusReport, "unavailable" | "on
     ...(status.onLast ?? []).map(({ house, pet, needs, reason }): Finding => ({ ok: true, warning: true, text: `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}` })),
   ];
 }
+
+/** How the config check starts its line on a bot that cannot run as configured. */
+const unavailableBot = (house: string, pet: string) => `bot ${house}/${pet}: unavailable, needs its `;
 
 /** How the config check starts its line on a workspace whose config cannot apply. */
 const configCannotApply = (house: string) => `workspace ${house}: its config cannot apply: `;

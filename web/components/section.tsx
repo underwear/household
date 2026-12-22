@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { NotApplied, type WorkspaceView, type WriteView } from "../api";
+import { pausedWords } from "../../src/core/resource-state";
 import type { DialogSpec } from "./dialog";
 import { Cell, List, ListRow, Section, type SectionWidth } from "./layout";
 
@@ -18,9 +19,11 @@ export interface SectionProps {
 export async function written(write: Promise<unknown>): Promise<string | undefined> {
   try {
     const answer = await write;
-    // Saved; the reload is still going (a bot starting holds it): not a failure, but not done yet either.
-    if (answer && typeof answer === "object" && "applying" in answer && answer.applying) return "Saved. Household is still applying it (a bot is starting): give it a minute.";
     const view = (answer && typeof answer === "object" ? answer : {}) as WriteView;
+    // Saved into a workspace its config still pauses (a problem this save did not add): said, with why.
+    if (view.paused) return `Saved. This workspace ${pausedWords(view.paused)}`;
+    // Saved; the reload is still going (a bot starting holds it): not a failure, but not done yet either.
+    if (view.applying) return "Saved. Household is still applying it (a bot is starting): give it a minute.";
     // Behind a reload under way: the removal runs after it.
     if (view.queued) return "Waiting for the reload under way: the removal runs right after it. Kept VMs, on the Workspaces page, shows how it goes.";
     // Removed: what became of each VM and disk, said as it is when not both are gone.

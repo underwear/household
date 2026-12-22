@@ -1,6 +1,7 @@
 import type { ApiAnswer, ApiCall } from "../app/daemon";
 import type { ChatChannelsView, ChatEntryView, ChatLiveView, ChatNode, ChatPageView } from "../core/chat-view";
 import { HouseholdError } from "../core/errors";
+import { pausedWords } from "../core/resource-state";
 import { richText } from "../core/rich-text";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
@@ -202,6 +203,7 @@ async function show(paths: Paths, house: string, pet: string, values: ChatValues
   const where = { house, pet };
   const about = await api<ChatChannelsView>(paths, "GET", chatPath(house, pet));
   console.log(`${flat(about.title)} (${flat(about.name)}${about.incarnation ? `, incarnation ${flat(about.incarnation)}` : ""})`);
+  if (about.paused !== undefined) console.log(pausedChat(house, about.paused));
   const page = await api<ChatPageView>(paths, "GET", `${chatPath(house, pet)}/messages?limit=${count}`);
   const shown = new Map<string, string>();
   let newest = 0;
@@ -272,11 +274,17 @@ async function send(paths: Paths, house: string, pet: string, given: string | un
   if (!text.trim()) throw new UsageError("nothing to send");
   // To the incarnation asked for (a 409 if the name has another now), or to the bot under the name now.
   const incarnation = asked ?? (await api<ChatChannelsView>(paths, "GET", chatPath(house, pet))).incarnation;
-  const answer = await api<{ id?: string; withheld?: true; rejected?: true; dropped?: true }>(paths, "POST", `${chatPath(house, pet)}/messages`, { text, incarnation });
+  const answer = await api<{ id?: string; withheld?: true; rejected?: true; dropped?: true; paused?: string }>(paths, "POST", `${chatPath(house, pet)}/messages`, { text, incarnation });
   if (answer.withheld) console.log("withheld: taken as a secret, kept out of the chat and away from the bot");
   else if (answer.rejected) console.log("not passed on: it carries a Household service tag");
   else if (answer.dropped) console.log("not passed on: the chat changed as it was sent (a reload, the bot leaving): send it again");
   else console.log(`sent as ${flat(answer.id ?? "?")}`);
+  if (answer.id !== undefined && answer.paused !== undefined) console.log(pausedChat(house, answer.paused));
+}
+
+/** What `house chat` says of a paused workspace's web chat: why it is paused, and that what is written there waits. */
+function pausedChat(house: string, reason: string): string {
+  return `workspace '${flat(house)}' ${pausedWords(flat(reason))} What you write here is kept, and reaches its bot once it runs again.`;
 }
 
 async function press(paths: Paths, args: string[], state: string | undefined): Promise<void> {

@@ -12,6 +12,7 @@ import { CONFIG_MIGRATIONS, CONFIG_VERSION } from "../../src/infra/config-migrat
 import { ConfigStore } from "../../src/infra/config-store";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
+import { HouseholdError } from "../../src/core/errors";
 
 function household() {
   const dir = tempDir();
@@ -136,6 +137,27 @@ test("a config from a newer Household is not read, nor migrated", async () => {
   writeFileSync(paths.configFile, `version: ${CONFIG_VERSION + 1}\nhouses: {}\n`);
   await expect(new ConfigStore(paths.configFile).load()).rejects.toThrow("is from a newer Household");
   expect(() => inspectMigrations(paths, paths.dir)).toThrow("is from a newer Household");
+});
+
+test("a database from a newer Household (its schema, or Household's own data) is refused in plain words, as the owner's error: at a migration, at a start, as it opens", () => {
+  const paths = household();
+  new SqliteStore(paths.database).close();
+  const newer = (sql: string) => { const db = new Database(paths.database); db.run(sql); db.close(); };
+  const refusal = (run: () => unknown): unknown => { try { run(); } catch (error) { return error; } return undefined; };
+  newer(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+  for (const run of [() => inspectMigrations(paths, tempDir()), () => backUpBeforeMigrating(paths), () => new SqliteStore(paths.database)]) {
+    const error = refusal(run);
+    expect(error).toBeInstanceOf(HouseholdError);
+    expect((error as Error).message).toBe(`this database (${paths.database}) is from a newer Household (schema ${SCHEMA_VERSION + 1}); update Household`);
+  }
+  newer(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  newer("UPDATE owner_versions SET version = 1 WHERE owner = 'core'");
+  for (const run of [() => inspectMigrations(paths, tempDir()), () => backUpBeforeMigrating(paths)]) {
+    const error = refusal(run);
+    expect(error).toBeInstanceOf(HouseholdError);
+    expect((error as Error).message).toBe(`this database (${paths.database}) is from a newer Household (Household's own data at version 1); update Household`);
+  }
+  expect(refusal(() => new SqliteStore(paths.database))).toBeInstanceOf(HouseholdError);
 });
 
 test("before migrating, the config and the database are copied aside; nothing is kept when nothing is pending; a backup is restored", async () => {

@@ -63,10 +63,17 @@ export interface ResourceAllocation extends PetResources { name: string; kind: "
 export interface WorkspaceBudget {
   total: PetResources; reserved: PetResources; helpers: PetResources; available: PetResources;
   allocations: ResourceAllocation[];
+  /** What its enabled bots take (`enabledTake`): a budget below it pauses the workspace, and a save of one is refused. */
+  enabled: PetResources;
+  /**
+   * The least budget a save takes now (`liveTake`): its enabled bots and the sideworkers and scouts running. What the
+   * admin's capacity dialog and `house workspace budget` are held to, by the server's one rule (`ConfigStore`).
+   */
+  floor: PetResources;
 }
 const sumResources = (items: PetResources[]): PetResources => items.reduce((sum, item) => ({ cpus: sum.cpus + item.cpus, memoryMiB: sum.memoryMiB + item.memoryMiB }), { cpus: 0, memoryMiB: 0 });
 /** Reservations survive sleep and pause; only deleting/resizing a configured pet releases them. */
-export function workspaceBudget(house: { resources?: PetResources; pets: { name: string; cpus?: number | null; memoryMiB?: number | null; sideworker?: unknown; scout?: unknown }[] }, helpers: ResourceAllocation[] = []): WorkspaceBudget {
+export function workspaceBudget(house: BudgetedHouse, helpers: ResourceAllocation[] = []): WorkspaceBudget {
   const allocations = new Map<string, ResourceAllocation>();
   for (const pet of house.pets.filter(p => roleOf(p) === "bot")) allocations.set(pet.name, { name: pet.name, kind: "pet", ...petResources(pet) });
   for (const item of helpers) {
@@ -80,7 +87,7 @@ export function workspaceBudget(house: { resources?: PetResources; pets: { name:
   const reserved = sumResources(pets), used = sumResources(workers);
   // Existing YAML without a budget remains loadable, including large pet reservations.
   const total = house.resources ?? { cpus: Math.max(DEFAULT_WORKSPACE_RESOURCES.cpus, reserved.cpus), memoryMiB: Math.max(DEFAULT_WORKSPACE_RESOURCES.memoryMiB, reserved.memoryMiB) };
-  return { total, reserved, helpers: used, available: { cpus: Math.max(0, total.cpus - reserved.cpus - used.cpus), memoryMiB: Math.max(0, total.memoryMiB - reserved.memoryMiB - used.memoryMiB) }, allocations: [...pets, ...workers] };
+  return { total, reserved, helpers: used, available: { cpus: Math.max(0, total.cpus - reserved.cpus - used.cpus), memoryMiB: Math.max(0, total.memoryMiB - reserved.memoryMiB - used.memoryMiB) }, allocations: [...pets, ...workers], enabled: enabledTake(house), floor: liveTake(house, helpers) };
 }
 export function assertWorkspaceCapacity(house: Parameters<typeof workspaceBudget>[0], helpers: ResourceAllocation[], requested: PetResources): void {
   workspaceResourcesSchema.parse(requested);
@@ -106,10 +113,17 @@ export interface BudgetExcess { resource: "cpus" | "memoryMiB"; taken: number; t
  * by hand) pauses its workspace.
  */
 export function budgetExcess(house: BudgetedHouse): BudgetExcess[] {
-  const total = workspaceBudget(house).total;
-  const taken = sumResources(house.pets.filter((pet) => roleOf(pet) === "bot" && pet.enabled !== false).map(petResources));
-  return (["cpus", "memoryMiB"] as const).flatMap((resource) => (taken[resource] > total[resource] ? [{ resource, taken: taken[resource], total: total[resource] }] : []));
+  return excess(enabledTake(house), workspaceBudget(house).total);
 }
+
+/** What a workspace's enabled bots take together, each at the size its config gives it (`budgetExcess`'s count). */
+export function enabledTake(house: BudgetedHouse): PetResources {
+  return sumResources(house.pets.filter((pet) => roleOf(pet) === "bot" && pet.enabled !== false).map(petResources));
+}
+
+/** What of `taken` goes past `total`, a line per resource. */
+const excess = (taken: PetResources, total: PetResources): BudgetExcess[] =>
+  (["cpus", "memoryMiB"] as const).flatMap((resource) => (taken[resource] > total[resource] ? [{ resource, taken: taken[resource], total: total[resource] }] : []));
 
 /**
  * `budgetExcess` with the sideworkers and scouts running now (`helpers`: those not being closed or cleaned up, each
@@ -117,15 +131,18 @@ export function budgetExcess(house: BudgetedHouse): BudgetExcess[] {
  * edit it accepts never pauses its workspace, and never takes what running helpers hold.
  */
 export function liveBudgetExcess(house: BudgetedHouse, helpers: ResourceAllocation[]): BudgetExcess[] {
-  const total = workspaceBudget(house).total;
+  return excess(liveTake(house, helpers), workspaceBudget(house).total);
+}
+
+/** `enabledTake` with the sideworkers and scouts running now (`liveBudgetExcess`'s count). */
+export function liveTake(house: BudgetedHouse, helpers: ResourceAllocation[]): PetResources {
   const items = new Map<string, PetResources>();
   for (const pet of house.pets.filter((each) => roleOf(each) === "bot" && each.enabled !== false)) items.set(pet.name, petResources(pet));
   for (const item of helpers.filter((each) => each.kind !== "pet" && each.state !== "closing" && each.state !== "cleanup")) {
     const before = items.get(item.name);
     items.set(item.name, before ? { cpus: Math.max(before.cpus, item.cpus), memoryMiB: Math.max(before.memoryMiB, item.memoryMiB) } : { cpus: item.cpus, memoryMiB: item.memoryMiB });
   }
-  const taken = sumResources([...items.values()]);
-  return (["cpus", "memoryMiB"] as const).flatMap((resource) => (taken[resource] > total[resource] ? [{ resource, taken: taken[resource], total: total[resource] }] : []));
+  return sumResources([...items.values()]);
 }
 
 /** `budgetExcess` in the owner's words, one line per resource. */

@@ -39,6 +39,11 @@ export interface ChatRoutesDeps {
   records: Pick<ChatRecords, "botRecords"> & Pick<ChatIds, "channelId"> & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> };
   /** The workspace as applied now; undefined for one the daemon does not have. */
   house(name: string): House | undefined;
+  /**
+   * Why the workspace is paused, if it is: its web chat is open still (`Chat` follows it with that alone), its history
+   * readable, and what is written there kept for its bots until it runs again. Said on what is shown and sent.
+   */
+  paused?(house: string): string | undefined;
   /** The workspace's scout runs that have ended. */
   endedRuns(house: string): EndedRun[];
   /** The values the chat masks, now (`chatSecrets`: the workspace's, its scouts', live tokens). */
@@ -90,7 +95,9 @@ export function chatRoutes(deps: ChatRoutesDeps) {
     const web = deps.chat.builtinChannel(house);
     if (!web) throw new NotFoundError(`workspace '${house}' has no web chat`);
     const mask = chatMasker(deps.secrets(house));
-    if (match[2] === undefined) return json(agentsView(house, mask.text));
+    const reason = deps.paused?.(house);
+    const paused = reason === undefined ? {} : { paused: reason };
+    if (match[2] === undefined) return json({ ...agentsView(house, mask.text), ...paused });
     const name = decoded(match[2]);
     // A run that has ended is read-only at once, still placed or not (its place goes at the next reconciliation); but
     // a bot or sideworker under its name since is that name's now.
@@ -113,7 +120,7 @@ export function chatRoutes(deps: ChatRoutesDeps) {
     };
     const area = match[3];
     if (area === undefined) {
-      const view: ChatChannelsView = { name, title: mask.text(live ? petTitle(live) : ended!.title), incarnation, channels: [channel] };
+      const view: ChatChannelsView = { name, title: mask.text(live ? petTitle(live) : ended!.title), incarnation, channels: [channel], ...paused };
       return json(view);
     }
     // Where its history starts (`historyFloor`): undefined (only retired lives under the name) shows nothing.
@@ -145,7 +152,7 @@ export function chatRoutes(deps: ChatRoutesDeps) {
       // Checked again as the channel takes it, with no wait between (`hostWrite`): never the bot that replaced it.
       const sent = await deps.chat.hostWrite(house, name, write.text, write.incarnation);
       switch (sent.outcome) {
-        case "delivered": return json({ id: sent.id });
+        case "delivered": return json({ id: sent.id, ...paused });
         case "withheld": return json({ withheld: true });
         case "rejected": return json({ rejected: true });
         case "replaced": return json(replaced, 409);

@@ -378,6 +378,11 @@ test("a write the daemon saved but could not apply is done, with a warning; any 
   }
 });
 
+test("a save into a workspace that stays paused is done, and the toast says it stays paused, and why", async () => {
+  expect(await written(Promise.resolve({ house: {}, paused: "its enabled bots take 2 vCPU, more than its budget of 1 vCPU" }))).toBe("Saved. This workspace is paused: its enabled bots take 2 vCPU, more than its budget of 1 vCPU. Its bots wait; fix it and it starts.");
+  expect(await written(Promise.resolve({ house: {} }))).toBeUndefined();
+});
+
 test("a key in the bot form's select: name, kind, then the start of its note", () => {
   expect(keyLabel({ name: "claude", kind: "subscription", provider: "anthropic" })).toBe("claude (subscription)");
   expect(keyLabel({ name: "claude", kind: "subscription", provider: "anthropic", note: "Max" })).toBe("claude (subscription) — Max");

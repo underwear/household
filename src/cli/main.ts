@@ -22,7 +22,7 @@ import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
-import { api, credentialDatesFor, filesChoice, MORE_USAGE, removalLines, runMore } from "./commands";
+import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { dataLines, keptLines, placementLines, queuedLine, subjectLine, storageLines } from "./status";
@@ -500,6 +500,7 @@ async function main(argv: string[]): Promise<void> {
       if (result.status >= 400) throw new HouseholdError(result.body.error ?? "bot could not be changed");
       console.log(`bot '${pet}' of workspace '${house}' ${change === "add" ? "added" : "changed"}`);
       if (result.body.warning) console.warn(result.body.warning);
+      for (const line of pausedLines(result.body)) console.warn(line);
       return;
     }
     if (values.home !== undefined) throw new HouseholdError("daemon not running; start it with `house start` (a home is checked against the bot's channels there)");

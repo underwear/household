@@ -571,5 +571,5 @@ test("house migrate lists an owner's steps still to run, backs up for them, and 
   const core = new Database(paths.database);
   core.run("UPDATE owner_versions SET version = 4 WHERE owner = 'core'");
   core.close();
-  expect(() => inspectMigrations(paths, tempDir(), undefined, registry)).toThrow("Household's own data at version 4, newer than this Household knows (1)");
+  expect(() => inspectMigrations(paths, tempDir(), undefined, registry)).toThrow("is from a newer Household (Household's own data at version 4); update Household");
 });

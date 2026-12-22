@@ -12,6 +12,7 @@ import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../core/memory";
 import { storageRows, type MetricSample } from "../core/metrics";
 import { petResources, type PetResources, type WorkspaceBudget } from "../core/resources";
+import { pausedWords } from "../core/resource-state";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { UsageError } from "./usage";
@@ -173,7 +174,19 @@ export async function api<T>(paths: Paths, method: ApiCall["method"], path: stri
   const answer = await callControl<ApiAnswer>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) } satisfies ApiCall);
   if (!answer) throw new HouseholdError("daemon not running; start it with `house start`");
   if (answer.status >= 400) throw new HouseholdError((answer.body as { error?: string } | null)?.error ?? `daemon: HTTP ${answer.status}`);
+  // Saved into a workspace its config still pauses: said on stderr (what a command prints stays as it is).
+  if (method !== "GET") for (const line of pausedLines(answer.body)) console.warn(line);
   return answer.body as T;
+}
+
+/**
+ * What the CLI says of a write's answer whose workspace stays paused (`WriteView.paused`): why, and that its bots wait.
+ * Nothing for any other answer.
+ */
+export function pausedLines(body: unknown): string[] {
+  const view = (body && typeof body === "object" ? body : {}) as WriteView;
+  if (typeof view.paused !== "string") return [];
+  return [`workspace${view.house ? ` '${view.house.name}'` : ""} ${pausedWords(view.paused)}`];
 }
 
 const enc = encodeURIComponent;
