@@ -2393,7 +2393,7 @@ export async function startDaemon(deps: DaemonDeps) {
           return found && { state: off ? "unavailable" : "last-working", needs: found.state.needs, reason: found.state.reason };
         },
         heldWorkspace: (house) => heldHouses.get(house),
-        pausedBy: (house) => workspaceVerdict(house),
+        pausedBy: (house, household) => workspaceVerdict(house, household),
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),

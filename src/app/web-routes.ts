@@ -86,10 +86,11 @@ export interface WebRoutesDeps {
   /** Why the workspace is paused (its config as written cannot apply); undefined when it applies. */
   heldWorkspace?(house: string): string | undefined;
   /**
-   * Why the workspace's config `house` (as just written) pauses it, from that config alone (the daemon's verdict): a
-   * save that adds no problem is taken, and its answer says the workspace stays paused, and why.
+   * Why the workspace's config `house` (as just written, in `household`: what is between workspaces counts too) pauses
+   * it, from that config alone (the daemon's verdict): a save that adds no problem is taken, and its answer says the
+   * workspace stays paused, and why.
    */
-  pausedBy?(house: House): string | undefined;
+  pausedBy?(house: House, household: Household): string | undefined;
   /** The web chat's API (`chatRoutes`). */
   chatRoutes?: (request: Request) => Promise<Response | undefined>;
   previews?: Pick<Previews, "list" | "close">;
@@ -490,7 +491,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** What a write's answer says of its workspace when the config as written leaves it paused: why (`WriteView.paused`). */
   const pausedAfter = (household: Household, name: string): Pick<WriteView, "paused"> => {
     const house = findHouse(household, name);
-    const reason = house && deps.pausedBy?.(house);
+    const reason = house && deps.pausedBy?.(house, household);
     return reason === undefined ? {} : { paused: reason };
   };
   /**
@@ -1188,11 +1189,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", at("/inboxes/test"), async ({ request, params: [house] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      const found = findHouse(await config.load(), house!);
+      const household = await config.load();
+      const found = findHouse(household, house!);
       if (!found) throw new NotFoundError("Workspace not found");
       // Paused: nothing of its inboxes is read, a test's either (it would poll the source). Saving needs none. By the
       // pause state its inbox list shows (`HouseInboxes.pausedReason`), or a config as written that pauses it.
-      const paused = deps.houseInboxes.pausedReason(house!) ?? deps.pausedBy?.(found);
+      const paused = deps.houseInboxes.pausedReason(house!) ?? deps.pausedBy?.(found, household);
       if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)} Its inboxes are not read meanwhile, a test's either: save it untested, and it is checked once the workspace runs.`);
       // Testing an inbox being edited: what its form left empty is the saved one's (only to where that one went).
       const saved = (raw: unknown) => (found.inboxes ?? []).find(each => each.name === (raw as { name?: unknown } | null)?.name)?.source;
