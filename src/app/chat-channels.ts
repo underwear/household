@@ -263,7 +263,11 @@ export class ChatChannels {
     clearTimeout(timer);
   }
 
-  /** Where the house's pets were last written to, when that channel is no longer the house's: forgotten (the first channel they are in takes over). */
+  /**
+   * Where the house's pets were last written to, when that channel is no longer the house's (gone from its config):
+   * forgotten (the first channel they are in takes over). One that is only closed is still the house's, and keeps them:
+   * unavailable (its kind unknown, its fields refused), its workspace paused, or not opening now.
+   */
   private forgetGoneChannels(house: House): void {
     const listed = new Set(house.channels.map(channelKey));
     for (const { name } of house.pets) {
