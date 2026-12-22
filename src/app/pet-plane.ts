@@ -396,6 +396,19 @@ export class PetPlane {
   /** A scout's install scripts have run: what was open for them closes before its agent starts (the daemon's). */
   scoutSetupDone?: (house: string, pet: string) => Promise<void>;
 
+  /**
+   * A launch of the pet took effect (made, started, adopted as it runs, or restarted), on what it was placed with: what
+   * it runs on from now on. Never for one put off or failed.
+   */
+  onLaunched?: (placed: PlacedPet) => void;
+
+  /**
+   * Whether the pet is still to run, asked right before a reconcile prepares and launches it: what is placed may have
+   * shrunk since the reconcile began (a credential update inside another pet's launch). One that is not is left as it
+   * is: the reload that follows stops it.
+   */
+  mayLaunch?: (house: string, pet: string) => boolean;
+
   constructor(
     private readonly runtime: ExecutionRuntime,
     /** Host path of Household's CA certificate. */
@@ -609,6 +622,7 @@ export class PetPlane {
         if (current) await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
         continue; // Retain the VM and disks; do not build or start disabled pets.
       }
+      if (this.mayLaunch && !this.mayLaunch(placed.house, placed.pet)) continue;
       const moved = await this.progress.run("preparing instructions", () => this.prepareInstructions(placed), placed);
       let vm: PetVm;
       try { vm = await this.progress.run("preparing image and mounts", () => this.vm(placed, current), placed); } catch (error) {
@@ -644,7 +658,7 @@ export class PetPlane {
           continue;
         }
         if (current && current.state !== "stopped") await this.progress.run("sending stopped notice", () => onStopped({ house: placed.house, pet: placed.pet }), placed);
-        await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.runContainer(withLineage(vm.spec, current, placed))), placed);
+        await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.runContainer(withLineage(vm.spec, current, placed)), placed), placed);
         moved?.();
         started.push(placed);
         continue;
@@ -668,10 +682,10 @@ export class PetPlane {
       if (change === "adopt" && current!.labels[LABEL.env] === undefined && this.runtime.label)
         await this.progress.run("labelling VM", () => this.runtime.label!(name, { [LABEL.launch]: vm.launch, [LABEL.env]: current!.labels[LABEL.launch]!, ...placementOfVm(vm) }), placed);
       await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
-      if (change === "adopt") { await this.launch(name, vm, async () => {}); moved?.(); continue; } // it runs with its launch as it is
+      if (change === "adopt") { await this.launch(name, vm, async () => {}, placed); moved?.(); continue; } // it runs with its launch as it is
       if (!this.runtime.startContainer) throw new Error("runtime does not support starting a bot VM");
       // Recorded once it has started with it: a boot that fails leaves the launch it last ran with on record.
-      await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.startContainer!(name)), placed);
+      await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.startContainer!(name), placed), placed);
       moved?.();
       started.push(placed);
     }
@@ -696,9 +710,10 @@ export class PetPlane {
    * it is): `how` does it, then, once it succeeded, what it was launched with is recorded, so the next change is told
    * against what it really runs with. Every path goes through it: a reload's, a restart with notice, Restart now.
    */
-  private async launch(name: string, vm: PetVm, how: () => Promise<unknown>): Promise<void> {
+  private async launch(name: string, vm: PetVm, how: () => Promise<unknown>, placed: PlacedPet): Promise<void> {
     await how();
     this.launched.set(name, launchOf(vm));
+    this.onLaunched?.(placed);
   }
 
   /** Gives a stopped VM its new launch configuration, if it changed; it applies when the VM starts. */
@@ -754,7 +769,7 @@ export class PetPlane {
       if (cleared === "mismatch" || cleared === "replaced") throw new Error("bot VM was replaced meanwhile; it is not restarted");
       if (!wasStopped) await onStopped();
       if (placed.agent.sessionFile) await this.runtime.resetSession!(placementHome(placed.house, placed.pet), placed.agent.sessionFile);
-      await this.launch(name, vm, () => this.runtime.runContainer(withLineage(vm.spec, current, placed)));
+      await this.launch(name, vm, () => this.runtime.runContainer(withLineage(vm.spec, current, placed)), placed);
       return;
     }
     await this.runtime.stopContainer(name);
@@ -762,7 +777,7 @@ export class PetPlane {
     if (placed.agent.sessionFile) await this.runtime.resetSession!(placementHome(placed.house, placed.pet), placed.agent.sessionFile);
     await this.applyLaunch(name, current, vm);
     await this.runtime.configureResources?.(name, petResources(placed));
-    await this.launch(name, vm, () => this.runtime.startContainer!(name));
+    await this.launch(name, vm, () => this.runtime.startContainer!(name), placed);
     moved?.();
   }
 

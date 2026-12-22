@@ -5,7 +5,7 @@ import { sameOwner, type Household } from "../core/household";
 import type { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
-import { placedOrRefused, placePets, type Agents, type PlacedPet } from "./agents";
+import { placePets, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
 import { assertOwners, knownChannelKinds } from "./kinds";
 import type { StatusReport } from "./daemon";
@@ -85,10 +85,14 @@ export async function doctor({ paths, config, agents, run, messengers, released,
   let household: Household | undefined;
   try {
     household = await config.load();
-    const pets = placedOrRefused(placePets(agents, household, knownChannelKinds()));
+    const { placed: pets, unavailable } = placePets(agents, household, knownChannelKinds());
     assertOwners(household.houses); // an owner the config names wrong is a config error
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
-    findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length} (${paths.configFile})` });
+    findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
+    // Each bot that cannot run as configured holds up nothing else: said on its own, with what it needs.
+    for (const { house, pet, state } of unavailable) {
+      findings.push({ ok: false, text: `bot ${house}/${pet}: unavailable, needs its ${state.needs}: ${state.reason} (one that ran before keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
+    }
     for (const house of household.houses) {
       for (const channel of house.channels) {
         const platform = platformOf(knownChannelKinds(), channel.kind);

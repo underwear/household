@@ -4,7 +4,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, hostLoginRefresher, keyKind, knownAgents, placedOrRefused, placePets, type LoginRefresher } from "../app/agents";
+import { DEFAULT_AGENT, hostLoginRefresher, keyKind, knownAgents, type LoginRefresher } from "../app/agents";
 import { configCheck, knownChannelKinds } from "../app/kinds";
 import { channelChecks, checkFields, messengerSetup } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
@@ -361,10 +361,8 @@ async function main(argv: string[]): Promise<void> {
   if (command === "status" && args.length === 0) return status(paths);
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
   if (command === "doctor" && args.length === 0) return checkUp(paths, config);
-  if (command === "reload" && args.length === 0) {
-    placedOrRefused(placePets(knownAgents(), await config.load(), knownChannelKinds())); // the daemon would refuse it too, but less plainly
-    return notifyDaemon(paths);
-  }
+  // A bot that cannot run holds up nothing else: the daemon's reload says which, and why (its warnings).
+  if (command === "reload" && args.length === 0) return notifyDaemon(paths);
   // The old secret files: an agent's key and a bot's token moved into household.yaml.
   if (command === "secret" && args.length > 0 && !["add", "set", "rm"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`");
   if (command === "key" && args[0] === "add" && args.length === 2 && values.provider) {
