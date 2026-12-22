@@ -44,16 +44,17 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
   if (verb === "ls" && house && args.length === 2) {
     const kinds = await api<ConnectorSummary[]>(paths, "GET", `/api/houses/${enc(house)}/connectors`);
     for (const each of kinds) {
-      const how = !each.ready ? "not set up on this computer" : each.connect === "admin" ? "connect in the admin" : `connect: house connector add ${house} ${each.kind}`;
+      // One not working says so and why, alone: not how to connect it, nor that it has no accounts (unknown then).
+      const how = each.trouble ? `not working: ${each.trouble}` : !each.ready ? "not set up on this computer" : each.connect === "admin" ? "connect in the admin" : `connect: house connector add ${house} ${each.kind}`;
       say(`${each.label} (${each.kind})  ${how}`);
-      if (each.trouble) say(`  ! not working: ${each.trouble}`);
-      if (each.accounts.length === 0) say("  no accounts");
+      if (each.accounts.length === 0 && !each.trouble) say("  no accounts");
       for (const account of each.accounts) say(`  ${account.id}  ${account.account}  bots: ${account.bots.join(", ") || "-"}  ${connectorAccessWords(account.access)}${account.needsReconnect ? "  ! connect again" : ""}`);
     }
     return true;
   }
   if (verb === "add" && house && kind && args.length <= 4) {
     const found = await kindOf(paths, house, kind);
+    if (found.trouble) throw new HouseholdError(`${found.label} isn't working right now: ${found.trouble}`);
     if (!found.ready) throw new HouseholdError(`${found.label} is not set up on this computer: see the admin's Connectors page`);
     const access = values.access === undefined ? undefined : ACCESS[values.access];
     if (values.access !== undefined && !access) throw new UsageError("--access read, ask or full");

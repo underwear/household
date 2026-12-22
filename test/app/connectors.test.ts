@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { buildConnectors, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
 import { ConnectorWrites, type ConnectorProvider } from "../../src/app/connector-writes";
 import { ProviderHealth } from "../../src/app/provider-health";
+import { BotScopes } from "../../src/app/bot-scoped";
+import { GoogleConnectors } from "../../src/app/google-connectors";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
 import type { ConnectorSummary } from "../../src/core/connectors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -46,7 +48,7 @@ test("without WhatsApp's store, WhatsApp is not offered", () => {
 });
 
 /** A kind of connector whose every step can be made to fail, and what it was told. */
-function fakeKind(provider: ConnectorProvider, failing: Partial<Record<"build" | "setHouses" | "stop" | "forgetBot" | "boundBots" | "tools", boolean>>) {
+function fakeKind(provider: ConnectorProvider, failing: Partial<Record<"build" | "setHouses" | "stop" | "forgetBot" | "boundBots" | "tools" | "summary", boolean>>) {
   const seen = { houses: undefined as House[] | undefined, stopped: false, forgotten: [] as string[], gate: undefined as CallerGate | undefined, builds: 0 };
   const fail = (step: keyof typeof failing) => { if (failing[step]) throw new Error(`${provider} ${step} failed: token sk-secret-value`); };
   const kind: ConnectorKind = {
@@ -59,9 +61,10 @@ function fakeKind(provider: ConnectorProvider, failing: Partial<Record<"build" |
         setHouses: (houses) => { fail("setHouses"); seen.houses = houses; },
         accounts: (caller) => (gate.revoked(caller) ? [] : [{ id: `${provider}-1` }]),
         tools: () => { fail("tools"); return [{ name: `${provider}_read`, description: "", inputSchema: { type: "object" }, call: async () => "ok" }]; },
-        routes: Object.assign(async () => undefined, { summary: (house: string): ConnectorSummary => ({ kind: provider, label: `Fake ${provider}`, ready: true, connect: "form", accounts: [{ id: `${provider}-1`, account: house, bots: ["alice"], access: "disabled", needsReconnect: false }] }) }),
+        routes: Object.assign(async () => undefined, { summary: (house: string): ConnectorSummary => (fail("summary"), { kind: provider, label: `Fake ${provider}`, ready: true, connect: "form", accounts: [{ id: `${provider}-1`, account: house, bots: ["alice"], access: "disabled", needsReconnect: false }] }) }),
         boundBots: () => { fail("boundBots"); return ["alice"]; },
         forgetBot: (_house, pet) => { fail("forgetBot"); seen.forgotten.push(pet); },
+        secretValues: () => [`${provider}-token-value`],
         stop: () => { fail("stop"); seen.stopped = true; },
       };
     },
@@ -72,7 +75,7 @@ function fakeKind(provider: ConnectorProvider, failing: Partial<Record<"build" |
 const HOUSE: House = { name: "home", pets: [{ name: "alice" }], channels: [], people: { owners: [] }, network: { kind: "allowlist", allow: [] } };
 const ALICE = { house: "home", pet: "alice" };
 
-function isolatedSet(failing: Partial<Record<"build" | "setHouses" | "stop" | "forgetBot" | "boundBots" | "tools", boolean>>) {
+function isolatedSet(failing: Partial<Record<"build" | "setHouses" | "stop" | "forgetBot" | "boundBots" | "tools" | "summary", boolean>>) {
   const health = new ProviderHealth();
   const logged: string[] = [];
   const gate = new Revocations();
@@ -164,4 +167,62 @@ test("each connector's tools are a provider of their own, in a bot's tool list's
       ["connectors/slack", "connector Slack's tools"], ["connectors/google", "connector Google's tools"],
     ]);
   } finally { for (const connector of connectors) connector.stop(); }
+});
+
+test("a bot's deletion with a connector not working still forgets the bot in every other scope, then says the failure", async () => {
+  const { connectors } = isolatedSet({ forgetBot: true });
+  const forgotten: string[] = [];
+  const scope = (name: string) => ({ scope: name, forgetBot: (_house: string, pet: string) => { forgotten.push(`${name} ${pet}`); } });
+  const scopes = new BotScopes(scope("records"), [
+    scope("mailbox"),
+    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => everyConnector(connectors, (connector) => connector.forgetBot(house, pet, incarnation)) },
+    scope("history allowance"), scope("previews"), scope("metrics"),
+  ]);
+  await expect(scopes.forget("home", "alice")).rejects.toThrow("connector Fake slack is not working now");
+  expect(forgotten).toEqual(["records alice", "mailbox alice", "history allowance alice", "previews alice", "metrics alice"]);
+});
+
+test("a connector's failure is logged redacted of its own secrets; while it could not be made, the error's words are withheld", () => {
+  const logged: string[] = [];
+  const secretsSeen: (readonly string[] | "unreadable")[] = [];
+  const bad = fakeKind("slack", { setHouses: true });
+  const unmade = fakeKind("google", { build: true });
+  buildConnectors({ ...options(false), failed: (text, _error, secrets) => {
+    logged.push(text);
+    try { secretsSeen.push(secrets()); } catch { secretsSeen.push("unreadable"); }
+  } }, [bad.kind, unmade.kind]).forEach((connector) => connector.setHouses([HOUSE]));
+  expect(logged).toEqual(["connector Fake google is not working: it could not be started, so its bots can't use it", "connector Fake slack is not working: its bots' access could not be updated, so none of its bots may use it", "connector Fake google is not working: it could not be started, so its bots can't use it"]);
+  expect(secretsSeen).toEqual(["unreadable", ["slack-token-value"], "unreadable"]);
+});
+
+test("a connector's update is all or nothing: one that fails as it reads changes nothing, and the next sees the callers lost since the last it took", () => {
+  const store = new SqliteStore(":memory:");
+  store.set("house.connectors.google.v1", JSON.stringify([{ id: "g1", house: "home", subject: "s", email: "owner@example.com", services: ["calendar"], writable: [], pets: ["alice"], connectedAt: "2026-01-01T00:00:00.000Z", needsReconnect: false, accessToken: "a", refreshToken: "r", expiresAt: 0 }]));
+  let broken = false;
+  const flaky = new Proxy(store, { get(target, prop) {
+    if (prop === "get" && broken) return () => { throw new Error("the store could not be read"); };
+    const value: unknown = Reflect.get(target, prop, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const google = new GoogleConnectors(flaky, {});
+  google.setHouses([HOUSE]);
+  // Work under way for alice's connection.
+  const work = new AbortController();
+  (google as unknown as { active: Map<string, AbortController> }).active.set("g1", work);
+  const without = [{ ...HOUSE, pets: [] }];
+  broken = true;
+  expect(() => google.setHouses(without)).toThrow("the store could not be read");
+  expect(work.signal.aborted).toBe(false);
+  broken = false;
+  google.setHouses(without);
+  expect(work.signal.aborted).toBe(true);
+});
+
+test("a summary that fails is the request's failure, as before, unless its connector is marked: then its name and why", () => {
+  const { bad, slack, connectors } = isolatedSet({ summary: true });
+  for (const connector of connectors) connector.setHouses([HOUSE]);
+  expect(() => slack.routes.summary!("home")).toThrow("slack summary failed");
+  bad.failing.setHouses = true;
+  for (const connector of connectors) connector.setHouses([HOUSE]);
+  expect(slack.routes.summary!("home")).toEqual({ kind: "slack", label: "Fake slack", ready: false, connect: "admin", accounts: [], trouble: "its bots' access could not be updated, so none of its bots may use it" });
 });

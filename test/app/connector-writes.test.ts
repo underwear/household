@@ -188,6 +188,20 @@ test("an approval is executed only if its admission still holds as it executes, 
   expect(s.executions()).toBe(0);
 });
 
+test("an approval is executed only if its connector's own gate still admits it as it executes: one that stopped working refuses", async () => {
+  const revocations = new Revocations();
+  let working = true;
+  // The connector's gate, as `buildConnectors` makes it: the shared one, and none admitted while it is not working.
+  const own: CallerGate = { revoked: (who) => !working || revocations.revoked(who), admit: (who) => revocations.admit(who), admitted: (admission) => working && revocations.admitted(admission), fence: (who, signal) => revocations.fence(who, signal), fenced: (admission, signal) => revocations.fenced(admission, signal) };
+  const s = setup(undefined, 600_000, revocations);
+  const pending = s.writes.run({ ...s.input, gate: own });
+  await Bun.sleep(5);
+  working = false;
+  s.answer("approved");
+  await expect(pending).rejects.toThrow("lost its access");
+  expect(s.executions()).toBe(0);
+});
+
 test("a change that is over leaves nothing on its bot's admission signal", async () => {
   const revocations = new Revocations();
   const s = setup(undefined, 600_000, revocations);

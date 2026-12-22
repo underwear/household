@@ -161,8 +161,9 @@ export class ConnectorWrites {
    * as reviewed (after `prepare`, when there is one). Without it, or when it throws, the card lists the parameters.
    * `recheck`: after the owner's approval, before anything is done: throws (a `HouseholdError`, in the owner's words)
    * when what was reviewed is no longer what would be changed; nothing is then done.
+   * `gate`: the connector's own caller check, asked right before the change is executed (one not working admits no one).
    */
-  run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; label?: string; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }): Promise<T> {
+  run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; label?: string; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T>; gate?: CallerGate }): Promise<T> {
     if (this.stopped) throw new HouseholdError("Connector approvals are stopped");
     // Its bot's admission as the change is asked for (`revocations`): fenced off by a revocation, it never executes,
     // whatever recovers meanwhile (the same incarnation included).
@@ -200,7 +201,7 @@ export class ConnectorWrites {
     this.jobs.set(w.id, job);
     return job.finally(() => { admitted?.signal.removeEventListener("abort", revoked); this.jobs.delete(w.id); this.active.delete(w.id); }) as Promise<T>;
   }
-  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; requireApproval?: boolean; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }, controller: AbortController, signal: AbortSignal, at?: Admission, admitted?: GateAdmission) {
+  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; requireApproval?: boolean; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T>; gate?: CallerGate }, controller: AbortController, signal: AbortSignal, at?: Admission, admitted?: GateAdmission) {
     const timer = setTimeout(() => controller.abort(), Math.max(0, Date.parse(w.expiresAt) - this.now()));
     let abort!: () => void;
     try {
@@ -231,7 +232,10 @@ export class ConnectorWrites {
       // What was reviewed is still what would be changed (a draft not edited since): otherwise nothing is done.
       await input.recheck?.(signal);
       signal.throwIfAborted();
-      if (admitted && !this.gate!.admitted(admitted)) throw new HouseholdError("Its bot lost its access meanwhile. Nothing changed.");
+      // Its connector's own gate when it gave one (`gate`: none admitted while that connector is not working), else
+      // the one every connector shares.
+      const own = input.gate ?? this.gate;
+      if (admitted && own && !own.admitted(admitted)) throw new HouseholdError("Its bot lost its access meanwhile. Nothing changed.");
       w.state = "executing"; this.put(w);
       const result = await input.execute(signal);
       w.state = "succeeded"; w.result = result; this.put(w);

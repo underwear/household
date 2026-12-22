@@ -1,7 +1,7 @@
 import { ConnectorWrites } from "./connector-writes";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, connectorKinds, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { buildConnectors, ConnectorNotWorking, connectorKinds, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
 import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
@@ -487,9 +487,12 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Every secret saved in the config, whether published or not: what logs and errors mask. */
   const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold) : [], ...lastRead ? householdSecrets(lastRead) : []];
   const failures = failureLog((text) => events.error(text), (house, pet) => [...savedSecrets(), ...scouts.secretValues(house, pet)]);
-  /** An error's words as the log may keep them: the config's secrets and every credential shape out, at the first write. Never throws. */
-  const loggable = (error: unknown) => {
-    try { return redactSecrets(error instanceof Error ? error.message : describeError(error), savedSecrets()); }
+  /**
+   * An error's words as the log may keep them: the config's secrets, `more` (a connector's own), and every credential
+   * shape out, at the first write. Never throws: when what to redact cannot be read, the words are withheld.
+   */
+  const loggable = (error: unknown, more: () => readonly string[] = () => []) => {
+    try { return redactSecrets(error instanceof Error ? error.message : describeError(error), [...savedSecrets(), ...more()]); }
     catch { return "[details withheld: they could not be redacted]"; }
   };
   /** Logs a failure on its way up: whatever happens to the log line, the failure itself goes on unchanged. */
@@ -1022,7 +1025,7 @@ export async function startDaemon(deps: DaemonDeps) {
     whatsapp: deps.whatsapp,
     log: (text) => events.info(text),
     health: providerHealth,
-    failed: (text, error) => logFailure(() => `${text}: ${loggable(error)}`),
+    failed: (text, error, secrets) => logFailure(() => `${text}: ${loggable(error, secrets)}`),
   };
   /**
    * Every kind of connector (`app/connectors.ts`), for what they all do alike: a reload, a bot's deletion, stop. Each
@@ -1331,6 +1334,8 @@ export async function startDaemon(deps: DaemonDeps) {
     // reload updates it, and never keeps the others' callers as they were. Who has no access is refused by every
     // connector meanwhile all the same (`revocations`).
     for (const connector of connectors) connector.setHouses(live);
+    // The tool providers that failed asked again: a connector made or working again since offers its tools at once.
+    agentHandle?.retry();
   };
   // Its install scripts have run: its install hosts close (open tunnels to them too) before its agent starts. This
   // runs inside the reload that starts its VM, after it applied the network: the policy as applied, minus those hosts.
@@ -2248,8 +2253,6 @@ export async function startDaemon(deps: DaemonDeps) {
         throw error;
       }
       const wanted = await applyPlacement(household, configuredWanted, effective.unavailable, { grow: true, pausing, paused: frozen });
-      // The tool providers that failed asked again, a connector made since (`followCallers`) included.
-      agentHandle?.retry();
       onLast = effective.onLast; // only once what it says is in force
       // What may act through a connection now (an unavailable bot keeps its saved bindings, but is no caller, and work
       // under way for it stops) was followed as the placement was published (`applyPlacement`).
@@ -2578,6 +2581,8 @@ export async function startDaemon(deps: DaemonDeps) {
         // A provider that fails offers nothing, and is asked again at each reload (`retryTools`).
         health: {
           failed: (provider, error) => {
+            // A connector that could not be made: its own mark says so, once.
+            if (error instanceof ConnectorNotWorking) return;
             const what = provider.label ?? `bot tools (${provider.id})`;
             providerHealth.degrade(toolsKey(provider.id), what, "its tools could not be made, so bots don't get them");
             logFailure(() => `${what}: not offered: ${loggable(error)}`);

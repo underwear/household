@@ -536,8 +536,14 @@ Each kind runs on its own (`isolated` in `app/connectors.ts`): a throw in its co
 (`app/provider-health.ts`) with a fixed reason in the owner's words, never the error's; the others carry on, and a
 reload, the start and the stop never fail for it. A degraded connector fails closed: the gate it was built with says
 every caller is revoked, so its tools refuse them, until a reload's `setHouses` works again (one that could not be
-made is made again then). `forgetBot` and `boundBots` failures still reach the deletion that asked, after every
-connector was asked (`everyConnector`). Each kind's tools are a tool provider of their own (`connectorToolProviders`).
+made is made again then). Each service's `setHouses` reads first and swaps after, so one that fails changes nothing
+and the next measures the callers lost against the workspaces it last took. A write's last check before it executes
+asks the connector's own gate (`ConnectorWrites.run`'s `gate`). `forgetBot` and `boundBots` failures still reach the
+deletion that asked, after every connector was asked (`everyConnector`); `BotScopes.forget` asks every scope too, then
+throws the first failure. A failure's log line is redacted of the connector's own secrets (`secretValues`), its words
+withheld when those cannot be read. Each kind's tools are a tool provider of their own (`connectorToolProviders`); one
+of a connector that could not be made is not marked twice (`ConnectorNotWorking`), and `followCallers` asks the failed
+providers again (`AgentRoutes.retry`).
 Status (`degraded`), `house doctor`, `house connector ls` and the admin's Connectors page (`ConnectorSummary.trouble`)
 show the marks.
 

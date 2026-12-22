@@ -152,6 +152,8 @@ export class MailConnectors {
     if (sends.some(s => own(s) && s.incarnation === undefined)) this.store.set(SENDS, JSON.stringify(sends.map(s => own(s) && s.incarnation === undefined ? { ...s, incarnation: incarnation ?? "retired" } : s)));
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
+  secretValues(): string[] { return this.connections().flatMap(c => [c.imap.password, ...(c.smtp?.password ? [c.smtp.password] : [])]); }
   boundBots(house: string) { return [...new Set(this.connections().filter(c => c.house === house).flatMap(c => c.pets))]; }
   private abort(id: string) {
     this.active.get(id)?.abort(); this.active.delete(id);
@@ -162,10 +164,12 @@ export class MailConnectors {
    * (`core/connector-bindings.ts`), and work under way through one stops only when it lost a caller.
    */
   setHouses(houses: House[]) {
-    const before = this.houses;
-    this.houses = structuredClone(houses);
+    // All or nothing: what it reads first (which may fail, and then changes nothing); then the workspaces swapped and
+    // the work of callers lost cancelled, measured against the workspaces it had.
     const all = this.connections(), kept = all.filter(c => houses.some(h => h.name === c.house));
-    for (const c of all) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
+    const lost = all.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), c.pets));
+    this.houses = structuredClone(houses);
+    for (const c of lost) this.abort(c.id);
     this.store.set(KEY, JSON.stringify(kept));
     for (const s of this.sends()) if (["preparing", "pending"].includes(s.state) && !this.available({ house: s.house, pet: s.pet })) this.cancel(s.id, "The requesting bot is no longer available.");
   }
@@ -259,7 +263,7 @@ export class MailConnectors {
     if (manage && (mailWritePolicy(c) === "approval" || (clientRequestId !== undefined && this.writes))) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
       const review = { ...params, ...(operation === "messages.trash" ? { destination: c.trashFolder } : {}), ...(operation === "drafts.save" ? { mailbox: c.draftsFolder } : {}) };
-      return this.writes.run({ caller, provider: "mail", connection: id, account: c.email, operation, requireApproval: mailWritePolicy(c) === "approval", params, review, label: "the mailbox", preview: (reviewed) => mailApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => { this.allowed(caller, id, true); }, execute });
+      return this.writes.run({ caller, gate: this.gate, provider: "mail", connection: id, account: c.email, operation, requireApproval: mailWritePolicy(c) === "approval", params, review, label: "the mailbox", preview: (reviewed) => mailApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => { this.allowed(caller, id, true); }, execute });
     }
     return execute(combined);
   }
