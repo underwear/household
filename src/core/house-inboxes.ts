@@ -180,7 +180,8 @@ export class InboxPollError extends Error {}
  * pauses that house (`reason`: by the inbox's place, no value of the config).
  */
 export function inboxBotFindings(houses: House[]): { house: string; bot: string; message: string; reason: string }[] {
-  const used = new Set(houses.flatMap(h => h.channels.filter(c => (c.kind === "telegram-private" || c.kind === "telegram-dm" || c.kind === "telegram-group" || c.kind === "telegram-plain-group")).map(c => c.token.split(":")[0])));
+  // A channel this build cannot read runs no bot: its token is only what the file holds there.
+  const used = new Set(houses.flatMap(h => h.channels.filter(c => !c.unavailable && (c.kind === "telegram-private" || c.kind === "telegram-dm" || c.kind === "telegram-group" || c.kind === "telegram-plain-group")).map(c => c.token.split(":")[0])));
   const found: { house: string; bot: string; message: string; reason: string }[] = [];
   for (const house of houses) for (const [index, inbox] of (house.inboxes ?? []).entries()) {
     if (inbox.source.kind !== "telegram-bot") continue;

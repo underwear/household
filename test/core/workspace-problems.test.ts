@@ -107,3 +107,22 @@ test("what is wrong with a channel's settings is said field by field (no value),
   expect(unavailableWords(household.houses[0]!.channels[0]!)).toBe("its settings are not ones its kind takes (port: a port is 1 to 65535; a field its kind doesn't have); its workspace is paused until they are fixed");
   expect(workspaceProblemReasons(household.houses, "work").join(" ")).not.toContain("secret-pasted-here");
 });
+
+test("an inbox's bot is weighed only against channels this build reads: an unreadable one on its token pauses nothing", () => {
+  const household = read(`houses:
+  home:
+    network: {allow: []}
+    channels:
+      - {kind: telegram-private, token: "11:aaaaaaaaaaaaaaaaaaaaaaaa", chat: x}
+  work:
+    network: {allow: []}
+    features: {inboxes: true}
+    pets:
+      sibling:
+    channels:
+      - {kind: telegram-private, token: "22:bb", chat: 2, pets: [sibling]}
+    inboxes:
+      - {name: feed, title: Feed, enabled: true, intervalSeconds: 3600, channel: "2", pets: [sibling], quiet: [], delivery: announce, initial: new, source: {kind: telegram-bot, token: "11:zzzzzzzzzzzzzzzzzzzzzzzz"}}
+`);
+  expect(workspaceProblemReasons(household.houses, "work")).toEqual([]);
+});

@@ -418,7 +418,8 @@ function AddBotDialog({ agents, keys = [], house, capacity, onClose, save }: { a
   const [typedName, setTypedName] = useState<string>();
   const names = useNames();
   const name = typedName ?? botNameFrom(names.title);
-  const [channels, setChannels] = useState(() => (house.channels.length === 1 ? [house.channels[0]!.chat] : []));
+  // Channels by their ids: two channels may share a chat.
+  const [channels, setChannels] = useState(() => (house.channels.length === 1 && !house.channels[0]!.unavailable ? [house.channels[0]!.id] : []));
   const [step, setStep] = useState(0);
   const [tried, setTried] = useState(false);
   const agent = useHarnessForm(agents, keys);
@@ -467,7 +468,7 @@ function AddBotDialog({ agents, keys = [], house, capacity, onClose, save }: { a
                 <div className="field">
                   <span className="field-label">Channels</span>
                   {house.channels.length ? (
-                    <SwitchList label="Channels" options={house.channels.filter((channel) => !channel.unavailable).map((channel) => ({ value: channel.chat, label: channel.name, description: channel.label }))} on={channels}
+                    <SwitchList label="Channels" options={house.channels.filter((channel) => !channel.unavailable).map((channel) => ({ value: channel.id, label: channel.name, description: channel.label }))} on={channels}
                       onToggle={(chat) => setChannels((chosen) => (chosen.includes(chat) ? chosen.filter((each) => each !== chat) : [...chosen, chat]))} />
                   ) : (
                     <p className="list-empty">No channels in {house.name} yet. Add one on the Channels page, then switch the bot on in it from its Channels tab.</p>

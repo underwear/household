@@ -32,7 +32,7 @@ import { findHouse, petDisplay, petTitle, type House, type Household } from "../
 import { PET_NAME_PATTERN } from "../core/names";
 import { formatAllowEntry, sameEndpoint } from "../core/network-policy";
 import { NOTE_MAX } from "../infra/config-schema";
-import { channelRef, findChannel, NotFoundError, type ConfigStore } from "../infra/config-store";
+import { NotFoundError, type ConfigStore } from "../infra/config-store";
 import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
@@ -373,7 +373,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // One this build cannot read (its kind unknown, its fields refused) shows none of what its fields hold, its chat and
       // token included: only its kind, its own name, note and bots, and why. Every one is named by its id (`channelRef`).
       channels: house.channels.map((channel, index) => { const read = !channel.unavailable; return {
-          id: channelRef(index, channel),
+          id: config.channelRef(index, house.channels),
           kind: shownKind(channel.kind),
           platform: deps.channelKinds.get(channel.kind)?.platform ?? "",
           label: deps.channelKinds.get(channel.kind)?.label ?? shownKind(channel.kind),
@@ -1045,7 +1045,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const house = findHouse(household, name!);
       if (!house) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
       // By its id, or the chat of the one channel this build reads there: resolved again under the config's lock.
-      const { channel: known } = findChannel(household, name!, chat!);
+      const { channel: known } = config.findChannel(household, name!, chat!);
       // A secret field left empty (the form never had it) stays as it is.
       for (const field of deps.channelKinds.get(known.kind)?.fields ?? []) if (field.secret && !own[field.key]?.trim()) delete own[field.key];
       ownFields(known.kind, own);
@@ -1284,7 +1284,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // One owner per name (D-37): never a bot under a helper's name, nor one whose earlier deletion is recorded.
       const inUse = deps.removal.nameInUse(name!, pet);
       if (inUse) throw new StaleRemovalError(`'${pet}': ${inUse}`);
-      return written(await config.addPet(name!, pet, { lifecycle: DEFAULT_LIFECYCLE, ...fields }, channels), name!, `has bot ${pet}${channels?.length ? ` in chat ${channels.join(", ")}` : ""}`, 201);
+      return written(await config.addPet(name!, pet, { lifecycle: DEFAULT_LIFECYCLE, ...fields }, channels), name!, `has bot ${pet}${channels?.length ? ` in ${channels.length} ${channels.length === 1 ? "channel" : "channels"}` : ""}`, 201);
     }],
     ["PATCH", at("/pets/([^/]+)"), async ({ request, params: [name, pet] }) => {
       const fields = await bodyOf(request, petBody);

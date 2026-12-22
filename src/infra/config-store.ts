@@ -6,7 +6,7 @@ import { houseFeatureSettingsSchema, type HouseFeatures, type PreviewSettings } 
 import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -99,7 +99,9 @@ export interface SecretFields {
 }
 
 /** Another channel of the house changed in the same edit (its bot's new token, say). */
+/** Another channel an edit changes too: at its place in its house's list as the caller read it (`index`), of `chat`. */
 export interface AlsoChannel {
+  index: number;
   chat: string;
   fields: ChannelFields;
 }
@@ -140,11 +142,24 @@ export class ConfigStore {
    * `kinds`: the channel kinds whose adapters read their channels' own fields (the registry's, `knownChannelKinds`);
    * a channel of any other kind is kept as written, unavailable. `check`: what the schema cannot tell (the app's).
    */
+  /** Its channels' ids, under a key of its own (`channelIds`). */
+  private readonly ids = channelIds(randomBytes(32));
+
   constructor(
     private readonly path: string,
     private readonly kinds: ChannelKinds,
     private readonly check: (household: Household) => string[] = () => [],
   ) {}
+
+  /** The id of the channel at `index` of a house's `channels` (as read from this store): what its edits name it by. */
+  channelRef(index: number, channels: readonly Pick<ChannelConfig, "kind" | "chat" | "block">[]): string {
+    return this.ids.ref(index, channels);
+  }
+
+  /** The house's channel `address` names (its id, or the chat of the one channel this build reads there), in `household`. */
+  findChannel(household: Household, house: string, address: string): { index: number; channel: ChannelConfig } {
+    return this.ids.find(household, house, address);
+  }
 
   /**
    * `listener` hears each config this store writes, as written, still under the config's lock: what it derives
@@ -577,8 +592,9 @@ export class ConfigStore {
   }
 
   /**
-   * Adds a pet; only the fields given are written. It joins the house's channels of `chats` in the same edit (each
-   * keeps its default: core's `joining`), so the reload that starts it already has it in them; else it is in none.
+   * Adds a pet; only the fields given are written. It joins the house's channels `chats` names (each by its id, or the
+   * chat of the one channel this build reads there: `findChannel`) in the same edit (each keeps its default: core's
+   * `joining`), so the reload that starts it already has it in them; else it is in none.
    */
   async addPet(house: string, pet: string, fields: PetFields = {}, chats: string[] = []): Promise<Household> {
     return this.edit((doc, household) => {
@@ -595,7 +611,7 @@ export class ConfigStore {
       setPetLifecycle(doc, ["houses", house, "pets", pet], lifecycle);
       setPetEnvironment(doc, ["houses", house, "pets", pet], environment);
       for (const chat of chats) {
-        const index = channelIndex(household, house, chat);
+        const index = this.ids.find(household, house, chat).index;
         setFields(doc, ["houses", house, "channels", index], joining(knownHouse(household, house).channels[index]!, pet));
       }
     });
@@ -691,7 +707,7 @@ export class ConfigStore {
         }
       }
       const { channels } = knownHouse(household, house);
-      for (const other of also) setFields(doc, ["houses", house, "channels", channelIndex(household, house, other.chat)], other.fields);
+      for (const other of also) setFields(doc, ["houses", house, "channels", alsoIndex(household, house, other)], other.fields);
       append(doc, ["houses", house, "channels"], { kind });
       // Its chat as Telegram has it: a number (YAML's), when it is one.
       const fields = Object.fromEntries(Object.entries(own).map(([key, value]) => [key, key === "chat" && typeof value === "string" ? idValue(value.trim()) : value]));
@@ -705,7 +721,8 @@ export class ConfigStore {
    */
   async updateChannel(house: string, address: string, fields: ChannelFields, also: AlsoChannel[] = []): Promise<Household> {
     return this.edit((doc, household) => {
-      for (const each of [{ chat: address, fields }, ...also]) setFields(doc, ["houses", house, "channels", channelIndex(household, house, each.chat)], each.fields);
+      setFields(doc, ["houses", house, "channels", this.ids.find(household, house, address).index], fields);
+      for (const other of also) setFields(doc, ["houses", house, "channels", alsoIndex(household, house, other)], other.fields);
     });
   }
 
@@ -720,13 +737,15 @@ export class ConfigStore {
     let ownerRemoved: { platform: string; id: string } | undefined;
     let at = -1;
     const household = await this.edit((doc, read) => {
-      const index = (at = channelIndex(read, house, address));
+      const index = (at = this.ids.find(read, house, address).index);
       removed = knownHouse(read, house).channels[index];
       doc.deleteIn(["houses", house, "channels", index]);
       const named = removed && owner?.(removed);
       if (!named) return;
-      const gone = ownerOf(named.platform, named.id);
-      if (!knownHouse(read, house).people.owners.some((other) => sameOwner(other, gone))) return;
+      // Matched against the owners the config holds (each one an id its schema read), never parsed: a channel this build
+      // cannot read has as its address only what the file holds there, which nothing may echo or choke on.
+      const gone = knownHouse(read, house).people.owners.find((other) => other.platform === named.platform && other.id === named.id.trim());
+      if (!gone) return;
       const path = ["houses", house, "people", "owners", gone.platform];
       ownerList(doc, path);
       removeItems(doc, path, (item) => itemOwnerId(item) === gone.id);
@@ -1102,39 +1121,56 @@ function knownPet(household: Household, house: string, pet: string): House {
   return found;
 }
 
-/**
- * A channel's id, as the admin and the CLI name it: its place in its house's list and a digest of its kind and chat,
- * so it names one channel as it is now, never another (one moved, changed or removed meanwhile is not found), whatever
- * its kind, with a chat or none. Holds nothing of what the channel's fields hold; no chat of a kind this build reads looks like one.
- */
-export function channelRef(index: number, channel: Pick<ChannelConfig, "kind" | "chat">): string {
-  return `${index}.${createHash("sha256").update(`${channel.kind}\0${channel.chat}`).digest("hex").slice(0, 16)}`;
+/** How a store names its channels (`ConfigStore.channelRef`, `ConfigStore.findChannel`), under its own key. */
+interface ChannelIds {
+  ref(index: number, channels: readonly Pick<ChannelConfig, "kind" | "chat" | "block">[]): string;
+  find(household: Household, house: string, address: string): { index: number; channel: ChannelConfig };
 }
 
 /**
- * The house's channel `address` names, and where: by its id (`channelRef`), any one of them; by its chat (what forms
- * and the CLI have always given), only one this build reads (never one of a kind it does not know, or whose fields it
- * refused: its chat is only what the file holds there), and only when exactly one has that chat.
+ * Channel ids keyed by `key` (a store's own, random: none outlives it): a channel's id is its place in its house's list
+ * and an HMAC of that place and the whole list, each channel's block as written included (`ChannelConfig.block`).
+ * So an id names one channel of the list as it is now: once any channel of the house is added, removed, moved or
+ * changed, every id given before is stale and refused, and two channels alike in all this build reads (a chatless pair
+ * of one unknown kind) never pass for each other. Keyed, it tells nothing of what a channel holds, a chat this build
+ * does not read included; no chat of a kind it reads looks like one.
  */
-export function findChannel(household: Household, house: string, address: string): { index: number; channel: ChannelConfig } {
-  const { channels } = knownHouse(household, house);
-  const given = address.trim();
-  if (/^\d+\.[0-9a-f]{16}$/.test(given)) {
-    const index = Number(given.split(".")[0]);
-    const channel = channels[index];
-    if (channel && channelRef(index, channel) === given) return { index, channel };
-    throw new NotFoundError(`workspace '${house}' has no such channel now (it was changed or removed meanwhile): look again and retry`);
-  }
-  const readable = channels.flatMap((channel, index) => (channel.unavailable ? [] : [{ index, channel }]));
-  const found = readable.filter(({ channel }) => channel.chat === given);
-  if (found.length > 1) throw new HouseholdError(`workspace '${house}' has ${found.length} channels of chat '${given}': name the one you mean by its id`);
-  if (!found[0]) throw new NotFoundError(`workspace '${house}' has no channel of chat '${address}' (its chats: ${readable.map(({ channel }) => channel.chat).join(", ") || "none"})`);
-  return found[0];
+function channelIds(key: Uint8Array): ChannelIds {
+  const ref = (index: number, channels: readonly Pick<ChannelConfig, "kind" | "chat" | "block">[]) => {
+    const list = JSON.stringify([index, channels.map(({ kind, chat, block }) => [kind, chat, block ?? ""])]);
+    return `${index}.${createHmac("sha256", key).update(list).digest("hex").slice(0, 16)}`;
+  };
+  /**
+   * The house's channel `address` names, and where: by its id, any one of them (a stale id is refused); by its chat
+   * (what forms and the CLI have always given), only one this build reads (never one of a kind it does not know, or
+   * whose fields it refused: its chat is only what the file holds there), and only when exactly one has that chat.
+   */
+  const find = (household: Household, house: string, address: string) => {
+    const { channels } = knownHouse(household, house);
+    const given = address.trim();
+    if (/^\d+\.[0-9a-f]{16}$/.test(given)) {
+      const index = Number(given.split(".")[0]);
+      const channel = channels[index];
+      if (channel && ref(index, channels) === given) return { index, channel };
+      throw new NotFoundError(`workspace '${house}' has no such channel now (it was changed or removed meanwhile): look again and retry`);
+    }
+    const readable = channels.flatMap((channel, index) => (channel.unavailable ? [] : [{ index, channel }]));
+    const found = readable.filter(({ channel }) => channel.chat === given);
+    if (found.length > 1) throw new HouseholdError(`workspace '${house}' has ${found.length} channels of chat '${given}': name the one you mean by its id`);
+    if (!found[0]) throw new NotFoundError(`workspace '${house}' has no channel of chat '${address}' (its chats: ${readable.map(({ channel }) => channel.chat).join(", ") || "none"})`);
+    return found[0];
+  };
+  return { ref, find };
 }
 
-/** Where in the house's list the channel `address` names is (`findChannel`). */
-function channelIndex(household: Household, house: string, address: string): number {
-  return findChannel(household, house, address).index;
+/**
+ * Where the channel another edit names (`AlsoChannel`) is: at the place its caller read it, still of that chat and one
+ * this build reads (under the lock); else refused, never another one taken for it.
+ */
+function alsoIndex(household: Household, house: string, other: AlsoChannel): number {
+  const channel = knownHouse(household, house).channels[other.index];
+  if (!channel || channel.unavailable || channel.chat !== other.chat) throw new NotFoundError(`workspace '${house}' has changed its channels meanwhile: look again and retry`);
+  return other.index;
 }
 
 /**
