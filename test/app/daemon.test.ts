@@ -634,7 +634,7 @@ test("pets come up; the house gets the hosts its pets' keys go to; each pet's ke
 });
 
 /** A harness like Claude Code's under another name, its session in a file of its own (one a reset would clear). */
-const tester = (withoutToken: "empty" | "refuse" = "empty"): AgentAdapter => ({ ...claudeCodeTmux, name: "tester", sessionFile: ".tester-session", subscription: { ...claudeCodeTmux.subscription!, withoutToken } });
+const tester = (withoutToken: "empty" | "refuse" = "empty", own: Partial<AgentAdapter> = {}): AgentAdapter => ({ ...claudeCodeTmux, name: "tester", sessionFile: ".tester-session", subscription: { ...claudeCodeTmux.subscription!, withoutToken }, ...own });
 
 /** What the daemon's status says each bot that cannot run as configured needs, and which run on their last working settings. */
 const placement = async (paths: ReturnType<typeof resolvePaths>) => {
@@ -1687,6 +1687,49 @@ test("a grant update that finds a bot's sign-in gone holds it and drops its toke
     await waitFor(() => runtime.execs.includes("household.work.chair: tmux load-buffer -b household - < later"));
   } finally { letReloadGo(); callers.mockRestore(); await daemon.stop(); }
 }, 15_000);
+
+test("a bot found unable to run loses its access before anything waits on what was being typed to it, its publication done or failed", async () => {
+ for (const publication of ["done", "failed"] as const) {
+  const { paths, config, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  // Its harness takes what is typed to it only when `typed` lets it: a submission under way all along.
+  const { promise: typed, resolve: letTypingEnd } = Promise.withResolvers<void>();
+  let typing = false;
+  const agents = new Map(knownAgents()).set("tester", tester("refuse", { send: async () => { typing = true; await typed; return { status: "sent" }; } }));
+  let signedIn = true;
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
+  await config.createHouse("work");
+  await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await connect(config, "work");
+  const callers = spyOn(GoogleConnectors.prototype, "setHouses");
+  const daemon = await startDaemon({ ...deps, agents, keepers, networkResolve: async () => ["140.82.112.6"] });
+  try {
+    const asChair = relayed(paths, "chair");
+    const tools = async () => ((await (await fetch(`${policyOf(paths).agentApi}/mcp`, { method: "POST", headers: { ...asChair, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })).json()) as { result: { tools: unknown[] } }).result.tools.length;
+    expect(await tools()).toBeGreaterThan(0);
+    await callControl(paths.socket, "/send", { house: "work", pet: "chair", text: "a long one" });
+    await waitFor(() => typing);
+    // A grant update finds its sign-in gone, while what was typed to it has not settled.
+    signedIn = false;
+    const plane = planes.get(paths.stateDir)!;
+    if (publication === "failed") spyOn(plane, "reconcile").mockImplementation(async () => { throw new Error("the certificates could not be made"); });
+    const channel = channels.get("work")!;
+    const before = channel.calls.length;
+    const pending = callMcp(paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain: "api.github.com", reason: "GitHub API for the requested issue lookup" } } });
+    await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach api.github.com</b>")));
+    await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
+    await waitFor(() => !policyOf(paths).tokens.some(({ pet }) => pet === "chair"));
+    // Still typing: its token, key, caller profile and connector callers are gone all the same.
+    expect(policyOf(paths).keys!.map(({ pet }) => pet)).toEqual(["sibling"]);
+    expect(await tools()).toBe(0);
+    await waitFor(() => callers.mock.calls.at(-1)![0].find((house) => house.name === "work")!.pets.every(({ name }) => name !== "chair"));
+    letTypingEnd();
+    await pending;
+  } finally { letTypingEnd(); callers.mockRestore(); await daemon.stop(); }
+ }
+}, 30_000);
 
 test("a stop queued for a bot found unable to run never stops it once a reload ahead of it placed it again", async () => {
   const { paths, config, runtime, deps, channels, lines } = setup();

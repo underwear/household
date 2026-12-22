@@ -1022,7 +1022,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * agent paused by it that ran on that publication goes on as before; one found unready (`unready`: its token is gone)
    * stays held, and so does one that never ran: each said in status, never paused with no reason shown.
    */
-  const rollBack = async (pausing: Pausing, held: readonly UnplacedPet[], unready: readonly UnplacedPet[], was: (each: { house: string; pet: string }) => boolean) => {
+  const rollBack = (pausing: Pausing, held: readonly UnplacedPet[], unready: readonly UnplacedPet[], was: (each: { house: string; pet: string }) => boolean) => {
     if (pausing.settled) return;
     pausing.settled = true;
     const gone = new Set(unready.map(({ house, pet }) => `${house}/${pet}`));
@@ -1034,7 +1034,6 @@ export async function startDaemon(deps: DaemonDeps) {
     // Held for good meanwhile: no longer listed as placed (it gets nothing more delivered, and the next reload stops it).
     if (gone.size) placed = placed.filter((pet) => !gone.has(`${pet.house}/${pet.pet}`));
     for (const [name, each] of pausing.paused) if (was(each) && !gone.has(name)) delivery.release(each.house, each.pet);
-    await Promise.all(pausing.holds);
   };
   /**
    * The one transition of what is placed and published, for every caller (a reload, a credential or grant update, a
@@ -1084,19 +1083,24 @@ export async function startDaemon(deps: DaemonDeps) {
       allowances.follow(wanted, household.keys, household.timezone);
     } catch (error) {
       staged?.cancel();
-      await rollBack(pausing, held, unready, was);
-      // The old publication is still in force, but none of it for what was found unready: its access goes all the same.
+      rollBack(pausing, held, unready, was);
+      // The old publication is still in force, but none of it for what was found unready: its access goes all the same,
+      // at once; what was being typed to it settles only after that.
       dropAccess(unready.filter(was), false);
+      await Promise.all(pausing.holds);
       throw error;
     }
     pausing.settled = true;
-    await Promise.all(pausing.holds);
     const removed = (list: readonly UnplacedPet[]) => list.filter((each) => !wanted.some((pet) => pet.house === each.house && pet.pet === each.pet));
     unavailable = options.grow ? [...held, ...unready] : [...removed(unavailable), ...unready.filter((each) => !unavailable.some((known) => known.house === each.house && known.pet === each.pet))];
     placed = wanted;
-    // Shrunk outside a reload: its connectors' callers follow at once, and the reload that follows stops its VMs (it
-    // never starts anything here).
-    if (!options.grow) dropAccess(unready.filter(was), true);
+    // Who may act through a connection follows at once, with the gateway, before anything waits on delivery: a
+    // reload's agents as it places them; a shrink's dropped ones out (`dropAccess`), and the reload that follows stops
+    // their VMs (it never starts anything here).
+    if (options.grow) followCallers(household.houses);
+    else dropAccess(unready.filter(was), true);
+    // What was being typed to the agents held settles now, once their access is gone.
+    await Promise.all(pausing.holds);
     return wanted;
   };
   /**
@@ -1975,14 +1979,14 @@ export async function startDaemon(deps: DaemonDeps) {
         volumeRequests.setPets(keep);
         await previews.reconcile(houses);
       } catch (error) {
-        await rollBack(pausing, effective.unavailable, [], (each) => wasPlaced.has(`${each.house}/${each.pet}`));
+        rollBack(pausing, effective.unavailable, [], (each) => wasPlaced.has(`${each.house}/${each.pet}`));
+        await Promise.all(pausing.holds);
         throw error;
       }
       const wanted = await applyPlacement(household, configuredWanted, effective.unavailable, { grow: true, pausing });
       onLast = effective.onLast; // only once what it says is in force
-      // What may act now is what is placed: an unavailable bot (and its helpers) keeps its saved bindings, but no caller
-      // of a connection is it, and work under way for it stops (`callersLost`).
-      followCallers(houses);
+      // What may act through a connection now (an unavailable bot keeps its saved bindings, but is no caller, and work
+      // under way for it stops) was followed as the placement was published (`applyPlacement`).
       timezone = householdTimezone(household.timezone);
       crons?.setTimezone(timezone);
       appliedHousehold = household;
