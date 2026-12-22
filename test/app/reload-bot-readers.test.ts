@@ -31,7 +31,7 @@ const yaml = ({ group, inbox }: { group: boolean; inbox?: string }) =>
   (inbox ? `    inboxes:\n      - {name: updates, title: Updates, enabled: true, intervalSeconds: 60, channel: "1", pets: [], source: {kind: telegram-bot, token: "${inbox}"}}\n` : "");
 
 /** A daemon over the fake Bot API, its inbox reading its bot there too: two readers of one bot at once are the fake's 409s. */
-async function daemon(first: string) {
+async function daemon(first: string, { slowMs = 0 }: { slowMs?: number } = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, first);
   const api = fakeTelegram(DM, X, Y);
@@ -42,11 +42,15 @@ async function daemon(first: string) {
   const events = new EventLog(paths.eventLog, () => {});
   /** Each inbox read of a bot, by its id, as it began. */
   const inboxReads: string[] = [];
+  /** Where in the Bot API's calls each inbox read ended (a slow one well after it was told to stop). */
+  const inboxEnds: number[] = [];
   const inboxPoller: Poller = async (source, _cursor, _initial, signal) => {
     if (source.kind !== "telegram-bot") return { items: [] };
     inboxReads.push(source.token.split(":")[0]!);
-    const answer = await fetch(`${api.url}/bot${source.token}/getUpdates`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ timeout: 1, allowed_updates: [] }), signal });
+    const answer = await fetch(`${api.url}/bot${source.token}/getUpdates`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ timeout: 1, allowed_updates: [] }), ...(slowMs ? {} : { signal }) }); // a slow one does not hear it
     await answer.text();
+    if (slowMs) await Bun.sleep(slowMs); // slow to cancel: it goes on past its signal
+    inboxEnds.push(api.calls.length);
     return { items: [] };
   };
   const running = await startDaemon({
@@ -73,7 +77,9 @@ async function daemon(first: string) {
   };
   /** Getting the bot's updates, by bot id: the channels' polls and the inbox's reads. */
   const reads = (bot: string) => api.calls.filter((each) => each.method === "getUpdates" && each.bot === bot).length;
-  return { api, inboxReads, listToken, reload, reads };
+  /** Where in the calls the channels' reads of `bot` are (they ask for presses; an inbox does not). */
+  const channelReads = (bot: string) => api.calls.flatMap((each, at) => (each.method === "getUpdates" && each.bot === bot && each.params.allowed_updates?.includes("callback_query") ? [at] : []));
+  return { api, inboxReads, inboxEnds, listToken, reload, reads, channelReads };
 }
 
 test("a channel removed and its bot given to an existing inbox: the inbox reads it only once the channel stopped; a reload failing on the way leaves it owned", async () => {
@@ -109,5 +115,18 @@ test("an inbox removed while a list of its bot's groups waits: the bot is free o
   expect(await listToken(Y)).toBe("listed");
   await waitFor(() => api.calls.some((each) => each.method === "getUpdates" && each.bot === "333" && each.params.allowed_updates?.includes("my_chat_member")));
   await Bun.sleep(300);
+  expect(api.conflicts).toEqual([]);
+}, 15_000);
+
+test("an inbox's bot given to a channel: the channel reads it only once the inbox's poll, slow to cancel, has ended", async () => {
+  const { api, inboxReads, inboxEnds, reload, channelReads } = await daemon(yaml({ group: false, inbox: X }), { slowMs: 1500 });
+  await waitFor(() => inboxReads.includes("222"), 5000);
+  const ended = inboxEnds.length;
+  // The inbox goes and work's group on its bot comes, while the inbox's poll is under way and ignores being stopped.
+  const swap = yaml({ group: true }).replace("    channels:", "    channels:");
+  expect(await reload(swap)).toBe("applied");
+  await waitFor(() => channelReads("222").length > 0, 5000);
+  expect(inboxEnds.length).toBe(ended + 1); // the poll under way ended...
+  expect(channelReads("222")[0]!).toBeGreaterThanOrEqual(inboxEnds[ended]!); // ...before the channel's first read
   expect(api.conflicts).toEqual([]);
 }, 15_000);

@@ -1752,9 +1752,10 @@ export async function startDaemon(deps: DaemonDeps) {
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
       placed = wanted;
       for (const pet of wanted) placedOnce.add(`${pet.house}/${pet.pet}`);
+      // The inbox polls stopped above (gone, paused, or reading another bot now) end before any channel opens: a
+      // channel may take over an inbox's bot, and two readers take each other's updates.
+      await houseInboxes.drained();
       // Back to back: a channel's first message must find its pet's mailbox, and the mailboxes' notices the channel.
-      // What reads a bot for a while (a list of its groups, the setup's wait) stops before a channel or an inbox of it,
-      // in any workspace, reads it: two readers take each other's updates.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       delivery.setPets(wanted);
@@ -1788,8 +1789,8 @@ export async function startDaemon(deps: DaemonDeps) {
       }
       // Relaunched (or no longer to be): delivery goes on, into the new session once it is ready.
       awaitRelaunches(deferred);
-      // The old readers have stopped (the channels that went, above; the inbox polls stopped early, here): each bot is its
-      // new owner's alone now, and a new inbox, a list of a bot's groups or the setup's wait may read what is free.
+      // The old readers have stopped (the channels that went and the inbox polls stopped early, both above, and any
+      // poll stopped since): each bot is its new owner's alone now, and a new inbox, a list or the setup's wait may read what is free.
       await houseInboxes.drained();
       await reservations.own(owners);
       houseInboxes.setHouses(houses);
