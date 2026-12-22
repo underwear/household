@@ -1814,14 +1814,62 @@ test("a recovery whose publication fails keeps what was queued for the paused wo
     // Still paused: the event its config would withdraw is kept.
     expect(await pausedOf(paths)).toEqual(["work"]);
     expect(queued()).toEqual(["received"]);
-    // Published: it runs, and its config applies (the event, for an inbox paused now, is withdrawn).
+    // Published: it runs, and its config applies (the event, for an inbox paused now, is withdrawn before anything
+    // reaches its bot: never delivered).
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(await pausedOf(paths)).toEqual([]);
     expect(queued()).toEqual([]);
+    await Bun.sleep(200);
+    expect(runtime.execs.some((exec) => exec.includes("External inbox event."))).toBe(false);
   } finally {
     await daemon.stop();
   }
 }, 15_000);
+
+test("a recovery that fails after its publication (its channels not opened) keeps its bots' queued inbox events unjudged: re-enabled and completed, the event is delivered", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  await budgetByHand(paths, 1);
+  const EVENT = "house-inbox:feed:e1:sibling";
+  deps.records.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"queued before\"}", origin: "inbox", ref: EVENT as never });
+  const queued = () => deps.messages.unfinished("work", "sibling").filter(({ ref }) => ref === EVENT).map(({ status }) => status);
+  let openFails = false;
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => ({ items: [] }), openChannels: (houses: House[]) => {
+    if (openFails) { openFails = false; throw new Error("a channel could not be opened"); }
+    return deps.openChannels(houses);
+  } });
+  const inboxEnabled = async (enabled: boolean) => {
+    const YAML = await import("yaml");
+    const yaml = YAML.parse(await Bun.file(paths.configFile).text());
+    yaml.houses.work.inboxes[0].enabled = enabled;
+    await Bun.write(paths.configFile, YAML.stringify(yaml));
+  };
+  try {
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    expect(queued()).toEqual(["received"]);
+    // By hand: its budget fixed and its inbox paused in one edit; published, but its channels fail to open.
+    await budgetByHand(paths, 4);
+    await inboxEnabled(false);
+    openFails = true;
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
+    const inboxes = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "GET", path: "/api/houses/work/inboxes" }))!.body as InboxView[];
+    expect(inboxes.map(({ status }) => status.paused)).toEqual([expect.any(String)]);
+    // Not completed: the event its config would withdraw is kept, unjudged.
+    expect(queued()).toEqual(["received"]);
+    // Its inbox on again, and a reload that completes: the event reaches its bot.
+    await inboxEnabled(true);
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(await pausedOf(paths)).toEqual([]);
+    await waitFor(() => runtime.execs.some((exec) => exec.startsWith("household.work.sibling: tmux load-buffer") && exec.includes("External inbox event.")), 5_000);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
 
 test("a save into a paused workspace that adds no problem is taken, and its answer says the workspace stays paused, and why: the API and the CLI", async () => {
   const { paths, config, runtime, deps } = setup();
