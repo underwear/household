@@ -3,7 +3,7 @@ import { houseInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
 import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
 import { houseFeatureSettingsSchema, type HouseFeatures, type PreviewSettings } from "../core/house-features";
-import { DEFAULT_WORKSPACE_RESOURCES, budgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
+import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
 import { createHash, randomBytes } from "node:crypto";
@@ -116,6 +116,9 @@ export interface ChannelFields {
   /** Its kind's own fields (Telegram's `bot`, `chat`): strings, checked by the config's rules. */
   [own: string]: string | string[] | boolean | null | undefined;
 }
+
+/** What of a workspace the budget rule reads: its budget, and its bots' sizes and whether each is on. */
+const budgetInputs = (house: House) => [house.resources ?? null, house.pets.map(({ name, enabled, cpus, memoryMiB }) => [name, enabled !== false, cpus ?? null, memoryMiB ?? null])];
 
 /**
  * household.yaml is the source of truth; the CLI and the daemon's web UI are its editors.
@@ -860,11 +863,13 @@ export class ConfigStore {
   /** Why `after` takes a workspace further over its CPU/RAM budget than `before` was, with the helpers running now. */
   private overBudget(before: Household, after: Household): string | undefined {
     for (const house of after.houses) {
-      const allocations = this.resourceAllocations?.(house.name) ?? [];
-      // The daemon's rule (`budgetExcess`), weighed against the config as it was: an excess there already is let pass
-      // unless it grows or a bot that was off is turned on; a new workspace is weighed from nothing.
-      const [excess] = budgetExcess(house, allocations, before.houses.find(h => h.name === house.name) ?? { ...house, pets: [] });
-      if (excess) return `Workspace '${house.name}' has allocated ${excess.taken} ${excess.resource}; close sideworkers or scouts, or increase the budget, before changing reservations.`;
+      // The daemon's rule (`budgetExcess`, from the config alone): what it would pause, this refuses. Only for a workspace
+      // whose budget or bots' sizes this edit changes: another one past it already (typed in by hand) holds up no edit
+      // elsewhere, and can be fixed here.
+      const previous = before.houses.find(h => h.name === house.name);
+      if (previous && JSON.stringify(budgetInputs(previous)) === JSON.stringify(budgetInputs(house))) continue;
+      const [problem] = budgetProblems(house);
+      if (problem) return `Workspace '${house.name}': ${problem}.`;
     }
     return undefined;
   }
@@ -900,13 +905,6 @@ export class ConfigStore {
       const text = doc.toString();
       options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
       await writeWhole(this.path, text);
-      // A helper admitted against the old file while this one was written: the check above could not see it. Put the
-      // old file back rather than leave the workspace over its budget.
-      const late = this.overBudget(household, written);
-      if (late) {
-        if (previousText !== undefined) await writeWhole(this.path, previousText);
-        throw new HouseholdError(late);
-      }
       // Written for good (no rollback after this): the caller may record that it was.
       options.afterWrite?.();
       for (const listener of this.written) { try { listener(written); } catch { /* derived state; the next write or reload redoes it */ } }

@@ -120,6 +120,11 @@ export interface SideworkerDeps {
    * is admitted in it meanwhile. Undefined when it runs.
    */
   paused?(house: House): string | undefined;
+  /**
+   * Whether the workspace (its config `house`, as given) is paused or would be: its config drives no cleanup then, so
+   * a worker whose bot it no longer lists is kept (not placed) until the config is fixed. Asks nothing of the runtime.
+   */
+  frozen?(house: House): boolean;
   reload(): Promise<unknown>;
   /**
    * The worker's VM and Docker disk are to go (a deletion intent, app/deletions.ts): said before the reload that
@@ -278,8 +283,13 @@ export class Sideworkers {
    * A removed parent removes its workers; a paused parent pauses them, preserving their conversations. A bot configured
    * by hand under a worker's name is held back by the daemon until the worker's record is gone (`released`).
    */
-  expanded(configured: Household): Household {
-    const valid = this.records.filter(worker => configured.houses.some(house => house.name === worker.house && house.pets.some(pet => pet.name === worker.parent)));
+  /**
+   * `frozen`: the workspaces paused, as the caller decided it (a reload, by its own verdict); none given, as `frozen`
+   * (the dependency) says of each.
+   */
+  expanded(configured: Household, frozen: ReadonlySet<string> = new Set(configured.houses.filter(house => this.deps.frozen?.(house)).map(house => house.name))): Household {
+    // A paused workspace's workers all stay, whatever its config lists; those whose bot it lacks are not placed.
+    const valid = this.records.filter(worker => frozen.has(worker.house) || configured.houses.some(house => house.name === worker.house && house.pets.some(pet => pet.name === worker.parent)));
     if (valid.length !== this.records.length) {
       // Their deletions asked first (a crash after leaves them asked, the records still there: retired then), then the
       // records go, written before they leave memory.
@@ -289,7 +299,7 @@ export class Sideworkers {
       this.persist(valid);
     }
     return { ...configured, houses: configured.houses.map(house => {
-      const workers = this.list(house.name).filter(worker => !worker.closing);
+      const workers = this.list(house.name).filter(worker => !worker.closing && house.pets.some(pet => pet.name === worker.parent));
       const pets: Pet[] = workers.map(worker => {
         const parent = house.pets.find(pet => pet.name === worker.parent)!;
         return { ...parent, ...(worker.launch ? { ...worker.launch, reasoningEffort: worker.launch.reasoningEffort, mode: worker.launch.mode, settings: worker.launch.settings } : {}),

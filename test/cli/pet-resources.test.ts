@@ -40,7 +40,6 @@ test("online pet edits use daemon reservations and never fall back to direct YAM
   const paths = resolvePaths(dirs);
   writeFileSync(paths.configFile, "houses:\n  work:\n    resources: {cpus: 8, memoryMiB: 8192}\n    network: {allow: []}\n    pets:\n      parent: {cpus: 2, memoryMiB: 1024}\n");
   const config = new ConfigStore(paths.configFile);
-  config.resourceAllocations = () => [{ name: "sw-one", kind: "sideworker", cpus: 6, memoryMiB: 1024 }];
   const seen: string[] = [];
   const server = await serveControl(paths.socket, { "/api": async (input: any) => {
     seen.push(input.method);
@@ -51,12 +50,12 @@ test("online pet edits use daemon reservations and never fall back to direct YAM
     } catch (error) { return { status: 400, body: { error: (error as Error).message } }; }
   } });
   try {
-    for (const args of [["set", "work", "parent", "--cpus", "4"], ["add", "work", "another"]]) {
+    for (const args of [["set", "work", "parent", "--cpus", "10"], ["add", "work", "another", "--cpus", "7"]]) {
       const before = readFileSync(paths.configFile, "utf8");
       const proc = Bun.spawn([process.execPath, cli, "pet", ...args], { env: { ...process.env, ...dirs }, stdout: "pipe", stderr: "pipe" });
       const output = await new Response(proc.stderr).text();
       expect(await proc.exited).toBe(1);
-      expect(output).toContain("allocated 10 cpus");
+      expect(output).toContain("its enabled bots take");
       expect(readFileSync(paths.configFile, "utf8")).toBe(before);
     }
     expect(seen).toEqual(["PATCH", "POST"]);

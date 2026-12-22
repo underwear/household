@@ -269,8 +269,9 @@ export class NetworkRequests {
    * A disabled pet keeps both: its stopped VM reaches nothing, and a grant runs out on its own. Applying the
    * policy is the caller's (a reload applies it next).
    */
-  setPets(pets: { house: string; pet: string }[]): void {
-    this.drop((house, pet) => !pets.some((item) => item.house === house && item.pet === pet));
+  /** `frozen`: the workspaces whose config drives no cleanup now (paused): nothing of theirs is dropped. */
+  setPets(pets: { house: string; pet: string }[], frozen: ReadonlySet<string> = new Set()): void {
+    this.drop((house, pet) => !frozen.has(house) && !pets.some((item) => item.house === house && item.pet === pet));
   }
 
   /**

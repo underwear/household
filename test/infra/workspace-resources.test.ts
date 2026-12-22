@@ -1,38 +1,29 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse, stringify } from "yaml";
 import { ConfigStore } from "../../src/infra/config-store";
 import { parseHousehold } from "../../src/infra/config-schema";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { tempDir } from "../helpers";
+import { budgetProblems } from "../../src/core/resources";
 
 const config = { houses: { work: { resources: { cpus: 8, memoryMiB: 8192 }, network: { allow: [] }, pets: { sibling: { cpus: 2, memoryMiB: 2048, enabled: false } } } } };
-test("a budget its bots go past (typed in by hand) still loads: the daemon keeps that workspace alone; an edit that goes past it is refused", async () => {
+test("a budget its bots go past (typed in by hand) still loads: the daemon pauses that workspace alone; an edit that goes past it is refused", async () => {
   expect(parseHousehold(config, "test").houses[0]!.resources).toEqual({ cpus: 8, memoryMiB: 8192 });
   const over = structuredClone(config); over.houses.work.resources.cpus = 1;
   expect(parseHousehold(over, "test").houses[0]!.resources).toEqual({ cpus: 1, memoryMiB: 8192 });
-  // Through Household, what goes past it is refused at save time, a disabled bot's reservation included.
-  const path = join(tempDir(), "household.yaml");
-  await Bun.write(path, stringify(config));
-  const store = new ConfigStore(path);
-  await expect(store.setWorkspaceResources("work", { cpus: 1, memoryMiB: 8192 })).rejects.toThrow("allocated 2 cpus");
-  // Past it already by hand: an edit that adds nothing to the excess is written (the owner can fix the rest here) ...
-  await Bun.write(path, stringify(over));
-  await store.updatePet("work", "sibling", { title: "Sibling" });
-  // ... one that adds to it, or turns on a bot that was off, is not.
-  await expect(store.updatePet("work", "sibling", { cpus: 3 })).rejects.toThrow("allocated 3 cpus");
-  await expect(store.updatePet("work", "sibling", { enabled: true })).rejects.toThrow("allocated 2 cpus");
-});
-test("budget edits cannot consume active helper reservations and preserve YAML comments", async () => {
   const path = join(tempDir(), "household.yaml");
   await Bun.write(path, "# Keep this comment\n" + stringify(config));
   const store = new ConfigStore(path);
-  store.resourceAllocations = () => [{ name: "sw-one", kind: "sideworker", cpus: 4, memoryMiB: 2048 }];
-  await expect(store.setWorkspaceResources("work", { cpus: 5, memoryMiB: 8192 })).rejects.toThrow("allocated 6 cpus");
-  expect((await store.load()).houses[0]!.resources!.cpus).toBe(8);
-  await store.setWorkspaceResources("work", { cpus: 6, memoryMiB: 4096 });
-  expect(await Bun.file(path).text()).toContain("# Keep this comment");
+  // A disabled bot takes nothing: a budget below its size is written; turning it on then is refused.
+  await store.setWorkspaceResources("work", { cpus: 1, memoryMiB: 8192 });
+  await expect(store.updatePet("work", "sibling", { enabled: true })).rejects.toThrow("Workspace 'work': its enabled bots take 2 vCPU, more than its budget of 1 vCPU");
+  // Past it already by hand: an edit that changes no size is written (the rest can be fixed here) ...
+  await Bun.write(path, stringify({ houses: { work: { ...over.houses.work, pets: { sibling: { cpus: 2, memoryMiB: 2048 } } } } }));
+  await store.updatePet("work", "sibling", { title: "Sibling" });
+  // ... one that changes a size and is still past it is not; one that fits is.
+  await expect(store.updatePet("work", "sibling", { cpus: 3 })).rejects.toThrow("its enabled bots take 3 vCPU");
+  await store.updatePet("work", "sibling", { cpus: 1 });
 });
 test("migration drops counts, preserves zero-count off switches, persists a budget; sideworkers' default size goes too", async () => {
   const path = join(tempDir(), "household.yaml");
@@ -63,13 +54,27 @@ test("migration leaves room for one helper beside pets that fill the default bud
   expect(raw.small.resources).toEqual({ cpus: 8, memoryMiB: 8192 }); // the default already leaves room
 });
 
-test("a helper admitted while an edit is written is not overcommitted: the old file comes back", async () => {
-  const path = join(tempDir(), "household.yaml");
-  await Bun.write(path, stringify(config));
-  const store = new ConfigStore(path);
-  // Before the write no helper runs; once the new file is on disk, one has taken 5 vCPU (admitted against the old one).
-  store.resourceAllocations = () => (readFileSync(path, "utf8").includes("cpus: 4") ? [{ name: "sw-late", kind: "sideworker", cpus: 5, memoryMiB: 1024 }] : []);
-  const before = await Bun.file(path).text();
-  await expect(store.updatePet("work", "sibling", { cpus: 4 })).rejects.toThrow("close sideworkers or scouts");
-  expect(await Bun.file(path).text()).toBe(before);
+test("saving and the reload weigh a budget by one rule: an edit is refused exactly when the daemon would pause its workspace for it", async () => {
+  const cases: { resources?: { cpus: number; memoryMiB: number }; pets: Record<string, { cpus?: number; memoryMiB?: number; enabled?: boolean }> }[] = [
+    { resources: { cpus: 4, memoryMiB: 4096 }, pets: { a: { cpus: 2 }, b: { cpus: 2 } } },
+    { resources: { cpus: 4, memoryMiB: 4096 }, pets: { a: { cpus: 2 }, b: { cpus: 3 } } },
+    { resources: { cpus: 4, memoryMiB: 4096 }, pets: { a: { cpus: 2 }, b: { cpus: 6, enabled: false } } },
+    { resources: { cpus: 4, memoryMiB: 2048 }, pets: { a: { memoryMiB: 1024 }, b: { memoryMiB: 1536 } } },
+    { pets: { a: { cpus: 12 }, b: { cpus: 12 } } },
+    { resources: { cpus: 8, memoryMiB: 8192 }, pets: { a: { cpus: 6 } } },
+  ];
+  for (const each of cases) {
+    const path = join(tempDir(), "household.yaml");
+    await Bun.write(path, stringify({ houses: { work: { network: { allow: [] }, pets: {} } } }));
+    const store = new ConfigStore(path);
+    const wanted = parseHousehold({ houses: { work: { network: { allow: [] }, ...(each.resources ? { resources: each.resources } : {}), pets: each.pets } } }, "test").houses[0]!;
+    const paused = budgetProblems(wanted).length > 0;
+    // The same config reached by saving: its budget, then its bots one by one (any order would do: only the end counts).
+    const save = async () => {
+      if (each.resources) await store.setWorkspaceResources("work", each.resources);
+      for (const [name, pet] of Object.entries(each.pets)) await store.addPet("work", name, pet);
+    };
+    if (paused) await expect(save()).rejects.toThrow("its enabled bots take");
+    else await save();
+  }
 });

@@ -400,45 +400,44 @@ export async function startDaemon(deps: DaemonDeps) {
     return own ? lastGood.get(own.id) : undefined;
   };
   /**
-   * Why the workspace's config `house` (as written) cannot apply, in the owner's words: an owner its platform cannot
-   * have, its bots, sideworkers and scouts past its budget. Undefined when it can. Helpers being removed do not count:
-   * closing them is how an owner gets back under the budget, and each close reloads.
+   * Why the workspace's config `house` (as written) cannot apply, from that config alone: an owner its platform cannot
+   * have, its enabled bots past its budget (`budgetProblems`, the rule saving refuses by too). Nothing of the runtime
+   * counts, so nothing a bot does (a sideworker it spawns) pauses its workspace. Undefined when it can apply.
    */
   const workspaceVerdict = (house: House): string | undefined => {
-    const allocations = (config.resourceAllocations?.(house.name) ?? []).filter(a => a.state !== "closing" && a.state !== "cleanup");
-    const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house, allocations)];
+    const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house)];
     return problems.length ? problems.join("; ") : undefined;
   };
   /**
-   * Why the workspace is paused now: as the last reload held it, or (given its config as just read) as that config
-   * would hold it. What admits a scout or a sideworker, and every update between reloads, asks this.
+   * Why the workspace is paused, or would be by its config `house` as just read; changes nothing (what prunes asks it,
+   * a reload's own work included).
+   */
+  const pausedNow = (house: string | House): string | undefined =>
+    typeof house === "string" ? heldHouses.get(house) : heldHouses.get(house.name) ?? workspaceVerdict(house);
+  /**
+   * `pausedNow`, for a reader outside the reload (an approval, a grant or secret update, an admission, the scout timer):
+   * one that finds a config that would pause the workspace refuses its own action (fails closed) and queues a reload,
+   * which alone pauses it. Only the reload changes what is paused: on its queue, nothing races it.
    */
   const pausedReason = (house: string | House): string | undefined => {
-    if (typeof house === "string") return heldHouses.get(house);
-    const held = heldHouses.get(house.name);
-    if (held !== undefined) return held;
-    const reason = workspaceVerdict(house);
-    // Decided here, by whoever reads the config: paused from this moment, as a reload would pause it.
-    if (reason !== undefined) pauseWorkspaces(new Map([[house.name, reason]]));
+    const reason = pausedNow(house);
+    if (reason !== undefined && typeof house !== "string" && !heldHouses.has(house.name)) retryReload();
     return reason;
   };
   /**
-   * Pauses the workspaces `reasons` (by name, with why) the moment that is decided, wherever (a reload, a grant or
-   * secret update, an approval, an admission), as B9 drops an agent found unready: listed paused (status, the admin,
-   * every admission and update asks `heldHouses`), their placed agents paused (mailboxes held), listed unavailable
+   * Pauses the workspaces `reasons` (by name, with why), in the reload that decides it, the moment it does, as B9 drops
+   * an agent found unready: listed paused, their placed agents held (mailboxes paused), listed unavailable
    * (`needs: "workspace"`) and stripped of their access before anything is published: revoked, tokens, keys, caller
    * entries and connector callers gone, VMs stopped and kept (`dropAccess`). Never rolled back: only a reload that
-   * finds the workspace's config fixed lets it go. Outside a reload, one is queued so the rest follows (channels,
-   * inboxes).
+   * finds the workspace's config fixed lets it go.
    */
-  const pauseWorkspaces = (reasons: ReadonlyMap<string, string>, reload = true) => {
+  const pauseWorkspaces = (reasons: ReadonlyMap<string, string>) => {
     for (const [house, reason] of reasons) heldHouses.set(house, reason);
     const gone = placed.filter((pet) => reasons.has(pet.house)).map(({ house, pet }) => ({ house, pet }));
     for (const { house, pet } of gone) void delivery.hold(house, pet).catch(() => {});
     const off = (house: string) => unavailableState("workspace", reasons.get(house)!);
     unavailable = [...unavailable.map((each) => (reasons.has(each.house) ? { ...each, state: off(each.house) } : each)), ...gone.map(({ house, pet }): UnplacedPet => ({ house, pet, state: off(house) }))];
-    if (gone.length) dropAccess(gone, false, reload);
-    else if (reload) retryReload();
+    if (gone.length) dropAccess(gone, false, false);
   };
   /** The workspaces with only the agents that may act now: what is unplaced (`list`) taken out. */
   const withoutUnplaced = (houses: House[], list: readonly { house: string; pet: string }[]): House[] =>
@@ -619,7 +618,7 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   const sideworkers = new Sideworkers({
     otherAllocations: house => [...scouts.allocations(house), ...pets.resourceAllocations(house)],
-    store: records, agents, paused: (house) => pausedReason(house), place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
+    store: records, agents, paused: (house) => pausedReason(house), frozen: (house) => pausedNow(house) !== undefined, place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
     // In its parent's place: it is starting; then that it is up (with a button to its own thread), or why not; once closed, that it is finished.
     announce: (worker, text) => chat.announce(worker.house, worker.parent, text, undefined, worker.originPlace),
     threadLink: worker => chat.placeLink(worker.house, worker.name, worker.announcement?.place ?? worker.originPlace),
@@ -1097,11 +1096,13 @@ export async function startDaemon(deps: DaemonDeps) {
   let directoryOf: { pets: PlacedPet[]; utilities: { house: string; pet: string }[]; tokens: Awaited<ReturnType<typeof network.reconcile>>["tokens"] } = { pets: [], utilities: [], tokens: [] };
   /** Names whose old VM a deletion just removed: their next token is a new one (`WantedToken.fresh`), once published. */
   const freshTokens = new Set<string>();
-  const specsOf = (household: Household, wanted: PlacedPet[]) => [...household.houses.map((house) => {
+  /** `paused`: the workspaces paused as this publication is decided (a reload's own verdict; else as last reloaded). */
+  const specsOf = (household: Household, wanted: PlacedPet[], paused: ReadonlySet<string> | ReadonlyMap<string, string> = heldHouses) => [...household.houses.map((house) => {
     const spec = houseSubject(house, wanted);
-    // A paused workspace publishes no grant: its bots have no token, and none waits there for when it runs again.
-    return { ...spec, grants: heldHouses.has(house.name) ? [] : networkRequests.petGrants(house.name).filter(g=>!scouts.isScout({house:house.name,pet:g.pet})) };
-  }), ...agentSubjects(wanted, settingUp).map((spec) => ({ ...spec, grants: heldHouses.has(spec.subject.house) ? [] : networkRequests.petGrants(spec.subject.house).filter((g) => g.pet === spec.subject.pet) }))];
+    // A paused workspace publishes no grant: its bots have no token. One that runs again publishes its grants in force
+    // in the same reload that places its bots.
+    return { ...spec, grants: paused.has(house.name) ? [] : networkRequests.petGrants(house.name).filter(g=>!scouts.isScout({house:house.name,pet:g.pet})) };
+  }), ...agentSubjects(wanted, settingUp).map((spec) => ({ ...spec, grants: paused.has(spec.subject.house) ? [] : networkRequests.petGrants(spec.subject.house).filter((g) => g.pet === spec.subject.pet) }))];
   /**
    * Pauses the agents `held` at once (before the caller's next await): the start of a placement transition, which
    * `applyPlacement` completes, or rolls back if it fails. One already held is not this transition's to let go.
@@ -1143,7 +1144,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * the reload that stops its VMs. A publication that fails leaves the old one in force: an agent paused here that ran on
    * it goes on, and one found unready stays held, said so. Resolves to the agents placed.
    */
-  const applyPlacement = async (household: Household, candidates: PlacedPet[], held: readonly UnplacedPet[] = [], options: { grow?: boolean; pausing?: Pausing } = {}): Promise<PlacedPet[]> => {
+  const applyPlacement = async (household: Household, candidates: PlacedPet[], held: readonly UnplacedPet[] = [], options: { grow?: boolean; pausing?: Pausing; paused?: ReadonlySet<string> } = {}): Promise<PlacedPet[]> => {
     const before = placed;
     const was = (each: { house: string; pet: string }) => before.some((pet) => pet.house === each.house && pet.pet === each.pet);
     const offered = options.grow ? candidates : candidates.filter(was);
@@ -1175,7 +1176,7 @@ export async function startDaemon(deps: DaemonDeps) {
         ...staging.pets.map(each => ({ ...each, ...placement(each.house, each.pet), ...(freshTokens.has(`${each.house}/${each.pet}`) ? { fresh: true as const } : {}) })),
         ...own.map(({ subject }) => ({ house: subject.house, pet: subject.pet, credentials: [], placement: placementOf(PROFILES.utility) })),
       ] };
-      const result = await network.reconcile([...specsOf(household, wanted), ...own], credentials, access);
+      const result = await network.reconcile([...specsOf(household, wanted, options.paused), ...own], credentials, access);
       for (const pet of wanted) freshTokens.delete(`${pet.house}/${pet.pet}`);
       // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
       // is in it, and only the token published for it now, issued for the placement it has there, gets its profile.
@@ -1329,10 +1330,10 @@ export async function startDaemon(deps: DaemonDeps) {
       const latest = await config.load();
       lastRead = latest;
       // Only network settings change here: approvals and expiry never restart pets or their dialogs. A workspace paused,
-      // or one its config as read now would pause, allows nothing.
+      // or one its config as read now would pause, takes nothing new from it (the reload this queues pauses it).
       const household = { ...appliedHousehold, houses: appliedHousehold.houses.map((house) => {
         const now = latest.houses.find(({ name }) => name === house.name);
-        return { ...house, network: now && pausedReason(now) === undefined ? now.network : { ...house.network, allow: [] } };
+        return { ...house, network: now && pausedReason(now) === undefined ? now.network : house.network };
       }) };
       await applyPlacement(household, placed);
       appliedHousehold = household;
@@ -1344,10 +1345,11 @@ export async function startDaemon(deps: DaemonDeps) {
     const written = await config.load();
     lastRead = written;
     await credentials.now();
-    const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: written.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
-    // A workspace paused, or one its config as read now would pause, gives its agents no secret (it has none placed,
-    // or its reload is about to hold them).
-    const latest = { ...written, houses: written.houses.map(house => pausedReason(house) === undefined ? house : { ...house, secrets: [] }) };
+    // A workspace paused, or one its config as read now would pause, takes no new secret (the reload this queues pauses
+    // it): its secrets stay as applied.
+    const applied = (name: string) => appliedHousehold?.houses.find(each => each.name === name)?.secrets ?? [];
+    const latest = { ...written, houses: written.houses.map(house => pausedReason(house) === undefined ? house : { ...house, secrets: applied(house.name) }) };
+    const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
     const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), knownChannelKinds(), lastOf).placed;
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
@@ -1968,23 +1970,18 @@ export async function startDaemon(deps: DaemonDeps) {
       }
       // Paused from this moment: its agents lose their access before anything else of this reload, a failure included.
       const newly = new Map([...holding].filter(([house]) => !heldHouses.has(house)));
-      if (newly.size) pauseWorkspaces(newly, false);
-      // A paused workspace's config drives nothing, cleanup included: a bot it no longer lists (by the same hand edit)
-      // keeps its sideworkers, grants, requests, drafts and mailbox, as it was when last read, until the config is fixed
-      // (then it is gone for good). Only its name is kept: it runs nothing, and nothing of its old config is published.
-      const retained = (house: House): House => {
-        const before = appliedHousehold?.houses.find(({ name }) => name === house.name);
-        const gone = (before?.pets ?? []).filter((pet) => roleOf(pet) === "bot" && !house.pets.some(({ name }) => name === pet.name) && !deletions.has(house.name, pet.name));
-        return { ...house, network: { ...house.network, allow: [] }, pets: [...house.pets, ...gone] };
-      };
-      const configured = holding.size === 0 ? written : { ...written, houses: written.houses.map((house) => holding.has(house.name) ? retained(house) : house) };
+      if (newly.size) pauseWorkspaces(newly);
+      const configured = holding.size === 0 ? written : { ...written, houses: written.houses.map((house) => holding.has(house.name) ? { ...house, network: { ...house.network, allow: [] } } : house) };
+      // A paused workspace's config drives no cleanup: a bot it no longer lists (by the same hand edit) keeps its
+      // sideworkers (`Sideworkers.expanded` asks `pausedNow`), grants, requests and drafts until the config is fixed.
+      const frozen: ReadonlySet<string> = new Set(holding.keys());
       /** The workspaces whose channels and inboxes run: all but those paused. */
       const running = (houses: House[]) => holding.size ? houses.filter((house) => !holding.has(house.name)) : houses;
       const { household: allowed, clashes } = placeable(configured);
       for (const clash of clashes) events.error(clash);
       // The helpers as this config leaves them, before the deletions run: one whose bot is gone from it (a kept
       // workspace's too) is closed, its deletion asked (`Sideworkers.expanded`, `Scouts.expanded`).
-      scouts.expanded(sideworkers.expanded(allowed));
+      scouts.expanded(sideworkers.expanded(allowed, frozen));
       // The sideworkers' recovery, if the start could not list the VMs: once a listing works.
       if (recoveryPending) {
         try { await pets.inventory(); recoverSideworkers(); recoveryPending = false; }
@@ -2024,7 +2021,7 @@ export async function startDaemon(deps: DaemonDeps) {
       }
       // The helpers again, as the deletions left them: a run they ended (`Scouts.vmDeleted`), a record they removed, is
       // not in it, so nothing deleted or ended now is placed. Checked again as before any VM work.
-      const candidate = scouts.expanded(sideworkers.expanded(allowed));
+      const candidate = scouts.expanded(sideworkers.expanded(allowed, frozen));
       // Names whose removal waits for the owner's confirmation: their helpers (sideworkers, scout runs) are not placed
       // meanwhile, held with them (`Deletions.hold`): stopped and kept, no token. (A bot put back under such a name is
       // the owner's: it runs; the record waits for their Retry or Forget.)
@@ -2128,18 +2125,18 @@ export async function startDaemon(deps: DaemonDeps) {
         // overlapping share only (a temporary hold), or unavailable, keeps its grants and its requests waiting: it is still
         // configured.
         const keep = composed.houses.flatMap((house) => house.pets.map((pet) => ({ house: house.name, pet: pet.name })));
-        networkRequests.setPets(keep);
+        networkRequests.setPets(keep, frozen);
         // Nor drafts, nor their outcome notices: a bot made again under its name inherits none. Never in a reload's way.
-        try { scoutDrafts.prune(configured); } catch (error) { events.error(`scout drafts not pruned: ${(error as Error).message}`); }
-        secretRequests.setPets(keep);
-        volumeRequests.setPets(keep);
+        try { scoutDrafts.prune(configured, frozen); } catch (error) { events.error(`scout drafts not pruned: ${(error as Error).message}`); }
+        secretRequests.setPets(keep, frozen);
+        volumeRequests.setPets(keep, frozen);
         await previews.reconcile(houses);
       } catch (error) {
         rollBack(pausing, effective.unavailable, [], (each) => wasPlaced.has(`${each.house}/${each.pet}`));
         await Promise.all(pausing.holds);
         throw error;
       }
-      const wanted = await applyPlacement(household, configuredWanted, effective.unavailable, { grow: true, pausing });
+      const wanted = await applyPlacement(household, configuredWanted, effective.unavailable, { grow: true, pausing, paused: frozen });
       onLast = effective.onLast; // only once what it says is in force
       // What may act through a connection now (an unavailable bot keeps its saved bindings, but is no caller, and work
       // under way for it stops) was followed as the placement was published (`applyPlacement`).
