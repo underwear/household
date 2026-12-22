@@ -12,8 +12,9 @@ function fixture() {
     const u = new URL(url); calls.push(u);
     expect(init.method).toBe("GET"); expect(init.redirect).toBe("error");
     expect(u.origin).toBe("https://api.telegram.org");
-    expect(u.searchParams.has("allowed_updates")).toBe(false);
     const method = u.pathname.split("/").at(-1);
+    // Every read says the subscription it wants: Telegram's default, never a list another reader left behind.
+    expect(u.searchParams.get("allowed_updates")).toBe(method === "getUpdates" ? "[]" : null);
     if (failure) return new Response(token,{status:failure});
     if (method === "getMe") return Response.json({ok:true,result:{id:12345,is_bot:true}});
     if (method === "getWebhookInfo") return Response.json({ok:true,result:{url:webhook,pending_update_count:updates.length}});
@@ -67,4 +68,12 @@ test("Telegram bots cannot share queues with another inbox or Household channel"
   expect(telegramInboxProblems([h,{...h,name:"other"}])).toHaveLength(1);
   h.channels=[{kind:"telegram-private",chat:"one",token:"12345:rotated",pets:[]}];
   expect(telegramInboxProblems([h])).toHaveLength(1);
+});
+test("an inbox says its subscription on every read, so a narrower one a list of the bot's groups left behind never sticks", async()=>{
+  const f=fixture(); f.put(1);
+  await f.reader.poll(source,undefined,"latest",signal());
+  await f.reader.poll(source,JSON.stringify({offset:2,skip:0}),"latest",signal());
+  const reads=f.calls.filter(u=>u.pathname.endsWith('/getUpdates'));
+  expect(reads).toHaveLength(2);
+  expect(reads.map(u=>JSON.parse(u.searchParams.get('allowed_updates')!))).toEqual([[],[]]); // Telegram's default: all but chat_member and reactions
 });

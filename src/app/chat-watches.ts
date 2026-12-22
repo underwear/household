@@ -137,6 +137,7 @@ export class ChatWatches {
       watch.abort.abort();
       watch.status = live.running ? "live" : "not-running";
       watch.chats = live.chats;
+      delete watch.note; // why its own reads stopped is no longer what it shows
     } else if (watch.status === "live" || watch.status === "not-running") watch.status = "ended"; // its channel went
     const taken = new Set(this.deps.taken(house));
     const owners = new Set(this.deps.owners(house, watch.platform));
