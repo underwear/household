@@ -701,6 +701,9 @@ test("a bot whose harness is gone is stopped, never removed nor its session rese
     expect(runtime.calls).toEqual(["stop household.work.sibling"]); // stopped: not removed, its session not reset
     expect(runtime.containers.get("household.work.sibling")!.state).toBe("stopped");
     expect(await placement(paths)).toEqual({ unavailable: ["sibling: harness"], onLast: [], states: ["chair running", "sibling unavailable"] });
+    // The admin shows it so, with what it needs.
+    const view = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "GET", path: "/api/houses/work" }))!.body as HouseView;
+    expect(view.pets.map(({ name, state, availability }) => [name, state, availability?.needs ?? null])).toEqual([["sibling", "unavailable", "harness"], ["chair", "running", null]]);
     expect(await grants()).toEqual(["sibling api.github.com"]);
     expect(policyOf(paths).tokens.map(({ pet }) => pet)).toEqual(["chair"]);
     // What reaches it meanwhile is kept in its queue, and its sender is told it waits.

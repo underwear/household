@@ -95,6 +95,20 @@ test("a bot's lifecycle: Disable is on its Overview, a disabled bot says so abov
   expect(tasks).toMatch(/<button type="button" class="btn" disabled="">Restart<\/button>/);
 });
 
+test("a bot that cannot run as configured says so on its card and its page: unavailable, or on its last working settings", () => {
+  const off: BotView = { ...owl, state: "unavailable", problem: "unknown harness 'tester' (known harnesses: claude-code-tmux)", availability: { state: "unavailable", needs: "harness", reason: "unknown harness 'tester' (known harnesses: claude-code-tmux)" } };
+  const last: BotView = { ...cat, problem: "unknown model 'opus-typo'", availability: { state: "last-working", needs: "model", reason: "unknown model 'opus-typo'" } };
+  const unready: BotView = { ...owl, name: "dot", state: "unavailable", availability: { state: "unavailable", needs: "key", reason: "key 'sub': Claude sign-in is not signed in (no token)" } };
+  const cards = renderToStaticMarkup(<BotsPage house={{ ...house, pets: [off, last, unready] }} ask={() => {}} save={async () => {}} agents={[]} capacity={capacity} />);
+  expect(cards).toContain('<span class="dot danger"></span>Unavailable');
+  expect(cards).toContain('<span class="error">Unavailable: needs its harness. It is stopped; its messages, memory and grants are kept, and it starts again once this is fixed.</span>');
+  expect(cards).toContain('<span class="caution">Runs on its last working settings: its model as configured is wrong. Fix it to run as configured.</span>');
+  // No problem of its own in the config: the reason is said with it.
+  expect(cards).toContain("Unavailable: needs its key: key &#x27;sub&#x27;: Claude sign-in is not signed in (no token). It is stopped;");
+  const page = renderToStaticMarkup(<BotDetailPage house={{ ...house, pets: [off, cat] }} pet={off} agents={[]} keys={[]} capacity={capacity} refresh={async () => {}} notify={() => {}} />);
+  expect(page).toContain('<p class="error" role="status">Unavailable: needs its harness.');
+});
+
 test("a bot's Harness tab: what runs it, saved together; nothing to save until something changes", async () => {
   const { BotHarness } = await import("./components/bot-harness");
   const agents = [{ name: "a", models: ["m"], defaultModel: "m", providers: ["anthropic"], modes: [] }] as never;

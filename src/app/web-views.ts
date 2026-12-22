@@ -133,6 +133,14 @@ export interface SecretView {
   note: string | null;
 }
 
+/** A bot that does not run as configured: what it needs, and why, as its owner is told. */
+export interface PetAvailability {
+  state: "unavailable" | "last-working";
+  /** What it needs: its harness, model, reasoning effort, permission mode, settings, key, or its bot (a sideworker's). */
+  needs: string;
+  reason: string;
+}
+
 export interface PetView {
   sideworker?: { parent: string; cwd: string; parentHome?: string; branch?: string };
   cpus?: number;
@@ -164,8 +172,13 @@ export interface PetView {
   key: string | null;
   /** What is wrong with its agent, model or key; null when nothing is. */
   problem: string | null;
-  /** Docker's state word for its container, or `missing`. */
+  /** Docker's state word for its container, or `missing` (`unavailable`: it cannot run as configured, see `availability`). */
   state: string;
+  /**
+   * How it runs, when not as configured: `unavailable` (it cannot run: stopped, everything of it kept) or `last-working`
+   * (it runs on its last working model or reasoning effort), each with what it needs and why. Null when it runs as configured.
+   */
+  availability?: PetAvailability | null;
   /** The home the config sets (`web`, or a channel's chat), if it sets one. */
   home?: string;
   /** Where its Household posts that belong to no conversation go now: its channel's id and name; `default`: by no home set (or one that cannot be). Null when not known. */

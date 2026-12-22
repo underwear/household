@@ -25,7 +25,7 @@ import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, removalLines, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
-import { keptLines, subjectLine, storageLines } from "./status";
+import { keptLines, placementLines, subjectLine, storageLines } from "./status";
 import { connectCodex } from "../app/codex-login";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -319,6 +319,7 @@ async function status(paths: Paths): Promise<void> {
     console.log(`${subjectLine(subject)}  allow: ${allow}`);
   }
   for (const pet of report.pets) console.log(`bot ${pet.house}/${pet.pet}  ${pet.agent}  ${pet.container}  ${pet.state}`);
+  for (const line of placementLines(report)) console.log(line);
   for (const line of keptLines(report)) console.log(line);
 }
 

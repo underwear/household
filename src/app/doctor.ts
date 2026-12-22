@@ -124,7 +124,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         ? { ok: true, text: `daemon: ${status.state}, ${status.pets.length} ${status.pets.length === 1 ? "bot" : "bots"}` }
         : { ok: true, text: "daemon: not running; start it with `house start`" },
     );
-    if (status) findings.push(...vmFindings(status));
+    if (status) findings.push(...vmFindings(status), ...placementFindings(status, findings));
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
   }
@@ -159,6 +159,19 @@ export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords"
     ...(status.unresolvedHomes ?? []).map((home): Finding => ({ ok: true, warning: true, text: unresolvedHomeLine(home) })),
     ...(records?.broken ? [{ ok: false, text: "the records of what to delete cannot be read: nothing is deleted, and no bot can be removed, until they are restored from a backup (house export keeps them)" }] : []),
     ...(records && !records.broken && records.entries ? [{ ok: true, warning: true as const, text: `${records.entries} record(s) of what to delete cannot be read: kept as they are; nothing is deleted for them` }] : []),
+  ];
+}
+
+/**
+ * What the running daemon says of the bots that do not run as configured, besides those the config check named: one
+ * unavailable for what only the daemon knows (a sign-in with no token, its bot unavailable) fails; one on its last
+ * working settings is a warning.
+ */
+export function placementFindings(status: Pick<StatusReport, "unavailable" | "onLast">, named: readonly Finding[] = []): Finding[] {
+  const said = (house: string, pet: string) => named.some((finding) => finding.text.startsWith(`bot ${house}/${pet}: `));
+  return [
+    ...(status.unavailable ?? []).filter(({ house, pet }) => !said(house, pet)).map(({ house, pet, needs, reason }): Finding => ({ ok: false, text: `bot ${house}/${pet}: unavailable, needs its ${needs}: ${reason} (stopped, everything of it kept, until this is fixed)` })),
+    ...(status.onLast ?? []).map(({ house, pet, needs, reason }): Finding => ({ ok: true, warning: true, text: `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}` })),
   ];
 }
 

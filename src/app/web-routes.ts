@@ -63,7 +63,7 @@ import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumeTarget, type Vol
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { ensureFolder, inspectFolder, mountable } from "../infra/volume-folders";
 import { join } from "node:path";
-import type { VolumesView } from "./web-views";
+import type { PetAvailability, VolumesView } from "./web-views";
 import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type FilesChoice, type Removal, type RemovalDeps } from "./deletions";
 import { homeVolume } from "./homes";
 
@@ -79,6 +79,8 @@ export interface WebRoutesDeps {
   scoutRoutes?: (request:Request)=>Promise<Response|undefined>;
   /** A bot's home as it resolves now (`Chat.homePlace`). */
   homePlace?(house: string, pet: string): { channel: string; name: string; default: boolean } | undefined;
+  /** How a bot runs when not as configured (unavailable, or on its last working settings); undefined when it does. */
+  availability?(house: string, pet: string): PetAvailability | undefined;
   /** The web chat's API (`chatRoutes`). */
   chatRoutes?: (request: Request) => Promise<Response | undefined>;
   previews?: Pick<Previews, "list" | "close">;
@@ -408,6 +410,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           state: states.find((status) => status.house === house.name && status.pet === pet.name)?.state ?? "missing",
           ...(pet.home !== undefined ? { home: pet.home } : {}),
           homePlace: deps.homePlace?.(house.name, pet.name) ?? null,
+          availability: deps.availability?.(house.name, pet.name) ?? null,
         };
       }),
     };

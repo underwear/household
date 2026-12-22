@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { messengerSetup } from "../../src/app/channel-fields";
-import { doctor, type DoctorDeps } from "../../src/app/doctor";
+import { doctor, placementFindings, type DoctorDeps } from "../../src/app/doctor";
 import { VERSION } from "../../src/app/version";
 import { ConfigStore } from "../../src/infra/config-store";
 import { resolvePaths } from "../../src/infra/paths";
@@ -255,4 +255,19 @@ test("doctor runs msb only as the runtime does, through its checks; a refusal is
   const findings = await doctor({ paths, config, agents: knownAgents(), run: healthy, messengers: messengerSetup(telegram.url), msb: async (args) => { asked.push(args); throw new Error(refusal); } });
   expect(findings).toContainEqual({ ok: false, text: `microsandbox: ${refusal}` });
   expect(asked).toEqual([["--version"]]);
+});
+
+test("what the daemon says of bots that do not run as configured: unavailable for what only it knows, or on their last working settings", () => {
+  const status = {
+    unavailable: [
+      { house: "work", pet: "sibling", needs: "harness" as const, reason: "unknown harness 'tester'" },
+      { house: "work", pet: "signed", needs: "key" as const, reason: "key 'sub': Claude sign-in is not signed in (no token)" },
+    ],
+    onLast: [{ house: "work", pet: "chair", needs: "model" as const, reason: "unknown model 'opus-typo'" }],
+  };
+  // The config check named sibling already: said once.
+  expect(placementFindings(status, [{ ok: false, text: "bot work/sibling: unavailable, needs its harness: unknown harness 'tester'" }])).toEqual([
+    { ok: false, text: "bot work/signed: unavailable, needs its key: key 'sub': Claude sign-in is not signed in (no token) (stopped, everything of it kept, until this is fixed)" },
+    { ok: true, warning: true, text: "bot work/chair: runs on its last working settings: its model as configured is wrong: unknown model 'opus-typo'" },
+  ]);
 });

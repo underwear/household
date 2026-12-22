@@ -2054,6 +2054,12 @@ export async function startDaemon(deps: DaemonDeps) {
         },
         connectorSummaries: house => connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])),
         homePlace: (house, pet) => chat.homePlace(house, pet),
+        availability: (house, pet) => {
+          const named = (each: UnplacedPet) => each.house === house && each.pet === pet;
+          const off = unavailable.find(named), last = onLast.find(named);
+          const found = off ?? last;
+          return found && { state: off ? "unavailable" : "last-working", needs: found.state.needs, reason: found.state.reason };
+        },
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),
