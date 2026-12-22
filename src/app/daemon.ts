@@ -140,7 +140,7 @@ export interface DaemonDeps {
   agents: Agents;
   /** Sign-in keepers of harnesses besides those Household keeps itself, by harness name (tests). */
   keepers?: ReadonlyMap<string, Keeper>;
-  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut">;
+  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut" | "gate">;
   /**
    * Who has lost access now, shared with the gateway (`HostNetworkPlaneOptions.gate`): every point that admits an
    * agent's request checks it. One of its own when not given (the gateway then checks only what it publishes).
@@ -322,8 +322,12 @@ const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentit
 
 export async function startDaemon(deps: DaemonDeps) {
   const { paths, config, agents, network, pets, events, messages, records, history, openChannels } = deps;
-  /** Who has lost access now (`Revocations`): every point that admits an agent's request checks it. */
-  const revocations = deps.revocations ?? new Revocations();
+  /**
+   * Who has lost access now (`Revocations`): every point that admits an agent's request checks it. The gateway's own,
+   * one and the same: a gateway checking another set would admit what the daemon revokes.
+   */
+  const revocations = deps.revocations ?? (network.gate instanceof Revocations ? network.gate : new Revocations());
+  if (network.gate && network.gate !== revocations) throw new Error("the gateway checks another revocation set than the daemon's");
   // The database's schema migrated when it opened; the config's and the records' go here, in their order.
   // This install's own key: what is noted of a credential or a URL (times, provenance, a rename's plan) is keyed with it.
   const credentialKey = installKey(installKeyFile(paths.stateDir));
@@ -885,7 +889,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const approvals = approvalCards(chat, () => timezone);
   /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
   const incarnationOf = (caller: { house: string; pet: string }) => records.incarnations.current(caller.house, caller.pet)?.id;
-  const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf);
+  const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations);
   const mailInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const mailOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const mailConnectors = new MailConnectors(records, {
@@ -1124,8 +1128,7 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const revokeNow = (agents: readonly { house: string; pet: string }[]) => {
     if (!agents.length) return;
-    const incarnation = (house: string, pet: string) => { try { return records.incarnations.current(house, pet)?.id; } catch { return undefined; } };
-    revocations.revoke(agents.map(({ house, pet }) => ({ house, pet, ...(incarnation(house, pet) === undefined ? {} : { incarnation: incarnation(house, pet)! }) })));
+    revocations.revoke(agents);
     try { network.cut(); } catch (error) { logFailure(() => `the open tunnels of agents with no access could not all be closed now: ${loggable(error)}`); }
   };
   /**
@@ -1826,6 +1829,12 @@ export async function startDaemon(deps: DaemonDeps) {
   const reload = async () => {
     await refreshWritten();
     const warnings = await enqueue(() => refreshWritten().then(() => reloadJob()).finally(releaseGateHolds));
+    // What is kept of admissions goes for the agents no longer anyone's (a bot deleted, a scout run ended, a sideworker
+    // closed): one made under the name later starts on a fresh admission, and nothing admitted before goes on.
+    revocations.prune((house, pet) => placed.some((each) => each.house === house && each.pet === pet)
+      || unavailable.some((each) => each.house === house && each.pet === pet)
+      || [...utilities.values()].some(({ subject }) => subject.house === house && subject.pet === pet)
+      || records.incarnations.current(house, pet) !== undefined);
     // A sideworker's start that waited for its bot goes on once a reload placed them again.
     sideworkers.resumeStarts();
     return warnings;
@@ -2284,7 +2293,9 @@ export async function startDaemon(deps: DaemonDeps) {
       } })], {redact:(c,payload)=>scouts.redactPayload(c,payload),replied:(c,text)=>scouts.recordReply(c,text)},
         toolFailureLog(failures),
         // Its incarnation as its request comes in: what it then writes into its home is bound to it (`homeAccess.bound`).
-        (caller) => records.incarnations.current(caller.house, caller.pet)?.id) });
+        (caller) => records.incarnations.current(caller.house, caller.pet)?.id,
+        // Every tool call's work fenced by its bot's admission (`revocations`).
+        (caller, signal) => revocations.fence(caller, signal)) });
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
       deps.reservedPorts?.add(agentApi.port);
       try {
@@ -2424,7 +2435,8 @@ export interface DaemonServices {
   runtime: { cancel(): void };
   network: DaemonDeps["network"];
   pets: PetPlane;
-  revocations?: Revocations;
+  /** The one the gateway (`network`) checks. */
+  revocations: Revocations;
 }
 
 export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths)): Promise<void> {
@@ -2460,7 +2472,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       config: new ConfigStore(paths.configFile, configCheck(knownAgents())),
       agents: knownAgents(),
       network,
-      ...(revocations ? { revocations } : {}),
+      revocations,
       pets,
       events,
       messages: store,

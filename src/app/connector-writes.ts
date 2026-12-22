@@ -6,6 +6,7 @@ import type { PostedNotice } from "../core/channel";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { Admission, OwnerCard } from "./chat";
+import type { Admission as GateAdmission, CallerGate } from "./revocations";
 import { GOOGLE_OPERATIONS } from "../infra/google/operations";
 import { SLACK_OPERATIONS } from "../infra/slack/operations";
 import { MICROSOFT_OPERATIONS } from "../infra/microsoft/operations";
@@ -120,7 +121,7 @@ export class ConnectorWrites {
    * `incarnation`: the caller's live incarnation: a change is its bot's, not its name's. A bot made again under a
    * deleted one's name sees none of its changes, nor replays them; the owner's record of them stays.
    */
-  constructor(private store: KeyValueStore, private approval?: ConnectorWriteApproval, private now = Date.now, private lifetimeMs = 600_000, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {
+  constructor(private store: KeyValueStore, private approval?: ConnectorWriteApproval, private now = Date.now, private lifetimeMs = 600_000, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {
     const writes = this.read();
     for (const w of writes) {
       if (w.state === "pending") { w.state = "cancelled"; w.detail = "Household restarted before approval."; }
@@ -163,6 +164,9 @@ export class ConnectorWrites {
    */
   run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; label?: string; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }): Promise<T> {
     if (this.stopped) throw new HouseholdError("Connector approvals are stopped");
+    // Its bot's admission as the change is asked for (`revocations`): fenced off by a revocation, it never executes,
+    // whatever recovers meanwhile (the same incarnation included).
+    const admitted = this.gate?.admit(input.caller);
     const at = this.approval?.admit?.(input.caller);
     if (!input.clientRequestId || !/^[A-Za-z0-9._:-]{1,100}$/.test(input.clientRequestId)) throw new HouseholdError("This connection asks for approval. Supply a stable clientRequestId for this intended change; reuse it when checking the same request.");
     input.validate(); input.signal.throwIfAborted();
@@ -186,12 +190,12 @@ export class ConnectorWrites {
     const w: Write = { id: randomUUID(), provider: input.provider, connection: input.connection, account: input.account, ...(input.label ? { label: input.label } : {}), operation: input.operation, params, state: "pending", expiresAt: new Date(this.now() + this.lifetimeMs).toISOString(), ...input.caller, key, fingerprint, ...(incarnation ? { incarnation } : {}) };
     this.store.set(USED + key, fingerprint); this.put(w);
     const controller = new AbortController(); this.active.set(w.id, controller);
-    const combined = AbortSignal.any([input.signal, controller.signal]);
-    const job = this.perform(w, input, controller, combined, at);
+    const combined = AbortSignal.any([input.signal, controller.signal, ...(admitted ? [admitted.signal] : [])]);
+    const job = this.perform(w, input, controller, combined, at, admitted);
     this.jobs.set(w.id, job);
     return job.finally(() => { this.jobs.delete(w.id); this.active.delete(w.id); }) as Promise<T>;
   }
-  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; requireApproval?: boolean; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }, controller: AbortController, signal: AbortSignal, at?: Admission) {
+  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; requireApproval?: boolean; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }, controller: AbortController, signal: AbortSignal, at?: Admission, admitted?: GateAdmission) {
     const timer = setTimeout(() => controller.abort(), Math.max(0, Date.parse(w.expiresAt) - this.now()));
     let abort!: () => void;
     try {
@@ -222,6 +226,7 @@ export class ConnectorWrites {
       // What was reviewed is still what would be changed (a draft not edited since): otherwise nothing is done.
       await input.recheck?.(signal);
       signal.throwIfAborted();
+      if (admitted && !this.gate!.admitted(admitted)) throw new HouseholdError("Its bot lost its access meanwhile. Nothing changed.");
       w.state = "executing"; this.put(w);
       const result = await input.execute(signal);
       w.state = "succeeded"; w.result = result; this.put(w);

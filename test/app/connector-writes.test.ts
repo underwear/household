@@ -2,12 +2,13 @@ import { expect, test } from "bun:test";
 import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { connectorWriteTools } from "../../src/app/connector-write-tools";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { Revocations, type CallerGate } from "../../src/app/revocations";
 
 const caller = { house: "home", pet: "alice" }, accessible = () => true;
-function setup(approval?: ConnectorWriteApproval, lifetime = 600_000) {
+function setup(approval?: ConnectorWriteApproval, lifetime = 600_000, gate?: CallerGate) {
   const store = new SqliteStore(":memory:");
   let answer!: (value: "approved" | "denied" | undefined) => void, executions = 0, cards = 0;
-  const writes = new ConnectorWrites(store, approval ?? { ask: async () => { cards++; return new Promise(r => { answer = r; }); } }, Date.now, lifetime);
+  const writes = new ConnectorWrites(store, approval ?? { ask: async () => { cards++; return new Promise(r => { answer = r; }); } }, Date.now, lifetime, undefined, gate);
   const input = { caller, provider: "slack" as const, connection: "account", account: "Team", operation: "chat.postMessage", params: { channel: "C123", text: "hello" }, clientRequestId: "same-change", signal: new AbortController().signal, validate: () => {}, execute: async () => { executions++; return { sent: "123.456" }; } };
   return { store, writes, input, answer: (value: "approved" | "denied" | undefined) => answer(value), executions: () => executions, cards: () => cards };
 }
@@ -153,4 +154,35 @@ test("changes from before incarnations are their name's until its bot is deleted
   expect(fresh.status(caller, accessible)).toEqual([]);
   expect((JSON.parse(s.store.get("house.connectors.writes.v1")!) as { incarnation?: string }[]).map(({ incarnation }) => incarnation)).toEqual(["gone"]);
   s.writes.stop();
+});
+
+test("an approval pending as its bot is revoked never executes, even once the same bot is admitted again", async () => {
+  const revocations = new Revocations();
+  // No cancellation reaches it from the connector (its update failed, say): only its own admission fences it.
+  const ask = { ask: async (_caller: unknown, _view: unknown, _signal: AbortSignal) => new Promise<"approved">(r => { approve = r; }) };
+  let approve!: (value: "approved") => void;
+  const s = setup(ask as unknown as ConnectorWriteApproval, 600_000, revocations);
+  const pending = s.writes.run(s.input).catch((error: unknown) => error);
+  await Bun.sleep(5);
+  revocations.revoke([caller]);
+  // Cancelled at once, its card with it.
+  await Bun.sleep(5);
+  expect(s.writes.status(caller, accessible)[0]!.state).toBe("cancelled");
+  revocations.lift([caller]);
+  approve("approved");
+  expect(await pending).toBeInstanceOf(Error);
+  expect(s.executions()).toBe(0);
+});
+
+test("an approval is executed only if its admission still holds as it executes, whatever its signal", async () => {
+  // A gate whose signal never aborts: the execution's own check alone must refuse.
+  let holds = true;
+  const gate: CallerGate = { revoked: () => false, admit: (who) => ({ ...who, generation: 1, signal: new AbortController().signal }), admitted: () => holds, fence: (_who, ...signals) => AbortSignal.any(signals.filter((each): each is AbortSignal => each !== undefined)) };
+  const s = setup(undefined, 600_000, gate);
+  const pending = s.writes.run(s.input);
+  await Bun.sleep(5);
+  holds = false;
+  s.answer("approved");
+  await expect(pending).rejects.toThrow("lost its access");
+  expect(s.executions()).toBe(0);
 });

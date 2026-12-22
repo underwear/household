@@ -385,6 +385,50 @@ test("a bot revoked live is refused at once, its policy still published: no CONN
   }
 });
 
+test("a CONNECT authenticated before its bot is revoked and placed again, or before its token is issued anew, is refused when it registers", async () => {
+  for (const meanwhile of ["revoked and placed again", "issued a new token"] as const) {
+    const revocations = new Revocations();
+    let resolving = false;
+    const { promise: answered, resolve: answer } = Promise.withResolvers<void>();
+    // Its name's lookup is held while the bot loses its access and gets it back (or its token changes).
+    const env = await setup(async () => { resolving = true; await answered; return ["93.184.216.34"]; }, undefined, revocations);
+    try {
+      const subject = { ...env.spec, policy: { kind: "allowlist" as const, allow: [] }, intercept: [] };
+      const grant = [{ pet: "chair", entry: { host: "example.net", port: 9, reach: "public" as const } }];
+      await env.reconcile([{ ...subject, grants: grant }]);
+      const pending = connectAnswer(env.plane.proxyPort, env.chair, "example.net:9");
+      await waitFor(() => resolving);
+      if (meanwhile === "revoked and placed again") {
+        revocations.revoke([{ house: "work", pet: "chair" }]);
+        revocations.lift([{ house: "work", pet: "chair" }]);
+      } else {
+        await env.reconcile([{ ...subject, grants: grant }], { ...env.keys, pets: env.keys.pets.map((pet) => pet.pet === "chair" ? { ...pet, fresh: true as const } : pet) });
+      }
+      answer();
+      expect(await pending).not.toStartWith("HTTP/1.1 200");
+      await waitFor(() => env.log().includes("the caller's capability was revoked"));
+    } finally { answer(); await env.stop(); }
+  }
+});
+
+test("a relay call identified before its bot is revoked and placed again is not forwarded once its body has come", async () => {
+  const revocations = new Revocations();
+  const env = await setup(undefined, undefined, revocations);
+  try {
+    let push!: (chunk: Uint8Array) => void, end!: () => void;
+    const body = new ReadableStream<Uint8Array>({ start(controller) { push = (chunk) => controller.enqueue(chunk); end = () => controller.close(); } });
+    const answered = fetch(`${env.plane.relayUrl}/mcp`, { method: "POST", body, headers: { "x-household-token": env.chair }, duplex: "half" } as RequestInit);
+    push(new TextEncoder().encode("{"));
+    await Bun.sleep(50);
+    revocations.revoke([{ house: "work", pet: "chair" }]);
+    revocations.lift([{ house: "work", pet: "chair" }]);
+    end();
+    expect((await answered).status).toBe(502);
+    // Asked anew, it is admitted again.
+    expect((await fetch(`${env.plane.relayUrl}/mcp`, { method: "POST", body: "{}", headers: { "x-household-token": env.chair } })).status).toBe(200);
+  } finally { await env.stop(); }
+});
+
 test("a grant is its pet's own: a housemate is refused it, and revoking it closes only its holder's tunnel", async () => {
   const env = await setup();
   const server = net.createServer((socket) => socket.pipe(socket));

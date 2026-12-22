@@ -11,6 +11,7 @@ import { GoogleConnectors } from "../../src/app/google-connectors";
 import { MicrosoftConnectors } from "../../src/app/microsoft-connectors";
 import { SlackConnectors } from "../../src/app/slack-connectors";
 import { MailConnectors } from "../../src/app/mail-connectors";
+import { Revocations } from "../../src/app/revocations";
 import { openChannels } from "../../src/app/channels";
 import type { Opened } from "../../src/app/chat";
 import { WebChannel } from "../../src/channel-adapters/web";
@@ -1842,6 +1843,30 @@ test("a connector whose update fails holds up no other, lifts no revocation, and
     await waitFor(() => env.runtime.calls.includes("stop household.work.chair"));
   } finally { connectors.restore(); await env.daemon.stop(); }
 }, 20_000);
+
+test("a deleted bot's admission is pruned once a reload follows its deletion: what it had admitted is refused, and a bot made again under its name starts afresh", async () => {
+  const { paths, config, runtime, deps, services } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.addPet("work", "chair", { key: "claude" });
+  const daemon = await startDaemon(deps);
+  try {
+    const admitted = services.revocations.admit({ house: "work", pet: "chair" });
+    const housemate = services.revocations.admit({ house: "work", pet: "sibling" });
+    expect(services.revocations.kept()).toEqual(["work/chair", "work/sibling"]);
+    expect((await callControl<ApiAnswer>(paths.socket, "/api", { method: "DELETE", path: "/api/houses/work/pets/chair?files=keep" }))!.status).toBe(200);
+    await callControl(paths.socket, "/reload");
+    expect(services.revocations.kept()).not.toContain("work/chair");
+    expect([services.revocations.admitted(admitted), admitted.signal.aborted]).toEqual([false, true]);
+    expect([services.revocations.kept(), services.revocations.admitted(housemate)]).toEqual([["work/sibling"], true]);
+  } finally { await daemon.stop(); }
+});
+
+test("the daemon refuses a gateway that checks another revocation set than its own", async () => {
+  const { deps } = setup();
+  await expect(startDaemon({ ...deps, revocations: new Revocations() })).rejects.toThrow("the gateway checks another revocation set than the daemon's");
+});
 
 test("a stop queued for a bot found unable to run never stops it once a reload ahead of it placed it again", async () => {
   const { paths, config, runtime, deps, channels, lines } = setup();

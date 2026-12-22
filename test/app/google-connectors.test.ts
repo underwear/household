@@ -12,6 +12,7 @@ import { parseAddressList } from "../../src/core/mime";
 import { boundedText, googleClient, type GoogleFetch } from "../../src/infra/google/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
+import { Revocations, type CallerGate } from "../../src/app/revocations";
 
 const origin = "http://127.0.0.1:7777";
 const caller = { house: "home", pet: "alice" };
@@ -241,8 +242,10 @@ test("Gmail refuses draft approval when text is only referenced by attachmentId"
     expect(s.calls.some(c => c.url.endsWith("/drafts/send"))).toBe(false);
   }
 });
-function setup(approval?: ConnectorWriteApproval) {
+function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   let now = 1000000, refreshCount = 0;
+  /** Run as a file is read from the outbox (a test's moment before an upload starts). */
+  const hooks: { reading?: () => void } = {};
   let subject = "123", email = "me@example.com";
   const calls: { url: string; init?: RequestInit }[] = [];
   let api: GoogleFetch = async () => Response.json({ messages: [] });
@@ -262,19 +265,19 @@ function setup(approval?: ConnectorWriteApproval) {
   const writes = new ConnectorWrites(store, approval);
   const outbox = new Map<string, Uint8Array>(), inbox = new Map<string, Uint8Array>();
   const files = {
-    read: async (_caller: unknown, path: string, max: number) => { const bytes = outbox.get(path); if (!bytes) throw new Error("no such file"); if (bytes.length > max) throw new Error("file too large"); return bytes; },
+    read: async (_caller: unknown, path: string, max: number) => { hooks.reading?.(); const bytes = outbox.get(path); if (!bytes) throw new Error("no such file"); if (bytes.length > max) throw new Error("file too large"); return bytes; },
     save: async (_caller: unknown, name: string, bytes: Uint8Array) => { const path = `.household/inbox/2026-11-24/${name}`; inbox.set(path, bytes); return path; },
   };
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new GoogleConnectors(store, { id: "client-id", secret: "client-secret" }, fetcher, () => now, writes, files, (c) => lives.get(c.pet));
+  const service = new GoogleConnectors(store, { id: "client-id", secret: "client-secret" }, fetcher, () => now, writes, files, (c) => lives.get(c.pet), gate);
   service.setHouses([house, { ...house, name: "other" }]);
   const begin = (write = false) => new URL(service.begin("home", { services: ["gmail", "drive", "calendar"], pets: ["alice"], write }, origin, "session").url);
   const callback = (start: URL) => new URL(`${start.searchParams.get("redirect_uri")}?code=code&state=${start.searchParams.get("state")}`);
   const connect = async (write = false) => { await service.finish(callback(begin(write)), "session"); return service.list("home").connections.at(-1)!.id; };
   /** A second service over the same accounts and approvals: another way in, past what one service keeps in memory. */
   const twin = () => { const other = new GoogleConnectors(store, { id: "client-id", secret: "client-secret" }, fetcher, () => now, writes, files); other.setHouses([house, { ...house, name: "other" }]); return other; };
-  return { lives, outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
+  return { hooks, lives, outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
 }
 
 test("OAuth uses PKCE, state, exact loopback callback and selected scopes; rejects wrong session and replay", async () => {
@@ -683,4 +686,25 @@ test("a long thread's References header is folded between its ids, never cut: a 
   const raw = Buffer.from(mimeMessage({ to: ["a@example.org"], subject: "Re: plan", text: "", inReplyTo: "<message-59@example.org>", references: ids }), "base64url").toString();
   expect(raw.split("\r\n").every((line) => line.length <= 998)).toBe(true);
   expect(/^References:((?:.*)(?:\r\n .*)*)$/m.exec(raw)![1]!.replace(/\r\n /g, " ").trim()).toBe(ids);
+});
+
+test("a Drive upload whose bot loses its access before it starts, or between its session and its bytes, sends nothing more", async () => {
+  for (const when of ["before it starts", "between its session and its bytes"] as const) {
+    const revocations = new Revocations();
+    const s = setup(undefined, revocations), id = await s.connect(true);
+    s.service.setPets("home", id, ["alice"], "auto");
+    s.outbox.set("scans/naturgy.pdf", new Uint8Array([0x25, 0x50, 0x44, 0x46]));
+    // Revoked, then admitted again (the same bot): nothing admitted before goes on.
+    const recover = () => { revocations.revoke([caller]); revocations.lift([caller]); };
+    if (when === "before it starts") s.hooks.reading = recover;
+    s.api(async (_url, init) => {
+      if (init?.method !== "POST") return Response.json({ id: "f9" });
+      if (when !== "before it starts") recover();
+      return new Response(null, { status: 200, headers: { location: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc" } });
+    });
+    const count = s.calls.length;
+    await expect(s.service.request(caller, id, "drive.files.upload", { path: "scans/naturgy.pdf", name: "Naturgy.pdf" }, revocations.fence(caller))).rejects.toThrow();
+    const sent = s.calls.slice(count).filter((call) => call.url.includes("/upload/")).map((call) => call.init?.method);
+    expect([when, sent]).toEqual([when, when === "before it starts" ? [] : ["POST"]]);
+  }
 });

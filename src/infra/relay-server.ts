@@ -15,6 +15,11 @@ export interface RelayOptions {
   bodyDeadlineMs?: number;
   /** Requests one pet may have open at once (answers may wait long). */
   maxOpenPerPet?: number;
+  /**
+   * The signal of the caller's admission as it was identified: a request whose admission no longer holds when it is
+   * forwarded (its agent revoked meanwhile) is aborted, never forwarded.
+   */
+  fence?: (pet: object) => AbortSignal | undefined;
 }
 
 export const MAX_BODY_BYTES = 1024 * 1024;
@@ -122,12 +127,14 @@ export function startRelay(options: RelayOptions) {
         if (pet.generation !== undefined) headers.set(AGENT_API_HEADERS.generation, pet.generation);
         headers.set(AGENT_API_HEADERS.secret, secret);
         const url = new URL(request.url);
+        const fenced = options.fence?.(pet);
+        fenced?.throwIfAborted();
         upstream = await fetch(`${agentApi}${url.pathname}${url.search}`, {
           method: request.method,
           headers,
           body: ["GET", "HEAD"].includes(request.method) ? undefined : body,
           redirect: "manual",
-          signal: request.signal,
+          signal: fenced ? AbortSignal.any([request.signal, fenced]) : request.signal,
           timeout: false,
         } as RequestInit);
       } catch {
