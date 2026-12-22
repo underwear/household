@@ -2,7 +2,7 @@ import { http, httpEndpoint } from "../channel-adapters/http";
 import { slack, slackPrivate } from "../channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
 import { web, webChat } from "../channel-adapters/web";
-import type { ChannelKinds, ChannelKindSpec, Platform, PlatformSpec } from "../core/channels";
+import { channelName, type ChannelKinds, type ChannelKindSpec, type Platform, type PlatformSpec } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import type { House, Household, Owner } from "../core/household";
 import { beyondHost, petResources, type HostCapacity } from "../core/resources";
@@ -45,6 +45,25 @@ export const channelBotKey = (kind: string, token: string): string | undefined =
 /** The bot an inbox source reads itself (`botKey`); undefined for a source that reads no messenger's bot. */
 export const inboxBotKey = (source: { kind: string; token?: unknown }): string | undefined =>
   typeof source.token === "string" ? botKey(INBOX_BOT_PLATFORMS.get(source.kind), source.token) : undefined;
+
+/** What in `houses` uses bot `bot` (`channelBotKey`, `inboxBotKey`), in words: "workspace work's channel DM"; none: nothing. */
+export function botUsedBy(houses: readonly House[], bot: string): string | undefined {
+  for (const house of houses) {
+    const channel = house.channels.find((each) => !REGISTRY.kinds.get(each.kind)?.builtin && channelBotKey(each.kind, each.token) === bot);
+    if (channel) return `workspace ${house.name}'s channel ${channelName(REGISTRY.kinds, channel)}`;
+    const inbox = (house.inboxes ?? []).find((each) => inboxBotKey(each.source) === bot);
+    if (inbox) return `workspace ${house.name}'s inbox ${inbox.name}`;
+  }
+  return undefined;
+}
+
+/** The bots the channels and inboxes of `houses` use (`channelBotKey`, `inboxBotKey`). */
+export function botsUsed(houses: readonly House[]): string[] {
+  return [...new Set(houses.flatMap((house) => [
+    ...house.channels.flatMap((channel) => REGISTRY.kinds.get(channel.kind)?.builtin ? [] : [channelBotKey(channel.kind, channel.token) ?? []].flat()),
+    ...(house.inboxes ?? []).flatMap((inbox) => [inboxBotKey(inbox.source) ?? []].flat()),
+  ]))];
+}
 
 /**
  * A bot serves one workspace, on one token, whatever kind of channel runs it: a channel on a bot another workspace's

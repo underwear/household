@@ -726,3 +726,61 @@ test("forgetting a bot waits for an inbox's settings being saved, instead of fai
   await s.service.run("work", "mail");
   expect(s.delivered).toEqual(["bob"]);
 });
+
+test("shutdown fences the inboxes: a check started while it drains is refused, no bot is read without its lock, and no lock is taken after", async () => {
+  const { BotReservations } = await import("../../src/app/bot-reservations");
+  const reservations = new BotReservations(50);
+  const lockOf = () => reservations.holderOf("telegram:12345")?.kind;
+  /** Each read, with whether the inbox held its bot's lock as it began; the first is slow, ignoring the stop. */
+  const reads: string[] = [];
+  let first = true;
+  const poll: Poller = async () => {
+    reads.push(lockOf() ?? "no lock");
+    if (first) { first = false; await Bun.sleep(150); }
+    return { items: [] };
+  };
+  const bot = houseInboxSchema.parse({ name: "updates", title: "Updates", source: { kind: "telegram-bot", token: "12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_test" }, channel: "one", pets: [], intervalSeconds: 60 });
+  const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [bot] };
+  const service = new HouseInboxes(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, poll, Date.now, undefined, new Uint8Array(), undefined,
+    (_source, inbox, signal, waiting) => reservations.hold("telegram:12345", { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting));
+  service.setHouses([house]);
+  await Bun.sleep(5);
+  expect(lockOf()).toBe("inbox");
+  const slow = service.run("work", "updates"); // under way, slow
+  await Bun.sleep(20);
+  const stopping = service.stop();
+  // A check asked for while the shutdown drains: refused, nothing read.
+  await expect(service.run("work", "updates")).rejects.toThrow("Household is stopping");
+  await slow;
+  await stopping;
+  expect(reads).toEqual(["inbox"]); // the one read, under the lock
+  expect(lockOf()).toBeUndefined(); // let go once it settled
+  // A reload still under way after stop takes no lock again, and nothing is checked.
+  service.setHouses([house]);
+  service.tick();
+  await Bun.sleep(80);
+  expect(lockOf()).toBeUndefined();
+  expect(reads).toEqual(["inbox"]);
+});
+
+test("an inbox reads its bot only under the bot's lock, held for that very source: none without it", async () => {
+  const { BotReservations } = await import("../../src/app/bot-reservations");
+  const reservations = new BotReservations(50);
+  const reads: string[] = [];
+  const poll: Poller = async () => { reads.push("read"); return { items: [] }; };
+  const bot = houseInboxSchema.parse({ name: "updates", title: "Updates", source: { kind: "telegram-bot", token: "12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_test" }, channel: "one", pets: [], intervalSeconds: 60 });
+  const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [bot] };
+  // Another reader holds the bot: the inbox waits, and a check is refused, never read.
+  const other = new AbortController();
+  const release = await reservations.hold("telegram:12345", { kind: "channel", words: () => "workspace work's channel DM" }, other.signal);
+  const service = new HouseInboxes(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, poll, Date.now, undefined, new Uint8Array(), undefined,
+    (_source, inbox, signal, waiting) => reservations.hold("telegram:12345", { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting));
+  service.setHouses([house]);
+  await expect(service.run("work", "updates")).rejects.toThrow("waits for its bot");
+  expect(reads).toEqual([]);
+  release!();
+  await Bun.sleep(5);
+  await service.run("work", "updates");
+  expect(reads).toEqual(["read"]);
+  await service.stop();
+});

@@ -41,6 +41,10 @@ export class HouseInboxes {
   private readonly leases = new Map<string, Lease>();
   /** The source read under way, by inbox: what a lease that ends waits for before it lets its bot go. */
   private readonly reads = new Map<string, Promise<unknown>>();
+  /** The sources found to read no messenger's bot, by inbox: read with no lock. */
+  private readonly noBot = new Map<string, string>();
+  /** Set first by `stop`: nothing is checked, admitted or locked any more. */
+  private stopped = false;
 
   constructor(
     private readonly store: KeyValueStore,
@@ -101,6 +105,7 @@ export class HouseInboxes {
    * longer to (gone, paused, its workspace's inboxes off, another source) lets it go once its read under way settled.
    */
   private lease(houses: House[]): void {
+    if (this.stopped) return; // stopped: no lock is taken again (a reload still under way)
     const wanted = new Map(houses.filter(h => houseFeatures(h).inboxes).flatMap(h => (h.inboxes ?? []).filter(i => i.enabled).map(i => [stateKey(h.name, i.name), { house: h.name, inbox: i }] as const)));
     for (const [key, lease] of this.leases) {
       const want = wanted.get(key);
@@ -119,7 +124,10 @@ export class HouseInboxes {
       const abort = new AbortController();
       const lease: Lease = { source: JSON.stringify(inbox.source), abort };
       const taking = this.hold(inbox.source, { house, name: inbox.name }, abort.signal, (holder) => { lease.waiting = holder; });
-      if (taking === null) continue; // it reads no messenger's bot
+      if (taking === null) { // it reads no messenger's bot
+        this.noBot.set(key, lease.source);
+        continue;
+      }
       this.leases.set(key, lease);
       void taking.then((release) => {
         if (!release) return;
@@ -130,10 +138,15 @@ export class HouseInboxes {
     }
   }
 
-  /** Whether inbox `key` may read now: its source reads no bot, or it holds the bot's lock. */
-  private mayRead(key: string): boolean {
+  /**
+   * Whether inbox `key` may read `source` now: it holds the lock of the bot the source reads, for that very source, or
+   * the source reads no bot (or nothing else reads bots here). Never once stopped.
+   */
+  private mayRead(key: string, source: PollSource): boolean {
+    if (this.stopped) return false;
     const lease = this.leases.get(key);
-    return !lease || lease.release !== undefined;
+    if (lease) return lease.release !== undefined && lease.source === JSON.stringify(source);
+    return !this.hold || this.noBot.get(key) === JSON.stringify(source);
   }
 
   private config(house: string, name: string) {
@@ -236,24 +249,30 @@ export class HouseInboxes {
     this.tick();
   }
   async stop() {
+    // First: no check is started or admitted from now (a manual one, a tick), and no lock taken again.
+    this.stopped = true;
     clearInterval(this.timer); this.timer = undefined;
     for (const controller of this.active.values()) controller.abort();
     await Promise.all(this.finished.values());
-    for (const lease of this.leases.values()) {
+    // Each lock let go once its read under way has settled.
+    await Promise.all([...this.leases].map(async ([key, lease]) => {
       lease.abort.abort();
+      await this.reads.get(key)?.catch(() => undefined);
       lease.release?.();
-    }
+    }));
     this.leases.clear();
   }
   tick() {
+    if (this.stopped) return;
     // A workspace with inboxes off keeps their settings and pending events; nothing is checked or delivered.
     for (const house of this.houses.filter(h => houseFeatures(h).inboxes)) for (const inbox of house.inboxes ?? []) {
       if (this.active.size >= 4) return;
       // One waiting for its bot (another reader holds it) is not checked meanwhile: no error, no backoff.
-      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && this.mayRead(stateKey(house.name, inbox.name)) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
+      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
     }
   }
   async run(house: string, name: string) {
+    if (this.stopped) throw new HouseholdError("Household is stopping"); // nothing is admitted once it is
     const inbox = this.config(house, name);
     if (!houseFeatures(this.houses.find(h => h.name === house)!).inboxes) throw new HouseholdError("Inboxes are off in this workspace. Turn them on in Settings.");
     if (!inbox.enabled) throw new HouseholdError("Resume this inbox before polling");
@@ -261,7 +280,7 @@ export class HouseInboxes {
     if (this.blocked.has(key)) throw new HouseholdError("Inbox settings are being saved");
     if (this.active.has(key)) throw new HouseholdError("This inbox is already being checked");
     if (this.active.size >= 4) throw new HouseholdError("Other inboxes are being checked; try again shortly");
-    if (!this.mayRead(key)) throw new HouseholdError(this.waiting(key).waiting ? `This inbox is ${this.waiting(key).waiting}` : "This inbox waits for its bot, which another part of this Household still reads");
+    if (!this.mayRead(key, inbox.source)) throw new HouseholdError(this.waiting(key).waiting ? `This inbox is ${this.waiting(key).waiting}` : "This inbox waits for its bot, which another part of this Household still reads");
     const state = this.state(house, inbox);
     const controller = new AbortController();
     this.active.set(key, controller);
@@ -281,7 +300,8 @@ export class HouseInboxes {
       await this.drain(house, inbox, state, save, current);
       current();
       // A source that reads a messenger's bot reads it only while the inbox holds the bot's lock (`lease`).
-      if (!this.mayRead(key)) throw new HouseholdError("This inbox waits for its bot, which another part of this Household still reads");
+      // Every read of a bot under its lock, held for this very source: none without it, ever.
+      if (!this.mayRead(key, inbox.source)) throw new HouseholdError("This inbox waits for its bot, which another part of this Household still reads");
       const reading = this.poll(inbox.source, state.cursor, inbox.initial, controller.signal, inbox.title, alertScope(this.key, house, inbox.name));
       this.reads.set(key, reading);
       let read: unknown;

@@ -109,7 +109,7 @@ test("the groups are a choice that fills the chat field; a title shows as its te
   expect(ended).toContain("Stopped looking for @family_bot&#x27;s groups: a channel of this bot was saved.");
   expect(ended).toContain(">Look again<");
   const down = renderToStaticMarkup(<ChatPickList state={{ ...state, status: "not-running", chats: [] }} chat="" onPick={() => {}} again={() => {}} />);
-  expect(down).toContain("@family_bot&#x27;s channel isn&#x27;t running, so nothing reads the bot now");
+  expect(down).toContain("@family_bot&#x27;s channel isn&#x27;t running yet, so nothing reads the bot now: its groups show here once it does");
   const live = renderToStaticMarkup(<ChatPickList state={{ ...state, status: "live" }} chat="" onPick={() => {}} again={() => {}} />);
   expect(live).toContain("has seen while its channels run");
   const failed = renderToStaticMarkup(<ChatPickList state={{ ...state, status: "failed", error: "Telegram getUpdates failed (409)" }} chat="" onPick={() => {}} again={() => {}} />);
@@ -135,4 +135,21 @@ test("a group picked from one token's list goes when the token changes; an id ty
   expect(chatFieldAfter(typed, { token: true })).toEqual({ value: "-1001234567890", picked: false });
   // Picked, then edited by hand: the owner's own now.
   expect(chatFieldAfter(chatFieldAfter(picked, { typed: "-421" }), { token: true })).toEqual({ value: "-421", picked: false });
+});
+
+test("a list of a bot whose channel waits to read it goes on asking, and shows the channel's groups once it reads", async () => {
+  const { clock, timers, tick } = fakeClock();
+  const { daemon, calls } = fakeCalls([{ status: "not-running", chats: [] }, { status: "not-running", chats: [] }, { status: "live", chats: [family] }]);
+  const shown: ChatPickState[] = [];
+  const session = new ChatPickSession(daemon, (state) => shown.push(state), clock);
+  session.typed("4242:token");
+  await tick(700);
+  expect(shown.at(-1)).toMatchObject({ phase: "shown", status: "not-running" });
+  expect(timers.size).toBe(1); // asked again, at the same pace
+  await tick(2000);
+  expect(shown.at(-1)).toMatchObject({ phase: "shown", status: "not-running" });
+  await tick(2000);
+  expect(shown.at(-1)).toEqual({ phase: "shown", bot: "@family_bot", status: "live", chats: [family] });
+  expect(calls.filter((call) => call.startsWith("read"))).toHaveLength(3);
+  session.close();
 });

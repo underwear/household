@@ -122,6 +122,15 @@ export class BotReservations {
     }
   }
 
+  /**
+   * The written config now gives `bot` to a channel or an inbox: a reader for a while holding it stops at once (`why`
+   * said to whoever looks at it), never waited for here; it lets the lock go once its reads have settled.
+   */
+  stopShort(bot: string, why = "a channel or inbox of this bot was saved"): void {
+    const held = this.held.get(bot);
+    if (held && short(held.reader)) held.reader.stop(why);
+  }
+
   private lock(bot: string, reader: BotReader): () => void {
     let letGo!: () => void;
     const held: Held = { reader, released: new Promise<void>((resolve) => { letGo = resolve; }) };

@@ -95,7 +95,8 @@ export class ChatPickSession {
     }
     if (generation !== this.generation) return;
     this.show({ phase: "shown", bot, ...view });
-    if (view.status === "watching" || view.status === "live") this.timer = this.clock.setTimeout(() => void this.read(generation, bot), this.options.everyMs);
+    // A channel of the bot waiting to read it (`not-running`) is asked about too: it shows once that channel reads.
+    if (view.status === "watching" || view.status === "live" || view.status === "not-running") this.timer = this.clock.setTimeout(() => void this.read(generation, bot), this.options.everyMs);
   }
 
   /** Ends what runs: the wait, the reads, and the daemon's list. */
@@ -161,7 +162,7 @@ export function ChatPickList({ state, chat, onPick, again }: { state: ChatPickSt
     : state.status === "live"
       ? `Groups ${state.bot} has seen while its channels run. Add it to another group, or mention it there, to see that one here.`
       : state.status === "not-running"
-        ? `${state.bot}'s channel isn't running, so nothing reads the bot now: see why under Channels, or type the group's id.`
+        ? `${state.bot}'s channel isn't running yet, so nothing reads the bot now: its groups show here once it does (Channels says why), or type the group's id.`
         : `Stopped looking for ${state.bot}'s groups${state.note ? `: ${state.note}` : ""}.`;
   return (
     <div className="stack gap-2">

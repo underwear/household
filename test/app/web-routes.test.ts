@@ -36,7 +36,7 @@ import { Onboarding } from "../../src/app/onboarding";
 import { ChatWatches, type ChatWatchView } from "../../src/app/chat-watches";
 import { BotReservations } from "../../src/app/bot-reservations";
 import type { SeenChat } from "../../src/core/channel";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 import { describeCredential, keyCredentialKind } from "../../src/app/credentials";
 import type { HomeVolume } from "../../src/core/names";
 
@@ -1502,12 +1502,12 @@ function chatWatchesOf(running: string, seen: SeenChat[] = []) {
   const more = (telegramApi: string): Partial<WebRoutesDeps> => {
     const watches = new ChatWatches({ reservations, live: (house, bot) => (house === "work" && applied.has(bot) ? { chats: seen, running: true } : undefined), taken: () => ["-77"], owners: () => ["100200300"] });
     servers.push({ stop: () => watches.stopAll() });
-    return { chatWatches: watches, chatWatchers: messengerSetup(telegramApi).chatWatchers };
+    return { chatWatches: watches, reservations, chatWatchers: messengerSetup(telegramApi).chatWatchers };
   };
   return { more, reservations, applied };
 }
 
-test("the groups a new bot sees: its token checked as a channel's and kept in the daemon, a short watch of its updates, ended by the form or by its channel", async () => {
+test("the groups a new bot sees: its token checked as a channel's and kept in the daemon, a short watch of its updates, ended by the form, or right at the write when a channel on its bot is saved, none of the group's messages after the save taken", async () => {
   const { more, reservations } = chatWatchesOf("telegram:4242");
   const { call, signIn, telegram, logged, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);
   await signIn();
@@ -1530,15 +1530,15 @@ test("the groups a new bot sees: its token checked as a channel's and kept in th
   ] });
   expect(telegram.sent("getUpdates").every((params) => !params.allowed_updates?.includes("callback_query"))).toBe(true); // the watch's reads, no channel's
   expect((await call("GET", `/api/houses/lab/chat-watches/${id}`)).status).toBe(404);
-  // The channel is saved, and its poller (as the reload starts it) takes the bot: the watch gives way, its reads
-  // confirmed before the poller has the bot.
+  // The channel is saved: the watch stops right at the write, before any reload gets to it, its reads confirmed.
   const added = await call("POST", "/api/houses/work/channels", { kind: "telegram-plain-group", chat: "-42", token: OTHER_BOT, pets: ["sibling"] });
   expect(added.status).toBe(201);
-  const poller = new AbortController();
-  const holding = reservations.hold("telegram:4343", { kind: "channel", words: () => "workspace work's channel Telegram Bot Group" }, poller.signal);
-  expect(await read()).toMatchObject({ status: "ended", note: "workspace work's channel Telegram Bot Group reads this bot now" });
-  const release = await holding;
-  expect(reservations.holderOf("telegram:4343")?.kind).toBe("channel");
+  expect(await read()).toMatchObject({ status: "ended", note: "a channel or inbox of this bot was saved" });
+  await waitFor(() => reservations.holderOf("telegram:4343") === undefined);
+  // What the group says from now is the channel's: the list takes none of it.
+  const said = telegram.push({ message: { message_id: 4, date: 103, chat: { id: -42, type: "group", title: "Family" } as { id: number }, from: { id: 100200300, first_name: "Oleg" }, text: "for the channel" } }, OTHER_BOT);
+  await Bun.sleep(100);
+  expect(Math.max(...telegram.sent("getUpdates").map((params) => params.offset ?? 0))).toBeLessThanOrEqual(said); // never confirmed
   const reads = telegram.sent("getUpdates");
   expect(reads.at(-1)).toMatchObject({ timeout: 0 });
   await Bun.sleep(50);
@@ -1549,7 +1549,6 @@ test("the groups a new bot sees: its token checked as a channel's and kept in th
   expect((await call("GET", `/api/houses/work/chat-watches/${id}`)).status).toBe(404);
   expect(logged.join("\n")).not.toContain(OTHER_BOT.split(":")[1]!);
   expect(telegram.conflicts).toEqual([]);
-  release?.();
 });
 
 test("the groups a running bot sees come from its channels: by a token of it or by its channel, never read a second time; other kinds and other workspaces' bots are refused", async () => {
@@ -1606,6 +1605,20 @@ test("one bot, one token: a new channel on another token of a bot the workspace 
   const added = await call("POST", "/api/houses/work/channels", { kind: "telegram-plain-group", chat: "-42", token: BOT_NEW, pets: [] });
   expect(added.status).toBe(201);
   expect((await store.load()).houses[0]!.channels.map((channel) => [channel.kind, channel.token])).toEqual([["telegram-private", BOT_NEW], ["telegram-plain-group", BOT_NEW]]);
+});
+
+test("the setup's wait for a bot is not started again (/again) once the written config gives the bot a channel, its reload failed or not", async () => {
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
+  await signIn();
+  const started = await call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-dm", token: OTHER_BOT });
+  expect(started.status).toBe(201);
+  const { id } = await started.json() as { id: string };
+  expect((await call("POST", `/api/onboarding/telegram/${id}/again`)).status).toBe(200); // nothing uses the bot yet
+  // A channel on the bot is written by hand into household.yaml; no reload has applied it (here: none runs at all).
+  await store.addChannel("work", { kind: "telegram-plain-group", chat: "-42", token: OTHER_BOT, pets: [] });
+  const again = await call("POST", `/api/onboarding/telegram/${id}/again`);
+  expect(again.status).toBe(400);
+  expect(((await again.json()) as { error: string }).error).toBe("workspace work's channel Telegram Bot Group uses this bot now: the setup cannot watch it");
 });
 
 test("a write answers once its reload is done, or after a short wait that it is still applying (a bot starting holds reloads)", async () => {
