@@ -42,3 +42,12 @@ export function placementLines(report: { unavailable?: PlacementProblem[]; onLas
     ...(report.onLast ?? []).map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}`),
   ];
 }
+
+/**
+ * What `house bot send` and `house scout send` say of a message handed over: queued behind what waits, or, its bot
+ * unable to run now, kept until it can (no depth: the daemon does not count such a queue).
+ */
+export function queuedLine(target: string, result: { activity: string; queued?: number; waiting?: true }, who: "bot" | "scout"): string {
+  if (result.waiting) return `queued for ${target}: the ${who} can't run right now (\`house status\` says why); it gets this once it can`;
+  return `queued for ${target} (${who === "bot" ? "bot is" : "it is"} ${result.activity}, ${result.queued ?? 0} waiting)`;
+}
