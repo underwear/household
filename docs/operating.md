@@ -126,13 +126,14 @@ The admin shows them under **Logs** on a bot's page. A bot that keeps trying a h
 
 ### A workspace is paused
 
-Household refuses an owner it can't use, or a budget its bots, sideworkers and scouts would go past, when you save in the admin or the CLI. Typed into `household.yaml` by hand, such a workspace holds up no other: every other workspace applies as usual, and this one is **paused** until you fix it.
+Household refuses an owner it can't use, or a budget its bots, sideworkers and scouts would go past, when you save in the admin or the CLI. Such a config can still come about: typed into `household.yaml` by hand, or saved by a CLI command that edits the file itself while Household runs, which can't count the sideworkers and scouts running then. That workspace holds up no other: every other workspace applies as usual, and this one is **paused** until you fix it. It is paused the moment Household reads such a config, by a reload or anything else that reads it (an approval, a new secret).
 
 - **Its bots wait.** Each is unavailable, needing its workspace: stopped with its VM, home, memory, scheduled tasks, grants and connected accounts kept, and its conversation not reset. This is the same whether it was running before or Household just started.
 - **Nothing of it runs or opens.** Its channels and inboxes are closed, its bots reach no host and get no secret, and no sideworker or scout starts in it, whether a bot or you ask. A network approval decided meanwhile grants nothing.
+- **Nothing of it is cleaned up meanwhile.** Its sideworkers, scout runs, grants and requests stay as they are, even for a bot the same edit removed or a feature it turned off; that takes effect once the workspace runs again.
 - **What reaches its bots waits.** Messages and inbox events stay in their queues, in order, and are delivered once it runs.
 - **Where it shows:** a banner on each of the workspace's pages and its bots' in the admin, `house status`, `house doctor` and the reload's warnings say "workspace … is paused", and why.
-- **Fix it** (the owner's id, a bot's size or the budget, or close a sideworker or scout) and reload: the workspace starts as written.
+- **Fix it** (the owner's id, a bot's size or the budget, close a sideworker or scout, or delete a kept VM) and reload: the workspace starts as written. The budget counts what will run: its enabled bots at their sizes, its sideworkers and scouts, and any VM of it still running.
 
 ### The model stops answering
 
