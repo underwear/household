@@ -12,11 +12,16 @@ import {
   type CronView,
 } from "../core/cron";
 import type { Message } from "../core/message";
+import type { MessageStatusChange, MessageStatusListeners } from "./message-status";
 
-/** Uses the daemon's SQLite connection: firing and its durable inbox entry are one transaction. */
+/**
+ * Uses the daemon's SQLite connection: firing and its durable inbox entry are one transaction. A run follows its
+ * message's status (`statusChanged`), in the transaction of the change.
+ */
 export class CronStore {
   private timezone: string;
-  constructor(private readonly db: Database) {
+  constructor(private readonly db: Database, statuses: MessageStatusListeners) {
+    statuses.on("cron", (change) => this.statusChanged(change));
     this.timezone =
       db
         .query<{ value: string }, [string]>(
@@ -137,6 +142,25 @@ export class CronStore {
         "Invalid cron schedule or IANA timezone (e.g. Europe/Madrid)",
       );
     }
+  }
+
+  /**
+   * Its message's new status, on the run: `delivered` and `finished` stamped by SQLite's clock as it reaches delivered,
+   * answered or failed, and an event. What the trigger `cron_message_status` did until core's step 2 dropped it.
+   */
+  private statusChanged({ id, to }: MessageStatusChange): undefined {
+    this.db.run(
+      `UPDATE cron_runs SET status=?1,
+        delivered=CASE WHEN ?1='delivered' THEN strftime('%Y-%m-%dT%H:%M:%fZ') ELSE delivered END,
+        finished=CASE WHEN ?1 IN ('answered','failed') THEN strftime('%Y-%m-%dT%H:%M:%fZ') ELSE finished END
+        WHERE message=?2`,
+      [to, id],
+    );
+    this.db.run(
+      "INSERT INTO cron_events (job,at,kind,detail) SELECT job,strftime('%Y-%m-%dT%H:%M:%fZ'),?1,'Message ' || ?2 FROM cron_runs WHERE message=?2",
+      [to, id],
+    );
+    return undefined;
   }
 
   private audit(id: string, kind: string, detail: string, now: number) {

@@ -14,6 +14,7 @@ import { makeId, parseId } from "../core/ids";
 import { changedLook, type ChannelFacts, type ChatRecord, type ChatSender, type Message, type MessageDraft, type MessageStatus, type PostLook } from "../core/message";
 import { coreMigrations, factsColumn, floorKey, migrate, mint } from "./sqlite-schema";
 import { MigrationRegistry, type OwnerProblem } from "./migration-registry";
+import { MessageStatusListeners } from "./message-status";
 
 export { SCHEMA_VERSION } from "./sqlite-schema";
 
@@ -24,7 +25,8 @@ export interface MessageStore {
   add(house: string, pet: string, draft: MessageDraft, status?: MessageStatus): Message;
   /**
    * Sets a message's status; with `expected`, only while it still has that one (a bot's deletion failing its queue
-   * meanwhile wins over a late outcome). Whether it was set.
+   * meanwhile wins over a late outcome). Whether it was set. A change is heard by its origin's status listeners, in
+   * its transaction.
    */
   setStatus(id: number, status: MessageStatus, expected?: MessageStatus): boolean;
   setText(id: number, text: string): void;
@@ -273,6 +275,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly agentRecords: AgentRecordStore;
   /** The owners' data its schema migration left behind as it opened (newer than this Household knows, or failed). */
   readonly dataProblems: readonly OwnerProblem[];
+  /** Who hears a message's status change, by its origin: every write of a status notifies them in its transaction. */
+  private readonly statuses = new MessageStatusListeners();
 
   /** `registry`: whose schema it migrates as it opens, after the frozen history; Household's own core unless given. */
   constructor(path: string, registry = new MigrationRegistry([coreMigrations()])) {
@@ -287,7 +291,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     } finally {
       this.db.run(`PRAGMA busy_timeout = ${timeout}`);
     }
-    this.crons = new CronStore(this.db);
+    this.crons = new CronStore(this.db, this.statuses);
     this.memory = new MemoryStore(this.db);
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
@@ -323,10 +327,15 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   }
 
   setStatus(id: number, status: MessageStatus, expected?: MessageStatus): boolean {
-    const changed = expected === undefined
-      ? this.db.run("UPDATE messages SET status = ?, updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id = ?", [status, id])
-      : this.db.run("UPDATE messages SET status = ?, updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id = ? AND status = ?", [status, id, expected]);
-    return changed.changes > 0;
+    // The status read and written under one write lock (`BEGIN IMMEDIATE`, as the single UPDATE took it), with what
+    // the listeners write: a change that rolls back takes theirs with it.
+    return this.db.transaction((): boolean => {
+      const before = this.db.query<{ origin: Message["origin"]; status: MessageStatus }, [number]>("SELECT origin, status FROM messages WHERE id = ?").get(id);
+      if (!before || (expected !== undefined && before.status !== expected)) return false;
+      this.db.run("UPDATE messages SET status = ?, updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id = ?", [status, id]);
+      if (before.status !== status) this.statuses.notify({ id, origin: before.origin, from: before.status, to: status });
+      return true;
+    }).immediate();
   }
 
   setText(id: number, text: string): void {
@@ -364,7 +373,11 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
 
   forgetBot(house: string, pet: string): void {
     this.db.transaction(() => {
+      const failing = this.db
+        .query<{ id: number; origin: Message["origin"]; status: MessageStatus }, [string, string]>("SELECT id, origin, status FROM messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered') ORDER BY id")
+        .all(house, pet);
       this.db.run("UPDATE messages SET status = 'failed', updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", [house, pet]);
+      for (const { id, origin, status } of failing) this.statuses.notify({ id, origin, from: status, to: "failed" });
       this.crons.purge(house, pet);
       this.memory.purge(house, pet);
       this.db.run("DELETE FROM chat_journal WHERE house = ? AND pet = ?", [house, pet]);

@@ -621,8 +621,15 @@ function agentsFromRecords(db: StepDatabase): undefined {
   return undefined;
 }
 
+/**
+ * Core's step 2 (F4): no trigger couples two owners' tables (contract §4.3). A cron message's status change moves its
+ * run through the store's status listeners (`MessageStatusListeners`, infra/message-status.ts), in the transaction of
+ * the change, as the trigger did. `IF EXISTS`: a database that has it not (dropped by hand) upgrades the same.
+ */
+const cronTriggerDropped = "DROP TRIGGER IF EXISTS cron_message_status;";
+
 /** Household's own schema changes after the frozen history, in order (owner `core`). Append only. */
-export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords];
+export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped];
 
 /** Household's own owner: required (no database opens without it). */
 export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migrations: CORE_MIGRATIONS, required: true });

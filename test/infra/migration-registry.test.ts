@@ -174,18 +174,22 @@ test("a database v0.15 left (user_version 24, with data) upgrades: nothing chang
   upgraded.close();
 });
 
-test("a fresh database's schema is v0.15's plus owner_versions and core's own steps (B15: the agents' records)", () => {
+test("a fresh database's schema is v0.15's plus owner_versions and core's own steps (B15: the agents' records; F4: no cron trigger)", () => {
   const old = new Database(":memory:");
   historyTo(old, V015);
   const path = join(tempDir(), "household.db");
   new SqliteStore(path).close();
   const fresh = new Database(path);
-  expect(schemaOf(fresh).filter((row) => row.tbl_name !== "owner_versions" && row.tbl_name !== "agents")).toEqual(schemaOf(old));
+  // v0.15's trigger moving a cron run with its message's status: core's second step (F4) dropped it.
+  const cronTrigger = (row: SchemaRow) => row.type === "trigger" && row.name === "cron_message_status";
+  expect(schemaOf(old).filter(cronTrigger)).toHaveLength(1);
+  expect(schemaOf(fresh).filter((row) => row.tbl_name !== "owner_versions" && row.tbl_name !== "agents")).toEqual(schemaOf(old).filter((row) => !cronTrigger(row)));
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "owner_versions").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_owner_versions_1"], ["table", "owner_versions"]]);
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "agents").map(({ type, name }) => [type, name])).toEqual([["index", "agents_by_name"], ["index", "sqlite_autoindex_agents_1"], ["table", "agents"]]);
   expect(ownerVersions(fresh)).toEqual([{ owner: "core", version: CORE_MIGRATIONS.length }]);
-  // The bridge: core starts at 0 where the history ends; its first step (B15) made the agents' records.
-  expect(CORE_MIGRATIONS.length).toBe(1);
+  // The bridge: core starts at 0 where the history ends; its first step (B15) made the agents' records, its second (F4)
+  // dropped the cron trigger.
+  expect(CORE_MIGRATIONS.length).toBe(2);
   fresh.close();
   old.close();
 });

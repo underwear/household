@@ -558,7 +558,10 @@ up and writes its result on it once the change is over. Every interface lists co
   declared in `core/house-inboxes.ts`; `infra/inbox-pollers.ts` has an exhaustive registry, so a new kind without a
   poller does not compile. Progress is saved before any chat or VM work.
 - **Scheduled tasks** (`app/crons.ts`, `infra/cron-store.ts`): a host scheduler in the household timezone. Firing a
-  job and queuing its message commit in one transaction; a dispatched task is never re-run automatically.
+  job and queuing its message commit in one transaction; a dispatched task is never re-run automatically. A run follows
+  its message's status through the store's status listeners (`infra/message-status.ts`, registered by origin): every
+  status write notifies them in its own transaction, so a run moves with its message or not at all. No trigger couples
+  the tables (core's step 2 dropped `cron_message_status`).
 - **Sideworkers** (`app/sideworkers.ts`): bots a bot starts, kept in the database rather than household.yaml (they
   survive restarts) and added at every reload, with their own VM and private home and the parent's home mounted. In a
   git repository each gets its own worktree by default (`app/sideworker-workspace.ts`).
