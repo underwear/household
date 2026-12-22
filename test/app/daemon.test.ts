@@ -24,7 +24,8 @@ import { fakeClock, tempDir, waitFor } from "../helpers";
 import type { HouseView } from "../../src/app/web-views";
 import { FakeChannel, text } from "./fake-channel";
 import { testServices } from "./test-services";
-import type { HostNetworkPlane } from "../../src/app/host-network-plane";
+import { HostNetworkPlane } from "../../src/app/host-network-plane";
+import { PetTokenRegistry } from "../../src/infra/pet-token-registry";
 import { FakeRuntime } from "./fake-runtime";
 import { channelKey } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
@@ -1863,9 +1864,11 @@ test("a deleted bot's admission is pruned once a reload follows its deletion: wh
   } finally { await daemon.stop(); }
 });
 
-test("the daemon refuses a gateway that checks another revocation set than its own", async () => {
-  const { deps } = setup();
+test("the daemon refuses a gateway that checks no revocation set, or another than its own", async () => {
+  const { paths, deps } = setup();
   await expect(startDaemon({ ...deps, revocations: new Revocations() })).rejects.toThrow("the gateway checks another revocation set than the daemon's");
+  const ungated = new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens: new PetTokenRegistry(join(paths.stateDir, "pet-tokens.json")), guestHost: "127.0.0.1", proxyPort: 0, relayPort: 0 });
+  await expect(startDaemon({ ...deps, network: ungated })).rejects.toThrow("the gateway checks no revocation set: give it the daemon's");
 });
 
 test("a stop queued for a bot found unable to run never stops it once a reload ahead of it placed it again", async () => {

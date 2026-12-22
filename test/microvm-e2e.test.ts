@@ -33,6 +33,7 @@ import { fakeTelegram } from "./fake-telegram";
 import { waitFor } from "./helpers";
 import { callControl } from "../src/infra/control-socket";
 import type { ApiAnswer } from "../src/app/daemon";
+import { Revocations } from "../src/app/revocations";
 
 /** Removes a VM the test owns outright, by name (`removeContainerIf` with nothing to check). */
 const removeByName = (runtime: { removeContainerIf(name: string, expected: Readonly<Record<string, string>>): Promise<unknown> }, name: string) => runtime.removeContainerIf(name, {});
@@ -103,9 +104,11 @@ beforeAll(async () => {
   telegram = fakeTelegram(BOT);
   store = new SqliteStore(paths.database);
   const tokens = new PetTokenRegistry(join(paths.stateDir, "pet-tokens.json"));
+  const revocations = new Revocations();
   deps = () => ({
     paths, config: new ConfigStore(paths.configFile), agents: new Map([[house, agent]]),
-    network: new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, proxyPort: proxyPort!, relayPort: relayPort!, upstreamCa: readFileSync(tls.files.caCert, "utf8") }),
+    network: new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, proxyPort: proxyPort!, relayPort: relayPort!, upstreamCa: readFileSync(tls.files.caCert, "utf8"), gate: revocations }),
+    revocations,
     pets: new PetPlane(runtime!, join(paths.tlsDir, "ca.crt"), instanceId(paths.stateDir), 30_000, { host: runtime!.host, proxyPort: proxyPort!, relayPort: relayPort!, tokenFor: (identity) => tokens.tokenFor(identity) }),
     events: new EventLog(paths.eventLog, () => {}), messages: store!, records: store!, sessions: store!,
     history: { search: async () => ({ records: [], more: false }) },
