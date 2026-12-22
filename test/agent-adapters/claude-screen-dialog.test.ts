@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { chooseOnScreen, claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 import type { Exec, ScreenDialog } from "../../src/core/agent";
-import { sameScreenDialog, screenDialogOf, unnumberedKeys } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
+import { sameAsked, sameScreenDialog, screenDialogOf, unnumberedKeys } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
 
 const screen = (name: string) => readFileSync(join(import.meta.dir, "screens", `${name}.txt`), "utf8");
 const plainOf = (raw: string) => raw.replace(/\x1b\[[0-9;]*m/g, "");
@@ -82,8 +82,9 @@ test("the unnumbered workspace-trust confirmation is readable and only an explic
   pane.mode = "1";
   expect(await chooseFast(exec, trust, "trust")).toBe("not-pressed");
   pane.mode = "0";
+  // Another trust question in its place: the one asked is gone, nothing is pressed.
   pane.shown = raw.replace("/tmp/fresh-work", "/tmp/another-project");
-  expect(await chooseFast(exec, trust, "trust")).toBe("not-pressed");
+  expect(await chooseFast(exec, trust, "trust")).toBe("gone");
   pane.shown = raw;
   expect(await chooseFast(exec, trust, "Down")).toBe("not-pressed");
   expect(pane.keys).toEqual([]);
@@ -139,7 +140,7 @@ test("an option is pressed only while the same dialog is still drawn, and never 
   expect(await chooseFast(exec, read, "1")).toBe("not-pressed");
   pane.mode = "0";
   pane.shown = perm.replace("date > now.txt\n╌", "rm -rf /\n╌");
-  expect(await chooseFast(exec, read, "1")).toBe("not-pressed");
+  expect(await chooseFast(exec, read, "1")).toBe("gone");
   pane.shown = screen("idle");
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toBeUndefined();
   expect(pane.keys).toHaveLength(1);
@@ -165,7 +166,8 @@ test("auto mode's billing notice (2.1.354, captured live) is a dialog with Conti
   pane.shown = raw;
   for (const key of ["1", "Enter", "trust", "decline"]) expect(await chooseFast(exec, notice, key)).toBe("not-pressed");
   pane.shown = screen("idle");
-  expect(await chooseFast(exec, notice, "continue")).toBe("not-pressed");
+  expect(await chooseFast(exec, notice, "continue")).toBe("gone");
+  // Another gateway named: the card would read the same, so it is neither pressed nor taken for gone.
   pane.shown = raw.replace("127.0.0.1:18080", "gateway.example.test");
   expect(await chooseFast(exec, notice, "continue")).toBe("not-pressed");
   expect(pane.keys).toHaveLength(2);
@@ -184,10 +186,16 @@ test("a key goes to a dialog only once it is drawn the same twice: Claude, which
   pane.frames.push(lines.slice(0, lines.findIndex(line => line.includes("❯"))).join("\n"));
   expect(await chooseFast(exec, trust, "decline")).toBe("taken");
   expect(pane.keys).toEqual([["Enter"]]);
-  // A dialog that never draws the same twice gets no key at all.
+  // A spinner or a subagent's progress above the dialog does not keep it from holding still.
   let frame = 0;
+  const spinning = fakePane(plain);
+  spinning.pane.view = () => `✻ Working… ${++frame}s\n${spinning.pane.shown}`;
+  expect(await chooseFast(spinning.exec, trust, "decline")).toBe("taken");
+  expect(spinning.pane.keys).toEqual([["Enter"]]);
+  // A dialog whose own lines never draw the same twice gets no key at all.
+  const menu = trustMenu(plain);
   const restless = fakePane(plain);
-  restless.pane.view = () => `${plain}\n${++frame}`;
+  restless.pane.view = () => (++frame % 2 ? menu.no : menu.yes);
   expect(await chooseOnScreen(restless.exec, trust, "decline", { settleMs: 1, lookMs: 1 })).toBe("not-pressed");
   expect(restless.pane.keys).toEqual([]);
   // Nor one that cannot be read at all.
@@ -213,6 +221,30 @@ test("the trust menu gets Enter only once the owner's option is highlighted, and
   const swapped = fakePane(menu.no, (_keys, pane) => { pane.shown = menu.yes.replace("trust-fixture", "other-repository"); });
   expect(await chooseFast(swapped.exec, trust, "trust")).toBe("not-taken");
   expect(swapped.pane.keys).toEqual([["Down"]]);
+});
+
+test("before the press: a dialog dismissed while it settles is gone, and nothing is pressed", async () => {
+  const plain = plainOf(screen("worktree-trust-2.1.354"));
+  const { pane, exec } = fakePane(screen("idle"));
+  pane.frames.push(plain);
+  expect(await chooseFast(exec, screenDialogOf(plain)!, "decline")).toBe("gone");
+  expect(pane.keys).toEqual([]);
+});
+
+test("after the press: blank frames, however many alike, and the same dialog wrapped otherwise are never taken", async () => {
+  const perm = screen("perm");
+  const read = screenDialogOf(perm)!;
+  const blank = fakePane(perm, (_keys, pane) => { pane.shown = "\n".repeat(40); });
+  expect(await chooseFast(blank.exec, read, "1")).toBe("not-taken");
+  expect(blank.pane.keys).toHaveLength(1);
+  // A resized window wraps the same question otherwise: still that dialog, not another one.
+  const rewrapped = perm.replace("Write current date to now.txt", "Write current date\n   to now.txt");
+  expect(screenDialogOf(rewrapped)).toBeDefined();
+  expect(sameScreenDialog(screenDialogOf(rewrapped)!, read)).toBe(false);
+  expect(sameAsked(screenDialogOf(rewrapped)!, read)).toBe(true);
+  const resized = fakePane(perm, (_keys, pane) => { pane.shown = rewrapped; });
+  expect(await chooseFast(resized.exec, read, "1")).toBe("not-taken");
+  expect(resized.pane.keys).toHaveLength(1);
 });
 
 test("after the press: taken once the input box is back or another screen holds still; a torn frame, a miss or the same dialog is not taken", async () => {

@@ -842,18 +842,20 @@ export class Delivery {
       }
       // A choice that failed midway may or may not have pressed its key: unknown, and not counted as answered.
       const choice = await screen.choose(this.execIn(house, pet), read, chosen.key).catch(() => "unknown" as const);
-      if (choice !== "taken") {
+      if (choice !== "taken" && choice !== "gone") {
         // It still waits in the terminal, and the person is told so.
         this.events.info(choice === "not-pressed"
           ? `${name}: the dialog on screen changed before its answer came; nothing pressed`
           : choice === "not-taken"
-            ? `${name}: the answer from the chat did not take on screen (${chosen.key}); the dialog stays in the terminal`
+            ? `${name}: the answer from the chat was not confirmed on screen (${chosen.key}); the dialog stays in the terminal`
             : `${name}: answering the dialog on screen failed; whether ${chosen.key} was pressed is unknown, and the dialog stays in the terminal`);
         this.report({ kind: "dialog", house, pet, dialog: "unknown" });
         return;
       }
-      this.events.info(`${name}: dialog on screen answered from the chat (${chosen.key})`);
-      // Answered, it is gone: a next one on screen is a new dialog, asked anew; waiting messages need not wait for a look.
+      this.events.info(choice === "taken"
+        ? `${name}: dialog on screen answered from the chat (${chosen.key})`
+        : `${name}: the dialog on screen was gone before its answer came (answered in the terminal?); nothing pressed`);
+      // Answered, or gone without its answer: either way it is gone: a next one on screen is a new dialog, asked anew; waiting messages need not wait for a look.
       box.dialogState.remove(opened);
       if (box.screenDialog === opened) box.screenDialog = undefined;
       this.watchDialogs(house, pet, box);
