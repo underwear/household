@@ -13,6 +13,7 @@ import { phoneDigits, whatsappCatalog, whatsappOperation, whatsappApprovalPrevie
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorWrites } from "./connector-writes";
 import { TokenBucket } from "./token-bucket";
+import type { CallerGate } from "./revocations";
 
 export interface WhatsAppConnectorFiles {
   read(caller: PetIdentity, path: string, maxBytes: number): Promise<Uint8Array>;
@@ -53,7 +54,7 @@ export class WhatsAppConnectors {
   private budgets = new Map<string, TokenBucket>();
   private started = false;
   private stopped = false;
-  constructor(private store: KeyValueStore, private data: WhatsAppStore, private files?: WhatsAppConnectorFiles, private writes?: ConnectorWrites, private factory: WhatsAppClientFactory = baileysClients(), private now = Date.now, private log?: (text: string) => void, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {}
+  constructor(private store: KeyValueStore, private data: WhatsAppStore, private files?: WhatsAppConnectorFiles, private writes?: ConnectorWrites, private factory: WhatsAppClientFactory = baileysClients(), private now = Date.now, private log?: (text: string) => void, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {}
 
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
@@ -266,9 +267,9 @@ export class WhatsAppConnectors {
     await this.forget(c);
   }
 
-  available(caller: PetIdentity) { return mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
+  available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
-  private usable(caller: PetIdentity, c: Connection) { return c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
   accounts(caller: PetIdentity) {
     return this.read().filter(c => this.usable(caller, c)).map(c => {
       const v = this.view(c);

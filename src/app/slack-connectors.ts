@@ -12,6 +12,7 @@ import { slackRead, slackWrite, slackOAuth, SlackReadError, type SlackFetch } fr
 import { slackCatalog, slackOperation, slackHasScope, slackApprovalPreview } from "../infra/slack/operations";
 import { slackDownload, slackUpload, SLACK_FILE_MAX_BYTES, type SlackUploadParams } from "../infra/slack/files";
 import { TokenBucket } from "./token-bucket";
+import type { CallerGate } from "./revocations";
 
 export interface SlackConnectorFiles {
   read(caller: PetIdentity, path: string, maxBytes: number): Promise<Uint8Array>;
@@ -56,7 +57,7 @@ export class SlackConnectors {
   private generation = 0;
   private pending = new Map<string, Pending>();
   private refreshes = new Map<string, Promise<string>>();
-  constructor(private store: KeyValueStore, private fetcher: SlackFetch = fetch, private clientId = slackClientId(), private now = Date.now, private files?: SlackConnectorFiles, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {}
+  constructor(private store: KeyValueStore, private fetcher: SlackFetch = fetch, private clientId = slackClientId(), private now = Date.now, private files?: SlackConnectorFiles, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {}
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
   private view(c: Connection): SlackConnectionView {
@@ -214,9 +215,9 @@ export class SlackConnectors {
     // Revoked at Slack too, so the token is dead everywhere; best effort: offline, it is gone from here all the same.
     void slackRead(this.fetcher, gone.token, "auth.revoke").catch(() => {});
   }
-  available(caller: PetIdentity) { return mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
+  available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
-  private usable(caller: PetIdentity, c: Connection) { return c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
   accounts(caller: PetIdentity) {
     return this.read().filter(c => this.usable(caller, c)).map(c => this.view(c));
   }

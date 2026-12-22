@@ -8,6 +8,9 @@ import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { KeeperOptions } from "../../src/app/subscription-keys";
 import { GoogleConnectors } from "../../src/app/google-connectors";
+import { MicrosoftConnectors } from "../../src/app/microsoft-connectors";
+import { SlackConnectors } from "../../src/app/slack-connectors";
+import { MailConnectors } from "../../src/app/mail-connectors";
 import { openChannels } from "../../src/app/channels";
 import type { Opened } from "../../src/app/chat";
 import { WebChannel } from "../../src/channel-adapters/web";
@@ -70,6 +73,7 @@ function setup() {
     agents,
     host: HOST,
     network: network(),
+    revocations: services.revocations,
     pets: services.pets,
     events: new EventLog(paths.eventLog, (line) => lines.push(line)),
     messages: store,
@@ -94,7 +98,7 @@ function setup() {
     sessions: store,
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html><title>Household</title>"), type: "text/html;charset=utf-8" }]]),
   };
-  return { paths, config, runtime, lines, deps, network, channels };
+  return { paths, config, runtime, lines, deps, network, channels, services };
 }
 
 const status = (socket: string) => callControl<StatusReport>(socket, "/status");
@@ -1730,6 +1734,114 @@ test("a bot found unable to run loses its access before anything waits on what w
   } finally { letTypingEnd(); callers.mockRestore(); await daemon.stop(); }
  }
 }, 30_000);
+
+/**
+ * Each connector service the daemon makes, as it is first told its workspaces; and a way to make a kind's next update
+ * fail (its store, say). Restored by `restore`.
+ */
+function connectorServices() {
+  const kinds = { google: GoogleConnectors, microsoft: MicrosoftConnectors, slack: SlackConnectors, mail: MailConnectors } as const;
+  const made = new Map<keyof typeof kinds, { available(caller: { house: string; pet: string }): boolean }>();
+  const failing = new Set<keyof typeof kinds>();
+  const updated: (keyof typeof kinds)[] = [];
+  const spies = Object.entries(kinds).map(([name, kind]) => {
+    const original = kind.prototype.setHouses;
+    return spyOn(kind.prototype, "setHouses").mockImplementation(function (this: InstanceType<typeof kind>, houses: House[]) {
+      const key = name as keyof typeof kinds;
+      made.set(key, this);
+      if (failing.delete(key)) throw new Error("its store could not be written");
+      updated.push(key);
+      return (original as (houses: House[]) => void).call(this, houses);
+    });
+  });
+  return {
+    available: (pet: string) => Object.fromEntries([...made].map(([name, service]) => [name, service.available({ house: "work", pet })])),
+    fail: (name: keyof typeof kinds) => failing.add(name),
+    updated,
+    restore: () => { for (const spy of spies) spy.mockRestore(); },
+  };
+}
+
+/** A bot on a sign-in the test turns off and on (`signedIn`), beside one on a plain key, both in the work chat. */
+async function signedInBots(withConnectors: ReturnType<typeof connectorServices>) {
+  const env = setup();
+  env.runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester("refuse"));
+  const sign = { in: true };
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, sign.in ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
+  await env.config.createHouse("work");
+  await env.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await env.config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await env.config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await connect(env.config, "work");
+  const daemon = await startDaemon({ ...env.deps, agents, keepers, networkResolve: async () => ["140.82.112.6"] });
+  const plane = planes.get(env.paths.stateDir)!;
+  /** A grant update (the owner allowing sibling a host): it applies the network, and so finds what the sign-in is now. */
+  const grant = async (domain: string) => {
+    const channel = env.channels.get("work")!;
+    const before = channel.calls.length;
+    const pending = callMcp(env.paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain, reason: "GitHub API for the requested issue lookup" } } });
+    await waitFor(() => channel.calls.slice(before).some((line) => line.includes(`wants to reach ${domain}</b>`)));
+    await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
+    return pending;
+  };
+  /** How the relay and the agent API take chair now: its relay status with its token, and its tools' count. */
+  const chairAccess = async (token: string, headers: Record<string, string>) => {
+    const relay = (await fetch(`${plane.relayUrl}/events`, { method: "POST", body: "{}", headers: { "x-household-token": token } })).status;
+    const tools = ((await (await fetch(`${policyOf(env.paths).agentApi}/mcp`, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })).json()) as { result: { tools: unknown[] } }).result.tools.length;
+    return { relay: relay === 403 ? "refused" : "taken", tools: tools > 0 ? "some" : "none", connectors: withConnectors.available("chair") };
+  };
+  return { ...env, daemon, plane, sign, grant, chairAccess };
+}
+
+test("a bot found unable to run is refused at the gateway, the relay, the agent API and every connector at once: before its publication is done; placed again, it is admitted again", async () => {
+  const connectors = connectorServices();
+  const env = await signedInBots(connectors);
+  const { promise: published, resolve: letPublish } = Promise.withResolvers<void>();
+  try {
+    const token = env.services.tokens.tokenFor({ house: "work", pet: "chair" });
+    const all = { google: true, microsoft: true, slack: true, mail: true };
+    expect(await env.chairAccess(token, relayed(env.paths, "chair"))).toEqual({ relay: "taken", tools: "some", connectors: all });
+    // Its sign-in goes; a grant update finds it, and its publication (certificates first) is held open.
+    const publish = env.plane.reconcile.bind(env.plane);
+    let holding = false;
+    const held = spyOn(env.plane, "reconcile").mockImplementation(async (...args) => { holding = true; await published; return publish(...args); });
+    env.sign.in = false;
+    const granted = env.grant("api.github.com");
+    await waitFor(() => holding);
+    // Still in the published policy, and refused everywhere all the same.
+    expect(policyOf(env.paths).tokens.map(({ pet }) => pet)).toContain("chair");
+    const none = { google: false, microsoft: false, slack: false, mail: false };
+    expect(await env.chairAccess(token, relayed(env.paths, "chair"))).toEqual({ relay: "refused", tools: "none", connectors: none });
+    letPublish();
+    await granted;
+    held.mockRestore();
+    // Signed in again: the reload that places it admits it again, on its new token.
+    env.sign.in = true;
+    await callControl(env.paths.socket, "/reload");
+    const again = env.services.tokens.tokenFor({ house: "work", pet: "chair" });
+    expect(await env.chairAccess(again, relayed(env.paths, "chair"))).toEqual({ relay: "taken", tools: "some", connectors: all });
+  } finally { letPublish(); connectors.restore(); await env.daemon.stop(); }
+}, 20_000);
+
+test("a connector whose update fails holds up no other, lifts no revocation, and keeps no stop from being queued", async () => {
+  const connectors = connectorServices();
+  const env = await signedInBots(connectors);
+  try {
+    const token = env.services.tokens.tokenFor({ house: "work", pet: "chair" });
+    env.sign.in = false;
+    connectors.fail("google");
+    connectors.updated.length = 0;
+    env.runtime.calls = [];
+    await env.grant("api.github.com");
+    // Google's update failed: the others are told all the same, and chair is refused by every connector.
+    await waitFor(() => connectors.updated.includes("microsoft"));
+    expect(connectors.updated.slice(0, 3)).toEqual(["microsoft", "mail", "slack"]);
+    expect(await env.chairAccess(token, relayed(env.paths, "chair"))).toEqual({ relay: "refused", tools: "none", connectors: { google: false, microsoft: false, slack: false, mail: false } });
+    expect(env.lines.some((line) => line.includes("a connector's callers could not be updated"))).toBe(true);
+    await waitFor(() => env.runtime.calls.includes("stop household.work.chair"));
+  } finally { connectors.restore(); await env.daemon.stop(); }
+}, 20_000);
 
 test("a stop queued for a bot found unable to run never stops it once a reload ahead of it placed it again", async () => {
   const { paths, config, runtime, deps, channels, lines } = setup();

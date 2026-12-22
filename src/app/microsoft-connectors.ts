@@ -10,6 +10,7 @@ import type { KeyValueStore } from "../infra/sqlite-store";
 import { microsoftClient, MICROSOFT_AUTHORITY, microsoftJson, MicrosoftHttpError, type MicrosoftFetch } from "../infra/microsoft/client";
 import { microsoftCatalog, microsoftPage, microsoftRequest, microsoftApprovalPreview } from "../infra/microsoft/operations";
 import { TokenBucket } from "./token-bucket";
+import type { CallerGate } from "./revocations";
 
 const KEY = "house.connectors.microsoft.v1";
 interface Connection extends MicrosoftConnectionView { house: string; subject: string; clientId: string; accessToken: string; refreshToken: string; expiresAt: number }
@@ -30,7 +31,7 @@ export class MicrosoftConnectors {
   private refreshes = new Map<string, Promise<string>>();
   private active = new Map<string, AbortController>();
   private budgets = new Map<string, TokenBucket>();
-  constructor(private store: KeyValueStore, private client = microsoftClient(), private fetcher: MicrosoftFetch = fetch, private now = Date.now, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {}
+  constructor(private store: KeyValueStore, private client = microsoftClient(), private fetcher: MicrosoftFetch = fetch, private now = Date.now, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {}
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
   private view(c: Connection): MicrosoftConnectionView { return { writePolicy: connectorWritePolicy(c.writePolicy, c.writable), id: c.id, account: c.account, displayName: c.displayName, writable: c.writable, pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect || c.clientId !== this.client.id }; }
@@ -180,9 +181,9 @@ export class MicrosoftConnectors {
     this.abort(id); this.write(items.filter(c => c.house !== house || c.id !== id));
     // Local removal; account-wide provider consent revocation is a separate owner action.
   }
-  available(caller: PetIdentity) { return mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
+  available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
-  private usable(caller: PetIdentity, c: Connection) { return c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
   accounts(caller: PetIdentity) { return this.read().filter(c => this.usable(caller, c)).map(c => this.view(c)); }
   catalog(caller: PetIdentity) { const accounts = this.accounts(caller); return accounts.length ? microsoftCatalog(accounts.some(c => c.writable && c.writePolicy !== "disabled")) : []; }
   private allowed(caller: PetIdentity, id: string, write = false) {

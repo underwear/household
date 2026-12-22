@@ -12,6 +12,7 @@ import { boundedBytes, boundedText, googleClient, googleJson, GoogleHttpError, M
 import { composeDraft, decodeMail, draftMessage, DRIVE_EXPORTS, googleRequest, operationCatalog, googleApprovalPreview, MAX_DRAFT_ATTACHMENT_BYTES, recipientAddresses, recipientLine, type MailAttachment } from "../infra/google/operations";
 import { TokenBucket } from "./token-bucket";
 import { storableName } from "../infra/pet-inbox";
+import type { CallerGate } from "./revocations";
 
 const KEY = "house.connectors.google.v1";
 interface Connection extends GoogleConnectionView { house: string; subject: string; accessToken: string; refreshToken: string; expiresAt: number }
@@ -65,7 +66,7 @@ export class GoogleConnectors {
   private budgets = new Map<string, TokenBucket>();
   /** The drafts (`Google account/draft`) with a card to send them waiting: one at a time each. */
   private draftsAwaiting = new Set<string>();
-  constructor(private store: KeyValueStore, private client = googleClient(), private fetcher: GoogleFetch = fetch, private now = Date.now, private writes?: ConnectorWrites, private files?: GoogleFiles, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {}
+  constructor(private store: KeyValueStore, private client = googleClient(), private fetcher: GoogleFetch = fetch, private now = Date.now, private writes?: ConnectorWrites, private files?: GoogleFiles, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {}
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
   private view(c: Connection): GoogleConnectionView {
@@ -209,9 +210,9 @@ export class GoogleConnectors {
     // Google revocation affects the entire shared client grant, including other houses/installations.
     // Disconnect deletes this local connection only; the UI links to Google's account-wide revocation.
   }
-  available(caller: PetIdentity) { return mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
+  available(caller: PetIdentity) { return !this.gate?.revoked(caller) && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
-  private usable(caller: PetIdentity, c: Connection) { return c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
   accounts(caller: PetIdentity) {
     return this.read().filter(c => this.usable(caller, c)).map(c => this.view(c));
   }

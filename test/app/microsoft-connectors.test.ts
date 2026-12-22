@@ -8,6 +8,7 @@ import { microsoftRequest, microsoftPage } from "../../src/infra/microsoft/opera
 import { microsoftClient, microsoftText, type MicrosoftFetch } from "../../src/infra/microsoft/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
+import { Revocations, type CallerGate } from "../../src/app/revocations";
 
 const caller = { house: "home", pet: "alice" };
 test("Microsoft modes gate mutations and cancel a pending write when access changes", async () => {
@@ -30,6 +31,24 @@ test("Microsoft modes gate mutations and cancel a pending write when access chan
   expect(cards).toBe(2);
   const readOnly = await s.connect(); s.service.setPets("home", readOnly, ["alice"], "auto");
   await expect(s.service.request(caller, readOnly, "todo.lists.create", { displayName: "No grant" })).rejects.toThrow();
+});
+
+test("a bot revoked while its approval is pending: the owner's approval executes nothing, and it reads nothing more until admitted again", async () => {
+  let answer!: (v: "approved") => void;
+  const revocations = new Revocations();
+  const s = setup({ ask: async () => new Promise(r => { answer = r; }) }, revocations), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const count = s.calls.length;
+  const pending = s.service.request(caller, id, "todo.lists.create", { displayName: "New list" }, undefined, "create-1");
+  await Bun.sleep(5);
+  // Revoked live: no update of this connector's callers is needed (or made) for it to hold.
+  revocations.revoke([caller]);
+  answer("approved");
+  await expect(pending).rejects.toThrow();
+  expect(s.calls).toHaveLength(count);
+  expect([s.service.available(caller), s.service.accounts(caller)]).toEqual([false, []]);
+  revocations.lift([caller]);
+  expect(s.service.available(caller)).toBe(true);
 });
 
 test("Microsoft approval enrollment requests Tasks.ReadWrite", async () => {
@@ -55,7 +74,7 @@ test("Microsoft approval uses tokens refreshed by a read while the card was pend
   expect(new Headers(s.calls.at(-1)!.init!.headers).get("authorization")).toBe("Bearer rotated-access");
   expect(s.service.list("home").connections[0]!.needsReconnect).toBe(false);
 });
-function setup(approval?: ConnectorWriteApproval) {
+function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   let now = 1_000_000, refreshes = 0, identity = "account-1";
   const calls: { url: string; init?: RequestInit }[] = [];
   let api: MicrosoftFetch = async () => Response.json({ value: [] });
@@ -75,7 +94,7 @@ function setup(approval?: ConnectorWriteApproval) {
   const writes = new ConnectorWrites(store, approval);
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new MicrosoftConnectors(store, { id: "client-id" }, fetcher, () => now, writes, (c) => lives.get(c.pet));
+  const service = new MicrosoftConnectors(store, { id: "client-id" }, fetcher, () => now, writes, (c) => lives.get(c.pet), gate);
   service.setHouses([house, { ...house, name: "other" }]);
   const advance = (ms = 5000) => { now += ms; };
   const begin = (write = false) => service.begin("home", { pets: ["alice"], write }, "session");

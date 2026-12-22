@@ -10,6 +10,7 @@ import type { KeyValueStore } from "../infra/sqlite-store";
 import { mailDriver, mailErrorText, MailTransportError, type MailDriver } from "../infra/mail/client";
 import { mailCatalog, mailOperation, mailApprovalPreview } from "../infra/mail/operations";
 import { TokenBucket } from "./token-bucket";
+import type { CallerGate } from "./revocations";
 
 const KEY = "house.connectors.mail.v1", SENDS = "house.connectors.mail.sends.v1", USED = "house.connectors.mail.used.v1.";
 const MAX_ATTACHMENT = 25 * 1024 * 1024, APPROVAL_MS = 10 * 60_000;
@@ -40,7 +41,7 @@ export class MailConnectors {
   private budgets = new Map<string, TokenBucket>();
   private stopped = false;
   /** `incarnation`: the caller's live incarnation: a send is its bot's, never a bot's made later under its name. */
-  constructor(private store: KeyValueStore, private files: MailFiles, private approval?: MailApproval, private driver: MailDriver = mailDriver, private now = Date.now, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined) {
+  constructor(private store: KeyValueStore, private files: MailFiles, private approval?: MailApproval, private driver: MailDriver = mailDriver, private now = Date.now, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {
     // A crash is never a reason to resend or honor an approval from a lost call.
     const sends = this.sends();
     for (const s of sends) {
@@ -86,9 +87,9 @@ export class MailConnectors {
     if (!chosen) throw new HouseholdError("Select enabled bots from this workspace");
     return chosen;
   }
-  available(caller: PetIdentity) { return !this.stopped && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
+  available(caller: PetIdentity) { return !this.gate?.revoked(caller) && !this.stopped && mayUseConnectors(workspacePets(this.houses, caller.house), caller.pet); }
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
-  private usable(caller: PetIdentity, c: Connection) { return !this.stopped && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
+  private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && !this.stopped && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), c.pets, caller.pet); }
   accounts(caller: PetIdentity) {
     return this.connections().filter(c => this.usable(caller, c)).map(c => ({ id: c.id, title: c.title, email: c.email, sendPolicy: c.sendPolicy, writePolicy: mailWritePolicy(c), allowManage: c.allowManage, draftsFolder: c.draftsFolder, trashFolder: c.trashFolder }));
   }

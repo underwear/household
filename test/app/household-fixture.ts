@@ -91,7 +91,7 @@ export async function householdFixture() {
   const channels = new Map<string, FakeChannel>();
   const services = testServices(paths, runtime);
   const deps = (store: SqliteStore) => ({
-    paths, config, agents, pets: services.pets,
+    paths, config, agents, pets: services.pets, revocations: services.revocations,
     events: new EventLog(paths.eventLog, (line) => lines.push(line)),
     messages: store, records: store, sessions: store,
     crons: store.crons, memory: store.memory, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,

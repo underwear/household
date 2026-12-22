@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { Revocations, type CallerGate } from "../../src/app/revocations";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import net from "node:net";
@@ -11,7 +12,7 @@ import { PetTokenRegistry } from "../../src/infra/pet-token-registry";
 import { tempDir, waitFor } from "../helpers";
 
 /** `resolve`: the DNS a host that may reach public addresses only is looked up in (default: the system's). */
-async function setup(resolve?: (host: string) => Promise<string[]>, meter?: Meter) {
+async function setup(resolve?: (host: string) => Promise<string[]>, meter?: Meter, gate?: CallerGate) {
   const root = tempDir();
   const { files } = await ensureCertificates(join(root, "upstream"), ["localhost"]);
   const seen: { headers: Record<string, string>; path: string }[] = [];
@@ -44,7 +45,7 @@ async function setup(resolve?: (host: string) => Promise<string[]>, meter?: Mete
     secrets: { "key.one": "first-secret", "key.two": "second-secret" },
   };
   const options = { gatewaySecretsDir: join(root, "secrets"), tlsDir: join(root, "tls"), tokens, guestHost: "127.0.0.1", proxyPort: 0, relayPort: 0,
-    upstreamCa: readFileSync(files.caCert, "utf8"), timeouts: { lingerMs: 5, headMs: 1000, connectMs: 1000 }, resolve };
+    upstreamCa: readFileSync(files.caCert, "utf8"), timeouts: { lingerMs: 5, headMs: 1000, connectMs: 1000 }, resolve, ...(gate ? { gate } : {}) };
   const plane = new HostNetworkPlane(options);
   /** What the gateway told of its connections and requests, as the daemon's event log hears it. */
   const logged: ProxyLogEntry[] = [];
@@ -353,6 +354,36 @@ async function connectAnswer(proxyPort: number, token: string, target: string): 
   socket.destroy();
   return received;
 }
+
+test("a bot revoked live is refused at once, its policy still published: no CONNECT, no key, no relay; its open tunnels close, a housemate's stay", async () => {
+  const revocations = new Revocations();
+  const env = await setup(undefined, undefined, revocations);
+  const server = net.createServer((socket) => socket.pipe(socket));
+  const tunnels: Awaited<ReturnType<typeof rawTunnel>>[] = [];
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    await env.reconcile([{ ...env.spec, intercept: [env.target], policy: { kind: "allowlist", allow: [env.target, { host: "localhost", port }] } }]);
+    for (const token of [env.sibling, env.chair]) tunnels.push(await rawTunnel(env.plane.proxyPort, token, port));
+    expect((await env.call(env.chair)).status).toBe(200);
+    revocations.revoke([{ house: "work", pet: "chair" }]);
+    env.plane.cut();
+    await waitFor(() => tunnels[1]!.closed);
+    await tunnels[0]!.echo("still here");
+    expect(env.plane.policy.tokens!.map(({ pet }) => pet)).toContain("chair");
+    expect(await connectAnswer(env.plane.proxyPort, env.chair, `localhost:${port}`)).not.toStartWith("HTTP/1.1 200");
+    await expect(env.call(env.chair)).rejects.toThrow();
+    expect((await fetch(`${env.plane.relayUrl}/events`, { method: "POST", body: "{}", headers: { "x-household-token": env.chair } })).status).toBe(403);
+    expect((await env.call()).status).toBe(200);
+    // Admitted again: as it was.
+    revocations.lift([{ house: "work", pet: "chair" }]);
+    expect((await env.call(env.chair)).status).toBe(200);
+  } finally {
+    for (const tunnel of tunnels) tunnel.socket.destroy();
+    await env.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 test("a grant is its pet's own: a housemate is refused it, and revoking it closes only its holder's tunnel", async () => {
   const env = await setup();
