@@ -1,6 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Server } from "bun";
-import type { Channel, Choices, InboundMessage, MessageRef, Place, PostRef, ReplyMode, SenderRef } from "../../core/channel";
+import { QUEUED_UNAVAILABLE, type Channel, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type ReplyMode, type SenderRef } from "../../core/channel";
 import { HTTP_WAIT_MAX_S, isHttpSlug } from "./kind";
 import { HouseholdError } from "../../core/errors";
 import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "./refusals";
@@ -50,8 +50,13 @@ interface Waiter {
   /** That turn, once its typing began: its posts are the answer, its end is the request's. */
   signal?: AbortSignal;
   texts: string[];
+  /** Its bot cannot run now: the message is kept and queued, and the request is answered so at once. */
+  unavailable?: true;
   finish(): void;
 }
+
+/** What a request whose bot cannot run now is answered: its message is kept, and reaches the bot once it can. */
+const UNAVAILABLE_REPLY = "Queued: the bot can't run right now. Your message is kept, and reaches it once it can.";
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
 /** A short fingerprint of a path, to tell paths apart in the log without writing them. */
@@ -425,8 +430,17 @@ export class HttpChannel implements Channel {
     this.waiter = waiter;
     // A caller that hangs up is waited for no more: what the bot says next reaches nobody.
     request.signal.addEventListener("abort", waiter.finish, { once: true });
-    void deliver().catch(waiter.finish);
-    return this.respond(await promise, json);
+    void deliver().then((outcome) => {
+      if (outcome !== QUEUED_UNAVAILABLE) return;
+      waiter.unavailable = true;
+      waiter.finish();
+    }, waiter.finish);
+    const texts = await promise;
+    if (waiter.unavailable) {
+      if (json) return Response.json({ reply: UNAVAILABLE_REPLY, answered: false, queued: true, unavailable: true }, { status: 202, headers: { "cache-control": "no-store" } });
+      return status(202, UNAVAILABLE_REPLY);
+    }
+    return this.respond(texts, json);
   }
 
   private respond(texts: string[], json: boolean): Response {

@@ -770,7 +770,10 @@ test("a route opened to a bot that cannot run finds its mailbox: its first messa
     expect(lines.join("\n")).not.toContain("unknown bot");
     letGo();
     expect((await reloading)!.warnings).toContain("workspace work: bot sibling is unavailable: needs its harness: unknown harness 'tester' (known harnesses: claude-code-tmux, codex-app-server)");
-    expect(deps.messages.unfinished("work", "sibling").map(({ text }) => text)).toEqual(["are you there?"]);
+    // Its sender is told it waits, once, never why.
+    await byToken.get(BOT)!.say(text("hello?"));
+    expect(deps.messages.unfinished("work", "sibling").map(({ text }) => text)).toEqual(["are you there?", "hello?"]);
+    expect(byToken.get(BOT)!.calls.filter((call) => call.includes("can't run"))).toEqual(["notice General: Sibling can't run right now. Your messages are kept, and reach it once it can."]);
   } finally {
     await daemon.stop();
   }
