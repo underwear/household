@@ -6,7 +6,7 @@ import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
 import { hostKeepers } from "../../src/app/agents";
 import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
 import type { KeeperOptions } from "../../src/app/subscription-keys";
-import type { PlacedPet } from "../../src/app/agents";
+import { readiness, type PlacedPet } from "../../src/app/agents";
 import { keySecret } from "../../src/app/gateway";
 import { tempDir } from "../helpers";
 
@@ -29,7 +29,7 @@ test("subscription staging isolates dedicated homes and publishes refresh/revoca
   expect(sessions[0]!.options.keys).toEqual([key]);
   const secret = join(dir, "secrets", keySecret("codex"));
   expect(existsSync(secret)).toBe(false);
-  expect(Object.values(first.credentials.secrets)).toEqual(["host-token"]);
+  expect(Object.values(first.credentials([pet]).secrets)).toEqual(["host-token"]);
   first.commit();
   expect(readFileSync(secret, "utf8")).toBe("host-token");
   const candidate = await manager.prepare([pet], [key]);
@@ -44,20 +44,34 @@ test("subscription staging isolates dedicated homes and publishes refresh/revoca
   expect(sessions[0]!.stopped).toBe(true);
 });
 
-test("failed initial authentication cannot inject a subscription marker as a bearer token", async () => {
+test("failed initial authentication cannot inject a subscription marker as a bearer token: its bot is unready, and nothing fails", async () => {
   const dir = tempDir();
-  let stopped = false;
-  const manager = new SubscriptionKeys(dir, () => {}, new Map([[codexAppServer.name, async () => ({ stop() { stopped = true; } })]]));
-  await expect(manager.prepare([pet], [key])).rejects.toThrow("not authenticated");
-  expect(stopped).toBe(true);
-  expect(existsSync(join(dir, keySecret("codex")))).toBe(false);
+  const manager = new SubscriptionKeys(dir, () => {}, new Map([[codexAppServer.name, async () => ({ stop() {} })]]));
+  const staged = await manager.prepare([pet], [key]);
+  expect(staged.tokens.size).toBe(0);
+  expect(readiness([pet], [key], staged.tokens).unready.map(({ state }) => state.needs)).toEqual(["key"]);
+  // Even given the bot, the credentials never carry the marker.
+  expect(staged.credentials([pet])).toEqual({ pets: [{ house: "work", pet: "sibling", credentials: [] }], secrets: {} });
+  staged.commit();
+  expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("");
+});
+
+test("a keeper that fails leaves its own keys without a token, never the reload", async () => {
+  const logs: string[] = [];
+  const manager = new SubscriptionKeys(tempDir(), (text) => logs.push(text), new Map([[codexAppServer.name, async () => { throw new Error("quoted store: secret"); }]]));
+  const staged = await manager.prepare([pet], [key]);
+  expect(staged.tokens.size).toBe(0);
+  expect(logs).toEqual(["the sign-ins of harness codex-app-server could not be checked; their bots wait for the next reload"]);
 });
 
 test("the host keeper refreshes each key's dedicated store, beside the config, on the refresher it is given", async () => {
   const dir = tempDir();
   const homes: string[] = [];
   const keeper = hostKeepers(join(dir, "config", "household.yaml"), { async refresh(home) { homes.push(home); throw new Error("no store"); } }).get(codexAppServer.name)!;
-  await expect(keeper({ keys: [key], onToken() {} })).rejects.toThrow("authentication is unavailable or invalid");
+  // No store: the key has no token (its bots wait), and the keeper does not fail.
+  const published: [string, string | undefined][] = [];
+  (await keeper({ keys: [key], onToken(name, token) { published.push([name, token]); } })).stop();
+  expect(published).toEqual([["codex", undefined]]);
   expect(homes).toEqual([join(dir, "config", "codex-auth", "codex")]);
 });
 

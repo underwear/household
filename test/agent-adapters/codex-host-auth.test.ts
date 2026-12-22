@@ -88,13 +88,15 @@ test("concurrent external account changes are never overwritten by an isolated a
   expect(JSON.parse(await readFile(join(dir, "auth.json"), "utf8")).tokens.account_id).toBe("different-account");
 });
 
-test("zero keys starts no auth process; malformed markers and absent dedicated stores are refused", async () => {
+test("zero keys starts no auth process; malformed markers and absent dedicated stores have no token, the other keys theirs", async () => {
   let called = false;
-  const deps = { refresh: async () => { called = true; } };
+  const deps = { refresh: async () => { called = true; }, read: async (accountId: string) => ({ accountId, accessToken: "good-token", expiresAt: Date.now() + 10 * 86_400_000 }) };
   (await startCodexRefresh({ keys: [], onToken() {} }, deps)).stop();
   expect(called).toBe(false);
-  for (const keys of [[{ ...key, value: "api-key" }], [{ ...key, home: "" }]]) {
-    await expect(startCodexRefresh({ keys, onToken() {} }, deps)).rejects.toThrow("authentication is unavailable or invalid");
+  for (const bad of [{ ...key, name: "bad", value: "api-key" }, { ...key, name: "bad", home: "" }]) {
+    const published: [string, string | undefined][] = [];
+    (await startCodexRefresh({ keys: [bad, key], onToken(name, token) { published.push([name, token]); } }, deps)).stop();
+    expect(published).toEqual([["bad", undefined], ["codex", "good-token"]]);
   }
   expect(called).toBe(false);
 });
@@ -112,7 +114,8 @@ test("initial refresh completes before token publication; failed readiness revok
   expect(calls).toEqual(["account-1", "refresh", "account-1", "publish"]);
   expect(callbacks).toEqual([["codex", "access-test-token"]]);
   callbacks.length = 0;
-  await expect(startCodexRefresh({ keys: [key], onToken(name, token) { callbacks.push([name, token]); } }, { refresh: async () => { throw new Error("secret failure"); } })).rejects.toThrow("authentication is unavailable or invalid");
+  // Not ready at the start: published as having no token, and the keeper still resolves (its key's bots wait).
+  (await startCodexRefresh({ keys: [key], onToken(name, token) { callbacks.push([name, token]); } }, { refresh: async () => { throw new Error("secret failure"); } })).stop();
   expect(callbacks).toEqual([["codex", undefined]]);
 });
 
@@ -374,7 +377,10 @@ test("keepers rebuilt during a backoff on a store whose token expired try nothin
   expiresAt = clock.now() + 30_000; // now expired for the keepers that start
   for (let i = 0; i < 3; i++) {
     await clock.advance(40_000);
-    await expect(startCodexRefresh({ keys: [key], onToken() {} }, deps)).rejects.toThrow("authentication is unavailable or invalid");
+    // Each starts with no token for its key (its bots wait), and refreshes nothing during the backoff.
+    const published: (string | undefined)[] = [];
+    (await startCodexRefresh({ keys: [key], onToken(_name, token) { published.push(token); } }, deps)).stop();
+    expect(published).toEqual([undefined]);
   }
   expect(refreshes).toBe(1);
   await clock.advance(5 * 60_000);

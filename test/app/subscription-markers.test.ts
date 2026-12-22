@@ -51,7 +51,8 @@ test("the key list shows a sign-in only for a key that names one", () => {
 test("the gateway gets the token of the bot's own harness's marker, never the marker: empty while there is none, or refused", () => {
   expect(petKeys([placed(waits, "wait")], keys).secrets).toEqual({ "key.wait": "" });
   expect(petKeys([placed(waits, "wait")], keys, new Map([["wait", "live-token"]])).secrets).toEqual({ "key.wait": "live-token" });
-  expect(() => petKeys([placed(refuses, "refuse")], keys)).toThrow("key 'refuse': Fake subscription is not authenticated");
+  // Without a token, no credential at all: never the marker (its bot is held back as unready before this).
+  expect(petKeys([placed(refuses, "refuse")], keys)).toEqual({ pets: [{ house: "work", pet: "refuse", credentials: [] }], secrets: {} });
   expect(petKeys([placed(refuses, "refuse")], keys, new Map([["refuse", "live-token"]])).secrets).toEqual({ "key.refuse": "live-token" });
   expect(petKeys([placed(plain, "pasted")], keys).secrets).toEqual({ "key.pasted": "sk-ant-oat01-fixture" });
 });
@@ -67,11 +68,11 @@ test("each harness's sign-ins go to the keeper bound to it, only when a bot runs
   const manager = new SubscriptionKeys(join(dir, "secrets"), () => {}, new Map([[waits.name, keeper(waits.name)], [refuses.name, keeper(refuses.name, "host-token")]]));
   const prepared = await manager.prepare([placed(waits, "wait"), placed(refuses, "refuse"), placed(third, "third"), placed(plain, "pasted")], keys);
   expect(Object.fromEntries(given)).toEqual({ waits: [["wait"]], refuses: [["refuse"]] });
-  expect(prepared.credentials.secrets).toEqual({ "key.wait": "", "key.refuse": "host-token", "key.third": "", "key.pasted": "sk-ant-oat01-fixture" });
+  expect(prepared.credentials([placed(waits, "wait"), placed(refuses, "refuse"), placed(third, "third"), placed(plain, "pasted")]).secrets).toEqual({ "key.wait": "", "key.refuse": "host-token", "key.third": "", "key.pasted": "sk-ant-oat01-fixture" });
   prepared.cancel();
   // Bound to the third harness, its keeper gets its keys, and only those.
   const bound = new SubscriptionKeys(join(dir, "secrets"), () => {}, new Map([[third.name, keeper(third.name, "third-token")]]));
   const next = await bound.prepare([placed(third, "third"), placed(plain, "pasted")], keys);
   expect(given.get(third.name)).toEqual([["third"]]);
-  expect(next.credentials.secrets).toEqual({ "key.third": "third-token", "key.pasted": "sk-ant-oat01-fixture" });
+  expect(next.credentials([placed(third, "third"), placed(plain, "pasted")]).secrets).toEqual({ "key.third": "third-token", "key.pasted": "sk-ant-oat01-fixture" });
 });

@@ -219,16 +219,19 @@ export function refreshDueAt(auth: LocalCodexAuth): number {
 }
 
 /**
- * Initial credentials are ready before resolving; stop prevents any subsequent publication. A store is refreshed only
+ * Initial credentials are ready before resolving: each key's token, or none for a key without a usable one (never a
+ * failure of the whole keeper, so the other keys' bots go on); stop prevents any subsequent publication. A store is refreshed only
  * when it is due (`refreshDueAt`) or unusable; a refresh that fails, or leaves the store still due, waits longer each
  * time before the next. A token that is still valid stays published meanwhile; one that is not is revoked.
  */
 export async function startCodexRefresh(options: CodexRefreshOptions, deps: CodexRefreshDependencies): Promise<{ stop(): void }> {
   if (options.keys.length === 0) return { stop() {} };
-  const keys = options.keys.map(({ name, value, home }) => {
+  // A key whose marker or dedicated store is not one has no token, ever: said once, as for a store without one; the
+  // others are kept as ever. Missing authentication is each key's own outcome, never the keeper's failure.
+  const unusable = options.keys.filter(({ value, home }) => !parseSubscriptionMarker(value) || !home);
+  const keys = options.keys.flatMap(({ name, value, home }) => {
     const accountId = parseSubscriptionMarker(value);
-    if (!accountId || !home) throw invalid();
-    return { name, accountId, home };
+    return accountId && home ? [{ name, accountId, home }] : [];
   });
   const now = deps.now ?? Date.now;
   const read = deps.read ?? ((accountId, home) => readLocalCodexAuth(accountId, { home, now: now() }));
@@ -262,12 +265,12 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
   };
   const schedule = (ms: number) => {
     if (stopped) return;
-    cancel = after(Math.max(1000, ms), () => update(false).catch(() => {
+    cancel = after(Math.max(1000, ms), () => update().catch(() => {
       options.log?.("Codex credential publication failed");
       schedule(retryMs);
     }));
   };
-  const update = async (initial: boolean): Promise<void> => {
+  const update = async (): Promise<void> => {
     const tokens = new Map<string, LocalCodexAuth | undefined>();
     let wake = now() + intervalMs;
     for (const home of new Set(keys.map((key) => key.home))) {
@@ -322,13 +325,13 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
         wake = Math.min(wake, auth.expiresAt - USABLE_MARGIN_MS);
       }
     }
-    if (initial && keys.some(({ name }) => !tokens.get(name))) {
-      for (const { name } of keys) await publish(name, undefined);
-      throw invalid();
-    }
+    // A key with no usable token at the start is published as having none (its bots wait for a sign-in: the next reload
+    // that finds one places them); the keeper goes on watching each store, as for one revoked later.
     for (const { name } of keys) await publish(name, tokens.get(name)?.accessToken);
     schedule(wake - now());
   };
-  await update(true);
+  for (const { name } of unusable) await publish(name, undefined);
+  if (keys.length === 0) return { stop() { stopped = true; } };
+  await update();
   return { stop() { stopped = true; cancel?.(); } };
 }
