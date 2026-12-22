@@ -3,6 +3,7 @@ import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval } from
 import { connectorWriteTools } from "../../src/app/connector-write-tools";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
+import { listenerCount } from "../helpers";
 
 const caller = { house: "home", pet: "alice" }, accessible = () => true;
 function setup(approval?: ConnectorWriteApproval, lifetime = 600_000, gate?: CallerGate) {
@@ -177,7 +178,7 @@ test("an approval pending as its bot is revoked never executes, even once the sa
 test("an approval is executed only if its admission still holds as it executes, whatever its signal", async () => {
   // A gate whose signal never aborts: the execution's own check alone must refuse.
   let holds = true;
-  const gate: CallerGate = { revoked: () => false, admit: (who) => ({ ...who, generation: 1, signal: new AbortController().signal }), admitted: () => holds, fence: (_who, ...signals) => AbortSignal.any(signals.filter((each): each is AbortSignal => each !== undefined)) };
+  const gate: CallerGate = { revoked: () => false, admit: (who) => ({ ...who, generation: 1, signal: new AbortController().signal }), admitted: () => holds, fence: (_who, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }), fenced: (_admission, signal) => ({ signal: signal ?? new AbortController().signal, release: () => {} }) };
   const s = setup(undefined, 600_000, gate);
   const pending = s.writes.run(s.input);
   await Bun.sleep(5);
@@ -185,4 +186,14 @@ test("an approval is executed only if its admission still holds as it executes, 
   s.answer("approved");
   await expect(pending).rejects.toThrow("lost its access");
   expect(s.executions()).toBe(0);
+});
+
+test("a change that is over leaves nothing on its bot's admission signal", async () => {
+  const revocations = new Revocations();
+  const s = setup(undefined, 600_000, revocations);
+  const held = listenerCount(revocations.admit(caller).signal);
+  const done = s.writes.run({ ...s.input, requireApproval: false });
+  expect(held()).toBe(1);
+  await done;
+  expect([held(), s.executions()]).toEqual([0, 1]);
 });

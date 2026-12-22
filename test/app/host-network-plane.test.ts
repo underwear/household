@@ -9,7 +9,7 @@ import { AGENT_API_SECRET } from "../../src/app/gateway";
 import type { PetKeys, SubjectSpec } from "../../src/app/gateway";
 import { ensureCertificates } from "../../src/infra/certificates";
 import { PetTokenRegistry } from "../../src/infra/pet-token-registry";
-import { tempDir, waitFor } from "../helpers";
+import { listenerCount, tempDir, waitFor } from "../helpers";
 
 /** `resolve`: the DNS a host that may reach public addresses only is looked up in (default: the system's). */
 async function setup(resolve?: (host: string) => Promise<string[]>, meter?: Meter, gate?: CallerGate) {
@@ -426,6 +426,20 @@ test("a relay call identified before its bot is revoked and placed again is not 
     expect((await answered).status).toBe(502);
     // Asked anew, it is admitted again.
     expect((await fetch(`${env.plane.relayUrl}/mcp`, { method: "POST", body: "{}", headers: { "x-household-token": env.chair } })).status).toBe(200);
+  } finally { await env.stop(); }
+});
+
+test("relay calls that are over, their answers forwarded, leave nothing on their bot's admission signal", async () => {
+  const revocations = new Revocations();
+  const env = await setup(undefined, undefined, revocations);
+  try {
+    const held = listenerCount(revocations.admit({ house: "work", pet: "chair" }).signal);
+    for (let i = 0; i < 50; i++) {
+      const answer = await fetch(`${env.plane.relayUrl}/mcp`, { method: "POST", body: "{}", headers: { "x-household-token": env.chair } });
+      expect(answer.status).toBe(200);
+      await answer.text();
+    }
+    await waitFor(() => held() === 0);
   } finally { await env.stop(); }
 });
 

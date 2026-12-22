@@ -16,6 +16,7 @@ import { ENVIRONMENT_SETUP_MAX_BYTES, environmentSetupProblem } from "../core/en
 import { HouseholdError } from "../core/errors";
 import { mayUseTool, type AgentProfile } from "../core/agent-profile";
 import type { FailureLog } from "./bot-errors";
+import type { Fence } from "./revocations";
 
 const isLabels = (value: unknown): value is string[] => Array.isArray(value) && value.every((label) => typeof label === "string");
 
@@ -165,7 +166,7 @@ export function toolFailureLog(failures: FailureLog) {
  * a token revoked meanwhile counts as revoked), decided before each tool's own conditions, which can only narrow it: a
  * caller with no profile gets no tool, listed or called by name. Tools get the caller's identity alone.
  */
-export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, profileOfCaller: (caller: RelayedPet) => AgentProfile | undefined, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void, incarnationOf?: (caller: RelayedPet) => string | undefined, fence?: (caller: PetIdentity, signal?: AbortSignal) => AbortSignal) {
+export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Chat, "reply" | "react"> & Partial<Pick<Chat, "replyFormat" | "editReply" | "places" | "createPlace" | "channelTools" | "channelTool">>, history: Pick<History, "find">, profileOfCaller: (caller: RelayedPet) => AgentProfile | undefined, network?: Pick<NetworkRequests, "list" | "request">, environment?: Pick<PetEnvironment, "runEnvironmentSetup"> & Partial<Pick<PetEnvironment, "getEnvironment" | "updateEnvironment">>, crons?: Crons, memory?: PetMemory, extraTools: McpTool<PetIdentity>[] = [], guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller:PetIdentity,text:string):void }, failed?: (failure: McpFailure<PetIdentity>) => void, incarnationOf?: (caller: RelayedPet) => string | undefined, fence?: (caller: PetIdentity, signal?: AbortSignal) => Fence) {
   const tools = [replyTool(chat), reactTool(chat), historyTool(history), ...extraTools];
   if (chat.channelTools && chat.channelTool) {
     tools.push({
@@ -277,8 +278,14 @@ export function agentRoutes(delivery: Pick<Delivery, "onPayload">, chat: Pick<Ch
   const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(tool => ({ ...tool, available: caller => { const profile = profileFor(caller); return profile !== undefined && mayUseTool(profile, tool.name) && (!tool.available || tool.available(caller)); }, call: async (caller,args,given)=>{
     // Fenced by its bot's admission as the call is taken (`revocations`): every tool's work, an approval pending in it
     // included, stops when its bot loses its access, and never goes on after, whatever recovers since.
-    const signal = fence ? fence(caller, given) : given;
-    const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);return result;} })), failed);
+    const fenced = fence?.(caller, given);
+    const signal = fenced ? fenced.signal : given;
+    // Released once the call is over: the fence is never left on its bot's signal.
+    try {
+      const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);
+      return result;
+    } finally { fenced?.release(); }
+  } })), failed);
   return async (pet: RelayedPet, request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     if (pathname === "/mcp") {

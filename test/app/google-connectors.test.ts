@@ -703,7 +703,7 @@ test("a Drive upload whose bot loses its access before it starts, or between its
       return new Response(null, { status: 200, headers: { location: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc" } });
     });
     const count = s.calls.length;
-    await expect(s.service.request(caller, id, "drive.files.upload", { path: "scans/naturgy.pdf", name: "Naturgy.pdf" }, revocations.fence(caller))).rejects.toThrow();
+    await expect(s.service.request(caller, id, "drive.files.upload", { path: "scans/naturgy.pdf", name: "Naturgy.pdf" }, revocations.fence(caller).signal)).rejects.toThrow();
     const sent = s.calls.slice(count).filter((call) => call.url.includes("/upload/")).map((call) => call.init?.method);
     expect([when, sent]).toEqual([when, when === "before it starts" ? [] : ["POST"]]);
   }

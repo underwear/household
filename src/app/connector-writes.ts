@@ -190,10 +190,15 @@ export class ConnectorWrites {
     const w: Write = { id: randomUUID(), provider: input.provider, connection: input.connection, account: input.account, ...(input.label ? { label: input.label } : {}), operation: input.operation, params, state: "pending", expiresAt: new Date(this.now() + this.lifetimeMs).toISOString(), ...input.caller, key, fingerprint, ...(incarnation ? { incarnation } : {}) };
     this.store.set(USED + key, fingerprint); this.put(w);
     const controller = new AbortController(); this.active.set(w.id, controller);
-    const combined = AbortSignal.any([input.signal, controller.signal, ...(admitted ? [admitted.signal] : [])]);
+    // Its admission ending aborts this change (its own controller): a listener taken off as the job ends, never the
+    // long-lived admission signal combined into another.
+    const revoked = () => controller.abort();
+    if (admitted?.signal.aborted) controller.abort();
+    else admitted?.signal.addEventListener("abort", revoked, { once: true });
+    const combined = AbortSignal.any([input.signal, controller.signal]);
     const job = this.perform(w, input, controller, combined, at, admitted);
     this.jobs.set(w.id, job);
-    return job.finally(() => { this.jobs.delete(w.id); this.active.delete(w.id); }) as Promise<T>;
+    return job.finally(() => { admitted?.signal.removeEventListener("abort", revoked); this.jobs.delete(w.id); this.active.delete(w.id); }) as Promise<T>;
   }
   private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; requireApproval?: boolean; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T> }, controller: AbortController, signal: AbortSignal, at?: Admission, admitted?: GateAdmission) {
     const timer = setTimeout(() => controller.abort(), Math.max(0, Date.parse(w.expiresAt) - this.now()));

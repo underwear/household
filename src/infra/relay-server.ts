@@ -19,7 +19,7 @@ export interface RelayOptions {
    * The signal of the caller's admission as it was identified: a request whose admission no longer holds when it is
    * forwarded (its agent revoked meanwhile) is aborted, never forwarded.
    */
-  fence?: (pet: object) => AbortSignal | undefined;
+  fence?: (pet: object, signal: AbortSignal) => { signal: AbortSignal; release(): void } | undefined;
 }
 
 export const MAX_BODY_BYTES = 1024 * 1024;
@@ -107,6 +107,9 @@ export function startRelay(options: RelayOptions) {
         else open.delete(name);
       };
       request.signal.addEventListener("abort", release);
+      // What fences the call by its bot's admission as it was identified (`fence`): released with its slot.
+      let fenced: { signal: AbortSignal; release(): void } | undefined;
+      const done = () => { release(); fenced?.release(); };
 
       let upstream: Response;
       try {
@@ -127,23 +130,24 @@ export function startRelay(options: RelayOptions) {
         if (pet.generation !== undefined) headers.set(AGENT_API_HEADERS.generation, pet.generation);
         headers.set(AGENT_API_HEADERS.secret, secret);
         const url = new URL(request.url);
-        const fenced = options.fence?.(pet);
-        fenced?.throwIfAborted();
+        fenced = options.fence?.(pet, request.signal);
+        fenced?.signal.throwIfAborted();
         upstream = await fetch(`${agentApi}${url.pathname}${url.search}`, {
           method: request.method,
           headers,
           body: ["GET", "HEAD"].includes(request.method) ? undefined : body,
           redirect: "manual",
-          signal: fenced ? AbortSignal.any([request.signal, fenced]) : request.signal,
+          signal: fenced?.signal ?? request.signal,
           timeout: false,
         } as RequestInit);
       } catch {
-        release();
+        done();
         return deny(502, "the daemon is unreachable");
       }
       const headers = forwardable(upstream.headers, ["content-encoding", "content-length"]);
-      if (!upstream.body) release();
-      return new Response(upstream.body && tracked(upstream.body, release), { status: upstream.status, headers });
+      // Its fence (and its slot) released only once the answer is fully forwarded or cancelled.
+      if (!upstream.body) done();
+      return new Response(upstream.body && tracked(upstream.body, done), { status: upstream.status, headers });
     },
   });
 }

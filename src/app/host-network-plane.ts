@@ -159,7 +159,10 @@ export class HostNetworkPlane {
         port: this.options.relayPort,
         policy: () => this.snapshot.policy,
         identify,
-        fence: (pet) => admissions.get(pet)?.signal,
+        fence: (pet, signal) => {
+          const admission = admissions.get(pet);
+          return admission && this.options.gate?.fenced(admission, signal);
+        },
         secret: () => this.readSecret(AGENT_API_SECRET),
         bodyDeadlineMs: this.options.bodyDeadlineMs,
         maxOpenPerPet: this.options.maxOpenPerPet,
