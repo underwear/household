@@ -77,7 +77,7 @@ test("the web chat's owner is built in: every workspace has it, and a config tha
 
 test("a built-in kind is never a channel an owner adds or changes: its fields are refused", async () => {
   const household = { houses: [house([])] } as never;
-  await expect(checkFields(knownChannelKinds(), new Map(), "web", {}, { household, house: "work" })).rejects.toThrow("Web chat is built in: every workspace has it, and it is not added or changed as a channel");
+  await expect(checkFields(knownChannelKinds(), new Map(), "web", {}, { household, house: "work", ref: () => "" })).rejects.toThrow("Web chat is built in: every workspace has it, and it is not added or changed as a channel");
 });
 
 test("the built-in channels: every bot, and every helper of one but a probe, placed; one a config lists anyway is dropped", () => {

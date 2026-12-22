@@ -107,19 +107,23 @@ const fieldOf = (channel: ChannelConfig, key: string) => (channel as unknown as 
  * house's channel runs, of any kind of the same messenger, is refused, and so is a bot an inbox reads. The house's other
  * channels on the same bot with another token, of any kind, take the new one too (`also`), so the bot runs on one
  * token. The config's own check (`botKeyProblems`, under its write lock) holds the same rule for what is written.
+ * Each of those is named by its id as `household` has it (`ref`: the store's `channelRef`), taken before any check
+ * waits on a service: one changed meanwhile (its token replaced) is stale under the write lock, and the edit refused.
  */
 export async function checkFields(
   kinds: ChannelKinds,
   checks: ChannelChecks,
   kind: string,
   given: Record<string, string>,
-  { household, house, chat }: { household: Household; house: string; chat?: string },
+  { household, house, chat, ref }: { household: Household; house: string; chat?: string; ref: (index: number, channels: readonly ChannelConfig[]) => string },
 ): Promise<{ own: Record<string, string>; also: AlsoChannel[] }> {
   const own: Record<string, string> = { ...given };
   const also: AlsoChannel[] = [];
   const spec = kinds.get(kind);
   if (spec?.builtin) throw new HouseholdError(builtinRefusal(spec.label));
   const current = household.houses.find((each) => each.name === house)?.channels.find((channel) => channel.chat === chat);
+  // Every channel's id as read now, before any check waits on its service.
+  const ids = new Map(household.houses.map((each) => [each.name, each.channels.map((_, index) => ref(index, each.channels))]));
   for (const [key, raw] of Object.entries(given)) {
     const check = checks.get(kind)?.get(key);
     if (!check) continue;
@@ -146,7 +150,7 @@ export async function checkFields(
         const same = channel.kind === kind ? (check.identityOf(theirs) ?? await check.identify?.(theirs)) === accepted.identity : bot !== undefined && channelBotKey(channel.kind, theirs) === bot;
         if (!same) continue;
         if (other.name !== house) throw new HouseholdError(`${accepted.shown} is workspace ${other.name}'s bot, and a bot serves one workspace`);
-        if (channel.chat !== chat && theirs !== accepted.value) also.push({ index, chat: channel.chat, fields: { [key]: accepted.value } });
+        if (channel.chat !== chat && theirs !== accepted.value) also.push({ id: ids.get(other.name)![index]!, chat: channel.chat, fields: { [key]: accepted.value } });
       }
     }
   }

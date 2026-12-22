@@ -26,7 +26,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, shownKind, type WatchChats } from "../core/channels";
+import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, shownKind, type ChannelConfig, type WatchChats } from "../core/channels";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
 import { PET_NAME_PATTERN } from "../core/names";
@@ -335,6 +335,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     providers,
   }));
   // Its own fields' schema is the server's: a form renders the fields as they are.
+  /** The store's channel ids (`ConfigStore.channelRef`): what `checkFields` names the other channels a token goes to by. */
+  const ref = (index: number, channels: readonly ChannelConfig[]) => config.channelRef(index, channels);
   const channelKinds = [...deps.channelKinds.values()].map(({ schema: _, ...view }): ChannelKindView => view);
   // What a form needs of a platform (its checks are the server's: an id's, and which bot a token names).
   const platforms = [...deps.platforms.values()].map(({ valid: _, botOf: _bot, ...view }) => view);
@@ -611,11 +613,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const groupId = found?.id ?? chat?.trim() ?? "";
       if (group && found?.problems.length) throw new HouseholdError(`the group ${found.title} is not ready: ${found.problems.join("; ")}`);
       if (group && !TELEGRAM_GROUP_ID.test(groupId)) throw new HouseholdError("the bot's group was not found yet: add the bot to it, or write anything there");
-      const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house });
+      const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house, ref });
       channel = { fields: { kind, ...own, chat: group ? groupId : owner.trim() }, also, owner: { platform: "telegram", id: owner.trim() }, listen };
     } else if (body.channel && "slack" in body.channel) {
       const { token, appToken, member } = body.channel.slack;
-      const { own, also } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house });
+      const { own, also } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house, ref });
       const found = await deps.messengers.memberDm(own.token!, member);
       channel = { fields: { kind: "slack-private", ...own, chat: found.chat }, also, owner: { platform: "slack", id: found.owner } };
     }
@@ -701,7 +703,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { house, kind, token } = await bodyOf(request, botBody);
       if (!ONBOARDING_KINDS.includes(kind)) throw new HouseholdError(`setup connects ${ONBOARDING_KINDS.join(" or ")}, not ${kind}`);
       const household = await config.load();
-      const { own } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house });
+      const { own } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house, ref });
       const check = deps.checks.get(kind)?.get("token");
       const value = own.token!;
       const bot = check?.describe(value) ?? "your bot";
@@ -738,7 +740,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // A Slack app's tokens checked, and its owner's DM with it found: nothing is written yet.
     ["POST", /^\/api\/onboarding\/slack$/, async ({ request }) => {
       const { house, token, appToken, member } = await bodyOf(request, slackBody);
-      const { own } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household: await config.load(), house });
+      const { own } = await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household: await config.load(), house, ref });
       return json(await deps.messengers.memberDm(own.token!, member));
     }],
     ["POST", /^\/api\/onboarding\/setup$/, async ({ request }) => json(...await setUp(await bodyOf(request, setupBody)))],
@@ -976,7 +978,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { token, appToken, member } = await bodyOf(request, z.strictObject({ token: z.string(), appToken: z.string(), member: z.string() }));
       const household = await config.load();
       if (!findHouse(household, name!)) throw new NotFoundError(`unknown workspace '${name}'`);
-      await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house: name! });
+      await checkFields(deps.channelKinds, deps.checks, "slack-private", { token, appToken }, { household, house: name!, ref });
       return json(await deps.messengers.memberDm(token.trim(), member));
     }],
     // The chats a bot sees, to pick a new channel's chat from. A typed token is checked as a channel's (another
@@ -995,7 +997,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const watcher = lister && deps.chatWatchers?.get(lister.kind);
       if (!deps.chatWatches || !spec || !watcher) throw new HouseholdError(`${spec?.label ?? `'${kind}'`} has no list of the chats its bot sees: type the chat's id`);
       // A typed token is checked as a new channel's: another workspace's bot, of any kind, and an inbox's are refused.
-      const token = known?.token ?? (await checkFields(deps.channelKinds, deps.checks, kind, { token: "token" in body ? body.token : "" }, { household, house: name! })).own.token!;
+      const token = known?.token ?? (await checkFields(deps.channelKinds, deps.checks, kind, { token: "token" in body ? body.token : "" }, { household, house: name!, ref })).own.token!;
       const check = deps.checks.get(kind)?.get("token");
       const bot = channelBotKey(kind, token);
       if (bot === undefined) throw new HouseholdError(`${spec.label} has no list of the chats its bot sees: type the chat's id`);
@@ -1028,7 +1030,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // Owner trust for whoever holds the token is the owner's choice, said with the endpoint, never added unasked.
       if (endpoint && callerOwns === undefined) throw new HouseholdError("Say whether whoever holds the endpoint's token speaks as an owner (owner: true) or as a guest (owner: false).");
       if (!endpoint && callerOwns !== undefined) throw new HouseholdError("owner is only for an HTTP endpoint: add owners under Owners.");
-      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name! });
+      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name!, ref });
       const destination = slackMember === undefined ? undefined : await deps.messengers.memberDm(kept.token!, slackMember);
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
@@ -1051,7 +1053,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ownFields(known.kind, own);
       generalForwarding(deps.channelKinds, known.kind, forwardGeneral);
       // A new token of its bot goes to the house's other channels on that bot too (`also`): one token per bot.
-      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.unavailable ? undefined : known.chat });
+      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.unavailable ? undefined : known.chat, ref });
       const fields = { ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       const after = await config.updateChannel(name!, chat!.trim(), fields, also);
       if (kept.token) deps.onboarding?.release(kept.token);

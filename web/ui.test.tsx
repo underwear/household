@@ -722,3 +722,10 @@ test("a channel of a kind this Household doesn't have: listed as the config has 
   expect(switches[0]).toContain("disabled");
   expect(switches[1]).not.toContain("disabled");
 });
+
+test("Add bot: with every channel of the workspace one this Household can't use, it says none can be joined, never an empty list", () => {
+  const unknown = { ...work.channels[0]!, id: "0.eeeeeeeeeeeeeeee", kind: "matrix-room", label: "matrix-room", name: "matrix-room", chat: "", fields: {}, secrets: {}, shown: {}, unavailable: "kind" as const };
+  const html = renderToStaticMarkup(<BotDialog agents={agents} keys={keys} house={{ ...work, channels: [unknown] }} capacity={capacity} onClose={() => {}} save={async () => {}} />);
+  expect(html).toContain("No channel of work can be joined now: none this Household can use. Add one on the Channels page");
+  expect(html).not.toContain('role="switch"');
+});

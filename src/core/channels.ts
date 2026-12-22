@@ -260,7 +260,14 @@ export const channelName = (kinds: ChannelKinds, channel: ChannelConfig) => chan
  * the list, what it is called or which token its bot runs on, so reordering, renaming or rotating the token
  * keeps its places, threads and history. One house has one channel per kind and chat.
  */
-export const channelKey = ({ kind, chat }: Pick<ChannelConfig, "kind" | "chat">) => `${kind}:${chat}`;
+export const channelKey = ({ kind, chat }: Pick<ChannelConfig, "kind" | "chat">) => `${keyKind(kind)}:${chat}`;
+
+/**
+ * A kind as a channel's key has it: as it is, but one no kind this build has could be (a `:` in it, or `%`, or past 64
+ * characters: only a channel of a kind it does not know) is written in its own key space, `%` and the kind escaped,
+ * so `slack-private:T1` of chat D1 is never the key of slack-private T1:D1.
+ */
+const keyKind = (kind: string) => (kind.length > 64 || /[:%]/.test(kind) ? `%${encodeURIComponent(kind)}` : kind);
 
 /** The pet that gets what is addressed to no pet of the channel; none for a channel without pets. */
 export const defaultPet = (channel: ChannelConfig): string | undefined => channel.default ?? channel.pets[0];
