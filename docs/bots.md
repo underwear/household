@@ -77,7 +77,7 @@ One bot whose settings don't work holds up no other: the rest of the workspace, 
 - **Messages for it** are kept in its queue, in order. Whoever writes is told once that it can't run right now (not why: that is for you); a bot using `house_send` and every request to an [HTTP endpoint](../http-endpoints/) are told so in their answer.
 - **Fix it** and reload (saving in the admin does): the bot starts again on its own VM and gets what waited for it.
 
-Status, the bot's card and page in the admin, `house status` and `house doctor` say which bots are unavailable and what each needs: its harness, model, key, or its bot (for a sideworker or a scout run).
+Status, the bot's card and page in the admin, `house status` and `house doctor` say which bots are unavailable and what each needs: its harness, model, key, its bot (for a sideworker or a scout run), or its workspace (one whose config [can't apply](../operating/#a-workspace-is-kept-at-its-last-working-config) after a restart).
 
 ### Removing, disabling, taking out by hand
 
