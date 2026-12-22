@@ -139,14 +139,17 @@ async function interrupt(exec: Exec, still: CommitGuard = () => true): Promise<{
   const mode = await exec(["tmux", "display-message", "-p", "-t", PANE, "#{pane_in_mode}"]);
   if (mode.ok && mode.output.trim() === "1") {
     if (!still()) return { status: "fenced" };
-    await exec(["tmux", "send-keys", "-t", PANE, "-X", "cancel"]);
+    if ((await exec(["tmux", "send-keys", "-t", PANE, "-X", "cancel"], undefined, still)).fenced) return { status: "fenced" };
   }
   const before = await screen(exec);
   if (before === undefined) return { status: "failed" };
   if (idleBox(before) !== undefined) return { status: "idle" };
   // Asked right before the key, after every read: one held meanwhile gets none.
   if (!still()) return { status: "fenced" };
-  if (!(await exec(["tmux", "send-keys", "-t", PANE, "Escape"])).ok) return { status: "failed" };
+  // The guard goes with the key too: the runtime asks it right before it spawns the command (after its own waits).
+  const escape = await exec(["tmux", "send-keys", "-t", PANE, "Escape"], undefined, still);
+  if (escape.fenced) return { status: "fenced" };
+  if (!escape.ok) return { status: "failed" };
   for (let look = 0; look < STOP_LOOKS; look++) {
     await Bun.sleep(STOP_LOOK_MS);
     const box = idleBox(await screen(exec));
@@ -230,7 +233,9 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
   if (arrow && enter) {
     // The trust menu: the arrow alone, then Enter only once `❯` sits on the owner's option of that very dialog.
     if (!still()) return "fenced";
-    if (!(await exec(["tmux", "send-keys", "-t", PANE, arrow])).ok) return "not-taken";
+    const moved = await exec(["tmux", "send-keys", "-t", PANE, arrow], undefined, still);
+    if (moved.fenced) return "fenced";
+    if (!moved.ok) return "not-taken";
     confirm = [enter];
     const goneMoving = goneWatch(dialog);
     for (let at = 0; ; at++) {
@@ -245,7 +250,9 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
   }
   // A failed exec may still have delivered the key: from here on, never "not pressed".
   if (!still()) return "fenced";
-  if (!(await exec(["tmux", "send-keys", "-t", PANE, ...confirm])).ok) return "not-taken";
+  const confirmed = await exec(["tmux", "send-keys", "-t", PANE, ...confirm], undefined, still);
+  if (confirmed.fenced) return "fenced";
+  if (!confirmed.ok) return "not-taken";
   const goneAfter = goneWatch(dialog);
   for (let at = 0; at < OUTCOME_LOOKS; at++) {
     await Bun.sleep(timing.lookMs);

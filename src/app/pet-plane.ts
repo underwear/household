@@ -925,7 +925,7 @@ export class PetPlane {
 
   /** Runs commands in a pet's container, each given 5 s unless `timeoutMs` says otherwise. */
   exec(house: string, pet: string, timeoutMs?: number): Exec {
-    return (command, stdin) => this.runtime.exec(petContainer(house, pet), command, stdin, timeoutMs);
+    return (command, stdin, still) => this.runtime.exec(petContainer(house, pet), command, stdin, timeoutMs, still);
   }
 
   /** Reads only the adapter's fixed pane, in an owned running VM. Polls share one in-flight capture. */

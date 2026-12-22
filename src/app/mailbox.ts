@@ -60,7 +60,11 @@ export class Mailbox {
   /** Bumped on every dialog opened, so a screen look that started before it cannot close it. */
   dialogs = 0;
   /** Dialogs put to the person, each with its own identity and cancellation. */
-  readonly asking: { controller: AbortController; dialog?: OpenDialog }[] = [];
+  /**
+   * The dialogs Household is asking now: each one's abort, its dialog on screen if any, and what came of its answer
+   * (`decided`): `given` to the agent, `fenced` (its bot held meanwhile: none went), or `none`.
+   */
+  readonly asking: { controller: AbortController; dialog?: OpenDialog; decided: Promise<"given" | "fenced" | "none"> }[] = [];
   readonly dialogState = new DialogState();
   /** The sole main dialog actually seen on screen; absence before first paint proves nothing. */
   screenDialog?: OpenDialog;

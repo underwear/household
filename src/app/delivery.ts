@@ -68,6 +68,9 @@ const CRON_QUIET_MS = 60_000;
  */
 export type AskPerson = (house: string, pet: string, dialog: DialogQuestion, signal?: AbortSignal) => Promise<DialogAnswer | undefined>;
 
+/** How long a stop waits for each dialog it ended to give its agent the stop (`Delivery.interrupt`). */
+const STOP_DECIDED_MS = 1_000;
+
 /** What an answer meant for a held bot is told (`Delivery.fenced`): one that can't run, one of a paused workspace. */
 export const HELD_FENCE = "The bot can't run right now: nothing reaches it until it can.";
 export const PAUSED_FENCE = "The workspace is paused: nothing reaches its bots until it runs again.";
@@ -342,17 +345,22 @@ export class Delivery {
    */
   private async ask(house: string, pet: string, box: Mailbox, dialog: DialogQuestion, opened?: OpenDialog, signal?: AbortSignal): Promise<DialogAnswer | undefined> {
     const closed = new AbortController();
-    const pending = { controller: closed, dialog: opened };
+    const { promise: decided, resolve: decide } = Promise.withResolvers<"given" | "fenced" | "none">();
+    const pending = { controller: closed, dialog: opened, decided };
     box.asking.push(pending);
     const combined = signal ? AbortSignal.any([signal, closed.signal]) : closed.signal;
+    let outcome: "given" | "fenced" | "none" = "none";
     try {
       if (combined.aborted) return undefined;
       const answer = await this.askPerson(house, pet, dialog, combined);
       // Held meanwhile (its workspace paused, say): no answer goes to its VM; the dialog stays in its session.
-      if (this.fenced(house, pet) !== undefined) return undefined;
-      return combined.aborted ? undefined : answer;
+      if (this.fenced(house, pet) !== undefined) { outcome = "fenced"; return undefined; }
+      if (combined.aborted || answer === undefined) return undefined;
+      outcome = "given";
+      return answer;
     } finally {
       box.asking.splice(box.asking.indexOf(pending), 1);
+      decide(outcome);
     }
   }
 
@@ -438,7 +446,16 @@ export class Delivery {
     if (!box) return { status: "idle" };
     // A dialog only seen on screen is not the agent's to be refused: its card goes, and the agent is interrupted.
     const screenOnly = box.asking.length > 0 && box.asking.every(asking => asking.dialog !== undefined && asking.dialog === box.screenAsked);
-    if (box.asking.length > 0 && (await answerDialogs()) && !screenOnly) {
+    const asked = [...box.asking];
+    if (asked.length > 0 && (await answerDialogs()) && !screenOnly) {
+      // Stopped only once its agent was given the stop: a hold that landed meanwhile gave it nothing (`ask`). Each
+      // dialog the stop ended decides at once; one it did not reach is waited for a moment at most, never held on.
+      const none = new Promise<"none">((resolve) => setTimeout(() => resolve("none"), STOP_DECIDED_MS));
+      if ((await Promise.all(asked.map((asking) => Promise.race([asking.decided, none])))).includes("fenced")) {
+        const reason = this.fenced(house, pet) ?? HELD_FENCE;
+        this.events.info(`${name}: not stopped, its dialog's stop not given: ${reason}`);
+        return { status: "fenced", reason };
+      }
       box.inbox.stopped();
       this.events.info(`${name}: stopped by its person (its dialog refused with an interrupt)`);
       return { status: "stopped" };
@@ -889,7 +906,10 @@ export class Delivery {
       // A choice that failed midway may or may not have pressed its key: unknown, and not counted as answered.
       const choice = still() ? await screen.choose(this.execIn(house, pet), read, chosen.key, still).catch(() => "unknown" as const) : "fenced";
       if (choice === "fenced") {
-        this.events.info(`${name}: the dialog on screen was answered after the bot was held; nothing pressed: ${this.fenced(house, pet) ?? HELD_FENCE}`);
+        // Truthfully: no key that answers it went, but an arrow may have moved its highlight (the trust menu).
+        this.events.info(`${name}: the dialog on screen got no answer from the chat, the bot held meanwhile (${this.fenced(house, pet) ?? HELD_FENCE}): no key that answers it went (an arrow may have moved its highlight); it stays in the terminal`);
+        // Still waiting there: once the hold is let go (a placement rolled back), its owner knows to answer it there.
+        this.report({ kind: "dialog", house, pet, dialog: "unknown" });
         return;
       }
       if (choice !== "taken" && choice !== "gone") {

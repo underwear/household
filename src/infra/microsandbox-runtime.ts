@@ -813,8 +813,14 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return PASSING_STATUS[status] ?? status.toLowerCase();
   }
 
-  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000): Promise<{ ok: boolean; output: string }> {
-    const result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000 });
+  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard): Promise<{ ok: boolean; output: string; fenced?: true }> {
+    let result: RunResult;
+    // Its guard asked at the dispatch boundary (`msb`), after msb's readiness: refused, nothing is spawned.
+    try { result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000 }, still); }
+    catch (error) {
+      if (error instanceof Lapsed) return { ok: false, output: "", fenced: true };
+      throw error;
+    }
     return { ok: result.ok, output: result.stdout };
   }
   async attach(name: string, command: string[]): Promise<number> {

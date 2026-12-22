@@ -587,6 +587,15 @@ test("stopping claude: out of copy mode, Escape once on a claude that works, and
   };
   expect(await held("0", (calls) => !calls.some((call) => call.includes("capture-pane")))).toEqual({ result: { status: "fenced" }, keys: [] });
   expect(await held("1", () => false)).toEqual({ result: { status: "fenced" }, keys: [] });
+  // Held while the runtime readies the Escape (its guard, asked right before it spawns the command): nothing sent.
+  let readying = false;
+  const sent: string[] = [];
+  const runtime: Exec = async (command, _stdin, guard) => {
+    if (command.includes("send-keys")) { readying = true; if (guard && !guard()) return { ok: false, output: "", fenced: true }; sent.push(command.join(" ")); }
+    return { ok: true, output: command.includes("capture-pane") ? BUSY : command.includes("display-message") ? "0\n" : "" };
+  };
+  expect(await claudeCodeTmux.interrupt!(runtime, () => !readying)).toEqual({ status: "fenced" });
+  expect(sent).toEqual([]);
 }, 10_000);
 
 test("Claude's pinned Anthropic aliases expose native effort levels and pass only an explicit selection in its native environment", () => {

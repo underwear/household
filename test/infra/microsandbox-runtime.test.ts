@@ -140,6 +140,23 @@ test("the agent's start is asked at its dispatch, after msb's readiness: a lapse
   expect([lapsed, env.calls.some(({ command }) => command.includes("--detach"))]).toEqual([true, false]);
 });
 
+test("a key for a bot held while msb gets ready is never sent: an exec's guard is asked at its dispatch, after msb's readiness", async () => {
+  const env = setup();
+  env.states.set("pet", "Running");
+  let held = false;
+  const internals = env.runtime as unknown as { ready(): Promise<void> };
+  const ready = internals.ready.bind(env.runtime);
+  // The hold lands while the runtime awaits msb's readiness, after the adapter's own check passed.
+  spyOn(internals, "ready").mockImplementation(async () => { await ready(); held = true; });
+  const keys = ["tmux", "send-keys", "-t", "=main:0.0", "Escape"];
+  expect(await env.runtime.exec("pet", keys, undefined, 5_000, () => !held)).toEqual({ ok: false, output: "", fenced: true });
+  expect(env.calls.some(({ command }) => command.includes("send-keys"))).toBe(false);
+  // Not held: it goes.
+  held = false;
+  expect((await env.runtime.exec("pet", keys, undefined, 5_000, () => true)).fenced).toBeUndefined();
+  expect(env.calls.some(({ command }) => command.includes("send-keys"))).toBe(true);
+});
+
 test("a removal on a condition asks its commit guard at the remove's dispatch: false, nothing is removed", async () => {
   const env = setup();
   env.states.set("pet", "Running");

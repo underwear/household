@@ -90,6 +90,10 @@ export class HouseInboxes {
    * the owner to see and edit only. Never checked, polled, leased or delivered from: no bot of it has access.
    */
   private pausedHouses = new Map<string, { reason: string; inboxes: readonly HouseInbox[] }>();
+  /** Why each workspace `setPaused` holds is paused, by name: kept until a reload that completes lets it go. */
+  pausedReasons(): ReadonlyMap<string, string> {
+    return new Map([...this.pausedHouses].map(([house, { reason }]) => [house, reason]));
+  }
   /** The paused workspaces (by name: why, and their inboxes as written), as the reload that pauses them leaves them. */
   setPaused(paused: ReadonlyMap<string, { reason: string; inboxes: readonly HouseInbox[] }>) {
     this.pausedHouses = new Map(paused);

@@ -399,4 +399,8 @@ test("a stop for a bot held meanwhile sends Codex nothing: the guard is asked ri
   const exec = async (argv: string[]) => { calls.push(argv); return { ok: true, output: "{}" }; };
   expect(await codexAppServer.interrupt!(exec, () => false)).toEqual({ status: "fenced" });
   expect(calls).toEqual([]);
+  // Held while the runtime readies the request: its guard, asked right before it spawns it, sends nothing.
+  let readying = false;
+  const runtime = async (_argv: string[], _stdin?: string, guard?: () => boolean) => { readying = true; return guard && !guard() ? { ok: false, output: "", fenced: true as const } : { ok: true, output: "{}" }; };
+  expect(await codexAppServer.interrupt!(runtime, () => !readying)).toEqual({ status: "fenced" });
 });
