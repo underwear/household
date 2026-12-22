@@ -71,18 +71,16 @@ A reload (`house reload`, any CLI or web edit) re-reads the config and applies i
 and key (`placeEffective` in `app/agents.ts`), publish the gateway policy, reconcile the VMs, reopen what changed in the
 channels. A config that does not parse stops it before anything is touched. Past that, a problem stays where it is: a
 bot whose harness, model or key is wrong runs on its last working model or is unavailable (stopped and kept), and the
-rest apply. A workspace whose config cannot apply as a whole (an owner its platform cannot have, its bots and helpers
-past its budget: `workspaceVerdict` in `app/daemon.ts`, from `workspaceOwnerProblems` and `budgetProblems`) is paused
-on every reload until fixed, through the same unavailable path (`withHeldWorkspaces`): its agents unavailable
-(`needs: "workspace"`, stopped and kept, revoked), its channels and inboxes closed, its network empty, no scout or
-sideworker admitted (`pausedReason`, asked by their admission and by a scout's `prepare` on the same read as its
-secrets), no grant or secret update between reloads reaching it. A pause takes effect where it is decided (a reload,
-an approval, a grant or secret update, an admission: `pauseWorkspaces`), before anything is published, and is never
-rolled back; only a reload that finds the config fixed lifts it. Its config drives no cleanup meanwhile: a bot the
-same edit removed keeps its name (sideworkers, grants, drafts, mailbox), and the scout timer ends none of its runs.
-The budget check is absolute: enabled bots at their configured sizes, helpers, and other VMs still running. Pause
-reasons name fields by place, never a value of the config. Nothing of a paused workspace is ever merged with an
-earlier config. Every other workspace applies. Edits reach the
+rest apply. A workspace whose config cannot apply as a whole (an owner its platform cannot have, its enabled bots
+past its budget: `workspaceVerdict` in `app/daemon.ts`, from `workspaceOwnerProblems` and `budgetProblems`, from
+the config alone, the same rule `ConfigStore` refuses a save by) is paused by the reload, and only by it, on every
+reload until fixed, through the same unavailable path (`withHeldWorkspaces`): its agents unavailable (`needs:
+"workspace"`, revoked as the verdict is in, before publication, never rolled back), its channels and inboxes closed,
+its network and grants unpublished. A reader outside the reload (an approval, the grant and secret updates, an
+admission, the scout timer) that finds a config that would pause a workspace refuses its own action and queues a
+reload (`pausedReason`); it pauses nothing itself. A paused workspace's config drives no cleanup (`frozen`: sideworker
+records, request services, drafts, the scout timer). The reload that runs it again publishes its grants in force.
+Pause reasons name fields by place, never a value of the config. Nothing of a paused workspace is ever merged with an earlier config. Every other workspace applies. Edits reach the
 config in two ways: most web-admin features are `/api` routes that the CLI calls too, over the control socket
 (`cli/commands.ts`); older CLI commands still edit through `ConfigStore` in-process (`cli/main.ts`) and then ask the
 daemon to reload. New features take the first way.
