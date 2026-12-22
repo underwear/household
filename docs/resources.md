@@ -7,7 +7,7 @@ Every bot, sideworker and scout runs in its own VM, which takes some of your com
 - **Each bot reserves its size**, running or not. Only making it smaller or removing it frees that share; disabling it does not.
 - **Scouts and sideworkers share the rest.** Each holds its VM's full size from the moment it is requested until its VM is gone.
 - **A start that doesn't fit is refused.** The bot is told what is free and can pick a smaller VM, wait, or close a sideworker or scout. Nothing running is stopped to make room.
-- **Bots bigger together than the budget are refused when you save.** This counts the enabled bots at their sizes; a disabled one counts only against what sideworkers and scouts may take. The same sizes typed into `household.yaml` by hand pause that workspace until they fit: its bots wait, stopped with everything of theirs kept, and the other workspaces apply as usual ([how](../operating/#a-workspace-is-paused)).
+- **Bots bigger together than the budget are refused when you save**, and so is a change that would leave no room for the sideworkers and scouts running then. A disabled bot isn't counted here, but its size stays reserved, so sideworkers and scouts can't use it. The same sizes typed into `household.yaml` by hand pause that workspace until they fit: its bots wait, stopped with everything of theirs kept, and the other workspaces apply as usual ([how](../operating/#a-workspace-is-paused)).
 
 ## How big to make things
 
