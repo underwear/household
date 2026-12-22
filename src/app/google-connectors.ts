@@ -302,7 +302,11 @@ export class GoogleConnectors {
           let raw: string;
           try { raw = await boundedText(response); }
           catch (error) { if (!write) throw error; raw = ""; }
-          data = spec.text ? { text: raw } : !raw.trim() ? { done: true } : spec.message ? decodeMail(JSON.parse(raw)) : JSON.parse(raw);
+          // A change is done from its status alone: what its answer says is best-effort (one that cannot be read is
+          // still done); a read's answer is the read.
+          const read = () => spec.text ? { text: raw } : !raw.trim() ? { done: true } : spec.message ? decodeMail(JSON.parse(raw)) : JSON.parse(raw);
+          if (!write) data = read();
+          else { try { data = read(); } catch { data = { done: true }; } }
         }
         // A read cancelled meanwhile gives nothing; a change Google confirmed is recorded as done whatever happens next:
         // no check sits between its confirmation and its result.

@@ -11,7 +11,7 @@ import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSON
 import { knownAgents } from "./agents";
 import { createHash, randomBytes } from "node:crypto";
 import type { AgentAdapter, Exec } from "../core/agent";
-import type { ContainerInfo, ContainerRuntime, ContainerSpec, Mount, PetRuntime } from "../infra/runtime";
+import { Lapsed, type CommitGuard, type ContainerInfo, type ContainerRuntime, type ContainerSpec, type Mount, type PetRuntime } from "../infra/runtime";
 import type { PlacedPet } from "./agents";
 import { VOLUMES_ROOT, volumeTarget, type Volume } from "../core/volumes";
 import { HouseholdError } from "../core/errors";
@@ -623,7 +623,12 @@ export class PetPlane {
         continue; // Retain the VM and disks; do not build or start disabled pets.
       }
       if (this.mayLaunch && !this.mayLaunch(placed.house, placed.pet)) continue;
+      // The commit guard of its launch (`CommitGuard`): asked synchronously right before each irreversible step, down to
+      // the runtime's start of its agent.
+      const still = () => !this.mayLaunch || this.mayLaunch(placed.house, placed.pet);
       const moved = await this.progress.run("preparing instructions", () => this.prepareInstructions(placed), placed);
+      /** Not launched after all (it lapsed while it was prepared): its moved instructions are still said. */
+      const skipped = () => { moved?.(); };
       let vm: PetVm;
       try { vm = await this.progress.run("preparing image and mounts", () => this.vm(placed, current), placed); } catch (error) {
         // Refused at placement (its mounts would reach msb's files, or overlap Household's own): this bot alone.
@@ -647,6 +652,9 @@ export class PetPlane {
         this.relaunching(placed.house, placed.pet, change === "recreate" ? { kind: "recreate" } : { kind: "relaunch", ...(changed ? { changed } : {}) });
       }
       if (change === "create" || change === "recreate") {
+        // Asked before anything of the old VM goes: once it is removed, the launch is committed (a bot is never left
+        // with no VM and its disk orphaned by a skip after its removal).
+        if (current && !still()) { skipped(); continue; }
         await this.progress.run("closing bot services", () => this.beforeStop(placed.house, placed.pet), placed);
         // Never by name: a recreation removes only the VM it replaces, on its labels; a creation removes nothing, and a
         // name taken meanwhile (another Household's VM, say) fails this pet alone.
@@ -658,9 +666,16 @@ export class PetPlane {
           continue;
         }
         if (current && current.state !== "stopped") await this.progress.run("sending stopped notice", () => onStopped({ house: placed.house, pet: placed.pet }), placed);
-        // Asked again after every await of its preparation, right before the launch: nothing waits between.
-        if (this.mayLaunch && !this.mayLaunch(placed.house, placed.pet)) continue;
-        await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.runContainer(withLineage(vm.spec, current, placed)), placed), placed);
+        // A fresh one (nothing removed) is asked again after every await of its preparation, right before it is made;
+        // the runtime asks once more right before its agent starts (`still`).
+        if (!current && !still()) { skipped(); continue; }
+        try {
+          await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.runContainer({ ...withLineage(vm.spec, current, placed), still }), placed), placed);
+        } catch (error) {
+          if (!(error instanceof Lapsed)) throw error;
+          skipped();
+          continue;
+        }
         moved?.();
         started.push(placed);
         continue;
@@ -687,9 +702,15 @@ export class PetPlane {
       if (change === "adopt") { await this.launch(name, vm, async () => {}, placed); moved?.(); continue; } // it runs with its launch as it is
       if (!this.runtime.startContainer) throw new Error("runtime does not support starting a bot VM");
       // Recorded once it has started with it: a boot that fails leaves the launch it last ran with on record. Asked
-      // again right before it, after every await of its preparation.
-      if (this.mayLaunch && !this.mayLaunch(placed.house, placed.pet)) continue;
-      await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.startContainer!(name), placed), placed);
+      // again right before it, after every await of its preparation, and by the runtime right before its agent starts.
+      if (!still()) { skipped(); continue; }
+      try {
+        await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.startContainer!(name, still), placed), placed);
+      } catch (error) {
+        if (!(error instanceof Lapsed)) throw error;
+        skipped();
+        continue;
+      }
       moved?.();
       started.push(placed);
     }
@@ -759,10 +780,11 @@ export class PetPlane {
    * A home kept from an earlier VM of this name (a sideworker name used again) starts a new agent session: `volume` as
    * its handle hands it out (bound to its recorded owner), never by its name.
    */
-  async resetSession(volume: HomeVolume, agent: Pick<AgentAdapter, "sessionFile">): Promise<void> {
+  /** `still`: its commit guard, asked by the runtime right before the session pointer moves. */
+  async resetSession(volume: HomeVolume, agent: Pick<AgentAdapter, "sessionFile">, still?: CommitGuard): Promise<void> {
     if (!agent.sessionFile) return;
     if (!this.runtime.resetSession) throw new Error("runtime cannot reset this harness’s session");
-    await this.runtime.resetSession(volume, agent.sessionFile);
+    await this.runtime.resetSession(volume, agent.sessionFile, still);
   }
 
   private async restartVm(placed: PlacedPet, onLeave: () => Promise<void> = async () => {}, onStopped: () => Promise<void> = async () => {}): Promise<void> {

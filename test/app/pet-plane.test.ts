@@ -1459,3 +1459,36 @@ test("whether a pet is still to run is asked again right before its launch, afte
   const result = await plane.reconcile({ wanted: [pets[0]!] });
   expect([result.started, runtime.calls.filter((call) => call.startsWith("run") || call.startsWith("start"))]).toEqual([[], []]);
 });
+
+test("a launch that lapses inside the runtime (its setup's last step) starts no agent: it is skipped, its moved instructions still said", async () => {
+  const { runtime } = setup();
+  const homes = tempDir();
+  const instructions = new PetInstructions(homes);
+  await instructions.read("household.work.sibling.home" as HomeVolume, ".claude/CLAUDE.md"); // as an earlier Household linked it
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
+  const moved: string[] = [];
+  plane.instructionsMoved = (_house, _pet, path) => { moved.push(path); };
+  let allowed = true;
+  plane.mayLaunch = () => allowed;
+  // Its bot loses its access as its setup ends (a network republished then).
+  runtime.duringSetup = () => { allowed = false; };
+  const result = await plane.reconcile({ wanted: [{ ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" } }] });
+  expect([result.started, runtime.containers.get("household.work.sibling")!.state, moved]).toEqual([[], "stopped", ["work/CLAUDE.md"]]);
+});
+
+test("a recreate no longer to run is skipped before anything of its old VM goes", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile({ wanted: pets });
+  const vm = runtime.containers.get("household.work.sibling")!;
+  // Another identity: a recreation. Its placement lapses while it is prepared.
+  vm.labels["household.identity"] = "someone-elses";
+  // A daemon started again (its image built anew): its placement lapses while that image is prepared.
+  const fresh = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT);
+  let allowed = true;
+  fresh.mayLaunch = (_house, pet) => pet !== "sibling" || allowed;
+  const prepare = runtime.prepareImage.bind(runtime);
+  runtime.prepareImage = async (tag) => { allowed = false; return prepare(tag); };
+  runtime.calls = [];
+  await fresh.reconcile({ wanted: pets });
+  expect([runtime.containers.get("household.work.sibling"), vm.state, runtime.calls.filter((call) => call.endsWith("household.work.sibling"))]).toEqual([vm, "running", []]);
+});

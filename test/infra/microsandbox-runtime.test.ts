@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { Lapsed } from "../../src/infra/runtime";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -111,6 +112,20 @@ test("what was open for the setup closes after it runs and before the agent star
   expect(setupIndex).toBeGreaterThan(0);
   expect(callsWhenClosed).toBe(setupIndex + 1); // right after the setup, nothing else between
   expect(mainIndex).toBeGreaterThanOrEqual(callsWhenClosed);
+});
+
+test("a launch whose commit guard lapses during its setup's last step starts no agent: its VM is stopped, the launch fails as lapsed", async () => {
+  for (const start of [false, true]) {
+    const env = setup();
+    env.states.set("pet", "Stopped");
+    // Its setup's last step (afterSetup: a network republished) is when its bot loses its access.
+    let lapsed = false;
+    const attempt = start
+      ? env.runtime.startContainer("pet", () => false)
+      : env.runtime.runContainer({ name: "pet", image: "image", afterSetup: async () => { lapsed = true; }, still: () => !lapsed });
+    await expect(attempt).rejects.toBeInstanceOf(Lapsed);
+    expect([start, env.calls.some(({ command }) => command.includes("--detach")), env.states.get("pet")]).toEqual([start, false, "Stopped"]);
+  }
 });
 
 test("ordinary setup failures still launch the agent on creation and start; transport failure stays fatal and private", async () => {
@@ -381,6 +396,18 @@ test("session reset detaches only its pointer, tolerates missing state, and reta
   expect(readFileSync(join(home, "history"), "utf8")).toBe("retained");
   await runtime.resetSession(volume as HomeVolume, ".household-codex-thread");
   await expect(runtime.resetSession(volume as HomeVolume, "../outside")).rejects.toThrow("invalid session pointer");
+});
+
+test("a session reset whose commit guard lapses while its home is found moves nothing", async () => {
+  const { runtime } = setup();
+  const volume = "household.work.sibling.home";
+  const home = await runtime.homePath(volume);
+  writeFileSync(join(home, ".household-codex-thread"), "old-thread\n");
+  let lapsed = false;
+  const find = runtime.homePath.bind(runtime);
+  spyOn(runtime, "homePath").mockImplementation(async (name: string) => { const found = await find(name); lapsed = true; return found; });
+  await expect(runtime.resetSession(volume as HomeVolume, ".household-codex-thread", () => !lapsed)).rejects.toBeInstanceOf(Lapsed);
+  expect([existsSync(join(home, ".household-codex-thread")), existsSync(join(home, ".household-codex-thread.before-restart"))]).toEqual([true, false]);
 });
 
 test("a Docker disk is created once, outlives the VM, and goes only when asked; disk names follow msb's rule", async () => {
