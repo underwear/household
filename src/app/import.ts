@@ -9,6 +9,9 @@ import { ConfigStore } from "../infra/config-store";
 import { schemaVersion } from "../infra/db-snapshot";
 import { copyPlainTree } from "../infra/plain-tree";
 import { SCHEMA_VERSION } from "../infra/sqlite-store";
+import { coreMigrations } from "../infra/sqlite-schema";
+import { CORE_OWNER, MigrationRegistry } from "../infra/migration-registry";
+import { Database } from "bun:sqlite";
 import { unpackFile } from "../infra/tarball";
 import { BACKUP, parseManifest, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
 import { instanceId, ownerOf } from "./pet-plane";
@@ -20,6 +23,17 @@ import { homeVolume } from "./homes";
 
 /** No backup of a few pets' homes comes near this; an archive that unpacks to more is refused. */
 export const MAX_UNPACKED_BYTES = 20 * 1024 ** 3;
+
+/** Household's own tables' version in database `path` (read only) when it is newer than this Household knows. */
+function coreNewer(path: string): { version: number; latest: number } | undefined {
+  const registry = new MigrationRegistry([coreMigrations()]);
+  const db = new Database(path, { readonly: true });
+  try {
+    return registry.pending(registry.versions(db)).find((owner) => owner.owner === CORE_OWNER && owner.newer);
+  } finally {
+    db.close();
+  }
+}
 
 /** A database is its file and, while open or after a crash, its `-wal` and `-shm`: they go together. */
 const databaseFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`];
@@ -81,6 +95,9 @@ export async function importHousehold(
     if (schema > SCHEMA_VERSION) {
       throw new HouseholdError(`the backup's database has schema ${schema}, newer than this Household knows (${SCHEMA_VERSION}): update Household first`);
     }
+    // Past the frozen history, Household's own tables have their own version (a plugin's newer data only stays unused).
+    const core = coreNewer(database);
+    if (core) throw new HouseholdError(`the backup's database has Household's own data at version ${core.version}, newer than this Household knows (${core.latest}): update Household first`);
     sideworkerBackupStamp(database);
     const homes = household.houses.flatMap((house) =>
       house.pets.map((pet) => ({ house: house.name, pet: pet.name, volume: homeVolume(house.name, pet.name) })),

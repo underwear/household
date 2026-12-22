@@ -11,7 +11,8 @@ import { parsePlaceKey } from "../core/channels";
 import type { Header } from "../core/header";
 import { makeId, parseId } from "../core/ids";
 import { changedLook, type ChannelFacts, type ChatRecord, type ChatSender, type Message, type MessageDraft, type MessageStatus, type PostLook } from "../core/message";
-import { factsColumn, floorKey, migrate, mint } from "./sqlite-schema";
+import { coreMigrations, factsColumn, floorKey, migrate, mint } from "./sqlite-schema";
+import { MigrationRegistry, type OwnerProblem } from "./migration-registry";
 
 export { SCHEMA_VERSION } from "./sqlite-schema";
 
@@ -266,11 +267,14 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
   readonly incarnations: IncarnationStore;
+  /** The owners' data its schema migration left behind as it opened (newer than this Household knows, or failed). */
+  readonly dataProblems: readonly OwnerProblem[];
 
-  constructor(path: string) {
+  /** `registry`: whose schema it migrates as it opens, after the frozen history; Household's own core unless given. */
+  constructor(path: string, registry = new MigrationRegistry([coreMigrations()])) {
     this.db = new Database(path, { create: true, strict: true });
     this.db.run("PRAGMA journal_mode = WAL");
-    migrate(this.db);
+    this.dataProblems = migrate(this.db, registry);
     this.crons = new CronStore(this.db);
     this.memory = new MemoryStore(this.db);
     this.inboxEvents = new InboxEventStore(this.db);

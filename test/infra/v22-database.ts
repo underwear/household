@@ -13,7 +13,7 @@ export const V22_INBOX = "inbox@telegram-private:1";
  * A database as schema 22 left it (before W1's looks), holding what a live one does: a queued message, Oleg's question
  * (edited since), sibling's two-piece answer with buttons (pressed), Household's notice and an inbox's event (in no
  * journal, in sibling's), a last place, sibling's incarnation. Written by today's store, then taken back to 22 exactly:
- * migrations 23 and 24 undone.
+ * migrations 23 to 25 undone.
  * Resolves to its records as they read then (ids m1…m4 of channel c1), to compare with what an upgrade reads.
  */
 export function v22Database(path: string): ChatRecord[] {
@@ -38,6 +38,7 @@ export function v22Database(path: string): ChatRecord[] {
   db.run("DROP INDEX chat_messages_by_pet");
   db.run("ALTER TABLE chat_messages DROP COLUMN look");
   db.run("ALTER TABLE incarnations DROP COLUMN history_floor");
+  db.run("DROP TABLE owner_versions");
   db.run("PRAGMA user_version = 22");
   db.close();
   return records;

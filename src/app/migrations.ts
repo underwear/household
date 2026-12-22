@@ -17,6 +17,8 @@ import type { IncarnationStore } from "../infra/incarnation-store";
 import { roleOf } from "../core/agent-profile";
 import { SIDEWORKER_STATE_KEY } from "./sideworkers";
 import { SCHEMA_VERSION } from "../infra/sqlite-store";
+import { coreMigrations } from "../infra/sqlite-schema";
+import { CORE_OWNER, MigrationRegistry } from "../infra/migration-registry";
 import { configVersionOf } from "../infra/yaml-doc";
 import { VERSION } from "./version";
 
@@ -24,6 +26,8 @@ import { VERSION } from "./version";
  * How Household's data follows Household when it is updated. Three stores, each with its own version:
  *
  * - the database's tables: `PRAGMA user_version`, its schema migrations (infra/sqlite-schema.ts), run when it opens;
+ *   that history is frozen, and from its end each owner of tables (Household's core, later each plugin) has its own
+ *   list and version (`owner_versions`, infra/migration-registry.ts), run right after it;
  * - household.yaml: its `version`, the last config migration it has had (infra/config-migrations.ts);
  * - what Household keeps in the database's records (scout runs, sideworkers, capability revisions, …): the state
  *   migrations below, each recorded once it ran.
@@ -244,10 +248,12 @@ export interface MigrationReport {
 
 /**
  * Looks at the config and a snapshot of the database (written into `dir`, consistent while a daemon writes it)
- * without changing either. A store newer than this Household throws.
+ * without changing either. A store newer than this Household throws; an owner's tables newer than `registry` knows
+ * (a plugin's) do not: the database still opens, without them (`SqliteStore.dataProblems`). A required owner's do.
  */
-export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">, dir: string, migrations: readonly Migration[] = MIGRATIONS): MigrationReport {
+export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">, dir: string, migrations: readonly Migration[] = MIGRATIONS, registry = new MigrationRegistry([coreMigrations()])): MigrationReport {
   let config: MigrationReport["config"] = null, database: MigrationReport["database"] = null, applied: AppliedMigration[] = [];
+  let owners: ReturnType<MigrationRegistry["pending"]> = [];
   if (existsSync(paths.configFile)) {
     const version = configVersionOf(parseDocument(readFileSync(paths.configFile, "utf8")));
     if (version > CONFIG_VERSION) throw new Error(`${paths.configFile} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION})`);
@@ -260,13 +266,19 @@ export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">,
     database = { schema, latest: SCHEMA_VERSION };
     const db = new Database(target, { readonly: true });
     try {
+      owners = registry.pending(registry.versions(db));
       applied = appliedMigrations({ get: (key) => db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(key)?.value });
     } catch { /* a database from before its records table: none ran */ } finally {
       db.close();
     }
+    const core = owners.find((owner) => owner.newer && owner.owner === CORE_OWNER);
+    if (core) throw new Error(`${paths.database} has Household's own data at version ${core.version}, newer than this Household knows (${core.latest})`);
   }
   const pending: MigrationReport["pending"] = [];
   if (database && database.schema < database.latest) pending.push({ id: database.latest, store: "database", name: `database schema ${database.schema} → ${database.latest}` });
+  for (const { owner, version, latest, newer } of owners) {
+    if (!newer) pending.push({ id: latest, store: "database", name: `database tables of ${owner === CORE_OWNER ? "Household" : owner} ${version} → ${latest}` });
+  }
   // No config, no database: nothing to migrate (a new Household writes both at the latest).
   if (config || database) {
     for (const migration of pendingOf(migrations, config?.version ?? CONFIG_VERSION, applied)) {
@@ -290,14 +302,14 @@ const KEEP_BACKUPS = 5;
  * 700): a migration is never undone, this is restored (`house migrate restore`). Nothing is kept when nothing is
  * pending. Resolves to the backup's directory, if one was kept, and what is pending.
  */
-export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "database" | "stateDir">, { migrations = MIGRATIONS, now = new Date() }: { migrations?: readonly Migration[]; now?: Date } = {}): { dir?: string; report: MigrationReport } {
+export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "database" | "stateDir">, { migrations = MIGRATIONS, registry, now = new Date() }: { migrations?: readonly Migration[]; registry?: MigrationRegistry; now?: Date } = {}): { dir?: string; report: MigrationReport } {
   const root = backupsDir(paths);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
   const dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}`);
   mkdirSync(dir, { mode: 0o700 });
   try {
-    const report = inspectMigrations(paths, dir, migrations);
+    const report = inspectMigrations(paths, dir, migrations, registry);
     if (report.pending.length === 0) {
       rmSync(dir, { recursive: true, force: true });
       return { report };

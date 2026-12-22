@@ -90,6 +90,8 @@ import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./creden
 import { installKey, installKeyFile } from "../infra/secrets";
 import { SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
 import { HomeArchive } from "../infra/home-archive";
+import { MigrationRegistry } from "../infra/migration-registry";
+import { coreMigrations } from "../infra/sqlite-schema";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
@@ -190,6 +192,8 @@ export interface DaemonDeps {
   networkResolve?: Resolve;
   /** Filled with the ports the daemon listens on (its web UI, its agent API), so no HTTP endpoint takes one. */
   reservedPorts?: Set<number>;
+  /** The data the database's migration left as it was, why, in the owner's words (`SqliteStore.dataProblems`). */
+  dataProblems?: readonly string[];
 }
 
 /** The agent API's port when the config's `daemon.agentPort` is not set. */
@@ -268,6 +272,11 @@ export interface StatusReport {
   unavailable?: PlacementProblem[];
   /** The bots running on their last working model or reasoning effort, with the config's problem. */
   onLast?: PlacementProblem[];
+  /**
+   * Data the database's migration left as it was when the daemon started (newer than this Household knows, or its
+   * upgrade failed), one line each.
+   */
+  dataProblems?: string[];
   /**
    * What pins the daemon's msb processes, with its essential folders' identities: a command that runs msb itself while
    * it runs uses the same storage, held to the same folders.
@@ -993,6 +1002,7 @@ export async function startDaemon(deps: DaemonDeps) {
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
+      ...(deps.dataProblems?.length ? { dataProblems: [...deps.dataProblems] } : {}),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -2452,9 +2462,11 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const events = new EventLog(paths.eventLog, console.log);
   const { runtime, network, pets, revocations } = services();
   // Before the database opens (its schema migrates then): what is to be migrated is copied aside first.
-  const { dir: backup, report } = backUpBeforeMigrating(paths);
+  const registry = new MigrationRegistry([coreMigrations()]);
+  const { dir: backup, report } = backUpBeforeMigrating(paths, { registry });
   if (backup) events.info(`to migrate: ${report.pending.map((each) => each.name).join("; ")}; the config and the database are backed up to ${backup}`);
-  const store = new SqliteStore(paths.database);
+  const store = new SqliteStore(paths.database, registry);
+  for (const problem of store.dataProblems) events.error(problem.error.message);
   const history = new HistoryRunner(paths.database, HISTORY_LIMITS.timeoutMs);
   const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API; // a fake Bot API, for the e2e run
   const reservedPorts = new Set<number>();
@@ -2498,6 +2510,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       sessions: store,
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
       reservedPorts,
+      dataProblems: store.dataProblems.map((problem) => problem.error.message),
     });
   } catch (error) {
     history.stop();

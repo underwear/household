@@ -52,8 +52,13 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     const store = new SqliteStore(paths.database); // its schema migrates as it opens
     try {
       const ran = await migrateHousehold({ config: new ConfigStore(paths.configFile, configCheck(knownAgents())), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : console.log });
-      if (values.json) console.log(JSON.stringify({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database }, null, 2));
-      else if (report.database && report.database.schema < report.database.latest) console.log(`database schema ${report.database.schema} → ${report.database.latest}`);
+      const dataProblems = store.dataProblems.map((problem) => problem.error.message);
+      if (values.json) console.log(JSON.stringify({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database, ...(dataProblems.length ? { dataProblems } : {}) }, null, 2));
+      else {
+        // The schema's history, then each owner's tables (`database schema 24 → 25`, `database tables of Household 0 → 1`).
+        for (const each of report.pending) if (each.store === "database") console.log(each.name);
+        for (const problem of dataProblems) console.log(`data: ${problem}`);
+      }
     } finally {
       store.close();
     }

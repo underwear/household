@@ -148,12 +148,15 @@ export function microsandboxStorage(env: Record<string, string | undefined> = pr
 /**
  * What the daemon keeps that the config no longer has: a bot's VM stopped and kept since it left the config (by hand),
  * a deletion not carried out yet or skipped, and records of what to delete it cannot read. Warnings: the owner decides.
+ * Failures: microsandbox's storage moved, and data the database's migration left as it was.
  */
-export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords" | "storageMoved" | "homeLeftovers" | "unresolvedHomes">): Finding[] {
+export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords" | "storageMoved" | "homeLeftovers" | "unresolvedHomes" | "dataProblems">): Finding[] {
   const records = status.deletionRecords;
   return [
     // microsandbox's storage moved since the daemon started: no VM is made or changed until it is restarted.
     ...(status.storageMoved ? [{ ok: false, text: status.storageMoved }] : []),
+    // Data the database's migration left as it was: newer than this Household knows, or its upgrade failed.
+    ...(status.dataProblems ?? []).map((problem): Finding => ({ ok: false, text: `data: ${problem}` })),
     ...(status.kept ?? []).map((vm): Finding => ({ ok: true, warning: true, text: keptVmLine(vm) })),
     ...(status.homeLeftovers ?? []).map((left): Finding => ({ ok: true, warning: true, text: leftoverHomeLine(left) })),
     ...(status.unresolvedHomes ?? []).map((home): Finding => ({ ok: true, warning: true, text: unresolvedHomeLine(home) })),
