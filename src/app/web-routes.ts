@@ -347,7 +347,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    */
   const ownFields = (kind: string, own: Record<string, string>, added?: { chat: string }): void => {
     const spec = deps.channelKinds.get(kind);
-    if (!spec) throw new HouseholdError(`unknown channel kind '${kind}' (known: ${[...deps.channelKinds.values()].filter((each) => !each.builtin).map((each) => each.kind).join(", ")})`);
+    // Shown as any kind is (`shownKind`): one a stored channel has may be anything.
+    if (!spec) throw new HouseholdError(`unknown channel kind '${shownKind(kind)}' (known: ${[...deps.channelKinds.values()].filter((each) => !each.builtin).map((each) => each.kind).join(", ")})`);
     if (spec.builtin) throw new HouseholdError(builtinRefusal(spec.label));
     for (const key of Object.keys(own)) {
       if (!spec.fields.some((field) => field.key === key)) throw new HouseholdError(`a ${spec.label} channel has no field '${key}' (its fields: ${spec.fields.map((field) => field.key).join(", ")})`);
@@ -999,7 +1000,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // A new channel's own kind lists them; a channel's bot, when a kind of its messenger does (a DM's bot may join a group).
       const lister = spec && [...deps.channelKinds.values()].find((each) => each.pickChat && deps.chatWatchers?.has(each.kind) && (known ? each.platform === spec.platform : each.kind === kind));
       const watcher = lister && deps.chatWatchers?.get(lister.kind);
-      if (!deps.chatWatches || !spec || !watcher) throw new HouseholdError(`${spec?.label ?? `'${kind}'`} has no list of the chats its bot sees: type the chat's id`);
+      if (!deps.chatWatches || !spec || !watcher) throw new HouseholdError(`${spec?.label ?? `'${shownKind(kind)}'`} has no list of the chats its bot sees: type the chat's id`);
       // A typed token is checked as a new channel's: another workspace's bot, of any kind, and an inbox's are refused.
       const token = known?.token ?? (await checkFields(deps.channelKinds, deps.checks, kind, { token: "token" in body ? body.token : "" }, { household, house: name!, ref })).own.token!;
       const check = deps.checks.get(kind)?.get("token");

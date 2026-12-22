@@ -23,7 +23,7 @@ import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
-import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, runMore } from "./commands";
+import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, removeChannelLine, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { dataLines, keptLines, placementLines, queuedLine, subjectLine, storageLines } from "./status";
@@ -95,7 +95,7 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  your Telegram user id), its bots (default: who gets unaddressed messages, and General
                                  with --forward-general on; needed with two or more); a Slack DM takes --app-token -:
                                  both its tokens asked for (hidden), or piped in one per line
-  house channel rm <workspace> <chat>  remove the workspace's channel of that chat
+  house channel rm <workspace> <chat or id>  remove the workspace's channel of that chat, or of that id (house workspace show)
   house owner add|rm <workspace> <platform> <id> [--note <text>]
                                  an owner of the workspace on a platform, by the id it knows them by
                                  (telegram: a Telegram user id; the note is yours only, never told to a bot)
@@ -476,9 +476,11 @@ async function main(argv: string[]): Promise<void> {
     return notifyDaemon(paths);
   }
   if (command === "channel" && args[0] === "rm" && args.length === 3) {
-    const { removed, index, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, callerOwner);
-    // By its kind and place: a channel this build cannot read has as its chat only what the file holds there.
-    console.log(`channel ${index + 1} (${channelName(knownChannelKinds(), removed)}) removed from workspace '${args[1]}'${ownerRemoved ? `, and its caller's owner ${ownerRemoved.platform} ${ownerRemoved.id} with it` : ""}`);
+    console.log(await removeChannelLine(paths, async () => {
+      const { removed, index, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, callerOwner);
+      // By its kind and place: a channel this build cannot read has as its chat only what the file holds there.
+      return `channel ${index + 1} (${channelName(knownChannelKinds(), removed)}) removed from workspace '${args[1]}'${ownerRemoved ? `, and its caller's owner ${ownerRemoved.platform} ${ownerRemoved.id} with it` : ""}`;
+    }, args[1]!, args[2]!));
     return notifyDaemon(paths);
   }
   if (command === "owner" && args[0] === "rm" && values.note !== undefined) throw new UsageError("--note is for `owner add`");

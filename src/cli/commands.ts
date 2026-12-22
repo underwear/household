@@ -192,6 +192,17 @@ export function pausedLines(body: unknown): string[] {
 
 const enc = encodeURIComponent;
 const housePath = (house: string) => `/api/houses/${enc(house)}`;
+
+/**
+ * `house channel rm <workspace> <chat or id>`: through the daemon's own route when it runs (an id `house workspace
+ * show` printed is the daemon's, and only it knows it); else on the config offline (`offline`), by the chat of one
+ * channel this build reads, or an id that same offline run gave. Resolves to what is said.
+ */
+export async function removeChannelLine(paths: Paths, offline: () => Promise<string>, house: string, address: string): Promise<string> {
+  if ((await callControl(paths.socket, "/status")) === undefined) return offline();
+  await api<WriteView>(paths, "DELETE", `${housePath(house)}/channels/${enc(address.trim())}`);
+  return `workspace '${house}': its channel ${address.trim()} removed`;
+}
 const petPath = (house: string, pet: string) => `${housePath(house)}/pets/${enc(pet)}`;
 
 /** Text from a file, or else from stdin. */

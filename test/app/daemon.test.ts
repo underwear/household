@@ -37,7 +37,7 @@ import { identityOf, launchChanges } from "../../src/app/pet-plane";
 import { HIDDEN } from "../../src/app/inbox-masking";
 import { spyOn } from "bun:test";
 import { createServer } from "node:net";
-import { runMore } from "../../src/cli/commands";
+import { removeChannelLine, runMore } from "../../src/cli/commands";
 import { doctor } from "../../src/app/doctor";
 import { messengerSetup } from "../../src/app/channel-fields";
 import { runEndpoints } from "../../src/cli/endpoints";
@@ -887,8 +887,10 @@ test("a channel of a kind this Household doesn't have: the daemon starts, the re
     expect([...lines, ...warnings, JSON.stringify(view)].filter((line) => line.includes("syt-not-a-real-token") || line.includes("room-1") || line.includes("m.example.org"))).toEqual([]);
     // Its block stays in the file as written.
     expect(await Bun.file(paths.configFile).text()).toContain("homeserver: https://m.example.org} # a plugin's");
-    // Removed by its id, said by its kind and place: the other channel stays.
-    expect((await api("DELETE", `/api/houses/work/channels/${encodeURIComponent(view.channels[0]!.id)}`))!.status).toBe(200);
+    // Removed by the id the admin and `house workspace show` print, from the CLI: through the daemon's route (an offline
+    // store of the CLI's own has another key, and is not asked), said by its kind and place: the other channel stays.
+    const offline = async () => { throw new Error("the CLI's own store was asked"); };
+    expect(await removeChannelLine(paths, offline, "work", view.channels[0]!.id)).toBe(`workspace 'work': its channel ${view.channels[0]!.id} removed`);
     expect(await Bun.file(paths.configFile).text()).not.toContain("matrix-room");
     expect(lines.some((line) => line.includes("workspace work no longer has channel 1 (matrix-room)"))).toBe(true);
     expect(((await api("GET", "/api/houses/work"))!.body as HouseView).channels.map(({ kind }) => kind)).toEqual(["telegram-private"]);

@@ -132,6 +132,14 @@ export class SignedOut extends Error {}
 /** A write the daemon saved in household.yaml but could not apply (its log says why): done, with a warning. */
 export class NotApplied extends Error {}
 
+/**
+ * The daemon refused an edit because what it named (a channel's id) is of a config written since (Household restarted,
+ * or another edit came first): the page is shown again as it is now, never the edit retried on its own.
+ */
+export const outOfDate = (error: unknown): boolean => error instanceof ApiError && error.message.startsWith("the page is out of date");
+/** What the owner is told then. */
+export const OUT_OF_DATE = "The workspace changed meanwhile (another edit, or Household restarted): it is shown as it is now. Try again.";
+
 /** The daemon refused (any status but 401): its words, its status and what else it answered (a 409's current entry, say). */
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly data: unknown) {

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { canBeHome, joining } from "../../src/core/channels";
-import { api, type ChannelKindView, type ChannelView, type WorkspaceView, type BotView, type PlatformView } from "../api";
+import { api, outOfDate, OUT_OF_DATE, type ChannelKindView, type ChannelView, type WorkspaceView, type BotView, type PlatformView } from "../api";
 import { SelectField, type SelectOption } from "./fields";
 import { written } from "./section";
 import { channelLabel } from "./workspaces";
@@ -59,7 +59,7 @@ export function HomeSelect({ house, pet, kinds, refresh, notify }: { house: Work
       const warning = await written(saveHome(house.name, pet.name, next));
       notify(warning ?? `${pet.title}'s notices go to ${options.find((option) => option.value === next)?.label ?? next}`, warning !== undefined);
     } catch (e) {
-      notify((e as Error).message, true);
+      notify(outOfDate(e) ? OUT_OF_DATE : (e as Error).message, true);
     } finally {
       await refresh();
       setBusy(false);
@@ -94,7 +94,7 @@ export function BotChannels({ house, pet, platforms, kinds = [], refresh, notify
       const warning = await written(api.placeBots(house.name, channel.id, configured, first));
       notify(warning ?? done, warning !== undefined);
     } catch (e) {
-      notify((e as Error).message, true);
+      notify(outOfDate(e) ? OUT_OF_DATE : (e as Error).message, true);
     } finally {
       await refresh();
       setBusy(undefined);

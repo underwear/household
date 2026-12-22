@@ -6,6 +6,7 @@ import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ENVIRONMENT_SETUP_MAX_BYTES } from "../../src/core/environment";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { workspaceProblems } from "../../src/core/workspace-problems";
+import { HouseholdError } from "../../src/core/errors";
 import { callerOwner, channelKey, channelName } from "../../src/core/channels";
 import { capabilityDefinitionSchema, issuesText, scoutDefinitionSchema } from "../../src/infra/config-schema";
 import { tempDir } from "../helpers";
@@ -474,7 +475,8 @@ test("the config is written whole, through a symlink, always mode 600 (it holds 
   expect(lstatSync(link).isSymbolicLink()).toBe(true);
   expect(readFileSync(real, "utf8")).toContain("work:");
   expect(statSync(real).mode & 0o777).toBe(0o600); // a 640 by hand is 600 after the first edit
-  expect(readdirSync(dir).sort()).toEqual(["household.yaml", "real.yaml"]); // no temp file left
+  // No temp file left; beside it, as its lock, the count of its writes every store shares (`ConfigStore.revisionOf`).
+  expect(readdirSync(dir).sort()).toEqual(["household.yaml", "household.yaml.writes", "real.yaml"]);
   const fresh = join(tempDir(), "household.yaml");
   await new ConfigStore(fresh, knownChannelKinds()).createHouse("work");
   expect(statSync(fresh).mode & 0o777).toBe(0o600);
@@ -1134,4 +1136,27 @@ test("a new bot never joins a channel this build cannot read, named by its id", 
   const before = await text();
   for (const id of ids) await expect(config.addPet("work", "sibling", {}, [id])).rejects.toThrow(`is unavailable (its kind is none this Household has, or its settings are not ones its kind takes): a bot can't join it here`);
   expect(await text()).toBe(before);
+});
+
+test("another store's remove and add again of the same bytes leaves no id of this store good: the file's writes are counted for all (Sol's case)", async () => {
+  const { config: daemon, path, text } = store();
+  await daemon.createHouse("work");
+  await daemon.addChannel("work", { kind: "telegram-private", token: "1:a", chat: "1" });
+  await daemon.addChannel("work", { kind: "telegram-dm", token: "2:b", chat: "2" });
+  const web = daemon.channelRef(await daemon.load(), "work", 1);
+  // The CLI's own store, offline: removes it, then adds it back, byte for byte.
+  const cli = new ConfigStore(path, knownChannelKinds());
+  const before = await text();
+  await cli.removeChannel("work", "2");
+  await cli.addChannel("work", { kind: "telegram-dm", token: "2:b", chat: "2" });
+  expect(await text()).toBe(before);
+  await expect(daemon.removeChannel("work", web)).rejects.toThrow("the page is out of date");
+  expect(await text()).toBe(before);
+});
+
+test("an id is only of a config the store read or wrote: a copy of it is refused as out of date, an owner's error, never a crash", async () => {
+  const { config } = store(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-private, token: "1:a", chat: 1}\n`);
+  const copy = { ...(await config.load()) };
+  expect(() => config.channelRef(copy, "work", 0)).toThrow(HouseholdError);
+  expect(() => config.channelRef(copy, "work", 0)).toThrow("the page is out of date (Household restarted, or its config changed since): look again");
 });

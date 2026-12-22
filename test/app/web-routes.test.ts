@@ -1775,3 +1775,16 @@ test("a channel's new token checked while the owner saves another one meanwhile 
   expect(await text()).toContain(`4242:${"D".repeat(35)}`);
   expect(await text()).not.toContain(BOT_NEW);
 });
+
+test("editing a channel of a kind that is no plain name is refused without showing the kind, as GET shows it", async () => {
+  const odd = "matrix room\\nwith a line";
+  const { call, signIn, store } = setup(CONFIG.replace("    channels:\n", `    channels:\n      - {kind: "${odd}", chat: r}\n`));
+  await signIn();
+  const id = store.channelRef(await store.load(), "work", 0);
+  const view = await (await call("GET", "/api/houses/work")).json() as HouseView;
+  expect(view.channels[0]!.kind).toBe("(a kind that is not a plain name)");
+  const refused = await call("PATCH", `/api/houses/work/channels/${encodeURIComponent(id)}`, { name: "x" });
+  const { error } = (await refused.json()) as { error: string };
+  expect(error).toStartWith("unknown channel kind '(a kind that is not a plain name)' (known:");
+  expect(error).not.toContain("matrix room");
+});
