@@ -1,4 +1,5 @@
 import { roleOf } from "../core/agent-profile";
+import { shownKind } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import { houseFeatures, previewSettings } from "../core/house-features";
 import { findHouse, type Household, type House } from "../core/household";
@@ -155,7 +156,7 @@ async function channelName(deps: OnboardDeps, channel: House["channels"][number]
   // One this build cannot read: its token is only what the file holds there, and is never sent to Telegram.
   const token = channel.unavailable ? undefined : (channel as { token?: string }).token;
   const bot = channel.kind.startsWith("telegram") && token ? await deps.botName(token).catch(() => undefined) : undefined;
-  return bot ?? CHANNELS.find((each) => each.kind === channel.kind)?.label ?? channel.kind;
+  return bot ?? CHANNELS.find((each) => each.kind === channel.kind)?.label ?? shownKind(channel.kind);
 }
 
 // ── 1. Model ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -277,10 +278,11 @@ async function houseOf(deps: OnboardDeps, outcome: Outcome): Promise<{ house: st
 /** The house's channel: the one it has (or the same chat with a new bot), a new one, or none for now. */
 async function channelOf(deps: OnboardDeps, house: string, outcome: Outcome): Promise<Connected | undefined> {
   const { terminal: t, config } = deps;
-  const present = findHouse(await config.load(), house)!.channels[0];
+  // The first channel this build reads: one it cannot is shown as it is and never kept or changed here.
+  const present = findHouse(await config.load(), house)!.channels.find((channel) => !channel.unavailable);
   if (present) {
     const shown = await channelName(deps, present);
-    const label = CHANNELS.find((each) => each.kind === present.kind)?.label ?? present.kind;
+    const label = CHANNELS.find((each) => each.kind === present.kind)?.label ?? shownKind(present.kind);
     const telegram = present.kind.startsWith("telegram");
     const keep = await choose(t, `'${house}' talks through ${shown}.`, [
       { value: "keep", label: "Keep it" },
@@ -293,8 +295,15 @@ async function channelOf(deps: OnboardDeps, house: string, outcome: Outcome): Pr
     }
     if (keep === "replace") {
       guide(t, CHANNELS.find((each) => each.kind === present.kind)?.steps.slice(0, -1) ?? []);
-      const { own, also, bot } = await until(t, () => t.secret("New bot token (hidden): "), async (token) => deps.checkBot(token, await config.load(), house, present.kind, present.chat));
-      await config.updateChannel(house, present.chat, own, also);
+      // Its id as read before the token is checked, and saved under the config's lock by it: a token saved meanwhile
+      // (another run, the admin) makes it stale, and this one is refused and asked again, never written over that one.
+      const bot = await until(t, () => t.secret("New bot token (hidden): "), async (token) => {
+        const read = await config.load();
+        const id = config.channelRef(read, house, config.findChannel(read, house, present.chat).index);
+        const { own, also, bot: name } = await deps.checkBot(token, read, house, present.kind, present.chat);
+        await config.updateChannel(house, id, own, also);
+        return name;
+      });
       t.say(`${green("✓")} ${bot}. ${dim("Send it a message once, so it can write to you.")}`);
       t.say();
       outcome.added.push(bot);

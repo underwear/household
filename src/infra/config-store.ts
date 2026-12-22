@@ -147,8 +147,6 @@ export class ConfigStore {
    */
   /** Its channels' ids, under a key of its own (`channelIds`). */
   private readonly ids = channelIds(randomBytes(32));
-  /** How many writes this store has made: with the digest of the text read, a config's revision (`revisionOf`). */
-  private writes = 0;
   /** The revision of each household this store read or wrote (`revisionOf`). */
   private readonly revisions = new WeakMap<Household, string>();
 
@@ -159,19 +157,45 @@ export class ConfigStore {
   ) {}
 
   /**
-   * A config's revision: this store's writes so far and the digest of the text it was read from (or written as). Any
-   * write by this store, and any by hand, gives another; the same text written again too (the count moved).
+   * A config's revision: how many writes the file has had from any store (`writeCount`, the daemon's, the CLI's, an
+   * offline one's alike) and the digest of the text it was read from or written as. Any write through a store gives
+   * another, the same bytes written again included (the count moved). A hand edit that puts back the very bytes an id
+   * was given for, with no store writing meanwhile, leaves that id good: it names the same channel of the same text.
+   * Only a household this store read or wrote has one: a copy derived from it (`Sideworkers.expanded`) must never be
+   * passed here; one is refused as out of date, never guessed.
    */
   private revisionOf(household: Household): string {
     const revision = this.revisions.get(household);
-    if (revision === undefined) throw new Error("a channel's id is of a config this store read or wrote");
+    if (revision === undefined) throw new HouseholdError("the page is out of date (Household restarted, or its config changed since): look again");
     return revision;
   }
 
-  /** Notes `household` as read from, or written as, `text` now. */
-  private noted(household: Household, text: string): Household {
-    this.revisions.set(household, `${this.writes}\0${configDigest(text)}`);
+  /** Notes `household` as read from, or written as, `text`, after `count` writes of the file. */
+  private noted(household: Household, text: string, count: number): Household {
+    this.revisions.set(household, `${count}\0${configDigest(text)}`);
     return household;
+  }
+
+  /**
+   * Where every store keeps how many writes the file has had: beside it, as its lock is, so every writer of this file
+   * shares one count, whatever state dir (or none: an export, an import) it was made with.
+   */
+  private get countFile(): string {
+    return `${this.path}.writes`;
+  }
+
+  /** How many writes the file has had (`countFile`); 0 before any. */
+  private async writeCount(): Promise<number> {
+    const file = Bun.file(this.countFile);
+    const count = (await file.exists()) ? Number((await file.text()).trim()) : 0;
+    return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+  }
+
+  /** One more write of the file, counted before it is made (under the config's lock): an id given before is stale either way. */
+  private async countWrite(): Promise<number> {
+    const count = (await this.writeCount()) + 1;
+    await writeWhole(this.countFile, `${count}\n`);
+    return count;
   }
 
   /**
@@ -220,10 +244,11 @@ export class ConfigStore {
    */
   loadSync(): Household {
     const text = existsSync(this.path) ? readFileSync(this.path, "utf8") : "";
+    const count = existsSync(this.countFile) ? Number(readFileSync(this.countFile, "utf8").trim()) || 0 : 0;
     const doc = parseDocument(text);
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}`);
     if (configVersionOf(doc) > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household`);
-    return this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text);
+    return this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text, count);
   }
 
   /** The config, read under the lock: never an edit half done. */
@@ -909,7 +934,7 @@ export class ConfigStore {
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}${wildcardHint(doc.errors[0]!.message)}`);
     const version = configVersionOf(doc);
     if (version > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION}): update Household, or restore the backup taken before it migrated (house migrate backups)`);
-    return { doc, household: this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text), text };
+    return { doc, household: this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text, await this.writeCount()), text };
   }
 
   /** The config's version: the last config migration it has had (0: none yet, or no config at all). */
@@ -933,8 +958,8 @@ export class ConfigStore {
       const changed = doc.toString() !== before;
       setConfigVersion(doc, migration.id);
       parseHousehold(doc.toJS(), this.path, this.kinds);
+      await this.countWrite();
       await writeWhole(this.path, doc.toString());
-      this.writes++;
       return changed ? "changed" : "unchanged";
     });
   }
@@ -1007,9 +1032,9 @@ export class ConfigStore {
       const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
       const text = doc.toString();
       options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
+      const count = await this.countWrite();
       await writeWhole(this.path, text);
-      this.writes++;
-      this.noted(written, text);
+      this.noted(written, text, count);
       // Written for good (no rollback after this): the caller may record that it was.
       options.afterWrite?.();
       for (const listener of this.written) { try { listener(written); } catch { /* derived state; the next write or reload redoes it */ } }

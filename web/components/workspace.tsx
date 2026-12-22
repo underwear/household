@@ -14,7 +14,7 @@ import { SideworkerProfiles } from "./sideworker-profiles";
 import { SkillsPage } from "./skills";
 import { NETWORK_PRESETS, type NetworkPreset } from "../../src/core/network-presets";
 import { useEffect, useState } from "react";
-import { api, type WorkspaceView, type KeyView, type MeView, type WriteView } from "../api";
+import { api, outOfDate, OUT_OF_DATE, type WorkspaceView, type KeyView, type MeView, type WriteView } from "../api";
 import { workspacePath, navigate, type WorkspaceTab } from "../router";
 import { ChannelsPage } from "./channels";
 import { ChatPage } from "./chat";
@@ -51,6 +51,10 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
     try {
       const warning = await written(write);
       notify(warning ?? done, warning !== undefined);
+    } catch (error) {
+      // What it named is of a config written since: shown again as it is now (below), the dialog closed, said so.
+      if (!outOfDate(error)) throw error;
+      notify(OUT_OF_DATE, true);
     } finally {
       await refresh(); // a failed write may have raced another editor's: show what is there
     }

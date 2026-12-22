@@ -307,3 +307,24 @@ test("run again with a channel whose settings its kind refuses: its token is nev
   expect(asked.length).toBeGreaterThan(0);
   expect(asked).not.toContain(unread);
 });
+
+test("another bot in the same chat while a token is saved meanwhile: that one is never written over; asked again, the new one goes in (Sol's case)", async () => {
+  let checks = 0;
+  const saved: string[] = [];
+  const meanwhile = "4545:token-saved-by-the-admin-meanwhile";
+  const { run, house, config } = setup({
+    async checkBot(token) {
+      if (!BOTS[token]) throw new Error("Telegram does not know this bot token");
+      // While the first check of the new token waits on Telegram, the admin saves another token for the channel.
+      if (token === OTHER && checks++ === 0) await config.updateChannel("home", GROUP, { token: meanwhile });
+      saved.push((await house())?.channels[0]?.token ?? "");
+      return { own: { token }, also: [], bot: BOTS[token] };
+    },
+  });
+  await run(FIRST);
+  const io = await run(["", "", "2", OTHER, OTHER, "n"]);
+  expect(io.said()).toContain("the page is out of date");
+  // The one saved meanwhile was there when it was asked again: never written over by the earlier answer.
+  expect(saved.at(-1)).toBe(meanwhile);
+  expect((await house()).channels).toMatchObject([{ chat: GROUP, token: OTHER }]);
+});

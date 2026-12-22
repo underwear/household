@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { buildWebBundle } from "../src/infra/web-bundle";
-import { api, type HarnessView, type WorkspaceView, type KeyView, type BotView } from "./api";
+import { api, ApiError, outOfDate, OUT_OF_DATE, type HarnessView, type WorkspaceView, type KeyView, type BotView } from "./api";
 import { written } from "./components/section";
 import { telegram, telegramGroup, telegramPrivate } from "../src/channel-adapters/telegram";
 import { ChannelDialog, ChannelsPage } from "./components/channels";
@@ -728,4 +728,11 @@ test("Add bot: with every channel of the workspace one this Household can't use,
   const html = renderToStaticMarkup(<BotDialog agents={agents} keys={keys} house={{ ...work, channels: [unknown] }} capacity={capacity} onClose={() => {}} save={async () => {}} />);
   expect(html).toContain("No channel of work can be joined now: none this Household can use. Add one on the Channels page");
   expect(html).not.toContain('role="switch"');
+});
+
+test("an edit refused as out of date (Household restarted, another edit first) is known by its answer: the page is shown again and the owner told", () => {
+  expect(outOfDate(new ApiError("the page is out of date (Household restarted, or its config changed since): look again", 404, undefined))).toBe(true);
+  expect(outOfDate(new ApiError("unknown workspace 'x'", 404, undefined))).toBe(false);
+  expect(outOfDate(new Error("the page is out of date"))).toBe(false);
+  expect(OUT_OF_DATE).toContain("it is shown as it is now");
 });
