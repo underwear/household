@@ -2071,6 +2071,27 @@ test("Claude Code's auto-mode billing notice becomes the owner's card: Continue 
   }
 });
 
+test("a trust question dismissed in the terminal after the arrow went is gone: no Enter, and no notice to go to the terminal", async () => {
+  const screen = (name: string) => readFileSync(join(import.meta.dir, "../agent-adapters/screens", `${name}.txt`), "utf8");
+  let shown = screen("worktree-trust-2.1.354");
+  const pressed: string[][] = [];
+  const exec: Exec = async (argv) => {
+    if (argv[1] === "display-message") return { ok: true, output: "0" };
+    if (argv[1] === "capture-pane") return { ok: true, output: shown };
+    pressed.push(argv.slice(4));
+    shown = screen("idle"); // the arrow moved nothing: someone answered it in the terminal meanwhile
+    return { ok: true, output: "" };
+  };
+  const s = setup({ nativeClaude: true, exec, visible: () => claudeCodeTmux.dialogVisible(exec), screenDialog: claudeCodeTmux.screenDialog, answer: () => ({ kind: "answers", answers: [{ chosen: ["Yes, I trust this repository"] }] }) });
+  try {
+    await s.delivery.onPayload("work", "sibling", { hook_event_name: "Notification", notification_type: "agent_needs_input", message: "Claude Code needs your input" });
+    await waitFor(() => s.has("was gone before its answer came") === 1, 4_000); // the adapter's own settling and looks
+    expect(pressed).toEqual([["Down"]]);
+    await waitFor(() => s.updates.some(update => update.kind === "dialog" && update.dialog === undefined));
+    expect(s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown" && !update.screen)).toEqual([]);
+  } finally { s.delivery.stop(); }
+});
+
 test("a late hint that something waits on screen, with the input box back, goes quietly: no notice, no card, nothing held", async () => {
   let looks = 0;
   const s = setup({ visible: async () => { looks++; return false; }, screenDialog: { read: async () => undefined, choose: async () => "taken" } });

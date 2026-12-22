@@ -108,20 +108,32 @@ export function screenDialogRegion(plain: string): string | undefined {
   return dialogAt(plain)?.region;
 }
 
-const words = (text: string) => text.replace(/\s+/g, " ").trim();
+/** What a dialog says, whatever the layout: its drawn text without the rules or any whitespace, so wraps fall away. */
+const askedText = (dialog: ScreenDialog) => (dialog.drawn ?? `${dialog.question}\n${dialog.options.map(option => option.description ?? option.label).join("\n")}`)
+  .split("\n").filter(line => !RULE.test(line)).join("").replace(/\s+/g, "");
 /**
- * The same question and options, whatever the layout: wrapped otherwise (a resized window) it is still that dialog.
- * Looser than `sameScreenDialog`, which tells a key may go to it; this one tells it is still there.
+ * The same question and options, whatever the layout: wrapped otherwise (a resized window), options and all, it is
+ * still that dialog. Looser than `sameScreenDialog`, which tells a key may go to it; this one tells it is still there.
  */
-export const sameAsked = (a: ScreenDialog, b: ScreenDialog) => words(a.question) === words(b.question)
-  && a.options.length === b.options.length && a.options.every((option, at) => option.key === b.options[at]!.key && words(option.label) === words(b.options[at]!.label));
+export const sameAsked = (a: ScreenDialog, b: ScreenDialog) => askedText(a) === askedText(b);
 
-function dialogAt(plain: string): { dialog: ScreenDialog; region: string } | undefined {
+/**
+ * Whether the dialog on a plain screen is drawn whole: its footer is there, so every option above it is too. A
+ * partly drawn one tells nothing of what it will be.
+ */
+export function screenDialogComplete(plain: string): boolean {
+  return dialogAt(plain)?.complete ?? false;
+}
+
+/** Claude's footer under a numbered dialog (`Esc to cancel · Tab to amend`, `esc to cancel`). */
+const FOOTER = /\besc to cancel\b/i;
+
+function dialogAt(plain: string): { dialog: ScreenDialog; region: string; complete: boolean } | undefined {
   const unnumbered = workspaceTrustOf(plain)?.dialog ?? classifierBillingOf(plain);
   if (unnumbered) {
-    // Both are the last thing on screen, below their top rule.
+    // Both are the last thing on screen, below their top rule, and read only with their footer.
     const lines = plain.trimEnd().split("\n");
-    return { dialog: unnumbered, region: lines.slice(lines.findLastIndex(line => RULE.test(line))).join("\n") };
+    return { dialog: unnumbered, region: lines.slice(lines.findLastIndex(line => RULE.test(line))).join("\n"), complete: true };
   }
   const lines = plain.replace(/\s+$/, "").split("\n");
   // The options: the last run of numbered lines (an option's own second line may sit between two of them).
@@ -149,9 +161,13 @@ function dialogAt(plain: string): { dialog: ScreenDialog; region: string } | und
   if (top < 0 || first - top > 40) return undefined;
   const question = lines.slice(top + 1, first).filter(line => line.trim() && !RULE.test(line) && !NOISE.test(line)).map(line => line.trim()).join("\n");
   if (!question) return undefined;
+  // The last option's own further lines (it wrapped), up to the footer.
+  let end = last;
+  while (end + 1 < lines.length && lines[end + 1]!.trim() && !RULE.test(lines[end + 1]!) && !FOOTER.test(lines[end + 1]!) && !NOISE.test(lines[end + 1]!)) end++;
   // What is drawn, whole (the question and labels shown are cut to fit): the same dialog is the same text, to the end.
-  const drawn = lines.slice(top + 1, last + 1).map(line => line.replace(/^\s*❯/, " ").trimEnd()).join("\n");
-  return { dialog: { question: cut(question, DIALOG_LIMITS.text), options, drawn }, region: lines.slice(top, last + 1).join("\n") };
+  const drawn = lines.slice(top + 1, end + 1).map(line => line.replace(/^\s*❯/, " ").trimEnd()).join("\n");
+  return { dialog: { question: cut(question, DIALOG_LIMITS.text), options, drawn }, region: lines.slice(top, end + 1).join("\n"),
+    complete: FOOTER.test(lines.at(-1) ?? "") };
 }
 
 /** The same dialog: what Household put to the person is still what is drawn, every character of it. */

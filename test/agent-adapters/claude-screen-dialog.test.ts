@@ -167,9 +167,9 @@ test("auto mode's billing notice (2.1.354, captured live) is a dialog with Conti
   for (const key of ["1", "Enter", "trust", "decline"]) expect(await chooseFast(exec, notice, key)).toBe("not-pressed");
   pane.shown = screen("idle");
   expect(await chooseFast(exec, notice, "continue")).toBe("gone");
-  // Another gateway named: the card would read the same, so it is neither pressed nor taken for gone.
+  // Another gateway named: another notice, so the one answered is gone, and nothing is pressed.
   pane.shown = raw.replace("127.0.0.1:18080", "gateway.example.test");
-  expect(await chooseFast(exec, notice, "continue")).toBe("not-pressed");
+  expect(await chooseFast(exec, notice, "continue")).toBe("gone");
   expect(pane.keys).toHaveLength(2);
   // Narrower, it wraps elsewhere: the same notice.
   const narrow = plain.replace("for classifier requests in Claude Code.", "for classifier requests\n  in Claude Code.");
@@ -217,10 +217,34 @@ test("the trust menu gets Enter only once the owner's option is highlighted, and
   const enterDropped = fakePane(menu.no, (keys, pane) => { if (keys[0] === "Down") pane.shown = menu.yes; });
   expect(await chooseFast(enterDropped.exec, trust, "trust")).toBe("not-taken");
   expect(enterDropped.pane.keys).toEqual([["Down"], ["Enter"]]);
-  // Another trust question in its place, highlighted as asked, is not the one the owner answered: no Enter.
+  // Another trust question in its place, highlighted as asked, is not the one the owner answered: no Enter, and the
+  // one answered is gone.
   const swapped = fakePane(menu.no, (_keys, pane) => { pane.shown = menu.yes.replace("trust-fixture", "other-repository"); });
-  expect(await chooseFast(swapped.exec, trust, "trust")).toBe("not-taken");
+  expect(await chooseFast(swapped.exec, trust, "trust")).toBe("gone");
   expect(swapped.pane.keys).toEqual([["Down"]]);
+  // Dismissed in the terminal after the arrow: gone, and no Enter.
+  const dismissed = fakePane(menu.no, (_keys, pane) => { pane.shown = screen("idle"); });
+  expect(await chooseFast(dismissed.exec, trust, "trust")).toBe("gone");
+  expect(dismissed.pane.keys).toEqual([["Down"]]);
+});
+
+test("after the press: an option wrapped otherwise, or a menu drawn only in part, is no successor", async () => {
+  const perm = screen("perm");
+  const read = screenDialogOf(perm)!;
+  // Option 2 wraps onto a second line: the same dialog, its options whole.
+  const wrapped = perm.replace("2. Yes, and always allow access to /home/agent/work from this project", "2. Yes, and always allow access to\n      /home/agent/work from this project");
+  expect(screenDialogOf(wrapped)).toBeDefined();
+  expect(sameAsked(screenDialogOf(wrapped)!, read)).toBe(true);
+  const rewrapped = fakePane(perm, (_keys, pane) => { pane.shown = wrapped; });
+  expect(await chooseFast(rewrapped.exec, read, "1")).toBe("not-taken");
+  expect(rewrapped.pane.keys).toHaveLength(1);
+  // Only its first two options drawn, no footer yet: it tells nothing.
+  const lines = perm.split("\n");
+  const partial = lines.slice(0, lines.findIndex(line => line.includes("3. Yes, and switch"))).join("\n");
+  expect(screenDialogOf(partial)?.options.map(option => option.key)).toEqual(["1", "2"]);
+  const half = fakePane(perm, (_keys, pane) => { pane.shown = partial; });
+  expect(await chooseFast(half.exec, read, "1")).toBe("not-taken");
+  expect(half.pane.keys).toHaveLength(1);
 });
 
 test("before the press: a dialog dismissed while it settles is gone, and nothing is pressed", async () => {
@@ -247,13 +271,16 @@ test("after the press: blank frames, however many alike, and the same dialog wra
   expect(resized.pane.keys).toHaveLength(1);
 });
 
-test("after the press: taken once the input box is back or another screen holds still; a torn frame, a miss or the same dialog is not taken", async () => {
+test("after the press: taken once the input box is back or another whole dialog holds still; a torn frame, a miss or the same dialog is not taken", async () => {
   const perm = screen("perm");
   const read = screenDialogOf(perm)!;
-  // Another dialog follows: taken, with no second press.
-  const next = fakePane(perm, (_keys, pane) => { pane.shown = screen("plan"); });
+  // Another dialog follows, drawn whole: taken, with no second press.
+  const next = fakePane(perm, (_keys, pane) => { pane.shown = perm.replace("date > now.txt\n╌", "rm -rf build\n╌"); });
   expect(await chooseFast(next.exec, read, "1")).toBe("taken");
   expect(next.pane.keys).toEqual([["-l", "1"]]);
+  // One without its footer (this capture of the plan prompt ends at its options) is not yet a successor.
+  const unfinished = fakePane(perm, (_keys, pane) => { pane.shown = screen("plan"); });
+  expect(await chooseFast(unfinished.exec, read, "1")).toBe("not-taken");
   // A torn frame, then the same dialog again: not taken.
   const torn = fakePane(perm, (_keys, pane) => { pane.frames.push(perm.split("\n").slice(0, 3).join("\n")); });
   expect(await chooseFast(torn.exec, read, "1")).toBe("not-taken");

@@ -88,7 +88,7 @@ export interface ScreenDialog {
 
 /**
  * What came of choosing an option of a dialog on screen: `taken`, pressed and that dialog is no longer drawn;
- * `gone`, nothing pressed because that dialog had already gone (answered in the terminal, say);
+ * `gone`, it had already gone (answered in the terminal, say) before any key that could answer it was pressed;
  * `not-pressed`, nothing pressed and the dialog may still wait (it changed, never held still, or the key is not one
  * of its options); `not-taken`, a key went (or may have gone) to it, but the same dialog is still drawn or nothing
  * conclusive was seen: the answer may be lost. Never pressed again.
