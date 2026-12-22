@@ -305,7 +305,8 @@ test("a setup wait holding a bot, then a reload gives the bot to a channel: the 
   expect(Date.now() - at).toBeLessThan(1000); // never waits on the setup
   await waitFor(() => channelReads("222").length > 0, 5000);
   expect(Date.now() - at).toBeLessThan(2500); // its lookup cut short, not waited out (three seconds)
-  expect((await call("GET", `/api/onboarding/telegram/${id}`)).body).toMatchObject({ status: "failed", error: "Household stopped watching the bot: workspace work's channel Telegram Bot Group reads this bot now" });
+  // Stopped at the reload's start (the config gives the bot a channel now), never waited for.
+  expect((await call("GET", `/api/onboarding/telegram/${id}`)).body).toMatchObject({ status: "failed", error: "Household stopped watching the bot: a channel or inbox of this bot is in the config now" });
   await Bun.sleep(200);
   expect(api.conflicts).toEqual([]);
   expect(violations).toEqual([]);

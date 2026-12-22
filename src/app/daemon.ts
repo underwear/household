@@ -104,7 +104,7 @@ import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fie
 import { ChatWatches } from "./chat-watches";
 import { BotReservations } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
-import { assertOwners, channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms } from "./kinds";
+import { assertOwners, botsUsed, botUsedBy, channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery } from "./delivery";
 import type { ConnectorSummary } from "../core/connectors";
@@ -1730,7 +1730,9 @@ export async function startDaemon(deps: DaemonDeps) {
       // inboxes already running in the same channel: a new one waits for its channel and bots, at the end.
       // Who reads a bot is its lock's (`BotReservations`): each channel's poller and each inbox takes it as it starts,
       // in the background, and holds it for its whole run, so two never read one bot, whatever order this reload stops
-      // and starts them in; the reload waits on no lock.
+      // and starts them in; the reload waits on no lock. A reader for a while (a list of a bot's groups, the setup's
+      // wait) of a bot this config gives a channel or an inbox (a hand edit too) stops now, never waited for.
+      for (const bot of botsUsed(houses)) reservations.stopShort(bot, "a channel or inbox of this bot is in the config now");
       houseInboxes.setHouses(houses.map((house) => {
         const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
         return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
@@ -1812,7 +1814,11 @@ export async function startDaemon(deps: DaemonDeps) {
     checkGroup: messengers.checkGroup,
     reserve: async (kind, token, stop) => {
       const bot = channelBotKey(kind, token);
-      return bot === undefined ? () => {} : reservations.take(bot, { kind: "setup", stop: (why) => void stop(why) });
+      if (bot === undefined) return () => {};
+      // Only a bot the config as written gives nothing (a channel saved by hand, its reload failed, still reads it).
+      const used = botUsedBy((await config.load()).houses, bot);
+      if (used) throw new HouseholdError(`${used} uses this bot now: the setup cannot watch it`);
+      return reservations.take(bot, { kind: "setup", stop: (why) => void stop(why) });
     },
     apply: applyConfig,
   });
@@ -1853,6 +1859,7 @@ export async function startDaemon(deps: DaemonDeps) {
         ...(deps.host ? { host: deps.host } : {}),
         onboarding,
         chatWatches,
+        reservations,
         chatWatchers: messengers.chatWatchers,
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
