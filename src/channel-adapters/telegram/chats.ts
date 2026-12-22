@@ -54,15 +54,17 @@ export class SeenChats {
       const at = typeof message.date === "number" && Number.isFinite(message.date) ? message.date * 1000 : now;
       const group = groupOf(message.chat);
       const by = senderOf(message.from);
+      // A group that became this supergroup: who brought the bot there goes with it, read before the old id goes.
       const from = groupId(message.migrate_from_chat_id);
+      const inherited = from === undefined ? undefined : this.chats.get(String(from))?.by;
       if (from !== undefined) this.gone(String(from), true);
       const to = groupId(message.migrate_to_chat_id);
       if (group && to !== undefined) {
-        this.gone(String(group.id), true);
+        // Who brought the bot to the group goes to the supergroup it became: read before the old id goes.
         const was = this.chats.get(String(group.id))?.by;
         this.gone(String(group.id), true);
         this.put({ id: String(to), title: group.title, type: "supergroup", at, ...(was ?? by ? { by: was ?? by } : {}) }, false);
-      } else if (group) this.put({ ...group, id: String(group.id), at, ...(by ? { by } : {}) }, false);
+      } else if (group) this.put({ ...group, id: String(group.id), at, ...(inherited ?? by ? { by: inherited ?? by } : {}) }, inherited !== undefined);
     }
     const member = fields(read.my_chat_member);
     const group = groupOf(member?.chat);

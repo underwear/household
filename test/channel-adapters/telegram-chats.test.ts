@@ -168,3 +168,15 @@ test("the fake Bot API, as Telegram, cuts a reader's poll short with a 409 when 
   await second;
   expect(api.conflicts).toEqual(["123456"]);
 });
+
+test("a group that becomes a supergroup (Topics turned on) keeps who brought the bot there, whichever of its two notices comes first", () => {
+  const admin = { from: { id: 555, first_name: "Admin" } };
+  for (const order of ["old first", "new first"]) {
+    const seen = new SeenChats();
+    seen.see(added({ id: -42, type: "group", title: "Family" }, OWNER, 100), 0);
+    const toNew = () => seen.see(said({ id: -42, type: "group", title: "Family" }, 101, { ...admin, migrate_to_chat_id: -100042 }), 0);
+    const fromOld = () => seen.see(said({ id: -100042, type: "supergroup", title: "Family" }, 101, { ...admin, migrate_from_chat_id: -42 }), 0);
+    if (order === "old first") { toNew(); fromOld(); } else { fromOld(); toNew(); }
+    expect([order, seen.list().map((chat) => [chat.id, chat.by])]).toEqual([order, [["-100042", String(OWNER)]]]);
+  }
+});
