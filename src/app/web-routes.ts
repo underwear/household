@@ -4,6 +4,7 @@ import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { currentRoom, ownerSamples } from "../core/metrics";
 import { googleOAuthCookieName } from "./google-connector-routes";
 import type { HouseInboxes } from "./house-inboxes";
+import { pausedWords } from "../core/resource-state";
 import { defaultInboxTitle, houseInboxSchema, inboxSubscriberSchema, keepInboxCredentials, namesAddress, pollSourceSchema, type HouseInbox, type PollSource } from "../core/house-inboxes";
 import type { Previews } from "./previews";
 import { houseFeatures, previewSettings, houseFeatureSettingsSchema } from "../core/house-features";
@@ -466,7 +467,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const secretsWritten = async (household: Household, houseName: string, what: string, status = 200): Promise<Response> => {
     events.info(`web: secret ${what}`);
     await applied(deps.applySecrets ?? deps.apply);
-    return json({ secrets: secretsOf(household, houseName) }, status);
+    // Saved into a workspace that stays paused: said, with why, as any write's answer (`WriteView.paused`).
+    return json({ secrets: secretsOf(household, houseName), ...pausedAfter(household, houseName) }, status);
   };
 
   /** After a write: the reload, and the answer with the house as written (none for a delete). */
@@ -1170,6 +1172,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       const found = findHouse(await config.load(), house!);
       if (!found) throw new NotFoundError("Workspace not found");
+      // Paused: nothing of its inboxes is read, a test's either (it would poll the source). Saving needs none.
+      const paused = deps.heldWorkspace?.(house!) ?? deps.pausedBy?.(found);
+      if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)} Its inboxes are not read meanwhile, a test's either: save it untested, and it is checked once the workspace runs.`);
       // Testing an inbox being edited: what its form left empty is the saved one's (only to where that one went).
       const saved = (raw: unknown) => (found.inboxes ?? []).find(each => each.name === (raw as { name?: unknown } | null)?.name)?.source;
       return json(await deps.houseInboxes.test(await bodyOf(request, houseInboxSchema, (raw) => keepInboxCredentials(raw, saved(raw)))));

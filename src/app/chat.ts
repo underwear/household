@@ -322,7 +322,7 @@ export class Chat {
   private readonly live: Live;
 
   constructor(
-    private readonly delivery: Pick<Delivery, "send" | "answered" | "reject" | "interrupt">,
+    private readonly delivery: Pick<Delivery, "send" | "answered" | "reject" | "interrupt" | "fenced">,
     open: OpenChannels,
     private readonly events: EventLog,
     private readonly dialogs: Dialogs,
@@ -339,8 +339,8 @@ export class Chat {
   }
 
   /**
-   * Reconcile connections before moving live status to the current channel placements. `held`: the workspaces given
-   * with their channels held back (paused), whose bots' last places are kept (`ChatChannels.setHouses`).
+   * Reconcile connections before moving live status to the current channel placements. `held`: the workspaces whose
+   * channels are held back (paused): configured as ever, only the web chat open (`ChatChannels.setHouses`).
    */
   async setHouses(houses: House[], held: ReadonlySet<string> = new Set()): Promise<void> {
     await this.channels.setHouses(
@@ -1605,7 +1605,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     // Only in the place its card shows in, and never a group's line nobody addressed to it (people talk there).
     const here = physicalPlace(channel, key, place);
     const asking = [...this.dialogPlaces.get(`${house}/${pet.name}`) ?? []].find(([, at]) => at.key === key && at.physical === here)?.[0];
-    if (asking && !(group && !group.addressed) && !message.interaction && !channel.oneWay && trust === "owner" && edits === undefined && !relayed && !attachments && (await this.dialogs.text(`${house}/${pet.name}`, text, asking))) {
+    // A held bot's (its workspace paused): its owner's words are a message, kept for it, never a dialog's answer.
+    if (asking && this.delivery.fenced(house, pet.name) === undefined && !(group && !group.addressed) && !message.interaction && !channel.oneWay && trust === "owner" && edits === undefined && !relayed && !attachments && (await this.dialogs.text(`${house}/${pet.name}`, text, asking))) {
       return this.seen(house, channel, ref);
     }
     const event: HeaderEvent = message.interaction && quoted
@@ -1947,7 +1948,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         const asking = this.asking.get(spot.channel) ?? this.asking.set(spot.channel, new Set()).get(spot.channel)!;
         keep(asking, board, () => asking.add(board)); // the newest MAX_CARDS: older dialogs are long over
         shown.set(card, { rows: choices ?? [], text });
-        this.follow(card, { house, onPress, view: () => shown.get(card) ?? { rows: [], text } });
+        // A press while its bot is held (its workspace paused) answers why, and does nothing: no answer reaches its VM.
+        const pressed = async (index: number) => this.delivery.fenced(house, pet) ?? onPress(index);
+        this.follow(card, { house, onPress: pressed, view: () => shown.get(card) ?? { rows: [], text } });
         return card;
       },
       setChoices: async (ref, choices) => {

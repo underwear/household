@@ -1706,6 +1706,9 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
     expect((await said(() => runInboxes(paths, "inbox", ["ls", "work"]))).out.join("\n")).toContain(`not checked while its workspace is paused: ${BUDGET}`);
     expect(JSON.parse((await said(() => runInboxes(paths, "inbox", ["show", "work", "feed"]))).out.join("\n"))).toMatchObject({ name: "feed", title: "Feed 2" });
     expect((await said(() => runInboxes(paths, "inbox", ["run", "work", "feed"]))).error).toContain("This workspace is paused");
+    // Nor is it read by a connection test (the admin's form saves it untested meanwhile).
+    const tested = (await api("POST", "/api/houses/work/inboxes/test", { ...inboxes[0]!.inbox }))!;
+    expect([tested.status, (tested.body as { error: string }).error]).toEqual([400, `This workspace is paused: ${BUDGET}. Its bots wait; fix it and it starts. Its inboxes are not read meanwhile, a test's either: save it untested, and it is checked once the workspace runs.`]);
 
     // Its web chat: its bots, marked paused; what the owner writes is kept for the bot, which waits.
     expect(await chatOf()).toEqual({ agents: [expect.objectContaining({ name: "sibling" })], paused: BUDGET });
@@ -1723,20 +1726,31 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
 
     // The rest of its owner's views read as ever: its bots and channels, connectors, the bot's scheduled tasks.
     const view = (await api("GET", "/api/houses/work"))!.body as HouseView;
-    expect([view.paused, view.pets.map(({ name }) => name), view.channels.map(({ kind }) => kind)]).toEqual([BUDGET, ["sibling"], ["telegram-private"]]);
+    expect([view.paused, view.pets.map(({ name }) => name), view.channels.map(({ kind, problem }) => `${kind}: ${problem}`)]).toEqual([BUDGET, ["sibling"], ["telegram-private: not open while its workspace is paused"]]);
     expect((await api("GET", "/api/houses/work/connectors"))!.status).toBe(200);
     expect((await api("GET", "/api/houses/work/pets/sibling/crons"))!.status).toBe(200);
     expect(polls).toBe(0);
     expect(access(paths, "work", []).tokens).toEqual([]);
 
-    // Fixed: it runs, and what waited reaches its bot.
+    // Fixed, but its publication fails: still paused, its inbox still not read.
     await budgetByHand(paths, 4);
+    const plane = planes.get(paths.stateDir)!;
+    const failing = spyOn(plane, "reconcile").mockImplementation(async () => { throw new Error("the certificates could not be made"); });
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
+    failing.mockRestore();
+    await Bun.sleep(1_500); // past a check's tick
+    expect(polls).toBe(0);
+    expect(((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).map(({ status }) => status.paused)).toEqual([BUDGET]);
+    // Fixed, and published: it runs, its inbox is read, and what waited reaches its bot.
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(await pausedOf(paths)).toEqual([]);
     expect(((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).map(({ status }) => status.paused)).toEqual([undefined]);
     expect((await chatOf()).paused).toBeUndefined();
     expect(deps.records.get(LAST)).toBe(telegram);
     await waitFor(() => runtime.execs.some((exec) => exec.startsWith("household.work.sibling: tmux load-buffer") && exec.includes("kept for later")), 5_000);
+    // Its inbox is read again (checked now, by hand).
+    expect((await api("POST", "/api/houses/work/inboxes/feed/poll"))!.status).toBe(200);
+    expect(polls).toBe(1);
   } finally {
     await daemon.stop();
   }
@@ -1762,6 +1776,14 @@ test("a save into a paused workspace that adds no problem is taken, and its answ
     expect([title.status, (title.body as { paused?: string }).paused]).toEqual([200, BUDGET]);
     // One that would add to it is refused, as ever.
     expect((await api("PUT", "/api/houses/work/resources", { cpus: 1, memoryMiB: 512 }))!.status).toBe(400);
+    // A secret saved: the same.
+    const secret = (await api("POST", "/api/houses/work/secrets", { name: "qa", value: "qa-paused-secret", hosts: ["s.example.com"], env: "SECRET_QA" }))!;
+    expect([secret.status, (secret.body as { paused?: string }).paused]).toEqual([201, BUDGET]);
+    // The CLI's secret commands edit the config and reload: the reload says it.
+    const env = { ...process.env, HOUSEHOLD_CONFIG_DIR: join(paths.configFile, ".."), HOUSEHOLD_STATE_DIR: paths.stateDir };
+    const cli = Bun.spawn([process.execPath, join(import.meta.dir, "..", "..", "src", "cli", "main.ts"), "secret", "set", "work", "qa", "--note", "for QA"], { env, stdout: "pipe", stderr: "pipe" });
+    const [cliOut, cliCode] = await Promise.all([new Response(cli.stdout).text(), cli.exited]);
+    expect([cliCode, cliOut]).toEqual([0, expect.stringContaining(PAUSED(BUDGET))]);
     // The CLI says so, after what it did.
     const set = await said(() => runMore(paths, "workspace", ["budget", "work"], { cpus: "1" }));
     expect([set.error, set.out[0], set.err]).toEqual([undefined, "workspace 'work' budget set to 1 vCPU, 8 GiB", [`workspace 'work' ${PAUSED(BUDGET).slice("workspace work ".length)}`]]);

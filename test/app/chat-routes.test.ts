@@ -37,7 +37,7 @@ async function setup() {
       delivered.push({ pet, text: draft.text, header: promptText({ ...draft, id: 0, status: "received" }).split("\n")[2]! });
       return { activity: "idle" as const, queued: 1 };
     },
-    answered: () => {},
+    answered: () => {}, fenced: () => undefined,
     interrupt: async () => ({ status: "stopped" as const }),
     reject: () => true,
   };

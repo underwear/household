@@ -51,6 +51,8 @@ const INITIAL_LOOKS = 1000;
 const builtinKey = (key: string) => knownChannelKinds().get(key.slice(0, key.indexOf(":")))?.builtin === true;
 
 /** Where a pet was last written to: persisted across daemon restarts. */
+/** Why a paused workspace's channel is not open (`setHouses`' `held`). */
+const HELD_CHANNEL = "not open while its workspace is paused";
 const lastPlaceKey = (house: string, pet: string) => `chat.last-place.${house}/${pet}`;
 
 /** Configured channel connections and pet addressing; conversation state stays in Chat. */
@@ -170,15 +172,15 @@ export class ChatChannels {
     receive: (house: string, key: string, channel: Channel, message: InboundMessage) => Promise<string | void>,
     disconnect: (channels: Channel[]) => Promise<void>,
     /**
-     * The workspaces given with their channels held back (paused: its web chat alone): what its bots were last written
-     * to in its other channels is theirs still, kept for when those open again (`forgetGoneChannels` skips them).
+     * The workspaces whose channels are held back (paused): each keeps its channels as configured (its bots' places and
+     * last places in them stay), but only its built-in web chat opens; the others are not open, and say why (`problem`).
      */
     held: ReadonlySet<string> = new Set(),
   ): Promise<void> {
     // Every house has the built-in channels (the web chat) besides what its config lists: added here only, so all of
     // Chat sees them and nothing else does.
     houses = houses.map(withBuiltinChannels);
-    const opened = this.open(houses);
+    const opened = this.open(houses.map((house) => (held.has(house.name) ? { ...house, channels: house.channels.filter((channel) => builtinKey(channelKey(channel))) } : house)));
     const wanted = new Set(houses.map((house) => house.name));
     const stopping: Channel[] = [];
     const starting: { house: string; key: string; channel: Channel }[] = [];
@@ -201,10 +203,11 @@ export class ChatChannels {
         line.channels.set(key, channel);
         if (before.get(key) !== channel) starting.push({ house: house.name, key, channel });
       }
+      if (held.has(house.name)) for (const channel of house.channels) if (!builtinKey(channelKey(channel))) line.problems.set(channelKey(channel), HELD_CHANNEL);
       const gone = [...before].filter(([key, channel]) => line.channels.get(key) !== channel).map(([, channel]) => channel);
       stopping.push(...gone);
       this.lines.set(house.name, line);
-      if (!held.has(house.name)) this.forgetGoneChannels(house);
+      this.forgetGoneChannels(house);
     }
     // End conversations on the old channels before any of their connections stop.
     await disconnect(stopping);

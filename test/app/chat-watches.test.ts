@@ -220,7 +220,7 @@ test("with the daemon's chat and a Bot API that answers a second reader with a 4
   const api = fakeTelegram(TOKEN);
   stops.push(api.stop);
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
-  const delivery = { send: () => ({ activity: "idle" as const, queued: 1 }), answered: () => {}, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
+  const delivery = { send: () => ({ activity: "idle" as const, queued: 1 }), answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
   const reservations = new BotReservations();
   const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url, reservations }), events, new Dialogs(events), records);
   stops.push(() => chat.stop());

@@ -423,6 +423,9 @@ export const subscribedCount = (items: InboxView[] | undefined, pet: string) => 
 
 const STEPS = ["Source", "Connection", "Delivery"] as const;
 
+/** What the form says instead of a test while the workspace is paused. */
+export const PAUSED_UNTESTED = "Not tested: the workspace is paused, and nothing of its inboxes is read meanwhile. It is checked once the workspace runs.";
+
 /**
  * An inbox's form, in three steps: what it watches, how to reach it (tested before going on), and where its events
  * go and who gets them. Editing starts at the last step; Back reaches the connection. Its credentials are
@@ -510,7 +513,7 @@ function InboxEditor({ house, view, taken = [], onClose, save }: { house: Worksp
         title: inbox ? `Edit “${inbox.title}”${view?.target ? ` · ${view.target}` : ""}` : "Add inbox",
         wide: true,
         step: `inbox-${step}`,
-        confirmLabel: step === 0 ? "Next" : step === 1 ? "Test and continue" : inbox ? "Save" : "Add inbox",
+        confirmLabel: step === 0 ? "Next" : step === 1 ? (house.paused !== undefined ? "Continue" : "Test and continue") : inbox ? "Save" : "Add inbox",
         busyLabel: step === 1 ? "Testing connection…" : "Saving…",
         back: step > (inbox ? 1 : 0) ? () => setStep(step - 1) : undefined,
         onConfirm: async () => {
@@ -520,7 +523,8 @@ function InboxEditor({ house, view, taken = [], onClose, save }: { house: Worksp
           }
           if (step === 1) {
             if (kind === "json-watch" && watchMode === "fields" && !pointers.trim()) throw new Error("Add at least one field path.");
-            const check = await api.testInbox(house.name, { ...fields(), pets: [], quiet: [], delivery: "announce" });
+            // A paused workspace reads nothing of its inboxes, a test's either: saved untested, checked once it runs.
+            const check = house.paused !== undefined ? { message: PAUSED_UNTESTED } : await api.testInbox(house.name, { ...fields(), pets: [], quiet: [], delivery: "announce" });
             setTested(check.message);
             setStep(2);
             return "stay";

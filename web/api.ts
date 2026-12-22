@@ -320,9 +320,9 @@ export const api = {
   updateVolume: (house: string, name: string, fields: VolumeFields) => call<WriteView>("PUT", under(house, "volumes", name), fields),
   removeVolume: (house: string, name: string) => call<WriteView>("DELETE", under(house, "volumes", name)),
   secrets: (house: string) => call<SecretView[]>("GET", `/api/houses/${encodeURIComponent(house)}/secrets`),
-  addSecret: (house: string, name: string, secret: SecretFields) => call<{ secrets: SecretView[] }>("POST", `/api/houses/${encodeURIComponent(house)}/secrets`, { name, ...secret }),
-  updateSecret: (house: string, name: string, secret: Partial<SecretFields>) => call<{ secrets: SecretView[] }>("PATCH", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`, secret),
-  removeSecret: (house: string, name: string) => call<{ secrets: SecretView[] }>("DELETE", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`),
+  addSecret: (house: string, name: string, secret: SecretFields) => call<{ secrets: SecretView[]; paused?: string }>("POST", `/api/houses/${encodeURIComponent(house)}/secrets`, { name, ...secret }),
+  updateSecret: (house: string, name: string, secret: Partial<SecretFields>) => call<{ secrets: SecretView[]; paused?: string }>("PATCH", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`, secret),
+  removeSecret: (house: string, name: string) => call<{ secrets: SecretView[]; paused?: string }>("DELETE", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`),
   signOut: () => call<void>("POST", "/api/logout"),
   // The guided setup (/setup): what it may offer, a ChatGPT sign-in, a Telegram bot and the wait for its first message.
   startChatgptLogin: (name: string) => call<DeviceLoginView>("POST", "/api/onboarding/codex/login", { name }),

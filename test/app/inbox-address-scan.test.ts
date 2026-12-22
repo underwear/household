@@ -61,7 +61,7 @@ test("no inbox address reaches a bot: not its URL, its host and path, its path w
   const drafts: MessageDraft[] = [];
   const delivery = {
     send: (house: string, pet: string, draft: MessageDraft) => { drafts.push(draft); records.add(house, pet, draft); return { activity: "idle" as const, queued: 1 }; },
-    answered: () => {}, interrupt: async () => ({ status: "idle" as const }), reject: () => true,
+    answered: () => {}, fenced: () => undefined, interrupt: async () => ({ status: "idle" as const }), reject: () => true,
   };
   const channel = new FakeChannel();
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
