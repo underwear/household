@@ -1961,6 +1961,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // those are resumed (the others are held, and the reload it queued stops them).
       const still = (pet: { house: string; pet: string }) => placed.some((each) => each.house === pet.house && each.pet === pet.pet) && !delivery.isHeld(pet.house, pet.pet);
       for (const pet of started) delivery.restarted(pet.house, pet.pet); // before anything reaches the new session
+      // A held bot's VM stopped: its hold commits, and what it had been given is lost with its session.
+      for (const { house, pet } of stopped) delivery.stopped(house, pet);
       for (const { house, pet } of stopped) {
         const why = notStarted.get(`${house}/${pet}`) ?? (configured.houses.some((each) => each.name === house && each.pets.some((item) => item.name === pet)) ? "held back (house doctor says why)" : undefined);
         events.info(why !== undefined ? `bot ${house}/${pet}: stopped, not started: ${why}` : `bot ${house}/${pet}: stopped, not in the config; its VM and Docker disk are kept: delete it with \`house bot remove ${house} ${pet}\` or add it back`);

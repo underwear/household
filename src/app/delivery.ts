@@ -203,13 +203,25 @@ export class Delivery {
 
   /**
    * The bot cannot run now (unavailable): nothing more goes out to it, from this moment (synchronously, before the
-   * caller's next await), and its mailbox stays, paused, with its queue. What was being typed settles as ever (sent,
-   * stuck, or refused and kept), then the rest of its session counts as lost, as for a restart. Only `setPets` placing
-   * it lets go.
+   * caller's next await), and its mailbox stays, paused, with its queue. Only that: what was being typed settles as ever
+   * (sent, stuck, or refused and kept), and its turn stays as it is until its VM is really stopped (`stopped`), so a
+   * hold rolled back (`release`) leaves everything as it was. Only `setPets` placing it lets go for good.
    */
   async hold(house: string, pet: string): Promise<void> {
-    this.held.add(key(house, pet));
-    await this.suspend(house, pet);
+    const name = key(house, pet);
+    this.held.add(name);
+    const box = this.boxes.get(name);
+    if (!box) return;
+    box.retry.cancel();
+    while (box.flushing) await Bun.sleep(10);
+  }
+
+  /** A held bot's VM is stopped (its hold committed): what it had been given is lost with its session, as for a restart. */
+  stopped(house: string, pet: string): void {
+    const name = key(house, pet);
+    if (!this.held.has(name)) return;
+    this.restarted(house, pet);
+    this.boxes.get(name)?.inbox.markInboxCatchup();
   }
 
   /** Whether the bot is held as unavailable (`hold`). */
@@ -217,12 +229,14 @@ export class Delivery {
     return this.held.has(key(house, pet)) || this.waiting.has(key(house, pet));
   }
 
-  /** A bot no longer held (a placement that failed to publish): delivery goes on as before. */
+  /**
+   * A hold rolled back (a placement that failed to publish): exactly what the hold added goes, and delivery goes on as
+   * before, unless the bot is paused for a reason of its own (disabled, restarting, not ready yet), which stays.
+   */
   release(house: string, pet: string): void {
     const name = key(house, pet);
     if (!this.held.delete(name)) return;
-    this.suspended.delete(name);
-    void this.flush(house, pet);
+    if (!this.paused(name)) void this.flush(house, pet);
   }
 
   /**
