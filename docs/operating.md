@@ -126,7 +126,7 @@ The admin shows them under **Logs** on a bot's page. A bot that keeps trying a h
 
 ### A workspace is paused
 
-Household refuses some settings when you save in the admin or the CLI: an owner it can't use, bots that together are bigger than the workspace's budget, a channel whose messenger doesn't take its settings or that lists a bot the workspace doesn't have, a volume for such a bot or inside another, a scout blueprint or capability that names what isn't there, two secrets on one variable. A save never adds such a problem. Typed into `household.yaml` by hand, such a workspace holds up no other: every other workspace applies as usual, and the next reload **pauses** this one until you fix it. Until that reload, whatever reads the config meanwhile (an approval, a new secret, a sideworker's start) finds it and refuses: it grants nothing, and asks for the reload itself.
+Household refuses some settings when you save in the admin or the CLI: an owner whose id its messenger can't have or listed on the web chat, bots that together are bigger than the workspace's budget, a channel whose messenger doesn't take its settings or that lists a bot the workspace doesn't have, a volume for such a bot or inside another, a scout blueprint or capability that names what isn't there, two secrets on one variable. A save never adds such a problem. Typed into `household.yaml` by hand, such a workspace holds up no other: every other workspace applies as usual, and the next reload **pauses** this one until you fix it. Until that reload, whatever reads the config meanwhile (an approval, a new secret, a sideworker's start) finds it and refuses: it grants nothing, and asks for the reload itself.
 
 - **Its bots wait.** Each is unavailable, needing its workspace: stopped with its VM, home, memory, scheduled tasks, grants and connected accounts kept, and its conversation not reset. This is the same whether it was running before or Household just started.
 - **Nothing of it runs or opens.** Its channels are closed and its inboxes aren't checked, its bots reach no host and get no secret, and no sideworker or scout starts in it, whether a bot or you ask. A network approval decided meanwhile grants nothing.
@@ -136,6 +136,18 @@ Household refuses some settings when you save in the admin or the CLI: an owner 
 - **What reaches its bots waits.** Messages and inbox events stay in their queues, in order, and are delivered once it runs.
 - **Where it shows:** a banner on each of the workspace's pages and its bots' in the admin, `house status`, `house doctor` and the reload's warnings say "workspace … is paused", and why. The reason names the thing by its place and says what is wrong with it ("channel 2's settings: port: a port is 1 to 65535", "volume 1 is for a bot this workspace doesn't have"), never what you typed; saving the same change in the admin says it with the names.
 - **Fix it** (the owner's id, a bot's size, turn a bot off or remove it, raise the budget, or correct the setting it names) and reload: the workspace starts as written, with the temporary access you had granted its bots and that hasn't run out. What pauses a workspace is its config alone: its enabled bots at the sizes you gave them against its budget. Sideworkers and scouts never pause it: each starts only if it fits.
+
+### Settings this Household doesn't have
+
+A `household.yaml` from a newer Household, or one whose harness, messenger or feature was removed, may hold what this one can't use. It starts all the same and keeps each such part as you wrote it, comments included, whatever you save elsewhere:
+
+- **A key of a provider no harness takes:** kept, and its value goes nowhere; its bots are unavailable until they get a key that works. See [Provider keys](../keys/#a-key-household-can-t-use).
+- **An owner on a messenger Household doesn't have:** kept, and makes nobody an owner. It doesn't pause the workspace: its other owners and the web chat's stay. See [Channels](../channels/#owners-and-guests).
+- **A channel of a kind Household doesn't have:** unavailable, its bots running in their other places. See [Channels](../channels/#a-channel-household-can-t-use).
+- **A feature Household doesn't have** under a workspace's `features`: kept and ignored. The features it has keep their switches and defaults.
+- **A `plugins` section,** for the whole Household or under a workspace: reserved for plugins. Household reads nothing in it and keeps it as written.
+
+`house doctor` and each reload's warnings list them; none of them pauses anything. Saving through the admin or the CLI still refuses a provider, messenger or feature Household doesn't have.
 
 ### The model stops answering
 

@@ -40,6 +40,14 @@ Two things do hold the values, on purpose:
 
 `house dashboard` doesn't show a key either: it prints a one-time sign-in link for the admin that expires within a minute.
 
+## A key Household can't use
+
+A key's provider belongs to the harnesses that take it. When `household.yaml` has a key of a provider no harness of this Household takes (its harness was removed, or the file comes from a newer Household), the rest still works:
+
+- **The key is kept and unused.** It stays in the file as you wrote it, and its value goes nowhere: no bot runs on it, and the admin shows nothing of the value. **Settings → Keys**, `house doctor` and the reload's warnings say why.
+- **Its bots are unavailable,** needing a key: stopped with everything of them kept, until the harness is back or you give them another key. Every other bot runs.
+- **Saving refuses such a provider.** Household adds or changes a key only to a provider it has; editing the key's note or workspaces keeps its provider as it is.
+
 ## Set it up
 
 Add keys under **Household → Settings → Keys** and pick one on a bot's **Harness** tab. A sign-in gives a link to open on any device; an API key comes from the [Claude Console](https://platform.claude.com/settings/keys) or [OpenAI Platform](https://platform.openai.com/api-keys).
