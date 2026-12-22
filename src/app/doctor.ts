@@ -7,7 +7,9 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { placePets, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
-import { assertOwners, knownChannelKinds } from "./kinds";
+import { knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
+import { budgetProblems } from "../core/resources";
+import { keptText } from "../core/kept-workspace";
 import type { StatusReport } from "./daemon";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
 import { IMAGE_REGISTRY } from "./agent-images";
@@ -86,9 +88,14 @@ export async function doctor({ paths, config, agents, run, messengers, released,
   try {
     household = await config.load();
     const { placed: pets, unavailable } = placePets(agents, household, knownChannelKinds());
-    assertOwners(household.houses); // an owner the config names wrong is a config error
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
+    // A workspace whose config cannot apply holds up no other: said on its own (what the daemon did with it, below,
+    // replaces this when it runs). Its helpers are the daemon's to count: here its bots alone.
+    for (const house of household.houses) {
+      const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house, [])];
+      if (problems.length) findings.push({ ok: false, text: `${configCannotApply(house.name)}${problems.join("; ")} (Household keeps it at its last working config, or does not start it, until this is fixed)` });
+    }
     // Each bot that cannot run as configured holds up nothing else: said on its own, with what it needs.
     for (const { house, pet, state } of unavailable) {
       findings.push({ ok: false, text: `bot ${house}/${pet}: unavailable, needs its ${state.needs}: ${state.reason} (one that has run since Household last started keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
@@ -124,7 +131,15 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         ? { ok: true, text: `daemon: ${status.state}, ${status.pets.length} ${status.pets.length === 1 ? "bot" : "bots"}` }
         : { ok: true, text: "daemon: not running; start it with `house start`" },
     );
-    if (status) findings.push(...vmFindings(status), ...placementFindings(status, findings));
+    if (status) {
+      const kept = keptFindings(status);
+      // What the daemon did with a workspace whose config cannot apply says more than the config check: it replaces it.
+      for (const { house } of status.workspacesKept ?? []) {
+        const at = findings.findIndex((finding) => finding.text.startsWith(configCannotApply(house)));
+        if (at >= 0) findings.splice(at, 1);
+      }
+      findings.push(...vmFindings(status), ...placementFindings(status, findings), ...kept);
+    }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
   }
@@ -173,10 +188,18 @@ export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords"
 export function placementFindings(status: Pick<StatusReport, "unavailable" | "onLast">, named: readonly Finding[] = []): Finding[] {
   const said = (house: string, pet: string) => named.some((finding) => finding.text.startsWith(`bot ${house}/${pet}: `));
   return [
-    ...(status.unavailable ?? []).filter(({ house, pet }) => !said(house, pet)).map(({ house, pet, needs, reason }): Finding => ({ ok: false, text: `bot ${house}/${pet}: unavailable, needs its ${needs}: ${reason} (stopped, everything of it kept, until this is fixed)` })),
+    // A workspace's agents unavailable for their workspace: said once, for the workspace (`keptFindings`).
+    ...(status.unavailable ?? []).filter(({ house, pet, needs }) => needs !== "workspace" && !said(house, pet)).map(({ house, pet, needs, reason }): Finding => ({ ok: false, text: `bot ${house}/${pet}: unavailable, needs its ${needs}: ${reason} (stopped, everything of it kept, until this is fixed)` })),
     ...(status.onLast ?? []).map(({ house, pet, needs, reason }): Finding => ({ ok: true, warning: true, text: `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}` })),
   ];
 }
+
+/** How the config check starts its line on a workspace whose config cannot apply. */
+const configCannotApply = (house: string) => `workspace ${house}: its config cannot apply: `;
+
+/** What the running daemon says of each workspace whose config cannot apply: kept at its last working config, or not started. */
+export const keptFindings = (status: Pick<StatusReport, "workspacesKept">): Finding[] =>
+  (status.workspacesKept ?? []).map((kept): Finding => ({ ok: false, text: `workspace ${kept.house}: ${keptText(kept)}` }));
 
 /** The keys the pets run on, each with its pets. */
 function keyUsers(pets: PlacedPet[]): { key: string; kind: string; pets: string[] }[] {

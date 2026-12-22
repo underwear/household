@@ -42,6 +42,14 @@ test("house status says which bots cannot run as configured, what each needs, an
     "bot work/sibling: unavailable: needs its harness: unknown harness 'tester' (stopped; its messages, memory and grants are kept until this is fixed)",
     "bot work/chair: runs on its last working settings: its model as configured is wrong: unknown model 'opus-typo'",
   ]);
+  // A workspace whose config cannot apply: said once, for the workspace, never for each of its bots.
+  expect(placementLines({
+    workspacesKept: [{ house: "work", reason: "an owner on telegram: wrong", last: true }, { house: "home", reason: "an owner on telegram: wrong", last: false }],
+    unavailable: [{ house: "home", pet: "cat", needs: "workspace", reason: "an owner on telegram: wrong" }],
+  })).toEqual([
+    "workspace work: kept at its last working config: an owner on telegram: wrong (what you add or change waits until this is fixed; what you remove goes at once)",
+    "workspace home: not started: an owner on telegram: wrong (it has not run since Household started, so its bots wait, stopped with everything of theirs kept, until this is fixed)",
+  ]);
 });
 
 test("a message handed to a bot or a scout: queued behind what waits, or kept until one that can't run can, never an undefined count", () => {

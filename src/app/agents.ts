@@ -194,6 +194,24 @@ export function withoutHelpersOf(placed: readonly PlacedPet[], held: readonly { 
 }
 
 /**
+ * `effective` with every agent of the workspaces `held` (by name, with why) unavailable (`needs: "workspace"`): a
+ * workspace whose config cannot apply, with nothing applied of it to keep, runs none of its agents.
+ */
+export function withHeldWorkspaces(effective: Effective, held: ReadonlyMap<string, string>): Effective {
+  if (held.size === 0) return effective;
+  const isHeld = (each: { house: string }) => held.has(each.house);
+  const off = (house: string, pet: string): UnplacedPet => ({ house, pet, state: unavailableState("workspace", held.get(house)!) });
+  return {
+    placed: effective.placed.filter((pet) => !isHeld(pet)),
+    onLast: effective.onLast.filter((pet) => !isHeld(pet)),
+    unavailable: [
+      ...effective.unavailable.filter((each) => !isHeld(each)),
+      ...[...effective.placed, ...effective.unavailable].filter(isHeld).map(({ house, pet }) => off(house, pet)),
+    ],
+  };
+}
+
+/**
  * Of the bots about to be published, those that can run on the sign-ins' tokens as staged now (`tokens`, one snapshot,
  * by key) and those that cannot: a bot on a sign-in its harness never runs without a token (`withoutToken: "refuse"`)
  * that has none is unready, and so are its sideworkers and scout runs. Decided once, before any policy, credential or

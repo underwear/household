@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { knownAgents, placedOrRefused, placeEffective, placePets, readiness, type Agents, type LastGood } from "../../src/app/agents";
+import { knownAgents, placedOrRefused, placeEffective, placePets, readiness, withHeldWorkspaces, type Agents, type LastGood } from "../../src/app/agents";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { AgentKey } from "../../src/core/keys";
 import type { Household, Pet } from "../../src/core/household";
@@ -166,4 +166,21 @@ describe("readiness from one snapshot of the sign-ins' tokens", () => {
     expect(readiness(placedOn(signin("empty"), good), withSub, new Map()).unready).toEqual([]);
     expect(readiness(placePets(agents, household(good)).placed, keys, new Map()).unready).toEqual([]);
   });
+});
+
+test("a held workspace runs none of its agents: each is unavailable, needing its workspace; the others are as placed", () => {
+  const placed = [{ house: "work", pet: "sibling" }, { house: "home", pet: "cat" }] as never[];
+  const effective = {
+    placed,
+    unavailable: [{ house: "work", pet: "chair", state: { kind: "unavailable" as const, needs: "model" as const, reason: "unknown model" } }],
+    onLast: [{ house: "work", pet: "sibling", state: { kind: "unavailable" as const, needs: "model" as const, reason: "typo" } }],
+  };
+  const held = withHeldWorkspaces(effective, new Map([["work", "an owner on telegram: wrong"]]));
+  expect(held.placed).toEqual([{ house: "home", pet: "cat" }] as never[]);
+  expect(held.onLast).toEqual([]);
+  expect(held.unavailable.map(({ house, pet, state }) => `${house}/${pet}: ${state.needs}: ${state.reason}`).sort()).toEqual([
+    "work/chair: workspace: an owner on telegram: wrong",
+    "work/sibling: workspace: an owner on telegram: wrong",
+  ]);
+  expect(withHeldWorkspaces(effective, new Map())).toBe(effective);
 });
