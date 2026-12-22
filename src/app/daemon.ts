@@ -98,7 +98,7 @@ import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, toolFailureLog } from "./agent-routes";
-import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placePets, type Agents, type PlacedPet } from "./agents";
+import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placedOrRefused, placePets, type Agents, type PlacedPet } from "./agents";
 import { openChannels } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -1013,7 +1013,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const latest = await config.load();
     await credentials.now();
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
-    const refreshed = placePets(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), knownChannelKinds());
+    const refreshed = placedOrRefused(placePets(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), knownChannelKinds()));
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
     await applyNetwork(household, wanted);
     appliedHousehold = household;
@@ -1626,7 +1626,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const { household: allowed, clashes } = placeable(configured);
       for (const clash of clashes) events.error(clash);
       const checked = scouts.expanded(sideworkers.expanded(allowed));
-      placePets(agents, checked, knownChannelKinds()); // before any docker work: an unknown agent or key changes nothing
+      placedOrRefused(placePets(agents, checked, knownChannelKinds())); // before any docker work: an unknown agent or key changes nothing
       assertOwners(checked.houses); // nor an owner id typed wrong
       // The sideworkers' recovery, if the start could not list the VMs: once a listing works.
       if (recoveryPending) {
@@ -1666,7 +1666,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // The helpers again, as the deletions left them: a run they ended (`Scouts.vmDeleted`), a record they removed, is
       // not in it, so nothing deleted or ended now is placed. Checked again as before any VM work.
       const candidate = scouts.expanded(sideworkers.expanded(allowed));
-      placePets(agents, candidate, knownChannelKinds()); // again: the deletions may have ended helpers, and nothing placed is unchecked
+      placedOrRefused(placePets(agents, candidate, knownChannelKinds())); // again: the deletions may have ended helpers, and nothing placed is unchecked
       // Names whose removal waits for the owner's confirmation: their helpers (sideworkers, scout runs) are not placed
       // meanwhile, held with them (`Deletions.hold`): stopped and kept, no token. (A bot put back under such a name is
       // the owner's: it runs; the record waits for their Retry or Forget.)
@@ -1733,7 +1733,7 @@ export async function startDaemon(deps: DaemonDeps) {
       for (const warning of guarded.warnings) events.error(warning);
       const household = guarded.household;
       const { houses } = household;
-      const wanted = placePets(agents, household, knownChannelKinds());
+      const wanted = placedOrRefused(placePets(agents, household, knownChannelKinds()));
       // Each bot's and sideworker's home is recorded as its incarnation's as it is placed (one whose owner is retired, a
       // former agent's under the name, is taken up; a live other owner's never).
       // Before the homes from before owners were recorded are attributed, a home there is claimed by none.
@@ -1758,7 +1758,7 @@ export async function startDaemon(deps: DaemonDeps) {
       for (const pet of wanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
       // A pet gone from the config keeps no grant: the network applied next has none of its. One withheld for an
       // overlapping share only (a temporary hold) keeps its grants and its requests waiting: it is still configured.
-      const keep = placePets(agents, composed, knownChannelKinds());
+      const keep = placedOrRefused(placePets(agents, composed, knownChannelKinds()));
       networkRequests.setPets(keep);
       // Nor drafts, nor their outcome notices: a bot made again under its name inherits none. Never in a reload's way.
       try { scoutDrafts.prune(configured); } catch (error) { events.error(`scout drafts not pruned: ${(error as Error).message}`); }

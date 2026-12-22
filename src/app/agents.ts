@@ -17,6 +17,7 @@ import type { AgentSubject } from "../core/egress";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import { houseSecrets, type PlacedSecret } from "../core/secrets";
 import { volumesOf, type Volume } from "../core/volumes";
+import { unavailable as unavailableState, type ResourceNeed, type Unavailable } from "../core/resource-state";
 
 export type Agents = ReadonlyMap<string, AgentAdapter>;
 
@@ -60,19 +61,33 @@ export interface PlacedPet {
   volumes?: Pick<Volume, "name" | "path" | "access">[];
 }
 
+/** A bot of the config that could not be placed, and why: what it needs. */
+export interface UnplacedPet {
+  house: string;
+  pet: string;
+  state: Unavailable;
+}
+
+/** The bots of the config as placed: those that can run, and each one that cannot, with what it needs. */
+export interface Placement {
+  placed: PlacedPet[];
+  unavailable: UnplacedPet[];
+}
+
 /**
- * Resolves every pet's agent, model and key. Unknown agents and models, and a key that is missing, ambiguous or
- * not the agent's, are a config error, reported for all such pets at once, before any container is touched, so a
- * typo leaves everything running as it was.
+ * Resolves every pet's agent, model and key. A pet whose agent or model is unknown, or whose key is missing,
+ * ambiguous or not the agent's, is not placed: it is listed unavailable, with what it needs, every such pet at once.
  */
-export function placePets(agents: Agents, { houses, keys }: Pick<Household, "houses" | "keys">, kinds: ChannelKinds = new Map()): PlacedPet[] {
-  const unknown: string[] = [];
+export function placePets(agents: Agents, { houses, keys }: Pick<Household, "houses" | "keys">, kinds: ChannelKinds = new Map()): Placement {
+  const unavailable: UnplacedPet[] = [];
   const placed = houses.flatMap((house) =>
     house.pets.flatMap((pet) => {
       const secrets = house.secrets ?? [];
       const found = agentOf(agents, pet, keys, house.name);
-      if ("problem" in found) unknown.push(`bot ${house.name}/${pet.name}: ${found.problem}`);
-      if ("problem" in found) return [];
+      if ("problem" in found) {
+        unavailable.push({ house: house.name, pet: pet.name, state: unavailableState(found.needs, found.problem) });
+        return [];
+      }
       const mode = found.mode === undefined ? {} : { mode: found.mode };
       const role: PromptRole = pet.scout ? { kind: "scout", name: pet.scout.definition, parent: pet.scout.parent, house: house.name, instructions: pet.scout.instructions }
         : pet.sideworker ? { kind: "sideworker", name: pet.name, parent: pet.sideworker.parent, house: house.name, cwd: pet.sideworker.cwd, ...(pet.sideworker.branch ? { branch: pet.sideworker.branch } : {}) }
@@ -82,34 +97,48 @@ export function placePets(agents: Agents, { houses, keys }: Pick<Household, "hou
       return [{ instructions: systemPrompt({ role, features: houseFeatures(house), volumes, ...(oneWay ? { oneWay } : {}), ...(role.kind === "pet" && pet.lifecycle ? { lifecycle: pet.lifecycle } : {}) }), house: house.name, pet: pet.name, ...(volumes.length ? { volumes } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}), ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.enabled === undefined ? {} : { enabled: pet.enabled }), ...(pet.cpus === undefined ? {} : { cpus: pet.cpus }), ...(pet.memoryMiB === undefined ? {} : { memoryMiB: pet.memoryMiB }), ...(pet.environment === undefined ? {} : { environment: pet.environment }), agent: found.agent, model: found.model, ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...mode, ...(found.settings === undefined ? {} : { settings: found.settings }), key: found.key.name, keyUse: placedKeyUse(found.use, found.agent, found.settings, !!pet.scout), secrets: pet.scout ? (pet.scout.gatewaySecrets ?? []).filter(selected => secrets.some(secret => secret.name === selected.name && !!secret.onlyForCapabilities?.some(capability => pet.scout!.capabilities?.includes(capability)))) : houseSecrets(secrets) }];
     }),
   );
-  if (unknown.length > 0) throw new HouseholdError(unknown.join("\n"));
+  return { placed, unavailable };
+}
+
+/**
+ * The pets placed; or, if any could not be, the config error that names each (one line each), before any container is
+ * touched, so a typo leaves everything running as it was.
+ */
+export function placedOrRefused({ placed, unavailable }: Placement): PlacedPet[] {
+  if (unavailable.length > 0) throw new HouseholdError(unavailable.map(({ house, pet, state }) => `bot ${house}/${pet}: ${state.reason}`).join("\n"));
   return placed;
 }
 
+/** What is wrong with a pet's agent, model, mode or key (naming what would do), and so what it needs. */
+export interface AgentProblem {
+  problem: string;
+  needs: ResourceNeed;
+}
+
 /** A pet's agent, model, mode and key, the defaults resolved; or what is wrong with them (naming what would do). */
-export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: string): { agent: AgentAdapter; model: string; reasoningEffort?: string; mode?: string; settings?: Record<string, string>; key: AgentKey; use: KeyUse } | { problem: string } {
+export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: string): { agent: AgentAdapter; model: string; reasoningEffort?: string; mode?: string; settings?: Record<string, string>; key: AgentKey; use: KeyUse } | AgentProblem {
   const name = pet.agent ?? DEFAULT_AGENT;
   const agent = agents.get(name);
-  if (!agent) return { problem: `unknown harness '${name}' (known harnesses: ${[...agents.keys()].join(", ")})` };
+  if (!agent) return { needs: "harness", problem: `unknown harness '${name}' (known harnesses: ${[...agents.keys()].join(", ")})` };
   const model = pet.model ?? agent.defaultModel;
-  if (!agent.models.includes(model) && !agent.acceptsModel?.(model)) return { problem: `unknown model '${model}' for harness ${name} (its models: ${agent.models.join(", ")})` };
+  if (!agent.models.includes(model) && !agent.acceptsModel?.(model)) return { needs: "model", problem: `unknown model '${model}' for harness ${name} (its models: ${agent.models.join(", ")})` };
   const reasoningEffort = pet.reasoningEffort;
   if (reasoningEffort !== undefined && !agent.acceptsReasoningEffort?.(model, reasoningEffort)) {
     const options = agent.modelOptions?.(model)?.supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
-    return { problem: `unsupported reasoning effort '${reasoningEffort}' for model '${model}' of harness ${name}${options.length ? ` (its efforts: ${options.join(", ")})` : ": leave reasoningEffort out"}` };
+    return { needs: "reasoning effort", problem: `unsupported reasoning effort '${reasoningEffort}' for model '${model}' of harness ${name}${options.length ? ` (its efforts: ${options.join(", ")})` : ": leave reasoningEffort out"}` };
   }
   const namedMode = pet.mode ?? agent.modes?.default;
   const mode = namedMode === undefined ? undefined : agent.modes?.aliases?.[namedMode] ?? namedMode;
   const modes = agent.modes?.options.map(({ id }) => id) ?? [];
   if (pet.mode !== undefined && (mode === undefined || !modes.includes(mode))) {
-    return { problem: modes.length === 0 ? `harness ${name} has no permission modes: leave mode out` : `unknown mode '${pet.mode}' for harness ${name} (its modes: ${modes.join(", ")})` };
+    return { needs: "permission mode", problem: modes.length === 0 ? `harness ${name} has no permission modes: leave mode out` : `unknown mode '${pet.mode}' for harness ${name} (its modes: ${modes.join(", ")})` };
   }
   const settings = settingsOf(agent, pet.settings);
   if ("problem" in settings) return settings;
   const key = keyFor(keys, pet.key, agent.providers, name, house);
-  if ("problem" in key) return key;
+  if ("problem" in key) return { needs: "key", problem: key.problem };
   const use = agent.useKey(key.provider, key.value);
-  if ("problem" in use) return { problem: `key '${key.name}': ${use.problem}` };
+  if ("problem" in use) return { needs: "key", problem: `key '${key.name}': ${use.problem}` };
   return { agent, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(mode === undefined ? {} : { mode }), ...settings, key, use };
 }
 
@@ -117,15 +146,15 @@ export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: stri
  * The agent's own settings the config sets, each one the agent has, with one of its options; or what is wrong
  * with them (naming what would do). `{}`: none set.
  */
-function settingsOf(agent: AgentAdapter, given: Pet["settings"]): { settings?: Record<string, string> } | { problem: string } {
+function settingsOf(agent: AgentAdapter, given: Pet["settings"]): { settings?: Record<string, string> } | AgentProblem {
   const entries = Object.entries(given ?? {});
   if (entries.length === 0) return {};
   const known = agent.settings ?? [];
-  if (known.length === 0) return { problem: `harness ${agent.name} has no settings: leave settings out` };
+  if (known.length === 0) return { needs: "settings", problem: `harness ${agent.name} has no settings: leave settings out` };
   for (const [key, value] of entries) {
     const setting = known.find((each) => each.key === key);
-    if (!setting) return { problem: `unknown setting '${key}' for harness ${agent.name} (its settings: ${known.map((each) => each.key).join(", ")})` };
-    if (!setting.options.some((option) => option.id === value)) return { problem: `unknown value '${value}' for setting '${key}' of harness ${agent.name} (its values: ${setting.options.map((option) => option.id).join(", ")})` };
+    if (!setting) return { needs: "settings", problem: `unknown setting '${key}' for harness ${agent.name} (its settings: ${known.map((each) => each.key).join(", ")})` };
+    if (!setting.options.some((option) => option.id === value)) return { needs: "settings", problem: `unknown value '${value}' for setting '${key}' of harness ${agent.name} (its values: ${setting.options.map((option) => option.id).join(", ")})` };
   }
   return { settings: Object.fromEntries(entries) };
 }

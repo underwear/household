@@ -24,7 +24,7 @@ test("placement preserves explicit effort and omission retains native defaults",
   expect(agentOf(agents, pet, keys)).not.toHaveProperty("reasoningEffort");
   expect(agentOf(agents, { ...pet, reasoningEffort: "high" }, keys)).toMatchObject({ reasoningEffort: "high" });
   const household: Household = { daemon: {}, keys, houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ ...pet, reasoningEffort: "low" }], people: { owners: [] }, channels: [] }] };
-  expect(placePets(agents, household)[0]).toMatchObject({ reasoningEffort: "low" });
+  expect(placePets(agents, household).placed[0]).toMatchObject({ reasoningEffort: "low" });
 });
 
 test("effort validation uses the selected model and rejects agents without support", () => {
@@ -49,7 +49,7 @@ test("each pet is placed with the system prompt of its role", () => {
   const scout = { ...pet, name: "scout-1", scout: { definition: "general", parent: "pet", instructions: "Be careful.", homePath: "/tmp", network: { kind: "allowlist", allow: [] } } } as never;
   const worker = { ...pet, name: "pet-w1", sideworker: { parent: "pet", cwd: "/home/agent/work" } } as never;
   const household: Household = { daemon: {}, keys, houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, features: { scouts: true }, pets: [pet, worker, scout], people: { owners: [] }, channels: [] }] };
-  const [placedPet, placedWorker, placedScout] = placePets(agents, household);
+  const [placedPet, placedWorker, placedScout] = placePets(agents, household).placed;
   expect(placedPet!.instructions).toStartWith("Household runs you in a VM");
   expect(placedWorker!.instructions).toStartWith("You are sideworker pet-w1, dispatched by bot pet in workspace work");
   expect(placedScout!.instructions).toStartWith("You are scout general of workspace work, in a VM of your own that is deleted when you finish. Bot pet handed you one task");

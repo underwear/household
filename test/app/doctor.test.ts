@@ -96,6 +96,14 @@ test("an invalid config fails its check and skips the bots it would name", async
   expect(findings[4]!.text).toContain("bot work/sibling: unknown harness 'codex'");
 });
 
+test("every bot that cannot run is named in the config failure, one line each, in the words of before", async () => {
+  const { paths, check } = await setup(healthy);
+  mkdirSync(dirname(paths.configFile), { recursive: true });
+  writeFileSync(paths.configFile, "houses:\n  work:\n    pets:\n      sibling: { agent: codex }\n      cousin: {}\n    network: { allow: [] }\n", { mode: 0o600 });
+  const config = (await check()).find((finding) => finding.text.startsWith("config:"));
+  expect(config).toEqual({ ok: false, text: "config: bot work/sibling: unknown harness 'codex' (known harnesses: claude-code-tmux, codex-app-server)\nbot work/cousin: no key: name the key it runs on (key:; the Household has none: add one under keys:)" });
+});
+
 test("a Telegram that does not answer is unreachable, not a refusal", async () => {
   const { paths, config } = await setup(healthy);
   await house(config);
