@@ -978,3 +978,22 @@ test('a run cancelled while its ready notice is posted gets no task, though its 
  expect([scouts.status(parent,holder.id).status,sent.filter(s=>s.pet===holder.id)]).toEqual(['cancelled',[]]);
  await scouts.stop();
 });
+
+test('the scout timer never ends a run of a paused workspace for what its config says: scouts turned off in the same edit end nothing', async () => {
+  let paused: string | undefined;
+  const removed: string[] = [];
+  const { scouts, config } = fixture(true, { paused: () => paused, remove: async (r) => { removed.push(r.id); } });
+  const { id } = await scouts.spawn(parent, { scout: 'helper', task: 'Test' }); await settle();
+  expect(scouts.status(parent, id).status).toBe('running');
+  // One hand edit: a wrong owner (the workspace is paused) and scouts off.
+  config.houses[0]!.features = { scouts: false };
+  paused = "owner 1 (on Telegram) is not a valid Telegram user id";
+  await scouts.tick();
+  expect(scouts.status(parent, id).status).toBe('running');
+  expect(removed).toEqual([]);
+  // Fixed, and scouts really off: then the timer ends it.
+  paused = undefined;
+  await scouts.tick();
+  expect(scouts.status(parent, id).status).toBe('cancelled');
+  await scouts.stop();
+});

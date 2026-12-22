@@ -128,8 +128,8 @@ test("an owner the config names wrong, or bots past the budget, fail their works
   const findings = await check();
   expect(findings.find((finding) => finding.text.startsWith("config:"))?.text).toStartWith("config: valid, workspaces: work, home, play");
   expect(findings.filter((finding) => finding.text.startsWith("workspace "))).toEqual([
-    { ok: false, text: "workspace work: its config cannot apply: an owner on telegram: '@oleg' is not a Telegram user id (A number; @userinfobot tells yours.) (Household pauses it until this is fixed: its bots wait)" },
-    { ok: false, text: "workspace home: its config cannot apply: its bots, sideworkers and scouts take 4 vCPU, more than its budget of 2 vCPU: lower a bot's size, remove a bot, close a sideworker or scout, or raise the workspace's budget (Household pauses it until this is fixed: its bots wait)" },
+    { ok: false, text: "workspace work: its config cannot apply: owner 1 (on Telegram) is not a valid Telegram user id (A number; @userinfobot tells yours.) (Household pauses it until this is fixed: its bots wait)" },
+    { ok: false, text: "workspace home: its config cannot apply: its bots, sideworkers and scouts would take 4 vCPU, more than its budget of 2 vCPU: lower a bot's size, remove a bot, close a sideworker or scout, delete a kept VM, or raise the workspace's budget (Household pauses it until this is fixed: its bots wait)" },
   ]);
 });
 

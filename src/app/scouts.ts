@@ -1005,6 +1005,9 @@ export class Scouts {
       if(r.cleanupPending){await this.end(r,r.status).catch(()=>{});continue;}
       if(terminal(r.status))continue;
       const house=config.houses.find(h=>h.name===r.house);
+      // A paused workspace's config drives nothing: a run of it is never ended for what that config says (its VM and
+      // storage stay), only held with its bot, until the config is fixed.
+      if(house&&this.deps.paused?.(house)!==undefined)continue;
       const disabled=!house||!houseFeatures(house).scouts;
       if(disabled){await this.end(r,"cancelled").catch(()=>{});continue;}
       // No time limit: like a sideworker, an idle scout only reminds the pet that called it, which decides.

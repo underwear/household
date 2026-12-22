@@ -73,6 +73,9 @@ export function networkCard(text: string, endpoint: string, scout = false, lan =
   };
 }
 
+/** What a bot is told when its workspace is paused as its owner decides: that, never why. */
+const PAUSED = "Your workspace is paused, so nothing was granted. Ask your human: once it runs again, ask for the host again.";
+
 export interface NetworkRequestOptions {
   store: KeyValueStore;
   /** Current effective policy, including the agent's hosts; undefined when the house or pet no longer exists. */
@@ -91,6 +94,11 @@ export interface NetworkRequestOptions {
    * `lan`: a local network address the owner approved, kept as their own allowlist entry.
    */
   permanent(house: string, endpoint: string, pet?: string, lan?: boolean): Promise<void>;
+  /**
+   * Whether the workspace is paused, by its config as read now (its config cannot apply: its bots wait): asked as the
+   * owner's decision is taken, before anything is written or granted. A paused workspace's bot is granted nothing.
+   */
+  paused?(house: string): Promise<boolean>;
   /** Scouts ask before DNS so an unapproved hostname cannot exfiltrate data. */
   deferScreen?(house:string,pet:string):boolean;
   /** More of what the owner should know on the card (HTML facts), for this pet: a routine scout run says so. */
@@ -340,6 +348,8 @@ export class NetworkRequests {
       }
       return await this.write(async () => {
         if (controller.signal.aborted || this.stopped || !this.options.policy(house, pet)) return { domain, port, status: "cancelled" } as NetworkRequestResult;
+        // Its workspace paused (as its config reads now): the decision is not taken, temporary or for good.
+        if (await this.options.paused?.(house)) return { domain, port, status: "unavailable", message: PAUSED } as NetworkRequestResult;
         if (decision === "permanent") {
           await this.options.permanent(house, `${domain}:${port}`, pet, lan);
           // This is a durable owner decision. Never delete an entry another editor may now rely on.
@@ -348,6 +358,8 @@ export class NetworkRequests {
           try { await this.options.changed(); } catch {
             return pending;
           }
+          // Paused as it was applied (its config read again there): saved, not in force.
+          if (!this.options.policy(house, pet)) return pending;
           return { domain, port, status: "permanent" } as NetworkRequestResult;
         }
         const expiresAt = this.clock.now() + NETWORK_TTL_MS;
@@ -363,6 +375,12 @@ export class NetworkRequests {
           try { this.persist(); } catch { /* The failed new grant is never effective in memory. */ }
           await this.options.changed().catch(() => {});
           throw error;
+        }
+        // Paused as it was applied (its config read again there): the grant goes, never in force.
+        if (!this.options.policy(house, pet)) {
+          this.grants = this.grants.filter((other) => other !== grant);
+          try { this.persist(); } catch { /* published nowhere: a paused workspace's grants are not */ }
+          return { domain, port, status: "unavailable", message: PAUSED } as NetworkRequestResult;
         }
         this.scheduleExpiry();
         return { domain, port, status: "temporary", expiresAt } as NetworkRequestResult;

@@ -116,9 +116,23 @@ export function budgetExcess(house: BudgetedHouse, helpers: ResourceAllocation[]
   });
 }
 
-/** `budgetExcess` in the owner's words, one line per resource: what pauses a workspace. */
-export const budgetProblems = (house: BudgetedHouse, helpers: ResourceAllocation[], last?: BudgetedHouse): string[] =>
-  budgetExcess(house, helpers, last).map(({ resource, taken, total }) => {
-    const amount = resource === "cpus" ? `${taken} vCPU, more than its budget of ${total} vCPU` : `${gib(taken)} of RAM, more than its budget of ${gib(total)}`;
-    return `its bots, sideworkers and scouts take ${amount}: lower a bot's size, remove a bot, close a sideworker or scout, or raise the workspace's budget`;
+/**
+ * What a workspace takes past its budget once a reload applies its config, a line per resource in the owner's words;
+ * none when it fits. Absolute, never weighed against what ran before: its enabled bots at the sizes its config gives
+ * them, its sideworkers and scouts (`helpers`: the caller leaves out those being closed), and any other VM of it still
+ * running (one kept since its bot left the config). A disabled bot takes nothing (its VM is stopped), whatever it
+ * reserves. What pauses a workspace.
+ */
+export function budgetProblems(house: BudgetedHouse, helpers: ResourceAllocation[]): string[] {
+  const total = workspaceBudget(house).total;
+  const configured = new Set(house.pets.map((pet) => pet.name));
+  const taken = sumResources([
+    ...house.pets.filter((pet) => roleOf(pet) === "bot" && pet.enabled !== false).map(petResources),
+    ...helpers.filter((item) => item.kind !== "pet" || !configured.has(item.name)),
+  ]);
+  return (["cpus", "memoryMiB"] as const).flatMap((resource) => {
+    if (taken[resource] <= total[resource]) return [];
+    const amount = resource === "cpus" ? `${taken.cpus} vCPU, more than its budget of ${total.cpus} vCPU` : `${gib(taken.memoryMiB)} of RAM, more than its budget of ${gib(total.memoryMiB)}`;
+    return [`its bots, sideworkers and scouts would take ${amount}: lower a bot's size, remove a bot, close a sideworker or scout, delete a kept VM, or raise the workspace's budget`];
   });
+}
