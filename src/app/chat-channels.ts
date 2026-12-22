@@ -450,7 +450,8 @@ export class ChatChannels {
     const line = this.lines.get(house);
     if (!line) return "guest";
     // An owner is told apart by the open channels of their platform, each in its own terms; built-in channels know only their implicit owner.
-    if (trustOf(line.house.people, (owner) =>
+    // One on a platform this build does not have is no one's: never matched (it fails closed).
+    if (trustOf(line.house.people, (owner) => knownPlatforms().has(owner.platform) &&
       line.house.channels.some((config) => !builtinKey(channelKey(config)) && platformOf(knownChannelKinds(), config.kind) === owner.platform && line.channels.get(channelKey(config))?.isSender(ref, owner.id) === true),
     ) === "owner") return "owner";
     const through = builtinKey(via) ? line.house.channels.find((config) => channelKey(config) === via) : undefined;

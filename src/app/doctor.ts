@@ -8,7 +8,7 @@ import type { Paths } from "../infra/paths";
 import { placePets, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
-import { knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
+import { configWarnings, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { budgetProblems } from "../core/resources";
 import { workspaceProblems } from "../core/workspace-problems";
 import { pausedWords } from "../core/resource-state";
@@ -109,6 +109,8 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     for (const { house, pet, state } of unavailable) {
       findings.push({ ok: false, text: `${unavailableBot(house, pet)}${state.needs}: ${state.reason} (one that has run since Household last started keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
     }
+    // What this build keeps as written and does not use (pauses nothing): said as the daemon says it.
+    for (const text of configWarnings(knownPlatforms(), agents, household)) findings.push({ ok: true, warning: true, text });
     for (const house of household.houses) {
       for (const channel of house.channels) {
         // One this build cannot read: said as the daemon says it (its fields' problem is the workspace's, above).

@@ -16,6 +16,13 @@ export const PET_NAME_HINT = "a–z, 0–9, _ and -; starts with a letter, up to
 export const BOT_REFERENCE = "household: names a bot";
 export const botReference = <T extends z.ZodType>(schema: T): T => schema.describe(BOT_REFERENCE);
 
+/**
+ * A name read from a part of household.yaml this build does not read (a kind, a platform, a provider, a feature it does
+ * not have), as it may be said: itself when it is a plain name, else that it is not one (it may be anything: a value
+ * pasted in the wrong field, a line break), so what is said of it reaches logs and warnings as it is.
+ */
+export const shownName = (name: string, what: string) => (/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,63}$/.test(name) ? name : `(a ${what} that is not a plain name)`);
+
 export function assertPetName(name: string): void {
   if (!PET_NAME_PATTERN.test(name)) {
     throw new HouseholdError(`invalid bot name '${name}': ${PET_NAME_HINT}`);

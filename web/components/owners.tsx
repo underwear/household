@@ -34,6 +34,8 @@ export function OwnersSection({ house, ask, save, platforms, noteMax }: SectionP
           label: owner.note ?? labelOf(owner.platform),
           sub: owner.note ? `${labelOf(owner.platform)} · ${owner.id}` : owner.id,
           problem: owner.problem,
+          // On a platform this Household doesn't have: shown as it is, removed, never edited.
+          ...(owner.unknownPlatform ? { readOnly: true as const } : {}),
         }))}
         onEdit={(key) => setEditing(ownerOf(key))}
         onRemove={(key) => {

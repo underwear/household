@@ -736,3 +736,17 @@ test("an edit refused as out of date (Household restarted, another edit first) i
   expect(outOfDate(new Error("the page is out of date"))).toBe(false);
   expect(OUT_OF_DATE).toContain("it is shown as it is now");
 });
+
+test("an owner on a platform this Household doesn't have, and a key of a provider no harness takes: shown with why, never edited as such", () => {
+  const stranger = { platform: "whatsapp", id: "+34600000000", note: null, problem: "This Household doesn't have this platform", unknownPlatform: true as const };
+  const owners = renderToStaticMarkup(<OwnersSection house={{ ...work, owners: [stranger] }} ask={() => {}} save={async () => {}} platforms={platforms} />);
+  expect(owners).toContain("This Household doesn&#x27;t have this platform");
+  expect(owners).not.toContain(">Edit<"); // removed, never edited
+  expect(owners).toContain(">Remove<");
+  const gem: KeyView = { ...keys[0]!, name: "gem", provider: "gemini", kind: null, problem: "No harness of this Household takes this key's provider" };
+  const page = renderToStaticMarkup(<KeysSection keys={[gem]} houses={["work"]} providers={["anthropic", "openai"]} refresh={async () => {}} notify={() => {}} />);
+  expect(page).toContain('<span class="error">No harness of this Household takes this key&#x27;s provider</span>');
+  // Its edit shows its provider as it is, kept unless another is chosen.
+  const edit = renderToStaticMarkup(<KeyDialog houses={["work"]} providers={["anthropic", "openai"]} keyView={gem} onClose={() => {}} save={async () => {}} />);
+  expect(edit).toContain('<option value="gemini" selected="">gemini (no harness takes it)</option>');
+});

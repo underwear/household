@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { knownAgents, placedOrRefused, placeEffective, placePets, readiness, withHeldWorkspaces, type Agents, type LastGood } from "../../src/app/agents";
+import { knownAgents, placedOrRefused, placeEffective, placePets, readiness, subscriptionOf, withHeldWorkspaces, type Agents, type LastGood } from "../../src/app/agents";
+import { petKeys } from "../../src/app/keys";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { AgentKey } from "../../src/core/keys";
 import type { Household, Pet } from "../../src/core/household";
@@ -50,7 +51,8 @@ test("a bot that cannot run is unavailable, with what it needs and why, for each
     [{ name: "b", agent: "fake", key: "claude", settings: { speed: "warp" } }, "settings", "unknown value 'warp' for setting 'speed' of harness fake (its values: slow, fast)"],
     [{ name: "b", agent: "fake" }, "key", "no key: name the key it runs on (key:; one of: claude, garbled)"],
     [{ name: "b", agent: "fake", key: "nope" }, "key", "unknown key 'nope' (one of: claude, garbled)"],
-    [{ name: "b", agent: "fake", key: "openai" }, "key", "key 'openai' is an openai key, and fake takes anthropic keys"],
+    // No harness here takes openai keys: said as of a provider none takes (never by the name the file holds).
+    [{ name: "b", agent: "fake", key: "openai" }, "key", "key 'openai' is of a provider no harness of this Household takes (one of: claude, garbled)"],
     [{ name: "b", agent: "fake", key: "home-only" }, "key", "key 'home-only' is not for workspace 'work' (its workspaces: home)"],
     [{ name: "b", agent: "fake", key: "garbled" }, "key", "key 'garbled': not an Anthropic key: a Household sign-in (`house key claude`), a subscription token (sk-ant-oat01-…, from `claude setup-token`) or an API key (sk-ant-api03-…)"],
   ];
@@ -183,4 +185,22 @@ test("a held workspace runs none of its agents: each is unavailable, needing its
     "work/sibling: workspace: an owner on telegram: wrong",
   ]);
   expect(withHeldWorkspaces(effective, new Map())).toBe(effective);
+});
+
+test("a key of a provider no harness takes: its bots are unavailable, needing a key, it is never offered, and its value never reaches the gateway", () => {
+  const gem: AgentKey = { name: "gem", provider: "gemini", value: "g-not-a-real-key" };
+  const config = { ...household(good, { ...good, name: "on-gem", key: "gem" }), keys: [...keys, gem] };
+  const { placed, unavailable } = placeEffective(agents, config);
+  expect(placed.map(({ pet }) => pet)).toEqual(["good"]);
+  // Said without the name its file holds; never among the keys a bot could run on.
+  expect(unavailable).toEqual([{ house: "work", pet: "on-gem", state: { kind: "unavailable", needs: "key", reason: "key 'gem' is of a provider no harness of this Household takes (one of: claude, garbled)" } }]);
+  const gateway = petKeys(placed, config.keys);
+  expect(JSON.stringify(gateway)).not.toContain(gem.value);
+  expect(Object.values(gateway.secrets)).toEqual(["sk-ant-oat01-fixture"]);
+  // Nor is it anyone's sign-in, whatever its value looks like.
+  expect(subscriptionOf(knownAgents(), { provider: "gemini", value: "claude-signin:acct" })).toBeUndefined();
+  expect(subscriptionOf(knownAgents(), { provider: "anthropic", value: "claude-signin:acct" })?.agent.name).toBe("claude-code-tmux");
+  // A key of a provider a harness takes, but not this bot's, is said as before.
+  expect(placeEffective(agents, household({ ...good, key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is of a provider no harness of this Household takes (one of: claude, garbled)");
+  expect(placeEffective(knownAgents(), household({ name: "x", key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is an openai key, and claude-code-tmux takes anthropic keys");
 });

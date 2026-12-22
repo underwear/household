@@ -381,6 +381,10 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "@oleg" }, 400, "'@oleg' is not a Telegram user id (A number; @userinfobot tells yours)"], // the platform's check
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "9007199254740992" }, 400, "is not a Telegram user id"], // past 2^53 - 1
     ["POST", "/api/houses/work/owners", { platform: "Telegram", id: "1" }, 400, "unknown platform 'Telegram' (known: telegram, slack, http)"],
+    // What this build doesn't have is refused when saved, in the words it always had (a config may hold it: B12).
+    ["PATCH", "/api/houses/work/owners/whatsapp/1", { note: "Vera" }, 400, "unknown platform 'whatsapp' (known: telegram, slack, http)"],
+    ["PATCH", "/api/keys/claude", { provider: "mistral", value: "x" }, 400, "unknown provider 'mistral' (known: anthropic, openai)"],
+    ["PUT", "/api/houses/work/features", { features: { teleport: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, 400, '✖ Unrecognized key: "teleport"\n  → at features'],
     ["POST", "/api/houses/work/owners", { id: "7" }, 400, "platform"],
     ["POST", "/api/houses/work/pets", { name: "Chair" }, 400, "invalid bot name 'Chair'"],
     ["POST", "/api/houses/work/pets", { name: "sibling" }, 400, "bot 'sibling' already exists"],

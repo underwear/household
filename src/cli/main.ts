@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
 import { DEFAULT_AGENT, hostLoginRefresher, keyKind, knownAgents, type LoginRefresher } from "../app/agents";
+import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
 import { channelChecks, checkFields, messengerSetup } from "../app/channel-fields";
@@ -287,7 +288,12 @@ async function list(paths: Paths): Promise<void> {
   const dates = await credentialDatesFor(paths, houses.filter((house) => house.secrets?.length).map((house) => house.name));
   const dated = (scope: string) => (dates.get(scope) ? `  ${dates.get(scope)}` : "");
   // Values are write-only: each shows only what tells it apart (last four, length, fingerprint).
-  for (const key of household.keys) console.log(`key ${key.name}  ${key.provider}  ${keyKind(knownAgents(), key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, keyCredentialKind(key.value)))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}`);
+  // One of a provider no harness takes: nothing of its value described, its provider by name only when that is a plain name.
+  const taken = new Set([...knownAgents().values()].flatMap((agent) => agent.providers));
+  for (const key of household.keys) {
+    const usable = taken.has(key.provider);
+    console.log(`key ${key.name}  ${usable ? key.provider : shownName(key.provider, "provider")}  ${keyKind(knownAgents(), key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, usable ? keyCredentialKind(key.value) : "opaque"))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}${usable ? "" : "  ! no harness of this Household takes its provider: no bot runs on it"}`);
+  }
   for (const house of household.houses) for (const secret of house.secrets ?? []) console.log(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${credentialWords(describeCredential(secret.value, "opaque"))}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
   if (houses.length === 0) console.log("no workspaces");
   for (const house of houses) {

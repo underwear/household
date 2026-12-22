@@ -1,18 +1,17 @@
 import { Document } from "yaml";
 import { migrateHouseSecrets } from "./config-migrations";
 import { houseInboxesSchema } from "../core/house-inboxes";
-import { houseFeaturesSchema, previewSettingsSchema } from "../core/house-features";
+import { featureSwitchesSchema, previewSettingsSchema } from "../core/house-features";
 import { workspaceResourcesSchema, petCpuSchema, petMemorySchema } from "../core/resources";
 import { validTimezone } from "../core/timezone";
 import { z } from "zod";
-import { CHANNEL_KINDS, ownerPlatformNames, PLATFORMS, type ChannelConfig, type ChannelKinds, type Platform } from "../core/channels";
+import { CHANNEL_KINDS, type ChannelConfig, type ChannelKinds } from "../core/channels";
 import { CREDENTIAL_MAX, credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { emojiOf } from "../core/emoji";
 import { environmentSetupProblem } from "../core/environment";
 import { lifecycleSchema } from "../core/lifecycle";
 import { OwnerError } from "../core/errors";
 import type { Household, Owner } from "../core/household";
-import { PROVIDERS } from "../core/keys";
 import { DEFAULT_SECRET_HEADER, envProblem, secretHost } from "../core/secrets";
 import { botReference, NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "../core/names";
 import { allowEntryError, parseAllowEntry, parseEndpoint } from "../core/network-policy";
@@ -148,9 +147,9 @@ const ownerItem = z
 /** A platform's owners: a list; one bare item (`telegram: 777`) is a list of one. */
 const ownerItems = (ids: unknown) => (ids === null || ids === undefined ? z.array(ownerItem).safeParse([]) : Array.isArray(ids) ? z.array(ownerItem).safeParse(ids) : ownerItem.transform((item) => [item]).safeParse(ids));
 
-// The house's owners by platform: `owners: {telegram: [100200300, {id: 777, note: Vera}]}` (a platform of core's
-// PLATFORMS, then the ids it knows them by, each bare or with a note of the owner's). Whether an id is one of the
-// platform's is the app's check (its adapter's).
+// The house's owners by platform: `owners: {telegram: [100200300, {id: 777, note: Vera}]}` (a platform, then the ids
+// it knows them by, each bare or with a note of the owner's). Any platform's name: whether this build has the platform,
+// and whether an id is one of its, is the app's check (its adapter's); one it does not have is kept, and matches nobody.
 const owners = z.unknown().transform((value, ctx): Owner[] => {
   if (value === null || value === undefined) return [];
   if (Array.isArray(value)) {
@@ -163,16 +162,12 @@ const owners = z.unknown().transform((value, ctx): Owner[] => {
   }
   const found: Owner[] = [];
   for (const [platform, ids] of Object.entries(value)) {
-    if (!(PLATFORMS as readonly string[]).includes(platform)) {
-      ctx.addIssue({ code: "custom", path: [platform], message: `unknown platform '${platform}' (known: ${ownerPlatformNames()})` });
-      continue;
-    }
     const items = ownerItems(ids);
     if (!items.success) {
       for (const issue of items.error.issues) ctx.addIssue({ code: "custom", path: [platform, ...issue.path], message: issue.message });
       continue;
     }
-    for (const { id, note: said } of items.data) found.push({ platform: platform as Platform, id, ...(said === undefined ? {} : { note: said }) });
+    for (const { id, note: said } of items.data) found.push({ platform, id, ...(said === undefined ? {} : { note: said }) });
   }
   return found;
 });
@@ -182,6 +177,30 @@ export { CREDENTIAL_MAX };
 const credential = credentialSchema;
 // An owner's secret goes only into a header, where it may hold spaces (`Basic …`, `Token token=…`), never at its ends.
 const secretValue = z.string().trim().min(1, "a secret's value is empty").max(CREDENTIAL_MAX, `a secret's value is longer than ${CREDENTIAL_MAX} characters`).regex(/^[\x20-\x7e]+$/, "a secret's value is printable ASCII");
+
+/**
+ * Refuses, where it is (`ctx`, at `path`), each whole number past 2^53 written bare inside `value`: one YAML has rounded
+ * already, which an edit anywhere would write back rounded. For what this build passes through unread (a channel's own
+ * fields, a plugin's section), as an owner's id is refused. Each map or list once: a YAML alias may name one inside
+ * itself (`&a [*a]`), and the settings are anyone's.
+ */
+function refuseRounded(value: unknown, path: PropertyKey[], ctx: z.RefinementCtx): void {
+  const seen = new Set<object>();
+  const walk = (at: unknown, where: PropertyKey[]) => {
+    if (typeof at === "number" && Number.isInteger(at) && !Number.isSafeInteger(at)) ctx.addIssue({ code: "custom", path: where, message: TOO_LARGE });
+    if (at === null || typeof at !== "object" || seen.has(at)) return;
+    seen.add(at);
+    if (Array.isArray(at)) at.forEach((item, index) => walk(item, [...where, index]));
+    else for (const [key, item] of Object.entries(at)) walk(item, [...where, key]);
+  };
+  walk(value, path);
+}
+
+/**
+ * Sections reserved for plugins (`plugins.<id>`: Household-wide, and a workspace's own): core reads nothing in them and
+ * checks only that each is a map; an edit anywhere keeps them as written, comments and all.
+ */
+const plugins = z.record(z.string(), z.unknown()).nullish().superRefine((value, ctx) => refuseRounded(value, [], ctx));
 
 /**
  * A channel as the config has it: its kind, by name, and what every channel has (its name, note, bots and default),
@@ -199,22 +218,13 @@ const channel = z.looseObject({
   pets: list(petName),
   default: petName.optional(),
 }).superRefine((value, ctx) => {
-  // A whole number past 2^53 written bare is one YAML has rounded already, and an edit anywhere would write it back
-  // rounded: refused where it is, in any of the channel's own fields (its kind's, read or not), as an owner's id is.
-  // Each map or list once: a YAML alias may name one inside itself (`&a [*a]`), and the settings are anyone's.
-  const seen = new Set<object>();
-  const walk = (at: unknown, path: PropertyKey[]) => {
-    if (typeof at === "number" && Number.isInteger(at) && !Number.isSafeInteger(at)) ctx.addIssue({ code: "custom", path, message: TOO_LARGE });
-    if (at === null || typeof at !== "object" || seen.has(at)) return;
-    seen.add(at);
-    if (Array.isArray(at)) at.forEach((item, index) => walk(item, [...path, index]));
-    else for (const [key, item] of Object.entries(at)) walk(item, [...path, key]);
-  };
-  for (const [key, item] of Object.entries(value)) if (!COMMON.has(key)) walk(item, [key]);
+  // In any of the channel's own fields (its kind's, read or not).
+  refuseRounded(Object.fromEntries(Object.entries(value).filter(([key]) => !COMMON.has(key))), [], ctx);
 });
 
 const houseNames = z.array(name).min(1).optional();
-const key = z.strictObject({ provider: z.enum(PROVIDERS), value: credential("a key's value"), note, houses: houseNames, allowOverage: z.boolean().optional() });
+// Any provider's name: one no harness of this build takes leaves the key unavailable (`keyFor`), never the config unreadable.
+const key = z.strictObject({ provider: z.string().trim().min(1, "a key's provider is empty").max(64), value: credential("a key's value"), note, houses: houseNames, allowOverage: z.boolean().optional() });
 const secretHostEntry = z.string().transform((text, ctx) => {
   const found = secretHost(text);
   if ("host" in found) return found;
@@ -323,7 +333,7 @@ const house = z.strictObject({
   scoutAgent: scoutAgentSchema.optional(),
   /** Legacy: the capabilities pets once assembled a scout from. The config store turns it into the General scout. */
   defaultScout: z.unknown().optional(),
-  features: houseFeaturesSchema.optional(),
+  features: featureSwitchesSchema.optional(),
   preview: previewSettingsSchema.optional(),
   /** Legacy: sideworkers' default VM size. Bots size each one now; dropped on load, and migration 6 removes it. */
   sideworkerLimits: z.unknown().optional(),
@@ -336,6 +346,7 @@ const house = z.strictObject({
   pets: map(pet, ownPetName),
   people: people.nullish(),
   channels: list(channel),
+  plugins,
 });
 
 // Port 0: any free port (tests).
@@ -343,7 +354,7 @@ const port = z.number().int().min(0).max(65535).optional();
 const daemon = z.strictObject({ agentPort: port, webPort: port });
 
 /** household.yaml as written (an empty file is YAML null too). */
-export const householdFileSchema = z.strictObject({ version: z.number().int().min(0).optional(), timezone: z.string().max(100).refine(validTimezone, "Expected an IANA timezone").optional(), daemon: daemon.optional(), keys: map(key), houses: map(house) }).nullable();
+export const householdFileSchema = z.strictObject({ version: z.number().int().min(0).optional(), timezone: z.string().max(100).refine(validTimezone, "Expected an IANA timezone").optional(), daemon: daemon.optional(), keys: map(key), houses: map(house), plugins }).nullable();
 
 export type { ConfigIssue };
 

@@ -165,7 +165,7 @@ async function channelName(deps: OnboardDeps, channel: House["channels"][number]
 async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: string; provider: Provider }> {
   const { terminal: t, config } = deps;
   const household = await config.load();
-  const saved = household.keys.filter((key) => key.provider in HARNESS);
+  const saved = household.keys.filter((key) => Object.hasOwn(HARNESS, key.provider));
   const picked = await choose<string>(t, "Which model will your bots use?", [
     ...saved.map((key, index) => ({
       value: `key:${key.name}`,
