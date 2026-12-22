@@ -32,6 +32,41 @@ const REGISTRY = registry();
 export const knownChannelKinds = (): ChannelKinds => REGISTRY.kinds;
 export const knownPlatforms = (): Platforms => REGISTRY.platforms;
 
+/** The inbox sources that read a messenger's bot themselves (its one reader), by source kind: that messenger. */
+const INBOX_BOT_PLATFORMS: ReadonlyMap<string, Platform> = new Map([["telegram-bot", "telegram"]]);
+
+/** A bot as Household tells bots apart, `<platform>:<bot>`, from a credential of `platform`; undefined when it cannot tell. */
+const botKey = (platform: Platform | undefined, credential: string): string | undefined => {
+  const bot = platform === undefined ? undefined : REGISTRY.platforms.get(platform)?.botOf?.(credential);
+  return bot === undefined ? undefined : `${platform}:${bot}`;
+};
+/** The bot a channel of `kind` runs on `token` (`botKey`). */
+export const channelBotKey = (kind: string, token: string): string | undefined => botKey(REGISTRY.kinds.get(kind)?.platform, token);
+/** The bot an inbox source reads itself (`botKey`); undefined for a source that reads no messenger's bot. */
+export const inboxBotKey = (source: { kind: string; token?: unknown }): string | undefined =>
+  typeof source.token === "string" ? botKey(INBOX_BOT_PLATFORMS.get(source.kind), source.token) : undefined;
+
+/**
+ * A bot serves one workspace, on one token, whatever kind of channel runs it: a channel on a bot another workspace's
+ * channel runs, or on another token of a bot its own workspace runs, one line each (the later one). The same token
+ * twice across workspaces is `botProblems`'s, a bot an inbox reads `telegramInboxProblems`'s.
+ */
+export function botKeyProblems(houses: House[]): string[] {
+  const first = new Map<string, { house: string; token: string }>();
+  const problems: string[] = [];
+  for (const house of houses) {
+    for (const [index, channel] of house.channels.entries()) {
+      const key = channelBotKey(channel.kind, channel.token);
+      if (key === undefined) continue;
+      const seen = first.get(key);
+      if (!seen) first.set(key, { house: house.name, token: channel.token });
+      else if (seen.house !== house.name && seen.token !== channel.token) problems.push(`houses.${house.name}.channels[${index}].token: the same bot as workspace ${seen.house}'s, and a bot serves one workspace`);
+      else if (seen.house === house.name && seen.token !== channel.token) problems.push(`houses.${house.name}.channels[${index}].token: another token of a bot this workspace already runs: one token per bot`);
+    }
+  }
+  return problems;
+}
+
 /**
  * The owners every workspace has without any config, one per platform that has one (`PlatformSpec.implicitOwner`: the
  * web chat's admin). Each is an owner only through a built-in channel of its platform (`ChatChannels.trust`).
@@ -67,6 +102,7 @@ export const configCheck = (agents: Agents, host: HostCapacity = hostCapacity())
   ...agentCheck(agents)(household),
   ...hostProblems(host, household.houses),
   ...ownerProblems(knownPlatforms(), household.houses),
+  ...botKeyProblems(household.houses),
 ];
 
 /** Refuses houses whose owners are wrong (before a reload touches anything), all at once. */

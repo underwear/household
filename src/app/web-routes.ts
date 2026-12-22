@@ -43,7 +43,7 @@ import { channelScope, describeCredential, type CredentialTimes, type GeneratedT
 import { failureAnswer } from "../infra/failures";
 import type { RouteEntry } from "./route-table";
 export type { RouteEntry } from "./route-table";
-import { ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
+import { channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
@@ -52,6 +52,7 @@ import type { ClaudeSignins } from "./claude-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
+import type { BotReservations } from "./bot-reservations";
 import { DEFAULT_BOT, SETUP_FEATURES, PROVIDERS as SETUP_PROVIDERS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize } from "../core/onboarding";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
@@ -139,7 +140,9 @@ export interface WebRoutesDeps {
   /** The setup's sign-ins and waits for a bot's first message. */
   onboarding?: Onboarding;
   /** The lists of chats a bot sees, for a new channel's chat; none: no kind's chat is picked here. */
-  chatWatches?: Pick<ChatWatches, "start" | "status" | "stop" | "release">;
+  chatWatches?: Pick<ChatWatches, "start" | "status" | "stop">;
+  /** The one reservation per bot (`BotReservations`): what owns a bot, and a reader for a while stopped before a channel of it is saved. */
+  reservations?: Pick<BotReservations, "ownerOf" | "yield">;
   /** How the kinds whose chat is picked (`pickChat`) watch a bot no channel runs, by kind (`chatWatchers`). */
   chatWatchers?: ReadonlyMap<string, WatchChats>;
   /** Claude sign-ins: each in a throwaway VM, the person's code typed back into Claude Code's own login. */
@@ -324,8 +327,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     providers,
   }));
   const channelKinds = [...deps.channelKinds.values()];
-  // What a form needs of a platform (its check is the server's).
-  const platforms = [...deps.platforms.values()].map(({ valid: _, ...view }) => view);
+  // What a form needs of a platform (its checks are the server's: an id's, and which bot a token names).
+  const platforms = [...deps.platforms.values()].map(({ valid: _, botOf: _bot, ...view }) => view);
 
   /**
    * A channel's own fields as a request gives them, checked against its kind: only the kind's fields; when it is
@@ -559,6 +562,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    * reloaded once. A write that fails takes back the pieces before it (the workspace, with its channel and bot; a
    * pasted key), so nothing half made is left.
    */
+  /** A channel of `kind` on `token` is about to be saved: a reader of its bot for a while stops first (`BotReservations.yield`). */
+  const yieldBot = async (kind: string, token: string | undefined) => {
+    const bot = token === undefined ? undefined : channelBotKey(kind, token);
+    if (bot !== undefined) await deps.reservations?.yield(bot);
+  };
   const setUp = async (body: z.infer<typeof setupBody>): Promise<[WriteView, number]> => {
     const household = await config.load();
     const house = body.workspace.name.trim();
@@ -594,6 +602,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const found = await deps.messengers.memberDm(own.token!, member);
       channel = { fields: { kind: "slack-private", ...own, chat: found.chat }, also, owner: { platform: "slack", id: found.owner } };
     }
+    // Whatever reads the bot for a while (the setup's own wait, a list of its groups) stops before its channel does.
+    if (channel) await yieldBot(channel.fields.kind, channel.fields.token);
     let keyAdded = false;
     let houseMade = false;
     let after: Household;
@@ -956,14 +966,19 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const lister = spec && [...deps.channelKinds.values()].find((each) => each.pickChat && deps.chatWatchers?.has(each.kind) && (known ? each.platform === spec.platform : each.kind === kind));
       const watcher = lister && deps.chatWatchers?.get(lister.kind);
       if (!deps.chatWatches || !spec || !watcher) throw new HouseholdError(`${spec?.label ?? `'${kind}'`} has no list of the chats its bot sees: type the chat's id`);
+      // A typed token is checked as a new channel's: another workspace's bot, of any kind, and an inbox's are refused.
       const token = known?.token ?? (await checkFields(deps.channelKinds, deps.checks, kind, { token: "token" in body ? body.token : "" }, { household, house: name! })).own.token!;
       const check = deps.checks.get(kind)?.get("token");
-      const identity = check?.identityOf(token);
-      const sameBot = (theirs: string) => theirs === token || (identity !== undefined && check?.identityOf(theirs) === identity);
-      // A bot serves one workspace, whatever kind of channel runs it there: another's is never read from here.
-      const holder = household.houses.find((other) => other.name !== name && other.channels.some((channel) => sameBot(channel.token)));
-      if (holder) throw new HouseholdError(`${check?.describe(token) ?? "this bot"} is workspace ${holder.name}'s bot, and a bot serves one workspace`);
-      const id = await deps.chatWatches.start(name!, token, sameBot, watcher);
+      const bot = channelBotKey(kind, token);
+      if (bot === undefined) throw new HouseholdError(`${spec.label} has no list of the chats its bot sees: type the chat's id`);
+      const inbox = household.houses.flatMap((each) => (each.inboxes ?? []).filter((one) => inboxBotKey(one.source) === bot).map((one) => `workspace ${each.name}'s inbox ${one.name}`))[0];
+      if (inbox) throw new HouseholdError(`${inbox} reads this bot, and a bot has one reader: its groups are not listed here`);
+      // The config as written may be ahead of what runs (a reload failed, or is under way): a channel of this workspace
+      // on the bot is listed once it runs, never by a watch that would take its messages meanwhile.
+      const owner = deps.reservations?.ownerOf(bot);
+      const ours = house.channels.some((channel) => channelBotKey(channel.kind, channel.token) === bot);
+      if (ours && !(owner?.kind === "channel" && owner.house === name)) throw new HouseholdError("this bot's channel is not running yet (Household has not applied it): wait for it to run, then ask again");
+      const id = await deps.chatWatches.start(name!, { token, bot, platform: spec.platform, watcher });
       return json({ id, bot: check?.describe(token) ?? spec.label } satisfies ChatWatchStartView, 201);
     }],
     ["GET", at("/chat-watches/([^/]+)"), async ({ params: [name, id] }) => {
@@ -989,8 +1004,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!endpoint && callerOwns !== undefined) throw new HouseholdError("owner is only for an HTTP endpoint: add owners under Owners.");
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name! });
       const destination = slackMember === undefined ? undefined : await deps.messengers.memberDm(kept.token!, slackMember);
-      // A list of the chats its bot sees stops reading it before the channel does: two readers take each other's updates.
-      if (kept.token) await deps.chatWatches?.release(kept.token);
+      // Whatever reads its bot for a while (a list of its groups, the setup's wait) stops before the channel does: one reader per bot.
+      await yieldBot(kind, kept.token);
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       // An endpoint's caller is an owner when the owner said so: whoever holds its token (it goes with the endpoint).
@@ -1013,7 +1028,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       generalForwarding(deps.channelKinds, known.kind, forwardGeneral);
       // A new token of its bot goes to the house's other channels on that bot too (`also`): one token per bot.
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.chat });
-      if (kept.token) await deps.chatWatches?.release(kept.token);
+      await yieldBot(known.kind, kept.token);
       const fields = { ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       const after = await config.updateChannel(name!, chat!.trim(), fields, also);
       if (kept.token) deps.onboarding?.release(kept.token);

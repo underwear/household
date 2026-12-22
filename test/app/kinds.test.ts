@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { checkFields } from "../../src/app/channel-fields";
 import { withBuiltinChannels } from "../../src/app/channels";
-import { hostProblems, implicitOwners, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems } from "../../src/app/kinds";
+import { botKeyProblems, channelBotKey, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems } from "../../src/app/kinds";
 import { isTelegramId } from "../../src/channel-adapters/telegram";
 import { audienceOf, BUILTIN_OWNER_PLATFORMS, ownerPlatformNames, platformOf, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
@@ -73,4 +73,18 @@ test("the built-in channels: every bot, and every helper of one but a probe, pla
   };
   expect(withBuiltinChannels(configured).channels).toEqual([dm, { kind: "web", token: "", chat: "admin", pets: ["sibling", "chair", "sw-1", "scout-1"] }]);
   expect(withBuiltinChannels(house([], [])).channels).toEqual([{ kind: "web", token: "", chat: "admin", pets: [] }]);
+});
+
+test("a bot serves one workspace on one token, whatever kind of channel runs it: what a config write would add is said, by bot", () => {
+  const workspace = (name: string, channels: { kind: "telegram-dm" | "telegram-group" | "slack-private"; token: string; chat: string }[]): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels: channels.map((channel) => ({ ...channel, pets: [] })) });
+  const A = `4242:${"A".repeat(35)}`, B = `4242:${"B".repeat(35)}`;
+  expect(channelBotKey("telegram-group", ` ${A} `)).toBe("telegram:4242");
+  expect(channelBotKey("slack-private", "xoxb-1")).toBeUndefined();
+  expect(inboxBotKey({ kind: "telegram-bot", token: B })).toBe("telegram:4242");
+  expect(inboxBotKey({ kind: "rss" })).toBeUndefined();
+  expect(botKeyProblems([workspace("work", [{ kind: "telegram-dm", token: A, chat: "1" }, { kind: "telegram-group", token: A, chat: "-100123456789" }])])).toEqual([]);
+  expect(botKeyProblems([workspace("work", [{ kind: "telegram-dm", token: A, chat: "1" }]), workspace("home", [{ kind: "telegram-group", token: B, chat: "-100123456789" }])]))
+    .toEqual(["houses.home.channels[0].token: the same bot as workspace work's, and a bot serves one workspace"]);
+  expect(botKeyProblems([workspace("work", [{ kind: "telegram-dm", token: A, chat: "1" }, { kind: "telegram-group", token: B, chat: "-100123456789" }])]))
+    .toEqual(["houses.work.channels[1].token: another token of a bot this workspace already runs: one token per bot"]);
 });

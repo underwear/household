@@ -102,8 +102,9 @@ import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placePets, ty
 import { openChannels } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
+import { BotReservations, botOwners } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
-import { assertOwners, configCheck, knownChannelKinds, knownPlatforms } from "./kinds";
+import { assertOwners, channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery } from "./delivery";
 import type { ConnectorSummary } from "../core/connectors";
@@ -779,10 +780,15 @@ export async function startDaemon(deps: DaemonDeps) {
   // Noted from every write of the config under its lock, and from the current config at each reload: never a snapshot.
   const credentials = reconcileCredentials(config, credentialTimes, generatedTokens);
   let appliedHousehold: Household | undefined;
+  // One reader per messenger bot: the applied config's channels and inboxes own theirs; a list of a bot's groups or the
+  // setup's wait reads only a bot nothing owns, and stops before anything else reads it.
+  const reservations = new BotReservations();
   // The chats a bot sees, for the owner to pick a new channel's chat: what its open channels receive, else a short watch.
   const chatWatches = new ChatWatches({
-    live: (house, sameBot) => chat.seenChats(house, sameBot),
+    reservations,
+    live: (house, bot) => chat.seenChats(house, bot),
     taken: (house) => appliedHousehold?.houses.find(({ name }) => name === house)?.channels.map(({ chat }) => chat) ?? [],
+    owners: (house, platform) => appliedHousehold?.houses.find(({ name }) => name === house)?.people.owners.filter((owner) => owner.platform === platform).map(({ id }) => id) ?? [],
   });
   // The owner's approval cards (a connector's change, an email), each with its result written on it once over.
   const approvals = approvalCards(chat, () => timezone);
@@ -1741,8 +1747,9 @@ export async function startDaemon(deps: DaemonDeps) {
       placed = wanted;
       for (const pet of wanted) placedOnce.add(`${pet.house}/${pet.pet}`);
       // Back to back: a channel's first message must find its pet's mailbox, and the mailboxes' notices the channel.
-      // A list of the chats a bot sees stops reading it before a channel of that bot opens: two readers take each other's updates.
-      await chatWatches.yieldTo(houses);
+      // What reads a bot for a while (a list of its groups, the setup's wait) stops before a channel or an inbox of it,
+      // in any workspace, reads it: two readers take each other's updates.
+      await reservations.own(botOwners(houses, knownChannelKinds(), channelBotKey, inboxBotKey));
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       delivery.setPets(wanted);
@@ -1794,6 +1801,10 @@ export async function startDaemon(deps: DaemonDeps) {
     deviceLogin: (name) => startDeviceLogin(paths, config, name),
     watch: messengers.watch,
     checkGroup: messengers.checkGroup,
+    reserve: async (kind, token, stop) => {
+      const bot = channelBotKey(kind, token);
+      return bot === undefined ? () => {} : reservations.take(bot, { kind: "setup", stop });
+    },
     apply: applyConfig,
   });
   const auth = new WebAuth(deps.sessions);
@@ -1833,6 +1844,7 @@ export async function startDaemon(deps: DaemonDeps) {
         ...(deps.host ? { host: deps.host } : {}),
         onboarding,
         chatWatches,
+        reservations,
         chatWatchers: messengers.chatWatchers,
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),

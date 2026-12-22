@@ -6,7 +6,7 @@ import { HouseholdError } from "../core/errors";
 import type { House, Household } from "../core/household";
 import type { FoundGroup, WatchBot } from "../core/onboarding";
 import type { AlsoChannel } from "../infra/config-store";
-import { knownChannelKinds } from "./kinds";
+import { channelBotKey, inboxBotKey, knownChannelKinds } from "./kinds";
 
 /** What checks each kind's fields that have a check: by kind, then by field key. */
 export type ChannelChecks = ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>;
@@ -104,8 +104,9 @@ const fieldOf = (channel: ChannelConfig, key: string) => (channel as unknown as 
  * A channel's own fields as a form gives them (`chat`: the channel's, when it is edited), checked: a value of a
  * field with a check is accepted by it (it throws what is wrong; one the channel has already is not asked about
  * again) and kept as it says (trimmed); an empty one is refused. One bot, one house: a token of a bot another
- * house's channel runs is refused. The house's other channels on the same bot with another token take the new one
- * too (`also`), so the bot runs on one token.
+ * house's channel runs, of any kind of the same messenger, is refused, and so is a bot an inbox reads. The house's other
+ * channels on the same bot with another token, of any kind, take the new one too (`also`), so the bot runs on one
+ * token. The config's own check (`botKeyProblems`, under its write lock) holds the same rule for what is written.
  */
 export async function checkFields(
   kinds: ChannelKinds,
@@ -130,12 +131,18 @@ export async function checkFields(
     }
     const accepted = await check.accept(value);
     own[key] = accepted.value;
+    // The bot it names, as every kind of its messenger and the inboxes tell it: one bot, one reader, one workspace.
+    const bot = key === "token" ? channelBotKey(kind, accepted.value) : undefined;
     for (const other of household.houses) {
+      for (const inbox of other.inboxes ?? []) {
+        if (bot !== undefined && inboxBotKey(inbox.source) === bot) throw new HouseholdError(`${accepted.shown} is the bot workspace ${other.name}'s inbox ${inbox.name} reads, and an inbox's bot serves only it: use another bot`);
+      }
       for (const channel of other.channels) {
         const theirs = fieldOf(channel, key);
-        if (channel.kind !== kind || typeof theirs !== "string") continue;
-        const identity = check.identityOf(theirs) ?? await check.identify?.(theirs);
-        if (identity !== accepted.identity) continue;
+        if (typeof theirs !== "string") continue;
+        // Of its own kind by the kind's check; of another kind of the same messenger by the bot both name (a DM's bot in a group).
+        const same = channel.kind === kind ? (check.identityOf(theirs) ?? await check.identify?.(theirs)) === accepted.identity : bot !== undefined && channelBotKey(channel.kind, theirs) === bot;
+        if (!same) continue;
         if (other.name !== house) throw new HouseholdError(`${accepted.shown} is workspace ${other.name}'s bot, and a bot serves one workspace`);
         if (channel.chat !== chat && theirs !== accepted.value) also.push({ chat: channel.chat, fields: { [key]: accepted.value } });
       }

@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { SeenChat } from "../core/channel";
 import { shownChatTitle, type WatchChats } from "../core/channels";
+import { HouseholdError } from "../core/errors";
 import { redactValues } from "../core/redact";
 import { NotFoundError } from "../infra/config-store";
+import { ownerWords, type BotReservations } from "./bot-reservations";
 
 /** How long a watch reads its bot's updates at most, and how many. */
 export const WATCH_MS = 2 * 60_000;
@@ -10,58 +12,88 @@ export const WATCH_UPDATES = 300;
 /** A watch nobody asked about for this long ends (the form that asked was closed); an ended one is forgotten after KEPT_MS. */
 const IDLE_MS = 30_000;
 const KEPT_MS = 5 * 60_000;
-/** How many watches run at once (the oldest ends for a new one), and how many chats one lists. */
+/** How many lists are kept at once (the oldest goes for a new one), and how many chats one shows. */
 const MAX_WATCHES = 8;
 const MAX_LISTED = 50;
 
 /**
- * Where a watch's chats come from, and whether it goes on: `watching`, its own reads of the bot's updates (its bot is
- * no channel's); `live`, what the workspace's open channels on that bot receive anyway; `ended`, it read for as long
- * or as much as it may (or its bot's channel came and went); `failed`, the messenger refused (`error` says why).
+ * Where a list's chats come from, and whether it goes on: `watching`, its own reads of the bot's updates (nothing
+ * owns the bot); `live`, what the workspace's open channels on that bot receive anyway; `not-running`, a channel of
+ * the workspace runs the bot but is not open (nothing reads the bot now); `ended`, it read for as long or as much as it
+ * may, or stopped for another reader (`note` says which); `failed`, the messenger refused (`error` says why).
  */
-export type ChatWatchStatus = "watching" | "live" | "ended" | "failed";
+export type ChatWatchStatus = "watching" | "live" | "not-running" | "ended" | "failed";
 
-/** A watch as the form and the CLI see it: the chats found, newest first, each title safe to show as text. Never its token. */
+/** A chat as a list shows it: its title safe to show as text, and whether one of the workspace's owners brought the bot there. */
+export interface ShownChat {
+  id: string;
+  title: string;
+  type: string;
+  at: number;
+  byOwner: boolean;
+}
+
+/**
+ * A list as the form and the CLI see it: the chats found, those an owner brought the bot to first, then the rest
+ * (anyone may add a bot to a group of theirs, under any name), each newest first. Never its token.
+ */
 export interface ChatWatchView {
   status: ChatWatchStatus;
-  chats: SeenChat[];
+  chats: ShownChat[];
+  note?: string;
   error?: string;
 }
 
 export interface ChatWatchDeps {
-  /** What the house's channels on the bot `sameBot` names see; undefined when none of its channels is on that bot (`Chat.seenChats`). */
-  live: (house: string, sameBot: (token: string) => boolean) => SeenChat[] | undefined;
+  /** The one reservation per bot (`BotReservations`). */
+  reservations: Pick<BotReservations, "ownerOf" | "take">;
+  /**
+   * What the house's open channels on `bot` see, and whether one of them is open; undefined when none of the house's
+   * channels (as applied) is on it (`Chat.seenChats`).
+   */
+  live: (house: string, bot: string) => { chats: SeenChat[]; running: boolean } | undefined;
   /** The chats the house's channels are in now: no chat to pick again. */
   taken: (house: string) => readonly string[];
+  /** The ids of the house's owners on `platform`: the groups they brought the bot to come first. */
+  owners: (house: string, platform: string) => readonly string[];
   now?: () => number;
   /** How often what nobody asks about is swept (tests: shorter). */
   sweepMs?: number;
 }
 
+/** A bot to list the chats of: its token (kept only while it is read), its bot (`channelBotKey`), its messenger, how its kind watches one. */
+export interface WatchedBot {
+  token: string;
+  bot: string;
+  platform: string;
+  watcher: WatchChats;
+}
+
 interface Watch {
   house: string;
-  token: string;
-  /** Whether a token is of this watch's bot. */
-  sameBot: (token: string) => boolean;
-  watcher: WatchChats;
+  /** Only while its reads may go on: dropped once they stop. */
+  token?: string;
+  bot: string;
+  platform: string;
   abort: AbortController;
-  /** Its reads, until they end (confirmed with Telegram, or whatever its messenger does at the end). */
+  /** Its reads, until they end (its last confirmation with the messenger included) and its reservation with them. */
   running: Promise<void>;
   status: ChatWatchStatus;
   chats: SeenChat[];
+  note?: string;
   error?: string;
   /** When it was last asked about. */
   at: number;
 }
 
 /**
- * Lists the chats a bot sees, for the owner to pick a new channel's chat by its title rather than type its id. A bot
- * one of the workspace's channels runs is never read a second time (two readers take each other's updates): its
- * channels say what they receive. One no channel runs is watched by the daemon for a while (`WatchChats`, at most
- * WATCH_MS and WATCH_UPDATES), one watch per bot, ending when the form closes (its DELETE, or IDLE_MS without a
- * question), when a channel of that bot is about to be saved (`release`) or opened by a reload (`yieldTo`), whichever
- * comes first; each waits for the watch's reads to end. The token stays here, under the watch's id: never in a view,
- * an error or a log line.
+ * Lists the chats a bot sees, for the owner to pick a new channel's chat by its title rather than type its id. Every
+ * read of a bot goes through the one reservation per bot (`BotReservations`): a bot a channel of this workspace runs is
+ * listed from what that channel receives; one any other channel or an inbox reads, in any workspace, is refused; one
+ * nothing owns is watched by the daemon for a while (`WatchChats`, at most WATCH_MS and WATCH_UPDATES) under a
+ * reservation, which a later list or the setup's wait of the same bot, or the bot coming to be owned (a channel saved,
+ * a reload), takes over once the watch's reads have ended. It also ends when the form closes (its DELETE, or IDLE_MS
+ * without a question). The token stays here while it is read: never in a view, an error or a log line.
  */
 export class ChatWatches {
   private readonly watches = new Map<string, Watch>();
@@ -75,54 +107,50 @@ export class ChatWatches {
   }
 
   /**
-   * A watch of bot `token` (checked already: the house's own, or no house's) for house `house`: its channels' view of
-   * the bot when one of them runs it, else `watcher`'s reads. A watch of the same bot that runs ends first.
+   * A list of `bot`'s chats for house `house` (its token checked already): its channels' view when one of them runs it,
+   * else a watch of it, once whatever read it before has stopped. Refused when another workspace's channel, or an
+   * inbox, reads it.
    */
-  async start(house: string, token: string, sameBot: (token: string) => boolean, watcher: WatchChats): Promise<string> {
+  async start(house: string, { token, bot, platform, watcher }: WatchedBot): Promise<string> {
     await this.sweep();
-    await Promise.all([...this.watches].filter(([, other]) => other.sameBot(token)).map(([id]) => this.end(id)));
-    const oldest = [...this.watches.entries()].sort(([, a], [, b]) => a.at - b.at);
-    while (oldest.length >= MAX_WATCHES) await this.end(oldest.shift()![0]);
+    const owner = this.deps.reservations.ownerOf(bot);
+    if (owner && !(owner.kind === "channel" && owner.house === house)) throw new HouseholdError(`${ownerWords(owner)} reads this bot, and a bot has one reader: its groups are not listed here`);
+    for (const [id] of [...this.watches.entries()].sort(([, a], [, b]) => a.at - b.at).slice(0, Math.max(0, this.watches.size - MAX_WATCHES + 1))) await this.end(id);
     const id = randomUUID();
-    const watch: Watch = { house, token, sameBot, watcher, abort: new AbortController(), running: Promise.resolve(), status: "watching", chats: [], at: this.now() };
+    const watch: Watch = { house, token, bot, platform, abort: new AbortController(), running: Promise.resolve(), status: owner ? "live" : "watching", chats: [], at: this.now() };
+    if (!owner) {
+      const release = await this.deps.reservations.take(bot, { kind: "watch", stop: (why) => this.halt(watch, why) });
+      this.read(watch, watcher, release);
+    } else delete watch.token;
     this.watches.set(id, watch);
-    if (this.deps.live(house, sameBot) === undefined) this.read(watch);
-    else watch.status = "live";
     return id;
   }
 
-  /** What watch `id` of house `house` found so far: the chats, newest first, none the house's channels are in already. */
+  /** What list `id` of house `house` found so far: the chats, those an owner brought the bot to first, none the house's channels are in. */
   status(house: string, id: string): ChatWatchView {
     const watch = this.watches.get(id);
     if (!watch || watch.house !== house) throw new NotFoundError("no such list of chats (it ended, or Household restarted): enter the token again");
     watch.at = this.now();
-    const live = this.deps.live(house, watch.sameBot);
+    const live = this.deps.live(house, watch.bot);
     if (live !== undefined) {
-      // A channel runs the bot now: its reads are the channel's; this watch's stopped already (`yieldTo`), or stops here.
+      // A channel of the house runs the bot now: the list is its view (its own reads stopped before that channel read).
       watch.abort.abort();
-      watch.status = "live";
-      watch.chats = live;
-    } else if (watch.status === "live") watch.status = "ended"; // its channel went: nothing reads the bot now
+      watch.status = live.running ? "live" : "not-running";
+      watch.chats = live.chats;
+    } else if (watch.status === "live" || watch.status === "not-running") watch.status = "ended"; // its channel went
     const taken = new Set(this.deps.taken(house));
-    const chats = watch.chats.filter((chat) => !taken.has(chat.id)).slice(0, MAX_LISTED).map((chat) => ({ ...chat, title: shownChatTitle(chat.title), type: shownChatTitle(chat.type) }));
-    return { status: watch.status, chats, ...(watch.error ? { error: watch.error } : {}) };
+    const owners = new Set(this.deps.owners(house, watch.platform));
+    const chats = watch.chats
+      .filter((chat) => !taken.has(chat.id))
+      .map((chat) => ({ id: chat.id, title: shownChatTitle(chat.title), type: shownChatTitle(chat.type), at: chat.at, byOwner: chat.by !== undefined && owners.has(chat.by) }))
+      .sort((a, b) => Number(b.byOwner) - Number(a.byOwner) || b.at - a.at)
+      .slice(0, MAX_LISTED);
+    return { status: watch.status, chats, ...(watch.note ? { note: watch.note } : {}), ...(watch.error ? { error: watch.error } : {}) };
   }
 
-  /** Ends watch `id` (the form closed), once its reads have. */
+  /** Ends list `id` (the form closed), once its reads have. */
   async stop(house: string, id: string): Promise<void> {
     if (this.watches.get(id)?.house === house) await this.end(id);
-  }
-
-  /** A channel of bot `token` is about to be saved: a watch of that bot stops reading first (the channel's from now). */
-  async release(token: string): Promise<void> {
-    await Promise.all([...this.watches.values()].filter((watch) => watch.sameBot(token)).map((watch) => this.halt(watch)));
-  }
-
-  /** A reload is about to open the channels of `houses`: a watch whose bot one of its house's channels names stops reading first. */
-  async yieldTo(houses: readonly { name: string; channels: readonly { token: string }[] }[]): Promise<void> {
-    await Promise.all([...this.watches.values()]
-      .filter((watch) => houses.some((house) => house.name === watch.house && house.channels.some((channel) => watch.sameBot(channel.token))))
-      .map((watch) => this.halt(watch)));
   }
 
   async stopAll(): Promise<void> {
@@ -130,23 +158,34 @@ export class ChatWatches {
     await Promise.all([...this.watches.keys()].map((id) => this.end(id)));
   }
 
-  private read(watch: Watch): void {
+  private read(watch: Watch, watcher: WatchChats, release: () => void): void {
     const { signal } = watch.abort;
-    watch.running = watch.watcher(watch.token, { signal, timeoutMs: WATCH_MS, maxUpdates: WATCH_UPDATES, seen: (chats) => { if (!signal.aborted) watch.chats = chats; } }).then(
+    const token = watch.token!;
+    if (signal.aborted) { // stopped for another reader before it began
+      delete watch.token;
+      return release();
+    }
+    watch.running = watcher(token, { signal, timeoutMs: WATCH_MS, maxUpdates: WATCH_UPDATES, seen: (chats) => { if (!signal.aborted) watch.chats = chats; } }).then(
       () => { if (watch.status === "watching") watch.status = "ended"; },
       (error) => {
         if (watch.status !== "watching") return;
         watch.status = "failed";
         // A messenger's error never holds the token; made sure of here all the same.
-        watch.error = redactValues(error instanceof Error ? error.message : String(error), [watch.token, watch.token.slice(watch.token.indexOf(":") + 1)]);
+        watch.error = redactValues(error instanceof Error ? error.message : String(error), [token, token.slice(token.indexOf(":") + 1)]);
       },
-    );
+    ).finally(() => {
+      delete watch.token;
+      release();
+    });
   }
 
-  /** Stops a watch's reads and waits for them to end; it is still answered (live, or ended). */
-  private async halt(watch: Watch): Promise<void> {
+  /** Stops a watch's reads (`why`, said in its view) and waits for them to end; it is still answered. */
+  private async halt(watch: Watch, why?: string): Promise<void> {
     watch.abort.abort();
-    if (watch.status === "watching") watch.status = "ended";
+    if (watch.status === "watching") {
+      watch.status = "ended";
+      if (why) watch.note = why;
+    }
     await watch.running;
   }
 
@@ -162,7 +201,7 @@ export class ChatWatches {
     const now = this.now();
     await Promise.all([...this.watches].flatMap(([id, watch]) => {
       if (watch.at < now - KEPT_MS) return [this.end(id)];
-      if (watch.at < now - IDLE_MS && watch.status === "watching") return [this.halt(watch)];
+      if (watch.at < now - IDLE_MS && watch.status === "watching") return [this.halt(watch, "nobody looked at it for a while")];
       return [];
     }));
   }

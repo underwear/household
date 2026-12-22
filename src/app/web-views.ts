@@ -16,7 +16,7 @@ export type { CredentialView } from "../core/credentials";
 /** A kind of channel: its platform, label, a line on it, its own fields (a form renders them as they are). */
 export type ChannelKindView = ChannelKindSpec;
 /** A platform: its label, and what an owner's id there is (a form renders it as it is; the check is the server's). */
-export type PlatformView = Omit<PlatformSpec, "valid">;
+export type PlatformView = Omit<PlatformSpec, "valid" | "botOf">;
 /** An owner of a house, on a platform; what is wrong with it (an id that is not one of the platform's), or null. */
 export type OwnerView = Omit<Owner, "note"> & { note: string | null; problem: string | null };
 
@@ -307,4 +307,4 @@ export interface ChatWatchStartView {
   bot: string;
 }
 
-export type { ChatWatchStatus, ChatWatchView } from "./chat-watches";
+export type { ChatWatchStatus, ChatWatchView, ShownChat } from "./chat-watches";
