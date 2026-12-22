@@ -596,6 +596,15 @@ change them in the repository. Calling details of a tool belong in its MCP descr
 - **State**: `HOUSEHOLD_STATE_DIR` (default `~/.local/state/household`): the socket, `household.db` (SQLite in WAL mode;
   the history process only reads it), `events.jsonl` (rotating), gateway ports and secrets, TLS, bot homes, workspace skills,
   `metrics.db`.
+- **Spawned agents' records**: every sideworker and scout run has one row in the table `agents` (core's first own
+  migration moved them out of the key-value records `sideworkers.v1` and `scouts.runs.v1`). Core reads its envelope
+  (`core/agent-records.ts`: the agent's own id, never an incarnation; workspace, name, role, its bot, the incarnations
+  recorded at its spawn; its state, resources and launch, projected from the role's data on every write); the role
+  keeps its own data in `data`, which core never reads. Sideworkers and Scouts keep their records in memory and write
+  each change first, a batch in one transaction (a worker's admission: its record, its name history and its
+  incarnation together). What a workspace's budget counts besides its configured bots is one function,
+  `workspaceAllocations` (the records, then the bots' VMs as they run), given to every reader: `ConfigStore` (at
+  construction: a save's budget and name checks), both services' admissions, `workspace_resources` and the admin.
 - **Migrations**: three stores, each versioned. The database's shared schema history (`SCHEMA_HISTORY` in
   `infra/sqlite-schema.ts`, `PRAGMA user_version`) is frozen: a test pins each step's hash. Its last step made
   `owner_versions`; from there each owner of tables has its own ordered list and version (`infra/migration-registry.ts`):
