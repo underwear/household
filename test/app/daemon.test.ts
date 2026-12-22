@@ -135,6 +135,24 @@ test("status over the socket; config edits apply on reload; stop cleans up", asy
   expect(await status(paths.socket)).toBeUndefined();
 });
 
+test("status reports the data the database's migration left as it was, and none when there is none", async () => {
+  const { paths, config, deps } = setup();
+  await config.createHouse("work");
+  const problem = "the data of notes is version 3, newer than this Household knows (1): it is left as it is; update Household, or restore a backup from before";
+  const daemon = await startDaemon({ ...deps, dataProblems: [problem] });
+  try {
+    expect((await status(paths.socket))!.dataProblems).toEqual([problem]);
+  } finally {
+    await daemon.stop();
+  }
+  const clean = await startDaemon(deps);
+  try {
+    expect((await status(paths.socket))!.dataProblems).toBeUndefined();
+  } finally {
+    await clean.stop();
+  }
+});
+
 test("a reload deletes only what it is asked to: a bot gone from the config by hand and a stray of this Household are stopped and kept, another's untouched", async () => {
   const { paths, config, runtime, lines, deps, network } = setup();
   runtime.output = () => READY;

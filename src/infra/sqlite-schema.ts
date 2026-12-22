@@ -3,6 +3,7 @@ import type { External, SenderRef } from "../core/channel";
 import { parsePlaceKey } from "../core/channels";
 import { makeId, parseId, type IdKind } from "../core/ids";
 import type { ChannelFacts, ChatSender } from "../core/message";
+import { CORE_OWNER, type MigrationRegistry, type OwnerMigration, type OwnerMigrations, type OwnerProblem } from "./migration-registry";
 
 /** The house's number for `value` among its channels, places or people, minted if it has none yet. */
 export function mint(db: Database, house: string, kind: Exclude<IdKind, "message"> | "place", value: string): number {
@@ -477,12 +478,33 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   UPDATE incarnations SET history_floor = (SELECT COALESCE(MAX(id), 0) FROM chat_messages)
     WHERE EXISTS (SELECT 1 FROM incarnations other WHERE other.house = incarnations.house AND other.name = incarnations.name
       AND other.id <> incarnations.id AND other.retired IS NOT NULL);`,
+  // The end of the shared history (B14): from here on each owner's schema has its own list and version
+  // (infra/migration-registry.ts), Household's own starting at 0 under `core`. Nothing is appended after this one.
+  `CREATE TABLE IF NOT EXISTS owner_versions (owner TEXT PRIMARY KEY, version INTEGER NOT NULL);
+  INSERT OR IGNORE INTO owner_versions (owner, version) VALUES ('core', 0);`,
 ];
+
+/**
+ * The shared history, frozen (contract §4.3): what `PRAGMA user_version` counts. A test pins each step's hash; a new
+ * schema change goes into `CORE_MIGRATIONS`, never here.
+ */
+export const SCHEMA_HISTORY: readonly (string | ((db: Database) => void))[] = MIGRATIONS;
 
 /** The schema version this code migrates databases to; a database with a newer one is not opened. */
 export const SCHEMA_VERSION = MIGRATIONS.length;
 
-export function migrate(db: Database): void {
+/** Household's own schema changes after the frozen history, in order (owner `core`). Append only. */
+export const CORE_MIGRATIONS: readonly OwnerMigration[] = [];
+
+/** Household's own owner: required (no database opens without it). */
+export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migrations: CORE_MIGRATIONS, required: true });
+
+/**
+ * Brings the database up to date: the frozen history first, then each owner of `registry` (`MigrationRegistry.migrate`).
+ * Resolves to the owners' data it left behind (newer than the code knows, or a failed upgrade); a database whose
+ * history or core is newer, or whose core fails to upgrade, is not opened.
+ */
+export function migrate(db: Database, registry: MigrationRegistry): OwnerProblem[] {
   const { user_version: version } = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
   if (version > SCHEMA_VERSION) throw new Error(`${db.filename} has schema ${version}, newer than this Household knows`);
   MIGRATIONS.slice(version).forEach((sql, i) =>
@@ -492,4 +514,5 @@ export function migrate(db: Database): void {
       db.run(`PRAGMA user_version = ${version + i + 1}`);
     })(),
   );
+  return registry.migrate(db);
 }

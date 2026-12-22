@@ -51,3 +51,8 @@ export function queuedLine(target: string, result: { activity: string; queued?: 
   if (result.waiting) return `queued for ${target}: the ${who} can't run right now (\`house status\` says why); it gets this once it can`;
   return `queued for ${target} (${who === "bot" ? "bot is" : "it is"} ${result.activity}, ${result.queued ?? 0} waiting)`;
 }
+
+/** What `house status` says of the data the database's migration left as it was (`StatusReport.dataProblems`). */
+export function dataLines(report: { dataProblems?: string[] }): string[] {
+  return (report.dataProblems ?? []).map((problem) => `data: ${problem} (house doctor)`);
+}

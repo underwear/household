@@ -247,6 +247,12 @@ test("a daemon whose microsandbox storage moved while it runs is a doctor failur
   expect(vmFindings({})).toEqual([]);
 });
 
+test("data the database's migration left as it was (a plugin's, newer than this Household knows) is a doctor failure, in its words", async () => {
+  const { vmFindings } = await import("../../src/app/doctor");
+  const problem = "the data of notes is version 3, newer than this Household knows (1): it is left as it is; update Household, or restore a backup from before";
+  expect(vmFindings({ dataProblems: [problem] })).toEqual([{ ok: false, text: `data: ${problem}` }]);
+});
+
 test("doctor runs msb only as the runtime does, through its checks; a refusal is the finding, nothing else runs", async () => {
   const { paths, config } = await setup(healthy);
   await house(config);

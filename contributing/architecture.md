@@ -566,11 +566,17 @@ change them in the repository. Calling details of a tool belong in its MCP descr
 - **State**: `HOUSEHOLD_STATE_DIR` (default `~/.local/state/household`): the socket, `household.db` (SQLite in WAL mode;
   the history process only reads it), `events.jsonl` (rotating), gateway ports and secrets, TLS, bot homes, workspace skills,
   `metrics.db`.
-- **Migrations**: three stores, each versioned. Database schema changes are an append-only list in
-  `infra/sqlite-schema.ts` (`PRAGMA user_version`). Config migrations (`infra/config-migrations.ts`) and state
-  migrations (`app/migrations.ts`) share one append-only id sequence. Before migrating, the daemon copies the config
-  and database aside; a migration is never undone. To go back, stop the daemon and run
-  `house migrate restore <backup>` (`house migrate backups` lists them). A store newer than the code is refused.
+- **Migrations**: three stores, each versioned. The database's shared schema history (`SCHEMA_HISTORY` in
+  `infra/sqlite-schema.ts`, `PRAGMA user_version`) is frozen: a test pins each step's hash. Its last step made
+  `owner_versions`; from there each owner of tables has its own ordered list and version (`infra/migration-registry.ts`):
+  Household's core in `CORE_MIGRATIONS` (append new schema changes there), each plugin later. An owner's pending steps
+  run in one transaction of their own. An owner whose data is newer than the code, or whose upgrade fails, is left as
+  it is, and the database still opens (`SqliteStore.dataProblems`, shown by `house status` and `house doctor`); only
+  the core is required (newer or failing, the database does not open). Config migrations
+  (`infra/config-migrations.ts`) and state migrations (`app/migrations.ts`) share one append-only id sequence. Before
+  migrating, the daemon copies the config and database aside; a migration is never undone. To go back, stop the
+  daemon and run `house migrate restore <backup>` (`house migrate backups` lists them). A store newer than the code
+  is refused.
 - **Version**: one, `version` in `package.json`. A release is a `vX.Y.Z` tag matching it
   (`.github/workflows/release.yml`).
 

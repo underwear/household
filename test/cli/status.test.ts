@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { keptLines, placementLines, queuedLine, storageLines, subjectLine } from "../../src/cli/status";
+import { dataLines, keptLines, placementLines, queuedLine, storageLines, subjectLine } from "../../src/cli/status";
 
 test("`house status` names each network subject, an agent by its role", () => {
   expect(subjectLine({ kind: "house", name: "work" })).toBe("workspace work");
@@ -51,4 +51,10 @@ test("a message handed to a bot or a scout: queued behind what waits, or kept un
     const line = queuedLine(target, { activity: "idle", waiting: true }, who);
     expect(line).toBe(`queued for ${target}: the ${who} can't run right now (\`house status\` says why); it gets this once it can`);
   }
+});
+
+test("`house status` says what data the database's migration left as it was, and points at doctor", () => {
+  const problem = "the data of notes is version 3, newer than this Household knows (1): it is left as it is; update Household, or restore a backup from before";
+  expect(dataLines({ dataProblems: [problem] })).toEqual([`data: ${problem} (house doctor)`]);
+  expect(dataLines({})).toEqual([]);
 });
