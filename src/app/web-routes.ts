@@ -630,6 +630,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const state = await applied();
     return [{ house: await viewOf(after, house), ...state }, 201];
   };
+  /** A setup's wait for a bot's first message, by its id. */
+  const listenPath = /^\/api\/onboarding\/telegram\/([^/]+)$/;
   const routes: Route[] = [
     ["POST", /^\/api\/onboarding\/codex\/login$/, async ({ request }) => {
       const { name } = await bodyOf(request, nameBody);
@@ -697,7 +699,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const id = onboarding().listen(value, house, kind, bot, !running);
       return json({ id, bot, link: `https://t.me/${bot.replace(/^@/, "")}` } satisfies BotListenView, 201);
     }],
-    ["GET", /^\/api\/onboarding\/telegram\/([^/]+)$/, async ({ params: [id] }) => json(onboarding().status(id!))],
+    ["GET", listenPath, async ({ params: [id] }) => json(onboarding().status(id!))],
+    // The wait is no longer looked at (`house onboard` left, or went on without it): it stops reading the bot.
+    ["DELETE", listenPath, async ({ params: [id] }) => {
+      onboarding().finish(id!);
+      return json({});
+    }],
     ["POST", /^\/api\/onboarding\/telegram\/([^/]+)\/again$/, async ({ params: [id] }) => {
       onboarding().relisten(id!);
       return json(onboarding().status(id!));

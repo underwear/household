@@ -347,6 +347,7 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("GET", `/api/onboarding/telegram/${listen.id}`, undefined, 200);
   await scan("POST", `/api/onboarding/telegram/${listen.id}/again`, undefined, 200);
   await scan("POST", `/api/onboarding/telegram/${listen.id}/check`, undefined, 200);
+  await scan("DELETE", `/api/onboarding/telegram/${listen.id}`, undefined, 200); // house onboard stopped looking
   await scan("POST", "/api/onboarding/setup", { key: "claude", workspace: { name: "lab", cpus: 2, memoryMiB: 2048 }, channel: null }, 201);
   await scan("POST", "/api/houses", { name: "spare" }, 201);
   await scan("GET", "/api/houses", undefined, 200);
