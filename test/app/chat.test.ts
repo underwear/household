@@ -1781,6 +1781,25 @@ test("sideworker delegated turns show native progress and stop controls in their
   await chat.stop();
 });
 
+test("a scout's turn on internal messages shows live in its thread, as a sideworker's; its failed internal message is not told", async () => {
+  const { chat, opened } = setup();
+  const house = work();
+  house.pets[1] = { ...house.pets[1]!, scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } }, originPlace: SIBLING };
+  await chat.setHouses([house]);
+  const channel = opened[0]!;
+  const internal = message({ origin: "internal", place: undefined, ref: undefined });
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "chair", turn: "errand", messages: [internal] });
+  chat.onDelivery({ kind: "progress", house: "work", pet: "chair", event: { kind: "tool-started", tool: "Bash", summary: "tests", action: { kind: "run", says: "Running tests" }, turn: "errand", call: "errand-call" } });
+  await waitFor(() => channel.statuses.length === 1);
+  expect(channel.statuses[0]).toBe("post status-1 🤖 Chair: working Running tests… [Stop]");
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "chair", turn: "errand" });
+  await waitFor(() => channel.statuses.at(-1) === "drop status-1");
+  chat.onDelivery({ kind: "failed", house: "work", pet: "chair", messages: [internal], why: "interrupted" });
+  await Bun.sleep(40);
+  expect(channel.calls).toEqual([]);
+  await chat.stop();
+});
+
 test("sideworker permissions use the same owner-approved VM-scoped Household card", async () => {
   const { chat, opened } = setup();
   const house = work();

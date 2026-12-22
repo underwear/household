@@ -45,6 +45,22 @@ export interface AgentProfile {
    * hint: the command reads the config, where no sideworker is, and needs a harness that can attach.
    */
   attachHint: boolean;
+  /**
+   * Where Household's posts for it that belong to no conversation go: the home of its own (`Pet.home`, else its first
+   * private chat, else the web chat), or its place in the channel it was started from (a helper's origin). None for a
+   * utility, which is in no chat.
+   */
+  home: "own" | "origin" | "none";
+  /**
+   * A turn on Household's internal messages (another agent's `house_send`, a parent's errand, Household's own notices)
+   * shows live where its posts go: a helper's work is done in its thread. A bot's reminders and notices stay silent.
+   */
+  internalWorkShown: boolean;
+  /**
+   * An internal message it could not answer (Household restarted, a dialog in its terminal) is told, as a person's
+   * would be: a sideworker's are the work its parent delegated over `house_send`, and that parent waits for an answer.
+   */
+  internalFailureTold: boolean;
 }
 
 /**
@@ -73,12 +89,12 @@ export const BOT_ONLY_TOOLS: readonly string[] = [
 
 /** Each role's profile, without the parent of a helper (`profileOf` adds it). */
 export const PROFILES: { readonly [R in AgentRole]: Readonly<AgentProfile> & { role: R } } = {
-  bot: { role: "bot", tools: { kind: "except", names: SCOUT_ONLY_TOOLS }, network: "workspace", connectors: "own", memory: "own", volumes: "own", crons: true, lifecycle: true, listedInChannel: true, attachHint: true },
-  sideworker: { role: "sideworker", tools: { kind: "except", names: [...BOT_ONLY_TOOLS, ...SCOUT_ONLY_TOOLS] }, network: "workspace", connectors: "parent", memory: "parent", volumes: "parent", crons: false, lifecycle: false, listedInChannel: false, attachHint: true },
-  scout: { role: "scout", tools: { kind: "allowlist", names: SCOUT_TOOLS }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false },
+  bot: { role: "bot", tools: { kind: "except", names: SCOUT_ONLY_TOOLS }, network: "workspace", connectors: "own", memory: "own", volumes: "own", crons: true, lifecycle: true, listedInChannel: true, attachHint: true, home: "own", internalWorkShown: false, internalFailureTold: false },
+  sideworker: { role: "sideworker", tools: { kind: "except", names: [...BOT_ONLY_TOOLS, ...SCOUT_ONLY_TOOLS] }, network: "workspace", connectors: "parent", memory: "parent", volumes: "parent", crons: false, lifecycle: false, listedInChannel: false, attachHint: true, home: "origin", internalWorkShown: true, internalFailureTold: true },
+  scout: { role: "scout", tools: { kind: "allowlist", names: SCOUT_TOOLS }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false, home: "origin", internalWorkShown: true, internalFailureTold: false },
   // None of Household's tools. A sign-in VM (`household-auth`, `u-…`) never starts an agent session: it runs only Claude
   // Code's `auth login` and `auth status` commands, which load no MCP server.
-  utility: { role: "utility", tools: { kind: "none" }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false },
+  utility: { role: "utility", tools: { kind: "none" }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false, home: "none", internalWorkShown: false, internalFailureTold: false },
 };
 
 /** A pet's role, from its helper fields: a scout's and a sideworker's are set only on the helpers' runtime pets. */

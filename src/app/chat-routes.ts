@@ -177,19 +177,20 @@ export function chatRoutes(deps: ChatRoutesDeps) {
     return json(typeof answer === "string" ? { answer } : {});
   });
 
-  /** The workspace's agents in the web chat now, and its scout runs that ended (readable). */
-  /** The ended scout run `name` is, when the name is still that run's (placed as it, or not placed at all). */
+  /** The ended scout run `name` is, when the name is still that run's (placed as a scout, or not placed at all). */
   function endedUnder(house: string, name: string, placed: { scout?: unknown } | undefined): EndedRun | undefined {
     const run = deps.endedRuns(house).find((each) => each.name === name);
-    return run && (!placed || placed.scout) ? run : undefined;
+    return run && (!placed || roleOf(placed) === "scout") ? run : undefined;
   }
+
+  /** The workspace's agents in the web chat now, and its scout runs that ended (readable). */
 
   function agentsView(house: string, text: (value: string) => string): ChatAgentsView {
     const placed = deps.chat.chatAgents(house);
     const endedRuns = deps.endedRuns(house).filter((run) => endedUnder(house, run.name, placed.find((pet) => pet.name === run.name)));
     const agents = placed.filter((pet) => !endedRuns.some((run) => run.name === pet.name)).map((pet) => {
-      const role = roleOf(pet), parent = profileOf(pet).parent;
-      return { name: pet.name, title: text(petTitle(pet)), emoji: text(pet.emoji ?? DEFAULT_PET_EMOJI), role, ...(role !== "bot" && parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
+      const role = roleOf(pet), { parent } = profileOf(pet);
+      return { name: pet.name, title: text(petTitle(pet)), emoji: text(pet.emoji ?? DEFAULT_PET_EMOJI), role, ...(parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
     });
     const ended = endedRuns.map((run) => ({ name: run.name, title: text(run.title), emoji: text(run.emoji), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
     return { agents: [...agents, ...ended] };
