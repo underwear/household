@@ -114,13 +114,18 @@ export function ownerProblems(platforms: Platforms, houses: House[]): string[] {
 }
 
 /**
- * The workspace's owners that are wrong, in the owner's words, one line each: what pauses it
- * (the daemon) and what doctor says of it.
+ * The workspace's owners that are wrong, one line each: what pauses it (the daemon) and what doctor says of it. Each
+ * is named by its place in the list and said in this build's words, never with what the config holds (an id typed
+ * wrong may be anything, a secret pasted in the wrong field too): these lines reach logs and warnings as they are.
  */
 export const workspaceOwnerProblems = (platforms: Platforms, house: House): string[] =>
-  house.people.owners.flatMap((owner) => {
-    const problem = ownerProblem(platforms, owner);
-    return problem === undefined ? [] : [`an owner on ${owner.platform}: ${problem}`];
+  house.people.owners.flatMap((owner, index) => {
+    if (ownerProblem(platforms, owner) === undefined) return [];
+    const spec = platforms.get(owner.platform);
+    const which = `owner ${index + 1}`;
+    if (!spec) return [`${which} is on a platform this Household doesn't know`];
+    if (spec.implicitOwner !== undefined) return [`${which} is on ${spec.label}, whose owner is built in (whoever signs in to Household): no config lists one`];
+    return [`${which} (on ${spec.label}) is not a valid ${spec.ownerId.label}${spec.ownerId.hint ? ` (${spec.ownerId.hint})` : ""}`];
   });
 
 /** A pet given more than `host` has, one line per resource: its VM could not start there. */
