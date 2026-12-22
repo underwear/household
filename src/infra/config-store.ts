@@ -3,7 +3,7 @@ import { houseInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
 import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
 import { houseFeatureSettingsSchema, type HouseFeatures, type PreviewSettings } from "../core/house-features";
-import { DEFAULT_WORKSPACE_RESOURCES, workspaceBudget, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
+import { DEFAULT_WORKSPACE_RESOURCES, budgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
 import { createHash, randomBytes } from "node:crypto";
@@ -860,14 +860,11 @@ export class ConfigStore {
   /** Why `after` takes a workspace further over its CPU/RAM budget than `before` was, with the helpers running now. */
   private overBudget(before: Household, after: Household): string | undefined {
     for (const house of after.houses) {
-      const allocations = this.resourceAllocations?.(house.name);
-      const previous = before.houses.find(h => h.name === house.name);
-      const was = previous && workspaceBudget(previous, allocations), budget = workspaceBudget(house, allocations);
-      for (const key of ["cpus", "memoryMiB"] as const) {
-        const excess = budget.reserved[key] + budget.helpers[key] - budget.total[key];
-        const oldExcess = was ? was.reserved[key] + was.helpers[key] - was.total[key] : 0;
-        if (excess > Math.max(0, oldExcess)) return `Workspace '${house.name}' has allocated ${budget.reserved[key] + budget.helpers[key]} ${key}; close sideworkers or scouts, or increase the budget, before changing reservations.`;
-      }
+      const allocations = this.resourceAllocations?.(house.name) ?? [];
+      // The daemon's rule (`budgetExcess`), weighed against the config as it was: an excess there already is let pass
+      // unless it grows or a bot that was off is turned on; a new workspace is weighed from nothing.
+      const [excess] = budgetExcess(house, allocations, before.houses.find(h => h.name === house.name) ?? { ...house, pets: [] });
+      if (excess) return `Workspace '${house.name}' has allocated ${excess.taken} ${excess.resource}; close sideworkers or scouts, or increase the budget, before changing reservations.`;
     }
     return undefined;
   }

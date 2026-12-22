@@ -88,3 +88,37 @@ export function assertWorkspaceCapacity(house: Parameters<typeof workspaceBudget
   if (requested.cpus > budget.available.cpus || requested.memoryMiB > budget.available.memoryMiB)
     throw new HouseholdError(`Workspace resource budget exceeded: requested ${requested.cpus} vCPU / ${gib(requested.memoryMiB)}; available ${budget.available.cpus} vCPU / ${gib(budget.available.memoryMiB)}. Choose a smaller VM or close a sideworker or scout; use workspace_resources for allocations.`);
 }
+
+/** A workspace as its budget is weighed: its own budget, if set, and its bots (a disabled one too: it keeps its reservation). */
+export interface BudgetedHouse {
+  resources?: PetResources;
+  pets: { name: string; enabled?: boolean; cpus?: number | null; memoryMiB?: number | null; sideworker?: unknown; scout?: unknown }[];
+}
+
+/** A resource a workspace's bots and helpers take past its budget: how much they take, and its budget of it. */
+export interface BudgetExcess { resource: "cpus" | "memoryMiB"; taken: number; total: number }
+
+/**
+ * What a workspace's bots and running helpers take past its budget, a line per resource; none when they fit. `last`: the
+ * workspace as it last applied, if it has since Household started. An excess it had then already is no problem unless
+ * it grew, or unless a bot it had off is on now; with no `last`, only what its disabled bots reserve may be past it
+ * (they have no VM).
+ */
+export function budgetExcess(house: BudgetedHouse, helpers: ResourceAllocation[], last?: BudgetedHouse): BudgetExcess[] {
+  const budget = workspaceBudget(house, helpers);
+  const before = workspaceBudget(last ?? { ...house, pets: house.pets.filter((pet) => pet.enabled === false) }, helpers);
+  const turnedOn = house.pets.some((pet) => pet.enabled !== false && last?.pets.some((old) => old.name === pet.name && old.enabled === false));
+  return (["cpus", "memoryMiB"] as const).flatMap((resource) => {
+    const taken = budget.reserved[resource] + budget.helpers[resource];
+    const excess = taken - budget.total[resource];
+    const oldExcess = before.reserved[resource] + before.helpers[resource] - before.total[resource];
+    return excess > Math.max(0, oldExcess) || (excess > 0 && turnedOn) ? [{ resource, taken, total: budget.total[resource] }] : [];
+  });
+}
+
+/** `budgetExcess` in the owner's words, one line per resource: what keeps a workspace at its last working config. */
+export const budgetProblems = (house: BudgetedHouse, helpers: ResourceAllocation[], last?: BudgetedHouse): string[] =>
+  budgetExcess(house, helpers, last).map(({ resource, taken, total }) => {
+    const amount = resource === "cpus" ? `${taken} vCPU, more than its budget of ${total} vCPU` : `${gib(taken)} of RAM, more than its budget of ${gib(total)}`;
+    return `its bots, sideworkers and scouts take ${amount}: lower a bot's size, turn a bot off, close a sideworker or scout, or raise the workspace's budget`;
+  });
