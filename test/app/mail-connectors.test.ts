@@ -56,7 +56,7 @@ function setup(store = new SqliteStore(":memory:"), now?: () => number, approval
   const writes = new ConnectorWrites(store, writeApproval);
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new MailConnectors(store, files, approval, driver, now, writes, (c) => lives.get(c.pet));
+  const service = new MailConnectors(store, { files, approval, driver, now, writes, incarnation: (c) => lives.get(c.pet) });
   service.setHouses([house, { ...house, name: "other" }]);
   const connect = async (policy = "approval", changes: object = {}) => (await service.save("home", { ...config(policy), ...changes })).id;
   const pending = async () => { await waitFor(() => service.list("home").sends.some(s => s.state === "pending")); return service.list("home").sends.find(s => s.state === "pending")!; };
@@ -342,7 +342,7 @@ test("send IDs survive bounded history and expiry; pending approvals stay ahead 
   expect(s.service.list("home").sends[0]!.id).toBe(p.id);
   s.service.decide("home", p.id, "denied"); await call;
   s.store.set("house.connectors.mail.sends.v1", "[]"); // History expiry/cleanup does not remove tombstones.
-  const restarted = new MailConnectors(s.store, s.files, undefined, s.driver); restarted.setHouses([s.house]);
+  const restarted = new MailConnectors(s.store, { files: s.files, driver: s.driver }); restarted.setHouses([s.house]);
   await expect(restarted.sendMessage(caller, id, message("many-104"))).rejects.toThrow("already used");
   expect(s.calls.filter(c => c.op === "send")).toHaveLength(105);
 });
@@ -352,7 +352,7 @@ test("a send is its bot's incarnation's: a bot made again under the name sees no
   let incarnation = "first";
   const files = { read: async () => Buffer.from("bytes"), save: async () => ".household/inbox/x" };
   const driver: MailDriver = async (_c, op) => op === "compose" ? { raw: "fixed" } : op === "send" ? { delivery: "sent" } : { ok: true };
-  const service = new MailConnectors(store, files, undefined, driver, undefined, new ConnectorWrites(store), (c) => (c.pet === "alice" ? incarnation : "bob-1"));
+  const service = new MailConnectors(store, { files, driver, writes: new ConnectorWrites(store), incarnation: (c) => (c.pet === "alice" ? incarnation : "bob-1") });
   const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
   service.setHouses([house]);
   const id = (await service.save("home", config("auto"))).id;
@@ -375,7 +375,7 @@ test("an attachment download held past its bot's deletion and a new bot made und
   let current = "first";
   const access = new HomeAccess(new HomeLocks(), () => current, async (_house, _pet, admitted) => { if (admitted !== current) throw new Error("bot not found: it was deleted since this was asked"); });
   const s = setup();
-  const service = new MailConnectors(s.store, { read: async () => Buffer.from(""), save: access.inboxSaver(new PetInboxFiles(homes)) }, undefined, s.driver, undefined, s.writes);
+  const service = new MailConnectors(s.store, { files: { read: async () => Buffer.from(""), save: access.inboxSaver(new PetInboxFiles(homes)) }, driver: s.driver, writes: s.writes });
   service.setHouses([s.house]);
   const id = (await service.save("home", config())).id;
   const ref = (await service.request(caller, id, "messages.search", {})).data.items[0].ref;

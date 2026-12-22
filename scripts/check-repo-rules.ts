@@ -34,7 +34,7 @@
 //   "claude-code-tmux"), regular expressions, and value imports of vendor packages (VENDOR_PACKAGES). Prose (a string
 //   or a template with whitespace anywhere in its text, JSX text), comments and module specifiers don't count; the
 //   code inside a template's substitutions does. Homes, where a vendor may be named:
-//   the adapter folders, the four registries, and a folder or a file named after the vendor or `<vendor>-connector…`.
+//   the adapter folders, the five registries, and a folder or a file named after the vendor or `<vendor>-connector…`.
 // - home-paths counts, outside src/app/homes.ts and src/core/names.ts (where they are defined), every reference to
 //   `petVolume` or `homesDirectory` (and the homes module's names outside its allowlist and marked daemon lines),
 //   every template or concatenation ending in `.home` or into `homes/`, every `join(…)` or `resolve(…)` with a literal
@@ -58,7 +58,7 @@ export const RULES = {
   "core-imports": "src/core is pure: it imports only src/core and the pure packages zod, tldts and node:url. Put the IO in src/infra behind an interface and pass it in (AGENTS.md, Layers).",
   "infra-no-app": "src/infra never imports src/app, src/cli or an adapter. Move the shared piece down into core or infra, or take it as a parameter (AGENTS.md, Layers).",
   "adapter-imports": "An adapter imports only src/core and its own folder (npm packages are fine), never another adapter, app or infra. Put what it needs into the AgentAdapter or Channel contract in core (AGENTS.md, Layers).",
-  "adapter-registry-only": "Only the registries (app/agents.ts, app/kinds.ts, app/channels.ts, app/channel-fields.ts) import adapters. Go through a registry, or add what you need to the AgentAdapter or Channel contract (AGENTS.md, Layers).",
+  "adapter-registry-only": "Only the registries (app/agents.ts, app/kinds.ts, app/channels.ts, app/channel-fields.ts, app/connectors.ts) import adapters. Go through a registry, or add what you need to the AgentAdapter or Channel contract (AGENTS.md, Layers).",
   "web-no-server-values": "web/ reaches the daemon over /api only. From src/ it imports types (`import type`) and IO-free helpers from src/core; add an /api route for the rest (AGENTS.md, Layers).",
   "vendor-names": "Vendor names (telegram, slack, whatsapp, claude, codex, anthropic, openai) and vendor packages belong in the adapters, the registries and modules named after that vendor. Ask the adapter or registry for what differs instead of naming the vendor (AGENTS.md, Layers; Harnesses and messengers).",
   "module-mutable-state": "No mutable module state: no top-level let/var and no module-level Map/Set that code changes. Keep the state in an object and pass it through constructors and parameters (AGENTS.md, Layers).",
@@ -214,7 +214,7 @@ function target(file: string, spec: string): Target {
 // ---------------------------------------------------------------------------------------------------------------
 // Where a file sits
 
-const REGISTRIES = new Set(["src/app/agents.ts", "src/app/kinds.ts", "src/app/channels.ts", "src/app/channel-fields.ts"]);
+const REGISTRIES = new Set(["src/app/agents.ts", "src/app/kinds.ts", "src/app/channels.ts", "src/app/channel-fields.ts", "src/app/connectors.ts"]);
 const CORE_PACKAGES = new Set(["zod", "tldts", "node:url"]);
 const ABOVE_INFRA = ["src/app", "src/cli", "src/agent-adapters", "src/channel-adapters"];
 const VENDORS = /telegram|slack|whatsapp|claude|codex|anthropic|openai/gi;

@@ -89,11 +89,11 @@ function setup(files?: SlackConnectorFiles, approval?: ConnectorWriteApproval) {
   const writes = new ConnectorWrites(store, approval);
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new SlackConnectors(store, async (url, init) => {
+  const service = new SlackConnectors(store, { fetcher: async (url, init) => {
     calls.push({ url: String(url), init });
     if (new URL(url).pathname.endsWith("auth.test")) return Response.json(auth, { headers: { "x-oauth-scopes": scopes.join(",") } });
     return api(url, init);
-  }, undefined, undefined, files, writes, (c) => lives.get(c.pet));
+  }, files, writes, incarnation: (c) => lives.get(c.pet) });
   service.setHouses([house, { ...house, name: "other" }]);
   const connect = async (home = "home") => (await service.connect(home, { token: "xoxp-private-token", pets: ["alice"] })).id;
   return { lives, writes, house, store, calls, service, connect, api: (f: SlackFetch) => { api = f; }, scopes: (s: string[]) => { scopes = s; }, auth: (value: Record<string, unknown>) => { auth = value; } };

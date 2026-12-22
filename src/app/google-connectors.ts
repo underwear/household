@@ -55,6 +55,19 @@ export function inboxName(original: string, extension?: string) {
 const nonce = () => randomBytes(32).toString("base64url");
 const scopesFor = (services: GoogleService[], write: boolean) => ["openid", "email", ...services.flatMap(s => [...GOOGLE_SCOPES[s], ...(write ? GOOGLE_WRITE_SCOPES[s] : [])])];
 
+/** What a `GoogleConnectors` works with besides its store; each has a default (none: no writes, files or gate). */
+export interface GoogleConnectorsOptions {
+  /** The OAuth client: Household's, or the one the environment names. */
+  client?: { id: string; secret: string };
+  fetcher?: GoogleFetch;
+  now?: () => number;
+  writes?: ConnectorWrites;
+  files?: GoogleFiles;
+  /** The caller's live incarnation: what a sign-in under way binds, and a write is stamped with. */
+  incarnation?: (caller: PetIdentity) => string | undefined;
+  gate?: CallerGate;
+}
+
 /** Owner-only OAuth enrollment; pets act only through the closed operation registry, and change only what a
  * connection the owner let write was granted. Tokens stay in
  * the host's private SQLite database (and its private backups), never in config views or pet environments. */
@@ -66,7 +79,22 @@ export class GoogleConnectors {
   private budgets = new Map<string, TokenBucket>();
   /** The drafts (`Google account/draft`) with a card to send them waiting: one at a time each. */
   private draftsAwaiting = new Set<string>();
-  constructor(private store: KeyValueStore, private client = googleClient(), private fetcher: GoogleFetch = fetch, private now = Date.now, private writes?: ConnectorWrites, private files?: GoogleFiles, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {}
+  private readonly client: { id: string; secret: string };
+  private readonly fetcher: GoogleFetch;
+  private readonly now: () => number;
+  private readonly writes?: ConnectorWrites;
+  private readonly files?: GoogleFiles;
+  private readonly incarnation: (caller: PetIdentity) => string | undefined;
+  private readonly gate?: CallerGate;
+  constructor(private store: KeyValueStore, options: GoogleConnectorsOptions = {}) {
+    this.client = options.client ?? googleClient();
+    this.fetcher = options.fetcher ?? fetch;
+    this.now = options.now ?? Date.now;
+    this.writes = options.writes;
+    this.files = options.files;
+    this.incarnation = options.incarnation ?? (() => undefined);
+    this.gate = options.gate;
+  }
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
   private view(c: Connection): GoogleConnectionView {

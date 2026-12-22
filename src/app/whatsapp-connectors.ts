@@ -42,6 +42,19 @@ interface Pairing {
   skipped?: { bot: string; why: string }[];
 }
 
+/** What a `WhatsAppConnectors` works with besides its store: the accounts' keys and history, the rest with defaults. */
+export interface WhatsAppConnectorsOptions {
+  data: WhatsAppStore;
+  files?: WhatsAppConnectorFiles;
+  writes?: ConnectorWrites;
+  factory?: WhatsAppClientFactory;
+  now?: () => number;
+  log?: (text: string) => void;
+  /** The caller's live incarnation: what a pairing under way binds, and a write is stamped with. */
+  incarnation?: (caller: PetIdentity) => string | undefined;
+  gate?: CallerGate;
+}
+
 /**
  * The owner's WhatsApp accounts, each a linked device Household keeps connected on this host. Keys and history stay
  * in Household's database; bots reach them only through the fixed operations, as their grant and access allow.
@@ -54,7 +67,24 @@ export class WhatsAppConnectors {
   private budgets = new Map<string, TokenBucket>();
   private started = false;
   private stopped = false;
-  constructor(private store: KeyValueStore, private data: WhatsAppStore, private files?: WhatsAppConnectorFiles, private writes?: ConnectorWrites, private factory: WhatsAppClientFactory = baileysClients(), private now = Date.now, private log?: (text: string) => void, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {}
+  private readonly data: WhatsAppStore;
+  private readonly files?: WhatsAppConnectorFiles;
+  private readonly writes?: ConnectorWrites;
+  private readonly factory: WhatsAppClientFactory;
+  private readonly now: () => number;
+  private readonly log?: (text: string) => void;
+  private readonly incarnation: (caller: PetIdentity) => string | undefined;
+  private readonly gate?: CallerGate;
+  constructor(private store: KeyValueStore, options: WhatsAppConnectorsOptions) {
+    this.data = options.data;
+    this.files = options.files;
+    this.writes = options.writes;
+    this.factory = options.factory ?? baileysClients();
+    this.now = options.now ?? Date.now;
+    this.log = options.log;
+    this.incarnation = options.incarnation ?? (() => undefined);
+    this.gate = options.gate;
+  }
 
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }

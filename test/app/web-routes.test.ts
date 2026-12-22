@@ -104,7 +104,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
-  const connectors = new GoogleConnectors(new SqliteStore(":memory:"), { id: "test", secret: "test" });
+  const connectors = new GoogleConnectors(new SqliteStore(":memory:"), { client: { id: "test", secret: "test" } });
   const problems = new Map<string, string>();
   /** The VMs kept since their bots left the config by hand, as the daemon would list them; the intents recorded. */
   const kept: KeptVm[] = [];

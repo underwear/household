@@ -1,24 +1,10 @@
 import { ConnectorWrites } from "./connector-writes";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { MicrosoftConnectors } from "./microsoft-connectors";
-import { MailConnectors } from "./mail-connectors";
-import { mailConnectorTools } from "./mail-connector-tools";
-import { mailConnectorRoutes } from "./mail-connector-routes";
+import { buildConnectors, connectorTools, listed } from "./connectors";
 import { petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
-import { microsoftConnectorTools } from "./microsoft-connector-tools";
-import { microsoftConnectorRoutes } from "./microsoft-connector-routes";
-import { SlackConnectors } from "./slack-connectors";
-import { slackConnectorTools } from "./slack-connector-tools";
-import { slackConnectorRoutes } from "./slack-connector-routes";
-import { WhatsAppConnectors } from "./whatsapp-connectors";
-import { whatsappConnectorTools } from "./whatsapp-connector-tools";
-import { whatsappConnectorRoutes } from "./whatsapp-connector-routes";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
-import { GoogleConnectors } from "./google-connectors";
-import { googleConnectorTools } from "./google-connector-tools";
-import { googleConnectorRoutes } from "./google-connector-routes";
 import type { Poller } from "../infra/inbox-pollers";
 import { HouseInboxes } from "./house-inboxes";
 import type { LiveNotice } from "./chat";
@@ -115,7 +101,6 @@ import { workspaceProblems } from "../core/workspace-problems";
 import { channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
-import type { ConnectorSummary } from "../core/connectors";
 import { Dialogs } from "./dialogs";
 import { History, HISTORY_LIMITS } from "./history";
 import type { AgentApiAccess, SubjectSpec } from "./gateway";
@@ -1013,40 +998,21 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
   const incarnationOf = (caller: { house: string; pet: string }) => records.incarnations.current(caller.house, caller.pet)?.id;
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations);
-  const mailInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
-  const mailOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
-  const mailConnectors = new MailConnectors(records, {
-    read: homeAccess.outboxReader(mailOutboxFiles),
-    save: homeAccess.inboxSaver(mailInboxFiles),
-  }, approvals.mail, undefined, undefined, connectorWrites, incarnationOf, revocations);
-  const mailRoutes = mailConnectorRoutes(mailConnectors);
-  const microsoftConnectors = new MicrosoftConnectors(records, undefined, undefined, undefined, connectorWrites, incarnationOf, revocations);
-  const microsoftRoutes = microsoftConnectorRoutes(microsoftConnectors);
-  const googleConnectors = new GoogleConnectors(records, undefined, undefined, undefined, connectorWrites, {
-    read: homeAccess.outboxReader(mailOutboxFiles),
-    save: homeAccess.inboxSaver(mailInboxFiles),
-  }, incarnationOf, revocations);
-  const slackInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
-  const slackOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
-  const slackConnectors = new SlackConnectors(records, undefined, undefined, undefined, {
-    read: homeAccess.outboxReader(slackOutboxFiles),
-    save: homeAccess.inboxSaver(slackInboxFiles),
-  }, connectorWrites, incarnationOf, revocations);
-  const googleRoutes = googleConnectorRoutes(googleConnectors);
-  const slackRoutes = slackConnectorRoutes(slackConnectors);
-  const whatsappInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
-  const whatsappOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
-  const whatsappConnectors = deps.whatsapp ? new WhatsAppConnectors(records, deps.whatsapp, {
-    read: homeAccess.outboxReader(whatsappOutboxFiles),
-    save: homeAccess.inboxSaver(whatsappInboxFiles),
-  }, connectorWrites, undefined, undefined, text => events.info(text), incarnationOf, revocations) : undefined;
-  const whatsappRoutes = whatsappConnectors ? whatsappConnectorRoutes(whatsappConnectors) : async () => undefined;
+  /** Every kind of connector (`app/connectors.ts`), for what they all do alike: a reload, a bot's deletion, stop. */
+  const connectors = buildConnectors({
+    store: records, writes: connectorWrites, incarnation: incarnationOf, gate: revocations, mailApproval: approvals.mail,
+    files: () => {
+      const inbox = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
+      const outbox = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
+      return { read: homeAccess.outboxReader(outbox), save: homeAccess.inboxSaver(inbox) };
+    },
+    whatsapp: deps.whatsapp,
+    log: (text) => events.info(text),
+  });
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
-  const connectorRouters: (((request: Request) => Promise<Response | undefined>) & { summary?: (house: string) => ConnectorSummary })[] = [googleRoutes, slackRoutes, microsoftRoutes, mailRoutes, whatsappRoutes];
-  /** Every connector's connections, for what they all do alike (stop; forget a deleted bot). */
-  const connectorServices = [googleConnectors, microsoftConnectors, mailConnectors, slackConnectors, whatsappConnectors];
+  const connectorRouters = listed(connectors).map((connector) => connector.routes);
   /** The bots bound to any connection of the workspace, of every connector. */
-  const boundToConnections = (house: string) => connectorServices.flatMap((connectors) => connectors?.boundBots(house) ?? []);
+  const boundToConnections = (house: string) => connectors.flatMap((connector) => connector.boundBots(house));
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
@@ -1338,8 +1304,8 @@ export async function startDaemon(deps: DaemonDeps) {
     const live = withoutUnplaced(houses, [...unavailable, ...dropped]);
     // Each on its own: one that fails (its store) never keeps the others' callers as they were. Who has no access is
     // refused by every connector meanwhile all the same (`revocations`).
-    for (const connectors of connectorServices) {
-      try { connectors?.setHouses(live); }
+    for (const connector of connectors) {
+      try { connector.setHouses(live); }
       catch (error) { logFailure(() => `a connector's callers could not be updated: ${loggable(error)}`); }
     }
   };
@@ -1786,7 +1752,7 @@ export async function startDaemon(deps: DaemonDeps) {
     { scope: "inbox audiences", forgetBot: (house, pet) => houseInboxes.forgetBot(house, pet, records.keysWithPrefix(`house.inboxes.v1.${house}/`).map((key) => key.slice(`house.inboxes.v1.${house}/`.length))) },
     { scope: "sideworker names", forgetBot: (house, pet) => sideworkers.forgetBot(house, pet) },
     // Every connector's connections: a deleted bot bound to none (its sends and work under way cancelled).
-    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => { for (const connectors of connectorServices) connectors?.forgetBot(house, pet, incarnation); } },
+    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => { for (const connector of connectors) connector.forgetBot(house, pet, incarnation); } },
     { scope: "history allowance", forgetBot: (house, pet) => histories.forgetBot(house, pet) },
     { scope: "previews", forgetBot: (house, pet) => previews.closePet({ house, pet }, "its bot was deleted") },
     { scope: "metrics", forgetBot: (house, pet) => monitoring?.forgetBot(house, pet) },
@@ -2539,7 +2505,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const loaded = await config.load();
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
       deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
-      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined), {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesRoot(paths)), chat, events, (house,pet)=>{ // home-paths: the stores' folder: they write only through handles
+      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined), {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => connectors.flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))), ...connectorTools(connectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesRoot(paths)), chat, events, (house,pet)=>{ // home-paths: the stores' folder: they write only through handles
         // A scout's home is in its run's storage, not among the pets' homes.
         const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
         return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
@@ -2640,7 +2606,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await monitoring?.stop();
       crons?.stop();
       connectorWrites.stop();
-      for (const connectors of connectorServices) connectors?.stop();
+      for (const connector of connectors) connector.stop();
       await houseInboxes.stop();
       lifecycles?.stop();
       stopSweeping();
