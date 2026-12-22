@@ -2279,7 +2279,7 @@ test("a bot unavailable with no mailbox yet has its messages stored only: edits,
   try {
     delivery.setPets([]);
     delivery.setPets([], [{ house: "work", pet: "sibling" }]);
-    expect(delivery.send("work", "sibling", { text: "hello", origin: "chat", ref: "r1" as MessageRef })).toMatchObject({ waiting: true, queued: 1 });
+    expect(delivery.send("work", "sibling", { text: "hello", origin: "chat", ref: "r1" as MessageRef })).toEqual({ activity: "idle", waiting: true });
     delivery.send("work", "sibling", { text: "hello, edited", origin: "chat", ref: "r1e" as MessageRef, edits: "r1" as MessageRef });
     delivery.send("work", "sibling", { text: "event 1", origin: "inbox", ref: "i1" as MessageRef });
     delivery.send("work", "sibling", { text: "event 2", origin: "inbox", ref: "i2" as MessageRef });
@@ -2297,14 +2297,15 @@ test("a bot unavailable with no mailbox yet has its messages stored only: edits,
   } finally { delivery.stop(); }
 });
 
-test("a bot with no mailbox yet: what it is sent is counted in the store, never read back to count it", () => {
+test("a bot with no mailbox yet: a send is admitted without reading or counting its queue, whatever its depth", () => {
   const { delivery, store } = setup();
   try {
     delivery.setPets([]); // its mailbox from the start gone: none made since
     delivery.setPets([], [{ house: "work", pet: "sibling" }]);
-    const unfinished = spyOn(store, "unfinished");
-    for (let i = 1; i <= 50; i++) expect(delivery.send("work", "sibling", { text: `note ${i}`, origin: "internal" })).toMatchObject({ waiting: true, queued: i });
-    expect(unfinished).not.toHaveBeenCalled();
+    const reads = [spyOn(store, "unfinished"), spyOn(store, "byRef")];
+    for (let i = 1; i <= 50; i++) expect(delivery.send("work", "sibling", { text: `note ${i}`, origin: "internal" })).toEqual({ activity: "idle", waiting: true });
+    for (const read of reads) expect(read).not.toHaveBeenCalled();
+    expect(store.unfinished("work", "sibling")).toHaveLength(50);
   } finally { delivery.stop(); }
 });
 
