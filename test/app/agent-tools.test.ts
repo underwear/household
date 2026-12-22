@@ -194,6 +194,15 @@ test("a provider's workspace feature is asked after the profile and before the t
   ]);
   // With no way to tell, a feature's tools are offered to no one.
   expect(await listed(routesOf(), "sibling")).toEqual(["memory_get", "house_send"]);
+  // Refused when called by name too, not only left out of the list: a caller its profile denies, one the feature is
+  // off for, and every caller when there is no way to tell. Allowed ones run.
+  const called = async (routes: ReturnType<typeof agentRoutes>, pet: string, name: string) => (await (await routes({ house: "work", pet, placement: placements[pet], generation: `digest-${pet}` } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } }) }))).json()) as { result?: { content: { text: string }[] }; error?: { code: number } };
+  for (const name of ["scout_spawn", "scouts", "inbox_list"]) {
+    expect([name, (await called(routes, "sw-one", name)).error?.code]).toEqual([name, unknownTool]);
+    expect([name, (await called(routesOf(), "sibling", name)).error?.code]).toEqual([name, unknownTool]);
+  }
+  expect((await called(routes, "sibling", "inbox_list")).error?.code).toBe(unknownTool);
+  expect((await called(routes, "sibling", "scouts")).result?.content[0]!.text).toBe("scouts");
 });
 
 test("every tool call's work is fenced by its bot's admission as the call is taken: a revocation stops it, a recovery never revives it", async () => {
