@@ -344,7 +344,12 @@ field checks (a bot token asked of its service) and `messengerSetup` (a new bot'
 A kind with `pickChat` lets a new channel's chat be picked from the chats its bot sees (`/api/houses/:h/chat-watches`,
 `app/chat-watches.ts`, shared by the web form and `house channel chats`): a bot an open channel of the workspace runs is
 listed from that channel (`Channel.seenChats`), never polled a second time; any other bot by its kind's `WatchChats`
-(`chatWatchers` in `app/channel-fields.ts`) for a bounded time, stopped before a channel of that bot is saved or opened.
+(`chatWatchers` in `app/channel-fields.ts`) for a bounded time.
+**One reader per bot** (`app/bot-reservations.ts`): Telegram gives a bot's updates to one reader at a time, so the
+daemon holds one reservation per bot (`channelBotKey`/`inboxBotKey` in `app/kinds.ts`, from `PlatformSpec.botOf`). The
+applied config's channels and inboxes own their bots (`BotReservations.own`, at each reload before they read); the
+setup's wait and a chat list take only a bot nothing owns, and stop (their last confirmation included) before anything
+else reads it, in any workspace. A new reader of a bot goes through it.
 Today: Telegram (several kinds), Slack, an HTTP endpoint, and the built-in web chat.
 
 The flow of a message:
