@@ -60,7 +60,8 @@ export interface SubscriptionMarker {
   readonly label: string;
   /**
    * A bot on such a key while Household holds no token for it (being renewed, or ended): `empty` places it with an
-   * empty credential, which the provider refuses until a token comes; `refuse` fails the reload instead.
+   * empty credential, which the provider refuses until a token comes; `refuse` leaves it unavailable instead (`needs:
+   * key`) until a reload finds a token, while the rest is placed.
    */
   readonly withoutToken: "empty" | "refuse";
 }

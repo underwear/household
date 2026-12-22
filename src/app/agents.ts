@@ -82,22 +82,134 @@ export function placePets(agents: Agents, { houses, keys }: Pick<Household, "hou
   const unavailable: UnplacedPet[] = [];
   const placed = houses.flatMap((house) =>
     house.pets.flatMap((pet) => {
-      const secrets = house.secrets ?? [];
       const found = agentOf(agents, pet, keys, house.name);
       if ("problem" in found) {
         unavailable.push({ house: house.name, pet: pet.name, state: unavailableState(found.needs, found.problem) });
         return [];
       }
-      const mode = found.mode === undefined ? {} : { mode: found.mode };
-      const role: PromptRole = pet.scout ? { kind: "scout", name: pet.scout.definition, parent: pet.scout.parent, house: house.name, instructions: pet.scout.instructions }
-        : pet.sideworker ? { kind: "sideworker", name: pet.name, parent: pet.sideworker.parent, house: house.name, cwd: pet.sideworker.cwd, ...(pet.sideworker.branch ? { branch: pet.sideworker.branch } : {}) }
-        : { kind: "pet" };
-      const volumes = volumesOf(house, pet).map(({ name, path, access }) => ({ name, path, access }));
-      const oneWay = role.kind === "pet" && house.channels.some((channel) => channel.pets.includes(pet.name) && kinds.get(channel.kind)?.oneWay === true);
-      return [{ instructions: systemPrompt({ role, features: houseFeatures(house), volumes, ...(oneWay ? { oneWay } : {}), ...(role.kind === "pet" && pet.lifecycle ? { lifecycle: pet.lifecycle } : {}) }), house: house.name, pet: pet.name, ...(volumes.length ? { volumes } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}), ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.enabled === undefined ? {} : { enabled: pet.enabled }), ...(pet.cpus === undefined ? {} : { cpus: pet.cpus }), ...(pet.memoryMiB === undefined ? {} : { memoryMiB: pet.memoryMiB }), ...(pet.environment === undefined ? {} : { environment: pet.environment }), agent: found.agent, model: found.model, ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...mode, ...(found.settings === undefined ? {} : { settings: found.settings }), key: found.key.name, keyUse: placedKeyUse(found.use, found.agent, found.settings, !!pet.scout), secrets: pet.scout ? (pet.scout.gatewaySecrets ?? []).filter(selected => secrets.some(secret => secret.name === selected.name && !!secret.onlyForCapabilities?.some(capability => pet.scout!.capabilities?.includes(capability)))) : houseSecrets(secrets) }];
+      return [placedOf(house, pet, found, kinds)];
     }),
   );
   return { placed, unavailable };
+}
+
+/** A pet as placed on what `agentOf` resolved for it; everything else (its folders, secrets, prompt, size) as configured. */
+function placedOf(house: House, pet: Pet, found: Resolved, kinds: ChannelKinds): PlacedPet {
+  const secrets = house.secrets ?? [];
+  const mode = found.mode === undefined ? {} : { mode: found.mode };
+  const role: PromptRole = pet.scout ? { kind: "scout", name: pet.scout.definition, parent: pet.scout.parent, house: house.name, instructions: pet.scout.instructions }
+    : pet.sideworker ? { kind: "sideworker", name: pet.name, parent: pet.sideworker.parent, house: house.name, cwd: pet.sideworker.cwd, ...(pet.sideworker.branch ? { branch: pet.sideworker.branch } : {}) }
+    : { kind: "pet" };
+  const volumes = volumesOf(house, pet).map(({ name, path, access }) => ({ name, path, access }));
+  const oneWay = role.kind === "pet" && house.channels.some((channel) => channel.pets.includes(pet.name) && kinds.get(channel.kind)?.oneWay === true);
+  return { instructions: systemPrompt({ role, features: houseFeatures(house), volumes, ...(oneWay ? { oneWay } : {}), ...(role.kind === "pet" && pet.lifecycle ? { lifecycle: pet.lifecycle } : {}) }), house: house.name, pet: pet.name, ...(volumes.length ? { volumes } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}), ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.enabled === undefined ? {} : { enabled: pet.enabled }), ...(pet.cpus === undefined ? {} : { cpus: pet.cpus }), ...(pet.memoryMiB === undefined ? {} : { memoryMiB: pet.memoryMiB }), ...(pet.environment === undefined ? {} : { environment: pet.environment }), agent: found.agent, model: found.model, ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...mode, ...(found.settings === undefined ? {} : { settings: found.settings }), key: found.key.name, keyUse: placedKeyUse(found.use, found.agent, found.settings, !!pet.scout), secrets: pet.scout ? (pet.scout.gatewaySecrets ?? []).filter(selected => secrets.some(secret => secret.name === selected.name && !!secret.onlyForCapabilities?.some(capability => pet.scout!.capabilities?.includes(capability)))) : houseSecrets(secrets) };
+}
+
+/**
+ * What a bot or sideworker last ran on, as a launch of it took effect (by its incarnation): its harness, and the model
+ * and reasoning effort a typo in the config may fall back to. Nothing else of it is ever kept.
+ */
+export interface LastGood {
+  harness: string;
+  model: string;
+  reasoningEffort?: string;
+}
+
+/** The bots as one reload places them: those that run, those on their last working model or effort, those that cannot. */
+export interface Effective extends Placement {
+  /**
+   * Bots placed (in `placed` too) on their last working model or reasoning effort while the config's is wrong; the
+   * config's problem, as their owner is shown it. Every other value is the config's.
+   */
+  onLast: UnplacedPet[];
+}
+
+/**
+ * Places the config bot by bot: one that cannot run never holds up the rest. A bot whose model or reasoning effort is
+ * wrong runs on the last one a launch of it took effect with (`last`, for the same harness), but only when everything
+ * else the config gives it resolves as configured: its harness, permission mode, settings and key are never the old
+ * ones, so a typo can never bring back what its owner changed. Any other problem makes it unavailable, and so are the
+ * sideworkers and scout runs of an unavailable bot (`needs: "bot"`).
+ */
+export function placeEffective(agents: Agents, { houses, keys }: Pick<Household, "houses" | "keys">, kinds: ChannelKinds = new Map(), last: (house: string, pet: string) => LastGood | undefined = () => undefined): Effective {
+  const unavailable: UnplacedPet[] = [];
+  const onLast: UnplacedPet[] = [];
+  const placed = houses.flatMap((house) =>
+    house.pets.flatMap((pet) => {
+      const found = agentOf(agents, pet, keys, house.name);
+      if (!("problem" in found)) return [placedOf(house, pet, found, kinds)];
+      const state = unavailableState(found.needs, found.problem);
+      const kept = lastWorking(agents, pet, keys, house.name, found, last(house.name, pet.name));
+      if (kept) {
+        onLast.push({ house: house.name, pet: pet.name, state });
+        return [placedOf(house, pet, kept, kinds)];
+      }
+      unavailable.push({ house: house.name, pet: pet.name, state });
+      return [];
+    }),
+  );
+  const held = withoutHelpersOf(placed, unavailable);
+  return { placed: held.placed, unavailable: [...unavailable, ...held.unavailable], onLast };
+}
+
+/**
+ * What `pet` resolves to with its last working model, then reasoning effort, put back for the one `agentOf` finds wrong
+ * (each at most once): undefined unless all the rest resolves as configured, on the same harness.
+ */
+function lastWorking(agents: Agents, pet: Pet, keys: AgentKey[], house: string, problem: AgentProblem, last: LastGood | undefined): Resolved | undefined {
+  if (!last || last.harness !== (pet.agent ?? DEFAULT_AGENT)) return undefined;
+  let candidate: Pet = pet;
+  let found: Resolved | AgentProblem = problem;
+  while ("problem" in found) {
+    if (found.needs === "model" && candidate.model !== last.model) candidate = { ...candidate, model: last.model };
+    else if (found.needs === "reasoning effort" && candidate.reasoningEffort !== last.reasoningEffort) {
+      const { reasoningEffort: _wrong, ...rest } = candidate;
+      candidate = last.reasoningEffort === undefined ? rest : { ...rest, reasoningEffort: last.reasoningEffort };
+    } else return undefined;
+    found = agentOf(agents, candidate, keys, house);
+  }
+  return found;
+}
+
+/**
+ * `placed` without the sideworkers and scout runs whose bot is among `held` (by name, in its workspace): those are
+ * unavailable too (`needs: "bot"`), whatever their own harness and key, so no helper acts for a bot that cannot run.
+ */
+export function withoutHelpersOf(placed: readonly PlacedPet[], held: readonly { house: string; pet: string }[]): Placement {
+  const names = new Set(held.map(({ house, pet }) => `${house}/${pet}`));
+  const unavailable: UnplacedPet[] = [];
+  let kept = [...placed];
+  for (let changed = true; changed;) {
+    changed = false;
+    kept = kept.filter((pet) => {
+      const parent = pet.sideworker?.parent ?? pet.scout?.parent;
+      if (parent === undefined || !names.has(`${pet.house}/${parent}`)) return true;
+      names.add(`${pet.house}/${pet.pet}`);
+      unavailable.push({ house: pet.house, pet: pet.pet, state: unavailableState("bot", `its bot ${parent} is unavailable`) });
+      changed = true;
+      return false;
+    });
+  }
+  return { placed: kept, unavailable };
+}
+
+/**
+ * Of the bots about to be published, those that can run on the sign-ins' tokens as staged now (`tokens`, one snapshot,
+ * by key) and those that cannot: a bot on a sign-in its harness never runs without a token (`withoutToken: "refuse"`)
+ * that has none is unready, and so are its sideworkers and scout runs. Decided once, before any policy, credential or
+ * caller directory is published, from the same snapshot those are made of.
+ */
+export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[], tokens: ReadonlyMap<string, string>): { ready: PlacedPet[]; unready: UnplacedPet[] } {
+  const unready: UnplacedPet[] = [];
+  const own = placed.filter((pet) => {
+    const value = keys.find((each) => each.name === pet.key)?.value;
+    const marker = value === undefined ? undefined : subscriptionMarker(pet.agent, value);
+    if (marker?.withoutToken !== "refuse" || tokens.get(pet.key)) return true;
+    unready.push({ house: pet.house, pet: pet.pet, state: unavailableState("key", `key '${pet.key}': ${marker.label} is not signed in (no token)`) });
+    return false;
+  });
+  const held = withoutHelpersOf(own, unready);
+  return { ready: held.placed, unready: [...unready, ...held.unavailable] };
 }
 
 /**
@@ -115,8 +227,11 @@ export interface AgentProblem {
   needs: ResourceNeed;
 }
 
+/** A pet's agent, model, mode and key as they resolve, the defaults resolved. */
+export interface Resolved { agent: AgentAdapter; model: string; reasoningEffort?: string; mode?: string; settings?: Record<string, string>; key: AgentKey; use: KeyUse }
+
 /** A pet's agent, model, mode and key, the defaults resolved; or what is wrong with them (naming what would do). */
-export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: string): { agent: AgentAdapter; model: string; reasoningEffort?: string; mode?: string; settings?: Record<string, string>; key: AgentKey; use: KeyUse } | AgentProblem {
+export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: string): Resolved | AgentProblem {
   const name = pet.agent ?? DEFAULT_AGENT;
   const agent = agents.get(name);
   if (!agent) return { needs: "harness", problem: `unknown harness '${name}' (known harnesses: ${[...agents.keys()].join(", ")})` };

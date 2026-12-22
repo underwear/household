@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { knownAgents, placedOrRefused, placePets, type Agents } from "../../src/app/agents";
+import { describe, expect, test } from "bun:test";
+import { knownAgents, placedOrRefused, placeEffective, placePets, readiness, type Agents, type LastGood } from "../../src/app/agents";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { AgentKey } from "../../src/core/keys";
 import type { Household, Pet } from "../../src/core/household";
@@ -92,4 +92,78 @@ test("the callers still refuse any unavailable bot with the error of before, wor
   const several = refuse({ name: "lost", agent: "gone", key: "claude" }, good, { name: "keyless", agent: "fake" });
   expect(several).toBeInstanceOf(HouseholdError);
   expect((several as Error).message).toBe("bot work/lost: unknown harness 'gone' (known harnesses: fake)\nbot work/keyless: no key: name the key it runs on (key:; one of: claude, garbled)");
+});
+
+describe("placing bot by bot (placeEffective)", () => {
+  const last = (model: string, reasoningEffort?: string): LastGood => ({ harness: "fake", model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) });
+  const lastOf = (good: Record<string, LastGood>) => (_house: string, pet: string) => good[pet];
+
+  test("a bad model runs on the last working one, everything else as configured now, the problem kept to show", () => {
+    const pet: Pet = { name: "b", agent: "fake", key: "claude", model: "huge", mode: "free", settings: { speed: "fast" } };
+    const { placed, unavailable, onLast } = placeEffective(agents, household(pet), new Map(), lastOf({ b: last("big") }));
+    expect(unavailable).toEqual([]);
+    expect(placed.map(({ pet, model, mode, settings, key }) => ({ pet, model, mode, settings, key }))).toEqual([{ pet: "b", model: "big", mode: "free", settings: { speed: "fast" }, key: "claude" }]);
+    expect(onLast).toEqual([{ house: "work", pet: "b", state: { kind: "unavailable", needs: "model", reason: "unknown model 'huge' for harness fake (its models: small, big)" } }]);
+  });
+
+  test("a bad reasoning effort runs on the last working one; a bad model then effort takes both, nothing else", () => {
+    const effort = placeEffective(agents, household({ name: "b", agent: "fake", key: "claude", model: "big", reasoningEffort: "turbo" }), new Map(), lastOf({ b: last("big", "high") }));
+    expect(effort.placed.map(({ model, reasoningEffort }) => ({ model, reasoningEffort }))).toEqual([{ model: "big", reasoningEffort: "high" }]);
+    expect(effort.onLast[0]!.state.needs).toBe("reasoning effort");
+    // The effort the config names does not fit the old model: the old model's (none: the native default) is taken.
+    const both = placeEffective(agents, household({ name: "b", agent: "fake", key: "claude", model: "huge", reasoningEffort: "high" }), new Map(), lastOf({ b: last("small") }));
+    expect(both.placed.map(({ model, reasoningEffort }) => ({ model, reasoningEffort: reasoningEffort ?? null }))).toEqual([{ model: "small", reasoningEffort: null }]);
+  });
+
+  test("a typo never brings back authority the owner changed: anything else wrong makes the bot unavailable", () => {
+    const lastGood = lastOf({ b: last("big") });
+    const cases: [Pet, ResourceNeed][] = [
+      // A bad model hiding a key changed to one that does not resolve, a permission mode or settings tightened wrong.
+      [{ name: "b", agent: "fake", key: "openai", model: "huge" }, "model"],
+      [{ name: "b", agent: "fake", key: "claude", model: "huge", mode: "wild" }, "model"],
+      [{ name: "b", agent: "fake", key: "claude", model: "huge", settings: { speed: "warp" } }, "model"],
+      // What never falls back.
+      [{ name: "b", agent: "fake", key: "claude", mode: "wild" }, "permission mode"],
+      [{ name: "b", agent: "fake", key: "claude", settings: { speed: "warp" } }, "settings"],
+      [{ name: "b", agent: "fake", key: "nope" }, "key"],
+      [{ name: "b", agent: "gone", key: "claude", model: "big" }, "harness"],
+    ];
+    for (const [pet, needs] of cases) {
+      const { placed, unavailable, onLast } = placeEffective(agents, household(pet), new Map(), lastGood);
+      expect(placed).toEqual([]);
+      expect(onLast).toEqual([]);
+      expect(unavailable.map(({ state }) => state.needs)).toEqual([needs]);
+    }
+    // The last model of another harness is never taken; nor is there one for a bot that never ran.
+    expect(placeEffective(agents, household({ name: "b", agent: "fake", key: "claude", model: "huge" }), new Map(), () => ({ harness: "other", model: "big" })).unavailable).toHaveLength(1);
+    expect(placeEffective(agents, household({ name: "b", agent: "fake", key: "claude", model: "huge" })).unavailable).toHaveLength(1);
+  });
+
+  test("the sideworkers and scout runs of an unavailable bot are unavailable too, whatever their own harness", () => {
+    const worker: Pet = { ...good, name: "w", sideworker: { parent: "lost", cwd: "/home/agent/repo" } };
+    const { placed, unavailable } = placeEffective(agents, household(good, { name: "lost", agent: "gone", key: "claude" }, worker));
+    expect(placed.map(({ pet }) => pet)).toEqual(["good"]);
+    expect(unavailable.map(({ pet, state }) => [pet, state.needs, state.reason])).toEqual([["lost", "harness", "unknown harness 'gone' (known harnesses: fake)"], ["w", "bot", "its bot lost is unavailable"]]);
+  });
+});
+
+describe("readiness from one snapshot of the sign-ins' tokens", () => {
+  const signin = (withoutToken: "empty" | "refuse"): AgentAdapter => ({ ...fake, subscription: { prefix: "sub:", account: (value) => value.slice(4), label: "Test sign-in", withoutToken } });
+  const placedOn = (agent: AgentAdapter, ...pets: Pet[]) => placePets(new Map([["fake", fake]]), household(...pets)).placed.map((pet) => ({ ...pet, agent, key: "sub" }));
+  const withSub = [...keys, { name: "sub", provider: "anthropic", value: "sub:acct" } satisfies AgentKey];
+
+  test("a bot on a sign-in its harness never runs without a token is unready without one, and its helpers with it", () => {
+    const worker: Pet = { ...good, name: "w", sideworker: { parent: "good", cwd: "/home/agent/repo" } };
+    // The sideworker's own key is a plain one: it is held for its bot all the same.
+    const pets = [...placedOn(signin("refuse"), good), ...placePets(agents, household(worker)).placed];
+    const none = readiness(pets, withSub, new Map());
+    expect(none.ready).toEqual([]);
+    expect(none.unready.map(({ pet, state }) => [pet, state.needs, state.reason])).toEqual([["good", "key", "key 'sub': Test sign-in is not signed in (no token)"], ["w", "bot", "its bot good is unavailable"]]);
+    expect(readiness(pets, withSub, new Map([["sub", "token"]])).ready.map(({ pet }) => pet)).toEqual(["good", "w"]);
+  });
+
+  test("a sign-in placed with an empty credential, or a plain key, is always ready", () => {
+    expect(readiness(placedOn(signin("empty"), good), withSub, new Map()).unready).toEqual([]);
+    expect(readiness(placePets(agents, household(good)).placed, keys, new Map()).unready).toEqual([]);
+  });
 });

@@ -7,9 +7,8 @@
  * - `unavailable`: it cannot run until what it `needs` is put right; `reason` says what is wrong, naming what would do.
  * - `deleted`: its owner deleted it.
  *
- * Today placing the bots (`placePets`) tells which are unavailable, and every caller still refuses the whole config for
- * any of them. Next (B9): a reload places the rest, keeps an unavailable bot stopped with its data and session, and
- * status, the web admin and the CLI show "unavailable: needs its <needs>".
+ * A reload places the rest: an unavailable bot is stopped with its data, session and queue kept, and status, the web
+ * admin and the CLI show "unavailable: needs its <needs>".
  */
 export type ResourceState =
   | { kind: "configured" }
@@ -27,9 +26,10 @@ export interface Unavailable {
 
 /**
  * What an unavailable bot is missing, as its owner names it: a harness this build has, a model of its harness, a
- * reasoning effort its model takes, a permission mode of its harness, settings its harness has, a key it can run on.
+ * reasoning effort its model takes, a permission mode of its harness, settings its harness has, a key it can run on;
+ * for a sideworker or a scout run, its bot (unavailable itself).
  */
-export const RESOURCE_NEEDS = ["harness", "model", "reasoning effort", "permission mode", "settings", "key"] as const;
+export const RESOURCE_NEEDS = ["harness", "model", "reasoning effort", "permission mode", "settings", "key", "bot"] as const;
 export type ResourceNeed = (typeof RESOURCE_NEEDS)[number];
 
 /** A resource unavailable until `needs` is put right, for `reason`. */
