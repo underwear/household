@@ -1113,6 +1113,180 @@ test("a paused workspace's config drives no cleanup: a bot the same edit removed
   }
 }, 15_000);
 
+test("a send in flight as the pausing edit leaves its bot out settles once: acknowledged, never typed again once the bot is back", async () => {
+  const { paths, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await Bun.write(paths.configFile, houses(workspace("work", { pets: ["sibling: {key: claude}", "chair: {key: claude}"] })));
+  const daemon = await startDaemon(deps);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let typing!: () => void;
+  const typed = new Promise<void>((resolve) => { typing = resolve; });
+  const exec = runtime.exec.bind(runtime);
+  runtime.exec = async (container, command, stdin) => {
+    if (stdin?.includes("held in flight")) { typing(); await gate; }
+    return exec(container, command, stdin);
+  };
+  const typedOf = () => runtime.execs.filter((line) => line.includes("< held in flight")).length;
+  try {
+    await callControl(paths.socket, "/send", { house: "work", pet: "chair", text: "held in flight" });
+    await typed;
+    // By hand, while it is being typed: a wrong owner, and chair left out.
+    await Bun.write(paths.configFile, houses(workspace("work", { owners: ["@oleg"], pets: ["sibling: {key: claude}"] })));
+    const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+    await Bun.sleep(100);
+    release();
+    await reloading;
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    await waitFor(() => deps.messages.unfinished("work", "chair").every(({ status }) => status !== "received"), 5_000);
+    // Fixed, chair back: it runs again, and what it was given is not typed again.
+    await Bun.write(paths.configFile, houses(workspace("work", { pets: ["sibling: {key: claude}", "chair: {key: claude}"] })));
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(await pausedOf(paths)).toEqual([]);
+    await Bun.sleep(300);
+    expect(typedOf()).toBe(1);
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("a grant whose publication reads a config that would pause its workspace is withheld, though the approval's own check passed", async () => {
+  const { paths, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  const chat = `    channels:\n      - {kind: telegram-private, token: "${BOT}", chat: 1, pets: [sibling]}\n`;
+  await Bun.write(paths.configFile, houses(workspace("work", { more: chat, pets: ["sibling: {key: claude}"] }), workspace("home", { pets: ["cat: {key: claude}"] })));
+  const daemon = await startDaemon({ ...deps, networkResolve: async () => ["140.82.112.6"] });
+  const plane = planes.get(paths.stateDir)!;
+  try {
+    const channel = channels.get("work")!;
+    const before = channel.calls.length;
+    const pending = callMcp(paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain: "api.github.com", reason: "GitHub API for the requested issue lookup" } } });
+    await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach api.github.com</b>")));
+    // A reload holds the queue in its publication: the grant's own publication waits behind it.
+    const original = plane.reconcile.bind(plane);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => { entered = resolve; });
+    const held = spyOn(plane, "reconcile").mockImplementation(async (...args: Parameters<typeof plane.reconcile>) => { entered(); await gate; held.mockRestore(); return original(...args); });
+    const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+    await inside;
+    // The owner approves while the config is still valid: the approval's check passes, the grant is staged ...
+    await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
+    await Bun.sleep(100);
+    // ... then, before it is published, the config turns invalid by hand.
+    await Bun.write(paths.configFile, houses(workspace("work", { more: `    resources: {cpus: 1, memoryMiB: 1024}\n${chat}`, pets: ["sibling: {key: claude}"] }), workspace("home", { pets: ["cat: {key: claude}"] })));
+    release();
+    await reloading;
+    expect(JSON.parse((await pending).result.content[0].text)).toMatchObject({ status: "unavailable" });
+    expect(policyOf(paths).rules.flatMap((rule) => rule.grants ?? [])).toEqual([]);
+    await untilPaused(paths, "work");
+    expect(policyOf(paths).rules.flatMap((rule) => rule.grants ?? [])).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("a reload asked for after an automatic one already read the config is never lost: the newer config gets its own reload", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await Bun.write(paths.configFile, `version: ${CONFIG_VERSION}\n${await Bun.file(paths.configFile).text()}`);
+  for (const [house, pet] of [["work", "sibling"], ["home", "cat"]] as const) {
+    await config.createHouse(house);
+    await config.addPet(house, pet, { key: "claude" });
+    await config.setHouseFeatures(house, { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+    await config.addScout(house, { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: [] });
+  }
+  const daemon = await startDaemon(deps);
+  const plane = planes.get(paths.stateDir)!;
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    // By hand: workspace home's owner wrong. A reader finds it, and asks for a reload, which is held in its publication.
+    const yaml = await import("yaml");
+    const edit = async (house: string) => { const doc = yaml.parse(await Bun.file(paths.configFile).text()); doc.houses[house].people = { owners: { telegram: ["@oleg"] } }; await Bun.write(paths.configFile, yaml.stringify(doc)); };
+    await edit("home");
+    const original = plane.reconcile.bind(plane);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => { entered = resolve; });
+    const held = spyOn(plane, "reconcile").mockImplementation(async (...args: Parameters<typeof plane.reconcile>) => { entered(); await gate; held.mockRestore(); return original(...args); });
+    expect(JSON.stringify((await api("POST", "/api/houses/home/scouts/breaker/runs", { task: "look" }))!.body)).toContain("This workspace is paused");
+    await inside;
+    // That reload has read the config. Now workspace work's owner goes wrong too, and a reader there asks again.
+    await edit("work");
+    expect(JSON.stringify((await api("POST", "/api/houses/work/scouts/breaker/runs", { task: "look" }))!.body)).toContain("This workspace is paused");
+    release();
+    // The reload under way read the older config; the one asked after it still runs, and pauses work too.
+    await untilPaused(paths, "home");
+    await untilPaused(paths, "work");
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("while a workspace's config would pause it, a secret removed or rotated still goes at once; a new one waits", async () => {
+  const { paths, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await Bun.write(paths.configFile, houses(workspace("work", { pets: ["sibling: {key: claude}"] })));
+  const daemon = await startDaemon(deps);
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    expect((await api("POST", "/api/houses/work/secrets", { name: "one", value: "one-value-1", hosts: ["one.example.com"], env: "ONE" }))!.status).toBe(201);
+    expect((await api("POST", "/api/houses/work/secrets", { name: "two", value: "two-value-1", hosts: ["two.example.com"], env: "TWO" }))!.status).toBe(201);
+    expect(access(paths, "work", ["one.example.com", "two.example.com"]).hosts).toEqual(["one.example.com", "two.example.com"]);
+    expect((await api("POST", "/api/houses/work/secrets", { name: "four", value: "four-value-1", hosts: ["four.example.com"], env: "FOUR" }))!.status).toBe(201);
+    // By hand, not reloaded: a wrong owner; and the reloads asked meanwhile stop short (microsandbox's storage moved), so
+    // it stays running, unpaused, all along. Then, through Household: one removed, one rotated (a new value), one added.
+    const moved = spyOn(deps.pets, "storageMoved").mockReturnValue("microsandbox's storage moved");
+    const yaml = await import("yaml");
+    const edited = yaml.parse(await Bun.file(paths.configFile).text());
+    edited.houses.work.people.owners.telegram = ["@oleg"];
+    await Bun.write(paths.configFile, yaml.stringify(edited));
+    expect((await api("DELETE", "/api/houses/work/secrets/one"))!.status).toBe(200);
+    expect((await api("PATCH", "/api/houses/work/secrets/two", { value: "two-value-2" }))!.status).toBe(200);
+    expect((await api("POST", "/api/houses/work/secrets", { name: "three", value: "three-value-1", hosts: ["three.example.com"], env: "THREE" }))!.status).toBe(201);
+    expect(await pausedOf(paths)).toEqual([]);
+    // What it had unchanged stays; nothing new comes.
+    expect(access(paths, "work", ["one.example.com", "two.example.com", "three.example.com", "four.example.com"]).hosts).toEqual(["four.example.com"]);
+    moved.mockRestore();
+    // The rotated secret's old value is substituted no more.
+    const two = `${paths.gatewaySecretsDir}/secret.work.two`;
+    expect(existsSync(two) ? readFileSync(two, "utf8") : undefined).not.toBe("two-value-1");
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("readers that keep finding a config that would pause a workspace ask no more reloads while the last one for that config stopped short", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await Bun.write(paths.configFile, `version: ${CONFIG_VERSION}\n${await Bun.file(paths.configFile).text()}`);
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.setHouseFeatures("work", { features: { scouts: true, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.addScout("work", { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: [] });
+  const daemon = await startDaemon(deps);
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    // By hand, not reloaded: a wrong owner. And every reload now stops short (microsandbox's storage moved).
+    await Bun.write(paths.configFile, (await Bun.file(paths.configFile).text()).replace("houses:\n  work:\n", "houses:\n  work:\n    people: {owners: {telegram: ['@oleg']}}\n"));
+    const moved = spyOn(deps.pets, "storageMoved").mockReturnValue("microsandbox's storage moved");
+    const reloads = () => moved.mock.calls.length;
+    const start = reloads();
+    for (let i = 0; i < 4; i++) {
+      const run = await api("POST", "/api/houses/work/scouts/breaker/runs", { task: "look" });
+      expect(JSON.stringify(run!.body)).toContain("This workspace is paused");
+      await Bun.sleep(100);
+    }
+    // The first refusal asked one reload, which stopped short; the others, for the same config, asked none that ran.
+    expect(reloads() - start).toBeLessThanOrEqual(2);
+    moved.mockRestore();
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
 test("a grant applied between reloads takes no host from a workspace whose config, as it reads now, would be paused", async () => {
   const { paths, runtime, deps, channels } = setup();
   runtime.output = () => READY;

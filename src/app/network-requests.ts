@@ -105,8 +105,11 @@ export interface NetworkRequestOptions {
   facts?(house: string, pet: string): string[];
   /** The owner allowed the request (for 15 minutes or for good), before anything is applied. */
   allowed?(house: string, pet: string): void;
-  /** Apply effective policies immediately; expiry calls the same seam. Reject when application failed. */
-  changed(): Promise<void>;
+  /**
+   * Apply effective policies immediately; expiry calls the same seam. Reject when application failed. Resolves to the
+   * workspaces that publication found paused (by the config it read): their grants were not published.
+   */
+  changed(): Promise<ReadonlySet<string> | void>;
   clock?: Clock;
   waitMs?: number;
 }
@@ -356,20 +359,22 @@ export class NetworkRequests {
           // This is a durable owner decision. Never delete an entry another editor may now rely on.
           const pending: NetworkRequestResult = { domain, port, status: "permanent-pending", message: "Your owner approved this domain and TCP port and the permanent allowance was saved. It is not confirmed effective yet; Household must apply network policy successfully before you retry access." };
           if (this.stopped) return pending;
-          try { await this.options.changed(); } catch {
+          let paused: ReadonlySet<string> | void;
+          try { paused = await this.options.changed(); } catch {
             return pending;
           }
-          // Paused as it was applied (its config read again there): saved, not in force.
-          if (!this.options.policy(house, pet)) return pending;
+          // Paused as it was applied (by the config read for that publication): saved, not in force.
+          if (paused?.has(house) || !this.options.policy(house, pet)) return pending;
           return { domain, port, status: "permanent" } as NetworkRequestResult;
         }
         const expiresAt = this.clock.now() + NETWORK_TTL_MS;
         const grant: TemporaryGrant = { house, pet, domain, port, addresses, reason, expiresAt };
         // What it replaces has run out (one in force would have made the request already allowed).
         this.grants = [...this.grants.filter((other) => !sameGrant(other, house, pet, domain, port)), grant];
+        let paused: ReadonlySet<string> | void;
         try {
           this.persist();
-          await this.options.changed();
+          paused = await this.options.changed();
         } catch (error) {
           // Only the new grant goes: others may have changed meanwhile (a pet that left took its own).
           this.grants = this.grants.filter((other) => other !== grant);
@@ -377,8 +382,9 @@ export class NetworkRequests {
           await this.options.changed().catch(() => {});
           throw error;
         }
-        // Paused as it was applied (its config read again there): the grant goes, never in force.
-        if (!this.options.policy(house, pet)) {
+        // Paused as it was applied (by the config read for that publication, which withheld the grant): it goes, never in
+        // force.
+        if (paused?.has(house) || !this.options.policy(house, pet)) {
           this.grants = this.grants.filter((other) => other !== grant);
           try { this.persist(); } catch { /* published nowhere: a paused workspace's grants are not */ }
           return { domain, port, status: "unavailable", message: PAUSED } as NetworkRequestResult;

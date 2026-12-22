@@ -141,16 +141,19 @@ export class Delivery {
    * `held`: the bots of the config that cannot run now (unavailable). Each keeps its mailbox, paused (`hold`), its
    * queue with it; one with no mailbox yet gets one, paused, on the adapter given (none: what reaches it is only stored
    * until it is placed). A bot placed again resumes on its own mailbox, once its restart lets it (`resume`); queued inbox
-   * events no longer `eligible` for it are taken out first, never given to it (and only then: a held bot's are kept). `flush: false` makes the mailboxes
+   * events no longer `eligible` for it are taken out first, never given to it (and only then: a held bot's are kept).
+   * `frozen`: the paused workspaces, whose mailboxes all stay, held, whatever the config lists. `flush: false` makes the mailboxes
    * without sending anything yet (`retry` starts each): a reload makes them before the chat routes to them.
    */
-  setPets(pets: PlacedPet[], held: readonly { house: string; pet: string; agent?: PlacedPet["agent"] }[] = [], options: { flush?: boolean; eligible?: (house: string, pet: string, message: Message) => boolean } = {}): void {
+  setPets(pets: PlacedPet[], held: readonly { house: string; pet: string; agent?: PlacedPet["agent"] }[] = [], options: { flush?: boolean; eligible?: (house: string, pet: string, message: Message) => boolean; frozen?: ReadonlySet<string> } = {}): void {
     const flush = options.flush !== false;
     for (const pet of pets) if (pet.enabled === false) this.suspended.add(key(pet.house, pet.pet));
     const wanted = new Map(pets.map((pet) => [key(pet.house, pet.pet), pet]));
     const kept = new Map(held.filter((each) => !wanted.has(key(each.house, each.pet))).map((each) => [key(each.house, each.pet), each]));
     for (const [name, box] of this.boxes) {
       if (wanted.has(name) || kept.has(name)) continue;
+      // A paused workspace's (`frozen`): kept as it is, held, whatever its config lists now.
+      if (options.frozen?.has(name.slice(0, name.indexOf("/")))) { this.held.add(name); this.suspended.add(name); continue; }
       box.close();
       this.boxes.delete(name);
       this.suspended.delete(name);
