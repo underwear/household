@@ -67,6 +67,17 @@ Add a channel and switch your bot on in it, and the same bot answers there too: 
 
 In a chat with other people, everyone sees what the bot posts, and what you told it in private can come up there. If that matters, give the shared chat a bot of its own.
 
+### A channel Household can't use
+
+A channel's settings belong to its messenger. When `household.yaml` lists a channel of a kind this Household doesn't have (its messenger was removed, or the file comes from a newer Household), the rest still works:
+
+- **The channel is unavailable.** It stays in the file exactly as you wrote it, comments included, and Household opens nothing for it. The admin, `house status` and the reload's warnings say so, naming the channel and its kind.
+- **Its bots keep running.** They are only missing that channel; a bot that had no other one is still yours in the web chat.
+- **Nothing of it is lost.** Its conversations, history and the bots' last places in it are kept for when the messenger is back.
+- **It can be removed, not edited.** Household can't check settings it doesn't know, so it shows them as they are; edit the file to change them. Saving refuses a new channel of a kind it doesn't have.
+
+A channel of a kind Household has, but with settings its messenger doesn't take (a typo made by hand), is a problem of its workspace: the workspace is paused until it is fixed, as below.
+
 ### Owners and guests
 
 Anyone else who writes in a channel is a **guest**, unless you add them as an owner under **Workspace → Channels → Owners** (owners are per messenger: one Telegram id counts in every Telegram channel of the workspace).
