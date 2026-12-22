@@ -331,7 +331,7 @@ export class Delivery {
    * repeat (a channel replaying) and is dropped. An edit (`edits`) of a message still queued for that pet
    * replaces its text; otherwise it goes as a new message, marked as an edit.
    */
-  send(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued: number; waiting?: true } {
+  send(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued?: number; waiting?: true } {
     if (draft.ref !== undefined && this.store.byRef(house, draft.ref)) return this.state(house, pet);
     if (draft.edits === undefined) return this.queue(house, pet, draft);
     const latest = this.store.byRef(house, draft.edits);
@@ -633,7 +633,7 @@ export class Delivery {
     void this.flush(house, pet);
   }
 
-  private queue(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued: number; waiting?: true } {
+  private queue(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued?: number; waiting?: true } {
     if (!this.boxes.has(key(house, pet)) && this.waiting.has(key(house, pet))) {
       this.store.add(house, pet, draft);
       this.events.info(`bot ${house}/${pet}: message stored (bot unavailable)`);
@@ -649,10 +649,10 @@ export class Delivery {
     return this.state(house, pet);
   }
 
-  private state(house: string, pet: string): { activity: Activity; queued: number; waiting?: true } {
+  private state(house: string, pet: string): { activity: Activity; queued?: number; waiting?: true } {
     if (!this.boxes.has(key(house, pet)) && this.waiting.has(key(house, pet))) {
-      // Counted in the store (its index): a queue that grows while the bot cannot run is never read to count it.
-      return { activity: "idle", queued: this.store.queuedCount(house, pet), waiting: true };
+      // No depth: a queue that grows while the bot cannot run is never read, nor counted, to answer a sender.
+      return { activity: "idle", waiting: true };
     }
     const { inbox } = this.box(house, pet);
     return { activity: inbox.activity, queued: inbox.size, ...(this.held.has(key(house, pet)) ? { waiting: true as const } : {}) };

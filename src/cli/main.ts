@@ -520,14 +520,14 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "pet" && args[0] === "send" && args.length >= 4) {
     const [, house, pet, ...words] = args as [string, string, string, ...string[]];
-    const result = await callControl<{ activity: string; queued: number; waiting?: true }>(paths.socket, "/send", {
+    const result = await callControl<{ activity: string; queued?: number; waiting?: true }>(paths.socket, "/send", {
       house,
       pet,
       text: words.join(" "),
     });
     if (!result) throw new HouseholdError("daemon not running; start it with `house start`");
     console.log(result.waiting
-      ? `queued for ${house}/${pet}: the bot can't run right now (\`house status\` says why); it gets this once it can (${result.queued} waiting)`
+      ? `queued for ${house}/${pet}: the bot can't run right now (\`house status\` says why); it gets this once it can`
       : `queued for ${house}/${pet} (bot is ${result.activity}, ${result.queued} waiting)`);
     return;
   }

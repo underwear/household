@@ -732,7 +732,7 @@ test("the daemon starts with a bot that cannot run: the others run, and its mess
   try {
     expect(await placement(paths)).toEqual({ unavailable: ["sibling: harness"], onLast: [], states: ["chair running", "sibling unavailable"] });
     expect(runtime.containers.has("household.work.sibling")).toBe(false);
-    expect(await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "hello" })).toMatchObject({ queued: 1, waiting: true });
+    expect(await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "hello" })).toEqual({ activity: "idle", waiting: true });
     expect(deps.messages.unfinished("work", "sibling").map(({ text }) => text)).toEqual(["hello"]);
   } finally {
     await daemon.stop();

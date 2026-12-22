@@ -32,8 +32,6 @@ export interface MessageStore {
   byRef(house: string, ref: MessageRef): (Message & { pet: string }) | undefined;
   /** A pet's messages not answered or failed yet, oldest first. */
   unfinished(house: string, pet: string): Message[];
-  /** How many of a pet's messages wait to be given to it (`received`): counted in the store, never read. */
-  queuedCount(house: string, pet: string): number;
   /** The ids of a pet's messages the security system refused after message `after`, oldest first. */
   rejectedAfter(house: string, pet: string, after: number): number[];
 }
@@ -314,10 +312,6 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       )
       .get(house, ref, ref);
     return row ? { ...toMessage(row), pet: row.pet } : undefined;
-  }
-
-  queuedCount(house: string, pet: string): number {
-    return this.db.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM messages WHERE house = ? AND pet = ? AND status = 'received'").get(house, pet)?.count ?? 0;
   }
 
   unfinished(house: string, pet: string): Message[] {

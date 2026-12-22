@@ -687,7 +687,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
   if (verb === "send" && rest.length >= 1) {
     const r = await api<RunDetail>(paths, "GET", run(name));
     if (ENDED.includes(r.status)) throw new HouseholdError(`run ${name} has ended (${r.status})`);
-    const result = await callControl<{ activity: string; queued: number }>(paths.socket, "/send", { house: h, pet: name, text: rest.join(" ") });
+    const result = await callControl<{ activity: string; queued?: number }>(paths.socket, "/send", { house: h, pet: name, text: rest.join(" ") });
     if (!result) throw new HouseholdError("daemon not running; start it with `house start`");
     return out(values, result, () => say(`queued for ${name} (it is ${result.activity}, ${result.queued} waiting)`));
   }
