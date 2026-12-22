@@ -34,5 +34,9 @@ export interface WhatsAppConnectorsView { connections: WhatsAppConnectionView[] 
 export interface WhatsAppPairingView { id: string; expiresAt: string }
 export type WhatsAppPollView =
   | { status: "pending"; qr?: string; code?: string; expiresAt: string; /** Why its last attempt closed, before any QR. */ lastClose?: string }
-  | { status: "connected"; connection: string }
+  | {
+    status: "connected"; connection: string;
+    /** The bots chosen that it was not given to, and why: deleted, replaced by a new bot under the name, or unavailable. */
+    skipped?: { bot: string; why: string }[];
+  }
   | { status: "failed"; error: string };

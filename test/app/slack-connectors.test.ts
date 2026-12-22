@@ -189,6 +189,18 @@ test("Reconnect keeps a bound bot that is held back now, by token or sign-in; a 
   expect(s.service.accounts(caller)).toHaveLength(1);
 });
 
+test("Reconnect signed in to another account is a new connection: nothing of the one reconnected carries over", async () => {
+  const s = setup(), id = await s.connect();
+  s.service.setHouses([{ ...s.house, pets: s.house.pets.filter(p => p.name !== "alice" && p.name !== "worker") }, { ...s.house, name: "other" }]);
+  const before = s.service.list("home").connections;
+  s.auth({ ok: true, team_id: "T999", team: "Other", user_id: "U999", user: "someone" });
+  await expect(s.service.connect("home", { token: "xoxp-other-token", pets: ["alice", "bob"], connection: id })).rejects.toThrow("Select configured bots");
+  expect(s.service.list("home").connections).toEqual(before);
+  await s.service.connect("home", { token: "xoxp-other-token", pets: ["bob"], connection: id });
+  expect(s.service.list("home").connections.map(c => [c.teamId, c.pets])).toEqual([["T123", ["alice"]], ["T999", ["bob"]]]);
+  expect(s.service.list("home").connections[0]).toEqual(before[0]!);
+});
+
 test("a sign-in under way binds no bot deleted meanwhile, nor one made again under its name", async () => {
   const s = setup();
   s.lives.set("alice", "alice-1"); s.lives.set("bob", "bob-1");

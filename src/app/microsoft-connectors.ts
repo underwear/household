@@ -75,11 +75,14 @@ export class MicrosoftConnectors {
   }
   /**
    * The bots a sign-in under way binds, checked again: still the bots chosen (one deleted or made again meanwhile is
-   * not), each an enabled bot it may bind now or one bound to the connection it reconnects as that is now.
+   * not), each an enabled bot it may bind now or one bound to the connection it reconnects as that is now. Those bound
+   * to it count only while it is still there and the account signed in to is its own (`sameAccount`; before Microsoft
+   * says which, as it may be); another account is a new connection, given nothing of it.
    */
-  private granted(p: Pending) {
+  private granted(p: Pending, sameAccount?: (c: Connection) => boolean) {
     const target = p.connection === undefined ? undefined : this.read().find(c => c.house === p.house && c.id === p.connection);
-    return this.pets(p.house, stillChosen(p.pets, p.chosen, pet => this.incarnation({ house: p.house, pet })), target?.pets);
+    const bound = target && (!sameAccount || sameAccount(target)) ? target.pets : undefined;
+    return this.pets(p.house, stillChosen(p.pets, p.chosen, pet => this.incarnation({ house: p.house, pet })), bound);
   }
   async begin(house: string, input: unknown, binding: string): Promise<MicrosoftAuthorizationView> {
     const parsed = microsoftConnectSchema.safeParse(input);
@@ -124,10 +127,11 @@ export class MicrosoftConnectors {
       if (typeof identity.id !== "string" || !identity.id) throw new Error("missing identity");
       if (this.pending.get(id) !== p) throw new Error("cancelled");
       this.enrollment(house, id, binding);
+      const pets = this.granted(p, c => c.subject === identity.id);
       const items = this.read(), old = items.find(c => c.house === house && c.subject === identity.id);
       if (old) this.abort(old.id);
       const account = [identity.mail, identity.userPrincipalName, identity.displayName].find(v => typeof v === "string" && v.length) ?? identity.id;
-      const c: Connection = { id: randomUUID(), house, subject: identity.id, clientId: this.client.id, account, displayName: typeof identity.displayName === "string" ? identity.displayName : account, pets: p.pets, writable: p.write && scopes.has("tasks.readwrite"), accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: this.expiry(tokens.expires_in), writePolicy: p.writePolicy, connectedAt: new Date(this.now()).toISOString(), needsReconnect: false };
+      const c: Connection = { id: randomUUID(), house, subject: identity.id, clientId: this.client.id, account, displayName: typeof identity.displayName === "string" ? identity.displayName : account, pets, writable: p.write && scopes.has("tasks.readwrite"), accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: this.expiry(tokens.expires_in), writePolicy: p.writePolicy, connectedAt: new Date(this.now()).toISOString(), needsReconnect: false };
       this.write([...items.filter(i => i !== old), c]);
       this.drop(id); return { status: "connected" };
     } catch (error) {
@@ -140,6 +144,8 @@ export class MicrosoftConnectors {
         }
       }
       this.drop(id);
+      // Its own words (bots that can't be given access, a sign-in that no longer matches), never the provider's.
+      if (error instanceof HouseholdError) throw error;
       throw new HouseholdError("Microsoft sign-in failed, expired or was declined. Start again; work accounts may need administrator approval or may block device-code sign-in");
     } finally { p.busy = false; }
   }

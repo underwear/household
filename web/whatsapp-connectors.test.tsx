@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { WhatsAppSettings, WhatsAppSetup, whatsappLinkWords } from "./components/whatsapp-connectors";
+import { WhatsAppSettings, WhatsAppSetup, WhatsAppSkipped, whatsappLinkWords } from "./components/whatsapp-connectors";
 import { CONNECTOR_TYPES } from "./components/workspace-connectors";
 import type { WhatsAppConnectionView } from "./api";
 
@@ -31,4 +31,12 @@ test("pairing again and settings keep the account's name, access and bots", () =
   expect(whatsappLinkWords(connection)).toBe("Connected");
   expect(whatsappLinkWords({ ...connection, needsReconnect: true })).toBe("Pair again");
   expect(whatsappLinkWords({ ...connection, link: "offline" })).toBe("Offline, retrying");
+});
+
+test("a pairing done that left bots out says which and why, instead of a plain Connected", () => {
+  const html = renderToStaticMarkup(<WhatsAppSkipped skipped={[{ bot: "alice", why: "deleted" }, { bot: "bob", why: "replaced by a new bot under its name" }]} />);
+  expect(html).toContain("Connected, but these bots were not given access:");
+  expect(html).toContain("<b>alice</b>: deleted");
+  expect(html).toContain("<b>bob</b>: replaced by a new bot under its name");
+  expect(renderToStaticMarkup(<WhatsAppSkipped skipped={[{ bot: "alice", why: "deleted" }]} />)).toContain("this bot was not given access");
 });

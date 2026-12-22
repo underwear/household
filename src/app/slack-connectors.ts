@@ -119,7 +119,7 @@ export class SlackConnectors {
       const identity = slackAnswer(slackIdentitySchema, answer);
       if (identity.user_id !== user.id || identity.team_id !== data.team?.id || identity.bot_id) throw new HouseholdError("Slack authorization identity mismatch");
       if (this.pending.get(state) !== p) throw new HouseholdError("Slack connection was cancelled; start again");
-      this.save(p.house, this.granted(p), user.access_token, identity, scopes, { refreshToken: user.refresh_token ?? undefined, expiresAt: this.expiry(user.expires_in), clientId: this.clientId }, p.allowWrite, p.writePolicy);
+      this.save(p.house, this.granted(p, identity), user.access_token, identity, scopes, { refreshToken: user.refresh_token ?? undefined, expiresAt: this.expiry(user.expires_in), clientId: this.clientId }, p.allowWrite, p.writePolicy);
       return p.house;
     } catch (error) {
       if (error instanceof HouseholdError) throw error;
@@ -148,7 +148,8 @@ export class SlackConnectors {
     try {
       const { data, scopes } = await slackRead(this.fetcher, parsed.data.token, "auth.test");
       if (generation !== this.generation) throw new HouseholdError("Workspace changed during connection; try again");
-      return this.save(house, this.granted(grant), parsed.data.token, slackAnswer(slackIdentitySchema, data), scopes, {}, connectorWritePolicy(parsed.data.writePolicy, parsed.data.allowWrite) !== "disabled", connectorWritePolicy(parsed.data.writePolicy, parsed.data.allowWrite));
+      const identity = slackAnswer(slackIdentitySchema, data);
+      return this.save(house, this.granted(grant, identity), parsed.data.token, identity, scopes, {}, connectorWritePolicy(parsed.data.writePolicy, parsed.data.allowWrite) !== "disabled", connectorWritePolicy(parsed.data.writePolicy, parsed.data.allowWrite));
     } catch (error) {
       if (error instanceof HouseholdError) throw error;
       throw new HouseholdError(error instanceof SlackReadError ? error.message : "Slack connection failed; check the user token and try again");
@@ -196,9 +197,12 @@ export class SlackConnectors {
    * The bots a connection being made binds as it is saved, checked again: still the bots chosen (one deleted or made
    * again meanwhile is not), each one it may bind now or bound to the connection it reconnects as that is now.
    */
-  private granted(g: Grant) {
+  private granted(g: Grant, identity?: SlackIdentity) {
     const target = g.connection === undefined ? undefined : this.read().find(c => c.house === g.house && c.id === g.connection);
-    return this.pets(g.house, stillChosen(g.pets, g.chosen, pet => this.incarnation({ house: g.house, pet })), target?.pets);
+    // Those bound to it count only while it is still there and the account signed in to is its own (before Slack says
+    // which, as it may be): another team or user is a new connection, given nothing of it.
+    const bound = target && (!identity || (target.teamId === identity.team_id && target.userId === identity.user_id)) ? target.pets : undefined;
+    return this.pets(g.house, stillChosen(g.pets, g.chosen, pet => this.incarnation({ house: g.house, pet })), bound);
   }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
   disconnect(house: string, id: string) {

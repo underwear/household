@@ -37,6 +37,8 @@ interface Pairing {
   /** The connection paired again, if any. */
   target?: string; phone?: string; link: Link; expires: number; timer: ReturnType<typeof setTimeout>;
   qr?: string; code?: string; codeAsked?: boolean; connected?: string; error?: string;
+  /** The bots chosen it was not given to as it was paired, and why (the owner is told). */
+  skipped?: { bot: string; why: string }[];
 }
 
 /**
@@ -191,9 +193,17 @@ export class WhatsAppConnectors {
       if (target.auth !== p.link.auth) this.data.authClear(target.auth);
     }
     // The bots it binds, as they are now: still the ones chosen (one deleted or made again meanwhile is not), each one it
-    // may bind now or bound to the connection it pairs again; any other is left out, never a stale grant.
-    const placed = workspacePets(this.houses, p.house);
-    const pets = stillChosen(p.pets, p.chosen, pet => this.incarnation({ house: p.house, pet })).filter(name => ownerBindings(placed, [name], target?.pets) !== undefined);
+    // may bind now or bound to the connection it pairs again; any other is left out, never a stale grant, and the owner
+    // is told which and why.
+    const placed = workspacePets(this.houses, p.house), of = (pet: string) => this.incarnation({ house: p.house, pet });
+    const pets: string[] = [], skipped: { bot: string; why: string }[] = [];
+    for (const name of p.chosen.keys()) {
+      const same = stillChosen(p.pets, p.chosen, of).includes(name);
+      if (!same) skipped.push({ bot: name, why: !p.pets.includes(name) || of(name) === undefined ? "deleted" : "replaced by a new bot under its name" });
+      else if (ownerBindings(placed, [name], target?.pets) === undefined) skipped.push({ bot: name, why: "unavailable: not among the workspace's bots that can be given access now" });
+      else pets.push(name);
+    }
+    if (skipped.length) p.skipped = skipped;
     const c: Connection = {
       id: p.link.connection, house: p.house, phone: me.phone, jid: me.jid, auth: p.link.auth, writePolicy: p.writePolicy, pets,
       connectedAt: new Date(this.now()).toISOString(), needsReconnect: false,
@@ -215,7 +225,7 @@ export class WhatsAppConnectors {
   }
   async poll(house: string, id: string, binding: string): Promise<WhatsAppPollView> {
     const p = this.pairing(house, id, binding);
-    if (p.connected) return { status: "connected", connection: p.connected };
+    if (p.connected) return { status: "connected", connection: p.connected, ...(p.skipped ? { skipped: p.skipped } : {}) };
     if (p.error) { const error = p.error; this.drop(id); return { status: "failed", error }; }
     const qr = p.qr && !p.code ? await QRCode.toDataURL(p.qr, { margin: 1, width: 264, errorCorrectionLevel: "L" }) : undefined;
     return { status: "pending", expiresAt: new Date(p.expires).toISOString(), ...(qr ? { qr } : {}), ...(p.code ? { code: p.code } : {}), ...(!qr && !p.code && p.link.lastClose ? { lastClose: p.link.lastClose } : {}) };

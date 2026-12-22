@@ -207,10 +207,31 @@ test("a pairing under way binds no bot deleted meanwhile, nor one made again und
   const client = s.clients.at(-1)!;
   client.options.events.qr("2@qr-payload");
   client.options.events.open(ME);
-  expect(await s.service.poll("home", p.id, "session")).toMatchObject({ status: "connected" });
+  // The owner is told which bots were left out, and why.
+  expect(await s.service.poll("home", p.id, "session")).toEqual({ status: "connected", connection: s.service.list("home").connections[0]!.id, skipped: [{ bot: "alice", why: "deleted" }, { bot: "bob", why: "replaced by a new bot under its name" }] });
   expect(s.service.list("home").connections[0]!.pets).toEqual([]);
   expect(s.service.accounts(caller)).toEqual([]);
   expect(s.service.accounts({ ...caller, pet: "bob" })).toEqual([]);
+});
+
+test("a pairing that leaves out a bot that became unavailable meanwhile says so; one that binds every bot chosen says nothing more", async () => {
+  const s = setup();
+  const p = s.service.begin("home", { pets: ["alice", "bob"] }, "session");
+  // bob taken out of the config by hand while the phone is being paired.
+  s.service.setHouses([{ ...s.house, pets: s.house.pets.filter(pet => pet.name !== "bob") }, { ...s.house, name: "other" }]);
+  const client = s.clients.at(-1)!;
+  client.options.events.qr("2@qr-payload");
+  client.options.events.open(ME);
+  const done = await s.service.poll("home", p.id, "session");
+  expect(done).toMatchObject({ status: "connected", skipped: [{ bot: "bob", why: "unavailable: not among the workspace's bots that can be given access now" }] });
+  expect(s.service.list("home").connections[0]!.pets).toEqual(["alice"]);
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  const all = s.service.begin("home", { pets: ["alice", "bob"] }, "session"), second = s.clients.at(-1)!;
+  second.options.events.qr("2@qr-payload");
+  second.options.events.open({ ...ME, jid: "34600999888@s.whatsapp.net", phone: "34600999888" });
+  const result = await s.service.poll("home", all.id, "session");
+  expect(result).toEqual({ status: "connected", connection: result.status === "connected" ? result.connection : "" });
+  expect(s.service.list("home").connections.find(c => c.phone === "+34600999888")!.pets).toEqual(["alice", "bob"]);
 });
 
 test("bots read chats, messages and contacts; names come from contacts and groups", async () => {
