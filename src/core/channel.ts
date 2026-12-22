@@ -48,6 +48,13 @@ export interface LinkButton {
 export type ReplyMode = "regular" | "rich";
 
 /**
+ * What a channel's `onMessage` resolves to for a person's message whose bot cannot run now (unavailable): it is kept
+ * and queued, and reaches the bot once it can. A channel that answers its sender itself (an HTTP endpoint) says so at
+ * once; the others are told in the chat.
+ */
+export const QUEUED_UNAVAILABLE = "household:queued-unavailable";
+
+/**
  * A message that came in through a channel. `ref` is the channel's id of it, unique per version: an edit has its
  * own ref and names the message it changes in `edits`. `place`: the id of the place it was written in;
  * undefined for the inbox (the house as a whole). The sender comes without trust: Household decides that.
@@ -62,13 +69,6 @@ export type ReplyMode = "regular" | "rich";
  * `external`: the channel's facts that are context for the pet (shown in the header's `channel.meta`; no vendor
  * ids); `kept`: all of its facts, stored with the message for debugging, never shown.
  */
-/**
- * What a channel's `onMessage` resolves to for a person's message whose bot cannot run now (unavailable): it is kept
- * and queued, and reaches the bot once it can. A channel that answers its sender itself (an HTTP endpoint) says so at
- * once; the others are told in the chat.
- */
-export const QUEUED_UNAVAILABLE = "household:queued-unavailable";
-
 export type InboundMessage = { ref: MessageRef; place?: string; from: Sender; external: External; kept?: External } & (
   | { kind: "text"; text: string; edits?: MessageRef; relayed?: true; replyTo?: MessageRef | PostRef; interaction?: true; attachments?: Attachment[]; /** It tags the channel's own bot (Telegram's @username): it is meant for the bot it reaches. */ tagsBot?: true;
     /** It began with the messenger's own spelling of a Household command (`!secret`), now Household's (`/secret`): a command, never a path. */ commandSpelling?: true }

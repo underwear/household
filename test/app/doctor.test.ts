@@ -102,7 +102,10 @@ test("every bot that cannot run is named, one finding each, with what it needs",
   const { paths, check } = await setup(healthy);
   mkdirSync(dirname(paths.configFile), { recursive: true });
   writeFileSync(paths.configFile, "houses:\n  work:\n    pets:\n      sibling: { agent: codex }\n      cousin: {}\n    network: { allow: [] }\n", { mode: 0o600 });
-  const bots = (await check()).filter((finding) => finding.text.startsWith("bot work/")).map((finding) => finding.text.split(" (one that ran")[0]);
+  const found = (await check()).filter((finding) => finding.text.startsWith("bot work/"));
+  // The fallback to the last working model lasts only while Household runs: said so.
+  expect(found.every((finding) => finding.text.includes("(one that has run since Household last started keeps its last working model or effort"))).toBe(true);
+  const bots = found.map((finding) => finding.text.split(" (one that has run")[0]);
   expect(bots).toEqual([
     "bot work/sibling: unavailable, needs its harness: unknown harness 'codex' (known harnesses: claude-code-tmux, codex-app-server)",
     "bot work/cousin: unavailable, needs its key: no key: name the key it runs on (key:; the Household has none: add one under keys:)",
