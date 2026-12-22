@@ -7,6 +7,7 @@ import { knownAgents } from "../../src/app/agents";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { KeeperOptions } from "../../src/app/subscription-keys";
+import { GoogleConnectors } from "../../src/app/google-connectors";
 import { openChannels } from "../../src/app/channels";
 import type { Opened } from "../../src/app/chat";
 import { WebChannel } from "../../src/channel-adapters/web";
@@ -786,27 +787,46 @@ test("a route opened to a bot that cannot run finds its mailbox: its first messa
   }
 });
 
-test("a publication that fails leaves the old one in force: a bot that ran on it goes on; one found unready, and one that never ran, are held and listed", async () => {
+test("a publication that fails leaves the old one in force: a bot that ran on it goes on; one found unready loses its access all the same and is stopped; each held one is listed", async () => {
   const { paths, config, runtime, deps } = setup();
   runtime.output = () => READY;
   const agents = new Map(knownAgents()).set("tester", tester("refuse"));
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await config.addPet("work", "signed", { key: "claude", agent: "tester" });
+  await config.addPet("work", "chair", { key: "claude" });
   const daemon = await startDaemon({ ...deps, agents });
+  const plane = planes.get(paths.stateDir)!;
   try {
-    expect((await placement(paths)).states).toEqual(["sibling running", "signed running"]);
-    // Its harness gone; a sign-in with no token (nothing keeps the tester's); a new bot that cannot run; then the
-    // gateway's certificates cannot be made.
-    await Bun.write(paths.configFile, `daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\n  sub: {provider: anthropic, value: "claude-signin:org-1"}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude, agent: gone}\n      signed: {key: sub, agent: tester}\n      cousin: {key: claude, agent: gone}\n`);
-    spyOn(planes.get(paths.stateDir)!, "reconcile").mockImplementationOnce(async () => { throw new Error("the certificates could not be made"); });
+    expect((await placement(paths)).states).toEqual(["sibling running", "signed running", "chair running"]);
+    // How the relay presented the signed-in bot to the agent API while it was placed.
+    const asSigned = relayed(paths, "signed");
+    const tools = async () => ((await (await fetch(`${policyOf(paths).agentApi}/mcp`, { method: "POST", headers: { ...asSigned, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })).json()) as { result: { tools: unknown[] } }).result.tools.length;
+    expect(await tools()).toBeGreaterThan(0);
+    // Its harness gone; a sign-in with no token (nothing keeps the tester's); a new bot that cannot run; a model typo;
+    // then the gateway's certificates cannot be made, now and on the retry.
+    await Bun.write(paths.configFile, `daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\n  sub: {provider: anthropic, value: "claude-signin:org-1"}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude, agent: gone}\n      signed: {key: sub, agent: tester}\n      cousin: {key: claude, agent: gone}\n      chair: {key: claude, model: opus-typo}\n`);
+    const failing = spyOn(plane, "reconcile").mockImplementation(async () => { throw new Error("the certificates could not be made"); });
     await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
-    expect(await placement(paths)).toEqual({ unavailable: ["cousin: harness", "signed: key"], onLast: [], states: ["sibling running", "cousin unavailable", "signed unavailable"] });
+    // Nothing of the failed reload is said as in force: chair runs as it did, not "on its last working settings".
+    expect(await placement(paths)).toEqual({ unavailable: ["cousin: harness", "signed: key"], onLast: [], states: ["sibling running", "chair running", "cousin unavailable", "signed unavailable"] });
     // The bot that ran goes on, delivered to as ever; the one held keeps what reaches it.
     expect(await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "still there?" })).not.toHaveProperty("waiting");
     await waitFor(() => runtime.execs.includes("household.work.sibling: tmux load-buffer -b household - < still there?"));
     expect(await callControl(paths.socket, "/send", { house: "work", pet: "signed", text: "and you?" })).toMatchObject({ waiting: true });
     expect(runtime.execs.some((exec) => exec.includes("< and you?"))).toBe(false);
+    // The unready one has no access left, though no publication went through: no token, no key, no caller profile;
+    // and its VM is stopped, kept.
+    expect([plane.policy.tokens!.map(({ pet }) => pet), plane.policy.keys!.map(({ pet }) => pet)]).toEqual([["sibling", "chair"], ["sibling", "chair"]]);
+    expect(await tools()).toBe(0);
+    await waitFor(() => runtime.calls.includes("stop household.work.signed"));
+    expect(runtime.containers.get("household.work.signed")!.state).toBe("stopped");
+    expect(runtime.calls.filter((call) => call.startsWith("rm"))).toEqual([]);
+    // A reload was tried again, once, and failed the same.
+    await waitFor(() => failing.mock.calls.length === 2);
+    await callControl(paths.socket, "/status");
+    expect(failing.mock.calls.length).toBe(2);
+    failing.mockRestore();
   } finally {
     await daemon.stop();
   }
@@ -1636,13 +1656,25 @@ test("a grant update that finds a bot's sign-in gone holds it and drops its toke
     expect(JSON.parse((await pending).result.content[0].text).status).toBe("temporary");
   };
   const tokens = () => policyOf(paths).tokens.map(({ pet }) => pet);
+  // Who may act through a connection, as the connectors were last told; and the reload a shrink queues, held at its
+  // publication, so what the shrink itself did shows.
+  const callers = spyOn(GoogleConnectors.prototype, "setHouses");
+  const plane = planes.get(paths.stateDir)!;
+  const publish = plane.reconcile.bind(plane);
+  const { promise: reloadHeld, resolve: letReloadGo } = Promise.withResolvers<void>();
+  let publications = 0;
   try {
     expect(tokens()).toEqual(["sibling", "chair"]);
     signedIn = false;
     runtime.calls = [];
+    spyOn(plane, "reconcile").mockImplementation(async (...args) => { if (++publications === 2) await reloadHeld; return publish(...args); });
     await grant("api.github.com");
     expect(tokens()).toEqual(["sibling"]);
+    await waitFor(() => publications === 2);
+    // In the same transition, before any reload: no connector counts it as a caller any more.
+    expect(callers.mock.calls.at(-1)![0].find((house) => house.name === "work")!.pets.map(({ name }) => name)).toEqual(["sibling"]);
     await waitFor(() => runtime.calls.includes("stop household.work.chair"));
+    letReloadGo();
     expect(await callControl(paths.socket, "/send", { house: "work", pet: "chair", text: "later" })).toMatchObject({ waiting: true });
     // Signed in again: a grant update never starts it; the next reload does.
     signedIn = true;
@@ -1653,7 +1685,7 @@ test("a grant update that finds a bot's sign-in gone holds it and drops its toke
     expect(tokens()).toEqual(["sibling", "chair"]);
     expect(runtime.calls).toContain("start household.work.chair");
     await waitFor(() => runtime.execs.includes("household.work.chair: tmux load-buffer -b household - < later"));
-  } finally { await daemon.stop(); }
+  } finally { letReloadGo(); callers.mockRestore(); await daemon.stop(); }
 }, 15_000);
 
 test("a pet removed from the config takes its temporary grants with it, out of the gateway, on the reload", async () => {
