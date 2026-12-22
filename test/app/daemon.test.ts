@@ -38,6 +38,8 @@ import { HIDDEN } from "../../src/app/inbox-masking";
 import { spyOn } from "bun:test";
 import { createServer } from "node:net";
 import { runMore } from "../../src/cli/commands";
+import { doctor } from "../../src/app/doctor";
+import { messengerSetup } from "../../src/app/channel-fields";
 import { runEndpoints } from "../../src/cli/endpoints";
 import { runInboxes } from "../../src/cli/inboxes";
 import { runConnectors } from "../../src/cli/connectors";
@@ -955,6 +957,10 @@ test("a bot given to a second workspace by hand pauses the one not running it, w
     // Again: still home, the one paused (work still runs it).
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(await pausedOf(paths)).toEqual(["home"]);
+    // `house doctor` says what the daemon did: home is paused for the bot; work, later in the file, is not blamed.
+    const fine = async () => ({ ok: true, stdout: "", stderr: "" });
+    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine, messengers: { ...messengerSetup("http://127.0.0.1:9"), checkBots: async () => [] } });
+    expect(findings.filter(({ text }) => text.startsWith("workspace "))).toEqual([{ ok: false, text: "workspace home is paused: channel 1 runs on a bot another workspace's channel gives too. Its bots wait; fix it and it starts." }]);
     await daemon.stop();
     // A start with neither running it: the later one in the file.
     daemon = await startDaemon({ ...deps, network: network() });

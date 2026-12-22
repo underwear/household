@@ -10,7 +10,7 @@ import type { MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { budgetProblems } from "../core/resources";
-import { workspaceProblemReasons } from "../core/workspace-problems";
+import { workspaceProblems } from "../core/workspace-problems";
 import { pausedWords } from "../core/resource-state";
 import type { StatusReport } from "./daemon";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
@@ -87,6 +87,8 @@ export async function doctor({ paths, config, agents, run, messengers, released,
   const mode = (statSync(paths.configFile, { throwIfNoEntry: false })?.mode ?? 0) & 0o777;
   if (mode & 0o077) findings.push({ ok: false, text: `config: others can read it (mode ${mode.toString(8)}), and it holds keys and bot tokens; chmod 600 ${paths.configFile}` });
   let household: Household | undefined;
+  /** By workspace: why its config cannot apply, each line with the workspace a shared bot's problem would go to instead. */
+  const cannot = new Map<string, { reason: string; instead?: string }[]>();
   try {
     household = await config.load();
     const { placed: pets, unavailable } = placePets(agents, household, knownChannelKinds());
@@ -94,9 +96,14 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
     // A workspace whose config cannot apply holds up no other: said on its own (what the daemon did with it, below,
     // replaces this when it runs).
+    const problems = workspaceProblems(household.houses);
     for (const house of household.houses) {
-      const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house), ...workspaceProblemReasons(household.houses, house.name)];
-      if (problems.length) findings.push({ ok: false, text: `${configCannotApply(house.name)}${problems.join("; ")} (Household pauses it until this is fixed: its bots wait)` });
+      const own = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house)].map((reason) => ({ reason }));
+      const found = problems.filter((problem) => problem.house === house.name).map(({ reason, shared }) => ({ reason, ...(shared ? { instead: shared.house } : {}) }));
+      const lines = [...own, ...found.filter((each, index) => found.findIndex((other) => other.reason === each.reason) === index)];
+      if (!lines.length) continue;
+      cannot.set(house.name, lines);
+      findings.push({ ok: false, text: cannotApply(house.name, lines.map(({ reason }) => reason)) });
     }
     // Each bot that cannot run as configured holds up nothing else: said on its own, with what it needs.
     for (const { house, pet, state } of unavailable) {
@@ -138,10 +145,15 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     );
     if (status) {
       const paused = heldFindings(status);
-      // The daemon's word on a workspace it paused replaces the config check's on it.
-      for (const { house } of status.workspacesHeld ?? []) {
+      // The daemon's word on a workspace it paused replaces the config check's on it. A bot two workspaces' channels
+      // give is the problem of the one the daemon paused for it (the one not running it), not the later one in the file.
+      const held = new Set((status.workspacesHeld ?? []).map(({ house }) => house));
+      for (const [house, lines] of cannot) {
         const at = findings.findIndex((finding) => finding.text.startsWith(configCannotApply(house)));
-        if (at >= 0) findings.splice(at, 1);
+        if (at < 0) continue;
+        const left = lines.filter(({ instead }) => instead === undefined || !held.has(instead));
+        if (held.has(house) || !left.length) findings.splice(at, 1);
+        else findings[at] = { ok: false, text: cannotApply(house, left.map(({ reason }) => reason)) };
       }
       // So does its word on a bot it runs on its last working settings: the config check, which knows no last working
       // model, finds it unavailable; the daemon's warning (below) is what holds.
@@ -210,6 +222,8 @@ const unavailableBot = (house: string, pet: string) => `bot ${house}/${pet}: una
 
 /** How the config check starts its line on a workspace whose config cannot apply. */
 const configCannotApply = (house: string) => `workspace ${house}: its config cannot apply: `;
+/** A workspace whose config cannot apply, and why, as doctor says it. */
+const cannotApply = (house: string, reasons: string[]) => `${configCannotApply(house)}${reasons.join("; ")} (Household pauses it until this is fixed: its bots wait)`;
 
 /** What the running daemon says of each workspace it paused (its config cannot apply), and why. */
 export const heldFindings = (status: Pick<StatusReport, "workspacesHeld">): Finding[] =>

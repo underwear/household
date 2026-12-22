@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test";
 import { chmodSync, lstatSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { channelRef, configDigest, ConfigStore, findChannel, NotFoundError } from "../../src/infra/config-store";
+import { configDigest, ConfigStore, NotFoundError } from "../../src/infra/config-store";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ENVIRONMENT_SETUP_MAX_BYTES } from "../../src/core/environment";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { workspaceProblems } from "../../src/core/workspace-problems";
-import { channelName } from "../../src/core/channels";
+import { callerOwner, channelName, type ChannelConfig } from "../../src/core/channels";
 import { capabilityDefinitionSchema, issuesText, scoutDefinitionSchema } from "../../src/infra/config-schema";
 import { tempDir } from "../helpers";
+
+/** A channel as read, but for the digest of its block (`ChannelConfig.block`). */
+const read = ({ block: _block, ...channel }: ChannelConfig) => channel;
 
 function store(initial?: string) {
   const path = join(tempDir(), "household.yaml");
@@ -169,7 +172,7 @@ test("a pet's title and aliases, the house's channels and owners are set from th
   const [house] = (await config.load()).houses;
   expect(house!.pets).toEqual([{ name: "sibling", title: "Sibling" }]);
   expect(house!.people).toEqual({ owners: [{ platform: "telegram", id: "100200300" }] });
-  expect(house!.channels).toEqual([{ kind: "telegram-private", name: "DM", token: "4242:work-bot-token", chat: "100200300", pets: ["sibling"] }]);
+  expect(house!.channels.map(read)).toEqual([{ kind: "telegram-private", name: "DM", token: "4242:work-bot-token", chat: "100200300", pets: ["sibling"] }]);
   await config.addChannel("work", { kind: "telegram-private", token: "4242:work-bot-token", chat: "42" }); // no pets yet
   expect((await config.load()).houses[0]!.channels.map((channel) => channel.chat)).toEqual(["100200300", "42"]);
   expect((await config.removeChannel("work", "100200300")).removed).toMatchObject({ name: "DM" }); // by its chat
@@ -184,7 +187,7 @@ test("a channel's problems no longer make the config unreadable: they are its wo
   const yaml = (channel: string, pets = "sibling:\n      diet: {title: Chef, aliases: [Šéf]}") =>
     `houses:\n  work:\n    network: {allow: []}\n    people: {owners: {telegram: [1]}}\n    pets:\n      ${pets}\n    channels:\n      - {kind: telegram-private, token: b, chat: 1, ${channel}}\n`;
   const [house] = (await store(yaml("pets: [sibling, diet], default: diet")).config.load()).houses;
-  expect(house!.channels[0]).toEqual({ kind: "telegram-private", token: "b", chat: "1", pets: ["sibling", "diet"], default: "diet" });
+  expect(read(house!.channels[0]!)).toEqual({ kind: "telegram-private", token: "b", chat: "1", pets: ["sibling", "diet"], default: "diet" });
   expect(house!.pets[1]).toEqual({ name: "diet", title: "Chef", aliases: ["Šéf"] });
   const problems = async (text: string) => workspaceProblems((await store(text).config.load()).houses).map(({ house, issue, reason }) => [house, issue.message, reason]);
   expect(await problems(yaml("pets: [sibling, diet]"))).toEqual([["work", "houses.work.channels[0]: default is required when a channel has two bots or more (one of sibling, diet)", "channel 1 has two bots or more and no default one"]]);
@@ -198,7 +201,7 @@ test("a channel's problems no longer make the config unreadable: they are its wo
   expect(workspaceProblems(chat.houses).map(({ reason }) => reason)).toEqual(["channel 1's settings: chat: must be a Telegram chat id (a private chat's: your user id, digits)"]);
   // A kind this build does not know: the channel is kept, unavailable, and nothing of its workspace is a problem.
   const unknown = await store(yaml("pets: []").replace("telegram-private", "whatsapp")).config.load();
-  expect(unknown.houses[0]!.channels[0]).toEqual({ kind: "whatsapp", token: "b", chat: "1", pets: [], unavailable: { cause: "kind" } });
+  expect(read(unknown.houses[0]!.channels[0]!)).toEqual({ kind: "whatsapp", token: "b", chat: "1", pets: [], unavailable: { cause: "kind" } });
   expect(workspaceProblems(unknown.houses)).toEqual([]);
   // An edit that adds a problem is refused with today's words; one there already holds up no other edit.
   const { config, text, path } = store(yaml("pets: [ghost]"));
@@ -435,7 +438,7 @@ test("pets and channels are changed and removed in place: comments kept; a remov
   await config.updateChannel("work", "1", { name: "DM", token: "b2" });
   let house = (await config.load()).houses[0]!;
   expect(house.pets).toEqual([{ name: "sibling", title: "Sibling", aliases: ["Sib"], model: "sonnet", mode: "manual" }, { name: "diet" }]);
-  expect(house.channels[0]).toEqual({ kind: "telegram-private", name: "DM", token: "b2", chat: "1", pets: ["sibling", "diet"], default: "diet" });
+  expect(read(house.channels[0]!)).toEqual({ kind: "telegram-private", name: "DM", token: "b2", chat: "1", pets: ["sibling", "diet"], default: "diet" });
   await config.removePet("work", "diet"); // the default, with one pet left: sibling is it now
   house = (await config.load()).houses[0]!;
   expect(house.pets.map((pet) => pet.name)).toEqual(["sibling"]);
@@ -583,9 +586,9 @@ test("owners: one there already takes the note given; a note set on {id, note} k
 
 test("a channel edit can change the house's other channels in the same write (its bot's new token)", async () => {
   const { config } = store("houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-private, token: 1:old, chat: 1}\n      - {kind: telegram-private, token: 1:old, chat: 2}\n");
-  await config.updateChannel("work", "1", { token: "1:new" }, [{ chat: "2", fields: { token: "1:new" } }]);
+  await config.updateChannel("work", "1", { token: "1:new" }, [{ index: 1, chat: "2", fields: { token: "1:new" } }]);
   expect((await config.load()).houses[0]!.channels.map((channel) => channel.token)).toEqual(["1:new", "1:new"]);
-  await config.addChannel("work", { kind: "telegram-private", token: "1:newer", chat: "3" }, [{ chat: "1", fields: { token: "1:newer" } }, { chat: "2", fields: { token: "1:newer" } }]);
+  await config.addChannel("work", { kind: "telegram-private", token: "1:newer", chat: "3" }, [{ index: 0, chat: "1", fields: { token: "1:newer" } }, { index: 1, chat: "2", fields: { token: "1:newer" } }]);
   expect((await config.load()).houses[0]!.channels.map((channel) => channel.token)).toEqual(["1:newer", "1:newer", "1:newer"]);
 });
 
@@ -844,7 +847,7 @@ test("a channel of a kind this Household doesn't have reads, kept as written and
 `;
   const { config, text, path } = store(`version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: { allow: [] }\n    pets:\n      sibling:\n    channels:\n${unknown}      - { kind: telegram-private, token: "1:a", chat: 1, pets: [sibling] }\n`);
   const [house] = (await config.load()).houses;
-  expect(house!.channels).toEqual([
+  expect(house!.channels.map(read)).toEqual([
     { kind: "matrix-room", name: "Team", token: "syt-not-a-real-token", chat: "!abc:example.org", pets: ["sibling"], unavailable: { cause: "kind" } },
     { kind: "telegram-private", token: "1:a", chat: "1", pets: ["sibling"] },
   ]);
@@ -864,7 +867,7 @@ test("a channel of a kind this Household doesn't have reads, kept as written and
   await config.removePet("work", "sibling");
   expect((await config.load()).houses[0]!.channels[0]!.pets).toEqual([]);
   expect(await text()).toContain("homeserver: https://m.example.org\n        pets: []\n        encryption: { enabled: true, devices: [ a, b ] }\n");
-  expect((await config.removeChannel("work", channelRef(0, (await config.load()).houses[0]!.channels[0]!))).removed).toMatchObject({ kind: "matrix-room", chat: "!abc:example.org" });
+  expect((await config.removeChannel("work", config.channelRef(0, (await config.load()).houses[0]!.channels))).removed).toMatchObject({ kind: "matrix-room", chat: "!abc:example.org" });
   expect(await text()).not.toContain("matrix-room");
 });
 
@@ -967,7 +970,7 @@ test("an edit that adds one more of a problem already there is refused: problems
   await expect(config.addChannel("work", { kind: "matrix-room", chat: "r" } as never)).rejects.toThrow("houses.work.channels[4].kind");
   expect(await text()).toBe(before);
   // Removing one of them is fine.
-  await config.removeChannel("work", channelRef(1, (await config.load()).houses[0]!.channels[1]!));
+  await config.removeChannel("work", config.channelRef(1, (await config.load()).houses[0]!.channels));
   expect(workspaceProblems((await config.load()).houses)).toEqual([]);
 });
 
@@ -980,10 +983,10 @@ test("an inbox on a bot a channel reads, typed in by hand, is renamed all the sa
 
 test("a channel is removed or changed by its id, which names that one channel as it is: never another on the same chat, one without a chat too; a stale id or an ambiguous chat is refused", async () => {
   const { config, text } = store(`houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n    channels:\n      - {kind: telegram-dm, token: "1:a", chat: 5, pets: [sibling]}\n      - {kind: matrix-room, chat: 5}\n      - {kind: matrix-room, homeserver: x}\n      - {kind: other-room, homeserver: y}\n`);
-  const ids = async () => (await config.load()).houses[0]!.channels.map((channel, index) => channelRef(index, channel));
+  const ids = async () => (await config.load()).houses[0]!.channels.map((_, index, all) => config.channelRef(index, all));
   const [dm, unknown, chatless] = await ids();
   // By chat: the one channel this build reads there (the unknown one on the same chat is never it).
-  expect(findChannel(await config.load(), "work", "5")).toMatchObject({ index: 0, channel: { kind: "telegram-dm" } });
+  expect(config.findChannel(await config.load(), "work", "5")).toMatchObject({ index: 0, channel: { kind: "telegram-dm" } });
   // The unknown one on chat 5, by its id: the Telegram DM stays.
   expect((await config.removeChannel("work", unknown!)).removed).toMatchObject({ kind: "matrix-room", chat: "5" });
   expect(await text()).toContain("kind: telegram-dm");
@@ -994,9 +997,79 @@ test("a channel is removed or changed by its id, which names that one channel as
   expect((await config.removeChannel("work", second!)).index).toBe(2);
   expect(await text()).toContain("homeserver: x");
   expect(await text()).not.toContain("homeserver: y");
-  await config.updateChannel("work", dm!, { name: "DM" });
+  await expect(config.updateChannel("work", dm!, { name: "DM" })).rejects.toThrow("has no such channel now"); // given before the list changed
+  await config.updateChannel("work", (await ids())[0]!, { name: "DM" });
   expect((await config.load()).houses[0]!.channels[0]!.name).toBe("DM");
   // Two channels this build reads on one chat (a hand edit): its chat names neither.
   const two = store(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "1:a", chat: 5}\n      - {kind: telegram-private, token: "2:b", chat: 5}\n`);
   await expect(two.config.removeChannel("work", "5")).rejects.toThrow("workspace 'work' has 2 channels of chat '5': name the one you mean by its id");
+});
+
+test("an id given before any channel of its house was removed is refused: two chatless channels of one kind never pass for each other (Sol's repro)", async () => {
+  const { config, text } = store(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: matrix-room, homeserver: first}\n      - {kind: matrix-room, homeserver: second}\n`);
+  const first = config.channelRef(0, (await config.load()).houses[0]!.channels);
+  await config.removeChannel("work", first);
+  expect(await text()).not.toContain("homeserver: first");
+  // The same request again: the second one is now where the first was, alike in kind and chat; it is not taken for it.
+  await expect(config.removeChannel("work", first)).rejects.toThrow("workspace 'work' has no such channel now (it was changed or removed meanwhile)");
+  expect(await text()).toContain("homeserver: second");
+});
+
+test("an HTTP endpoint with an address its kind refuses, too long or empty, is removed all the same, and nothing echoes the address", async () => {
+  const long = `a${"b".repeat(70)}`;
+  const { config, text } = store(`houses:\n  work:\n    network: {allow: []}\n    features: {httpChannels: true}\n    people:\n      owners:\n        http: [homepod]\n    channels:\n      - {kind: http-endpoint, token: "${"x".repeat(20)}", chat: "${long}", port: 8790, replyText: ok}\n      - {kind: http-endpoint, token: "${"x".repeat(20)}", chat: "", port: 8791, replyText: ok}\n      - {kind: http-endpoint, token: "${"x".repeat(20)}", chat: homepod, port: 0, replyText: ok}\n`);
+  const ids = async () => (await config.load()).houses[0]!.channels.map((_, index, all) => config.channelRef(index, all));
+  const callerOf = (removed: { kind: string; chat: string }) => callerOwner(removed);
+  const first = await config.removeChannel("work", (await ids())[0]!, callerOf).catch((error: Error) => error);
+  expect(first).not.toBeInstanceOf(Error);
+  expect(await config.removeChannel("work", (await ids())[0]!, callerOf)).toMatchObject({ index: 0 });
+  expect(await text()).not.toContain(long);
+  expect(await text()).not.toContain("port: 8791");
+  // One whose address is an owner's (its other fields refused): that owner goes with it, as with any endpoint.
+  expect((await config.removeChannel("work", (await ids())[0]!, callerOf)).ownerRemoved).toEqual({ platform: "http", id: "homepod" });
+  expect((await config.load()).houses[0]).toMatchObject({ channels: [], people: { owners: [] } });
+});
+
+test("a YAML alias that names a channel's block inside itself reads like any unknown setting: no crash, kept through an edit", async () => {
+  const { config, text } = store(`houses:\n  work:\n    network: { allow: [] }\n    channels:\n      - &room { kind: matrix-room, chat: r, self: *room, rooms: &list [ 1, *list ] }\n`);
+  expect((await config.load()).houses[0]!.channels[0]).toMatchObject({ kind: "matrix-room", unavailable: { cause: "kind" } });
+  await config.allowHost("work", "example.com");
+  expect(await text()).toContain("&room { kind: matrix-room, chat: r, self: *room, rooms: &list [ 1, *list ] }");
+});
+
+test("a channel's id is keyed by its store and made of its whole block: two chatless channels of one kind differ, and nothing of what they hold can be told from it", async () => {
+  const yaml = `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: matrix-room, homeserver: first}\n      - {kind: matrix-room, homeserver: second}\n`;
+  const { config, path } = store(yaml);
+  const channels = (await config.load()).houses[0]!.channels;
+  expect(channels[0]!.block).not.toBe(channels[1]!.block);
+  // The same channels, the second first: the id the second had at place 1 names nothing at place 1 now.
+  const second = config.channelRef(1, channels);
+  await Bun.write(path, yaml.replace("homeserver: first", "homeserver: third"));
+  await expect(config.removeChannel("work", second)).rejects.toThrow("has no such channel now");
+  // Another store (another daemon) has another key: no id of this one is good there, and the same list has other ids.
+  const other = new ConfigStore(path, knownChannelKinds());
+  const now = (await config.load()).houses[0]!.channels;
+  expect(other.channelRef(0, now)).not.toBe(config.channelRef(0, now));
+  await expect(other.removeChannel("work", config.channelRef(0, now))).rejects.toThrow("has no such channel now");
+});
+
+test("a bot joins channels by their ids, two on one chat included; another channel a token goes to is the one read at its place, or refused", async () => {
+  const { config, text } = store(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "1:a", chat: 5}\n      - {kind: telegram-group, token: "1:a", chat: "-1005", forwardGeneral: false}\n      - {kind: telegram-private, token: "2:b", chat: 5}\n`);
+  const ids = async () => (await config.load()).houses[0]!.channels.map((_, index, all) => config.channelRef(index, all));
+  await expect(config.addPet("work", "sibling", {}, ["5"])).rejects.toThrow("workspace 'work' has 2 channels of chat '5': name the one you mean by its id");
+  await config.addPet("work", "sibling", {}, [(await ids())[2]!]);
+  expect((await config.load()).houses[0]!.channels.map(({ pets }) => pets)).toEqual([[], [], ["sibling"]]);
+  // The token's other channel, by where it was read: moved meanwhile, it is refused, never another taken for it.
+  const before = await text();
+  await expect(config.updateChannel("work", (await ids())[0]!, { token: "1:c" }, [{ index: 2, chat: "-1005", fields: { token: "1:c" } }])).rejects.toThrow("has changed its channels meanwhile");
+  expect(await text()).toBe(before);
+  await config.updateChannel("work", (await ids())[0]!, { token: "1:c" }, [{ index: 1, chat: "-1005", fields: { token: "1:c" } }]);
+  expect((await config.load()).houses[0]!.channels.map(({ token }) => token)).toEqual(["1:c", "1:c", "2:b"]);
+});
+
+test("a channel's kind has no ':' and 64 characters at most: an unknown kind never takes another channel's key", async () => {
+  const yaml = (kind: string) => `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: "${kind}", chat: "D1"}\n`;
+  await expect(store(yaml("slack-private:T1")).config.load()).rejects.toThrow("✖ a channel's kind has no ':'\n  → at houses.work.channels[0].kind");
+  await expect(store(yaml("k".repeat(65))).config.load()).rejects.toThrow("✖ a channel's kind is 64 characters at most\n  → at houses.work.channels[0].kind");
+  expect((await store(yaml("k".repeat(64))).config.load()).houses[0]!.channels[0]!.unavailable).toEqual({ cause: "kind" });
 });

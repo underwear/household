@@ -137,14 +137,16 @@ export async function checkFields(
       for (const inbox of other.inboxes ?? []) {
         if (bot !== undefined && inboxBotKey(inbox.source) === bot) throw new HouseholdError(`${accepted.shown} is the bot workspace ${other.name}'s inbox ${inbox.name} reads, and an inbox's bot serves only it: use another bot`);
       }
-      for (const channel of other.channels) {
+      for (const [index, channel] of other.channels.entries()) {
+        // One this build cannot read runs no bot: what its fields hold is not weighed.
+        if (channel.unavailable) continue;
         const theirs = fieldOf(channel, key);
         if (typeof theirs !== "string") continue;
         // Of its own kind by the kind's check; of another kind of the same messenger by the bot both name (a DM's bot in a group).
         const same = channel.kind === kind ? (check.identityOf(theirs) ?? await check.identify?.(theirs)) === accepted.identity : bot !== undefined && channelBotKey(channel.kind, theirs) === bot;
         if (!same) continue;
         if (other.name !== house) throw new HouseholdError(`${accepted.shown} is workspace ${other.name}'s bot, and a bot serves one workspace`);
-        if (channel.chat !== chat && theirs !== accepted.value) also.push({ chat: channel.chat, fields: { [key]: accepted.value } });
+        if (channel.chat !== chat && theirs !== accepted.value) also.push({ index, chat: channel.chat, fields: { [key]: accepted.value } });
       }
     }
   }

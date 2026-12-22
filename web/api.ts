@@ -307,6 +307,7 @@ export const api = {
   updateOwner: (house: string, platform: string, id: string, note: string | null) => call<WriteView>("PATCH", `${under(house, "owners", platform)}/${encodeURIComponent(id)}`, { note }),
   removeOwner: (house: string, platform: string, id: string) => call<WriteView>("DELETE", `${under(house, "owners", platform)}/${encodeURIComponent(id)}`),
   /** A new pet, in the house's channels of `channels` (their chats) from the start. */
+  /** `channels`: the ids of the channels it joins (`ChannelView.id`). */
   addBot: (house: string, name: string, pet: BotFields, channels: string[] = []) => call<WriteView>("POST", `${housePath(house)}/pets`, { name, ...pet, channels }),
   updateBot: (house: string, name: string, pet: Partial<BotFields>) => call<WriteView>("PATCH", under(house, "pets", name), pet),
   /** Deletes the bot; `files`: what becomes of its home folder (archived with its memory, or deleted). */

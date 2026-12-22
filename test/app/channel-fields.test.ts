@@ -33,7 +33,7 @@ test("one bot, one house: another house's bot is refused; this house's other cha
   const both = household(house("work", [channel("1", TOKEN), channel("2", TOKEN)]), house("home", [channel("3", OTHER)]));
   await expect(checkFields(kinds, checks, "telegram-private", { token: OTHER }, { household: both, house: "work" })).rejects.toThrow("is workspace home's bot, and a bot serves one workspace");
   const rotated = await checkFields(kinds, checks, "telegram-private", { token: NEW }, { household: both, house: "work", chat: "1" });
-  expect(rotated).toEqual({ own: { token: NEW }, also: [{ chat: "2", fields: { token: NEW } }] });
+  expect(rotated).toEqual({ own: { token: NEW }, also: [{ index: 1, chat: "2", fields: { token: NEW } }] });
 });
 
 test("a token shows as its bot: its id at once, its @username once Telegram told", async () => {
