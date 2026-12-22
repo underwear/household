@@ -10,7 +10,7 @@ import { networkCard } from "../../src/app/network-requests";
 import { describe } from "../../src/app/live";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
-import { DownloadRefused, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
+import { DownloadRefused, type Choices, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
 import { type Platform, channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { headAndTail, oneLine } from "../../src/core/excerpt";
@@ -3496,6 +3496,78 @@ test("a turn in a forum topic is a conversation there: its card goes to the topi
   expect(forum!.calls.filter((call) => call.includes("Send it?"))).toEqual(["notice Project: <b>Send it?</b> {Send}{Don't send}"]);
   await chat.notice("work", "sibling", "Sibling started.", "notice", "home");
   expect(dm!.calls).toEqual(["notice 🤖 Sibling: Sibling started."]);
+  await chat.stop();
+});
+
+/** A forum of a plugin's kind (none of this build's), sibling its default bot: its topics are sibling's. */
+const ROOM: ChannelConfig = { kind: "matrix-room", token: "matrix-work", chat: "room-1", pets: ["sibling"], default: "sibling" };
+const ROOM_TOPIC = topicPlaceKey("500", channelKey(ROOM));
+const LAST_PLACE = "chat.last-place.work/sibling";
+
+/** The words posted in the house's web chat from now on (its post and notice, spied on). */
+function webWords(web: WebChannel): string[] {
+  const words: string[] = [];
+  const post = web.post.bind(web), notice = web.notice.bind(web);
+  Object.assign(web, {
+    post: (place: Place, text: string, choices?: Choices) => (words.push(text), post(place, text, choices)),
+    notice: (place: Place, text: string) => (words.push(text), notice(place, text)),
+  });
+  return words;
+}
+
+test("a bot's last place in a channel that cannot open now (its kind unknown, its fields refused, its workspace paused) survives restarts and reloads; its reply is told the channel is not open and goes nowhere else; open again, the reply goes there; only a channel gone from the config forgets it", async () => {
+  const cases: [string, ChannelConfig[], ReadonlySet<string>][] = [
+    ["kind unknown", [DM, { ...ROOM, unavailable: { cause: "kind" } }], new Set()],
+    ["fields refused", [DM, { ...ROOM, unavailable: { cause: "fields", issues: [{ path: ["houses", 0, "channels", 1, "homeserver"], message: "Required" }] } }], new Set()],
+    ["workspace paused", [DM, ROOM], new Set(["work"])],
+  ];
+  for (const [why, closed, held] of cases) {
+    const records = new SqliteStore(":memory:");
+    const withTopic = (room: FakeChannel) => Object.assign(room, { listPlaces: () => [{ id: ROOM_TOPIC, kind: "topic", title: "Project" }] });
+    // Open, the bot is written to in a topic of the room: its last place.
+    const first = setup({ records });
+    await first.chat.setHouses([work([DM, ROOM])]);
+    withTopic(first.byKey.get(`work/${channelKey(ROOM)}`)!);
+    first.chat.onDelivery({ kind: "delivered", house: "work", pet: "sibling", messages: [message({ ref: ref("in-topic") }, ROOM_TOPIC)] });
+    expect([why, records.get(LAST_PLACE)]).toEqual([why, ROOM_TOPIC]);
+    await first.chat.stop();
+
+    // A restart with the room closed, then a reload: the last place is kept, and the reply that follows it is refused
+    // as not open now: never the DM, never the web chat.
+    const down = setup({ records });
+    await down.chat.setHouses([work(closed)], held);
+    expect([why, down.byKey.has(`work/${channelKey(ROOM)}`)]).toEqual([why, false]);
+    const web = webWords(down.webs.get("work")!);
+    for (const _ of [1, 2]) {
+      expect([why, records.get(LAST_PLACE)]).toEqual([why, ROOM_TOPIC]);
+      await expect(down.chat.reply("work", "sibling", "Where to?")).rejects.toThrow(/^channel c\d+, which the message came through, is not open now; the reply was not sent$/);
+      await down.chat.setHouses([work(closed)], held);
+    }
+    expect([why, down.opened.flatMap((channel) => channel.calls), web]).toEqual([why, [], []]);
+    await down.chat.stop();
+
+    // Its plugin back (or its fields fixed, its workspace running): the reply goes to that same topic.
+    const up = setup({ records });
+    await up.chat.setHouses([work([DM, ROOM])]);
+    const room = withTopic(up.byKey.get(`work/${channelKey(ROOM)}`)!);
+    expect(await up.chat.reply("work", "sibling", "Back again")).toMatchObject({ place: expect.stringMatching(/^topic:500@c\d+$/) });
+    expect([why, room.calls, up.byKey.get(`work/${KEY}`)!.calls]).toEqual([why, ["post 🤖 Sibling: Back again"], []]);
+    await up.chat.stop();
+
+    // The room taken out of the config: only then is its last place forgotten.
+    const gone = setup({ records });
+    await gone.chat.setHouses([work([DM])]);
+    expect([why, records.get(LAST_PLACE)]).toEqual([why, undefined]);
+    await gone.chat.stop();
+  }
+});
+
+test("a bot whose one messenger chat cannot open now (its kind unknown) is told so when it replies: its words never go to the web chat instead", async () => {
+  const { chat, webs, opened } = setup();
+  await chat.setHouses([work([{ ...ROOM, unavailable: { cause: "kind" } }])]);
+  const web = webWords(webs.get("work")!);
+  await expect(chat.reply("work", "sibling", "Hello")).rejects.toThrow("channel matrix-room of workspace work is not open (see the daemon's log); the reply was not sent");
+  expect([opened.length, web]).toEqual([0, []]);
   await chat.stop();
 });
 

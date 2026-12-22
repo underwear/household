@@ -2,8 +2,9 @@
 // one of each. The expectations that hold today are tests; the ones later steps make true are `test.todo`.
 import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import type { StatusReport } from "../../src/app/daemon";
+import { channelKey, topicPlaceKey } from "../../src/core/channels";
 import { petScopedDisk } from "../../src/core/names";
 import { callControl } from "../../src/infra/control-socket";
 import { vmFindings } from "../../src/app/doctor";
@@ -77,7 +78,31 @@ test.todo("without its harness, the bot's sideworker is unavailable too, and its
 test.todo("with its harness back, the bot runs again with all of the above");
 test.todo("`house bot attach` opens a sideworker's session: today it reads the config, which has no sideworkers, and says unknown bot");
 // Other ways to lose a dependency.
-test.todo("a channel of an unknown kind keeps the bot's last place across a restart");
+test("a channel of an unknown kind keeps the bot's last place across a restart and a reload: the bot's reply that follows it is refused as not open, never sent elsewhere", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  // A plugin's channel, its plugin not in this build: the bot is in it, and was last written to in one of its topics.
+  const config = await Bun.file(f.paths.configFile).text();
+  writeFileSync(f.paths.configFile, config.replace("    channels:\n", "    channels:\n      - {kind: matrix-room, token: syt-not-a-real-token, chat: room-1, pets: [sibling]} # a plugin's\n"));
+  const topic = topicPlaceKey("500", channelKey({ kind: "matrix-room", chat: "room-1" }));
+  f.read((store) => store.set(LAST_PLACE, topic));
+  const reply = async () => (await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "reply", arguments: { text: "Where to?" } } })).result;
+  let daemon = await f.start();
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    expect(f.read((store) => store.get(LAST_PLACE))).toBe(topic);
+    await daemon.stop();
+    daemon = await f.start();
+    await callControl(f.paths.socket, "/reload");
+    expect(f.read((store) => store.get(LAST_PLACE))).toBe(topic);
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    const refused = await reply();
+    expect([refused.isError, refused.content[0].text]).toEqual([true, expect.stringMatching(/^channel c\d+, which the message came through, is not open now; the reply was not sent$/)]);
+    expect(f.channel!.calls.filter((call) => call.includes("Where to?"))).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
 
 test("a disabled bot keeps its connector bindings of every connector across reloads, and uses them again once enabled; a removed workspace takes its connections along", async () => {
   const f = await householdFixture();
