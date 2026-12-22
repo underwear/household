@@ -2181,17 +2181,19 @@ export async function startDaemon(deps: DaemonDeps) {
         // in the background, and holds it for its whole run, so two never read one bot, whatever order this reload stops
         // and starts them in; the reload waits on no lock. (What the written config gives away is followed by
         // `refreshWritten` and every write, never set here from this read, which a later write may have passed.)
-        // A workspace paused until this reload starts its inboxes only at its end, once its publication is in force: a
-        // recovery that fails leaves them unread, shown paused.
-        houseInboxes.setHouses(running(houses).filter((house) => !heldHouses.has(house.name)).map((house) => {
+        // A workspace paused until now (by the last reload, or for its inbox service still: a recovery that has not
+        // completed, a reload failed past its publication) starts its inboxes only at the end of a reload that
+        // completes: one that fails leaves them unread, shown paused, and whatever was queued for its bots is kept,
+        // nothing withdrawn by its config, until then.
+        const recovering = new Map([...houseInboxes.pausedReasons(), ...heldHouses, ...holding]);
+        const settled = (list: House[]) => list.filter((house) => !recovering.has(house.name));
+        houseInboxes.setHouses(settled(running(houses)).map((house) => {
           const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
         }));
-        // Nor is anything queued for its bots withdrawn by its config until then: a recovery that fails keeps it all.
-        withdrawInboxEvents(running(houses).filter((house) => !heldHouses.has(house.name)));
-        // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile. One
-        // this reload is to let go stays so until its end (`heldHouses` until then).
-        houseInboxes.setPaused(pausedInboxes(new Map([...heldHouses, ...holding])));
+        withdrawInboxEvents(settled(running(houses)));
+        // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile.
+        houseInboxes.setPaused(pausedInboxes(recovering));
         for (const pet of configuredWanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
         // A pet gone from the config keeps no grant: the network applied next has none of its. One withheld for an
         // overlapping share only (a temporary hold), or unavailable, keeps its grants and its requests waiting: it is still

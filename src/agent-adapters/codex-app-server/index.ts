@@ -88,7 +88,11 @@ export const codexAppServer: AgentAdapter = {
   async interrupt(exec, still) {
     // Asked right before the request goes: one held meanwhile is not interrupted (nothing reaches it).
     if (still && !still()) return { status: "fenced" };
-    const result = await control(exec, "interrupt");
+    // The guard goes with the request too: the runtime asks it right before it spawns it (after its own waits).
+    const sent = await exec([...CONTROL, "interrupt"], undefined, still);
+    if (sent.fenced) return { status: "fenced" };
+    let result: Record<string, unknown> | undefined;
+    try { result = sent.ok ? JSON.parse(sent.output) : undefined; } catch { result = undefined; }
     return { status: result?.status === "stopped" ? "stopped" : result?.status === "idle" ? "idle" : "failed" };
   },
   async dialogVisible(exec) { const state = await control(exec, "status"); return !state || state.failure !== undefined ? undefined : state.dialog === true; },

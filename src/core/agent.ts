@@ -5,7 +5,11 @@ import type { AgentKey, Provider } from "./keys";
 import type { Endpoint } from "./network-policy";
 
 /** Runs a command inside the pet's container. A command that hangs counts as failed (`ok: false`). */
-export type Exec = (command: string[], stdin?: string) => Promise<{ ok: boolean; output: string }>;
+/**
+ * Runs a command in the agent's VM. `still`: its commit guard (`CommitGuard`), asked by the runtime synchronously right
+ * before the command is spawned, after every wait of its own: refused, nothing runs and it resolves `fenced`.
+ */
+export type Exec = (command: string[], stdin?: string, still?: CommitGuard) => Promise<{ ok: boolean; output: string; fenced?: true }>;
 
 /** A public model picker entry, with the exact id passed back to the agent. */
 export interface AgentModel {

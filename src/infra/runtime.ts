@@ -16,8 +16,11 @@ export interface ContainerRuntime {
   isRunning(name: string): Promise<boolean>;
   /** All containers (running or not) matching a `key=value` label, in one call. */
   listContainers(label: string): Promise<ContainerInfo[]>;
-  /** Runs a command in a running container. A command that does not finish in time (5 s unless given) is killed and fails. */
-  exec(container: string, command: string[], stdin?: string, timeoutMs?: number): Promise<{ ok: boolean; output: string }>;
+  /**
+   * Runs a command in a running container. A command that does not finish in time (5 s unless given) is killed and
+   * fails. `still`: its commit guard, asked right before the command is spawned: refused, nothing runs (`fenced`).
+   */
+  exec(container: string, command: string[], stdin?: string, timeoutMs?: number, still?: CommitGuard): Promise<{ ok: boolean; output: string; fenced?: true }>;
   /** Runs an interactive command in a container on the caller's terminal; resolves to its exit code. */
   attach(container: string, command: string[]): Promise<number>;
   /** A container by name (running or not, Household's or not), or undefined when there is none. */

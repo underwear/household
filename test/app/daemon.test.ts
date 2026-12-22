@@ -1762,6 +1762,14 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
     expect(((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).map(({ status }) => status.paused)).toEqual([BUDGET]);
     expect((await api("POST", "/api/houses/work/inboxes/test", { ...inboxes[0]!.inbox }))!.status).toBe(400);
     expect(polls).toBe(0);
+    // Retried, and that reload's publication fails: its inboxes stay paused until a recovery completes.
+    const failingAgain = spyOn(plane, "reconcile").mockImplementation(async () => { throw new Error("the certificates could not be made"); });
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
+    failingAgain.mockRestore();
+    expect(((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).map(({ status }) => status.paused)).toEqual([BUDGET]);
+    expect((await api("POST", "/api/houses/work/inboxes/test", { ...inboxes[0]!.inbox }))!.status).toBe(400);
+    await Bun.sleep(1_500); // past a check's tick
+    expect(polls).toBe(0);
     // Fixed, and published: it runs, its inbox is read, and what waited reaches its bot.
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(await pausedOf(paths)).toEqual([]);

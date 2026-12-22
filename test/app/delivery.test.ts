@@ -512,6 +512,36 @@ test("a dialog waits for the person's answer, which goes back in the agent's ter
   }
 });
 
+test("a stop that ends a hook's dialog as the bot is held gives its agent nothing, and says why: never `stopped`", async () => {
+  const answered = Promise.withResolvers<DialogAnswer>();
+  const { delivery, asked, interrupts } = setup({ answer: () => answered.promise, visible: async () => true });
+  try {
+    const reply = delivery.onPayload("work", "sibling", { waits: question });
+    await waitFor(() => asked.length === 1);
+    // The stop ends the dialog (its card says Stopped); the hold lands as it does.
+    const stopped = await delivery.interrupt("work", "sibling", async () => {
+      await delivery.hold("work", "sibling", PAUSED_FENCE);
+      answered.resolve({ kind: "stopped" });
+      return true;
+    });
+    expect(stopped).toEqual({ status: "fenced", reason: PAUSED_FENCE });
+    expect(await reply).toEqual({}); // the hook got no answer
+    expect(interrupts).toEqual([]);
+    // Not held: the stop is given, and the turn is stopped.
+    delivery.release("work", "sibling");
+    const again = Promise.withResolvers<DialogAnswer>();
+    const second = setup({ answer: () => again.promise, visible: async () => true });
+    try {
+      const hook = second.delivery.onPayload("work", "sibling", { waits: question });
+      await waitFor(() => second.asked.length === 1);
+      expect(await second.delivery.interrupt("work", "sibling", async () => { again.resolve({ kind: "stopped" }); return true; })).toEqual({ status: "stopped" });
+      expect(await hook).toEqual({ answered: { kind: "stopped" } });
+    } finally { second.delivery.stop(); }
+  } finally {
+    delivery.stop();
+  }
+});
+
 test("a dialog left to the agent's session gets no decision; over the event rate it is still asked", async () => {
   const { delivery, asked } = setup({ eventsPerSecond: 0.1, answer: () => undefined }); // a burst of 1
   try {
@@ -2009,8 +2039,11 @@ test("a bot held while its dialog's answer is being pressed (its workspace pause
     await s.delivery.hold("work", "sibling", PAUSED_FENCE);
     expect(s.delivery.fenced("work", "sibling")).toBe(PAUSED_FENCE);
     readDone();
-    await waitFor(() => s.has("answered after the bot was held; nothing pressed") === 1);
+    await waitFor(() => s.has("got no answer from the chat, the bot held meanwhile") === 1);
     expect(pressed).toEqual([]);
+    expect(s.has("no key that answers it went (an arrow may have moved its highlight)")).toBe(1);
+    // It still waits in the terminal, and that is said (for when the hold is let go).
+    expect(s.updates.filter((update) => update.kind === "dialog" && update.dialog === "unknown" && !update.screen)).toHaveLength(1);
     // A stop while held: nothing pressed, and why.
     expect(await s.delivery.interrupt("work", "sibling", async () => false)).toEqual({ status: "fenced", reason: PAUSED_FENCE });
     // A stop under way as the hold lands: its key is not sent either.

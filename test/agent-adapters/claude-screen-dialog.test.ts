@@ -375,6 +375,16 @@ test("a hold that lands while the screen is read sends no key: the guard is aske
   const moving = fakePane(menu.no, trustReact(menu));
   expect(await chooseOnScreen(moving.exec, trust, "trust", { settleMs: 1, lookMs: 1 }, () => moving.pane.keys.length === 0)).toBe("fenced");
   expect(moving.pane.keys).toEqual([["Down"]]);
+  // Held while the runtime readies the key's command (after the adapter's own check): the runtime's guard, asked
+  // right before it spawns the command, sends nothing, and the choice is fenced.
+  let readying = false;
+  const late = fakePane(screen("perm"));
+  const runtime: Exec = async (argv, stdin, guard) => {
+    if (argv[1] === "send-keys") { readying = true; if (guard && !guard()) return { ok: false, output: "", fenced: true }; }
+    return late.exec(argv, stdin);
+  };
+  expect(await chooseOnScreen(runtime, perm, "1", { settleMs: 1, lookMs: 1 }, () => !readying)).toBe("fenced");
+  expect(late.pane.keys).toEqual([]);
   // Not held: as ever.
   const free = fakePane(screen("perm"));
   expect(await chooseOnScreen(free.exec, perm, "1", { settleMs: 1, lookMs: 1 }, () => true)).toBe("taken");
