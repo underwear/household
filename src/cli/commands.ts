@@ -180,13 +180,14 @@ export async function api<T>(paths: Paths, method: ApiCall["method"], path: stri
 }
 
 /**
- * What the CLI says of a write's answer whose workspace stays paused (`WriteView.paused`): why, and that its bots wait.
- * Nothing for any other answer.
+ * What the CLI says of a write's answer (`WriteView`) whose workspace stays paused (`paused`): why, and that its bots
+ * wait. Nothing for any other answer.
  */
 export function pausedLines(body: unknown): string[] {
   const view = (body && typeof body === "object" ? body : {}) as WriteView;
-  if (typeof view.paused !== "string") return [];
-  return [`workspace${view.house ? ` '${view.house.name}'` : ""} ${pausedWords(view.paused)}`];
+  // A write's answer only (`WriteView`, with its workspace): what else says paused (the web chat's) says it itself.
+  if (typeof view.paused !== "string" || !view.house) return [];
+  return [`workspace '${view.house.name}' ${pausedWords(view.paused)}`];
 }
 
 const enc = encodeURIComponent;

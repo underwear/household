@@ -338,8 +338,11 @@ export class Chat {
     this.live = new Live(events, live.timing ?? LIVE_TIMING, live.clock ?? CLOCK);
   }
 
-  /** Reconcile connections before moving live status to the current channel placements. */
-  async setHouses(houses: House[]): Promise<void> {
+  /**
+   * Reconcile connections before moving live status to the current channel placements. `held`: the workspaces given
+   * with their channels held back (paused), whose bots' last places are kept (`ChatChannels.setHouses`).
+   */
+  async setHouses(houses: House[], held: ReadonlySet<string> = new Set()): Promise<void> {
     await this.channels.setHouses(
       houses,
       (house, key, channel, message) => this.receive(house, key, channel, message),
@@ -348,6 +351,7 @@ export class Chat {
         await Promise.all(stopping.flatMap((channel) => [...(this.asking.get(channel) ?? [])].map((board) => this.dialogs.refuse(board, CHANNEL_GONE, "Channel disconnected"))));
         for (const channel of stopping) this.asking.delete(channel);
       },
+      held,
     );
     this.live.sync((house, pet, place) => this.channels.livePlace(house, pet, place));
   }
