@@ -1,5 +1,6 @@
-import { connectorOwner, profileOf } from "../core/agent-profile";
-import { connectorCallers, connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
+import { connectorOwner } from "../core/agent-profile";
+import { callersLost, ownerBindings, workspacePets } from "../core/connector-bindings";
+import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorWrites } from "./connector-writes";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -57,28 +58,17 @@ export class SlackConnectors {
     return { writePolicy: connectorWritePolicy(c.writePolicy, c.allowWrite === true), id: c.id, teamId: c.teamId, team: c.team, userId: c.userId, user: c.user, scopes: [...c.scopes], pets: [...c.pets], allowWrite: c.allowWrite === true, connectedAt: c.connectedAt, needsReconnect: c.needsReconnect };
   }
   /**
-   * A reload (any config write, a sideworker started or closed): only what it took away stops. Connections of a removed
-   * house and those a bot can no longer use (removed, disabled) have their reads cancelled; pending sign-ins survive unless their house is gone.
+   * A reload (any config write, a sideworker started or closed): only what it took away stops. A removed workspace's
+   * connections go; the bindings of the rest stay as the owner left them (`core/connector-bindings.ts`), and reads under
+   * way through one are cancelled only when it lost a caller. Pending sign-ins survive unless their workspace is gone.
    */
   setHouses(houses: House[]) {
-    const beforeCallers = new Map(this.read().map(c => [c.id, connectorCallers(this.houses, c.house, c.pets)]));
     this.generation++;
     const before = this.houses;
     this.houses = structuredClone(houses);
     const saved = this.read();
-    // The bots that can use a connection now: granted, still there, enabled, neither a sideworker nor a scout.
-    const usable = (all: House[], c: Connection) => c.pets.filter(p => all.find(h => h.name === c.house)?.pets.some(pet => pet.name === p && pet.enabled !== false && profileOf(pet).connectors === "own")).join(",");
     const kept = saved.filter(c => houses.some(h => h.name === c.house));
-    for (const c of saved) if (!kept.includes(c)) this.abort(c.id);
-    for (const c of kept) {
-      const pets = c.pets.filter(p => houses.find(h => h.name === c.house)?.pets.some(pet => pet.name === p && profileOf(pet).connectors === "own"));
-      if (usable(before, c) !== usable(houses, c)) this.abort(c.id);
-      c.pets = pets;
-    }
-    for (const c of kept) {
-      const after = connectorCallers(houses, c.house, c.pets);
-      if (beforeCallers.get(c.id)?.some(name => !after.includes(name))) this.abort(c.id);
-    }
+    for (const c of saved) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
     this.write(kept);
     for (const [state, pending] of this.pending) if (!houses.some(h => h.name === pending.house) || pending.expires <= this.now()) this.pending.delete(state);
   }
@@ -87,10 +77,11 @@ export class SlackConnectors {
     if (!house) throw new HouseholdError("Workspace not found");
     return house;
   }
-  private pets(house: string, names: string[]) {
-    const pets = this.house(house).pets;
-    if (names.some(name => !pets.some(p => p.name === name && profileOf(p).connectors === "own"))) throw new HouseholdError("Select configured bots from this workspace");
-    return [...new Set(names)];
+  /** The owner's choice of bots, checked: bots it may bind now, or ones bound to it already (`bound`). */
+  private pets(house: string, names: string[], bound: readonly string[] = []) {
+    const chosen = ownerBindings(this.house(house).pets, names, bound);
+    if (!chosen) throw new HouseholdError("Select configured bots from this workspace");
+    return chosen;
   }
   list(house: string) { this.house(house); return { oauthReady: !!this.clientId, connections: this.read().filter(c => c.house === house).map(c => this.view(c)) }; }
   begin(house: string, input: unknown, _origin: string, binding: string) {
@@ -159,8 +150,9 @@ export class SlackConnectors {
     }
   }
   setPets(house: string, id: string, pets: string[], policy?: ConnectorWritePolicy) {
-    const allowed = this.pets(house, pets), items = this.read();
+    const items = this.read();
     const c = items.find(c => c.house === house && c.id === id);
+    const allowed = this.pets(house, pets, c?.pets);
     if (!c) throw new HouseholdError("Connection not found");
     // Reads in progress stop only when a bot lost access (they share one controller per connection).
     const lost = c.pets.some(p => !allowed.includes(p));

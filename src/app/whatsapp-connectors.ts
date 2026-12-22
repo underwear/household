@@ -1,7 +1,8 @@
-import { connectorOwner, profileOf } from "../core/agent-profile";
+import { connectorOwner } from "../core/agent-profile";
+import { callersLost, ownerBindings, workspacePets } from "../core/connector-bindings";
 import { createHash, randomUUID } from "node:crypto";
 import QRCode from "qrcode";
-import { connectorCallers, type ConnectorWritePolicy } from "../core/connector-write-policy";
+import type { ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import { inboxFileName } from "../core/attachment";
@@ -62,26 +63,25 @@ export class WhatsAppConnectors {
     };
   }
   private house(name: string) { const h = this.houses.find(h => h.name === name); if (!h) throw new HouseholdError("Workspace not found"); return h; }
-  private pets(house: string, names: string[]) {
-    const configured = this.house(house).pets;
-    if (names.some(name => !configured.some(p => p.name === name && profileOf(p).connectors === "own"))) throw new HouseholdError("Select configured bots from this workspace");
-    return [...new Set(names)];
+  /** The owner's choice of bots, checked: bots it may bind now, or ones bound to it already (`bound`). */
+  private pets(house: string, names: string[], bound: readonly string[] = []) {
+    const chosen = ownerBindings(this.house(house).pets, names, bound);
+    if (!chosen) throw new HouseholdError("Select configured bots from this workspace");
+    return chosen;
   }
 
   /** Starts the saved connections on the first call; later, cuts off bots and workspaces that are gone. */
+  /**
+   * A reload: a removed workspace's accounts go; the bindings of the rest stay as the owner left them
+   * (`core/connector-bindings.ts`), and work under way through one stops only when it lost a caller.
+   */
   setHouses(houses: House[]) {
-    const beforeCallers = new Map(this.read().map(c => [c.id, connectorCallers(this.houses, c.house, c.pets)]));
+    const before = this.houses;
     this.houses = structuredClone(houses);
     const saved = this.read(), kept = saved.filter(c => houses.some(h => h.name === c.house));
     // A workspace removed takes its accounts along: unlinked from the phone, keys and kept chats deleted.
     for (const c of saved) if (!kept.includes(c)) { this.abort(c.id); void this.forget(c); }
-    for (const c of kept) {
-      const pets = c.pets.filter(name => houses.find(h => h.name === c.house)?.pets.some(p => p.name === name && profileOf(p).connectors === "own"));
-      if (pets.length !== c.pets.length) this.abort(c.id);
-      c.pets = pets;
-      const after = connectorCallers(houses, c.house, c.pets);
-      if (beforeCallers.get(c.id)?.some(name => !after.includes(name))) this.abort(c.id);
-    }
+    for (const c of kept) if (callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
     this.write(kept);
     for (const [id, p] of this.pairings) if (!houses.some(h => h.name === p.house)) this.drop(id);
     if (!this.started && !this.stopped) {
@@ -228,7 +228,7 @@ export class WhatsAppConnectors {
   setAccess(house: string, id: string, input: unknown) {
     const parsed = whatsappAccessSchema.safeParse(input);
     if (!parsed.success) throw new HouseholdError("bots must be a list of this workspace's bot names");
-    const pets = this.pets(house, parsed.data.pets), items = this.read(), c = items.find(c => c.house === house && c.id === id);
+    const items = this.read(), c = items.find(c => c.house === house && c.id === id), pets = this.pets(house, parsed.data.pets, c?.pets);
     if (!c) throw new HouseholdError("Connection not found");
     c.pets = pets;
     if (parsed.data.writePolicy) c.writePolicy = parsed.data.writePolicy;

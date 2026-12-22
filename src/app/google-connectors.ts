@@ -1,5 +1,6 @@
-import { connectorOwner, profileOf } from "../core/agent-profile";
-import { connectorCallers, connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
+import { connectorOwner } from "../core/agent-profile";
+import { callersLost, ownerBindings, workspacePets } from "../core/connector-bindings";
+import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorWrites } from "./connector-writes";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { basename } from "node:path";
@@ -65,17 +66,16 @@ export class GoogleConnectors {
   private view(c: Connection): GoogleConnectionView {
     return { writePolicy: connectorWritePolicy(c.writePolicy, !!c.writable?.length), id: c.id, email: c.email, services: [...c.services], writable: [...(c.writable ?? [])], pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect };
   }
+  /**
+   * A reload: a removed workspace's connections go; the bindings of the rest stay as the owner left them
+   * (`core/connector-bindings.ts`), and work under way through one stops only when it lost a caller.
+   */
   setHouses(houses: House[]) {
-    const beforeCallers = new Map(this.read().map(c => [c.id, connectorCallers(this.houses, c.house, c.pets)]));
+    const before = this.houses;
     this.houses = structuredClone(houses);
     const saved = this.read();
     const kept = saved.filter(c => houses.some(h => h.name === c.house));
-    for (const c of saved) if (!kept.includes(c)) this.abort(c.id);
-    for (const c of kept) c.pets = c.pets.filter(p => houses.find(h => h.name === c.house)?.pets.some(pet => pet.name === p && profileOf(pet).connectors === "own"));
-    for (const c of kept) {
-      const after = connectorCallers(houses, c.house, c.pets);
-      if (beforeCallers.get(c.id)?.some(name => !after.includes(name))) this.abort(c.id);
-    }
+    for (const c of saved) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
     this.write(kept);
     for (const [state, pending] of this.pending) if (!houses.some(h => h.name === pending.house) || pending.expires <= this.now()) this.pending.delete(state);
   }
@@ -95,10 +95,11 @@ export class GoogleConnectors {
     if (!house) throw new HouseholdError("Workspace not found");
     return house;
   }
-  private pets(house: string, pets: string[]) {
-    const configured = this.house(house).pets;
-    if (pets.some(name => !configured.some(p => p.name === name && profileOf(p).connectors === "own"))) throw new HouseholdError("Select configured bots from this workspace");
-    return [...new Set(pets)];
+  /** The owner's choice of bots, checked: bots it may bind now, or ones bound to it already (`bound`). */
+  private pets(house: string, pets: string[], bound: readonly string[] = []) {
+    const chosen = ownerBindings(this.house(house).pets, pets, bound);
+    if (!chosen) throw new HouseholdError("Select configured bots from this workspace");
+    return chosen;
   }
   list(house: string) {
     this.house(house);
@@ -160,8 +161,9 @@ export class GoogleConnectors {
     return googleJson(this.fetcher, "https://oauth2.googleapis.com/token", { method: "POST", body: new URLSearchParams({ client_id: this.client.id, client_secret: this.client.secret, ...params }) });
   }
   setPets(house: string, id: string, pets: string[], policy?: ConnectorWritePolicy) {
-    const allowed = this.pets(house, pets), items = this.read();
+    const items = this.read();
     const c = items.find(c => c.house === house && c.id === id);
+    const allowed = this.pets(house, pets, c?.pets);
     if (!c) throw new HouseholdError("Connection not found");
     if (policy !== undefined) c.writePolicy = connectorWritePolicySchema.parse(policy);
     c.pets = allowed; this.write(items); this.abort(id);
