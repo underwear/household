@@ -117,15 +117,24 @@ const askedText = (dialog: ScreenDialog) => (dialog.drawn ?? `${dialog.question}
  */
 export const sameAsked = (a: ScreenDialog, b: ScreenDialog) => askedText(a) === askedText(b);
 
+/** Whether `part` can be read out of `whole` by deleting characters (its characters in order, gaps allowed). */
+function subsequence(part: string, whole: string): boolean {
+  const wanted = [...part];
+  let at = 0;
+  for (const char of whole) if (at < wanted.length && char === wanted[at]) at++;
+  return at === wanted.length;
+}
+
 /**
- * Whether `next` shows something `original` did not: a line of its question or options (whitespace aside) that is
- * nowhere in the original. Only that makes it another dialog: the same one partly redrawn (options blank, the
- * footer still there), wrapped otherwise or cut short shows nothing new, and tells nothing.
+ * Whether `next` shows something `original` did not: a line of its question or options (whitespace aside) that
+ * cannot be had from the original's whole text by deleting characters. Only that makes it another dialog. A redraw
+ * that only takes away (options blanked under the footer still there, a word blanked, cut short, wrapped
+ * otherwise) shows nothing new, and tells nothing.
  */
 export function showsMore(next: ScreenDialog, original: ScreenDialog): boolean {
   const known = askedText(original);
   const lines = (next.drawn ?? `${next.question}\n${next.options.map(option => option.description ?? option.label).join("\n")}`).split("\n");
-  return lines.some(line => !RULE.test(line) && !known.includes(line.replace(/\s+/g, "")));
+  return lines.some(line => !RULE.test(line) && !subsequence(line.replace(/\s+/g, ""), known));
 }
 
 /**
