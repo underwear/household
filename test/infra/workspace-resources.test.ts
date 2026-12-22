@@ -8,10 +8,21 @@ import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { tempDir } from "../helpers";
 
 const config = { houses: { work: { resources: { cpus: 8, memoryMiB: 8192 }, network: { allow: [] }, pets: { sibling: { cpus: 2, memoryMiB: 2048, enabled: false } } } } };
-test("YAML budget validates pet reservations, including disabled pets", () => {
+test("a budget its bots go past (typed in by hand) still loads: the daemon keeps that workspace alone; an edit that goes past it is refused", async () => {
   expect(parseHousehold(config, "test").houses[0]!.resources).toEqual({ cpus: 8, memoryMiB: 8192 });
-  const invalid = structuredClone(config); invalid.houses.work.resources.cpus = 1;
-  expect(() => parseHousehold(invalid, "test")).toThrow("bot reservations exceed");
+  const over = structuredClone(config); over.houses.work.resources.cpus = 1;
+  expect(parseHousehold(over, "test").houses[0]!.resources).toEqual({ cpus: 1, memoryMiB: 8192 });
+  // Through Household, what goes past it is refused at save time, a disabled bot's reservation included.
+  const path = join(tempDir(), "household.yaml");
+  await Bun.write(path, stringify(config));
+  const store = new ConfigStore(path);
+  await expect(store.setWorkspaceResources("work", { cpus: 1, memoryMiB: 8192 })).rejects.toThrow("allocated 2 cpus");
+  // Past it already by hand: an edit that adds nothing to the excess is written (the owner can fix the rest here) ...
+  await Bun.write(path, stringify(over));
+  await store.updatePet("work", "sibling", { title: "Sibling" });
+  // ... one that adds to it, or turns on a bot that was off, is not.
+  await expect(store.updatePet("work", "sibling", { cpus: 3 })).rejects.toThrow("allocated 3 cpus");
+  await expect(store.updatePet("work", "sibling", { enabled: true })).rejects.toThrow("allocated 2 cpus");
 });
 test("budget edits cannot consume active helper reservations and preserve YAML comments", async () => {
   const path = join(tempDir(), "household.yaml");

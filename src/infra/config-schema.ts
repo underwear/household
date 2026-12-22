@@ -2,7 +2,7 @@ import { Document } from "yaml";
 import { migrateHouseSecrets } from "./config-migrations";
 import { houseInboxesSchema, telegramInboxProblems } from "../core/house-inboxes";
 import { houseFeaturesSchema, previewSettingsSchema } from "../core/house-features";
-import { workspaceResourcesSchema, workspaceBudget, petCpuSchema, petMemorySchema } from "../core/resources";
+import { workspaceResourcesSchema, petCpuSchema, petMemorySchema } from "../core/resources";
 import { validTimezone } from "../core/timezone";
 import { z } from "zod";
 import { botProblems, channelProblems, ownerPlatformNames, PLATFORMS, type Platform } from "../core/channels";
@@ -457,9 +457,9 @@ export function parseHousehold(raw: unknown, source: string): Household {
   /** Each problem with where it is: a capability's or a scout's by its index in its house's list (a draft's dry run tells its bot only its own), the rest at the config's root. */
   const problems: ConfigIssue[] = [...household.houses.flatMap(channelProblems), ...botProblems(household.houses), ...telegramInboxProblems(household.houses)].map((message) => ({ path: [], message }));
   const at = (path: PropertyKey[], message: string) => { problems.push({ path, message }); };
+  // A workspace's bots past its budget are no reason to refuse the whole config: edits through Household refuse an excess
+  // they add (`ConfigStore`), and the daemon keeps a workspace written past it at its last working config.
   for (const house of household.houses) {
-    const budget = workspaceBudget(house);
-    if (budget.reserved.cpus > budget.total.cpus || budget.reserved.memoryMiB > budget.total.memoryMiB) at([], `workspace '${house.name}': bot reservations exceed the CPU/RAM budget`);
     for (const volume of house.volumes ?? []) for (const bot of volume.bots) if (!house.pets.some(pet => pet.name === bot))
       at([], `volume '${house.name}/${volume.name}' is for unknown bot '${bot}'`);
     for (const volume of house.volumes ?? []) {
