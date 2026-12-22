@@ -5,7 +5,7 @@ import { sameOwner, type Household } from "../core/household";
 import type { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
-import { placePets, type Agents, type PlacedPet } from "./agents";
+import { placedOrRefused, placePets, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
 import { assertOwners, knownChannelKinds } from "./kinds";
 import type { StatusReport } from "./daemon";
@@ -85,7 +85,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
   let household: Household | undefined;
   try {
     household = await config.load();
-    const pets = placePets(agents, household, knownChannelKinds());
+    const pets = placedOrRefused(placePets(agents, household, knownChannelKinds()));
     assertOwners(household.houses); // an owner the config names wrong is a config error
     const houses = household.houses.map((house) => house.name).join(", ") || "none";
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length} (${paths.configFile})` });

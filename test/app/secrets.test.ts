@@ -77,7 +77,7 @@ test("a house's pets get its secrets: a placeholder in their VM, a gateway rule 
   const { config } = store();
   await config.addSecret("work", "github", { value: "ghp_real", hosts: ["github.com"], env: "GITHUB_TOKEN" });
   const household = await config.load();
-  const placed = placePets(knownAgents(), household);
+  const placed = placePets(knownAgents(), household).placed;
   const sibling = placed.find(({ pet }) => pet === "sibling")!;
   expect(sibling.secrets).toEqual([{ name: "github", hosts: [{ host: "github.com", port: 443 }], header: "authorization", env: "GITHUB_TOKEN", placeholder: "household-secret-github" }]);
   expect(placed.find(({ pet }) => pet === "cat")!.secrets).toEqual([]); // another house
@@ -161,7 +161,7 @@ test("secret names and env variables are house-local; concurrent additions canno
   ]);
   expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
   const household = await config.load();
-  const credentials = petKeys(placePets(knownAgents(), household), household.keys, new Map(), household.houses);
+  const credentials = petKeys(placePets(knownAgents(), household).placed, household.keys, new Map(), household.houses);
   expect(credentials.secrets["secret.work.github"]).toBe("first");
   expect(credentials.secrets["secret.home.github"]).toBe("second");
   expect(credentials.pets.find(pet => pet.house === "work")!.credentials.some(rule => rule.secret === "secret.home.github")).toBe(false);

@@ -22,7 +22,7 @@ test("an agent's own settings: each one it has, with one of its options; placed 
   expect(agentOf(agents, { ...pet, settings: { turbo: "on" } }, keys)).toMatchObject({ problem: "unknown setting 'turbo' for harness claude-code-tmux (its settings: claudeAiConnectors, subagentModel)" });
   expect(agentOf(agents, { ...pet, agent: plain.name, settings: { subagentModel: "haiku" } }, keys)).toMatchObject({ problem: "harness plain has no settings: leave settings out" });
   const household: Household = { daemon: {}, keys, houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ ...pet, settings: { subagentModel: "sonnet" } }], people: { owners: [] }, channels: [] }] };
-  expect(placePets(agents, household)[0]).toMatchObject({ settings: { subagentModel: "sonnet" } });
+  expect(placePets(agents, household).placed[0]).toMatchObject({ settings: { subagentModel: "sonnet" } });
 });
 
 test("the config keeps settings under the pet, checked by its agent; one is removed with null, all with null for the map, and an empty map goes", async () => {
@@ -80,8 +80,8 @@ test("a bot in a one-way channel (an HTTP endpoint) is told its closing words an
   const endpoint = { kind: "http-endpoint" as const, name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", port: 8790 };
   const household: Household = { daemon: {}, keys, houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, pets: [pet, { ...pet, name: "other" }], people: { owners: [] }, channels: [{ ...endpoint, pets: ["pet"] }] }] };
   const line = "On a one-way channel (an HTTP endpoint), if you don't use your `reply` tool, your last message of the turn is sent to the caller as your answer.";
-  const [inEndpoint, notIn] = placePets(agents, household, knownChannelKinds());
+  const [inEndpoint, notIn] = placePets(agents, household, knownChannelKinds()).placed;
   expect(inEndpoint!.instructions).toContain(line);
   expect(notIn!.instructions).not.toContain(line);
-  expect(placePets(agents, household)[0]!.instructions).not.toContain(line); // no kinds known: none is one-way
+  expect(placePets(agents, household).placed[0]!.instructions).not.toContain(line); // no kinds known: none is one-way
 });

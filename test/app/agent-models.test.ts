@@ -28,7 +28,7 @@ async function setup() {
   } };
   const agents = new Map([[adapter.name, adapter]]);
   const options = {
-    agents, configured: () => config.load(), applied: () => ({ keys: current.keys, pets: offline ? [] : placePets(agents, current) }),
+    agents, configured: () => config.load(), applied: () => ({ keys: current.keys, pets: offline ? [] : placePets(agents, current).placed }),
     exec: (house: string, pet: string) => async () => { calls.push(`${house}/${pet}`); return { ok: true, output: "" }; },
     cacheFile: file,
   };
