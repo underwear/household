@@ -6,8 +6,39 @@ import type { Exec, ScreenDialog } from "../../src/core/agent";
 import { sameScreenDialog, screenDialogOf, unnumberedKeys } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
 
 const screen = (name: string) => readFileSync(join(import.meta.dir, "screens", `${name}.txt`), "utf8");
-/** The adapter's choice, looking again every millisecond instead of every 200 (the adapter's own is tried once below). */
-const chooseFast = (exec: Exec, dialog: ScreenDialog, key: string) => chooseOnScreen(exec, dialog, key, 1);
+const plainOf = (raw: string) => raw.replace(/\x1b\[[0-9;]*m/g, "");
+/** The adapter's choice with short waits: settled over 20 ms, looks 1 ms apart (the adapter's own is tried once below). */
+const chooseFast = (exec: Exec, dialog: ScreenDialog, key: string) => chooseOnScreen(exec, dialog, key, { settleMs: 20, lookMs: 1 });
+
+type Pane = { shown: string; mode: string; keys: string[][]; frames: (string | undefined)[]; view?: () => string; failKeys?: boolean };
+/**
+ * A fake tmux pane: capture-pane shows the queued `frames` once each (undefined: the capture fails), then `view()`
+ * or `shown`; `react` gets each send-keys' keys and may change what is drawn. By default the dialog is answered.
+ */
+function fakePane(shown: string, react: (keys: string[], pane: Pane) => void = (_keys, pane) => { pane.shown = screen("idle"); }) {
+  const pane: Pane = { shown, mode: "0", keys: [], frames: [] };
+  const exec: Exec = async (argv) => {
+    if (argv[1] === "display-message") return { ok: true, output: `${pane.mode}\n` };
+    if (argv[1] === "capture-pane") {
+      if (pane.frames.length) { const frame = pane.frames.shift(); return frame === undefined ? { ok: false, output: "" } : { ok: true, output: frame }; }
+      return { ok: true, output: pane.view?.() ?? pane.shown };
+    }
+    const keys = argv.slice(4);
+    pane.keys.push(keys);
+    if (pane.failKeys) return { ok: false, output: "" };
+    react(keys, pane);
+    return { ok: true, output: "" };
+  };
+  return { pane, exec };
+}
+/** A trust menu (plain) as drawn with No selected, and with Yes. */
+const trustMenu = (plain: string) => ({ no: plain, yes: plain.replace(" ❯ No,", "   No,").replace("   Yes, I trust", " ❯ Yes, I trust") });
+/** Claude's trust menu: arrows move the highlight, Enter answers it. */
+const trustReact = (menu: { no: string; yes: string }) => (keys: string[], pane: Pane) => {
+  if (keys[0] === "Down") pane.shown = menu.yes;
+  else if (keys[0] === "Up") pane.shown = menu.no;
+  else if (keys[0] === "Enter") pane.shown = screen("idle");
+};
 
 test("Claude's permission prompt is read off the screen: what it is about, the question, and each numbered option", () => {
   const read = screenDialogOf(screen("perm"))!;
@@ -30,69 +61,61 @@ test("the plan prompt is read too, without the option that opens a field to type
   expect(screenDialogOf(screen("perm").replace("   2. Yes, and", "   5. Yes, and"))).toBeUndefined();
 });
 
-test("the unnumbered workspace-trust confirmation is readable and only an explicit choice navigates it", async () => {
+test("the unnumbered workspace-trust confirmation is readable and only an explicit choice navigates it: the arrow alone, Enter once it is highlighted", async () => {
   const raw = screen("first-run-trust-2.1.323");
-  const plain = raw.replace(/\x1b\[[0-9;]*m/g, "");
+  const plain = plainOf(raw);
   const trust = screenDialogOf(plain)!;
   expect(trust.question).toContain("Accessing workspace:\n/tmp/fresh-work");
   expect(trust.options).toEqual([{ key: "decline", label: "No, exit" }, { key: "trust", label: "Yes, I trust this folder" }]);
-  let shown = raw, mode = "0";
-  const keys: string[][] = [];
-  const exec = async (argv: string[]) => {
-    if (argv[1] === "display-message") return { ok: true, output: mode };
-    if (argv[1] === "capture-pane") return { ok: true, output: shown };
-    keys.push(argv);
-    shown = screen("idle"); // taken: the dialog is gone
-    return { ok: true, output: "" };
+  const menu = trustMenu(plain);
+  const answer = async (drawn: string, key: string) => {
+    const { pane, exec } = fakePane(drawn, trustReact(menu));
+    return { choice: await chooseFast(exec, trust, key), keys: pane.keys };
   };
-  const choose = (drawn: string, key: string) => { shown = drawn; return chooseFast(exec, trust, key); };
+  const { pane, exec } = fakePane(raw);
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toEqual(trust);
-  expect(keys).toEqual([]);
-  expect(await choose(raw, "trust")).toBe("taken");
-  expect(keys.pop()).toEqual(["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]);
-  expect(await choose(raw, "decline")).toBe("taken");
-  expect(keys.pop()).toEqual(["tmux", "send-keys", "-t", "=main:0.0", "Enter"]);
-  const yesSelected = plain.replace("❯ No, exit", "No, exit").replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
-  expect(await choose(yesSelected, "decline")).toBe("taken");
-  expect(keys.pop()).toEqual(["tmux", "send-keys", "-t", "=main:0.0", "Up", "Enter"]);
-  expect(await choose(yesSelected, "trust")).toBe("taken");
-  expect(keys.pop()).toEqual(["tmux", "send-keys", "-t", "=main:0.0", "Enter"]);
-  mode = "1";
-  expect(await choose(raw, "trust")).toBe("not-pressed");
-  mode = "0";
-  expect(await choose(raw.replace("/tmp/fresh-work", "/tmp/another-project"), "trust")).toBe("not-pressed");
-  expect(await choose(raw, "Down")).toBe("not-pressed");
-  expect(keys).toEqual([]);
+  expect(pane.keys).toEqual([]);
+  expect(await answer(menu.no, "trust")).toEqual({ choice: "taken", keys: [["Down"], ["Enter"]] });
+  expect(await answer(menu.no, "decline")).toEqual({ choice: "taken", keys: [["Enter"]] });
+  expect(await answer(menu.yes, "decline")).toEqual({ choice: "taken", keys: [["Up"], ["Enter"]] });
+  expect(await answer(menu.yes, "trust")).toEqual({ choice: "taken", keys: [["Enter"]] });
+  pane.mode = "1";
+  expect(await chooseFast(exec, trust, "trust")).toBe("not-pressed");
+  pane.mode = "0";
+  pane.shown = raw.replace("/tmp/fresh-work", "/tmp/another-project");
+  expect(await chooseFast(exec, trust, "trust")).toBe("not-pressed");
+  pane.shown = raw;
+  expect(await chooseFast(exec, trust, "Down")).toBe("not-pressed");
+  expect(pane.keys).toEqual([]);
   expect(screenDialogOf(plain.replace("Yes, I trust this folder", "Yes, execute something"))).toBeUndefined();
   expect(screenDialogOf(plain.replace("Enter to confirm · Esc to cancel", "incomplete"))).toBeUndefined();
-  shown = screen("worktree-trust-2.1.323");
-  const backstop = await claudeCodeTmux.screenDialog!.read(exec);
+  const backstopPlain = plainOf(screen("worktree-trust-2.1.323"));
+  const backstop = screenDialogOf(backstopPlain);
   expect(backstop?.options[0]?.label).toBe("No, continue without these permissions");
   expect(backstop?.question).toContain("This folder pre-approves 1 tool permission");
-  expect(await chooseFast(exec, backstop!, "trust")).toBe("taken");
-  expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]]);
+  const worktree = fakePane(backstopPlain, trustReact(trustMenu(backstopPlain)));
+  expect(await chooseFast(worktree.exec, backstop!, "trust")).toBe("taken");
+  expect(worktree.pane.keys).toEqual([["Down"], ["Enter"]]);
 });
 
 test("2.1.354's shorter trust questions, for a folder and for a worktree's repository, are read and answered the same way", async () => {
-  const first = screenDialogOf(screen("first-run-trust-2.1.354").replace(/\x1b\[[0-9;]*m/g, ""))!;
+  const first = screenDialogOf(plainOf(screen("first-run-trust-2.1.354")))!;
   expect(first.question).toContain("Trust this folder?\n/tmp/fresh-work");
   expect(first.options).toEqual([{ key: "decline", label: "No, exit" }, { key: "trust", label: "Yes, I trust this folder" }]);
-  const keys: string[][] = [];
-  const exec = async (argv: string[]) => {
-    if (argv[1] === "display-message") return { ok: true, output: "0" };
-    if (argv[1] === "capture-pane") return { ok: true, output: keys.length ? screen("idle") : screen("worktree-trust-2.1.354") };
-    keys.push(argv);
-    return { ok: true, output: "" };
-  };
+  const plain = plainOf(screen("worktree-trust-2.1.354"));
+  const { pane, exec } = fakePane(screen("worktree-trust-2.1.354"));
   const repository = await claudeCodeTmux.screenDialog!.read(exec);
   expect(repository?.question).toContain("Trust this repository?\n/home/agent/work/repos/trust-fixture");
   expect(repository?.options).toEqual([{ key: "decline", label: "No, continue without its permissions" }, { key: "trust", label: "Yes, I trust this repository" }]);
-  expect(await chooseFast(exec, repository!, "trust")).toBe("taken");
-  expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]]);
+  pane.shown = plain;
+  const menu = trustMenu(plain);
+  const answered = fakePane(plain, trustReact(menu));
+  expect(await chooseFast(answered.exec, repository!, "trust")).toBe("taken");
+  expect(answered.pane.keys).toEqual([["Down"], ["Enter"]]);
   // Only Claude's own question: other text under the same heading is not navigated.
-  const plain = screen("first-run-trust-2.1.354").replace(/\x1b\[[0-9;]*m/g, "");
-  expect(screenDialogOf(plain.replace("Files here can run code without asking.", "Something else."))).toBeUndefined();
-  expect(screenDialogOf(plain.replace("enter to confirm · esc to cancel", "incomplete"))).toBeUndefined();
+  const folder = plainOf(screen("first-run-trust-2.1.354"));
+  expect(screenDialogOf(folder.replace("Files here can run code without asking.", "Something else."))).toBeUndefined();
+  expect(screenDialogOf(folder.replace("enter to confirm · esc to cancel", "incomplete"))).toBeUndefined();
 });
 
 test("two dialogs that differ only past what the card shows are not the same", () => {
@@ -106,123 +129,118 @@ test("two dialogs that differ only past what the card shows are not the same", (
 test("an option is pressed only while the same dialog is still drawn, and never outside copy mode's back", async () => {
   const perm = screen("perm");
   const read = screenDialogOf(perm)!;
-  let shown = perm;
-  let mode = "0";
-  const keys: string[][] = [];
-  const exec = async (argv: string[]) => {
-    if (argv[1] === "display-message") return { ok: true, output: `${mode}\n` };
-    if (argv[1] === "capture-pane") return { ok: true, output: shown };
-    keys.push(argv);
-    shown = screen("idle");
-    return { ok: true, output: "" };
-  };
+  const { pane, exec } = fakePane(perm);
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toEqual(read);
   expect(await claudeCodeTmux.screenDialog!.choose(exec, read, "1")).toBe("taken");
-  expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "-l", "1"]]);
-  shown = perm;
+  expect(pane.keys).toEqual([["-l", "1"]]);
+  pane.shown = perm;
   expect(await chooseFast(exec, read, "9")).toBe("not-pressed");
-  mode = "1";
+  pane.mode = "1";
   expect(await chooseFast(exec, read, "1")).toBe("not-pressed");
-  mode = "0";
-  shown = perm.replace("date > now.txt\n╌", "rm -rf /\n╌");
+  pane.mode = "0";
+  pane.shown = perm.replace("date > now.txt\n╌", "rm -rf /\n╌");
   expect(await chooseFast(exec, read, "1")).toBe("not-pressed");
-  shown = screen("idle");
+  pane.shown = screen("idle");
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toBeUndefined();
-  expect(keys).toHaveLength(1);
+  expect(pane.keys).toHaveLength(1);
 });
 
 test("auto mode's billing notice (2.1.354, captured live) is a dialog with Continue and Cancel, answered with Enter or Esc", async () => {
   const raw = screen("classifier-billing-2.1.354");
-  const plain = raw.replace(/\x1b\[[0-9;]*m/g, "");
+  const plain = plainOf(raw);
   const notice = screenDialogOf(plain)!;
   // The card says what it is in Household's words, not the notice's.
   expect(notice.question).toContain("can't reach auto mode's free safety checks");
   expect(notice.question).toContain("billed to the account of the bot's key");
   expect(notice.options.map(option => [option.key, option.label])).toEqual([["continue", "Continue"], ["cancel", "Cancel"]]);
   expect(notice.drawn).toContain("However, this session isn't eligible because your requests go through 127.0.0.1:18080");
-  let shown = raw;
-  const keys: string[][] = [];
-  const exec = async (argv: string[]) => {
-    if (argv[1] === "display-message") return { ok: true, output: "0" };
-    if (argv[1] === "capture-pane") return { ok: true, output: shown };
-    keys.push(argv);
-    shown = screen("idle");
-    return { ok: true, output: "" };
-  };
+  const { pane, exec } = fakePane(raw);
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toEqual(notice);
-  expect(keys).toEqual([]);
+  expect(pane.keys).toEqual([]);
   expect(await chooseFast(exec, notice, "continue")).toBe("taken");
-  shown = raw;
+  pane.shown = raw;
   expect(await chooseFast(exec, notice, "cancel")).toBe("taken");
-  expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Enter"], ["tmux", "send-keys", "-t", "=main:0.0", "Escape"]]);
+  expect(pane.keys).toEqual([["Enter"], ["Escape"]]);
   // No other key, and nothing once the notice is gone or another one is drawn.
-  shown = raw;
+  pane.shown = raw;
   for (const key of ["1", "Enter", "trust", "decline"]) expect(await chooseFast(exec, notice, key)).toBe("not-pressed");
-  shown = screen("idle");
+  pane.shown = screen("idle");
   expect(await chooseFast(exec, notice, "continue")).toBe("not-pressed");
-  shown = raw.replace("127.0.0.1:18080", "gateway.example.test");
+  pane.shown = raw.replace("127.0.0.1:18080", "gateway.example.test");
   expect(await chooseFast(exec, notice, "continue")).toBe("not-pressed");
-  expect(keys).toHaveLength(2);
+  expect(pane.keys).toHaveLength(2);
   // Narrower, it wraps elsewhere: the same notice.
   const narrow = plain.replace("for classifier requests in Claude Code.", "for classifier requests\n  in Claude Code.");
   expect(screenDialogOf(narrow)?.options.map(option => option.key)).toEqual(["continue", "cancel"]);
 });
 
-/** A pane whose dialog takes the presses listed in `takes` (true: Claude took it) and stays drawn otherwise. */
-function droppingPane(drawn: string, takes: boolean[], misses = new Set<number>()) {
-  const state = { shown: drawn, keys: [] as string[][], captures: 0 };
-  const exec = async (argv: string[]) => {
-    if (argv[1] === "display-message") return { ok: true, output: "0" };
-    if (argv[1] === "capture-pane") return misses.has(++state.captures) ? { ok: false, output: "" } : { ok: true, output: state.shown };
-    state.keys.push(argv);
-    if (takes[state.keys.length - 1]) state.shown = screen("idle");
-    return { ok: true, output: "" };
-  };
-  return { state, exec };
-}
-
-test("a key Claude drops as its trust question is first drawn is pressed again, the selection read anew; taken, it is reported so", async () => {
-  const drawn = screen("worktree-trust-2.1.354");
-  const trust = screenDialogOf(drawn.replace(/\x1b\[[0-9;]*m/g, ""))!;
-  const { state, exec } = droppingPane(drawn, [false, true]);
-  expect(await chooseFast(exec, trust, "trust")).toBe("taken");
-  expect(state.keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"], ["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]]);
-  // Never more than three presses: still drawn after them, the answer did not take.
-  const stuck = droppingPane(drawn, []);
-  expect(await chooseFast(stuck.exec, trust, "decline")).toBe("not-taken");
-  expect(stuck.state.keys).toHaveLength(3);
+test("a key goes to a dialog only once it is drawn the same twice: Claude, which drops keys as it first draws one, takes it", async () => {
+  const plain = plainOf(screen("worktree-trust-2.1.354"));
+  const trust = screenDialogOf(plain)!;
+  // Still drawing: the first look shows half the menu. Keys within its first 15 ms are dropped.
+  const drawnAt = Date.now();
+  const { pane, exec } = fakePane(plain, (keys, pane) => { if (Date.now() - drawnAt >= 15 && keys[0] === "Enter") pane.shown = screen("idle"); });
+  const lines = plain.split("\n");
+  pane.frames.push(lines.slice(0, lines.findIndex(line => line.includes("❯"))).join("\n"));
+  expect(await chooseFast(exec, trust, "decline")).toBe("taken");
+  expect(pane.keys).toEqual([["Enter"]]);
+  // A dialog that never draws the same twice gets no key at all.
+  let frame = 0;
+  const restless = fakePane(plain);
+  restless.pane.view = () => `${plain}\n${++frame}`;
+  expect(await chooseOnScreen(restless.exec, trust, "decline", { settleMs: 1, lookMs: 1 })).toBe("not-pressed");
+  expect(restless.pane.keys).toEqual([]);
+  // Nor one that cannot be read at all.
+  const unread = fakePane(plain);
+  unread.pane.frames.push(...Array<undefined>(20).fill(undefined));
+  expect(await chooseOnScreen(unread.exec, trust, "decline", { settleMs: 1, lookMs: 1 })).toBe("not-pressed");
+  expect(unread.pane.keys).toEqual([]);
 });
 
-test("a press that cannot answer anything else is the only one repeated: a digit or Esc that did not take is reported, not pressed again", async () => {
+test("the trust menu gets Enter only once the owner's option is highlighted, and nothing is ever pressed again", async () => {
+  const plain = plainOf(screen("worktree-trust-2.1.354"));
+  const trust = screenDialogOf(plain)!;
+  const menu = trustMenu(plain);
+  // The arrow dropped: no Enter, which would confirm the other answer.
+  const arrowDropped = fakePane(menu.no, () => {});
+  expect(await chooseFast(arrowDropped.exec, trust, "trust")).toBe("not-taken");
+  expect(arrowDropped.pane.keys).toEqual([["Down"]]);
+  // The arrow taken, Enter dropped: not taken, and no key after it.
+  const enterDropped = fakePane(menu.no, (keys, pane) => { if (keys[0] === "Down") pane.shown = menu.yes; });
+  expect(await chooseFast(enterDropped.exec, trust, "trust")).toBe("not-taken");
+  expect(enterDropped.pane.keys).toEqual([["Down"], ["Enter"]]);
+  // Another trust question in its place, highlighted as asked, is not the one the owner answered: no Enter.
+  const swapped = fakePane(menu.no, (_keys, pane) => { pane.shown = menu.yes.replace("trust-fixture", "other-repository"); });
+  expect(await chooseFast(swapped.exec, trust, "trust")).toBe("not-taken");
+  expect(swapped.pane.keys).toEqual([["Down"]]);
+});
+
+test("after the press: taken once the input box is back or another screen holds still; a torn frame, a miss or the same dialog is not taken", async () => {
   const perm = screen("perm");
-  const { state, exec } = droppingPane(perm, []);
-  expect(await chooseFast(exec, screenDialogOf(perm)!, "1")).toBe("not-taken");
-  expect(state.keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "-l", "1"]]);
+  const read = screenDialogOf(perm)!;
+  // Another dialog follows: taken, with no second press.
+  const next = fakePane(perm, (_keys, pane) => { pane.shown = screen("plan"); });
+  expect(await chooseFast(next.exec, read, "1")).toBe("taken");
+  expect(next.pane.keys).toEqual([["-l", "1"]]);
+  // A torn frame, then the same dialog again: not taken.
+  const torn = fakePane(perm, (_keys, pane) => { pane.frames.push(perm.split("\n").slice(0, 3).join("\n")); });
+  expect(await chooseFast(torn.exec, read, "1")).toBe("not-taken");
+  expect(torn.pane.keys).toHaveLength(1);
+  // Nothing readable after the press: not taken, and not pressed blind again.
+  const blind = fakePane(perm, (_keys, pane) => { pane.frames.push(...Array<undefined>(20).fill(undefined)); });
+  expect(await chooseFast(blind.exec, read, "1")).toBe("not-taken");
+  expect(blind.pane.keys).toHaveLength(1);
+  // The press itself failing may still have delivered the key: not taken, never "not pressed".
+  const failed = fakePane(perm);
+  failed.pane.failKeys = true;
+  expect(await chooseFast(failed.exec, read, "1")).toBe("not-taken");
+  // Esc is pressed once too, and reported when the notice stays.
   const raw = screen("classifier-billing-2.1.354");
-  const notice = screenDialogOf(raw.replace(/\x1b\[[0-9;]*m/g, ""))!;
-  const cancel = droppingPane(raw, []);
-  expect(await chooseFast(cancel.exec, notice, "cancel")).toBe("not-taken");
-  expect(cancel.state.keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Escape"]]);
-  const proceed = droppingPane(raw, [false, true]);
-  expect(await chooseFast(proceed.exec, notice, "continue")).toBe("taken");
-  expect(proceed.state.keys).toHaveLength(2);
+  const stays = fakePane(raw, () => {});
+  expect(await chooseFast(stays.exec, screenDialogOf(plainOf(raw))!, "cancel")).toBe("not-taken");
+  expect(stays.pane.keys).toEqual([["Escape"]]);
 });
 
-test("a screen that cannot be read after the press is never pressed blind: nothing read first, nothing pressed; nothing read last, not taken", async () => {
-  const drawn = screen("worktree-trust-2.1.354");
-  const trust = screenDialogOf(drawn.replace(/\x1b\[[0-9;]*m/g, ""))!;
-  const first = droppingPane(drawn, [], new Set([1]));
-  expect(await chooseFast(first.exec, trust, "trust")).toBe("not-pressed");
-  expect(first.state.keys).toEqual([]);
-  // Captures 2-6 follow the first press; the sixth, its last look, fails.
-  const last = droppingPane(drawn, [], new Set([6]));
-  expect(await chooseFast(last.exec, trust, "trust")).toBe("not-taken");
-  expect(last.state.keys).toHaveLength(1);
-  // A miss in between is only a look that saw nothing: the dialog seen drawn again is pressed again.
-  const between = droppingPane(drawn, [false, true], new Set([3]));
-  expect(await chooseFast(between.exec, trust, "trust")).toBe("taken");
-  expect(between.state.keys).toHaveLength(2);
-});
 
 test("only Claude's own billing notice, word for word, is read that way: just the gateway it names may differ", () => {
   const plain = screen("classifier-billing-2.1.354").replace(/\x1b\[[0-9;]*m/g, "");

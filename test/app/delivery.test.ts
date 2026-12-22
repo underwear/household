@@ -1998,6 +1998,22 @@ test("an answer pressed on screen that did not take is not counted as answered: 
   } finally { s.delivery.stop(); }
 });
 
+test("an answer whose pressing failed midway is unknown, not counted as answered: the dialog stays open and the person is told", async () => {
+  const drawn: ScreenDialog = { question: "Ready to code?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
+  const s = setup({ visible: async () => true, answer: () => ({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] }), screenDialog: {
+    read: async () => drawn,
+    choose: async () => { throw new Error("exec timed out"); },
+  } });
+  try {
+    await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your approval for the plan" });
+    await waitFor(() => s.has("whether 1 was pressed is unknown") === 1);
+    expect(s.has("did not take")).toBe(0);
+    expect(s.has("answered from the chat")).toBe(0);
+    expect(s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown" && !update.screen)).toHaveLength(1);
+    expect(s.delivery.activity("work", "sibling")).toBe("dialog");
+  } finally { s.delivery.stop(); }
+});
+
 test("a screen-only dialog that cannot be read stays in the terminal, and the person is told so", async () => {
   const s = setup({ visible: async () => true, screenDialog: { read: async () => undefined, choose: async () => "taken" } });
   (s.delivery as unknown as { timing: { screenDialogReadsMs: number[] } }).timing.screenDialogReadsMs = [0, 1];
