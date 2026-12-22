@@ -40,6 +40,11 @@ export interface ScoutDeps {
   prepare(run: ScoutRun, secrets: Record<string,string>, inVm?: (values: readonly string[]) => void): Promise<Pet["scout"]>;
   launch(): Promise<unknown>; ready(run: ScoutRun): Promise<boolean>;
   /**
+   * Whether the run cannot run now (its bot is unavailable): it ends, cancelled, as it starts, never a failure; only
+   * what is the run's own (its disposable VM, its storage) goes.
+   */
+  held?(run: ScoutRun): boolean;
+  /**
    * The run's VM and Docker disk are to go (a deletion intent, app/deletions.ts): said before each reload that cleans
    * it up, and for every run a restart left to clean up. Without it an ended run's VM is only stopped and kept.
    */
@@ -435,7 +440,10 @@ export class Scouts {
     this.card(r,`⏳ Starting its VM${installs.length?` and installing ${installs.join(", ")}`:""}…`,true);
     await this.deps.launch();
     if(terminal(r.status))return;
-    if(!await this.deps.ready(r)){this.card(r,"❌ Could not start: its agent did not come up.");throw new Error("Scout failed to become ready");}
+    const ready=this.deps.held?.(r)?false:await this.deps.ready(r);
+    // Its bot became unavailable as it started: the run ends, cancelled, nothing but its own VM and storage gone.
+    if(!ready&&this.deps.held?.(r)){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot can't run right now. Run it again once it can.");return;}
+    if(!ready){this.card(r,"❌ Could not start: its agent did not come up.");throw new Error("Scout failed to become ready");}
     const failure=await this.deps.setupFailure?.(r);
     if(failure){
       this.update(r,n=>{n.setupFailure=this.redact(r.house,r.id,failure);});

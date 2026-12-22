@@ -586,6 +586,8 @@ export async function startDaemon(deps: DaemonDeps) {
       const current = placed.find(item => item.house === house && item.pet === pet);
       return !!current && (await current.agent.isReady(pets.exec(house, pet), current.mode)).ready;
     },
+    // It, or its bot, cannot run now: its start waits for the reload that places it again, never rolled back.
+    held: (house, pet) => unavailable.some((item) => item.house === house && item.pet === pet),
     dispatch: (caller, to, task, ref) => houseMessages.send(caller, to, task, ref),
     releaseDelivery: (house, pet) => delivery.retry(house, pet),
     pendingMessages: (house, pet) => messages.unfinished(house, pet).filter(message => message.status === "received").length,
@@ -717,6 +719,8 @@ export async function startDaemon(deps: DaemonDeps) {
     discard: run=>discardVm(run.house,run.id,"scout",placementOf({role:"scout",parent:run.parent}),run.parent),
     discarding: run=>deletions.has(run.house,run.id),
     ready: async run=>{const p=placed.find(p=>p.house===run.house&&p.pet===run.id);return !!p&&(await p.agent.isReady(pets.exec(run.house,run.id),p.mode)).ready;},
+    // Its bot is unavailable (the run with it): it ends, cancelled, as it starts.
+    held: run=>unavailable.some(item=>item.house===run.house&&item.pet===run.id),
     isIdle: async (house,id)=>{const p=placed.find(p=>p.house===house&&p.pet===id);return p?.agent.isIdle?p.agent.isIdle(pets.exec(house,id)):false;},
     remove: run=>{scoutSetup.delete(`${run.house}/${run.id}`);return scoutStorage.deleteRun(run.house,run.id);},
     closedNotice: run=>chat.prepareSideworkerCloseNotice(run.house,run.id,"Scout"),
@@ -1784,7 +1788,10 @@ export async function startDaemon(deps: DaemonDeps) {
   // and again as it starts: what the config as written gives away now, a write made outside the daemon included.
   const reload = async () => {
     await refreshWritten();
-    return enqueue(() => refreshWritten().then(() => reloadJob()).finally(releaseGateHolds));
+    const warnings = await enqueue(() => refreshWritten().then(() => reloadJob()).finally(releaseGateHolds));
+    // A sideworker's start that waited for its bot goes on once a reload placed them again.
+    sideworkers.resumeStarts();
+    return warnings;
   };
   const reloadJob = async () => {
       // microsandbox's storage moved since the start (or had no baseline then): nothing of this reload runs, no deletion

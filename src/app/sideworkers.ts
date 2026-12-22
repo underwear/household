@@ -139,6 +139,11 @@ export interface SideworkerDeps {
   /** A git worktree for the worker, made in the parent's VM; undefined when `cwd` is in no repository. */
   makeWorktree?(house: string, parent: string, cwd: string, name: string): Promise<SideworkerWorktree | undefined>;
   ready(house: string, pet: string): Promise<boolean>;
+  /**
+   * Whether the worker cannot run now (it, or its bot, is unavailable): its start waits, kept, for the reload that
+   * places it again (`resumeStarts`), never rolled back.
+   */
+  held?(house: string, pet: string): boolean;
   /** Confirm the worker's destination exists before handing it any task. */
   ensurePlace?(house: string, pet: string): Promise<void>;
   dispatch(caller: PetIdentity, to: string, task: string, ref?: MessageRef): Promise<unknown>;
@@ -452,6 +457,19 @@ export class Sideworkers {
       try { this.deps.log(`sideworker notice to ${house}/${pet} not delivered: ${error instanceof Error ? error.message : String(error)}`); } catch { /* stopping */ }
     }
   }
+  /** Whether the worker cannot run now: its start waits, kept (logged once per try). */
+  private held(house: string, name: string): boolean {
+    if (!this.deps.held?.(house, name)) return false;
+    this.deps.log(`sideworker ${house}/${name}: its start waits: its bot can't run right now (it goes on once it can)`);
+    return true;
+  }
+  /**
+   * The starts that wait for their worker to be placed again (`held`), resumed once it is: after every reload. One
+   * running already, closing, or still held is left as it is.
+   */
+  resumeStarts(): void {
+    for (const worker of this.records) if (worker.starting && !worker.closing && !this.starts.has(`${worker.house}/${worker.name}`) && !this.deps.held?.(worker.house, worker.name)) this.resume(worker, !worker.announcement);
+  }
   /** Settles once the worker's background start did (up with its task, or failed and rolled back). */
   started(house: string, name: string): Promise<void> { return this.starts.get(`${house}/${name}`) ?? Promise.resolve(); }
   /**
@@ -471,12 +489,15 @@ export class Sideworkers {
     try {
       try {
         await this.deps.reload();
+        if (this.held(house, name)) return;
         await this.deps.ensurePlace?.(house, name);
         if (!await this.deps.ready(house, name)) throw new HouseholdError("Sideworker VM started, but its harness did not become ready");
         await this.deps.dispatch(caller, name, task, sideworkerTaskRef(record));
         this.patch(record, { starting: undefined });
         this.deps.releaseDelivery?.(house, name);
       } catch (error) {
+        // Not a failure of its start: it cannot run now (its bot became unavailable meanwhile). It waits, kept.
+        if (this.held(house, name)) return;
         // Its parent and the chat read this: a refusal's words, or a ref to the log for anything else.
         const reason = this.botErrors.text(error, { house, pet: record.parent, what: `the start of sideworker ${name}` });
         try { this.patch(record, { closing: true }); }
