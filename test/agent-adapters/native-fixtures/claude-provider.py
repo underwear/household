@@ -1,10 +1,25 @@
 """Synthetic provider inside a network-disabled QA container; no provider credentials."""
-import json, time, threading
+import json, os, time, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 root = Path('/tmp/qa')
 root.mkdir(exist_ok=True)
 lock = threading.Lock()
+def claim_step(body):
+    """The step the test published for this request (next.json), or {}. Claimed by renaming it away before it is read,
+    so a step published while a request looks is never removed unread; one this request does not match goes back,
+    unless a newer one was published meanwhile."""
+    scenario, claimed = root / 'next.json', root / f'next.{threading.get_ident()}.{time.monotonic_ns()}.json'
+    try: os.rename(scenario, claimed)
+    except FileNotFoundError: return {}
+    step = json.loads(claimed.read_text())
+    eligible = body.get('stream') and body.get('tools')
+    if step.get('match') and step['match'] not in json.dumps([m for m in body.get('messages', []) if m.get('role') == 'user'][-1:], ensure_ascii=False): eligible = False
+    if not eligible:
+        try: os.link(claimed, scenario)
+        except FileExistsError: pass
+    claimed.unlink()
+    return step if eligible else {}
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_GET(self): self.respond({})
@@ -25,12 +40,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.split('?')[0].endswith('/messages'): return self.respond({})
         with lock:
             with (root / 'requests.jsonl').open('a') as f: f.write(json.dumps(body) + '\n')
-            scenario = root / 'next.json'
-            step = json.loads(scenario.read_text()) if scenario.exists() else {}
-            eligible = body.get('stream') and body.get('tools')
-            if step.get('match') and step['match'] not in json.dumps([m for m in body.get('messages', []) if m.get('role') == 'user'][-1:], ensure_ascii=False): eligible = False
-            if eligible and scenario.exists(): scenario.unlink()
-            if not eligible: step = {}
+            step = claim_step(body)
         time.sleep(step.get('delay', 0))
         content = step.get('content', [{'type': 'text', 'text': 'QA_DONE'}])
         stop = 'tool_use' if any(b['type'] == 'tool_use' for b in content) else 'end_turn'

@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { chooseOnScreen, claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import type { Exec, ScreenDialog } from "../../src/core/agent";
 import { sameScreenDialog, screenDialogOf, unnumberedKeys } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
 
 const screen = (name: string) => readFileSync(join(import.meta.dir, "screens", `${name}.txt`), "utf8");
+/** The adapter's choice, looking again every millisecond instead of every 200 (the adapter's own is tried once below). */
+const chooseFast = (exec: Exec, dialog: ScreenDialog, key: string) => chooseOnScreen(exec, dialog, key, 1);
 
 test("Claude's permission prompt is read off the screen: what it is about, the question, and each numbered option", () => {
   const read = screenDialogOf(screen("perm"))!;
@@ -39,26 +42,26 @@ test("the unnumbered workspace-trust confirmation is readable and only an explic
     if (argv[1] === "display-message") return { ok: true, output: mode };
     if (argv[1] === "capture-pane") return { ok: true, output: shown };
     keys.push(argv);
+    shown = screen("idle"); // taken: the dialog is gone
     return { ok: true, output: "" };
   };
+  const choose = (drawn: string, key: string) => { shown = drawn; return chooseFast(exec, trust, key); };
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toEqual(trust);
   expect(keys).toEqual([]);
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, trust, "trust")).toBe(true);
+  expect(await choose(raw, "trust")).toBe("taken");
   expect(keys.pop()).toEqual(["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]);
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, trust, "decline")).toBe(true);
+  expect(await choose(raw, "decline")).toBe("taken");
   expect(keys.pop()).toEqual(["tmux", "send-keys", "-t", "=main:0.0", "Enter"]);
-  shown = plain.replace("❯ No, exit", "No, exit").replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, trust, "decline")).toBe(true);
+  const yesSelected = plain.replace("❯ No, exit", "No, exit").replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
+  expect(await choose(yesSelected, "decline")).toBe("taken");
   expect(keys.pop()).toEqual(["tmux", "send-keys", "-t", "=main:0.0", "Up", "Enter"]);
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, trust, "trust")).toBe(true);
+  expect(await choose(yesSelected, "trust")).toBe("taken");
   expect(keys.pop()).toEqual(["tmux", "send-keys", "-t", "=main:0.0", "Enter"]);
   mode = "1";
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, trust, "trust")).toBe(false);
+  expect(await choose(raw, "trust")).toBe("not-pressed");
   mode = "0";
-  shown = raw.replace("/tmp/fresh-work", "/tmp/another-project");
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, trust, "trust")).toBe(false);
-  shown = raw;
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, trust, "Down")).toBe(false);
+  expect(await choose(raw.replace("/tmp/fresh-work", "/tmp/another-project"), "trust")).toBe("not-pressed");
+  expect(await choose(raw, "Down")).toBe("not-pressed");
   expect(keys).toEqual([]);
   expect(screenDialogOf(plain.replace("Yes, I trust this folder", "Yes, execute something"))).toBeUndefined();
   expect(screenDialogOf(plain.replace("Enter to confirm · Esc to cancel", "incomplete"))).toBeUndefined();
@@ -66,7 +69,7 @@ test("the unnumbered workspace-trust confirmation is readable and only an explic
   const backstop = await claudeCodeTmux.screenDialog!.read(exec);
   expect(backstop?.options[0]?.label).toBe("No, continue without these permissions");
   expect(backstop?.question).toContain("This folder pre-approves 1 tool permission");
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, backstop!, "trust")).toBe(true);
+  expect(await chooseFast(exec, backstop!, "trust")).toBe("taken");
   expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]]);
 });
 
@@ -77,14 +80,14 @@ test("2.1.354's shorter trust questions, for a folder and for a worktree's repos
   const keys: string[][] = [];
   const exec = async (argv: string[]) => {
     if (argv[1] === "display-message") return { ok: true, output: "0" };
-    if (argv[1] === "capture-pane") return { ok: true, output: screen("worktree-trust-2.1.354") };
+    if (argv[1] === "capture-pane") return { ok: true, output: keys.length ? screen("idle") : screen("worktree-trust-2.1.354") };
     keys.push(argv);
     return { ok: true, output: "" };
   };
   const repository = await claudeCodeTmux.screenDialog!.read(exec);
   expect(repository?.question).toContain("Trust this repository?\n/home/agent/work/repos/trust-fixture");
   expect(repository?.options).toEqual([{ key: "decline", label: "No, continue without its permissions" }, { key: "trust", label: "Yes, I trust this repository" }]);
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, repository!, "trust")).toBe(true);
+  expect(await chooseFast(exec, repository!, "trust")).toBe("taken");
   expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]]);
   // Only Claude's own question: other text under the same heading is not navigated.
   const plain = screen("first-run-trust-2.1.354").replace(/\x1b\[[0-9;]*m/g, "");
@@ -110,17 +113,19 @@ test("an option is pressed only while the same dialog is still drawn, and never 
     if (argv[1] === "display-message") return { ok: true, output: `${mode}\n` };
     if (argv[1] === "capture-pane") return { ok: true, output: shown };
     keys.push(argv);
+    shown = screen("idle");
     return { ok: true, output: "" };
   };
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toEqual(read);
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, read, "1")).toBe(true);
+  expect(await claudeCodeTmux.screenDialog!.choose(exec, read, "1")).toBe("taken");
   expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "-l", "1"]]);
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, read, "9")).toBe(false);
+  shown = perm;
+  expect(await chooseFast(exec, read, "9")).toBe("not-pressed");
   mode = "1";
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, read, "1")).toBe(false);
+  expect(await chooseFast(exec, read, "1")).toBe("not-pressed");
   mode = "0";
   shown = perm.replace("date > now.txt\n╌", "rm -rf /\n╌");
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, read, "1")).toBe(false);
+  expect(await chooseFast(exec, read, "1")).toBe("not-pressed");
   shown = screen("idle");
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toBeUndefined();
   expect(keys).toHaveLength(1);
@@ -141,23 +146,82 @@ test("auto mode's billing notice (2.1.354, captured live) is a dialog with Conti
     if (argv[1] === "display-message") return { ok: true, output: "0" };
     if (argv[1] === "capture-pane") return { ok: true, output: shown };
     keys.push(argv);
+    shown = screen("idle");
     return { ok: true, output: "" };
   };
   expect(await claudeCodeTmux.screenDialog!.read(exec)).toEqual(notice);
   expect(keys).toEqual([]);
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, "continue")).toBe(true);
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, "cancel")).toBe(true);
+  expect(await chooseFast(exec, notice, "continue")).toBe("taken");
+  shown = raw;
+  expect(await chooseFast(exec, notice, "cancel")).toBe("taken");
   expect(keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Enter"], ["tmux", "send-keys", "-t", "=main:0.0", "Escape"]]);
   // No other key, and nothing once the notice is gone or another one is drawn.
-  for (const key of ["1", "Enter", "trust", "decline"]) expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, key)).toBe(false);
+  shown = raw;
+  for (const key of ["1", "Enter", "trust", "decline"]) expect(await chooseFast(exec, notice, key)).toBe("not-pressed");
   shown = screen("idle");
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, "continue")).toBe(false);
+  expect(await chooseFast(exec, notice, "continue")).toBe("not-pressed");
   shown = raw.replace("127.0.0.1:18080", "gateway.example.test");
-  expect(await claudeCodeTmux.screenDialog!.choose(exec, notice, "continue")).toBe(false);
+  expect(await chooseFast(exec, notice, "continue")).toBe("not-pressed");
   expect(keys).toHaveLength(2);
   // Narrower, it wraps elsewhere: the same notice.
   const narrow = plain.replace("for classifier requests in Claude Code.", "for classifier requests\n  in Claude Code.");
   expect(screenDialogOf(narrow)?.options.map(option => option.key)).toEqual(["continue", "cancel"]);
+});
+
+/** A pane whose dialog takes the presses listed in `takes` (true: Claude took it) and stays drawn otherwise. */
+function droppingPane(drawn: string, takes: boolean[], misses = new Set<number>()) {
+  const state = { shown: drawn, keys: [] as string[][], captures: 0 };
+  const exec = async (argv: string[]) => {
+    if (argv[1] === "display-message") return { ok: true, output: "0" };
+    if (argv[1] === "capture-pane") return misses.has(++state.captures) ? { ok: false, output: "" } : { ok: true, output: state.shown };
+    state.keys.push(argv);
+    if (takes[state.keys.length - 1]) state.shown = screen("idle");
+    return { ok: true, output: "" };
+  };
+  return { state, exec };
+}
+
+test("a key Claude drops as its trust question is first drawn is pressed again, the selection read anew; taken, it is reported so", async () => {
+  const drawn = screen("worktree-trust-2.1.354");
+  const trust = screenDialogOf(drawn.replace(/\x1b\[[0-9;]*m/g, ""))!;
+  const { state, exec } = droppingPane(drawn, [false, true]);
+  expect(await chooseFast(exec, trust, "trust")).toBe("taken");
+  expect(state.keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"], ["tmux", "send-keys", "-t", "=main:0.0", "Down", "Enter"]]);
+  // Never more than three presses: still drawn after them, the answer did not take.
+  const stuck = droppingPane(drawn, []);
+  expect(await chooseFast(stuck.exec, trust, "decline")).toBe("not-taken");
+  expect(stuck.state.keys).toHaveLength(3);
+});
+
+test("a press that cannot answer anything else is the only one repeated: a digit or Esc that did not take is reported, not pressed again", async () => {
+  const perm = screen("perm");
+  const { state, exec } = droppingPane(perm, []);
+  expect(await chooseFast(exec, screenDialogOf(perm)!, "1")).toBe("not-taken");
+  expect(state.keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "-l", "1"]]);
+  const raw = screen("classifier-billing-2.1.354");
+  const notice = screenDialogOf(raw.replace(/\x1b\[[0-9;]*m/g, ""))!;
+  const cancel = droppingPane(raw, []);
+  expect(await chooseFast(cancel.exec, notice, "cancel")).toBe("not-taken");
+  expect(cancel.state.keys).toEqual([["tmux", "send-keys", "-t", "=main:0.0", "Escape"]]);
+  const proceed = droppingPane(raw, [false, true]);
+  expect(await chooseFast(proceed.exec, notice, "continue")).toBe("taken");
+  expect(proceed.state.keys).toHaveLength(2);
+});
+
+test("a screen that cannot be read after the press is never pressed blind: nothing read first, nothing pressed; nothing read last, not taken", async () => {
+  const drawn = screen("worktree-trust-2.1.354");
+  const trust = screenDialogOf(drawn.replace(/\x1b\[[0-9;]*m/g, ""))!;
+  const first = droppingPane(drawn, [], new Set([1]));
+  expect(await chooseFast(first.exec, trust, "trust")).toBe("not-pressed");
+  expect(first.state.keys).toEqual([]);
+  // Captures 2-6 follow the first press; the sixth, its last look, fails.
+  const last = droppingPane(drawn, [], new Set([6]));
+  expect(await chooseFast(last.exec, trust, "trust")).toBe("not-taken");
+  expect(last.state.keys).toHaveLength(1);
+  // A miss in between is only a look that saw nothing: the dialog seen drawn again is pressed again.
+  const between = droppingPane(drawn, [false, true], new Set([3]));
+  expect(await chooseFast(between.exec, trust, "trust")).toBe("taken");
+  expect(between.state.keys).toHaveLength(2);
 });
 
 test("only Claude's own billing notice, word for word, is read that way: just the gateway it names may differ", () => {

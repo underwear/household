@@ -90,6 +90,18 @@ export function unnumberedKeys(plain: string, key: string): string[] | undefined
   return key === "continue" ? ["Enter"] : key === "cancel" ? ["Escape"] : undefined;
 }
 
+/**
+ * Whether `key` may be pressed again on this screen when the very same dialog is still drawn a second after the
+ * first press: Claude drops keys that reach a dialog in the moment it is first drawn. Only where a second press
+ * cannot answer anything else: the startup trust question and the billing notice's Continue (Enter) come once per
+ * session, and a stray Enter or arrow reaches only the input box. Never a digit (the next permission prompt may be
+ * the same text, and its owner did not answer it), and never Esc (twice on the input box opens another menu).
+ */
+export function repeatable(plain: string, key: string): boolean {
+  if (workspaceTrustOf(plain)) return true;
+  return key === "continue" && !!classifierBillingOf(plain);
+}
+
 /** The dialog at the bottom of a plain (no colours) screen, if its options can be answered safely. */
 export function screenDialogOf(plain: string): ScreenDialog | undefined {
   const unnumbered = workspaceTrustOf(plain)?.dialog ?? classifierBillingOf(plain);

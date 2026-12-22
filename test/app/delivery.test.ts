@@ -1966,7 +1966,7 @@ test("a dialog only seen on screen is read off it and put to the person; their c
   const pressed: string[] = [];
   const s = setup({ visible: async () => visible, answer: () => ({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] }), screenDialog: {
     read: async () => (visible ? drawn : undefined),
-    choose: async (_exec, dialog, key) => { pressed.push(key); visible = false; return dialog === drawn; },
+    choose: async (_exec, dialog, key) => { pressed.push(key); visible = false; return dialog === drawn ? "taken" : "not-pressed"; },
   } });
   try {
     await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" });
@@ -1980,8 +1980,26 @@ test("a dialog only seen on screen is read off it and put to the person; their c
   } finally { s.delivery.stop(); }
 });
 
+test("an answer pressed on screen that did not take is not counted as answered: the dialog stays open and the person is told", async () => {
+  const drawn: ScreenDialog = { question: "Ready to code?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
+  const pressed: string[] = [];
+  const s = setup({ visible: async () => true, answer: () => ({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] }), screenDialog: {
+    read: async () => drawn,
+    choose: async (_exec, _dialog, key) => { pressed.push(key); return "not-taken"; },
+  } });
+  try {
+    await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your approval for the plan" });
+    await waitFor(() => s.has("did not take on screen (1)") === 1);
+    expect(pressed).toEqual(["1"]);
+    expect(s.has("answered from the chat")).toBe(0);
+    expect(s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown" && !update.screen)).toHaveLength(1);
+    expect(s.updates.some(update => update.kind === "dialog" && update.dialog === undefined)).toBe(false);
+    expect(s.delivery.activity("work", "sibling")).toBe("dialog");
+  } finally { s.delivery.stop(); }
+});
+
 test("a screen-only dialog that cannot be read stays in the terminal, and the person is told so", async () => {
-  const s = setup({ visible: async () => true, screenDialog: { read: async () => undefined, choose: async () => true } });
+  const s = setup({ visible: async () => true, screenDialog: { read: async () => undefined, choose: async () => "taken" } });
   (s.delivery as unknown as { timing: { screenDialogReadsMs: number[] } }).timing.screenDialogReadsMs = [0, 1];
   try {
     await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" });
@@ -2022,7 +2040,7 @@ test("Claude Code's auto-mode billing notice becomes the owner's card: Continue 
 
 test("a late hint that something waits on screen, with the input box back, goes quietly: no notice, no card, nothing held", async () => {
   let looks = 0;
-  const s = setup({ visible: async () => { looks++; return false; }, screenDialog: { read: async () => undefined, choose: async () => true } });
+  const s = setup({ visible: async () => { looks++; return false; }, screenDialog: { read: async () => undefined, choose: async () => "taken" } });
   try {
     await s.post({ kind: "dialog-hint", summary: "Auto mode has a classifier billing notice to acknowledge" });
     await waitFor(() => looks === 1);
@@ -2043,7 +2061,7 @@ test("a hint that comes while a permission waits is kept, and the screen is look
   const s = setup({
     visible: async () => visible,
     answer: () => (++asks === 1 ? permission.promise : { kind: "answers", answers: [{ chosen: ["Cancel"] }] }),
-    screenDialog: { read: async () => (visible ? drawn : undefined), choose: async (_exec, _dialog, key) => { pressed.push(key); visible = false; return true; } },
+    screenDialog: { read: async () => (visible ? drawn : undefined), choose: async (_exec, _dialog, key) => { pressed.push(key); visible = false; return "taken"; } },
   });
   try {
     const waiting = s.delivery.onPayload("work", "sibling", { waits: { kind: "permission", tool: "Bash", detail: "rm -rf build" } });
@@ -2082,7 +2100,7 @@ test("a burst of hints makes one look at the screen, and one more after it at mo
 test("a look at the screen for a hint that returns after a restart opens no dialog and tells nobody", async () => {
   let looks = 0;
   const seen = Promise.withResolvers<boolean>();
-  const s = setup({ visible: async () => { looks++; return seen.promise; }, screenDialog: { read: async () => ({ question: "Billing?", options: [{ key: "a", label: "A" }, { key: "b", label: "B" }] }), choose: async () => true } });
+  const s = setup({ visible: async () => { looks++; return seen.promise; }, screenDialog: { read: async () => ({ question: "Billing?", options: [{ key: "a", label: "A" }, { key: "b", label: "B" }] }), choose: async () => "taken" } });
   try {
     await s.post({ kind: "dialog-hint", summary: "Auto mode has a classifier billing notice to acknowledge" });
     await waitFor(() => looks === 1);
@@ -2102,7 +2120,7 @@ function screenSetup(answer: (signal?: AbortSignal) => Promise<DialogAnswer | un
   const drawn: ScreenDialog = { question: "Do you want to proceed?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
   const s = setup({ visible: async () => state.visible, answer, screenDialog: {
     read: async () => (state.visible ? drawn : undefined),
-    choose: async (_exec, _dialog, key) => { state.pressed.push(key); state.visible = false; return true; },
+    choose: async (_exec, _dialog, key) => { state.pressed.push(key); state.visible = false; return "taken"; },
   } });
   const unknown = () => s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" });
   const notices = () => s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown" && !update.screen).length;

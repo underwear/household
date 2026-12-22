@@ -840,8 +840,12 @@ export class Delivery {
         this.report({ kind: "dialog", house, pet, dialog: "unknown" });
         return;
       }
-      if (!(await screen.choose(this.execIn(house, pet), read, chosen.key).catch(() => false))) {
-        this.events.info(`${name}: the dialog on screen changed before its answer came; nothing pressed`);
+      const choice = await screen.choose(this.execIn(house, pet), read, chosen.key).catch(() => "not-taken" as const);
+      if (choice !== "taken") {
+        // Either way it still waits in the terminal, and the person is told so: never counted as answered.
+        this.events.info(choice === "not-pressed"
+          ? `${name}: the dialog on screen changed before its answer came; nothing pressed`
+          : `${name}: the answer from the chat did not take on screen (${chosen.key}); the dialog stays in the terminal`);
         this.report({ kind: "dialog", house, pet, dialog: "unknown" });
         return;
       }
