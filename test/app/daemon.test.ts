@@ -1688,6 +1688,56 @@ test("a grant update that finds a bot's sign-in gone holds it and drops its toke
   } finally { letReloadGo(); callers.mockRestore(); await daemon.stop(); }
 }, 15_000);
 
+test("a stop queued for a bot found unable to run never stops it once a reload ahead of it placed it again", async () => {
+  const { paths, config, runtime, deps, channels, lines } = setup();
+  runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester("refuse"));
+  let signedIn = true;
+  // The sign-in as the keeper finds it when it starts, published once `gate` (if any) lets it.
+  let gate: Promise<void> | undefined;
+  let keeping = false;
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => {
+    const now = signedIn, waits = gate;
+    keeping = true;
+    await waits;
+    for (const { name } of keys) await onToken(name, now ? "token-of-the-sign-in" : undefined);
+    return { stop() {} };
+  }]]);
+  await config.createHouse("work");
+  await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await connect(config, "work");
+  const daemon = await startDaemon({ ...deps, agents, keepers, networkResolve: async () => ["140.82.112.6"] });
+  try {
+    const { promise, resolve: letGo } = Promise.withResolvers<void>();
+    signedIn = false;
+    gate = promise;
+    keeping = false;
+    runtime.calls = [];
+    // A grant update: it finds the sign-in gone (once its keeper answers).
+    const channel = channels.get("work")!;
+    const before = channel.calls.length;
+    const pending = callMcp(paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain: "api.github.com", reason: "GitHub API for the requested issue lookup" } } });
+    await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach api.github.com</b>")));
+    await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
+    await waitFor(() => keeping);
+    // Meanwhile a reload is asked for, and the bot signs in again: that reload runs before the stop the update queues.
+    gate = undefined;
+    const reloading = callControl(paths.socket, "/reload");
+    await Bun.sleep(100);
+    signedIn = true;
+    letGo();
+    await pending;
+    await reloading;
+    await callControl(paths.socket, "/reload"); // after the stop's turn, and the reload it queued
+    // (Its new token relaunched it once, as any new token does; the queued stop did nothing.)
+    expect(lines.filter((line) => line.includes("work/chair: stopped, not started"))).toEqual([]);
+    expect(policyOf(paths).tokens.map(({ pet }) => pet)).toEqual(["sibling", "chair"]);
+    expect(runtime.containers.get("household.work.chair")!.state).toBe("running");
+  } finally { await daemon.stop(); }
+}, 15_000);
+
 test("a pet removed from the config takes its temporary grants with it, out of the gateway, on the reload", async () => {
   const { paths, config, runtime, deps, channels } = setup();
   runtime.output = () => READY;
