@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { claudeCodeTmux, inputBox } from "../../src/agent-adapters/claude-code-tmux";
-import type { Exec } from "../../src/core/agent";
+import { sameScreenDialog } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
+import type { Exec, ScreenDialog } from "../../src/core/agent";
 
 // E2E_CLAUDE_TMUX=1 bun test test/agent-adapters/claude-tmux-native.test.ts
 // Build the current adapter as household-qa-claude:0.9.3 first. No real accounts or network.
@@ -26,11 +27,29 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     while (Date.now() < end) { if (await check()) return; await Bun.sleep(100); }
     throw new Error(`Timed out: ${label}\n${await screen().catch(() => "no pane")}`);
   }
-  const setNext = (step: object) => run(["sh", "-c", "cat > /tmp/qa/next.json"], JSON.stringify(step));
+  // The fake provider polls these files and parses them as soon as they exist: write each one whole under another
+  // name and rename it into place. `cat > file` creates it empty first, and a PermissionRequest hook that reads that
+  // gets no answer, so claude leaves the dialog to a person and the turn never ends.
+  const put = (file: string, value: object) => run(["sh", "-c", 'cat > "$1.part" && mv "$1.part" "$1"', "sh", `/tmp/qa/${file}`], JSON.stringify(value));
+  const setNext = (step: object) => put("next.json", step);
+  const decide = (decision: object) => put("decision.json", decision);
   // A long paste reaches the hook whole inside Claude's <pasted_content id="…"> envelope (2.1.332): its body is the prompt.
   const promptOf = (h: { prompt?: string }) => h.prompt?.trim().match(/^<pasted_content id=(["'])([^"']+)\1>\n?([\s\S]*?)\n?<\/pasted_content(?: id=\1\2\1)?>$/)?.[3] ?? h.prompt;
   const accepted = async (text: string) => (await hooks()).some(h => h.hook_event_name === "UserPromptSubmit" && promptOf(h) === text);
   const idle = () => until(() => claudeCodeTmux.isIdle!(exec), "idle input");
+  // Claude drops keys that reach a dialog in the moment it is first drawn (2.1.354: no sign of it on screen), and
+  // nothing on screen tells when it starts taking them; a loaded runner widens that moment. Answer, and answer
+  // again while the very same dialog is still drawn a second later (`choose` reads the selection anew each time).
+  async function answer(dialog: ScreenDialog, key: string, label: string) {
+    expect(await claudeCodeTmux.screenDialog!.choose(exec, dialog, key)).toBe(true);
+    let pressed = Date.now();
+    await until(async () => {
+      const shown = await claudeCodeTmux.screenDialog!.read(exec);
+      if (!shown || !sameScreenDialog(shown, dialog)) return true;
+      if (Date.now() - pressed >= 1_000) { await claudeCodeTmux.screenDialog!.choose(exec, shown, key); pressed = Date.now(); }
+      return false;
+    }, label);
+  }
   async function done(text: string) {
     await until(async () => {
       const all = await hooks();
@@ -51,7 +70,9 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     await run(["env", "HOUSEHOLD_INSTRUCTIONS=stale", "HOUSEHOLD_MODEL=stale", "tmux", "new-session", "-d", "-s", "preexisting", "sleep", "infinity"]);
     await docker(["exec", "-d", name, "household-entrypoint"]);
     await until(async () => (await claudeCodeTmux.isReady(exec)).ready, "startup");
-    const launched = JSON.parse(await run(["python3", "-I", "-c", 'import glob,json; matches=[]\nfor path in glob.glob("/proc/[0-9]*/cmdline"):\n try: args=open(path,"rb").read().split(b"\\0")\n except OSError: continue\n if b"--append-system-prompt" in args: matches.append([a.decode() for a in args])\nprint(json.dumps(matches))']));
+    // A child claude has just forked shows claude's own arguments until it execs (often caught on a loaded runner):
+    // count the launches, not their children.
+    const launched = JSON.parse(await run(["python3", "-I", "-c", 'import glob,json; matches={}\nfor path in glob.glob("/proc/[0-9]*/cmdline"):\n try: args=open(path,"rb").read().split(b"\\0"); stat=open(path[:-7]+"stat").read()\n except OSError: continue\n if b"--append-system-prompt" in args: matches[path.split("/")[2]]=(stat.rsplit(")",1)[1].split()[1], [a.decode() for a in args])\nprint(json.dumps([args for parent, args in matches.values() if parent not in matches]))']));
     expect(launched).toHaveLength(1);
     expect(launched[0][launched[0].indexOf("--append-system-prompt") + 1]).toBe(instructions);
     expect(launched[0][launched[0].indexOf("--model") + 1]).toBe("sonnet");
@@ -111,7 +132,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     await until(() => claudeCodeTmux.dialogVisible(exec), "permission drawn");
     expect((await claudeCodeTmux.send(exec, "must not approve", () => true)).status).toBe("refused");
     expect((await hooks()).some(h => h.hook_event_name === "PostToolUse" && h.tool_use_id === "toolu_read_permission")).toBe(false);
-    await run(["sh", "-c", "cat > /tmp/qa/decision.json"], JSON.stringify({ behavior: "deny", message: "QA denied" }));
+    await decide({ behavior: "deny", message: "QA denied" });
     await done("read external file");
 
     await setNext({ delay: 5, match: "interrupt this" });
@@ -150,7 +171,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     await until(async () => (await hooks()).some(h => h.hook_event_name === "PermissionRequest" && h.tool_name === "AskUserQuestion"), "question hook");
     await until(() => claudeCodeTmux.dialogVisible(exec), "question drawn");
     expect((await claudeCodeTmux.send(exec, "must not answer a question", () => true)).status).toBe("refused");
-    await run(["sh", "-c", "cat > /tmp/qa/decision.json"], JSON.stringify({ behavior: "allow", updatedInput: { ...question, answers: { "Which color?": "Blue" } } }));
+    await decide({ behavior: "allow", updatedInput: { ...question, answers: { "Which color?": "Blue" } } });
     await done("ask a question");
     expect((await hooks()).find(h => h.hook_event_name === "PostToolUse" && h.tool_use_id === "toolu_question")?.tool_response.answers).toEqual({ "Which color?": "Blue" });
 
@@ -171,7 +192,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     expect((await claudeCodeTmux.send(racingExec, "never submit during dialog", () => permitted)).status).toBe("stuck");
     expect(await accepted("never submit during dialog")).toBe(false);
     expect((await hooks()).some(h => h.hook_event_name === "PostToolUse" && h.tool_use_id === "toolu_late")).toBe(false);
-    await run(["sh", "-c", "cat > /tmp/qa/decision.json"], JSON.stringify({ behavior: "deny", message: "QA denied" }));
+    await decide({ behavior: "deny", message: "QA denied" });
     await until(async () => !(await screen()).includes("esc to interrupt") && inputBox(await screen()) !== undefined, "permission dismissed");
     await run(["tmux", "send-keys", "-t", "=main:0.0", "C-u"]); // clear the deliberately stuck draft
     await idle();
@@ -213,7 +234,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     expect(claudeCodeTmux.dialogs!.ask(planHook)).toMatchObject({ kind: "plan" });
     await until(() => claudeCodeTmux.dialogVisible(exec), "plan drawn");
     expect((await claudeCodeTmux.send(exec, "must not approve a plan", () => true)).status).toBe("refused");
-    await run(["sh", "-c", "cat > /tmp/qa/decision.json"], JSON.stringify({ behavior: "deny", message: "QA revise plan" }));
+    await decide({ behavior: "deny", message: "QA revise plan" });
     await done("propose a plan");
 
     // Exercise the reported mode as well: shared memory is readable in native auto.
@@ -253,7 +274,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     await upload("toolu_billing_continue", "upload then continue");
     expect((await claudeCodeTmux.send(exec, "upload then continue", () => true)).status).toBe("sent");
     const proceed = await billingNotice();
-    expect(await claudeCodeTmux.screenDialog!.choose(exec, proceed, "continue")).toBe(true);
+    await answer(proceed, "continue", "billing notice continued");
     await done("upload then continue");
     expect(await acknowledged()).toBeNumber();
     expect((await hooks()).some(h => h.hook_event_name === "PermissionDenied" && h.tool_use_id === "toolu_billing_continue")).toBe(true);
@@ -300,11 +321,11 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
       return (await claudeCodeTmux.screenDialog!.read(exec))!;
     };
     const decline = await untrust();
-    expect(await claudeCodeTmux.screenDialog!.choose(exec, decline, "decline")).toBe(true);
+    await answer(decline, "decline", "decline taken");
     await until(async () => (await claudeCodeTmux.isReady(exec)).ready, "decline project permissions");
     expect(JSON.parse(await run(["cat", "/home/worker/.claude.json"])).projects[repository]?.hasTrustDialogAccepted).not.toBe(true);
     const accept = await untrust();
-    expect(await claudeCodeTmux.screenDialog!.choose(exec, accept, "trust")).toBe(true);
+    await answer(accept, "trust", "trust taken");
     await until(async () => (await claudeCodeTmux.isReady(exec)).ready, "accept project permissions");
     expect(JSON.parse(await run(["cat", "/home/worker/.claude.json"])).projects[repository].hasTrustDialogAccepted).toBe(true);
 
