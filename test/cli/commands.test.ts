@@ -204,7 +204,7 @@ test("house channel chats: the groups a channel's bot sees, from the daemon's on
   const at = "/api/houses/work/chat-watches";
   const { paths, calls, said } = await daemon({
     [`POST ${at}`]: { status: 201, body: { id: "w1", bot: "@family_bot" } },
-    [`GET ${at}/w1`]: { body: { status: "live", chats: [{ id: "-1001", title: "Work ⟨U+202E⟩", type: "group with topics", at: 2 }, { id: "-42", title: "Family", type: "group", at: 1 }] } },
+    [`GET ${at}/w1`]: { body: { status: "live", chats: [{ id: "-1001", title: "Work ⟨U+202E⟩", type: "group with topics", at: 2, byOwner: true }, { id: "-42", title: "Family", type: "group", at: 1, byOwner: false }] } },
   });
   expect(await runMore(paths, "channel", ["chats", "work", "100200300"], {})).toBe(true);
   expect(calls).toEqual([
@@ -212,30 +212,51 @@ test("house channel chats: the groups a channel's bot sees, from the daemon's on
     { method: "GET", path: `${at}/w1` },
     { method: "DELETE", path: `${at}/w1` },
   ]);
-  expect(said).toEqual(["the groups @family_bot has seen while its channels run:", "-1001  group with topics  Work ⟨U+202E⟩", "-42  group  Family"]);
+  expect(said).toEqual(["the groups @family_bot has seen while its channels run:", "-1001  group with topics  Work ⟨U+202E⟩  (added by an owner)", "-42  group  Family  (added by someone else)"]);
 });
 
 test("house channel chats for a new bot's token: watched, each group printed once as it is found, until the watch ends; a failure is the command's", async () => {
   const at = "/api/houses/work/chat-watches";
   const reads = [
     { status: "watching", chats: [] },
-    { status: "watching", chats: [{ id: "-42", title: "Family", type: "group", at: 1 }] },
-    { status: "ended", chats: [{ id: "-7", title: "Club", type: "supergroup", at: 2 }, { id: "-42", title: "Family", type: "group", at: 1 }] },
+    { status: "watching", chats: [{ id: "-42", title: "Family", type: "group", at: 1, byOwner: true }] },
+    { status: "ended", chats: [{ id: "-42", title: "Family", type: "group", at: 1, byOwner: true }, { id: "-7", title: "Club", type: "supergroup", at: 2, byOwner: false }], note: "nobody looked at it for a while" },
   ];
   const answers: Record<string, { status?: number; body: unknown }> = { [`POST ${at}`]: { status: 201, body: { id: "w2", bot: "@new_bot" } } };
   Object.defineProperty(answers, `GET ${at}/w2`, { enumerable: true, get: () => ({ body: reads.length > 1 ? reads.shift() : reads[0] }) });
   const { paths, calls, said } = await daemon(answers);
-  expect(await runMore(paths, "channel", ["chats", "work"], { kind: "telegram-plain-group", token: " 4242:token " })).toBe(true);
+  const asked: string[] = [];
+  // The token is read as a secret (hidden on a terminal, or piped in), never taken from the command line.
+  const secret = async (what: string) => (asked.push(what), "4242:token");
+  expect(await runMore(paths, "channel", ["chats", "work"], { kind: "telegram-plain-group" }, secret)).toBe(true);
+  expect(asked).toEqual(["Bot token"]);
   expect(calls[0]).toEqual({ method: "POST", path: at, body: { kind: "telegram-plain-group", token: "4242:token" } });
   expect(calls.at(-1)).toEqual({ method: "DELETE", path: `${at}/w2` });
-  expect(said).toEqual(["watching @new_bot for up to two minutes: add it to a group and write there (Ctrl-C stops)", "-42  group  Family", "-7  supergroup  Club"]);
+  expect(said).toEqual(["watching @new_bot for up to two minutes: add it to a group, or mention it there (Ctrl-C stops)", "-42  group  Family  (added by an owner)", "-7  supergroup  Club  (added by someone else)", "stopped: nobody looked at it for a while"]);
 
   const failing = await daemon({ [`POST ${at}`]: { status: 201, body: { id: "w3", bot: "@new_bot" } }, [`GET ${at}/w3`]: { body: { status: "failed", chats: [], error: "Telegram getUpdates failed (409): Conflict" } } });
-  await expect(runMore(failing.paths, "channel", ["chats", "work"], { kind: "telegram-group", token: "4242:token" })).rejects.toThrow("(409)");
+  await expect(runMore(failing.paths, "channel", ["chats", "work"], { kind: "telegram-group" }, secret)).rejects.toThrow("(409)");
   expect(failing.calls.at(-1)).toEqual({ method: "DELETE", path: `${at}/w3` });
   const refused = await daemon({ [`POST ${at}`]: { status: 400, body: { error: "Telegram Bot DM has no list of the chats its bot sees: type the chat's id" } } });
-  await expect(runMore(refused.paths, "channel", ["chats", "work"], { kind: "telegram-dm", token: "4242:token" })).rejects.toThrow("has no list of the chats");
-  await expect(runMore(refused.paths, "channel", ["chats", "work", "-42"], { kind: "telegram-group" })).rejects.toThrow("name the channel's chat, or a new channel's --kind");
-  await expect(runMore(refused.paths, "channel", ["chats", "work"], {})).rejects.toThrow("name the channel's chat, or a new channel's --kind");
-  await expect(runMore(refused.paths, "channel", ["chats", "work", "-42"], { token: "4242:token" })).rejects.toThrow("--token is for a bot no channel");
+  await expect(runMore(refused.paths, "channel", ["chats", "work"], { kind: "telegram-dm" }, secret)).rejects.toThrow("has no list of the chats");
+  await expect(runMore(refused.paths, "channel", ["chats", "work", "-42"], { kind: "telegram-group" }, secret)).rejects.toThrow("name the channel's chat, or a new channel's --kind");
+  await expect(runMore(refused.paths, "channel", ["chats", "work"], {}, secret)).rejects.toThrow("name the channel's chat, or a new channel's --kind");
+  for (const args of [["chats", "work"], ["chats", "work", "-42"]]) {
+    await expect(runMore(refused.paths, "channel", args, { kind: "telegram-group", token: "4242:token" }, secret)).rejects.toThrow("a bot token never goes on the command line");
+  }
+  expect(refused.calls.filter((call) => call.method === "POST")).toHaveLength(1); // only the DM kind's, refused by the daemon
+});
+
+test("house channel set takes a new token as a secret (--token -), never its value from the command line", async () => {
+  const { paths, calls } = await daemon();
+  const secret = async (what: string) => (what === "Bot token" ? "4242:new-token" : "xapp-new");
+  await expect(runMore(paths, "channel", ["set", "work", "100200300"], { token: "4242:in-argv" }, secret)).rejects.toThrow("--token takes no value on the command line");
+  await expect(runMore(paths, "channel", ["set", "work", "100200300"], { "app-token": "xapp-in-argv" }, secret)).rejects.toThrow("--app-token takes no value on the command line");
+  await expect(runMore(paths, "channel", ["set", "work", "100200300"], { token: "-", "app-token": "-" }, secret)).rejects.toThrow("one token at a time");
+  expect(await runMore(paths, "channel", ["set", "work", "100200300"], { token: "-", note: "rotated" }, secret)).toBe(true);
+  expect(await runMore(paths, "channel", ["set", "work", "TTEST:DONE"], { "app-token": "-" }, secret)).toBe(true);
+  expect(calls).toEqual([
+    { method: "PATCH", path: "/api/houses/work/channels/100200300", body: { note: "rotated", token: "4242:new-token" } },
+    { method: "PATCH", path: "/api/houses/work/channels/TTEST%3ADONE", body: { appToken: "xapp-new" } },
+  ]);
 });

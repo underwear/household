@@ -87,9 +87,9 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  add or remove an allowlist entry: host, host:port (443 when left out),
                                  '*.example.com' (its subdomains at any depth, not example.com itself), or
                                  '*' / '*:*' (any public host on 443 / any port; never private addresses)
-  house channel add <workspace> --kind telegram-dm|telegram-private|telegram-group|telegram-plain-group|slack-private [--app-token <xapp-token>] [--token <bot token>] --chat <id> [--bots a,b] [--default a] [--name <name>] [--note <text>]
-                                 a chat of the workspace: a private chat with a bot (its token from @BotFather, from
-                                 stdin when --token is left out, checked with Telegram as the web UI does; chat:
+  house channel add <workspace> --kind telegram-dm|telegram-private|telegram-group|telegram-plain-group|slack-private [--app-token <xapp-token>] --chat <id> [--bots a,b] [--default a] [--name <name>] [--note <text>]
+                                 a chat of the workspace: a private chat with a bot (its token from @BotFather, pasted
+                                 when asked or piped in, never on the command line; checked with Telegram as the web UI does; chat:
                                  your Telegram user id), its bots (default: who gets unaddressed messages, and General
                                  with --forward-general on; needed with two or more)
   house channel rm <workspace> <chat>  remove the workspace's channel of that chat
@@ -352,7 +352,7 @@ async function main(argv: string[]): Promise<void> {
     return notifyDaemon(paths);
   }
   // The old secret files: an agent's key and a bot's token moved into household.yaml.
-  if (command === "secret" && args.length > 0 && !["add", "set", "rm"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token `house channel add --token`");
+  if (command === "secret" && args.length > 0 && !["add", "set", "rm"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`");
   if (command === "key" && args[0] === "add" && args.length === 2 && values.provider) {
     const houses = keyWorkspaces(values.houses);
     const after = await config.addKey(args[1]!, { provider: values.provider, value: await keyValue(values.value), note: values.note, houses });
@@ -443,11 +443,13 @@ async function main(argv: string[]): Promise<void> {
     const pets = values.pets?.split(",").map((pet) => pet.trim()).filter(Boolean);
     const { kind, chat, default: first, name } = values;
     if (kind === "http-endpoint") throw new UsageError("an HTTP endpoint (beta) has its own commands: house endpoint add");
+    // The shell's history and the process list keep a command line: a bot token is pasted (hidden) or piped in.
+    if (values.token !== undefined) throw new UsageError("a bot token never goes on the command line, where the shell's history and the process list keep it: leave --token out, and paste it when asked (hidden) or pipe it in");
     const household = await config.load();
     if (!findHouse(household, args[1]!)) throw new HouseholdError(`unknown workspace '${args[1]}'`); // before Telegram is asked
     // The web's checks: the token's shape, then Telegram (the bot, Threaded Mode), one bot per house by its id.
     if (kind === "slack-private" && !values["app-token"]) throw new UsageError("Slack requires --app-token (xapp-…). You can also configure it through Channels in the admin.");
-    const given = { token: values.token ?? (await readStdin()), ...(kind === "slack-private" ? { appToken: values["app-token"]! } : {}) };
+    const given = { token: await readStdin(), ...(kind === "slack-private" ? { appToken: values["app-token"]! } : {}) };
     const { own, also } = await checkFields(knownChannelKinds(), channelChecks(process.env.HOUSEHOLD_TELEGRAM_API), kind, given, { household, house: args[1]! });
     await config.addChannel(args[1]!, { kind, ...own, chat: chat.trim(), pets, default: first, name, note: values.note?.trim() || undefined }, also);
     console.log(`workspace '${args[1]}' is in chat ${chat} (bots: ${pets?.join(", ") || "none yet"})`);
