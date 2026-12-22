@@ -1403,6 +1403,115 @@ test("pausing keeps a store-only mailbox of a bot its edit left out: what is sen
   }
 }, 15_000);
 
+/** A workspace with its bot in a Telegram chat, a pending request of that bot for api.github.com, and the gateway's publications recorded. */
+async function stagedGrantSetup() {
+  const env = setup();
+  const { paths, runtime, deps, channels } = env;
+  runtime.output = () => READY;
+  const chat = `    channels:\n      - {kind: telegram-private, token: "${BOT}", chat: 1, pets: [sibling]}\n`;
+  await Bun.write(paths.configFile, houses(workspace("work", { more: chat, pets: ["sibling: {key: claude}"] })));
+  const daemon = await startDaemon({ ...deps, networkResolve: async () => ["140.82.112.6"] });
+  const plane = planes.get(paths.stateDir)!;
+  const channel = channels.get("work")!;
+  const before = channel.calls.length;
+  const pending = callMcp(paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain: "api.github.com", reason: "GitHub API for the requested issue lookup" } } });
+  await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach api.github.com</b>")));
+  const published: string[] = [];
+  const original = plane.reconcile.bind(plane);
+  let hold: Promise<void> | undefined;
+  let fail: Error | undefined;
+  let entered: (() => void) | undefined;
+  spyOn(plane, "reconcile").mockImplementation(async (...args: Parameters<typeof plane.reconcile>) => {
+    for (const spec of args[0]) for (const { pet, entry } of spec.grants ?? []) published.push(`${pet} ${entry.host}`);
+    entered?.();
+    if (hold) await hold;
+    if (fail) { const error = fail; fail = undefined; throw error; }
+    return original(...args);
+  });
+  const stored = () => JSON.stringify(JSON.parse(deps.records.get("network.temporary-grants.v1") ?? "[]"));
+  return {
+    ...env, daemon, plane, channel, pending, published, stored,
+    press: () => channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min"),
+    answer: async () => JSON.parse((await pending).result.content[0].text),
+    /** The next publication waits until released; resolves once one has entered. */
+    holdNext: () => { let release!: () => void; hold = new Promise<void>((resolve) => { release = resolve; }); const inside = new Promise<void>((resolve) => { entered = resolve; }); return { inside, release: () => { hold = undefined; entered = undefined; release(); } }; },
+    failNext: (error: Error) => { fail = error; },
+  };
+}
+
+test("a bot deleted while its grant is staged gets nothing: the grant is never saved nor published, and a bot made again under its name has none", async () => {
+  const f = await stagedGrantSetup();
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(f.paths.socket, "/api", { method, path, body });
+  try {
+    // The approval's own check of the config is held, after the request's other checks passed ...
+    const load = f.config.load.bind(f.config);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let reached!: () => void;
+    const checking = new Promise<void>((resolve) => { reached = resolve; });
+    let armed = true;
+    const loads = spyOn(f.config, "load").mockImplementation(async () => {
+      if (armed) { armed = false; reached(); await gate; }
+      return load();
+    });
+    await f.press();
+    await checking;
+    // ... and meanwhile the bot is deleted.
+    const forgetBot = f.deps.records.forgetBot.bind(f.deps.records);
+    let forgotten!: () => void;
+    const gone = new Promise<void>((resolve) => { forgotten = resolve; });
+    spyOn(f.deps.records, "forgetBot").mockImplementation((...args: Parameters<typeof forgetBot>) => { const result = forgetBot(...args); forgotten(); return result; });
+    const removing = api("DELETE", "/api/houses/work/pets/sibling?files=keep");
+    // Its grants and pending requests are forgotten (its request aborted) while the approval's check is still held.
+    await gone;
+    release();
+    expect((await removing)!.status).toBeLessThan(300);
+    expect((await f.answer()).status).not.toBe("temporary");
+    loads.mockRestore();
+    expect(f.published.filter((grant) => grant.includes("api.github.com"))).toEqual([]);
+    expect(f.stored()).not.toContain("api.github.com");
+    // Made again under its name: it inherits nothing.
+    expect((await api("POST", "/api/houses/work/pets", { name: "sibling", key: "claude" }))!.status).toBe(201);
+    await callControl<ReloadReport>(f.paths.socket, "/reload");
+    expect(f.published.filter((grant) => grant.includes("api.github.com"))).toEqual([]);
+    expect(f.stored()).not.toContain("api.github.com");
+  } finally {
+    await f.daemon.stop();
+  }
+}, 15_000);
+
+test("a grant that cannot be saved is published nowhere, and its request fails", async () => {
+  const f = await stagedGrantSetup();
+  try {
+    const set = f.deps.records.set.bind(f.deps.records);
+    const saving = spyOn(f.deps.records, "set").mockImplementation((key: string, value: string) => { if (key === "network.temporary-grants.v1") throw new Error("disk full"); return set(key, value); });
+    await f.press();
+    expect((await f.answer()).status).toBe("failed");
+    saving.mockRestore();
+    expect(f.published.filter((grant) => grant.includes("api.github.com"))).toEqual([]);
+    expect(f.plane.policy.rules.flatMap((rule) => rule.grants ?? [])).toEqual([]);
+    expect(f.stored()).not.toContain("api.github.com");
+  } finally {
+    await f.daemon.stop();
+  }
+}, 15_000);
+
+test("a grant whose publication fails after it was saved is taken back: neither saved nor in force, and its request fails", async () => {
+  const f = await stagedGrantSetup();
+  try {
+    f.failNext(new Error("the certificates could not be made"));
+    await f.press();
+    expect((await f.answer()).status).toBe("failed");
+    expect(f.stored()).not.toContain("api.github.com");
+    expect(f.plane.policy.rules.flatMap((rule) => rule.grants ?? [])).toEqual([]);
+    // The next publication carries none of it either.
+    await callControl<ReloadReport>(f.paths.socket, "/reload");
+    expect(f.plane.policy.rules.flatMap((rule) => rule.grants ?? [])).toEqual([]);
+  } finally {
+    await f.daemon.stop();
+  }
+}, 15_000);
+
 test("a grant applied between reloads takes no host from a workspace whose config, as it reads now, would be paused", async () => {
   const { paths, runtime, deps, channels } = setup();
   runtime.output = () => READY;

@@ -118,7 +118,7 @@ import type { AgentApiAccess, SubjectSpec } from "./gateway";
 import { HostNetworkPlane } from "./host-network-plane";
 import { KeyAllowances } from "./key-allowances";
 import { runtimeServices } from "./runtime-services";
-import { NetworkRequests, type StagedGrant } from "./network-requests";
+import { NetworkRequests } from "./network-requests";
 import { KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
 import { REPO_ROOT, VERSION } from "./version";
 import { COMPILED, releaseShare } from "../infra/release";
@@ -1103,12 +1103,9 @@ export async function startDaemon(deps: DaemonDeps) {
   let directoryOf: { pets: PlacedPet[]; utilities: { house: string; pet: string }[]; tokens: Awaited<ReturnType<typeof network.reconcile>>["tokens"] } = { pets: [], utilities: [], tokens: [] };
   /** Names whose old VM a deletion just removed: their next token is a new one (`WantedToken.fresh`), once published. */
   const freshTokens = new Set<string>();
-  /**
-   * `paused`: the workspaces paused as this publication is decided (a reload's own verdict; else as last reloaded).
-   * `staged`: a grant this publication is to validate (an approval's), published by it alone, never by another.
-   */
-  const specsOf = (household: Household, wanted: PlacedPet[], paused: ReadonlySet<string> | ReadonlyMap<string, string> = heldHouses, staged?: StagedGrant) => {
-    const grantsOf = (house: string) => [...networkRequests.petGrants(house), ...(staged?.house === house ? [{ pet: staged.pet, entry: staged.entry }] : [])];
+  /** `paused`: the workspaces paused as this publication is decided (a reload's own verdict; else as last reloaded). */
+  const specsOf = (household: Household, wanted: PlacedPet[], paused: ReadonlySet<string> | ReadonlyMap<string, string> = heldHouses) => {
+    const grantsOf = (house: string) => networkRequests.petGrants(house);
     return [...household.houses.map((house) => {
       const spec = houseSubject(house, wanted);
       // A paused workspace publishes no grant: its bots have no token. One that runs again publishes its grants in force
@@ -1157,7 +1154,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * the reload that stops its VMs. A publication that fails leaves the old one in force: an agent paused here that ran on
    * it goes on, and one found unready stays held, said so. Resolves to the agents placed.
    */
-  const applyPlacement = async (household: Household, candidates: PlacedPet[], held: readonly UnplacedPet[] = [], options: { grow?: boolean; pausing?: Pausing; paused?: ReadonlySet<string>; staged?: StagedGrant } = {}): Promise<PlacedPet[]> => {
+  const applyPlacement = async (household: Household, candidates: PlacedPet[], held: readonly UnplacedPet[] = [], options: { grow?: boolean; pausing?: Pausing; paused?: ReadonlySet<string> } = {}): Promise<PlacedPet[]> => {
     const before = placed;
     const was = (each: { house: string; pet: string }) => before.some((pet) => pet.house === each.house && pet.pet === each.pet);
     const offered = options.grow ? candidates : candidates.filter(was);
@@ -1189,7 +1186,7 @@ export async function startDaemon(deps: DaemonDeps) {
         ...staging.pets.map(each => ({ ...each, ...placement(each.house, each.pet), ...(freshTokens.has(`${each.house}/${each.pet}`) ? { fresh: true as const } : {}) })),
         ...own.map(({ subject }) => ({ house: subject.house, pet: subject.pet, credentials: [], placement: placementOf(PROFILES.utility) })),
       ] };
-      const result = await network.reconcile([...specsOf(household, wanted, options.paused, options.staged), ...own], credentials, access);
+      const result = await network.reconcile([...specsOf(household, wanted, options.paused), ...own], credentials, access);
       for (const pet of wanted) freshTokens.delete(`${pet.house}/${pet.pet}`);
       // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
       // is in it, and only the token published for it now, issued for the placement it has there, gets its profile.
@@ -1345,6 +1342,12 @@ export async function startDaemon(deps: DaemonDeps) {
     // A routine scout run: its card says its pet's messages reached it unreviewed, and an allow ends routine at once.
     facts: (house,pet)=>scouts.networkFacts(house,pet),
     allowed: (house,pet)=>scouts.grantDecided(house,pet),
+    // The asking bot bound as it asks: its live incarnation and its admission (`revocations`), both still to hold.
+    bind: (house, pet) => {
+      const incarnation = records.incarnations.current(house, pet)?.id;
+      const admitted = revocations.admit({ house, pet });
+      return () => records.incarnations.current(house, pet)?.id === incarnation && revocations.admitted(admitted);
+    },
     // Its workspace's config as read now: one that would be paused is paused here, and grants nothing.
     paused: async (house) => {
       const written = (await config.load()).houses.find(({ name }) => name === house);
@@ -1366,12 +1369,15 @@ export async function startDaemon(deps: DaemonDeps) {
         paused.add(house.name);
         return house;
       }) };
-      // A grant staged for this publication goes into it alone, unless its workspace is paused by this read; in force
-      // (`accept`) once published, in this same step, before any other publication can run.
-      const carried = staged && !paused.has(staged.house) ? staged : undefined;
-      await applyPlacement(household, placed, [], { paused, ...(carried ? { staged: carried } : {}) });
+      // A grant staged for this publication goes into it alone, unless its workspace is paused by this read. Right before
+      // it is used, synchronously: its request not cancelled, the bot that asked still the live one, still admitted (B9's
+      // fence); else it is dropped, never saved. Then saved, then published, in this step (no other publication runs in
+      // between): one that cannot be saved is published nowhere, one whose publication fails is taken back.
+      const carried = staged && !paused.has(staged.house) && staged.stillAsked() ? staged : undefined;
+      carried?.keep();
+      try { await applyPlacement(household, placed, [], { paused }); }
+      catch (error) { try { carried?.drop(); } catch { /* not saved again: the next publication still has none of it in force */ } throw error; }
       appliedHousehold = household;
-      carried?.accept();
       return paused;
     }),
   });

@@ -77,11 +77,19 @@ export function networkCard(text: string, endpoint: string, scout = false, lan =
 const PAUSED = "Your workspace is paused, so nothing was granted. Ask your human: once it runs again, ask for the host again.";
 
 /**
- * A temporary grant an approval stages for the one publication that validates it: its workspace, bot and entry.
- * `accept`: called by that publication, in its own step, once it published it: only then is it in force, for every
- * publication after.
+ * A temporary grant an approval stages for the one publication that validates it (its workspace, bot and entry), which
+ * takes it in its own step: it asks `stillAsked` synchronously right before, `keep`s it (saved, then in force for every
+ * publication), publishes, and `drop`s it again if that publication fails. Nothing else ever carries it.
  */
-export interface StagedGrant extends PetGrant { house: string; accept(): void }
+export interface StagedGrant extends PetGrant {
+  house: string;
+  /** Its request not cancelled, the bot that asked still the live one under its name, and still admitted (B9's fence). */
+  stillAsked(): boolean;
+  /** Saved, then in force; one that cannot be saved throws, nothing of it kept anywhere. */
+  keep(): void;
+  /** Taken back (its publication failed): neither in force nor saved. */
+  drop(): void;
+}
 
 export interface NetworkRequestOptions {
   store: KeyValueStore;
@@ -94,6 +102,11 @@ export interface NetworkRequestOptions {
   choose(house: string, pet: string, card: OwnerCard<NetworkStep>, signal: AbortSignal, at?: Admission): Promise<NetworkStep | undefined>;
   /** Tells the pet's owner, in its chat, of a request Household refused without asking. */
   notice(house: string, pet: string, text: string, at?: Admission): Promise<void>;
+  /**
+   * The asking bot as it asks, bound (its live incarnation, its admission): the check holds while both still do. What a
+   * grant staged for it asks right before it is kept, so a bot deleted (or revoked) meanwhile gets nothing.
+   */
+  bind?(house: string, pet: string): () => boolean;
   /** Where the card and notices of a request belong, taken as the bot asks (`Chat.admission`): never a turn that starts while its address is checked. */
   admit?(house: string, pet: string): Admission;
   /**
@@ -240,6 +253,7 @@ export class NetworkRequests {
 
   async request(house: string, pet: string, rawDomain: string, rawReason: string, rawPort: number = 443, signal?: AbortSignal): Promise<NetworkRequestResult> {
     const at = this.options.admit?.(house, pet);
+    const bound = this.options.bind?.(house, pet) ?? (() => true);
     const domain = requestDomain(rawDomain);
     const port = requestPort(rawPort);
     const reason = requestReason(rawReason);
@@ -260,7 +274,7 @@ export class NetworkRequests {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     signal?.addEventListener("abort", cancel, { once: true });
-    const result = this.decide(house, pet, domain, port, reason, controller, at);
+    const result = this.decide(house, pet, domain, port, reason, controller, at, bound);
     this.pending.set(key, { house, pet, reason, controller, result });
     try { return await result; } finally {
       signal?.removeEventListener("abort", cancel);
@@ -310,7 +324,7 @@ export class NetworkRequests {
     });
   }
 
-  private async decide(house: string, pet: string, domain: string, port: number, reason: string, controller: AbortController, at?: Admission): Promise<NetworkRequestResult> {
+  private async decide(house: string, pet: string, domain: string, port: number, reason: string, controller: AbortController, at?: Admission, bound: () => boolean = () => true): Promise<NetworkRequestResult> {
     let timeout = false;
     const cancelTimer = this.clock.after(this.options.waitMs ?? WAIT_MS, () => { timeout = true; controller.abort(); });
     try {
@@ -378,19 +392,32 @@ export class NetworkRequests {
         const expiresAt = this.clock.now() + NETWORK_TTL_MS;
         const grant: TemporaryGrant = { house, pet, domain, port, addresses, reason, expiresAt };
         // Private to the publication that validates it (`changed`'s `staged`): it joins the grants in force, which every
-        // other publication carries, only once that one accepted it.
-        let accepted = false;
-        const accept = () => {
-          // What it replaces has run out (one in force would have made the request already allowed).
-          const before = this.grants;
-          this.grants = [...this.grants.filter((other) => !sameGrant(other, house, pet, domain, port)), grant];
-          // One that cannot be kept is not in force: the next publication drops it, and its request is said failed.
-          try { this.persist(); } catch (error) { this.grants = before; throw error; }
-          accepted = true;
+        // other publication carries, only in that one's step, saved first, and taken back if it fails.
+        let kept = false;
+        const staged: StagedGrant = {
+          house, pet, entry: grantEntry(grant),
+          stillAsked: () => !controller.signal.aborted && !this.stopped && bound(),
+          keep: () => {
+            // What it replaces has run out (one in force would have made the request already allowed).
+            const before = this.grants;
+            this.grants = [...this.grants.filter((other) => !sameGrant(other, house, pet, domain, port)), grant];
+            try { this.persist(); } catch (error) { this.grants = before; throw error; }
+            kept = true;
+          },
+          drop: () => {
+            if (!kept) return;
+            kept = false;
+            this.grants = this.grants.filter((other) => other !== grant);
+            this.persist();
+          },
         };
-        const paused = await this.options.changed({ house, pet, entry: grantEntry(grant), accept });
-        // Paused as it was applied (by the config read for that publication, which withheld it): never in force.
-        if (!accepted || paused?.has(house) || !this.options.policy(house, pet)) return { domain, port, status: "unavailable", message: PAUSED } as NetworkRequestResult;
+        const paused = await this.options.changed(staged);
+        if (!kept) {
+          if (!staged.stillAsked()) return { domain, port, status: "cancelled" } as NetworkRequestResult;
+          // Paused as its publication read the config (which withheld it): never in force.
+          return { domain, port, status: "unavailable", message: PAUSED } as NetworkRequestResult;
+        }
+        if (paused?.has(house) || !this.options.policy(house, pet)) return { domain, port, status: "unavailable", message: PAUSED } as NetworkRequestResult;
         this.scheduleExpiry();
         return { domain, port, status: "temporary", expiresAt } as NetworkRequestResult;
       });
