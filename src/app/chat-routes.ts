@@ -184,7 +184,6 @@ export function chatRoutes(deps: ChatRoutesDeps) {
   }
 
   /** The workspace's agents in the web chat now, and its scout runs that ended (readable). */
-
   function agentsView(house: string, text: (value: string) => string): ChatAgentsView {
     const placed = deps.chat.chatAgents(house);
     const endedRuns = deps.endedRuns(house).filter((run) => endedUnder(house, run.name, placed.find((pet) => pet.name === run.name)));
