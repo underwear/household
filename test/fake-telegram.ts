@@ -27,6 +27,8 @@ export function fakeTelegram(token: string, ...others: string[]) {
   /** Each bot's long poll under way, by `bot<token>`; the bots whose poll a second reader cut short (409), by id. */
   const polling = new Map<string, { cut: boolean; gone: AbortSignal }>();
   const conflicts: string[] = [];
+  /** How long a method answers after, by `method` or `method <bot id>`. */
+  const slow = new Map<string, number>();
   let nextThread = 100;
   /** Thread names, by chat and thread id (`chat/thread`). */
   const topics = new Map<string, string>();
@@ -53,6 +55,8 @@ export function fakeTelegram(token: string, ...others: string[]) {
         ? Object.fromEntries(await request.formData())
         : await request.json().catch(() => ({}))) as Record<string, any>;
       calls.push({ method, params, bot: bot.slice(3).split(":")[0]! });
+      const delay = slow.get(`${method} ${bot.slice(3).split(":")[0]}`) ?? slow.get(method);
+      if (delay) await Bun.sleep(delay);
       const failure = failures.get(method)?.shift();
       if (failure) {
         const { code, description, retry_after } = failure;
@@ -132,6 +136,10 @@ export function fakeTelegram(token: string, ...others: string[]) {
     /** A file the bot can download, by its id. */
     file(id: string, bytes: Uint8Array, path = `documents/${id}`) {
       files.set(id, { path, bytes });
+    },
+    /** Calls of `method` (of bot `bot` only, by its id, when given) answer `ms` later. */
+    slow(method: string, ms: number, bot?: string) {
+      slow.set(bot === undefined ? method : `${method} ${bot}`, ms);
     },
     fail(method: string, code: number, description: string, times = 1, retry_after?: number) {
       const list = failures.get(method) ?? [];

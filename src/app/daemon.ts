@@ -102,7 +102,7 @@ import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placePets, ty
 import { openChannels } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
-import { BotReservations, botOwners, ownedDuring } from "./bot-reservations";
+import { BotReservations, botOwners, ownedDuring, ownerWords, type BotOwner } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
 import { assertOwners, channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
@@ -145,6 +145,8 @@ export interface DaemonDeps {
   inboxEvents?: InboxEventStore;
   /** What checks the inboxes' sources (`pollInbox` unless given). */
   inboxPoller?: Poller;
+  /** How long a reload waits for an inbox's read of a bot that changes hands to end (5 s when absent; tests: shorter). */
+  handoffMs?: number;
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
@@ -1723,7 +1725,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // where both name one), so whatever reads a bot for a while (a list of its groups, the setup's wait) stops now,
       // and none takes a bot whose old reader may still read it. A bot leaves its old owner only once that has stopped (below).
       const owners = botOwners(houses, knownChannelKinds(), channelBotKey, inboxBotKey);
-      await reservations.own(ownedDuring(reservations.owned(), owners));
+      const ownedBefore = new Map(reservations.owned());
+      await reservations.own(ownedDuring(ownedBefore, owners));
       // An inbox now reading another bot is no inbox already running: it starts at the end, once the old readers stopped.
       houseInboxes.setHouses(houses.map((house) => {
         const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
@@ -1752,17 +1755,30 @@ export async function startDaemon(deps: DaemonDeps) {
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
       placed = wanted;
       for (const pet of wanted) placedOnce.add(`${pet.house}/${pet.pet}`);
-      // The inbox polls stopped above (gone, paused, or reading another bot now) end before any channel opens: a
-      // channel may take over an inbox's bot, and two readers take each other's updates.
-      await houseInboxes.drained();
+      // A bot an inbox read and that changes hands (to a channel, another inbox, or nobody): the inbox's read under way,
+      // stopped above, ends before anything else reads the bot. Only those reads, each for a few seconds at most; one
+      // still reading then keeps its bot (its handoff fails, said below, tried again at the next reload), and the
+      // reload goes on with everything else. Deliveries after a read are not waited for.
+      const sameOwner = (a: BotOwner | undefined, b: BotOwner | undefined) => a?.kind === b?.kind && a?.house === b?.house && a?.name === b?.name;
+      const handoffs = [...ownedBefore].filter(([bot, owner]) => owner.kind === "inbox" && !sameOwner(owner, owners.get(bot))).map(([bot]) => bot);
+      const stuck = new Set((await Promise.all(handoffs.map(async (bot) => (await houseInboxes.readsEnded((source) => inboxBotKey(source) === bot, deps.handoffMs ?? 5_000)) ? [] : [bot]))).flat());
+      const handoffWarnings = [...stuck].map((bot) => `${ownerWords(ownedBefore.get(bot)!)}: its read of its bot did not stop in time, so the bot stays its own; what takes the bot over waits for the next reload`);
+      for (const warning of handoffWarnings) events.error(warning);
+      /** The houses without what was to take over a bot whose handoff failed: its old owner keeps it. */
+      const without = (house: House): House => stuck.size === 0 ? house : {
+        ...house,
+        channels: house.channels.filter((channel) => !stuck.has(channelBotKey(channel.kind, channel.token) ?? "")),
+        inboxes: (house.inboxes ?? []).filter((inbox) => !stuck.has(inboxBotKey(inbox.source) ?? "")),
+      };
+      const opening = houses.map(without);
       // Back to back: a channel's first message must find its pet's mailbox, and the mailboxes' notices the channel.
-      await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
+      await pets.progress.run("opening chat channels", () => chat.setHouses(opening));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       delivery.setPets(wanted);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
       const homes = homeProblems(knownChannelKinds(), houses);
       for (const warning of homes) events.info(warning);
-      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...homes, ...houses.flatMap((house) =>
+      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...homes, ...handoffWarnings, ...houses.flatMap((house) =>
         house.channels.flatMap((channel) => {
           const problem = chat.problem(house.name, channelKey(channel));
           return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];
@@ -1789,11 +1805,11 @@ export async function startDaemon(deps: DaemonDeps) {
       }
       // Relaunched (or no longer to be): delivery goes on, into the new session once it is ready.
       awaitRelaunches(deferred);
-      // The old readers have stopped (the channels that went and the inbox polls stopped early, both above, and any
-      // poll stopped since): each bot is its new owner's alone now, and a new inbox, a list or the setup's wait may read what is free.
-      await houseInboxes.drained();
-      await reservations.own(owners);
-      houseInboxes.setHouses(houses);
+      // The old readers have stopped (the channels that went, and the inbox reads waited for above): each bot is its new
+      // owner's alone now, and a new inbox, a list or the setup's wait may read what is free. A bot whose handoff failed
+      // stays its old owner's.
+      await reservations.own(new Map([...owners, ...[...stuck].map((bot) => [bot, ownedBefore.get(bot)!] as const)]));
+      houseInboxes.setHouses(houses.map(without));
       withdrawInboxEvents(houses);
       return warnings;
   };

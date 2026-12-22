@@ -1,7 +1,7 @@
 import type { InboxEventStore } from "../infra/inbox-event-store";
 import { HouseholdError } from "../core/errors";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { InboxPollError, inboxMetadataSchema, inboxTarget, inboxUrlUnits, inboxUrlView, maskCredentialQueries, maskUrlUnits, houseInboxSchema, pollResultSchema, sourceCredentials, withoutCredentials, type HouseInbox, type InboxItem, type InboxState, type InboxView } from "../core/house-inboxes";
+import { InboxPollError, inboxMetadataSchema, inboxTarget, inboxUrlUnits, inboxUrlView, maskCredentialQueries, maskUrlUnits, houseInboxSchema, pollResultSchema, sourceCredentials, withoutCredentials, type HouseInbox, type InboxItem, type PollSource, type InboxState, type InboxView } from "../core/house-inboxes";
 import { describeCredential } from "./credentials";
 import { maskItem, type Maskers } from "./inbox-masking";
 
@@ -29,8 +29,8 @@ export class HouseInboxes {
   private active = new Map<string, AbortController>();
   /** The source each poll under way reads, by inbox: one whose source changed is stopped (`setHouses`). */
   private reading = new Map<string, string>();
-  /** The polls `setHouses` stopped, until they have ended: what `drained` waits for. */
-  private stopping: Promise<void>[] = [];
+  /** The source reads under way (the poll of a run, not its deliveries), by inbox: what `readsEnded` waits for. */
+  private readonly sourceReads = new Map<string, { source: PollSource; done: Promise<unknown> }>();
   constructor(
     private readonly store: KeyValueStore,
     private readonly deliver: {
@@ -72,20 +72,25 @@ export class HouseInboxes {
       // Gone, paused, or reading another source now (a bot's token changed): its poll under way stops.
       if (!found?.inbox.enabled || JSON.stringify(found.inbox.source) !== this.reading.get(key)) {
         controller.abort();
-        const finished = this.finished.get(key);
-        if (finished) this.stopping.push(finished);
       }
     }
   }
 
   /**
-   * Resolves once the polls `setHouses` stopped have ended (their source no longer read): a reload waits for it before
-   * another reader takes their bots (`BotReservations`).
+   * Whether the reads under way of the sources `match` names (a bot's getUpdates) ended within `timeoutMs`: what a
+   * reload waits for before another reader takes their bot (`BotReservations`). Only the read: a run's deliveries before
+   * and after it, and their retries, are not waited for. A run stopped by `setHouses` reads nothing more.
    */
-  async drained(): Promise<void> {
-    const stopping = this.stopping;
-    this.stopping = [];
-    await Promise.all(stopping);
+  async readsEnded(match: (source: PollSource) => boolean, timeoutMs: number): Promise<boolean> {
+    const pending = [...this.sourceReads.values()].filter((read) => match(read.source)).map((read) => read.done);
+    if (pending.length === 0) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); });
+    try {
+      return await Promise.race([Promise.allSettled(pending).then(() => true as const), late]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   private config(house: string, name: string) {
     const inbox = this.houses.find(h => h.name === house)?.inboxes?.find(i => i.name === name);
@@ -219,7 +224,11 @@ export class HouseInboxes {
       // Drain first: a failed channel cannot consume unbounded source pages.
       await this.drain(house, inbox, state, save, current);
       current();
-      const result = pollResultSchema.parse(await this.poll(inbox.source, state.cursor, inbox.initial, controller.signal, inbox.title, alertScope(this.key, house, inbox.name)));
+      const reading = this.poll(inbox.source, state.cursor, inbox.initial, controller.signal, inbox.title, alertScope(this.key, house, inbox.name));
+      const read = { source: inbox.source, done: reading.then(() => undefined, () => undefined) };
+      this.sourceReads.set(key, read);
+      void read.done.then(() => { if (this.sourceReads.get(key) === read) this.sourceReads.delete(key); });
+      const result = pollResultSchema.parse(await reading);
       current();
       const baseline = !state.initialized && inbox.initial === "new" && !result.baselineHandled;
       const seen = new Set(state.seen);
