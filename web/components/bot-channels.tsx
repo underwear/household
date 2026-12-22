@@ -118,6 +118,8 @@ export function BotChannels({ house, pet, platforms, kinds = [], refresh, notify
           const others = channel.pets.filter((name) => name !== pet.name);
           const isDefault = inside && others.length > 0 && channel.default === pet.name;
           const label = channelLabel(channel);
+          // One of a kind this Household doesn't have is shown as the config has it, read-only.
+          const readOnly = channel.unavailable === "kind";
           return (
             <ListRow
               key={channel.chat}
@@ -129,7 +131,7 @@ export function BotChannels({ house, pet, platforms, kinds = [], refresh, notify
                         default
                       </span>
                     ) : (
-                      <button type="button" className="text-btn plain" disabled={busy !== undefined} onClick={() => void place(channel, channel.pets, pet.name, `${pet.title} is the default in ${label}`)}>
+                      <button type="button" className="text-btn plain" disabled={busy !== undefined || readOnly} onClick={() => void place(channel, channel.pets, pet.name, `${pet.title} is the default in ${label}`)}>
                         Make default
                       </button>
                     ))}
@@ -139,7 +141,7 @@ export function BotChannels({ house, pet, platforms, kinds = [], refresh, notify
                     aria-checked={inside}
                     aria-label={`${pet.title} in ${label}`}
                     className="switch"
-                    disabled={busy !== undefined}
+                    disabled={busy !== undefined || readOnly}
                     onClick={() => {
                       const next = placing(channel, pet.name, !inside);
                       void place(channel, next.pets, next.default, inside ? `${pet.title} left ${label}` : `${pet.title} joined ${label}`);

@@ -57,12 +57,15 @@ function outcomeText({ pet, vm, disk, note, files }: NonNullable<WriteView["outc
 }
 
 /** Edit and Remove, at a row's end. */
-export function RowActions({ onEdit, onRemove }: { onEdit: () => void; onRemove: () => void }) {
+/** Edit and Remove; without `onEdit`, Remove only (an entry shown as it is, read-only). */
+export function RowActions({ onEdit, onRemove }: { onEdit?: () => void; onRemove: () => void }) {
   return (
     <>
-      <button className="text-btn plain" onClick={onEdit}>
-        Edit
-      </button>
+      {onEdit && (
+        <button className="text-btn plain" onClick={onEdit}>
+          Edit
+        </button>
+      )}
       <button className="text-btn" onClick={onRemove}>
         Remove
       </button>

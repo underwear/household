@@ -10,6 +10,7 @@ import { api, type HarnessView, type WorkspaceView, type KeyView, type BotView }
 import { written } from "./components/section";
 import { telegram, telegramGroup, telegramPrivate } from "../src/channel-adapters/telegram";
 import { ChannelDialog, ChannelsPage } from "./components/channels";
+import { BotChannels } from "./components/bot-channels";
 import { Dialog, firstFocus } from "./components/dialog";
 import { SelectField, TextField } from "./components/fields";
 import { Cell, Cluster, FormGrid, List, ListRow, Page, Section, sidewaysOffset } from "./components/layout";
@@ -703,4 +704,21 @@ test("an HTTP endpoint (beta): offered only with its beta on; its form starts fr
   expect(editing).toContain("Leave empty to keep the current one (…9f8e · 32–63 characters · sha256 0badf00d)");
   expect(editing).toMatch(/<input[^>]*type="password"[^>]*placeholder="token set"[^>]*value=""/); // the saved token never comes back
   expect(editing).toMatch(/>Path<\/label><input[^>]*readOnly=""[^>]*value="homepod"/);
+});
+
+test("a channel of a kind this Household doesn't have: listed as the config has it, why it is closed, and Remove only; a bot's page can't move it either", () => {
+  const unknown = { kind: "matrix-room", platform: "", label: "matrix-room", name: "matrix-room", ownName: null, note: null, fields: {}, secrets: {}, shown: {}, chat: "room-1", pets: ["sibling"], default: null, forwardGeneral: false, problem: "this Household has no messenger for its kind 'matrix-room'", unavailable: "kind" as const };
+  const house = { ...work, channels: [unknown, work.channels[0]!] };
+  const page = renderToStaticMarkup(<ChannelsPage house={house} ask={() => {}} save={async () => {}} kinds={kinds} platforms={platforms} />);
+  const rows = page.split('class="list-row').slice(1);
+  const row = rows.find((each) => each.includes("room-1"))!;
+  expect(row).toContain("this Household has no messenger for its kind");
+  expect(row).toContain(">Remove<");
+  expect(row).not.toContain(">Edit<");
+  expect(rows.find((each) => each.includes("test bot, delete later"))).toContain(">Edit<");
+  const bot = renderToStaticMarkup(<BotChannels house={house} pet={work.pets[0]!} platforms={platforms} kinds={kinds} refresh={async () => {}} notify={() => {}} />);
+  const switches = bot.match(/<button type="button" role="switch"[^>]*>/g) ?? [];
+  expect(switches).toHaveLength(2);
+  expect(switches[0]).toContain("disabled");
+  expect(switches[1]).not.toContain("disabled");
 });
