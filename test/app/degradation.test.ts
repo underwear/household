@@ -2,15 +2,19 @@
 // one of each. The expectations that hold today are tests; the ones later steps make true are `test.todo`.
 import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
-import type { StatusReport } from "../../src/app/daemon";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ReloadReport, StatusReport } from "../../src/app/daemon";
+import { homesRoot, homeVolume } from "../../src/app/homes";
+import type { HouseView } from "../../src/app/web-views";
+import type { AgentAdapter } from "../../src/core/agent";
 import { channelKey, topicPlaceKey } from "../../src/core/channels";
 import { petScopedDisk } from "../../src/core/names";
 import { callControl } from "../../src/infra/control-socket";
-import { vmFindings } from "../../src/app/doctor";
+import { doctor, vmFindings } from "../../src/app/doctor";
 import { ConfigStore } from "../../src/infra/config-store";
 import { waitFor } from "../helpers";
-import { FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 const VM = `household.${FIXTURE.house}.${FIXTURE.bot}`;
 const LAST_PLACE = `chat.last-place.${FIXTURE.house}/${FIXTURE.bot}`;
@@ -68,14 +72,133 @@ test("the fixture's daemon starts with what its bot owns, and keeps it across a 
   }
 }, 20_000);
 
-// With its harness gone (`f.agents.delete(FAKE_HARNESS)`), and back.
-test.todo("without its harness, the daemon starts and the bot is unavailable: needs its harness");
-test.todo("without its harness, the bot's VM is stopped, not removed, and its Docker disk and session are kept");
-test.todo("without its harness, the bot's connector binding is kept");
-test.todo("without its harness, the bot's last place is kept and nothing is sent elsewhere");
-test.todo("without its harness, the bot's queued message and cron job are kept and wait for it");
-test.todo("without its harness, the bot's sideworker is unavailable too, and its record is kept");
-test.todo("with its harness back, the bot runs again with all of the above");
+// The step-1 gate: a harness taken away, as a build without its plugin would have it (`f.agents.delete(FAKE_HARNESS)`),
+// at a reload and then across a restart, destroys nothing of its bots; put back, they run again. A bot on a harness
+// still there runs throughout.
+const COUSIN = "cousin", OTHER_HARNESS = "fake-other";
+const WORKER_VM = `household.${FIXTURE.house}.${FIXTURE.worker}`, COUSIN_VM = `household.${FIXTURE.house}.${COUSIN}`;
+const GRANTS = "network.temporary-grants.v1";
+
+test("without its harness, at a reload and across a restart, the daemon runs; the bot and its sideworker are unavailable, needing their harness, with all of theirs kept; with it back they run again, and a bot on another harness runs throughout", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  // Its harness keeps a session in the bot's home, which a reset (a disabled bot's) would clear; it says when it is idle,
+  // so a task can go to it.
+  const harness: AgentAdapter = { ...fakeHarness(), sessionFile: ".fake/session.json", isIdle: async (exec) => (await exec(["screen"])).output.includes("READY") };
+  f.agents.set(FAKE_HARNESS, harness).set(OTHER_HARNESS, fakeHarness(OTHER_HARNESS));
+  Object.assign(f.runtime, { resetSession: async (volume: string, file: string) => { f.runtime.calls.push(`reset ${volume} ${file}`); } });
+  await f.config.addPet(FIXTURE.house, COUSIN, { title: "Cousin", agent: OTHER_HARNESS, key: "fake" });
+  // A grant its owner gave it in chat, for a while.
+  f.read((store) => store.set(GRANTS, JSON.stringify([{ house: FIXTURE.house, pet: FIXTURE.bot, domain: "api.github.com", port: 443, addresses: ["140.82.112.6"], reason: "GitHub API for the issue lookup", expiresAt: Date.now() + 10 * 60_000 }])));
+  const home = join(homesRoot(f.paths), homeVolume(FIXTURE.house, FIXTURE.bot));
+  const homeFiles = () => [harness.sessionFile!, "notes.md"].map((file) => existsSync(join(home, file)) ? readFileSync(join(home, file), "utf8") : null);
+  /** How many times `text` went to the agent in `vm`. */
+  const sent = (text: string, vm = VM) => f.runtime.execs.filter((exec) => exec.startsWith(`${vm}: fake-send `) && exec.includes(text)).length;
+  const grants = () => (JSON.parse(f.read((store) => store.get(GRANTS)) ?? "[]") as { pet: string; domain: string }[]).map(({ pet, domain }) => `${pet} ${domain}`);
+  const accounts = async (pet: string) => JSON.parse((await f.mcp(pet, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } })).result.content[0].text);
+  const send = (pet: string, text: string) => callControl<{ queued?: number; waiting?: boolean }>(f.paths.socket, "/send", { house: FIXTURE.house, pet, text });
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const doctorSays = async () => (await doctor({ paths: f.paths, config: f.config, agents: f.agents, run: healthy, msb: healthy, released: async () => "released", messengers: { checkBots: async () => [] } }))
+    .filter(({ text }) => text.startsWith("bot ")).map(({ ok, text }) => [ok, text.slice(0, text.indexOf(" (known harnesses"))]);
+  const needsHarness = (pet: string) => `bot ${FIXTURE.house}/${pet}: unavailable, needs its harness: unknown harness '${FAKE_HARNESS}'`;
+
+  /** With the harness gone: the daemon runs, says the two unavailable everywhere, keeps all they own; the cousin runs. */
+  const gone = async (before: Awaited<ReturnType<typeof owned>>, due: typeof before.crons = []) => {
+    const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+    expect(status.state).toBe("running");
+    expect(status.pets.map(({ pet, state }) => `${pet} ${state}`)).toEqual([`${COUSIN} running`, `${FIXTURE.bot} unavailable`, `${FIXTURE.worker} unavailable`]);
+    expect((status.unavailable ?? []).map(({ pet, needs }) => `${pet}: ${needs}`)).toEqual([`${FIXTURE.bot}: harness`, `${FIXTURE.worker}: harness`]);
+    // The admin: each with what it needs, its grant listed, the sideworker's record there.
+    const view = (await f.api("GET", `/api/houses/${FIXTURE.house}`))!.body as HouseView;
+    expect(view.pets.map(({ name, state, availability }) => [name, state, availability?.needs ?? null])).toEqual([[FIXTURE.bot, "unavailable", "harness"], [COUSIN, "running", null], [FIXTURE.worker, "unavailable", "harness"]]);
+    expect((view.temporary ?? []).map(({ pet, domain }) => `${pet} ${domain}`)).toEqual([`${FIXTURE.bot} api.github.com`]);
+    expect(((await f.api("GET", `/api/houses/${FIXTURE.house}/sideworkers`))!.body as { name: string; parent: string }[]).map(({ name, parent }) => `${name} of ${parent}`)).toEqual([`${FIXTURE.worker} of ${FIXTURE.bot}`]);
+    // `house doctor`: the config check names the bot, the daemon its sideworker.
+    expect(await doctorSays()).toEqual([[false, needsHarness(FIXTURE.bot)], [false, needsHarness(FIXTURE.worker)]]);
+    // Kept: its VM (stopped) and Docker disk, connector binding, last place and cron job; its sideworker's VM; its grant; its home with the session.
+    expect(await owned(f)).toEqual({ ...before, vm: "stopped", crons: [...due, ...before.crons] });
+    expect(f.runtime.containers.get(WORKER_VM)?.state).toBe("stopped");
+    expect(grants()).toEqual([`${FIXTURE.bot} api.github.com`]);
+    expect(homeFiles()).toEqual(["{\"thread\":\"t-1\"}", "What the bot wrote."]);
+    // No token for either, so nothing reaches them or comes from them: no tools, no reply sent anywhere.
+    expect(f.gateway.policy.tokens.map(({ pet }) => pet)).toEqual([COUSIN]);
+    expect((await f.mcp(FIXTURE.bot, { method: "tools/list" })).result.tools).toEqual([]);
+    expect((await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "reply", arguments: { text: "Am I gone?" } } })).error?.code).toBe(-32602);
+    expect(f.channel!.calls.filter((call) => call.includes("Am I gone?"))).toEqual([]);
+    expect(f.runtime.containers.get(COUSIN_VM)?.state).toBe("running");
+  };
+
+  let daemon = await f.start();
+  try {
+    await waitFor(() => queue(f).some(({ status }) => status === "delivered"), 5000);
+    await waitFor(() => [VM, WORKER_VM, COUSIN_VM].every((vm) => f.runtime.containers.get(vm)?.state === "running"), 5000);
+    mkdirSync(join(home, ".fake"), { recursive: true });
+    writeFileSync(join(home, harness.sessionFile!), "{\"thread\":\"t-1\"}");
+    writeFileSync(join(home, "notes.md"), "What the bot wrote.");
+    const before = await owned(f);
+    expect(before.vm).toBe("running");
+
+    // Taken away while the daemon runs: a reload stops the two and keeps them.
+    f.agents.delete(FAKE_HARNESS);
+    const { warnings } = (await callControl<ReloadReport>(f.paths.socket, "/reload"))!;
+    expect(warnings.filter((warning) => warning.includes("unavailable")).map((warning) => warning.slice(0, warning.indexOf(" (known harnesses")))).toEqual([
+      `workspace ${FIXTURE.house}: bot ${FIXTURE.bot} is unavailable: needs its harness: unknown harness '${FAKE_HARNESS}'`,
+      `workspace ${FIXTURE.house}: sideworker ${FIXTURE.worker} is unavailable: needs its harness: unknown harness '${FAKE_HARNESS}'`,
+    ]);
+    await gone(before);
+    // What reaches it meanwhile waits in its queue; the cousin's goes to the cousin.
+    expect(await send(FIXTURE.bot, "when you are back")).toMatchObject({ queued: 1, waiting: true });
+    await send(COUSIN, "for the cousin meanwhile");
+    await waitFor(() => sent("for the cousin meanwhile", COUSIN_VM) === 1, 5000);
+    expect(queue(f)).toEqual([{ text: "when you are back", status: "received" }]);
+
+    // Across a restart without it: the daemon starts, adopts the stopped VMs as they are. A task falls due meanwhile.
+    await daemon.stop();
+    const due = Date.now() + 1500;
+    f.read((store) => store.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Probe", body: "Read your notes silently.", at: new Date(due).toISOString().slice(0, -1) }, Date.now()));
+    daemon = await f.start();
+    await gone(before, [{ name: "Probe", state: "scheduled" }]);
+    expect(f.runtime.calls.filter((call) => call === `run ${VM}`)).toHaveLength(1);
+    // Past its time, the task has not fired: it waits, scheduled, with the message.
+    await Bun.sleep(Math.max(0, due - Date.now()) + 1000);
+    expect(sent("Read your notes silently.")).toBe(0);
+    expect(queue(f)).toEqual([{ text: "when you are back", status: "received" }]);
+    expect((await owned(f)).crons).toEqual([{ name: "Probe", state: "scheduled" }, ...before.crons]);
+
+    // Put back: the same VMs start again; the queued message and the task due go to the bot once; its binding works.
+    f.agents.set(FAKE_HARNESS, harness);
+    const back = (await callControl<ReloadReport>(f.paths.socket, "/reload"))!;
+    expect(back.warnings.filter((warning) => warning.includes("unavailable"))).toEqual([]);
+    // The message that waited goes to it once; its answer goes to its last place, as before; then the task due fires, once.
+    await waitFor(() => sent("when you are back") === 1, 5000);
+    const reply = (await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "reply", arguments: { text: "Back again." } } })).result;
+    expect(JSON.parse(reply.content[0].text).place).toBe(`pet:${FIXTURE.bot}@c1`);
+    expect(f.channel!.calls.filter((call) => call.startsWith("post "))).toEqual(["post 🤖 Sibling: Back again."]);
+    await waitFor(() => sent("Read your notes silently.") === 1, 5000);
+    await Bun.sleep(500);
+    expect([sent("when you are back"), sent("Read your notes silently.")]).toEqual([1, 1]);
+    const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+    expect(status.pets.map(({ pet, state }) => `${pet} ${state}`)).toEqual([`${FIXTURE.bot} running`, `${COUSIN} running`, `${FIXTURE.worker} running`]);
+    expect(status.unavailable ?? []).toEqual([]);
+    expect(await owned(f)).toEqual({ ...before, crons: [...before.crons, { name: "Probe", state: "fired" }] });
+    expect(await accounts(FIXTURE.bot)).toMatchObject([{ id: FIXTURE_CONNECTION }]);
+    expect(await accounts(FIXTURE.worker)).toMatchObject([{ id: FIXTURE_CONNECTION }]);
+    expect(grants()).toEqual([`${FIXTURE.bot} api.github.com`]);
+    expect(homeFiles()).toEqual(["{\"thread\":\"t-1\"}", "What the bot wrote."]);
+    // Nothing was ever removed or reset; each VM made once, the two stopped and started again, the cousin's never stopped.
+    expect(f.runtime.calls.filter((call) => call.startsWith("rm") || call.startsWith("reset"))).toEqual([]);
+    const vmCalls = (vm: string) => f.runtime.calls.filter((call) => call.endsWith(` ${vm}`));
+    expect([vmCalls(VM), vmCalls(WORKER_VM), vmCalls(COUSIN_VM)]).toEqual([
+      [`run ${VM}`, `stop ${VM}`, `launch ${VM}`, `start ${VM}`],
+      [`run ${WORKER_VM}`, `stop ${WORKER_VM}`, `launch ${WORKER_VM}`, `start ${WORKER_VM}`],
+      [`run ${COUSIN_VM}`],
+    ]);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+// Not a harness's absence: `attachPet` (app/attach.ts) finds the bot in household.yaml, not among what the daemon placed.
 test.todo("`house bot attach` opens a sideworker's session: today it reads the config, which has no sideworkers, and says unknown bot");
 // Other ways to lose a dependency.
 test("a channel of an unknown kind keeps the bot's last place across a restart and a reload: the bot's reply that follows it is refused as not open, never sent elsewhere", async () => {
