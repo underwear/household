@@ -24,6 +24,18 @@ interface Pending {
 const grantedScopes = (value: unknown) => new Set(typeof value === "string" ? value.split(" ").map(s => s.replace(/^https:\/\/graph.microsoft.com\//i, "").toLowerCase()) : []);
 const canRead = (scopes: Set<string>) => scopes.has("tasks.read") || scopes.has("tasks.readwrite");
 
+/** What a `MicrosoftConnectors` works with besides its store; each has a default (none: no writes or gate). */
+export interface MicrosoftConnectorsOptions {
+  /** The OAuth client: Household's, or the one the environment names. */
+  client?: { id: string };
+  fetcher?: MicrosoftFetch;
+  now?: () => number;
+  writes?: ConnectorWrites;
+  /** The caller's live incarnation: what a sign-in under way binds, and a write is stamped with. */
+  incarnation?: (caller: PetIdentity) => string | undefined;
+  gate?: CallerGate;
+}
+
 /** The host owns OAuth and tokens; bots can call only the fixed To Do operation registry. */
 export class MicrosoftConnectors {
   private houses: House[] = [];
@@ -31,7 +43,20 @@ export class MicrosoftConnectors {
   private refreshes = new Map<string, Promise<string>>();
   private active = new Map<string, AbortController>();
   private budgets = new Map<string, TokenBucket>();
-  constructor(private store: KeyValueStore, private client = microsoftClient(), private fetcher: MicrosoftFetch = fetch, private now = Date.now, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {}
+  private readonly client: { id: string };
+  private readonly fetcher: MicrosoftFetch;
+  private readonly now: () => number;
+  private readonly writes?: ConnectorWrites;
+  private readonly incarnation: (caller: PetIdentity) => string | undefined;
+  private readonly gate?: CallerGate;
+  constructor(private store: KeyValueStore, options: MicrosoftConnectorsOptions = {}) {
+    this.client = options.client ?? microsoftClient();
+    this.fetcher = options.fetcher ?? fetch;
+    this.now = options.now ?? Date.now;
+    this.writes = options.writes;
+    this.incarnation = options.incarnation ?? (() => undefined);
+    this.gate = options.gate;
+  }
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
   private view(c: Connection): MicrosoftConnectionView { return { writePolicy: connectorWritePolicy(c.writePolicy, c.writable), id: c.id, account: c.account, displayName: c.displayName, writable: c.writable, pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect || c.clientId !== this.client.id }; }

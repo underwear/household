@@ -30,6 +30,17 @@ export interface MailApproval {
   /** A send the owner was asked about is over, whichever way (`approved`: after their approval): its card says so. */
   settled?(caller: PetIdentity, send: MailSendView, approved: boolean): void;
 }
+/** What a `MailConnectors` works with besides its store: the bots' files, and the rest with defaults. */
+export interface MailConnectorsOptions {
+  files: MailFiles;
+  approval?: MailApproval;
+  driver?: MailDriver;
+  now?: () => number;
+  writes?: ConnectorWrites;
+  /** The caller's live incarnation: a send is its bot's, never a bot's made later under its name. */
+  incarnation?: (caller: PetIdentity) => string | undefined;
+  gate?: CallerGate;
+}
 const terminal = (s: Send) => !["preparing", "pending", "sending"].includes(s.state);
 
 /** Host credentials and bounded mail operations; agents never receive transport configuration or SMTP access. */
@@ -40,8 +51,21 @@ export class MailConnectors {
   private sending = new Map<string, Promise<MailSendView>>();
   private budgets = new Map<string, TokenBucket>();
   private stopped = false;
-  /** `incarnation`: the caller's live incarnation: a send is its bot's, never a bot's made later under its name. */
-  constructor(private store: KeyValueStore, private files: MailFiles, private approval?: MailApproval, private driver: MailDriver = mailDriver, private now = Date.now, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {
+  private readonly files: MailFiles;
+  private readonly approval?: MailApproval;
+  private readonly driver: MailDriver;
+  private readonly now: () => number;
+  private readonly writes?: ConnectorWrites;
+  private readonly incarnation: (caller: PetIdentity) => string | undefined;
+  private readonly gate?: CallerGate;
+  constructor(private store: KeyValueStore, options: MailConnectorsOptions) {
+    this.files = options.files;
+    this.approval = options.approval;
+    this.driver = options.driver ?? mailDriver;
+    this.now = options.now ?? Date.now;
+    this.writes = options.writes;
+    this.incarnation = options.incarnation ?? (() => undefined);
+    this.gate = options.gate;
     // A crash is never a reason to resend or honor an approval from a lost call.
     const sends = this.sends();
     for (const s of sends) {

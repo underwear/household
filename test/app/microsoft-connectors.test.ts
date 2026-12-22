@@ -94,7 +94,7 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   const writes = new ConnectorWrites(store, approval);
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new MicrosoftConnectors(store, { id: "client-id" }, fetcher, () => now, writes, (c) => lives.get(c.pet), gate);
+  const service = new MicrosoftConnectors(store, { client: { id: "client-id" }, fetcher, now: () => now, writes, incarnation: (c) => lives.get(c.pet), gate });
   service.setHouses([house, { ...house, name: "other" }]);
   const advance = (ms = 5000) => { now += ms; };
   const begin = (write = false) => service.begin("home", { pets: ["alice"], write }, "session");

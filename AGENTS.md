@@ -11,7 +11,7 @@ New production code under `src/` and `web/` follows these rules; tests and `scri
 - `src/core`: domain types, schemas and pure logic. No IO (files, processes, sockets, network, YAML, SQLite). It may import only pure packages (`zod`, `tldts`, `node:url`).
 - `src/infra`: IO behind small interfaces. Never imports `app`, `cli` or the adapters.
 - `src/agent-adapters/<harness>` and `src/channel-adapters/<messenger>` implement `AgentAdapter` (`core/agent.ts`) and `Channel` (`core/channel.ts`). Of the repository they import only `src/core` (npm packages for their own service are fine).
-- Only the registries import adapters: `app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`. Vendor names belong at these seams: the adapter folders, the four registries, and a folder or file named after the vendor or `<vendor>-connector…` files (`infra/slack/`, `app/slack-connectors.ts`).
+- Only the registries import adapters: `app/agents.ts`, `app/kinds.ts`, `app/channels.ts`, `app/channel-fields.ts`, and `app/connectors.ts` for the connectors. Vendor names belong at these seams: the adapter folders, the five registries, and a folder or file named after the vendor or `<vendor>-connector…` files (`infra/slack/`, `app/slack-connectors.ts`).
 - `src/app`: services and wiring; `app/daemon.ts` is the composition root. `src/cli` stays thin.
 - Production code is ESM: import with a static `import` or `import()` with a literal specifier, never `require`, `module.require` or `node:module` loaders.
 - `web/` is its own package. It talks to the daemon only over `/api`; from `src/` it imports response types (`import type`) and IO-free helpers from `src/core`.

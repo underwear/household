@@ -10,7 +10,7 @@ function setup() {
   let refresh: () => Promise<Response> = async () => Response.json({ ok: true, token_type: "user", access_token: "new-access", refresh_token: "new-refresh", expires_in: 3600 });
   const calls: URLSearchParams[] = [];
   const store = new SqliteStore(":memory:");
-  const c = new SlackConnectors(store, async (url, init) => {
+  const c = new SlackConnectors(store, { fetcher: async (url, init) => {
     if (String(url).endsWith("oauth.v2.access")) {
       const body = init!.body as URLSearchParams; calls.push(body);
       if (body.has("refresh_token")) { refreshCount++; return refresh(); }
@@ -18,7 +18,7 @@ function setup() {
     }
     if (new URL(url).pathname.endsWith("auth.test")) return Response.json({ ok: true, team_id: "T123", user_id: "U123", team: "Team", user: "Igor" }, { headers: { "x-oauth-scopes": SLACK_READ_SCOPES.join(",") } });
     return Response.json({ ok: true, messages: [] });
-  }, "123.456", () => now);
+  }, clientId: "123.456", now: () => now });
   const house: House = { name: "home", pets: [{ name: "alice" }], channels: [], people: { owners: [] }, network: { kind: "allowlist", allow: [] } };
   c.setHouses([house]);
   const begin = () => new URL(c.begin("home", { pets: ["alice"] }, "http://localhost:8780", "session").url);
@@ -54,11 +54,11 @@ test("pending Slack OAuth expires; a reload keeps it (a sideworker started, a se
 test("a reload cancels in-flight reads only of connections a bot can no longer use", async () => {
   let release!: () => void;
   const store = new SqliteStore(":memory:");
-  const c = new SlackConnectors(store, async (url, init) => {
+  const c = new SlackConnectors(store, { fetcher: async (url, init) => {
     if (new URL(url).pathname.endsWith("auth.test")) return Response.json({ ok: true, team_id: "T1", user_id: "U1", team: "Team", user: "Igor" }, { headers: { "x-oauth-scopes": SLACK_READ_SCOPES.join(",") } });
     await new Promise<void>((resolve, reject) => { release = resolve; init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))); });
     return Response.json({ ok: true, messages: [] });
-  });
+  } });
   const house: House = { name: "home", pets: [{ name: "alice" }], channels: [], people: { owners: [] }, network: { kind: "allowlist", allow: [] } };
   c.setHouses([house]);
   const id = (await c.connect("home", { token: "xoxp-token", pets: ["alice"] })).id;
@@ -109,11 +109,11 @@ test("an OAuth callback whose Slack answers are of another shape fails the conne
   const user = { id: "U123", token_type: "user", access_token: "oauth-access", refresh_token: "oauth-refresh", expires_in: 3600 };
   const good = { signin: { ok: true, team: { id: "T123" }, authed_user: user }, identity: { ok: true, team_id: "T123", user_id: "U123", team: "Team", user: "Igor" } };
   let answers: { signin: object; identity: object } = good;
-  const c = new SlackConnectors(new SqliteStore(":memory:"), async (url) => {
+  const c = new SlackConnectors(new SqliteStore(":memory:"), { fetcher: async (url) => {
     if (String(url).endsWith("oauth.v2.access")) return Response.json(answers.signin);
     if (new URL(url).pathname.endsWith("auth.test")) return Response.json(answers.identity, { headers: { "x-oauth-scopes": SLACK_READ_SCOPES.join(",") } });
     return Response.json({ ok: true });
-  }, "123.456", () => 1000);
+  }, clientId: "123.456", now: () => 1000 });
   const house: House = { name: "home", pets: [{ name: "alice" }], channels: [], people: { owners: [] }, network: { kind: "allowlist", allow: [] } };
   c.setHouses([house]);
   const finish = () => {
@@ -142,11 +142,11 @@ test("an OAuth sign-in without a refresh token (null or left out, and no lifetim
   const s = setup();
   const user = { id: "U123", token_type: "user", access_token: "oauth-access" };
   for (const authed_user of [{ ...user, refresh_token: null, expires_in: null }, { ...user, refresh_token: null }, user]) {
-    const c = new SlackConnectors(new SqliteStore(":memory:"), async (url) => {
+    const c = new SlackConnectors(new SqliteStore(":memory:"), { fetcher: async (url) => {
       if (String(url).endsWith("oauth.v2.access")) return Response.json({ ok: true, team: { id: "T123" }, authed_user });
       if (new URL(url).pathname.endsWith("auth.test")) return Response.json({ ok: true, team_id: "T123", user_id: "U123" }, { headers: { "x-oauth-scopes": SLACK_READ_SCOPES.join(",") } });
       return Response.json({ ok: true });
-    }, "123.456", () => 1000);
+    }, clientId: "123.456", now: () => 1000 });
     c.setHouses([s.house]);
     const start = new URL(c.begin("home", { pets: ["alice"] }, "http://localhost:8780", "session").url);
     if ("expires_in" in authed_user) {

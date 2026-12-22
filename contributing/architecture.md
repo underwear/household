@@ -521,7 +521,9 @@ do not repeat them.
 A connector gives a workspace's bots an outside account. Credentials and API calls stay on the host; bots call MCP
 tools. Each provider has a client and an operation registry with zod schemas in `infra/<provider>/`, a service in
 `app/<provider>-connectors.ts`, tools in `app/<provider>-connector-tools.ts`, admin routes in
-`app/<provider>-connector-routes.ts` and a screen in `web/components/`.
+`app/<provider>-connector-routes.ts` and a screen in `web/components/`. The registry `app/connectors.ts` builds
+each kind from the dependencies they share and gives the daemon a `Connector` (its provider, `setHouses`, the
+caller's accounts, tools, routes, `boundBots`, `forgetBot`, `stop`); the daemon names no kind.
 
 A connection's bots (its bindings) are the owner's: they change on the owner's edit and on a bot's deletion (each
 service's `forgetBot`, which also drops the bot from sign-ins and pairings under way), never on a reload. One rule

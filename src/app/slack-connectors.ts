@@ -49,6 +49,18 @@ const oauthInput = z.strictObject({
 });
 /** Household's Slack app, or the one `HOUSEHOLD_SLACK_CLIENT_ID` names (a source build's own). */
 export const slackClientId = (env: Record<string, string | undefined> = process.env) => env.HOUSEHOLD_SLACK_CLIENT_ID ?? "12549799067478.12553676041489";
+/** What a `SlackConnectors` works with besides its store; each has a default (none: no files, writes or gate). */
+export interface SlackConnectorsOptions {
+  fetcher?: SlackFetch;
+  /** The Slack app: Household's, or the one the environment names. */
+  clientId?: string;
+  now?: () => number;
+  files?: SlackConnectorFiles;
+  writes?: ConnectorWrites;
+  /** The caller's live incarnation: what a sign-in under way binds, and a write is stamped with. */
+  incarnation?: (caller: PetIdentity) => string | undefined;
+  gate?: CallerGate;
+}
 /** Owner-enrolled user tokens; each grant belongs to one house and explicitly selected regular bots. */
 export class SlackConnectors {
   private houses: House[] = [];
@@ -57,7 +69,22 @@ export class SlackConnectors {
   private generation = 0;
   private pending = new Map<string, Pending>();
   private refreshes = new Map<string, Promise<string>>();
-  constructor(private store: KeyValueStore, private fetcher: SlackFetch = fetch, private clientId = slackClientId(), private now = Date.now, private files?: SlackConnectorFiles, private writes?: ConnectorWrites, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {}
+  private readonly fetcher: SlackFetch;
+  private readonly clientId: string;
+  private readonly now: () => number;
+  private readonly files?: SlackConnectorFiles;
+  private readonly writes?: ConnectorWrites;
+  private readonly incarnation: (caller: PetIdentity) => string | undefined;
+  private readonly gate?: CallerGate;
+  constructor(private store: KeyValueStore, options: SlackConnectorsOptions = {}) {
+    this.fetcher = options.fetcher ?? fetch;
+    this.clientId = options.clientId ?? slackClientId();
+    this.now = options.now ?? Date.now;
+    this.files = options.files;
+    this.writes = options.writes;
+    this.incarnation = options.incarnation ?? (() => undefined);
+    this.gate = options.gate;
+  }
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
   private view(c: Connection): SlackConnectionView {

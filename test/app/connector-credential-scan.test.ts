@@ -72,11 +72,11 @@ function covered(routes: readonly RouteEntry[], answers: readonly Answer[], ok: 
 test("Google's connector routes: each answered, none ever carries a token, a code or the client secret", async () => {
   const scopes = [...Object.values(GOOGLE_SCOPES), ...Object.values(GOOGLE_WRITE_SCOPES)].flat().join(" ");
   const values = ["google-private-access", "google-private-refresh", "google-private-code", "google-client-secret"];
-  const service = new GoogleConnectors(new SqliteStore(":memory:"), { id: "client-id", secret: "google-client-secret" }, async (url) => {
+  const service = new GoogleConnectors(new SqliteStore(":memory:"), { client: { id: "client-id", secret: "google-client-secret" }, fetcher: async (url) => {
     if (String(url) === "https://oauth2.googleapis.com/token") return Response.json({ access_token: "google-private-access", refresh_token: "google-private-refresh", expires_in: 3600, scope: scopes });
     if (String(url).includes("/userinfo")) return Response.json({ sub: "123", email: "me@example.com", email_verified: true });
     return Response.json({});
-  });
+  } });
   service.setHouses([house]);
   const router = googleConnectorRoutes(service);
   expect(router.routes).toBe(GOOGLE_CONNECTOR_ROUTES);
@@ -99,12 +99,12 @@ test("Google's connector routes: each answered, none ever carries a token, a cod
 test("Microsoft's connector routes: each answered, none ever carries a token or the device code", async () => {
   const values = ["ms-private-access", "ms-private-refresh", "ms-private-device"];
   let now = 1_000_000;
-  const service = new MicrosoftConnectors(new SqliteStore(":memory:"), { id: "client-id" }, async (url) => {
+  const service = new MicrosoftConnectors(new SqliteStore(":memory:"), { client: { id: "client-id" }, fetcher: async (url) => {
     if (String(url).endsWith("/devicecode")) return Response.json({ device_code: "ms-private-device", user_code: "ABCD-EFGH", verification_uri: "https://login.microsoft.com/device", expires_in: 900, interval: 5 });
     if (String(url).endsWith("/token")) return Response.json({ access_token: "ms-private-access", refresh_token: "ms-private-refresh", expires_in: 3600, scope: "User.Read Tasks.ReadWrite" });
     if (String(url).includes("/me?$select=")) return Response.json({ id: "account-1", mail: "me@example.com", displayName: "Owner" });
     return Response.json({ value: [] });
-  }, () => now);
+  }, now: () => now });
   service.setHouses([house]);
   const router = microsoftConnectorRoutes(service);
   expect(router.routes).toBe(MICROSOFT_CONNECTOR_ROUTES);
@@ -123,12 +123,12 @@ test("Microsoft's connector routes: each answered, none ever carries a token or 
 
 test("Slack's connector routes: each answered, none ever carries a user token, a code or a refresh token", async () => {
   const values = ["xoxp-scan-private-token", "slack-oauth-access", "slack-oauth-refresh", "slack-private-code"];
-  const service = new SlackConnectors(new SqliteStore(":memory:"), async (url, init) => {
+  const service = new SlackConnectors(new SqliteStore(":memory:"), { fetcher: async (url, init) => {
     if (String(url).endsWith("oauth.v2.access")) return Response.json({ ok: true, team: { id: "T123" }, authed_user: { id: "U123", token_type: "user", access_token: "slack-oauth-access", refresh_token: "slack-oauth-refresh", expires_in: 3600 } });
     if (new URL(url).pathname.endsWith("auth.test")) return Response.json({ ok: true, team_id: "T123", user_id: "U123", team: "Team", user: "Igor" }, { headers: { "x-oauth-scopes": SLACK_READ_SCOPES.join(",") } });
     void init;
     return Response.json({ ok: true, messages: [] });
-  }, "123.456");
+  }, clientId: "123.456" });
   service.setHouses([house]);
   const router = slackConnectorRoutes(service);
   expect(router.routes).toBe(SLACK_CONNECTOR_ROUTES);
@@ -151,7 +151,7 @@ test("mail's connector routes: each answered, none ever carries an IMAP or SMTP 
     if (op === "send") return { delivery: "sent" };
     return { ok: true };
   };
-  const service = new MailConnectors(new SqliteStore(":memory:"), { read: async () => new Uint8Array(), save: async () => "inbox/x" }, undefined, driverFake);
+  const service = new MailConnectors(new SqliteStore(":memory:"), { files: { read: async () => new Uint8Array(), save: async () => "inbox/x" }, driver: driverFake });
   service.setHouses([house]);
   const router = mailConnectorRoutes(service);
   expect(router.routes).toBe(MAIL_CONNECTOR_ROUTES);
@@ -185,7 +185,7 @@ test("WhatsApp's connector routes: each answered, none ever carries the device's
     clients.push(options);
     return { requestPairingCode: async () => "ABCD1234", end: () => {}, logout: async () => {} } as unknown as WhatsAppClient;
   };
-  const service = new WhatsAppConnectors(store, store.whatsapp, undefined, undefined, factory);
+  const service = new WhatsAppConnectors(store, { data: store.whatsapp, factory });
   service.setHouses([house]);
   const router = whatsappConnectorRoutes(service);
   expect(router.routes).toBe(WHATSAPP_CONNECTOR_ROUTES);
@@ -205,7 +205,7 @@ test("WhatsApp's connector routes: each answered, none ever carries the device's
 });
 
 test("a connector router answers only its table: a path outside it is the next router's, another method a 405", async () => {
-  const service = new MailConnectors(new SqliteStore(":memory:"), { read: async () => new Uint8Array(), save: async () => "x" });
+  const service = new MailConnectors(new SqliteStore(":memory:"), { files: { read: async () => new Uint8Array(), save: async () => "x" } });
   service.setHouses([house]);
   const router = mailConnectorRoutes(service);
   expect(await router(new Request(`${ORIGIN}/api/houses/home/connectors/mail/a/b`))).toBeUndefined();

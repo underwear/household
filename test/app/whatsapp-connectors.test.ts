@@ -39,7 +39,7 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   const files = { read: async () => new Uint8Array([9]), save: async (_c: unknown, name: string, bytes: Uint8Array) => { saved.push({ name, bytes }); return `inbox/${name}`; } };
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new WhatsAppConnectors(store, store.whatsapp, files, writes, factory, undefined, undefined, (c) => lives.get(c.pet), gate);
+  const service = new WhatsAppConnectors(store, { data: store.whatsapp, files, writes, factory, incarnation: (c) => lives.get(c.pet), gate });
   service.setHouses([house, { ...house, name: "other" }]);
   /** Pairs a phone: the pairing's client shows a QR, then the phone approves it. */
   const connect = async (input: Record<string, unknown> = {}, me = ME) => {
@@ -106,7 +106,7 @@ test("pairing shows a QR as an image, then becomes a connection that keeps its c
   expect(s.clients[0]!.ended).toBe(false);
   // Keys of the pairing survive; a restart starts the same pairing again.
   s.store.whatsapp.authSet(s.clients[0]!.options.auth, [["creds", "{}"]]);
-  const again = new WhatsAppConnectors(s.store, s.store.whatsapp, undefined, undefined, (o) => { s.clients.push({ options: o } as Fake); return { end() {} } as any; });
+  const again = new WhatsAppConnectors(s.store, { data: s.store.whatsapp, factory: (o) => { s.clients.push({ options: o } as Fake); return { end() {} } as any; } });
   again.setHouses([s.house]);
   expect(s.clients.at(-1)!.options.auth).toBe(s.clients[0]!.options.auth);
   expect(s.store.whatsapp.authGet(s.clients[0]!.options.auth, "creds")).toBe("{}");
