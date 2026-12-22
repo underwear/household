@@ -36,6 +36,13 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
   const promptOf = (h: { prompt?: string }) => h.prompt?.trim().match(/^<pasted_content id=(["'])([^"']+)\1>\n?([\s\S]*?)\n?<\/pasted_content(?: id=\1\2\1)?>$/)?.[3] ?? h.prompt;
   const accepted = async (text: string) => (await hooks()).some(h => h.hook_event_name === "UserPromptSubmit" && promptOf(h) === text);
   const idle = () => until(() => claudeCodeTmux.isIdle!(exec), "idle input");
+  // `tmux kill-server` only signals Claude, which still saves ~/.claude.json on its way out (on an x86 runner's
+  // timing, during the next command). Anything that edits that file next (the entrypoint, the trust records below)
+  // waits until it has gone: a save it began before the edit can land after it and bring a deleted record back.
+  async function stopClaude() {
+    await run(["tmux", "kill-server"]);
+    await until(async () => (await run(["sh", "-c", "ps -eo stat=,comm= | awk '$2 == \"claude\" && $1 !~ /^Z/'"])).trim() === "", "claude exited");
+  }
   async function done(text: string) {
     await until(async () => {
       const all = await hooks();
@@ -196,7 +203,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     await until(() => accepted(large), "collapsed large paste preserved");
     await done(large);
 
-    await run(["tmux", "kill-server"]);
+    await stopClaude();
     await docker(["exec", "-d", name, "env", "HOUSEHOLD_PERMISSION_MODE=plan", "household-entrypoint"]);
     await until(async () => (await claudeCodeTmux.isReady(exec, "plan")).ready, "plan startup");
     await setNext({ match: "load plan tool", content: [{ type: "tool_use", id: "toolu_plan_search", name: "ToolSearch", input: { query: "select:ExitPlanMode", max_results: 1 } }] });
@@ -224,7 +231,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     await done("propose a plan");
 
     // Exercise the reported mode as well: shared memory is readable in native auto.
-    await run(["tmux", "kill-server"]);
+    await stopClaude();
     await docker(["exec", "-d", name, "env", "-u", "DISABLE_TELEMETRY", "HOUSEHOLD_PERMISSION_MODE=auto", "household-entrypoint"]);
     await until(async () => (await claudeCodeTmux.isReady(exec, "auto")).ready, "auto startup");
     expect((await claudeCodeTmux.isReady(exec, "auto")).warning).toBeUndefined();
@@ -280,7 +287,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     // A sideworker has a fresh HOME but works inside its parent's linked checkout.
     // Trusting only cwd starts Claude, then blocks at the project-permissions
     // backstop: the permission settings require trust at Git's main checkout.
-    await run(["tmux", "kill-server"]);
+    await stopClaude();
     const repository = "/home/agent/work/repos/trust-fixture", checkout = `${repository}/.worktrees/worker`, cwd = checkout;
     await run(["git", "init", "-q", repository]);
     await run(["git", "-C", repository, "-c", "user.name=QA", "-c", "user.email=qa@example.test", "commit", "--allow-empty", "-qm", "fixture"]);
@@ -298,23 +305,25 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
 
     // If persisted trust is missing, the native unnumbered confirmation is
     // answerable through the adapter. No terminal input is sent by read().
-    const untrust = async () => {
-      await run(["tmux", "kill-server"]);
+    const untrust = async (exited?: () => Promise<void>) => {
+      await stopClaude();
+      await exited?.();
       await run(["sh", "-c", `jq 'del(.projects["${repository}"])' /home/worker/.claude.json > /tmp/untrusted.json && mv /tmp/untrusted.json /home/worker/.claude.json`]);
       await docker(["exec", "-d", name, "env", "HOME=/home/worker", "tmux", "new-session", "-d", "-s", "main", "-x", "160", "-y", "48", "-c", cwd,
         "claude --model sonnet --permission-mode manual --settings /etc/household/claude-settings.json --strict-mcp-config --mcp-config /etc/household/mcp.json"]);
       await until(async () => !!await claudeCodeTmux.screenDialog!.read(exec), "unnumbered trust confirmation");
       return (await claudeCodeTmux.screenDialog!.read(exec))!;
     };
+    const trustOf = async () => JSON.parse(await run(["cat", "/home/worker/.claude.json"])).projects[repository]?.hasTrustDialogAccepted;
     const decline = await untrust();
     // Claude drops a key sent as its dialog is first drawn: the adapter waits for it to hold still, and presses once.
     expect(await claudeCodeTmux.screenDialog!.choose(exec, decline, "decline")).toBe("taken");
     await until(async () => (await claudeCodeTmux.isReady(exec)).ready, "decline project permissions");
-    expect(JSON.parse(await run(["cat", "/home/worker/.claude.json"])).projects[repository]?.hasTrustDialogAccepted).not.toBe(true);
-    const accept = await untrust();
+    expect(await trustOf()).not.toBe(true);
+    const accept = await untrust(async () => expect(await trustOf()).not.toBe(true)); // nor once the declined session has exited
     expect(await claudeCodeTmux.screenDialog!.choose(exec, accept, "trust")).toBe("taken");
     await until(async () => (await claudeCodeTmux.isReady(exec)).ready, "accept project permissions");
-    expect(JSON.parse(await run(["cat", "/home/worker/.claude.json"])).projects[repository].hasTrustDialogAccepted).toBe(true);
+    expect(await trustOf()).toBe(true);
 
   } finally {
     const fs = await import("node:fs/promises");
