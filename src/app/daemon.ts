@@ -990,6 +990,8 @@ export async function startDaemon(deps: DaemonDeps) {
   // Who each caller of the agent API is (`profileOfCaller`): the agents whose tokens the gateway holds, published with
   // them (`applyPlacement`). Empty until the first network is applied, as the gateway's tokens are.
   let directory = agentDirectory([], [], []);
+  /** What `directory` was made of: one agent can be taken out of it alone (`dropAccess`). */
+  let directoryOf: { pets: PlacedPet[]; utilities: { house: string; pet: string }[]; tokens: Awaited<ReturnType<typeof network.reconcile>>["tokens"] } = { pets: [], utilities: [], tokens: [] };
   /** Names whose old VM a deletion just removed: their next token is a new one (`WantedToken.fresh`), once published. */
   const freshTokens = new Set<string>();
   const specsOf = (household: Household, wanted: PlacedPet[]) => [...household.houses.map((house) => {
@@ -1069,7 +1071,8 @@ export async function startDaemon(deps: DaemonDeps) {
       for (const pet of wanted) freshTokens.delete(`${pet.house}/${pet.pet}`);
       // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
       // is in it, and only the token published for it now, issued for the placement it has there, gets its profile.
-      directory = agentDirectory(wanted, own.map(({ subject }) => ({ house: subject.house, pet: subject.pet })), result.tokens);
+      directoryOf = { pets: wanted, utilities: own.map(({ subject }) => ({ house: subject.house, pet: subject.pet })), tokens: result.tokens };
+      directory = agentDirectory(directoryOf.pets, directoryOf.utilities, directoryOf.tokens);
       notePlacements(wanted);
       subjects = result.subjects;
       staged.commit();
@@ -1077,6 +1080,8 @@ export async function startDaemon(deps: DaemonDeps) {
     } catch (error) {
       staged?.cancel();
       await rollBack(pausing, held, unready, was);
+      // The old publication is still in force, but none of it for what was found unready: its access goes all the same.
+      dropAccess(unready.filter(was), false);
       throw error;
     }
     pausing.settled = true;
@@ -1084,9 +1089,56 @@ export async function startDaemon(deps: DaemonDeps) {
     const removed = (list: readonly UnplacedPet[]) => list.filter((each) => !wanted.some((pet) => pet.house === each.house && pet.pet === each.pet));
     unavailable = options.grow ? [...held, ...unready] : [...removed(unavailable), ...unready.filter((each) => !unavailable.some((known) => known.house === each.house && known.pet === each.pet))];
     placed = wanted;
-    // Shrunk outside a reload: the reload that follows stops what is no longer placed (it never starts anything here).
-    if (!options.grow && unready.length) void applyConfig().catch(() => {});
+    // Shrunk outside a reload: its connectors' callers follow at once, and the reload that follows stops its VMs (it
+    // never starts anything here).
+    if (!options.grow) dropAccess(unready.filter(was), true);
     return wanted;
+  };
+  /**
+   * The one way an agent loses its access when placement shrinks (P2), whatever any publication does: its gateway token,
+   * credentials and open tunnels (unless the publication that dropped them succeeded: `published`), its caller directory
+   * entry, and its connectors' callers (their pending work for it cancelled), all at once; then its VM's stop is queued,
+   * and a reload after it. Fails closed: the live gateway table drops it before anything is written.
+   */
+  const dropAccess = (gone: readonly { house: string; pet: string }[], published: boolean) => {
+    if (!gone.length) return;
+    const named = (each: { house: string; pet: string }) => gone.some((pet) => pet.house === each.house && pet.pet === each.pet);
+    if (!published) {
+      try { network.revoke(gone.map(({ house, pet }) => ({ house, pet }))); }
+      catch (error) { logFailure(() => `${gone.map(({ house, pet }) => `${house}/${pet}`).join(", ")}: access dropped from the gateway, but not recorded: ${loggable(error)}`); }
+      directoryOf = { ...directoryOf, pets: directoryOf.pets.filter((pet) => !named(pet)), tokens: directoryOf.tokens.filter((token) => !named(token)) };
+      directory = agentDirectory(directoryOf.pets, directoryOf.utilities, directoryOf.tokens);
+    }
+    placed = placed.filter((pet) => !named(pet));
+    if (appliedHousehold) followCallers(appliedHousehold.houses, gone);
+    // Their VMs stopped, kept, in turn with the reloads (never under one's reconcile); then a reload, once, to apply
+    // what may have changed since. One that fails again queues no other.
+    void enqueue(async () => {
+      for (const { house, pet } of gone) {
+        try { if (await pets.stopKept(house, pet)) { delivery.stopped(house, pet); events.info(`bot ${house}/${pet}: stopped, not started: it cannot run now`); } }
+        catch (error) { logFailure(() => `bot ${house}/${pet}: its VM could not be stopped: ${loggable(error)}`); }
+      }
+    }).catch(() => {});
+    retryReload();
+  };
+  /** A reload after a shrink, queued once: one that fails, and shrinks again, queues no other. */
+  let retrying = false;
+  const retryReload = () => {
+    if (retrying) return;
+    retrying = true;
+    void applyConfig().catch(() => {}).finally(() => { retrying = false; });
+  };
+  /**
+   * What may act through a connection now: the workspaces without the agents that cannot run (their saved bindings
+   * stay); a connector whose callers were lost cancels the work under way for them (`callersLost`).
+   */
+  const followCallers = (houses: House[], dropped: readonly { house: string; pet: string }[] = []) => {
+    const live = withoutUnplaced(houses, [...unavailable, ...dropped]);
+    googleConnectors.setHouses(live);
+    microsoftConnectors.setHouses(live);
+    mailConnectors.setHouses(live);
+    slackConnectors.setHouses(live);
+    whatsappConnectors?.setHouses(live);
   };
   // Its install scripts have run: its install hosts close (open tunnels to them too) before its agent starts. This
   // runs inside the reload that starts its VM, after it applied the network: the policy as applied, minus those hosts.
@@ -1910,20 +1962,15 @@ export async function startDaemon(deps: DaemonDeps) {
         secretRequests.setPets(keep);
         volumeRequests.setPets(keep);
         await previews.reconcile(houses);
-        onLast = effective.onLast;
       } catch (error) {
         await rollBack(pausing, effective.unavailable, [], (each) => wasPlaced.has(`${each.house}/${each.pet}`));
         throw error;
       }
       const wanted = await applyPlacement(household, configuredWanted, effective.unavailable, { grow: true, pausing });
+      onLast = effective.onLast; // only once what it says is in force
       // What may act now is what is placed: an unavailable bot (and its helpers) keeps its saved bindings, but no caller
       // of a connection is it, and work under way for it stops (`callersLost`).
-      const live = withoutUnplaced(houses, unavailable);
-      googleConnectors.setHouses(live);
-      microsoftConnectors.setHouses(live);
-      mailConnectors.setHouses(live);
-      slackConnectors.setHouses(live);
-      whatsappConnectors?.setHouses(live);
+      followCallers(houses);
       timezone = householdTimezone(household.timezone);
       crons?.setTimezone(timezone);
       appliedHousehold = household;

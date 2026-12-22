@@ -205,17 +205,21 @@ export class HostNetworkPlane {
   }
 
   /**
-   * The identities' tokens revoked for good: gone from the registry (written first) and from the policy published, and
-   * their open tunnels closed. A deletion does this before its VM goes, whether or not a policy was published yet.
+   * The identities' access revoked for good, failing closed: first gone from the policy published (their tokens and
+   * credentials) with their open tunnels closed, then from the registry (written; a failure throws, after the live
+   * table dropped them). A deletion does this before its VM goes, whether or not a policy was published yet; a bot
+   * found unable to run does it when no publication could.
    */
   revoke(identities: readonly PetIdentity[]): void {
-    this.options.tokens.revoke(identities);
     const gone = (entry: PetIdentity) => identities.some((each) => each.house === entry.house && each.pet === entry.pet);
-    const tokens = this.snapshot.policy.tokens ?? [];
-    if (!tokens.some(gone)) return;
-    this.snapshot = { ...this.snapshot, policy: { ...this.snapshot.policy, tokens: tokens.filter((entry) => !gone(entry)) } };
-    const allowed = new Set(this.snapshot.policy.tokens!.map(({ sha256 }) => sha256));
-    for (const [socket, tunnel] of this.capabilities) if (!allowed.has(tunnel.hash)) socket.destroy();
+    const { policy } = this.snapshot;
+    const tokens = policy.tokens ?? [];
+    if (tokens.some(gone) || policy.keys?.some(gone)) {
+      this.snapshot = { ...this.snapshot, policy: { ...policy, tokens: tokens.filter((entry) => !gone(entry)), ...(policy.keys ? { keys: policy.keys.filter((entry) => !gone(entry)) } : {}) } };
+      const allowed = new Set(this.snapshot.policy.tokens!.map(({ sha256 }) => sha256));
+      for (const [socket, tunnel] of this.capabilities) if (!allowed.has(tunnel.hash)) socket.destroy();
+    }
+    this.options.tokens.revoke(identities);
   }
 
   /** Deny new work before closing listeners and tunnels. Credential files persist for the daemon's refresher. */

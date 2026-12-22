@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import net from "node:net";
@@ -110,6 +110,19 @@ test("host reconciliation updates policies and keys immediately, reads refreshed
     await env.reconcile([{ ...env.spec, policy: { kind: "allowlist", allow: [{ ...env.target, expiresAt: Date.now() - 1 }] } }], changed);
     await expect(env.call()).rejects.toThrow();
     expect(env.seen).toHaveLength(2);
+  } finally { await env.stop(); }
+});
+
+test("revoking fails closed: the live table drops the bot's token and key first, even when its registry cannot be written", async () => {
+  const env = await setup();
+  try {
+    expect((await env.call(env.chair)).status).toBe(200);
+    spyOn(env.tokens, "revoke").mockImplementationOnce(() => { throw new Error("disk full"); });
+    expect(() => env.plane.revoke([{ house: "work", pet: "chair" }])).toThrow("disk full");
+    expect([env.plane.policy.tokens!.map(({ pet }) => pet), env.plane.policy.keys!.map(({ pet }) => pet)]).toEqual([["sibling"], ["sibling"]]);
+    await expect(env.call(env.chair)).rejects.toThrow();
+    expect((await fetch(`${env.plane.relayUrl}/events`, { method: "POST", body: "{}", headers: { "x-household-token": env.chair } })).status).toBe(403);
+    expect((await env.call()).status).toBe(200);
   } finally { await env.stop(); }
 });
 

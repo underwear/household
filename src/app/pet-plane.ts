@@ -693,6 +693,18 @@ export class PetPlane {
   }
 
   /**
+   * Stops the pet's VM and keeps it (a bot that cannot run now, its access revoked already), outside a reconcile: only
+   * one of this Household's that runs. Whether it stopped it.
+   */
+  async stopKept(house: string, pet: string): Promise<boolean> {
+    const name = petContainer(house, pet);
+    const present = await this.runtime.container(name);
+    if (!present || ownerOf(present) !== this.owner || present.state === "stopped" || present.state === "paused") return false;
+    await this.stop(name, true);
+    return true;
+  }
+
+  /**
    * Stops VM `name`. `final`: it stays stopped, so once that is confirmed its shares are out of reach (placed again, they
    * count again). One stopped to be relaunched keeps them counted through its start (or a failed one).
    */
