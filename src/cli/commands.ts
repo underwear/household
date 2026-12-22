@@ -15,6 +15,7 @@ import { petResources, type PetResources, type WorkspaceBudget } from "../core/r
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { UsageError } from "./usage";
+import { hiddenLine } from "./terminal";
 import { createInterface } from "node:readline/promises";
 
 /*
@@ -38,12 +39,14 @@ export const MORE_USAGE = `  house workspace show <workspace>             a work
   house timezone [<zone>]        the Household timezone (IANA, e.g. Europe/Madrid): show it, or set it
   house key set <name> [--note <text>] [--value <value>]
                                  change a key's note or value (the value from stdin when neither is given)
-  house channel set <workspace> <chat> [--bots a,b] [--default a] [--name <name>] [--note <text>] [--token <token>] [--app-token <xapp-token>] [--forward-general on|off]
-  house channel chats <workspace> <chat> | <workspace> --kind telegram-group|telegram-plain-group [--token <bot token>]
-                                 the groups a bot sees, to add one as a channel (its chat id, type and title, newest
-                                 first): the bot of the workspace's channel of that chat, or a bot by its token (from
-                                 stdin when --token is left out), watched up to two minutes while you add it to a group
-                                 and write there
+  house channel set <workspace> <chat> [--bots a,b] [--default a] [--name <name>] [--note <text>] [--token -] [--app-token -] [--forward-general on|off]
+                                 --token - (or --app-token -): a new token, pasted when asked (hidden) or piped in;
+                                 never on the command line, where the shell's history and the process list keep it
+  house channel chats <workspace> <chat> | <workspace> --kind telegram-group|telegram-plain-group
+                                 the groups a bot sees, to add one as a channel (its chat id, type and title; those an
+                                 owner added it to first): the bot of the workspace's channel of that chat, or a new
+                                 bot, its token pasted when asked (hidden) or piped in, watched up to two minutes while
+                                 you add it to a group or mention it there
   house owner set <workspace> <platform> <id> --note <text>
   house bot show <workspace> <bot>   a bot: what runs it, its allocation, its state and what it uses now
   house bot enable <workspace> <bot>
@@ -346,30 +349,42 @@ async function showPetLog(paths: Paths, house: string, pet: string, values: More
 /** How often `house channel chats` asks what a watch found. */
 const CHATS_EVERY_MS = 1000;
 
+/** How a command reads a secret: hidden on a terminal, else from stdin (piped in); a test's own. */
+export type SecretReader = (what: string) => Promise<string>;
+const stdinSecret: SecretReader = async (what) => (process.stdin.isTTY ? hiddenLine(`${what} (hidden): `) : Bun.stdin.text()).then((text) => text.trim());
+
+/** What a secret option on the command line is told: the shell's history and the process list keep it. */
+const argvRefusal = (option: string) => `${option} takes no value on the command line, where the shell's history and the process list keep it: give \`${option} -\` and paste it when asked (hidden), or pipe it in`;
+
 /**
  * The groups a bot sees (`/chat-watches`, as the web form's list): of the bot of the workspace's channel of `chat`, or
- * of the bot of a token for a new channel of `--kind`. Each chat once, as it is found; a watch of a bot no channel runs
- * goes on until it ends (or Ctrl-C: the daemon ends it once nobody asks), and is ended here when it is done.
+ * of a new channel of `--kind`'s bot, its token read as a secret (never from the command line). Each chat once, as it
+ * is found, an owner's first; a watch of a bot nothing runs goes on until it ends (or Ctrl-C: the daemon ends it once
+ * nobody asks), and is ended here when it is done.
  */
-async function channelChats(paths: Paths, house: string, chat: string | undefined, values: Pick<MoreValues, "kind" | "token">): Promise<void> {
-  if ((chat === undefined) === (values.kind === undefined)) throw new UsageError("name the channel's chat, or a new channel's --kind (and its bot's token)");
-  if (chat !== undefined && values.token !== undefined) throw new UsageError("--token is for a bot no channel of the workspace runs yet: give --kind with it, not a chat");
-  const body = chat === undefined ? { kind: values.kind, token: (values.token ?? (await textFrom(undefined))).trim() } : { channel: chat };
+async function channelChats(paths: Paths, house: string, chat: string | undefined, values: Pick<MoreValues, "kind" | "token">, secret: SecretReader): Promise<void> {
+  if (values.token !== undefined) throw new UsageError("a bot token never goes on the command line, where the shell's history and the process list keep it: leave --token out, and paste it when asked (hidden) or pipe it in");
+  if ((chat === undefined) === (values.kind === undefined)) throw new UsageError("name the channel's chat, or a new channel's --kind (its bot's token is asked for then)");
+  const body = chat === undefined ? { kind: values.kind, token: await secret("Bot token") } : { channel: chat };
   const { id, bot } = await api<ChatWatchStartView>(paths, "POST", `${housePath(house)}/chat-watches`, body);
   const path = `${housePath(house)}/chat-watches/${enc(id)}`;
   const shown = new Set<string>();
   try {
     for (let first = true; ; first = false) {
       const view = await api<ChatWatchView>(paths, "GET", path);
-      if (first) console.log(view.status === "watching" ? `watching ${bot} for up to two minutes: add it to a group and write there (Ctrl-C stops)` : `the groups ${bot} has seen while its channels run:`);
+      if (first) console.log(view.status === "watching" ? `watching ${bot} for up to two minutes: add it to a group, or mention it there (Ctrl-C stops)`
+        : view.status === "not-running" ? `${bot}'s channel isn't running, so nothing reads the bot now (house workspace show says why)`
+        : `the groups ${bot} has seen while its channels run:`);
       // Each title is safe to print: what hides or reorders text, controls among it, shows as its code (⟨U+…⟩).
+      // Anyone may add a bot to a group of theirs, under any name: whose it is goes with it.
       for (const each of view.chats) if (!shown.has(each.id)) {
         shown.add(each.id);
-        console.log(`${each.id}  ${each.type}  ${each.title}`);
+        console.log(`${each.id}  ${each.type}  ${each.title}  (${each.byOwner ? "added by an owner" : "added by someone else"})`);
       }
       if (view.status === "failed") throw new HouseholdError(view.error ?? "the bot's chats could not be read");
       if (view.status !== "watching") {
-        if (shown.size === 0) console.log(view.status === "live" ? "no groups yet: add the bot to a group, write there, and ask again" : "no groups seen");
+        if (view.note) console.log(`stopped: ${view.note}`);
+        if (shown.size === 0 && view.status !== "not-running") console.log(view.status === "live" ? "no groups yet: add the bot to a group, or mention it there, and ask again" : "no groups seen");
         return;
       }
       await sleep(CHATS_EVERY_MS);
@@ -380,7 +395,7 @@ async function channelChats(paths: Paths, house: string, chat: string | undefine
 }
 
 /** Runs one of these commands; false when `command` and `args` are none of them. */
-export async function runMore(paths: Paths, command: string | undefined, args: string[], values: MoreValues): Promise<boolean> {
+export async function runMore(paths: Paths, command: string | undefined, args: string[], values: MoreValues, secret: SecretReader = stdinSecret): Promise<boolean> {
   ({ command, args } = normalizeCommand(command, args));
   const [a, b, c, d] = args;
   const say = (text: string) => console.log(text);
@@ -428,12 +443,17 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     say(`key '${b}' changed`);
     return true;
   }
-  if (command === "channel" && a === "chats" && (args.length === 2 || args.length === 3)) return channelChats(paths, b!, c, values).then(() => true);
+  if (command === "channel" && a === "chats" && (args.length === 2 || args.length === 3)) return channelChats(paths, b!, c, values, secret).then(() => true);
   if (command === "channel" && a === "set" && args.length === 3) {
     const pets = values.pets?.split(",").map((pet) => pet.trim()).filter(Boolean);
     const forward = values["forward-general"];
     if (forward !== undefined && forward !== "on" && forward !== "off") throw new UsageError("--forward-general takes on or off");
-    const fields = { pets, default: values.default, name: values.name, note: values.note, token: values.token, appToken: values["app-token"], forwardGeneral: forward === undefined ? undefined : forward === "on" };
+    // A new token is read as a secret (`--token -`), never taken from the command line.
+    for (const option of ["token", "app-token"] as const) if (values[option] !== undefined && values[option] !== "-") throw new UsageError(argvRefusal(`--${option}`));
+    if (values.token === "-" && values["app-token"] === "-") throw new UsageError("one token at a time: give --token - or --app-token -, then the other");
+    const token = values.token === "-" ? await secret("Bot token") : undefined;
+    const appToken = values["app-token"] === "-" ? await secret("App-level token") : undefined;
+    const fields = { pets, default: values.default, name: values.name, note: values.note, token, appToken, forwardGeneral: forward === undefined ? undefined : forward === "on" };
     await api(paths, "PATCH", `${housePath(b!)}/channels/${enc(c!)}`, Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)));
     say(`workspace '${b}': channel of chat ${c} changed`);
     return true;

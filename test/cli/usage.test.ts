@@ -76,7 +76,7 @@ const errorCases: [string[], string][] = [
   // A budget's memory is checked in the GiB it is given in, before the daemon is asked.
   [["workspace", "budget", "work", "--memory", "0.1"], "--memory is at least 0.5 GiB, in 0.125 steps\nsee `house workspace --help`\n"],
   [["workspace", "budget", "work", "--memory", "1.3"], "--memory is at least 0.5 GiB, in 0.125 steps\nsee `house workspace --help`\n"],
-  [["secret", "ls"], "`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token `house channel add --token`\nsee `house secret --help`\n"],
+  [["secret", "ls"], "`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`\nsee `house secret --help`\n"],
   [["owner", "rm", "work", "telegram", "1", "--note", "x"], "--note is for `owner add`\nsee `house owner --help`\n"],
   [["logs", "-n", "many"], "-n takes a number of lines\nsee `house logs --help`\n"],
   [["logs", "--kind", "everything"], "--kind: daemon, agent, network\nsee `house logs --help`\n"],
@@ -247,7 +247,9 @@ test("the endpoint, connector and inbox commands go to the daemon: without one, 
   }
   expect((await house("workspace", "--help")).out).toContain("house workspace budget <workspace> [--cpus <n>] [--memory <GiB>]");
   expect((await house("channel", "add", "work", "--kind", "http-endpoint", "--chat", "x")).err).toContain("house endpoint add");
-}, forRuns(6));
+  // A bot token on the command line stays in the shell's history: it is pasted or piped in.
+  expect((await house("channel", "add", "work", "--kind", "telegram-dm", "--chat", "1", "--token", `4242:${"A".repeat(35)}`)).err).toContain("a bot token never goes on the command line");
+}, forRuns(7));
 
 test("an endpoint's callers are said, never assumed: add needs --owner or --guest", async () => {
   for (const args of [[], ["--owner", "--guest"]]) {

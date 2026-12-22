@@ -47,7 +47,7 @@ export function consoleTerminal(): Terminal {
  * A line read in raw mode: nothing echoed, and no length limit (a terminal's own line editing stops at 1024 bytes
  * on macOS, short of a pasted Codex login). Backspace edits, Ctrl-C quits, Enter ends it.
  */
-function hiddenLine(question: string): Promise<string> {
+export function hiddenLine(question: string): Promise<string> {
   process.stdout.write(question);
   const stdin = process.stdin;
   stdin.setRawMode(true);
