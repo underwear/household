@@ -342,6 +342,20 @@ test("Reconnect keeps a bound bot that is held back now; a new connection still 
   expect(s.service.accounts(caller)).toHaveLength(1);
 });
 
+test("Reconnect signed in to another account is a new connection: nothing of the one reconnected carries over", async () => {
+  const s = setup(), id = await s.connect();
+  s.service.setHouses([{ ...s.house, pets: s.house.pets.filter(p => p.name !== "alice" && p.name !== "worker") }, { ...s.house, name: "other" }]);
+  const before = s.service.list("home").connections;
+  s.identity("456", "other@example.com");
+  const start = new URL(s.service.begin("home", { services: ["gmail"], pets: ["alice", "bob"], connection: id }, origin, "session").url);
+  await expect(s.service.finish(s.callback(start), "session")).rejects.toThrow("Select configured bots");
+  expect(s.service.list("home").connections).toEqual(before);
+  const again = new URL(s.service.begin("home", { services: ["gmail"], pets: ["bob"], connection: id }, origin, "session").url);
+  await s.service.finish(s.callback(again), "session");
+  expect(s.service.list("home").connections.map(c => [c.email, c.pets])).toEqual([["me@example.com", ["alice"]], ["other@example.com", ["bob"]]]);
+  expect(s.service.list("home").connections[0]).toEqual(before[0]!);
+});
+
 test("a sign-in under way binds no bot deleted meanwhile, nor one made again under its name", async () => {
   const s = setup();
   s.lives.set("alice", "alice-1"); s.lives.set("bob", "bob-1");

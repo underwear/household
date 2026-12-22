@@ -109,11 +109,14 @@ export class GoogleConnectors {
   }
   /**
    * The bots a sign-in finishing binds, checked again: still the bots chosen (one deleted or made again meanwhile is
-   * not), each one it may bind now or bound to the connection it reconnects as that is now.
+   * not), each one it may bind now or bound to the connection it reconnects as that is now. Those bound to it count
+   * only while it is still there and the account signed in to is its own (`sameAccount`; before Google says which,
+   * as it may be); another account is a new connection, given nothing of it.
    */
-  private granted(p: Pending) {
+  private granted(p: Pending, sameAccount?: (c: Connection) => boolean) {
     const target = p.connection === undefined ? undefined : this.read().find(c => c.house === p.house && c.id === p.connection);
-    return this.pets(p.house, stillChosen(p.pets, p.chosen, pet => this.incarnation({ house: p.house, pet })), target?.pets);
+    const bound = target && (!sameAccount || sameAccount(target)) ? target.pets : undefined;
+    return this.pets(p.house, stillChosen(p.pets, p.chosen, pet => this.incarnation({ house: p.house, pet })), bound);
   }
   private house(name: string) {
     const house = this.houses.find(h => h.name === name);
@@ -170,7 +173,7 @@ export class GoogleConnectors {
       // A write scope left unticked on Google's screen leaves its service readable, not gone.
       const writable = p.write ? services.filter(s => GOOGLE_WRITE_SCOPES[s].every(scope => granted.has(scope))) : [];
       if (this.pending.get(state) !== p) throw new HouseholdError("Connection was cancelled; start again");
-      const pets = this.granted(p); // house/pets can have been removed during OAuth
+      const pets = this.granted(p, c => c.subject === identity.sub); // house/pets can have been removed during OAuth
       const items = this.read();
       const old = items.find(c => c.house === p.house && c.subject === identity.sub);
       // Reconnecting replaces this account's grants and services; no accumulated hidden permissions.

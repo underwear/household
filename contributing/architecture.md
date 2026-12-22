@@ -490,7 +490,9 @@ service's `forgetBot`, which also drops the bot from sign-ins and pairings under
 (`connectionCallers` in `core/connector-bindings.ts`, asked through `mayUse` by every service's tools) says who can use
 a connection now: a bound bot placed by this reload and enabled, and its sideworkers; a disabled or held-back bot keeps
 its binding unused. The owner's edit, Reconnect and Pair again keep bots bound already (`ownerBindings`, given the
-connection's id); a new binding needs a bot that can be bound now. A sign-in under way binds each bot as it was when
+connection's id), a reconnect only when the provider signs in to that same account (else it is a new connection, given
+nothing of it); a new binding needs a bot that can be bound now. A pairing that leaves a chosen bot out says which and
+why. A sign-in under way binds each bot as it was when
 chosen (`chosenIncarnations`): one deleted or made again under its name meanwhile is not bound (`stillChosen`). A
 reload cancels work under way through a connection only when it lost a caller, and drops a removed workspace's
 connections. A binding is something a bot leaves behind: a bot taken out of the config by hand with only bindings left

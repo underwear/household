@@ -41,9 +41,19 @@ function Choices({ name, setName, access, setAccess, pets, setPets, options, pla
   </>;
 }
 
+/** A pairing done, but some bots chosen for it not given access (deleted, replaced or unavailable meanwhile): which, and why. */
+export function WhatsAppSkipped({ skipped }: { skipped: { bot: string; why: string }[] }) {
+  return <div role="alert">
+    <p className="dialog-text">Connected, but {skipped.length === 1 ? "this bot was" : "these bots were"} not given access:</p>
+    <ul>{skipped.map(({ bot, why }) => <li key={bot}><b>{bot}</b>: {why}</li>)}</ul>
+    <p className="hint">Choose its bots again in its Settings if you need to.</p>
+  </div>;
+}
+
 /**
  * Pairing Household as a linked device: the owner's choices, then a QR code (or a pairing code) that the host keeps
- * fresh; the dialog asks for it every two seconds and closes once the phone approves.
+ * fresh; the dialog asks for it every two seconds and closes once the phone approves (or, when some bots chosen were
+ * not given access, once the owner has read which).
  */
 export function WhatsAppSetup({ house, existing, options, onClose, saved, back }: {
   house: string; existing?: WhatsAppConnectionView; options: SwitchOption[];
@@ -77,7 +87,8 @@ export function WhatsAppSetup({ house, existing, options, onClose, saved, back }
       setState(result);
       if (result.status === "connected") {
         current.current = undefined;
-        try { await callbacks.current.saved(); } finally { if (!stopped) callbacks.current.onClose(); }
+        // Bots it was not given to: said, and the dialog stays open until the owner has read it.
+        try { await callbacks.current.saved(); } finally { if (!stopped && !result.skipped?.length) callbacks.current.onClose(); }
       } else if (result.status === "failed") { current.current = undefined; setError(result.error); }
       else timer = setTimeout(() => void poll(), 2000);
     };
@@ -90,12 +101,14 @@ export function WhatsAppSetup({ house, existing, options, onClose, saved, back }
     if (id) void api.cancelWhatsApp(house, id).catch(() => {});
   };
   const pending = state?.status === "pending" ? state : undefined;
+  const skipped = state?.status === "connected" ? state.skipped ?? [] : [];
   return <Dialog onClose={onClose} spec={{
     title: existing ? `Pair ${existing.name} again` : "Connect WhatsApp",
     step: pairing ? "whatsapp-pair" : "whatsapp-choices",
-    confirmLabel: pairing ? "Start again" : method === "code" ? "Get pairing code" : "Show QR code",
-    busyLabel: "Starting…", back: pairing ? reset : back,
+    confirmLabel: skipped.length ? "Done" : pairing ? "Start again" : method === "code" ? "Get pairing code" : "Show QR code",
+    busyLabel: "Starting…", back: skipped.length ? undefined : pairing ? reset : back,
     onConfirm: async () => {
+      if (skipped.length) return;
       if (pairing) { reset(); return "stay"; }
       if (method === "code" && !/^\+?[\d\s()-]{6,24}$/.test(phone.trim())) throw new Error("Enter the phone number with its country code, like +34600111222.");
       const result = await api.pairWhatsApp(house, { pets, writePolicy: access, ...(name.trim() ? { name: name.trim() } : {}), ...(method === "code" ? { phone: phone.trim() } : {}), ...(existing ? { connection: existing.id } : {}) });
@@ -112,7 +125,9 @@ export function WhatsAppSetup({ house, existing, options, onClose, saved, back }
       </> : !error && <p className="hint" role="status">Connecting to WhatsApp…{pending?.lastClose ? ` Last attempt: ${pending.lastClose}; retrying.` : ""}</p>}
       {error ? <p className="error" role="alert">{error}</p>
         : pending && (pending.qr || pending.code) && <p className="hint" role="status">Waiting for the phone… Expires at {new Date(pending.expiresAt).toLocaleTimeString()}.</p>}
-      {state?.status === "connected" && <p className="hint" role="status">Connected. Loading recent chats…</p>}
+      {state?.status === "connected" && (skipped.length
+        ? <WhatsAppSkipped skipped={skipped} />
+        : <p className="hint" role="status">Connected. Loading recent chats…</p>)}
     </> : <>
       <p className="dialog-text">{existing ? "Link this account again: it keeps its history. These choices replace its name, access and bots." : "Household joins your WhatsApp as a linked device, like WhatsApp Web, and keeps what it sees from then on (plus the recent history WhatsApp shares when linking). Add more numbers the same way."}</p>
       <Choices name={name} setName={setName} access={access} setAccess={setAccess} pets={pets} setPets={setPets} options={withBound(options, existing?.pets)} placeholder={existing?.account ?? "Personal"} />
