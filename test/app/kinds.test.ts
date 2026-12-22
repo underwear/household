@@ -108,7 +108,7 @@ test("a config whose bot runs on two tokens (left so by an older Household) stil
   const dir = tempDir();
   const A = `4242:${"A".repeat(35)}`, B = `4242:${"B".repeat(35)}`, OTHER = `4343:${"C".repeat(35)}`;
   writeFileSync(join(dir, "household.yaml"), `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "${OTHER}", chat: 7, pets: []}\n      - {kind: telegram-dm, token: "${B}", chat: 100200300, pets: []}\n      - {kind: telegram-plain-group, token: "${A}", chat: -42, pets: []}\n`);
-  const store = new ConfigStore(join(dir, "household.yaml"), configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }));
+  const store = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds(), configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }));
   const { household } = await store.removeChannel("work", "7", callerOwner);
   expect(household.houses[0]!.channels.map((channel) => channel.chat)).toEqual(["100200300", "-42"]);
   // ...while one that adds such a problem is refused.

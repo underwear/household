@@ -1,11 +1,12 @@
 import { Document } from "yaml";
 import { migrateHouseSecrets } from "./config-migrations";
-import { houseInboxesSchema, telegramInboxProblems } from "../core/house-inboxes";
+import { houseInboxesSchema } from "../core/house-inboxes";
 import { houseFeaturesSchema, previewSettingsSchema } from "../core/house-features";
 import { workspaceResourcesSchema, petCpuSchema, petMemorySchema } from "../core/resources";
 import { validTimezone } from "../core/timezone";
 import { z } from "zod";
-import { botProblems, channelProblems, ownerPlatformNames, PLATFORMS, type Platform } from "../core/channels";
+import { CHANNEL_KINDS, ownerPlatformNames, PLATFORMS, type ChannelConfig, type ChannelKinds, type Platform } from "../core/channels";
+import { CREDENTIAL_MAX, credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { emojiOf } from "../core/emoji";
 import { environmentSetupProblem } from "../core/environment";
 import { lifecycleSchema } from "../core/lifecycle";
@@ -13,10 +14,10 @@ import { OwnerError } from "../core/errors";
 import type { Household, Owner } from "../core/household";
 import { PROVIDERS } from "../core/keys";
 import { DEFAULT_SECRET_HEADER, envProblem, secretHost } from "../core/secrets";
-import { scoutProblems, blueprintCapabilities, blueprintNetwork, routineBlocker } from "../core/scouts";
 import { botReference, NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "../core/names";
 import { allowEntryError, parseAllowEntry, parseEndpoint } from "../core/network-policy";
-import { nestingIn, volumeFieldsSchema, volumePathProblem } from "../core/volumes";
+import { volumeFieldsSchema, volumePathProblem } from "../core/volumes";
+import type { ConfigIssue, WorkspaceProblem } from "../core/workspace-problems";
 
 const name = z.string().regex(NAME_PATTERN, `must match ${NAME_PATTERN.source}`);
 /** A bot's own name (its entry's key). */
@@ -80,8 +81,6 @@ const pet = z
   .strictObject({ cpus: petCpuSchema.optional(), memoryMiB: petMemorySchema.optional(), enabled: z.boolean().optional(), environment: environment.optional(), lifecycle: lifecycleSchema.optional(), agent: name.optional(), model: z.string().trim().min(1).max(64).optional(), reasoningEffort: z.string().trim().min(1).max(64).optional(), mode: z.string().trim().min(1).max(64).optional(), settings, key: name.optional(), title: petTitle.optional(), emoji: emoji.optional(), aliases: list(alias), home: petHome.optional() })
   .nullable()
   .transform((value) => value ?? { aliases: [] });
-
-const TOO_LARGE = "too large for a YAML number: quote it";
 
 /**
  * An owner's id as the config writes it: a number (a Telegram user id; one past 2^53 is rounded by YAML, so it
@@ -179,71 +178,25 @@ const owners = z.unknown().transform((value, ctx): Owner[] => {
 });
 const people = z.strictObject({ owners });
 
-// A private chat with the bot: its id is its person's Telegram user id.
-const CHAT_ID = "must be a Telegram chat id (a private chat's: your user id, digits)";
-const telegramChat = z.unknown().transform((value, ctx): string => {
-  if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) ctx.addIssue({ code: "custom", message: TOO_LARGE });
-  else if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
-  else if (typeof value === "string" && /^[1-9]\d*$/.test(value)) return value;
-  else ctx.addIssue({ code: "custom", message: CHAT_ID });
-  return z.NEVER;
-});
-/** The longest token, key or secret value the config holds: as long as a `/secret` in the chat may be (long JWTs and signed tokens). */
-export const CREDENTIAL_MAX = 4096;
-// A token or key as the config holds it: printable ASCII, no spaces (it goes into a URL or a header as it is).
-const credential = (what: string) => z.string().trim().min(1, `${what} is empty`).max(CREDENTIAL_MAX, `${what} is longer than ${CREDENTIAL_MAX} characters`).regex(/^[\x21-\x7e]+$/, `${what} is printable ASCII without spaces`);
+export { CREDENTIAL_MAX };
+const credential = credentialSchema;
 // An owner's secret goes only into a header, where it may hold spaces (`Basic …`, `Token token=…`), never at its ends.
 const secretValue = z.string().trim().min(1, "a secret's value is empty").max(CREDENTIAL_MAX, `a secret's value is longer than ${CREDENTIAL_MAX} characters`).regex(/^[\x20-\x7e]+$/, "a secret's value is printable ASCII");
 
-const telegramPrivate = z.strictObject({
-  kind: z.literal("telegram-private"),
+/**
+ * A channel as the config has it: its kind, by name, and what every channel has (its name, note, bots and default),
+ * with the rest of it (its `chat`, its token, whatever else its kind has) passed through untouched: its kind's
+ * adapter reads and checks that (`ChannelKindSpec.schema`, `parseHousehold`), so a kind this build does not know, or
+ * fields its kind refuses, never make the config unreadable.
+ */
+const channel = z.looseObject({
+  // A name, whichever: one this build does not know is said in warnings as it is written.
+  kind: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "a channel's kind is a name: letters, digits, '.', '_' and '-', 64 at most"),
   name: z.string().trim().min(1).max(64).optional(),
   note,
-  token: credential("a bot token"), // whether it is one is the adapter's check (the daemon's, a form's)
-  chat: telegramChat,
   pets: list(petName),
   default: petName.optional(),
 });
-const telegramDm = telegramPrivate.extend({ kind: z.literal("telegram-dm") });
-// General's messages forwarded to the default bot's thread (threaded kinds only: a plain DM has no General).
-const forwardGeneral = z.boolean().optional();
-const telegramThreaded = telegramPrivate.extend({ forwardGeneral });
-const telegramGroup = telegramPrivate.extend({
-  forwardGeneral,
-  kind: z.literal("telegram-group"),
-  chat: z.union([z.string(), z.number().int().safe()]).transform(String).refine(value => /^-100[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)), "must be a Telegram supergroup id (-100…)"),
-});
-// A group or supergroup without topics: any negative chat id (a basic group's -5…, a supergroup's -100…).
-const telegramPlainGroup = telegramPrivate.extend({
-  kind: z.literal("telegram-plain-group"),
-  chat: z.union([z.string(), z.number().int().safe()]).transform(String).refine(value => /^-[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)), "must be a Telegram group id (a negative number)"),
-});
-const slackPrivate = telegramPrivate.extend({
-  kind: z.literal("slack-private"),
-  chat: z.string().regex(/^T[A-Z0-9]+:D[A-Z0-9]+$/, "Slack private address must be T…:D… (workspace:DM)"),
-  appToken: credential("a Socket Mode app token"),
-});
-// A whole number a form gives as text (all of a channel's own fields are strings there), or YAML's number.
-const wholeNumber = (what: string, min: number, max: number) => z.union([z.number(), z.string().trim().regex(/^\d+$/, `${what} is a whole number`).transform(Number)])
-  .pipe(z.number().int(`${what} is a whole number`).min(min, `${what} is ${min} to ${max}`).max(max, `${what} is ${min} to ${max}`));
-// An HTTP endpoint (beta): its chat is the path it answers at, so it starts with a letter (a number would be kept as
-// YAML's, and read back as another chat). Its token is the only thing between the network and the bot: long enough.
-const httpEndpoint = z.strictObject({
-  kind: z.literal("http-endpoint"),
-  name: z.string().trim().min(1).max(64).optional(),
-  note,
-  token: credential("an endpoint token").pipe(z.string().min(16, "an endpoint token has at least 16 characters")),
-  chat: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/, "an endpoint's path is lowercase letters, digits and -, starting with a letter (40 at most)"),
-  pets: list(petName),
-  default: petName.optional(),
-  port: wholeNumber("a port", 1, 65535),
-  bindAddress: z.union([z.ipv4(), z.ipv6()], { error: "Use an IPv4 or IPv6 listening address" }).default("127.0.0.1"),
-  authHeader: z.string().trim().regex(/^[A-Za-z0-9-]{1,64}$/, "a header name: letters, digits and -").default("Authorization"),
-  replyText: z.string().trim().min(1, "the reply text is empty").max(1000),
-  waitSeconds: wholeNumber("waiting", 0, 120).default(20),
-});
-const kinds = z.discriminatedUnion("kind", [telegramThreaded, telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, httpEndpoint]);
-const channel = kinds;
 
 const houseNames = z.array(name).min(1).optional();
 const key = z.strictObject({ provider: z.enum(PROVIDERS), value: credential("a key's value"), note, houses: houseNames, allowOverage: z.boolean().optional() });
@@ -377,8 +330,7 @@ const daemon = z.strictObject({ agentPort: port, webPort: port });
 /** household.yaml as written (an empty file is YAML null too). */
 export const householdFileSchema = z.strictObject({ version: z.number().int().min(0).optional(), timezone: z.string().max(100).refine(validTimezone, "Expected an IANA timezone").optional(), daemon: daemon.optional(), keys: map(key), houses: map(house) }).nullable();
 
-/** One thing wrong in household.yaml, and where: the path into the document (`[]`: the config as a whole). */
-export interface ConfigIssue { path: PropertyKey[]; message: string }
+export type { ConfigIssue };
 
 /**
  * household.yaml would not be a valid config: the owner reads where (`source`, its path) and what (`issues`). A
@@ -396,8 +348,57 @@ export class ConfigInvalid extends OwnerError {
   ) { super(`invalid config ${source}:\n${issues}`); }
 }
 
-/** Validates the plain-JS form of household.yaml and turns it into the domain model. */
-export function parseHousehold(raw: unknown, source: string): Household {
+/** Issues as a schema says them, each with where (`z.prettifyError`'s words). */
+export const issuesText = (issues: readonly ConfigIssue[]) => z.prettifyError({ issues });
+
+/**
+ * What the config's own check refuses of a workspace (`workspaceProblems`), as an edit that adds them is told: a
+ * channel's fields its kind refuses as the schema says them (with where); else each of the rest on a line.
+ */
+export function problemsInvalid(source: string, problems: readonly WorkspaceProblem[], touched: PropertyKey[][] = []): ConfigInvalid {
+  const fields = problems.filter((problem) => problem.fields).map(({ issue }) => issue);
+  if (fields.length) return new ConfigInvalid(source, issuesText(fields), fields, "edit", touched);
+  return new ConfigInvalid(source, problems.map(({ issue }) => `✖ ${issue.message}`).join("\n"), problems.map(({ issue }) => issue), "edit", touched);
+}
+
+/**
+ * What a channel's kind does not let it be as written, for one this build does not know (`ChannelKindSpec.schema`):
+ * what an edit that writes one is refused with, as the schema said it before kinds were their adapters'.
+ */
+export function unknownKindIssue(kinds: ChannelKinds, path: PropertyKey[]): ConfigIssue {
+  // In the order core lists the kinds it has always had, then any other.
+  const order = (kind: string) => { const at = (CHANNEL_KINDS as readonly string[]).indexOf(kind); return at < 0 ? CHANNEL_KINDS.length : at; };
+  const known = [...kinds.values()].filter((spec) => spec.schema).sort((a, b) => order(a.kind) - order(b.kind)).map((spec) => `'${spec.kind}'`);
+  return { path: [...path, "kind"], message: `Invalid discriminator value. Expected ${known.join(" | ")}` };
+}
+
+/** A field the file holds, as text when it is text or a number (a chat id YAML keeps as a number); else empty. */
+const asText = (value: unknown) => (typeof value === "string" ? value : typeof value === "number" ? String(value) : "");
+
+/**
+ * A channel as household.yaml has it (`channel`: what every channel has; `own`: the rest, untouched), read by its kind
+ * (`kinds`): its own fields as its kind's schema reads them; else kept as written and marked `unavailable`: of a kind
+ * `kinds` does not know (or one no config lists: built in), or with fields its kind refuses (`issues`, at `path`).
+ */
+function readChannel(kinds: ChannelKinds, path: PropertyKey[], channel: { kind: string; name?: string; note?: string; pets: string[]; default?: string }, own: Record<string, unknown>): ChannelConfig {
+  const common = { kind: channel.kind, ...(channel.name === undefined ? {} : { name: channel.name }), ...(channel.note === undefined ? {} : { note: channel.note }), pets: channel.pets, ...(channel.default === undefined ? {} : { default: channel.default }) };
+  // Its identity as the file has it, for a channel whose kind does not read it: its key (its places) and its bot.
+  const identity = { token: asText(own.token), chat: asText(own.chat) };
+  const spec = kinds.get(channel.kind);
+  if (!spec) return { ...common, ...identity, unavailable: { cause: "kind" } };
+  if (!spec.schema) return { ...common, ...identity, unavailable: { cause: "fields", issues: [unknownKindIssue(kinds, path)] } };
+  const read = spec.schema.safeParse(own);
+  if (!read.success) return { ...common, ...identity, unavailable: { cause: "fields", issues: read.error.issues.map((issue) => ({ path: [...path, ...issue.path], message: issue.message })) } };
+  // Its token and chat as its kind read them (trimmed, a chat id as text).
+  return { ...read.data, ...common, token: asText(read.data.token), chat: asText(read.data.chat) };
+}
+
+/**
+ * Validates the plain-JS form of household.yaml and turns it into the domain model. A channel's own fields are its
+ * kind's to read (`kinds`, the registry's: `readChannel`); what keeps a workspace from applying though the config reads
+ * (`workspaceProblems`) is the daemon's to pause it for and an edit's to refuse, not a reason to refuse the config.
+ */
+export function parseHousehold(raw: unknown, source: string, kinds: ChannelKinds): Household {
   if (raw && typeof raw === "object" && "secrets" in raw && (!("version" in raw) || Number(raw.version) < 4)) {
     const doc = new Document(raw);
     migrateHouseSecrets(doc);
@@ -442,59 +443,9 @@ export function parseHousehold(raw: unknown, source: string): Household {
         ...(home === undefined ? {} : { home }),
       })),
       people: { owners: value.people?.owners ?? [] },
-      channels: value.channels.map(({ kind, name: shown, note: said, token, chat, pets, default: first, ...adapterFields }) => ({
-        ...adapterFields,
-        kind,
-        ...(shown === undefined ? {} : { name: shown }),
-        ...(said === undefined ? {} : { note: said }),
-        token,
-        chat,
-        pets,
-        ...(first === undefined ? {} : { default: first }),
-      })),
+      channels: value.channels.map(({ kind, name: shown, note: said, pets, default: first, ...own }, index) =>
+        readChannel(kinds, ["houses", houseName, "channels", index], { kind, ...(shown === undefined ? {} : { name: shown }), ...(said === undefined ? {} : { note: said }), pets, ...(first === undefined ? {} : { default: first }) }, own)),
     })),
   };
-  /** Each problem with where it is: a capability's or a scout's by its index in its house's list (a draft's dry run tells its bot only its own), the rest at the config's root. */
-  const problems: ConfigIssue[] = [...household.houses.flatMap(channelProblems), ...botProblems(household.houses), ...telegramInboxProblems(household.houses)].map((message) => ({ path: [], message }));
-  const at = (path: PropertyKey[], message: string) => { problems.push({ path, message }); };
-  // A workspace's bots past its budget are no reason to refuse the whole config: edits through Household refuse an excess
-  // they add (`ConfigStore`), and the daemon pauses a workspace written past it until it fits.
-  for (const house of household.houses) {
-    for (const volume of house.volumes ?? []) for (const bot of volume.bots) if (!house.pets.some(pet => pet.name === bot))
-      at([], `volume '${house.name}/${volume.name}' is for unknown bot '${bot}'`);
-    for (const volume of house.volumes ?? []) {
-      const nested = nestingIn(household.houses, house.name, volume.name, volume.path, volume.access);
-      if (nested) at([], `volume '${house.name}/${volume.name}': ${nested}`);
-    }
-    for (const [index, capability] of (house.capabilities ?? []).entries()) for (const key of capability.keys) {
-      const secret = (house.secrets ?? []).find(item => item.name === key.secret);
-      if (!secret || !secret.onlyForCapabilities?.includes(capability.name))
-        at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' key '${key.secret}' must be a secret restricted to this capability and workspace`);
-    }
-    for (const [index, capability] of (house.capabilities ?? []).entries()) if (capability.owner && !house.scouts?.some(scout => scout.name === capability.owner))
-      at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' belongs to unknown scout blueprint '${capability.owner}'`);
-    for (const [index, scout] of (house.scouts ?? []).entries()) {
-      const here = ["houses", house.name, "scouts", index];
-      for (const name of scout.capabilities) if (house.capabilities?.find(capability => capability.name === name)?.owner) at(here, `scout '${house.name}/${scout.name}': '${name}' is another blueprint's own capability`);
-      for (const problem of scoutProblems({ capabilities: blueprintCapabilities(scout, house.capabilities ?? []) }, house.capabilities ?? [], secret => (house.secrets ?? []).find(item => item.name === secret)?.env))
-        at(here, `scout '${house.name}/${scout.name}': ${problem}`);
-      // Routine skips the owner's Run and Pass: only for a scout that reaches listed hosts alone, so a bot's errand cannot carry its data anywhere.
-      for (const bot of scout.routine ?? []) if (!house.pets.some(pet => pet.name === bot)) at(here, `scout '${house.name}/${scout.name}' is routine for unknown bot '${bot}'`);
-      const blocker = scout.routine?.length ? routineBlocker(blueprintNetwork(scout, house.capabilities ?? [])) : undefined;
-      if (blocker) at(here, `scout '${house.name}/${scout.name}' cannot be routine: ${blocker[0]!.toLowerCase()}${blocker.slice(1)}. Limit its network to exact hosts first, or remove its routine bots`);
-    }
-  }
-  for (const house of household.houses) {
-    const secrets = house.secrets ?? [];
-    for (let i = 0; i < secrets.length; i++) {
-      const first = secrets[i]!;
-      for (const second of secrets.slice(i + 1)) {
-        if (first.env !== second.env) continue;
-        const sharedRecipients = first.onlyForCapabilities === undefined && second.onlyForCapabilities === undefined || !!first.onlyForCapabilities?.some(capability => second.onlyForCapabilities?.includes(capability));
-        if (sharedRecipients) at([], `secrets '${first.name}' and '${second.name}' use the same environment variable '${first.env}' in workspace '${house.name}'`);
-      }
-    }
-  }
-  if (problems.length > 0) throw new ConfigInvalid(source, problems.map(({ message }) => `✖ ${message}`).join("\n"), problems);
   return household;
 }

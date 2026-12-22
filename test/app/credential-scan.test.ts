@@ -84,7 +84,7 @@ function fixture() {
   servers.push(slack);
   const configFile = join(dir, "household.yaml");
   writeFileSync(configFile, CONFIG);
-  const store = new ConfigStore(configFile, configCheck(knownAgents(), HOST));
+  const store = new ConfigStore(configFile, knownChannelKinds(), configCheck(knownAgents(), HOST));
   const db = new SqliteStore(":memory:");
   servers.push({ stop: () => db.close() });
   const auth = new WebAuth(new SqliteStore(":memory:"));

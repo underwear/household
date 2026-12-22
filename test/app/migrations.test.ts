@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -31,7 +32,7 @@ test("ids are one sequence: unique, ascending, the config's version is its last 
 test("a config from before versions runs every config migration once, then says so in its version", async () => {
   const paths = household();
   writeFileSync(paths.configFile, OLD);
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   expect(await config.version()).toBe(0);
   const store = new SqliteStore(paths.database);
   const logged: string[] = [];
@@ -73,7 +74,7 @@ test("state migrations run in the sequence with the config's, each recorded; a f
 
 test("a new config is written at the latest version: nothing to migrate", async () => {
   const paths = household();
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   await config.createHouse("work");
   expect(readFileSync(paths.configFile, "utf8")).toStartWith(`version: ${CONFIG_VERSION}\n`);
   expect(await config.version()).toBe(CONFIG_VERSION);
@@ -83,7 +84,7 @@ test("a new config is written at the latest version: nothing to migrate", async 
 test("a first start is no news: a config written without a version and a new database run every step, quietly; a real upgrade still says what changed", async () => {
   const paths = household();
   writeFileSync(paths.configFile, "houses:\n  work:\n    network: { allow: [] }\n    resources: { cpus: 4, memoryMiB: 8192 }\n");
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   expect(await config.version()).toBe(0);
   const store = new SqliteStore(paths.database);
   const logged: string[] = [];
@@ -97,7 +98,7 @@ test("a first start is no news: a config written without a version and a new dat
   const kept = new SqliteStore(old.database);
   kept.set("sideworkers.v1", "[]");
   const said: string[] = [];
-  await migrateHousehold({ config: new ConfigStore(old.configFile), records: kept, key: KEY, log: (text) => said.push(text) });
+  await migrateHousehold({ config: new ConfigStore(old.configFile, knownChannelKinds()), records: kept, key: KEY, log: (text) => said.push(text) });
   expect(said).toContain("migration 1 (config): a workspace's default scout becomes the General scout");
   expect(said).toContain(`migration 13 (state): ${MIGRATIONS.find((each) => each.id === 13)!.name}`);
   kept.close();
@@ -123,7 +124,7 @@ houses:
       owners:
         http: old
 `);
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   const store = new SqliteStore(paths.database);
   await migrateHousehold({ config, records: store, key: KEY, migrations: MIGRATIONS.filter((each) => each.id === 14) });
   const loaded = await config.load();
@@ -135,7 +136,7 @@ houses:
 test("a config from a newer Household is not read, nor migrated", async () => {
   const paths = household();
   writeFileSync(paths.configFile, `version: ${CONFIG_VERSION + 1}\nhouses: {}\n`);
-  await expect(new ConfigStore(paths.configFile).load()).rejects.toThrow("is from a newer Household");
+  await expect(new ConfigStore(paths.configFile, knownChannelKinds()).load()).rejects.toThrow("is from a newer Household");
   expect(() => inspectMigrations(paths, paths.dir)).toThrow("is from a newer Household");
 });
 
@@ -172,7 +173,7 @@ test("before migrating, the config and the database are copied aside; nothing is
   expect(listBackups(paths)[0]!.files).toEqual(["household.db", "household.yaml"]);
 
   const store = new SqliteStore(paths.database);
-  await migrateHousehold({ config: new ConfigStore(paths.configFile), records: store, key: KEY });
+  await migrateHousehold({ config: new ConfigStore(paths.configFile, knownChannelKinds()), records: store, key: KEY });
   store.set("after", "migrating");
   store.close();
   expect(backUpBeforeMigrating(paths, { now: new Date("2026-11-08T11:00:00Z") }).dir).toBeUndefined();
@@ -274,7 +275,7 @@ houses:
     network: {allow: []}
 `;
   writeFileSync(paths.configFile, old);
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   // Read-only inspection can project legacy config, but ordinary edits cannot silently migrate without backup.
   expect((await config.load()).houses[1]!.secrets!.map(secret => secret.name)).toEqual(["shared"]);
   await expect(config.updateSecret("work", "private", { value: "changed" })).rejects.toThrow("migration");
@@ -303,7 +304,7 @@ houses:
 test("migration 4 skips recipients removed before it (removing a house left their names behind); the rest still get the secret", async () => {
   const paths = household();
   writeFileSync(paths.configFile, JSON.stringify({ version: 3, secrets: { token: { value: "synthetic", hosts: ["api.example.com"], env: "TOKEN", houses: ["work", "removed"] } }, houses: { work: { network: { allow: [] } }, home: { network: { allow: [] } } } }));
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   await config.migrate();
   const migrated = await config.load();
   expect(migrated.houses.find(house => house.name === "work")!.secrets!.map(secret => secret.name)).toEqual(["token"]);
@@ -321,7 +322,7 @@ test("migration 4 refuses orphaned and colliding secrets without writing or expo
   for (const raw of cases) {
     const paths = household(), original = JSON.stringify(raw);
     writeFileSync(paths.configFile, original);
-    const config = new ConfigStore(paths.configFile);
+    const config = new ConfigStore(paths.configFile, knownChannelKinds());
     let message = "";
     try { await config.migrate(); } catch (error) { message = String(error); }
     expect(message).not.toBe("");
@@ -338,7 +339,7 @@ test("latest config rejects global secrets and cross-house selectors", async () 
     { version: CONFIG_VERSION, houses: { work: { network: { allow: [] }, secrets: { token: { ...secret, houses: ["home"] } } } } },
   ]) {
     writeFileSync(paths.configFile, JSON.stringify(raw));
-    await expect(new ConfigStore(paths.configFile).load()).rejects.toThrow("invalid config");
+    await expect(new ConfigStore(paths.configFile, knownChannelKinds()).load()).rejects.toThrow("invalid config");
   }
 });
 
@@ -359,7 +360,7 @@ houses:
   work: {network: {allow: []}}
   home: {network: {allow: []}}
 `);
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   await config.migrate();
   await config.updateSecret("work", "first", { value: "changed" });
   const result = await config.load();
@@ -439,7 +440,7 @@ test("migration 12: an inbox id made from what it watches is renamed by its name
     "    inboxes:", `      - {name: ${OLD}, title: Feeds, channel: "100", pets: [sibling], source: {kind: rss, url: "https://example.com/feeds/alice/rss"}}`,
     `      - {name: mine, title: Mine, channel: "100", pets: [sibling], source: {kind: rss, url: "https://example.com/other/rss"}}`, "",
   ].join("\n"));
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   const store = new SqliteStore(paths.database);
   try {
     const inbox = (await config.load()).houses[0]!.inboxes![0]!;
@@ -478,7 +479,7 @@ async function halfRenamed() {
   ].join("\n");
   const inbox = (name: string, url = "https://example.com/feeds/alice/rss") => `      - {name: ${name}, title: Feeds, channel: "100", pets: [sibling], source: {kind: rss, url: "${url}"}}`;
   writeFileSync(paths.configFile, yaml([inbox(OLD)]));
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   const store = new SqliteStore(paths.database);
   const crashing = { document: () => config.document(), load: () => config.load(), renameInbox: async () => { throw new Error("killed"); } };
   await expect(renameUrlInboxes({ records: store, config: crashing, key: KEY })).rejects.toThrow("killed");
@@ -515,7 +516,7 @@ function beforeUpgrade(source: string) {
     "    channels:", `      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: [sibling]}`,
     "    inboxes:", `      - {name: feed, title: Feed, channel: "100", pets: [sibling], source: ${source}}`, "",
   ].join("\n"));
-  return { paths, config: new ConfigStore(paths.configFile), store: new SqliteStore(paths.database) };
+  return { paths, config: new ConfigStore(paths.configFile, knownChannelKinds()), store: new SqliteStore(paths.database) };
 }
 
 test("migration 12: what inboxes brought before is suppressed where it is kept, never masked again: ids, refs, times and statuses stay, search finds no word of it; run twice, the same", async () => {
@@ -636,7 +637,7 @@ test("the upgrade, end to end: names made from what inboxes watch become names b
     // Its owner's own name and id, naming its host: both rewritten too (bots see both).
     `      - {name: status-example-org-checks, title: "Status (status.example.org)", channel: "100", pets: [sibling], source: {kind: health, url: "https://status.example.org/checks/api"}}`, "",
   ].join("\n"));
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   const store = new SqliteStore(paths.database);
   const service0 = () => new HouseInboxes(store, { post: async () => {}, pet: () => {} });
   try {
@@ -684,7 +685,7 @@ test("the upgrade reserves every id before it picks one: a configured inbox's ne
     "    channels:", `      - {kind: telegram-private, chat: "100", token: "4242:${"A".repeat(35)}", pets: [sibling]}`, "    inboxes:",
     `      - {name: rss-atom-example-com-feeds-alice-rs-1a2b3c, title: "RSS / Atom · example.com/feeds/alice/rss", channel: "100", pets: [sibling], source: {kind: rss, url: "https://example.com/feeds/alice/rss"}}`, "",
   ].join("\n"));
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   const store = new SqliteStore(paths.database);
   try {
     const event = (name: string, kind: "rss" | "json-watch", id: string) => store.inboxEvents.record("work", { name, title: "t", enabled: true, intervalSeconds: 60, channel: "100", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: kind === "rss" ? { kind, url: "https://x.example/f", headers: {} } : { kind, url: "https://x.example/f", headers: {}, pointers: [] } }, { id, title: id, text: id });
@@ -710,7 +711,7 @@ test("incarnations are backfilled once: each bot and running sideworker its own 
   const dir = tempDir();
   const path = join(dir, "household.yaml");
   writeFileSync(path, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: { allow: [] }\n    pets:\n      sibling: {}\n      desk: {}\n`);
-  const config = new ConfigStore(path);
+  const config = new ConfigStore(path, knownChannelKinds());
   const store = new SqliteStore(":memory:");
   try {
     // As Sideworkers keeps them: one running (sw-one), two closed (sw-old; desk, whose name is a bot of the config now).

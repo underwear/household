@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -60,7 +61,7 @@ const policyOf = (paths: ReturnType<typeof resolvePaths>) => planes.get(paths.st
 function setup() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, `daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\n`);
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   const runtime = new FakeRuntime();
   const agents = knownAgents();
   const store = new SqliteStore(":memory:");
@@ -848,6 +849,87 @@ test("one workspace's wrong owner holds up no other: it is paused, running or no
     await daemon.stop();
   }
 }, 15_000);
+
+test("a channel of a kind this Household doesn't have: the daemon starts, the rest of its workspace runs, the channel is unavailable, said once, and kept", async () => {
+  const { paths, runtime, deps, lines } = setup();
+  runtime.output = () => READY;
+  const opened: string[] = [];
+  const openChannels = (list: House[]) => { for (const house of list) for (const channel of house.channels) opened.push(`${house.name}/${channelKey(channel)}`); return deps.openChannels(list); };
+  const unknown = "    channels:\n      - {kind: matrix-room, token: syt-not-a-real-token, chat: room-1, pets: [chair], homeserver: https://m.example.org} # a plugin's\n      - {kind: telegram-private, token: '" + BOT + "', chat: 1, pets: [sibling]}\n";
+  await Bun.write(paths.configFile, houses(
+    workspace("work", { pets: ["sibling: {key: claude}", "chair: {key: claude}"], more: unknown }),
+    workspace("home", { pets: ["cat: {key: claude}"] }),
+  ));
+  const daemon = await startDaemon({ ...deps, openChannels });
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    // Nothing paused: every bot runs, its only channel's bot too (the web chat is every bot's).
+    expect(await pausedOf(paths)).toEqual([]);
+    expect(await placement(paths)).toEqual({ unavailable: [], onLast: [], states: ["sibling running", "chair running", "cat running"] });
+    // The channel is never opened; the workspace's other channel is.
+    expect(opened).toContain("work/telegram-private:1");
+    expect(opened.filter((each) => each.includes("matrix-room"))).toEqual([]);
+    const said = "workspace work, channel matrix-room: this Household has no messenger for its kind 'matrix-room' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept";
+    expect(lines.filter((line) => line.includes(said))).toHaveLength(1);
+    // A reload says it again in its warnings, and logs it no more.
+    const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
+    expect(warnings).toContain(said);
+    expect(lines.filter((line) => line.includes(said))).toHaveLength(1);
+    // The admin and the CLI's view show it, unavailable, as the config has it; never its token.
+    const view = (await api("GET", "/api/houses/work"))!.body as HouseView;
+    expect(view.paused).toBeUndefined();
+    expect(view.channels[0]).toMatchObject({ kind: "matrix-room", label: "matrix-room", name: "matrix-room", chat: "room-1", pets: ["chair"], fields: {}, unavailable: "kind", problem: said.slice("workspace work, channel matrix-room: ".length) });
+    expect(view.channels[1]).toMatchObject({ kind: "telegram-private", problem: null });
+    expect(view.channels[1]!.unavailable).toBeUndefined();
+    expect([...lines, ...warnings, JSON.stringify(view)].filter((line) => line.includes("syt-not-a-real-token"))).toEqual([]);
+    // Its block stays in the file as written.
+    expect(await Bun.file(paths.configFile).text()).toContain("homeserver: https://m.example.org} # a plugin's");
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("each check of a workspace's config that once made the whole config unreadable pauses only its workspace now; once fixed it applies", async () => {
+  const { paths, runtime, deps } = setup();
+  runtime.output = () => READY;
+  const good = houses(workspace("home", { pets: ["cat: {key: claude}"], more: `    channels:\n      - {kind: telegram-private, token: '${BOT}', chat: 1, pets: [cat]}\n` }), workspace("work", { pets: ["sibling: {key: claude}"] }));
+  await Bun.write(paths.configFile, good);
+  const daemon = await startDaemon(deps);
+  try {
+    expect(await placement(paths)).toEqual({ unavailable: [], onLast: [], states: ["cat running", "sibling running"] });
+    const OTHER = "778:another-bot-for-the-daemon-tests";
+    const cases: [string, string][] = [
+      ["    channels:\n      - {kind: telegram-private, token: '" + OTHER + "', chat: -5, pets: [sibling]}\n", "channel 1 has a setting its kind doesn't take"],
+      ["    channels:\n      - {kind: telegram-private, token: '" + OTHER + "', chat: 2, pets: [ghost]}\n", "channel 1 lists a bot this workspace doesn't have"],
+      ["    channels:\n      - {kind: telegram-private, token: '" + BOT + "', chat: 2, pets: [sibling]}\n", "channel 1 runs on another workspace's bot"],
+      ["    features: {inboxes: true}\n    channels:\n      - {kind: telegram-private, token: '" + OTHER + "', chat: 2, pets: [sibling]}\n    inboxes:\n      - {name: feed, title: Feed, enabled: true, intervalSeconds: 3600, channel: '2', pets: [sibling], quiet: [], delivery: announce, initial: new, source: {kind: telegram-bot, token: '" + BOT.replace("token-of", "tokenof") + "'}}\n", "inbox 1 reads a bot a channel or another inbox already reads"],
+      ["    volumes:\n      a: {path: /data/shared, access: read, bots: [ghost]}\n", "volume 1 is for a bot this workspace doesn't have"],
+      ["    volumes:\n      a: {path: /data/shared, access: write, bots: [sibling]}\n      b: {path: /data/shared/inner, access: read, bots: [sibling]}\n", "volume 1's folder is inside a read-write volume's, or holds another volume's while it is read-write"],
+      ["    secrets:\n      token: {value: v, hosts: [a.example.com], env: TOKEN}\n    capabilities:\n      - {name: heroku, keys: [{secret: token, via: gateway}]}\n", "capability 1 uses a key that is not a secret restricted to it"],
+      ["    capabilities:\n      - {name: heroku, owner: nobody}\n", "capability 1 belongs to a scout blueprint this workspace doesn't have"],
+      ["    capabilities:\n      - {name: own, owner: s2}\n    scouts:\n      - {name: s1, description: d, capabilities: [own]}\n      - {name: s2, description: d}\n", "scout blueprint 1 uses another blueprint's own capability"],
+      ["    scouts:\n      - {name: s1, description: d, capabilities: [missing]}\n", "scout blueprint 1 uses a capability this workspace doesn't have, or puts one environment variable in its VM twice"],
+      ["    scouts:\n      - {name: s1, description: d, routine: [sibling]}\n", "scout blueprint 1 is routine, and its network is not limited to exact hosts"],
+      ["    secrets:\n      one: {value: v, hosts: [a.example.com], env: TOKEN}\n      two: {value: v, hosts: [b.example.com], env: TOKEN}\n", "secrets 1 and 2 use the same environment variable"],
+    ];
+    for (const [more, reason] of cases) {
+      await Bun.write(paths.configFile, houses(workspace("home", { pets: ["cat: {key: claude}"], more: `    channels:\n      - {kind: telegram-private, token: '${BOT}', chat: 1, pets: [cat]}\n` }), workspace("work", { pets: ["sibling: {key: claude}"], more })));
+      const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
+      expect([reason, await pausedOf(paths)]).toEqual([reason, ["work"]]);
+      expect([reason, warnings.filter((warning) => warning.startsWith("workspace work is paused: ") && warning.includes(reason) && warning.endsWith(". Its bots wait; fix it and it starts."))]).toEqual([reason, [expect.any(String)]]);
+      expect(await placement(paths)).toEqual({ unavailable: ["sibling: workspace"], onLast: [], states: ["cat running", "sibling unavailable"] });
+      expect(access(paths, "home", []).tokens).toEqual(["cat"]);
+      // No value of the config in what pausing says.
+      expect([reason, warnings.filter((warning) => /ghost|nobody|TOKEN|heroku|\/data|\bs1\b|\bs2\b|missing|feed|778|-5/.test(warning) && warning.includes("paused"))]).toEqual([reason, []]);
+      await Bun.write(paths.configFile, good);
+      await callControl<ReloadReport>(paths.socket, "/reload");
+      expect([reason, await pausedOf(paths)]).toEqual([reason, []]);
+    }
+    expect(await placement(paths)).toEqual({ unavailable: [], onLast: [], states: ["cat running", "sibling running"] });
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
 
 test("one workspace's bots past its budget hold up no other: it is paused, and an approval decided meanwhile grants its bot nothing; once within it, it applies", async () => {
   const { paths, runtime, deps, channels } = setup();

@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
@@ -61,7 +62,7 @@ export const FIXTURE_CONNECTION = "google-fixture";
 export async function householdFixture() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   await config.createHouse(FIXTURE.house);
   await config.addPet(FIXTURE.house, FIXTURE.bot, { title: "Sibling", agent: FAKE_HARNESS, key: "fake" });
   await config.addOwner(FIXTURE.house, "telegram", FIXTURE.chat);

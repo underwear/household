@@ -1,4 +1,6 @@
+import { z } from "zod";
 import type { ChannelKindSpec, PlatformSpec, FieldCheck } from "../../core/channels";
+import { credentialSchema } from "../../core/config-fields";
 import { HouseholdError } from "../../core/errors";
 import { SlackWebApi, SlackError } from "./api";
 
@@ -20,6 +22,12 @@ export const slackPrivate: ChannelKindSpec = {
     { key: "token", label: "Bot token", placeholder: "xoxb-…", mono: true, wide: true, secret: true, issued: true, hint: "OAuth & Permissions → Bot User OAuth Token. Kept on the host." },
     { key: "appToken", label: "Socket Mode app token", placeholder: "xapp-…", mono: true, wide: true, secret: true, issued: true, hint: "Basic Information → App-Level Tokens, with connections:write. No public server needed." },
   ],
+  // Whether each token is one is the adapter's check (the daemon's, a form's).
+  schema: z.strictObject({
+    token: credentialSchema("a bot token"),
+    chat: z.string().regex(/^T[A-Z0-9]+:D[A-Z0-9]+$/, "Slack private address must be T…:D… (workspace:DM)"),
+    appToken: credentialSchema("a Socket Mode app token"),
+  }),
   replyFormat: { name: "slack-mrkdwn", instructions: "Use Slack mrkdwn: *bold*, _italic_, ~strike~, `code`, triple-backtick code blocks, <https://example.com|label> links, and > quotes. Escape literal &, < and > as &amp;, &lt; and &gt;. Use short paragraphs and lists, not Markdown tables. Do not use @here/@channel mentions. Buttons and file captions are plain text." },
 };
 export interface SlackIdentity { team_id: string; user_id: string; bot_id?: string; user?: string; }

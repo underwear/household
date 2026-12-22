@@ -15,13 +15,14 @@ import { normalLifecycle, type PetLifecycle } from "../core/lifecycle";
 import { emojiOf } from "../core/emoji";
 import { HouseholdError, OwnerError } from "../core/errors";
 import { DEFAULT_HARNESS } from "../core/agent";
-import { joining, ownerPlatformNames, PLATFORMS, type ChannelConfig } from "../core/channels";
+import { channelKey, joining, ownerPlatformNames, PLATFORMS, type ChannelConfig, type ChannelKinds } from "../core/channels";
 import { assertCanAddPet, assertCanCreateHouse, findHouse, sameOwner, type House, type Household, type Owner } from "../core/household";
 import { PROVIDERS, type AgentKey, type Provider } from "../core/keys";
 import { assertName } from "../core/names";
 import { DEFAULT_SECRET_HEADER, KEY_MOVED, SECRET_MOVED, secretMoves, type Secret } from "../core/secrets";
 import { allowEntryError, formatAllowEntry, parseAllowEntry, parseEndpoint, sameEndpoint, type AllowEntry } from "../core/network-policy";
-import { ConfigInvalid, ownerIdOf, parseHousehold, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, capabilityDefinitionSchema } from "./config-schema";
+import { workspaceProblems } from "../core/workspace-problems";
+import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, capabilityDefinitionSchema } from "./config-schema";
 import { withFileLock } from "./file-lock";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
 import { configVersionOf, setConfigVersion, setIn } from "./yaml-doc";
@@ -135,8 +136,13 @@ export class ConfigStore {
   /** Told every config this store writes, under its lock, before the lock goes (`onWrite`). */
   private readonly written: ((household: Household) => void)[] = [];
 
+  /**
+   * `kinds`: the channel kinds whose adapters read their channels' own fields (the registry's, `knownChannelKinds`);
+   * a channel of any other kind is kept as written, unavailable. `check`: what the schema cannot tell (the app's).
+   */
   constructor(
     private readonly path: string,
+    private readonly kinds: ChannelKinds,
     private readonly check: (household: Household) => string[] = () => [],
   ) {}
 
@@ -163,7 +169,7 @@ export class ConfigStore {
     const doc = parseDocument(existsSync(this.path) ? readFileSync(this.path, "utf8") : "");
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}`);
     if (configVersionOf(doc) > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household`);
-    return parseHousehold(plainOf(doc, this.path), this.path);
+    return parseHousehold(plainOf(doc, this.path), this.path, this.kinds);
   }
 
   /** The config, read under the lock: never an edit half done. */
@@ -835,7 +841,7 @@ export class ConfigStore {
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}${wildcardHint(doc.errors[0]!.message)}`);
     const version = configVersionOf(doc);
     if (version > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION}): update Household, or restore the backup taken before it migrated (house migrate backups)`);
-    return { doc, household: parseHousehold(plainOf(doc, this.path), this.path), text };
+    return { doc, household: parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text };
   }
 
   /** The config's version: the last config migration it has had (0: none yet, or no config at all). */
@@ -858,7 +864,7 @@ export class ConfigStore {
       migration.change(doc);
       const changed = doc.toString() !== before;
       setConfigVersion(doc, migration.id);
-      parseHousehold(doc.toJS(), this.path);
+      parseHousehold(doc.toJS(), this.path, this.kinds);
       await writeWhole(this.path, doc.toString());
       return changed ? "changed" : "unchanged";
     });
@@ -904,14 +910,25 @@ export class ConfigStore {
       if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
       if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
       const before = new Set(this.check(household));
+      // What already keeps a workspace from applying (typed in by hand: the daemon pauses it) holds up no edit, and can be fixed here.
+      const problemsBefore = new Set(workspaceProblems(household.houses).map(({ key }) => key));
+      const unknownBefore = new Set(unknownKinds(household).map(({ key }) => key));
       // Most edits return nothing of the kind (a one-line arrow may return whatever its call does).
       const returned: unknown = change(doc, household), touched = Array.isArray(returned) ? returned as PropertyKey[][] : [];
       let written: Household;
-      try { written = parseHousehold(doc.toJS(), this.path); } // an edit that breaks the config is not written
+      try { written = parseHousehold(doc.toJS(), this.path, this.kinds); } // an edit that breaks the config is not written
       catch (error) {
         if (error instanceof ConfigInvalid) throw new ConfigInvalid(error.source, error.issues, error.list, "edit", touched);
         throw error;
       }
+      // Nor one that writes a channel of a kind this build does not know, or adds what keeps a workspace from applying.
+      const unknown = unknownKinds(written).find(({ key }) => !unknownBefore.has(key));
+      if (unknown) {
+        const issue = unknownKindIssue(this.kinds, ["houses", unknown.house, "channels", unknown.index]);
+        throw new ConfigInvalid(this.path, issuesText([issue]), [issue], "edit", touched);
+      }
+      const problems = workspaceProblems(written.houses).filter(({ key }) => !problemsBefore.has(key));
+      if (problems.length > 0) throw problemsInvalid(this.path, problems, touched);
       if (configVersionOf(doc) < 4 && written.houses.some(house => house.secrets?.length)) throw new HouseholdError("Workspace secrets need config migration first: run house migrate apply, or start Household to migrate with a backup");
       const problem = this.overBudget(household, written);
       if (problem) throw new HouseholdError(problem);
@@ -928,6 +945,14 @@ export class ConfigStore {
       return written;
     });
   }
+}
+
+/**
+ * The channels of a kind this build does not know, each by its house and key (never its place in the list): an edit
+ * that writes one more is refused (one there already, its messenger removed, stays as it is).
+ */
+function unknownKinds(household: Household): { house: string; index: number; key: string }[] {
+  return household.houses.flatMap((house) => house.channels.flatMap((channel, index) => channel.unavailable?.cause === "kind" ? [{ house: house.name, index, key: `${house.name}\0${channelKey(channel)}` }] : []));
 }
 
 function knownHouse(household: Household, name: string): House {

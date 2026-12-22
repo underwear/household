@@ -39,6 +39,7 @@ import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
 import { agentHosts, agentOf, DEFAULT_AGENT, type Agents } from "./agents";
 import { builtinRefusal, checkFields, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
+import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
 import { channelScope, describeCredential, type CredentialTimes, type GeneratedTokens } from "./credentials";
 import { failureAnswer } from "../infra/failures";
@@ -48,7 +49,7 @@ import { botUsedBy, channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds,
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
-import type { AgentView, BotListenView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
+import type { AgentView, BotListenView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
 import type { ClaudeSignins } from "./claude-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
@@ -333,7 +334,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     settings: settings?.map((setting) => ({ ...setting, options: [...setting.options] })) ?? [],
     providers,
   }));
-  const channelKinds = [...deps.channelKinds.values()];
+  // Its own fields' schema is the server's: a form renders the fields as they are.
+  const channelKinds = [...deps.channelKinds.values()].map(({ schema: _, ...view }): ChannelKindView => view);
   // What a form needs of a platform (its checks are the server's: an id's, and which bot a token names).
   const platforms = [...deps.platforms.values()].map(({ valid: _, botOf: _bot, ...view }) => view);
 
@@ -391,7 +393,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           pets: channel.pets.filter(name => { const pet = house.pets.find(pet => pet.name === name); return !pet || profileOf(pet).listedInChannel; }),
           default: defaultPet(channel) ?? null,
           forwardGeneral: channel.forwardGeneral === true,
-          problem: deps.channelProblem(house.name, channelKey(channel)) ?? null,
+          problem: channel.unavailable ? unavailableWords(channel) : deps.channelProblem(house.name, channelKey(channel)) ?? null,
+          ...(channel.unavailable ? { unavailable: channel.unavailable.cause } : {}),
         })),
       pets: house.pets.map((pet) => {
         // A pet whose agent, model or key is wrong (typed in by hand) is shown, marked: the page can fix it.

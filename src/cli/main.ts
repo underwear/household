@@ -5,7 +5,8 @@ import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
 import { DEFAULT_AGENT, hostLoginRefresher, keyKind, knownAgents, type LoginRefresher } from "../app/agents";
-import { configCheck, knownChannelKinds } from "../app/kinds";
+import { unavailableWords } from "../app/channels";
+import { configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
 import { channelChecks, checkFields, messengerSetup } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
 import { releasedImageFor } from "../app/agent-images";
@@ -280,7 +281,7 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
 }
 
 async function list(paths: Paths): Promise<void> {
-  const household = await new ConfigStore(paths.configFile).load();
+  const household = await householdConfig(paths.configFile).load();
   const { houses } = household;
   // When each was added and replaced: the running Household's (what the admin shows); none while it is stopped.
   const dates = await credentialDatesFor(paths, houses.filter((house) => house.secrets?.length).map((house) => house.name));
@@ -296,7 +297,7 @@ async function list(paths: Paths): Promise<void> {
     house.channels.forEach((channel, index) => {
       const first = defaultPet(channel);
       const placed = channel.pets.map((pet) => (pet === first && channel.pets.length > 1 ? `${pet} (default)` : pet)).join(", ");
-      console.log(`  ${index + 1}. ${channelName(knownChannelKinds(), channel)}  ${channel.kind}  chat ${channel.chat}  bots: ${placed || "-"}`);
+      console.log(`  ${index + 1}. ${channelName(knownChannelKinds(), channel)}  ${channel.kind}  chat ${channel.chat}  bots: ${placed || "-"}${channel.unavailable ? `  ! ${unavailableWords(channel)}` : ""}`);
     });
     for (const volume of house.volumes ?? []) console.log(`  volume ${volume.name}  ${volume.path} → /volumes/${volume.name}  ${volume.access === "write" ? "read-write" : "read-only"}  bots: ${volume.bots.join(", ") || "-"}`);
   }
@@ -351,7 +352,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (values.version) return console.log(`household ${formatVersion(await householdVersion())}`);
   const paths = resolvePaths();
-  const config = new ConfigStore(paths.configFile, configCheck(knownAgents()));
+  const config = householdConfig(paths.configFile, configCheck(knownAgents()));
   // This process's one refresher of the harness logins Household keeps (a Codex sign-in renews an expired one).
   const refresher = hostLoginRefresher();
   const [givenCommand, ...givenArgs] = positionals;

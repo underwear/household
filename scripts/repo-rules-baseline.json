@@ -35,7 +35,7 @@
       "src/core/onboarding.ts": 35,
       "src/core/scout-facts.ts": 2,
       "src/core/secrets.ts": 4,
-      "src/infra/config-schema.ts": 27,
+      "src/infra/config-schema.ts": 2,
       "src/infra/inbox-pollers.ts": 6,
       "src/infra/sqlite-store.ts": 5,
       "src/infra/volume-folders.ts": 2,

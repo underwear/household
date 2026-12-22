@@ -73,7 +73,7 @@ export function messengerSetup(telegramApi?: string, slackApi?: string): Messeng
 async function telegramBots(houses: House[], telegramApi: string | undefined): Promise<BotFinding[]> {
   const bots = new Map<string, string>();
   for (const house of houses) {
-    for (const channel of house.channels) if ((channel.kind === "telegram-private" || channel.kind === "telegram-dm" || channel.kind === "telegram-group" || channel.kind === "telegram-plain-group") && !bots.has(channel.token)) bots.set(channel.token, `workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}`);
+    for (const channel of house.channels) if (!channel.unavailable && (channel.kind === "telegram-private" || channel.kind === "telegram-dm" || channel.kind === "telegram-group" || channel.kind === "telegram-plain-group") && !bots.has(channel.token)) bots.set(channel.token, `workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}`);
   }
   const findings: BotFinding[] = [];
   for (const [token, where] of bots) {
@@ -88,7 +88,7 @@ async function telegramBots(houses: House[], telegramApi: string | undefined): P
 async function slackApps(houses: House[], slackApi: string | undefined): Promise<BotFinding[]> {
   const findings: BotFinding[] = [];
   for (const house of houses) for (const channel of house.channels) {
-    if (channel.kind !== "slack-private") continue;
+    if (channel.kind !== "slack-private" || channel.unavailable) continue;
     const { ok, text } = await checkSlackTokens(channel.token, channel.appToken, channel.chat, slackApi);
     findings.push({ ok, text: `workspace ${house.name}, Slack channel ${channel.name ?? channel.chat}: ${text}` });
   }

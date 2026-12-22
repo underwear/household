@@ -14,7 +14,7 @@ import type { CredentialView } from "../core/credentials";
 export type { CredentialView } from "../core/credentials";
 
 /** A kind of channel: its platform, label, a line on it, its own fields (a form renders them as they are). */
-export type ChannelKindView = ChannelKindSpec;
+export type ChannelKindView = Omit<ChannelKindSpec, "schema">;
 /** A platform: its label, and what an owner's id there is (a form renders it as it is; the check is the server's). */
 export type PlatformView = Omit<PlatformSpec, "valid" | "botOf">;
 /** An owner of a house, on a platform; what is wrong with it (an id that is not one of the platform's), or null. */
@@ -229,6 +229,12 @@ export interface ChannelView {
   forwardGeneral: boolean;
   /** Why it is not open (its token not a bot's, …); null when it is. */
   problem: string | null;
+  /**
+   * This Household cannot read it as the config has it: `kind`, its kind is none it has (a messenger removed, a config
+   * from a newer Household): shown as written, closed, and read-only (it can be removed, not edited); `fields`, its
+   * kind does not take its settings (its workspace is paused until they are fixed). Absent when it can.
+   */
+  unavailable?: "kind" | "fields";
 }
 
 export interface HouseView {

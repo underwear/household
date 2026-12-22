@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -186,7 +187,7 @@ test("a folder whose path holds ':' is never shared: typed, or reached through a
   const { ConfigStore } = await import("../../src/infra/config-store");
   const file = join(tempDir(), "household.yaml");
   await writeFile(file, `houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n    volumes:\n      a:\n        path: ${JSON.stringify(colon)}\n        access: read\n        bots: [sibling]\n`);
-  await expect(new ConfigStore(file).load()).rejects.toThrow("the folder's path cannot contain ':'");
+  await expect(new ConfigStore(file, knownChannelKinds()).load()).rejects.toThrow("the folder's path cannot contain ':'");
 });
 
 test("a reload places no bot (nor its sideworkers) a volume of which overlaps a protected folder, and says why", async () => {

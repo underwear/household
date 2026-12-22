@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -11,7 +12,7 @@ import { tempDir } from "../helpers";
 
 async function setup() {
   const dir = tempDir(), file = join(dir, "model-catalog.json");
-  const config = new ConfigStore(join(dir, "household.yaml"));
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds());
   await config.addKey("one", { provider: "openai", value: "codex-chatgpt:account-one" });
   await config.addKey("two", { provider: "openai", value: "codex-chatgpt:account-two" });
   await config.createHouse("work");

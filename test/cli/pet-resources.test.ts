@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { availableParallelism, totalmem } from "node:os";
 import { join } from "node:path";
@@ -39,7 +40,7 @@ test("online pet edits use daemon reservations and never fall back to direct YAM
   const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
   const paths = resolvePaths(dirs);
   writeFileSync(paths.configFile, "houses:\n  work:\n    resources: {cpus: 8, memoryMiB: 8192}\n    network: {allow: []}\n    pets:\n      parent: {cpus: 2, memoryMiB: 1024}\n");
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   const seen: string[] = [];
   const server = await serveControl(paths.socket, { "/api": async (input: any) => {
     seen.push(input.method);

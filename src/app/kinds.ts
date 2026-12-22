@@ -5,6 +5,7 @@ import { web, webChat } from "../channel-adapters/web";
 import { channelName, type ChannelKinds, type ChannelKindSpec, type Platform, type PlatformSpec } from "../core/channels";
 import type { House, Household, Owner } from "../core/household";
 import { beyondHost, petResources, type HostCapacity } from "../core/resources";
+import { ConfigStore } from "../infra/config-store";
 import { hostCapacity } from "../infra/host";
 import { agentCheck, type Agents } from "./agents";
 
@@ -30,6 +31,12 @@ const REGISTRY = registry();
 
 export const knownChannelKinds = (): ChannelKinds => REGISTRY.kinds;
 export const knownPlatforms = (): Platforms => REGISTRY.platforms;
+
+/**
+ * household.yaml at `path`, its channels' own fields read by their kinds' adapters (this build's); a channel of a kind
+ * it does not know is kept, unavailable. `check`: the app's check beyond the schema (`configCheck`), for what edits it.
+ */
+export const householdConfig = (path: string, check?: (household: Household) => string[]) => new ConfigStore(path, knownChannelKinds(), check);
 
 /** The inbox sources that read a messenger's bot themselves (its one reader), by source kind: that messenger. */
 const INBOX_BOT_PLATFORMS: ReadonlyMap<string, Platform> = new Map([["telegram-bot", "telegram"]]);

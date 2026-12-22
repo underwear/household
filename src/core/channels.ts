@@ -1,7 +1,9 @@
+import type { z } from "zod";
 import type { SeenChat } from "./channel";
 import { markHidden } from "./hidden-text";
 import type { House, Pet } from "./household";
 import { petTitle } from "./household";
+import type { ConfigIssue } from "./workspace-problems";
 
 /**
  * The chats a house is in. Ordinary Telegram DMs and groups without topics share one conversation; threaded DMs and
@@ -131,6 +133,13 @@ export interface ChannelKindSpec {
    * bot sees: `Channel.seenChats`), once its token is given, rather than typed.
    */
   pickChat?: true;
+  /**
+   * What its channels' own fields are in household.yaml: everything of a channel but what every channel has (`kind`,
+   * `name`, `note`, `pets`, `default`), its `chat` among them. It reads them as they are written (a chat id YAML keeps
+   * as a number, a form's text for a number) into what `ChannelConfig` holds, and refuses an unknown one; its messages
+   * are what an owner is told, at their place in the file. None: no config lists a channel of the kind (`builtin`).
+   */
+  schema?: z.ZodType<Record<string, unknown>>;
 }
 
 /**
@@ -199,7 +208,8 @@ export const audienceOf = (kinds: ChannelKinds, kind: string): Audience => kinds
  * given with two or more pets; with one, that one is it).
  */
 export interface ChannelConfig {
-  kind: ChannelKind;
+  /** Its kind's name; one this build does not know is kept as written (`unavailable`). */
+  kind: string;
   name?: string;
   /** The owner's own words about it («test bot, delete later»): for the web UI only, never told to a pet or a chat. */
   note?: string;
@@ -220,6 +230,14 @@ export interface ChannelConfig {
   authHeader?: string;
   replyText?: string;
   waitSeconds?: number;
+  /**
+   * Why this build cannot run the channel as household.yaml has it: it stays there as written (its block, its places,
+   * its history), and closed. `kind`: its kind is none this build knows (its messenger removed, a config from a newer
+   * Household): a warning, its workspace runs. `fields`: its kind refuses its own fields (`ChannelKindSpec.schema`):
+   * what pauses its workspace (`workspaceProblems`). Its `chat` and `token` are then only what the file holds there, as
+   * text (empty when it holds none), and none of its other fields is read.
+   */
+  unavailable?: { cause: "kind" } | { cause: "fields"; issues: ConfigIssue[] };
 }
 
 /** The channel's name: the config's, or its kind's label. Shown to pets in the header, and in the UI. */
@@ -300,66 +318,77 @@ export function parsePlaceKey(key: string | undefined): { channel: string; pet?:
 }
 
 /**
- * A bot serves one house: a token that channels of two houses give, one line each (the second house's). Two
- * tokens of one bot are only told apart by its kind's adapter (the daemon then keeps the bot with the house it
+ * A bot serves one house: a token that channels of two houses give, one each (the second house's): what an owner is
+ * told (`message`, with where) and what pauses that house (`reason`, by the channel's place, no value of the config).
+ * Two tokens of one bot are only told apart by its kind's adapter (the daemon then keeps the bot with the house it
  * serves, and a form refuses another house's bot).
  */
-export function botProblems(houses: House[]): string[] {
+export function botFindings(houses: House[]): { house: string; channel: number; message: string; reason: string }[] {
   const owner = new Map<string, string>();
-  const problems: string[] = [];
+  const found: { house: string; channel: number; message: string; reason: string }[] = [];
   for (const house of houses) {
     for (const [index, channel] of house.channels.entries()) {
       const first = owner.get(channel.token);
-      if (first !== undefined && first !== house.name) problems.push(`houses.${house.name}.channels[${index}].token: the same bot as workspace ${first}'s, and a bot serves one workspace`);
+      if (first !== undefined && first !== house.name) found.push({ house: house.name, channel: index, message: `houses.${house.name}.channels[${index}].token: the same bot as workspace ${first}'s, and a bot serves one workspace`, reason: `channel ${index + 1} runs on another workspace's bot` });
       else owner.set(channel.token, house.name);
     }
   }
-  return problems;
+  return found;
 }
+
+/** `botFindings`, as the owner is told them. */
+export const botProblems = (houses: House[]): string[] => botFindings(houses).map(({ message }) => message);
 
 /** The names a person may call a pet by: its name, title and aliases. */
 export const petNames = (pet: Pet) => [...new Set([pet.name, petTitle(pet), ...(pet.aliases ?? [])])];
 
 /**
- * What is wrong with the house's channels, one line each (none: fine): the same chat twice, a pet that is not the house's or listed twice, a default missing (two pets or more) or not one of the
- * channel's pets, and two pets of one channel answering to the same name (names, titles, aliases; case does not
- * count).
+ * What is wrong with the house's channels, one each (none: fine): the same chat twice, a pet that is not the house's or
+ * listed twice, a default missing (two pets or more) or not one of the channel's pets, and two pets of one channel
+ * answering to the same name (names, titles, aliases; case does not count). Each of a channel (its index), as the owner
+ * is told it (`message`, with where and what it names) and as it pauses the house (`reason`: by the channel's place,
+ * in this build's words, never a value of the config).
  */
-export function channelProblems(house: House): string[] {
-  const problems: string[] = [];
+export function channelFindings(house: House): { channel: number; message: string; reason: string }[] {
+  const found: { channel: number; message: string; reason: string }[] = [];
   const seen = new Set<string>();
-  const telegramChats = new Map<string, ChannelKind>();
+  const telegramChats = new Map<string, string>();
   house.channels.forEach((channel, index) => {
     const at = `houses.${house.name}.channels[${index}]`;
+    const which = `channel ${index + 1}`;
+    const problem = (message: string, reason: string) => found.push({ channel: index, message, reason: `${which} ${reason}` });
     const key = channelKey(channel);
-    if (seen.has(key)) problems.push(`${at}: the same chat as an earlier channel (${channel.kind}, chat ${channel.chat})`);
+    if (seen.has(key)) problem(`${at}: the same chat as an earlier channel (${channel.kind}, chat ${channel.chat})`, "is the same chat as an earlier channel");
     seen.add(key);
     // One Telegram chat, one mode: a DM threaded or plain, a group with topics or without.
     if (channel.kind.startsWith("telegram-")) {
       const address = `${channel.token.split(":")[0]}/${channel.chat}`;
       const previous = telegramChats.get(address);
-      if (previous && previous !== channel.kind) problems.push(`${at}: this Telegram chat already uses ${previous}; choose one mode for it`);
+      if (previous && previous !== channel.kind) problem(`${at}: this Telegram chat already uses ${previous}; choose one mode for it`, "is a chat an earlier channel already has in another mode");
       telegramChats.set(address, channel.kind);
     }
     const listed = new Set<string>();
     for (const name of channel.pets) {
-      if (!house.pets.some((pet) => pet.name === name)) problems.push(`${at}.pets: '${name}' is not a bot of workspace ${house.name}`);
-      if (listed.has(name)) problems.push(`${at}.pets: '${name}' is listed twice`);
+      if (!house.pets.some((pet) => pet.name === name)) problem(`${at}.pets: '${name}' is not a bot of workspace ${house.name}`, "lists a bot this workspace doesn't have");
+      if (listed.has(name)) problem(`${at}.pets: '${name}' is listed twice`, "lists a bot twice");
       listed.add(name);
     }
     // A request has one answer: the bot it goes to.
-    if (channel.kind === "http-endpoint" && channel.pets.length > 1) problems.push(`${at}: an HTTP endpoint answers for one bot (it has ${channel.pets.join(", ")})`);
-    else if (channel.default === undefined && channel.pets.length > 1) problems.push(`${at}: default is required when a channel has two bots or more (one of ${channel.pets.join(", ")})`);
-    if (channel.default !== undefined && !channel.pets.includes(channel.default)) problems.push(`${at}.default: '${channel.default}' is not one of the channel's bots`);
+    if (channel.kind === "http-endpoint" && channel.pets.length > 1) problem(`${at}: an HTTP endpoint answers for one bot (it has ${channel.pets.join(", ")})`, "answers requests for one bot, and lists more");
+    else if (channel.default === undefined && channel.pets.length > 1) problem(`${at}: default is required when a channel has two bots or more (one of ${channel.pets.join(", ")})`, "has two bots or more and no default one");
+    if (channel.default !== undefined && !channel.pets.includes(channel.default)) problem(`${at}.default: '${channel.default}' is not one of the channel's bots`, "has a default bot that is not one of its bots");
     const owner = new Map<string, string>();
     for (const pet of house.pets.filter(({ name }) => listed.has(name))) {
       for (const name of petNames(pet)) {
         const folded = name.toLocaleLowerCase();
         const other = owner.get(folded);
-        if (other !== undefined && other !== pet.name) problems.push(`${at}: bots ${other} and ${pet.name} both answer to '${name}'`);
+        if (other !== undefined && other !== pet.name) problem(`${at}: bots ${other} and ${pet.name} both answer to '${name}'`, "has two bots that answer to the same name");
         owner.set(folded, pet.name);
       }
     }
   });
-  return problems;
+  return found;
 }
+
+/** `channelFindings`, as the owner is told them. */
+export const channelProblems = (house: House): string[] => channelFindings(house).map(({ message }) => message);

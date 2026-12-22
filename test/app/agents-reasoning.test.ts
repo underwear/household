@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import type { AgentAdapter } from "../../src/core/agent";
 import { agentCheck, agentOf, placePets } from "../../src/app/agents";
@@ -34,7 +35,7 @@ test("effort validation uses the selected model and rejects agents without suppo
 });
 
 test("unsupported effort edits and model switches leave persisted config unchanged", async () => {
-  const config = new ConfigStore(join(tempDir(), "household.yaml"), agentCheck(agents));
+  const config = new ConfigStore(join(tempDir(), "household.yaml"), knownChannelKinds(), agentCheck(agents));
   await config.addKey("test", keys[0]!);
   await config.createHouse("work");
   await config.addPet("work", "pet", { agent: agent.name, model: "big", key: "test", reasoningEffort: "high" });

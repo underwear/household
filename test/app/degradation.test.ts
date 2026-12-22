@@ -1,5 +1,6 @@
 // What a bot owns, and what becomes of it when what it depends on goes: the fixture's daemon (household-fixture.ts) with
 // one of each. The expectations that hold today are tests; the ones later steps make true are `test.todo`.
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { StatusReport } from "../../src/app/daemon";
@@ -94,7 +95,7 @@ test("a disabled bot keeps its connector bindings of every connector across relo
   const bindings = () => f.read((store) => Object.fromEntries(kinds.map((kind) => [kind, (JSON.parse(store.get(`house.connectors.${kind}.v1`) ?? "[]") as { pets: string[] }[]).map((c) => c.pets)])));
   const every = (connections: string[][]) => Object.fromEntries(kinds.map((kind) => [kind, connections]));
   const accounts = async () => JSON.parse((await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } })).result.content[0].text);
-  const config = new ConfigStore(f.paths.configFile);
+  const config = new ConfigStore(f.paths.configFile, knownChannelKinds());
   const daemon = await f.start();
   try {
     await waitFor(() => f.runtime.containers.get(VM)?.state === "running", 5000);
@@ -156,7 +157,7 @@ test("a bot removed from household.yaml by hand keeps its VM and Docker disk, st
     expect(await relay(old)).toBe(200);
     // By hand: no daemon check sees it, a reload finds it gone.
     f.runtime.calls = [];
-    await new ConfigStore(f.paths.configFile).removePet(FIXTURE.house, FIXTURE.bot);
+    await new ConfigStore(f.paths.configFile, knownChannelKinds()).removePet(FIXTURE.house, FIXTURE.bot);
     await callControl(f.paths.socket, "/reload");
     expect(f.runtime.containers.get(VM)?.state).toBe("stopped");
     expect(f.runtime.disks.has(petScopedDisk(FIXTURE.house, FIXTURE.bot, "test"))).toBe(true);

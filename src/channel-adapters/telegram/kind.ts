@@ -1,4 +1,6 @@
+import { z } from "zod";
 import type { ChannelKindSpec, PlatformSpec } from "../../core/channels";
+import { credentialSchema, TOO_LARGE } from "../../core/config-fields";
 
 const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -20,6 +22,24 @@ export const telegram: PlatformSpec = {
   botOf: (token) => /^([1-9]\d{0,19}):\S+$/.exec(token.trim())?.[1],
 };
 
+// A private chat with the bot: its id is its person's Telegram user id.
+const CHAT_ID = "must be a Telegram chat id (a private chat's: your user id, digits)";
+const privateChat = z.unknown().transform((value, ctx): string => {
+  if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) ctx.addIssue({ code: "custom", message: TOO_LARGE });
+  else if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+  else if (typeof value === "string" && /^[1-9]\d*$/.test(value)) return value;
+  else ctx.addIssue({ code: "custom", message: CHAT_ID });
+  return z.NEVER;
+});
+// Whether it is one is the adapter's check (the daemon's, a form's).
+const token = credentialSchema("a bot token");
+// General's messages forwarded to the default bot's thread (threaded kinds only: a plain DM has no General).
+const forwardGeneral = z.boolean().optional();
+/** A private chat's own fields in household.yaml. */
+const privateFields = z.strictObject({ token, chat: privateChat });
+/** A group's chat: a negative id, as YAML's number or text, kept as text. */
+const groupChat = (pattern: RegExp, message: string) => z.union([z.string(), z.number().int().safe()]).transform(String).refine(value => pattern.test(value) && Number.isSafeInteger(Number(value)), message);
+
 /** `telegram-private`: a private chat of the owner with the house's bot, in Threaded Mode. */
 export const telegramPrivate: ChannelKindSpec = {
   kind: "telegram-private",
@@ -38,6 +58,7 @@ export const telegramPrivate: ChannelKindSpec = {
   forwardsGeneral: true,
   chat: { key: "chat", label: "Chat id", placeholder: "your Telegram user id", mono: true },
   fields: [{ key: "token", label: "Bot token", mono: true, wide: true, secret: true, issued: true, placeholder: "123456789:AAH4x…from @BotFather", hint: "From @BotFather; the bot needs Threaded Mode on." }],
+  schema: privateFields.extend({ forwardGeneral }),
 };
 
 /** Forum supergroups use administrator rights, not BotFather's private-chat Threaded Mode. */
@@ -51,6 +72,7 @@ export const telegramGroup: ChannelKindSpec = {
   replyFormat: { name: telegramPrivate.replyFormat!.name, instructions: telegramPrivate.replyFormat!.instructions },
   chat: { key: "chat", label: "Group chat id", placeholder: "-1001234567890", mono: true, hint: "A negative number, starting with -100.", help: { title: "Where do I find it?", steps: ["Open https://web.telegram.org/a in a browser and sign in.", "Open your group: the address now ends in #-100…", "Copy everything after #, the minus too, and paste it here."] } },
   fields: [{ key: "token", label: "Bot token", mono: true, wide: true, secret: true, issued: true, placeholder: "123456789:AAH4x…from @BotFather", hint: "From @BotFather. Make the bot a group admin with Manage topics and Delete messages." }],
+  schema: z.strictObject({ token, chat: groupChat(/^-100[1-9]\d*$/, "must be a Telegram supergroup id (-100…)"), forwardGeneral }),
 };
 
 /** An ordinary private chat: all pets speak in the same conversation. */
@@ -61,6 +83,7 @@ export const telegramDm: ChannelKindSpec = {
   label: "Telegram Bot DM",
   description: "Your private chat with the workspace's bot, without threads. Reply to a bot's message or address it by name; otherwise the default bot answers.",
   fields: [{ key: "token", label: "Bot token", mono: true, wide: true, secret: true, issued: true, placeholder: "123456789:AAH4x…from @BotFather", hint: "From @BotFather. Threaded Mode is not required." }],
+  schema: privateFields,
 };
 
 /**
@@ -77,4 +100,6 @@ export const telegramPlainGroup: ChannelKindSpec = {
   replyFormat: { name: telegramPrivate.replyFormat!.name, instructions: telegramPrivate.replyFormat!.instructions },
   chat: { key: "chat", label: "Group chat id", placeholder: "-5560911573", mono: true, hint: "A negative number.", help: { title: "Where do I find it?", steps: ["Open https://web.telegram.org/a in a browser and sign in.", "Open your group: the address now ends in #-…", "Copy everything after #, the minus too, and paste it here."] } },
   fields: [{ key: "token", label: "Bot token", mono: true, wide: true, secret: true, issued: true, placeholder: "123456789:AAH4x…from @BotFather", hint: "From @BotFather. Add the bot to the group, and turn its Group Privacy off (Bot Settings) or make it an admin: otherwise Telegram shows it only messages addressed to it. As an admin with Delete messages, it can remove a /secret you send there." }],
+  // A group or supergroup without topics: any negative chat id (a basic group's -5…, a supergroup's -100…).
+  schema: z.strictObject({ token, chat: groupChat(/^-[1-9]\d*$/, "must be a Telegram group id (a negative number)") }),
 };

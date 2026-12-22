@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
-import { ConfigStore } from "../infra/config-store";
+import { householdConfig } from "./kinds";
 import { snapshotDatabase } from "../infra/db-snapshot";
 import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
@@ -36,7 +36,7 @@ export async function exportHousehold(
   for (const [what, path] of [["config", paths.configFile], ["database", paths.database]] as const) {
     if (!existsSync(path)) throw new HouseholdError(`nothing to export: no ${what} at ${path}`);
   }
-  const household = await new ConfigStore(paths.configFile).load();
+  const household = await householdConfig(paths.configFile).load();
   const workerStamp = sideworkerBackupStamp(paths.database);
   try {
     // Made here, empty, by this process only: never someone else's file, never readable by others (private history).

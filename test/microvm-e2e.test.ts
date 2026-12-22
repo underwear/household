@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../src/app/kinds";
 import { resolveMsbExecutable } from "../src/infra/microsandbox-paths";
 import { GUEST_METRICS } from "../src/infra/guest-metrics";
 import { metricSnapshot } from "../src/core/metrics";
@@ -106,7 +107,7 @@ beforeAll(async () => {
   const tokens = new PetTokenRegistry(join(paths.stateDir, "pet-tokens.json"));
   const revocations = new Revocations();
   deps = () => ({
-    paths, config: new ConfigStore(paths.configFile), agents: new Map([[house, agent]]),
+    paths, config: new ConfigStore(paths.configFile, knownChannelKinds()), agents: new Map([[house, agent]]),
     network: new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, proxyPort: proxyPort!, relayPort: relayPort!, upstreamCa: readFileSync(tls.files.caCert, "utf8"), gate: revocations }),
     revocations,
     pets: new PetPlane(runtime!, join(paths.tlsDir, "ca.crt"), instanceId(paths.stateDir), 30_000, { host: runtime!.host, proxyPort: proxyPort!, relayPort: relayPort!, tokenFor: (identity) => tokens.tokenFor(identity) }),
@@ -280,7 +281,7 @@ test.skipIf(!enabled)("a shared folder is mounted at /volumes/<name>, read-only 
 
 test.skipIf(!enabled)("recreating a VM restores configured system dependencies even when HOME says setup was complete", async () => {
   const setup = 'set -eu\nsudo sh -c \'printf "#!/bin/sh\\nprintf restored\\n" > /usr/local/bin/qa-restored; chmod 755 /usr/local/bin/qa-restored\'\necho installed >> "$HOME/restoration-count"\n';
-  await new ConfigStore(paths.configFile).updatePetEnvironment(house, "probe", { setup });
+  await new ConfigStore(paths.configFile, knownChannelKinds()).updatePetEnvironment(house, "probe", { setup });
   await removeByName(runtime!, pet);
   await callControl(paths.socket, "/reload");
   expect(await exec(["/usr/local/bin/qa-restored"])).toBe("restored");
