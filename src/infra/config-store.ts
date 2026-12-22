@@ -1431,8 +1431,15 @@ function itemOwnerId(item: unknown): string | undefined {
   return "id" in found ? found.id : undefined;
 }
 
-/** A platform's owners written as one bare item (`telegram: 777`) become a list of it, its comment kept, so it can be edited as one. */
+/**
+ * A platform's owners written as one bare item (`telegram: 777`) become a list of it, its comment kept, so it can be edited as one.
+ * Every owner write goes through here first: the list and each owner in it are made this workspace's own (`unshared`),
+ * so adding, changing or removing an owner here never changes another workspace that shares them by YAML alias.
+ */
 function ownerList(doc: Document, path: string[]): void {
+  unshared(doc, path);
+  const items = doc.getIn(path, true);
+  if (isSeq(items)) items.items.forEach((_item, index) => unshared(doc, [...path, index]));
   const node = doc.getIn(path, true);
   if (node === undefined || node === null || isSeq(node) || (isScalar(node) && node.value === null)) return;
   const list = doc.createNode([]);

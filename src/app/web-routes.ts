@@ -1092,8 +1092,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     // By its id (`ownerRef`): the admin's way, whatever its platform's name is; said by its place and plain names only.
     ["DELETE", at("/owners/(\\d+\\.[0-9a-f]{16})"), async ({ params: [name, ref] }) => {
-      const { household, removed, index } = await config.removeOwnerByRef(name!, ref!);
-      return written(household, name!, `no longer has owner ${index + 1} (${shownName(removed.platform, "platform")} ${removed.id})`);
+      const { household, index } = await config.removeOwnerByRef(name!, ref!);
+      // By its place only: what is said here is logged, and an id is a person's.
+      return written(household, name!, `no longer has owner ${index + 1}`);
     }],
     ["DELETE", at("/owners/([^/]+)/([^/]+)"), async ({ params: [name, platform, id] }) =>
       written(await config.removeOwner(name!, platform!, id!), name!, `no longer has owner ${platform} ${id}`)],

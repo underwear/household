@@ -1321,3 +1321,40 @@ test("an owner is removed by its id, whatever its platform's name: one of a conf
   await expect(config.removeOwnerByRef("work", "0.zz")).rejects.toThrow("the page is out of date");
   expect(await text()).toBe(before);
 });
+
+test("what is shared by YAML alias is told by what an alias resolves to, never by its anchor's name: a name given again shares nothing", async () => {
+  const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
+  const featuresOf = async (config: ConfigStore) => Object.fromEntries((await config.load()).houses.map((house) => [house.name, house.features]));
+  // The security reviewer's: b's alias names b's own &x, not a's.
+  const one = store(`houses:\n  a:\n    network: { allow: [] }\n    features: { inboxes: &x false }\n  b:\n    network: { allow: [] }\n    features: { preview: &x true, inboxes: *x }\n`);
+  await one.config.setHouseFeatures("a", { features: { inboxes: true }, preview });
+  expect(await featuresOf(one.config)).toEqual({ a: { inboxes: true }, b: { preview: true, inboxes: true } });
+  // The correctness reviewer's: &f given twice; d names c's.
+  const two = store(`houses:\n  a:\n    network: { allow: [] }\n    features: &f { scouts: true }\n  b:\n    network: { allow: [] }\n    features: *f # a's\n  c:\n    network: { allow: [] }\n    features: &f { inboxes: true }\n  d:\n    network: { allow: [] }\n    features: *f\n`);
+  await two.config.setHouseFeatures("a", { features: { scouts: false }, preview });
+  expect(await featuresOf(two.config)).toEqual({ a: { scouts: false }, b: { scouts: true }, c: { inboxes: true }, d: { inboxes: true } });
+  expect(await two.text()).toContain("features: { scouts: true } # a's"); // the copy keeps the alias's comment
+  // An anchor on a whole workspace given again: d (c's alias) gets nothing of a, a's owners least of all.
+  const three = store(`houses:\n  a: &w\n    network: { allow: [] }\n    people: { owners: { telegram: [1] } } # a's owner\n  b: *w\n  c: &w\n    network: { allow: [] }\n    people: { owners: { telegram: [2] } }\n  d: *w\n`);
+  await three.config.setHouseFeatures("a", { features: { scouts: false }, preview });
+  const houses = (await three.config.load()).houses;
+  expect(houses.map((house) => [house.name, house.people.owners.map(({ id }) => id), house.features ?? null])).toEqual([["a", ["1"], { scouts: false }], ["b", ["1"], null], ["c", ["2"], null], ["d", ["2"], null]]);
+  expect(await three.text()).toContain("  b:\n    network: { allow: [] }\n    people: { owners: { telegram: [ 1 ] } } # a's owner\n"); // b's copy keeps its comments
+});
+
+test("an owner added or removed in one workspace changes no other that shares its owners by YAML alias", async () => {
+  const yaml = `houses:\n  a:\n    network: { allow: [] }\n    people:\n      owners: &o\n        telegram: [&p 1, 3]\n  b:\n    network: { allow: [] }\n    people:\n      owners: *o\n  c:\n    network: { allow: [] }\n    people:\n      owners:\n        telegram: [*p]\n`;
+  const ownersOf = async (config: ConfigStore) => Object.fromEntries((await config.load()).houses.map((house) => [house.name, house.people.owners.map(({ id }) => id)]));
+  const added = store(yaml);
+  await added.config.addOwner("a", "telegram", "2");
+  expect(await ownersOf(added.config)).toEqual({ a: ["1", "3", "2"], b: ["1", "3"], c: ["1"] });
+  const removed = store(yaml);
+  await removed.config.removeOwner("a", "telegram", "1"); // the anchored one: c's alias of it keeps its owner
+  expect(await ownersOf(removed.config)).toEqual({ a: ["3"], b: ["1", "3"], c: ["1"] });
+  const byRef = store(yaml);
+  await byRef.config.removeOwnerByRef("b", byRef.config.ownerRef(await byRef.config.load(), "b", 1));
+  expect(await ownersOf(byRef.config)).toEqual({ a: ["1", "3"], b: ["1"], c: ["1"] });
+  const noted = store(yaml);
+  await noted.config.updateOwner("c", "telegram", "1", "Vera");
+  expect((await noted.config.load()).houses.map((house) => house.people.owners.map(({ note }) => note ?? null))).toEqual([[null, null], [null, null], ["Vera"]]);
+});
