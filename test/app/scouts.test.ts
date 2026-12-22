@@ -942,3 +942,16 @@ test('a run whose calling bot loses its access before it is prepared, or before 
   await scouts.stop();
  }
 });
+
+test('a run whose calling bot lost its access while the reload that launches it waited is not placed by it, and ends cancelled',async()=>{
+ let admitted=true,placedThen:boolean|undefined,launches=0;
+ const holder:{scouts?:Scouts,config?:Household}={};
+ const {scouts,config}=fixture(true,{admission:()=>()=>admitted,launch:async()=>{
+  // The reload's turn comes after its bot lost its access (and maybe got it back: the same admission never holds again).
+  if(++launches===1){admitted=false;placedThen=holder.scouts!.expanded(holder.config!).houses[0]!.pets.some(p=>p.scout!==undefined);}
+ }});
+ holder.scouts=scouts;holder.config=config;
+ const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();await settle();
+ expect([placedThen,scouts.status(parent,id).status]).toEqual([false,'cancelled']);
+ await scouts.stop();
+});

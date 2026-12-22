@@ -1448,3 +1448,14 @@ test("what a bot runs on is told once a launch of it took effect (made, adopted 
   await fresh.reconcile({ wanted: [...pets, cousin] });
   expect(launched.filter((each) => each.startsWith("cousin"))).toEqual(["cousin big"]);
 });
+
+test("whether a pet is still to run is asked again right before its launch, after every await of its preparation", async () => {
+  const { runtime, plane } = setup();
+  let allowed = true;
+  plane.mayLaunch = () => allowed;
+  // Its placement lapses while its image is prepared.
+  const prepare = runtime.prepareImage.bind(runtime);
+  runtime.prepareImage = async (tag) => { allowed = false; return prepare(tag); };
+  const result = await plane.reconcile({ wanted: [pets[0]!] });
+  expect([result.started, runtime.calls.filter((call) => call.startsWith("run") || call.startsWith("start"))]).toEqual([[], []]);
+});

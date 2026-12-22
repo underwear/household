@@ -109,7 +109,14 @@ export function startRelay(options: RelayOptions) {
       request.signal.addEventListener("abort", release);
       // What fences the call by its bot's admission as it was identified (`fence`): released with its slot.
       let fenced: { signal: AbortSignal; release(): void } | undefined;
-      const done = () => { release(); fenced?.release(); };
+      // Once only, whichever comes first: the answer's end, its cancellation, or a read error.
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        release();
+        fenced?.release();
+      };
 
       let upstream: Response;
       try {

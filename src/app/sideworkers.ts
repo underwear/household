@@ -103,8 +103,12 @@ export interface SideworkerDeps {
   /** The worker's notice (`announce`) says `text` now; with `link`, a button under it opens the worker's thread. */
   rewrite?(worker: SideworkerRecord, notice: PostedNotice, text: string, link?: PlaceLink): Promise<void>;
   /** A name used again: the home kept from its earlier worker starts a new agent session, not the old one. */
-  /** Resets the session in the home under `name`, only while its recorded owner is still `owner` (as the spawn was asked). */
-  resetSession?(house: string, name: string, agent: string, owner?: string): Promise<void>;
+  /**
+   * Resets the session in the home under `name`, only while its recorded owner is still `owner` (as the spawn was asked).
+   * `stillAsked` is called under the home's lock, immediately before the reset: it throws when the spawn no longer
+   * stands (its bot lost its access, or was replaced, while the lock was waited for).
+   */
+  resetSession?(house: string, name: string, agent: string, owner?: string, stillAsked?: () => void): Promise<void>;
   /** The incarnation the home under the name is recorded as owned by now. */
   homeOwner?(house: string, name: string): string | undefined;
   configured(): Promise<Household>;
@@ -419,7 +423,7 @@ export class Sideworkers {
       const record: SideworkerRecord = { channel: destination.channel, originPlace: destination.origin, placement, place: placement === "same" ? destination.publicOrigin : petPlaceKey(name, parsePlaceKey(destination.publicOrigin)!.channel), house: caller.house, name, parent: caller.pet, parentHome, ...(input.profile === undefined ? {} : { profile: input.profile }), launch, cwd, ...(worktree ? { worktree: { branch: worktree.branch, base: worktree.base } } : {}), createdAt: this.now(), ...resources };
       // A home recorded as the former worker's gets a new session; with none recorded (gone with a deletion since)
       // there is no session to reset: the worker starts in a new home.
-      if (reused && (formerHome !== undefined || !this.deps.homeOwner)) { stillAsked(); await this.deps.resetSession?.(caller.house, name, launch.agent, formerHome); }
+      if (reused && (formerHome !== undefined || !this.deps.homeOwner)) { stillAsked(); await this.deps.resetSession?.(caller.house, name, launch.agent, formerHome, stillAsked); }
       // Admitted on the reload queue (`admit`): no reload places anything between these checks and the record that
       // takes the name, and one under way has finished, its candidates placed (or not) by then.
       await (this.deps.admit ?? (job => job()))(async () => {

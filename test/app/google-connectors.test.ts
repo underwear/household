@@ -726,7 +726,7 @@ test("a draft send fenced by its bot's admission: its revision checks are fenced
       return new Response("unexpected", { status: 500 });
     });
     const result = await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, revocations.fence(caller).signal, "fenced-send") as { data: Record<string, unknown> };
-    expect([inner.sent.length, inner.deleted, result.data.draft]).toEqual([1, 0, "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again"]);
+    expect([inner.sent.length, inner.deleted, result.data.draft]).toEqual([1, 0, "kept: Household could not delete it; delete it in Gmail so it is not sent again"]);
   }
   // Approved, then its bot loses its access as the draft is checked again: that check is never asked, nothing is sent.
   {
@@ -741,4 +741,35 @@ test("a draft send fenced by its bot's admission: its revision checks are fenced
     await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "fenced-recheck")).rejects.toThrow();
     expect([state.sent.length, reads() - before]).toEqual([0, 0]);
   }
+});
+
+test("a send Google confirmed is reported sent even when its connection is cut off right after: never an unknown outcome", async () => {
+  const s = setup({ ask: async () => "approved" }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const state = draftGmail(s, plainDraft());
+  s.api(async (url, init) => {
+    const path = new URL(url).pathname;
+    // Its bot taken off the connection as Google answers the send: the connection's work is cut off from here.
+    if (path.endsWith("/messages/send")) { state.sent.push("sent"); s.service.setPets("home", id, [], "approval"); return Response.json({ id: "sent-1", threadId: "thread-1" }); }
+    if (path.endsWith("/drafts/draft-1") && init?.method === "DELETE") { state.deleted++; return new Response(null, { status: 204 }); }
+    if (path.endsWith("/drafts/draft-1")) return Response.json({ id: "draft-1", message: { id: state.revision, threadId: "thread-1", payload: state.payload } });
+    return new Response("unexpected", { status: 500 });
+  });
+  const result = await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "cut-after-send") as { data: Record<string, unknown> };
+  expect([state.sent.length, state.deleted, result.data.id, result.data.draft]).toEqual([1, 0, "sent-1", "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again"]);
+});
+
+test("a send Google confirmed whose answer is cut off while it is read is done all the same", async () => {
+  const s = setup({ ask: async () => "approved" }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const state = draftGmail(s, plainDraft());
+  s.api(async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/messages/send")) { state.sent.push("sent"); return new Response(new ReadableStream({ pull(controller) { controller.error(new Error("aborted")); } }), { status: 200 }); }
+    if (path.endsWith("/drafts/draft-1") && init?.method === "DELETE") { state.deleted++; return new Response(null, { status: 204 }); }
+    if (path.endsWith("/drafts/draft-1")) return Response.json({ id: "draft-1", message: { id: state.revision, threadId: "thread-1", payload: state.payload } });
+    return new Response("unexpected", { status: 500 });
+  });
+  const result = await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "cut-while-read") as { data: Record<string, unknown> };
+  expect([state.sent.length, result.data.done, result.data.draft]).toEqual([1, true, "deleted"]);
 });

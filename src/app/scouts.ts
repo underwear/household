@@ -273,11 +273,18 @@ export class Scouts {
   running(c: PetIdentity) { return this.runs.filter(r=>r.house===c.house && !r.probe && !terminal(r.status)).map(r=>this.status(c,r.id)); }
   expanded(config: Household): Household {
     return {...config,houses:config.houses.map(h=>{
-      const runs=this.runs.filter(r=>r.house===h.name && houseFeatures(h).scouts && !terminal(r.status) && this.launches.has(r.id));
+      // One whose calling bot lost its access since it was called (`lapsed`) is placed no more: checked as the reload
+      // places, after every wait before it.
+      const runs=this.runs.filter(r=>r.house===h.name && houseFeatures(h).scouts && !terminal(r.status) && this.launches.has(r.id) && !this.lapsed(r.id));
       const added:Pet[]=runs.map(r=>({name:r.id,originPlace:r.originPlace,...(r.placement === "same" ? {chatPlace:r.originPlace} : {}),title:`${r.definition.title??r.scout}${r.number?` #${r.number}`:""}`,emoji:r.definition.emoji??"🧭",agent:r.definition.agent,key:r.definition.key,model:r.definition.model,mode:r.definition.mode,reasoningEffort:r.definition.reasoningEffort,cpus:r.definition.resources.cpus,memoryMiB:r.definition.resources.memoryMiB,scout:{...this.launches.get(r.id)!,...(r.probe?{probe:true as const}:{})}}));
       return {...h,pets:[...h.pets,...added],channels:h.channels.map(ch=>({...ch,pets:[...ch.pets,...runs.filter(r=>!r.probe&&ch.pets.includes(r.parent)&&channelKey(ch)===(r.channel??parsePlaceKey(r.announcement?.place)?.channel)).map(r=>r.id)],...(ch.default||ch.pets.length!==1?{}:{default:ch.pets[0]})}))};
     })};
   }
+  /**
+   * Whether the bot that called run `id` lost its access since (`ScoutDeps.admission`), while its start is under way:
+   * checked by the reload as it places it, and right before its VM is launched.
+   */
+  lapsed(id: string): boolean { return this.admissions.get(id)?.() === false; }
   /** The values of a run's secrets that went into its VM (and its owner-approved ones): for a log's redactor, never for a bot. */
   secretValues(_house:string,id:string): string[] { return [...(this.secrets.get(id)??[])]; }
   /**
@@ -441,8 +448,9 @@ export class Scouts {
     if(!h||!houseFeatures(h).scouts){await this.end(r,"cancelled");return;}
     assertWorkspaceCapacity(h, [...this.allocations(r.house).filter(a => a.name !== r.id), ...this.deps.otherAllocations?.(r.house) ?? []], d.resources);
     // Its bot lost its access since it called it: nothing of the run is prepared or launched.
-    const revoked=async()=>{if(this.admissions.get(r.id)?.()!==false)return false;await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot lost its access. Run it again once it can.");return true;};
-    if(await revoked())return;
+    // Checked synchronously right before each step (`lapsed`), never awaited between the check and the step.
+    const cancel=async()=>{await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot lost its access. Run it again once it can.");};
+    if(this.lapsed(r.id)){await cancel();return;}
     const metadata=await this.deps.prepare(r,values,inVm=>{this.secrets.set(r.id,[...(this.secrets.get(r.id)??[]),...inVm]);});
     if(terminal(r.status)){await this.deps.remove(r);return;}
     // Running written first; only then is it launched (placed): a failed write leaves no launch to start it.
@@ -451,9 +459,11 @@ export class Scouts {
     // Its thread opens with the next reload (`opened`): the card shows the task, and its status line how the start goes.
     const installs=r.capabilities.map(capability=>capability.name);
     this.card(r,`⏳ Starting its VM${installs.length?` and installing ${installs.join(", ")}`:""}…`,true);
-    if(await revoked())return;
+    if(this.lapsed(r.id)){await cancel();return;}
     await this.deps.launch();
     if(terminal(r.status))return;
+    // Lapsed while the reload that launches it waited its turn: it was not placed, and ends here.
+    if(this.lapsed(r.id)){await cancel();return;}
     const ready=this.deps.held?.(r)?false:await this.deps.ready(r);
     // Its bot became unavailable as it started: the run ends, cancelled, nothing but its own VM and storage gone.
     if(!ready&&this.deps.held?.(r)){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot can't run right now. Run it again once it can.");return;}

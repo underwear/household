@@ -113,9 +113,13 @@ export class Revocations implements CallerGate {
     }
     admission.signal.addEventListener("abort", abort, { once: true });
     signal?.addEventListener("abort", abort, { once: true });
+    let released = false;
     return {
       signal: controller.signal,
+      // Once only: a second call (a stream's cancellation after its read error) changes nothing.
       release: () => {
+        if (released) return;
+        released = true;
         admission.signal.removeEventListener("abort", abort);
         signal?.removeEventListener("abort", abort);
       },
