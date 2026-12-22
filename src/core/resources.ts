@@ -116,9 +116,9 @@ export function budgetExcess(house: BudgetedHouse, helpers: ResourceAllocation[]
   });
 }
 
-/** `budgetExcess` in the owner's words, one line per resource: what keeps a workspace at its last working config. */
+/** `budgetExcess` in the owner's words, one line per resource: what pauses a workspace. */
 export const budgetProblems = (house: BudgetedHouse, helpers: ResourceAllocation[], last?: BudgetedHouse): string[] =>
   budgetExcess(house, helpers, last).map(({ resource, taken, total }) => {
     const amount = resource === "cpus" ? `${taken} vCPU, more than its budget of ${total} vCPU` : `${gib(taken)} of RAM, more than its budget of ${gib(total)}`;
-    return `its bots, sideworkers and scouts take ${amount}: lower a bot's size, turn a bot off, close a sideworker or scout, or raise the workspace's budget`;
+    return `its bots, sideworkers and scouts take ${amount}: lower a bot's size, remove a bot, close a sideworker or scout, or raise the workspace's budget`;
   });

@@ -110,19 +110,18 @@ test("a bot that cannot run as configured says so on its card and its page: unav
   expect(page).toContain('<p class="error" role="status">Unavailable: needs its harness.');
 });
 
-test("a workspace whose config cannot apply says so above each of its pages and its bots': kept at its last working config, or not started", () => {
+test("a paused workspace says so above each of its pages and its bots', and why", () => {
   const view: WorkspaceView = { name: "work", allow: [], owners: [], channels: [], pets: [owl] };
   const shell = (house: WorkspaceView, path: string) => renderToStaticMarkup(
     <Shell me={{} as never} houses={[house, { ...view, name: "home" }]} house={house.name} pet={path.includes("/bots/") ? "owl" : undefined} path={path} theme="dark" onToggleTheme={() => {}} onSignOut={() => {}} onNewWorkspace={() => {}}>{null}</Shell>,
   );
   const reason = "an owner on telegram: '@oleg' is not a Telegram user id";
   for (const path of ["/workspaces/work", "/workspaces/work/network", botPath("work", "owl")]) {
-    expect(shell({ ...view, kept: { reason, last: true } }, path)).toContain(`<div class="banner danger" role="status">This workspace is kept at its last working config: ${reason.replace(/'/g, "&#x27;")} (what you add or change waits until this is fixed; what you remove goes at once).</div>`);
+    expect(shell({ ...view, paused: reason }, path)).toContain(`<div class="banner danger" role="status">This workspace is paused: ${reason.replace(/'/g, "&#x27;")}. Its bots wait; fix it and it starts.</div>`);
   }
-  expect(shell({ ...view, kept: { reason, last: false } }, "/workspaces/work")).toContain("This workspace is not started: an owner on telegram:");
-  // Another workspace, or one that applies, shows nothing of it.
-  expect(shell(view, "/workspaces/work")).not.toContain("This workspace is");
-  expect(shell({ ...view, name: "home" }, "/workspaces/home")).not.toContain("This workspace is");
+  // One that runs, or another workspace, shows nothing of it.
+  expect(shell(view, "/workspaces/work")).not.toContain("is paused");
+  expect(shell({ ...view, name: "home" }, "/workspaces/home")).not.toContain("is paused");
 });
 
 test("a bot's Harness tab: what runs it, saved together; nothing to save until something changes", async () => {

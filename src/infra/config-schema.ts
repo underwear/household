@@ -458,7 +458,7 @@ export function parseHousehold(raw: unknown, source: string): Household {
   const problems: ConfigIssue[] = [...household.houses.flatMap(channelProblems), ...botProblems(household.houses), ...telegramInboxProblems(household.houses)].map((message) => ({ path: [], message }));
   const at = (path: PropertyKey[], message: string) => { problems.push({ path, message }); };
   // A workspace's bots past its budget are no reason to refuse the whole config: edits through Household refuse an excess
-  // they add (`ConfigStore`), and the daemon keeps a workspace written past it at its last working config.
+  // they add (`ConfigStore`), and the daemon pauses a workspace written past it until it fits.
   for (const house of household.houses) {
     for (const volume of house.volumes ?? []) for (const bot of volume.bots) if (!house.pets.some(pet => pet.name === bot))
       at([], `volume '${house.name}/${volume.name}' is for unknown bot '${bot}'`);

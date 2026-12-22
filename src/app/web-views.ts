@@ -242,11 +242,10 @@ export interface HouseView {
   /** Owner-approved short grants, separate from permanent config entries. */
   temporary?: TemporaryGrant[];
   /**
-   * Why its config as written cannot apply (an owner its platform cannot have, more than its budget), and whether it is
-   * kept at its last working config (`last`) or not started at all; absent when it applies. Everything else on this
-   * view is its config as written.
+   * Why it is paused: its config as written cannot apply (an owner its platform cannot have, more than its budget), so
+   * its bots wait, stopped, and nothing of it is open until it is fixed. Absent when it applies.
    */
-  kept?: import("../core/kept-workspace").KeptState;
+  paused?: string;
   /** The house's owners, each on a platform. */
   owners: OwnerView[];
   channels: ChannelView[];
