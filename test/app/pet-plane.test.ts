@@ -1492,3 +1492,16 @@ test("a recreate no longer to run is skipped before anything of its old VM goes"
   await fresh.reconcile({ wanted: pets });
   expect([runtime.containers.get("household.work.sibling"), vm.state, runtime.calls.filter((call) => call.endsWith("household.work.sibling"))]).toEqual([vm, "running", []]);
 });
+
+test("a recreate whose placement lapses while its old VM's services close keeps the old VM: its removal asks at its dispatch", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile({ wanted: pets });
+  const vm = runtime.containers.get("household.work.sibling")!;
+  vm.labels["household.identity"] = "someone-elses"; // another identity: a recreation
+  let allowed = true;
+  plane.mayLaunch = (_house, pet) => pet !== "sibling" || allowed;
+  plane.onBeforeStop(async (_house, pet) => { if (pet === "sibling") allowed = false; });
+  runtime.calls = [];
+  await plane.reconcile({ wanted: pets });
+  expect([runtime.containers.get("household.work.sibling"), vm.state, runtime.calls.filter((call) => call.endsWith("household.work.sibling"))]).toEqual([vm, "running", []]);
+});

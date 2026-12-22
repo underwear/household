@@ -658,9 +658,18 @@ export class PetPlane {
         await this.progress.run("closing bot services", () => this.beforeStop(placed.house, placed.pet), placed);
         // Never by name: a recreation removes only the VM it replaces, on its labels; a creation removes nothing, and a
         // name taken meanwhile (another Household's VM, say) fails this pet alone.
-        const cleared = current
-          ? await this.progress.run("removing old VM", () => this.removeIdentified(name, current), placed)
-          : (await this.progress.run("checking the name is free", () => this.runtime.container(name), placed)) ? "taken" : "free";
+        // The old VM's removal asks the guard at its dispatch, after the services' cleanup and its inspection: a lapse
+        // until then keeps it; once removed, the launch is committed.
+        let cleared;
+        try {
+          cleared = current
+            ? await this.progress.run("removing old VM", () => this.removeIdentified(name, current, still), placed)
+            : (await this.progress.run("checking the name is free", () => this.runtime.container(name), placed)) ? "taken" : "free";
+        } catch (error) {
+          if (!(error instanceof Lapsed)) throw error;
+          skipped();
+          continue;
+        }
         if (cleared !== "removed" && cleared !== "absent" && cleared !== "free") {
           failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new Error(cleared === "taken" ? "a VM of its name appeared before it was created (another Household's?): not created" : "the VM it was to replace is no longer the one it read: nothing removed, not created") });
           continue;
@@ -764,11 +773,11 @@ export class PetPlane {
    * Removes `current` (a VM of this instance under `name`) only if the VM there now still carries the labels that
    * identify it (its lineage, or for one made before lineages its launch): never by name alone.
    */
-  private async removeIdentified(name: string, current: ContainerInfo): Promise<"removed" | "absent" | "mismatch" | "replaced"> {
+  private async removeIdentified(name: string, current: ContainerInfo, still?: CommitGuard): Promise<"removed" | "absent" | "mismatch" | "replaced"> {
     if (!this.runtime.removeContainerIf) throw new Error("runtime cannot remove a VM on a condition; nothing removed");
     const lineage = current.labels[LABEL.lineage], launch = current.labels[LABEL.launch];
     if (!lineage && !launch) throw new Error("bot VM carries no label to check it by; nothing removed");
-    return this.runtime.removeContainerIf(name, { [LABEL.owner]: this.owner, ...(lineage ? { [LABEL.lineage]: lineage } : { [LABEL.launch]: launch! }) });
+    return this.runtime.removeContainerIf(name, { [LABEL.owner]: this.owner, ...(lineage ? { [LABEL.lineage]: lineage } : { [LABEL.launch]: launch! }) }, still);
   }
 
   /** Restarts the same owned VM, on its current launch configuration; never creates/removes it or discards its disks. */
