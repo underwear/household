@@ -1980,7 +1980,7 @@ test("a dialog only seen on screen is read off it and put to the person; their c
   } finally { s.delivery.stop(); }
 });
 
-test("an answer pressed on screen that did not take is not counted as answered: the dialog stays open and the person is told", async () => {
+test("an answer pressed on screen but not confirmed there is not counted as answered: the dialog stays open and the person is told", async () => {
   const drawn: ScreenDialog = { question: "Ready to code?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
   const pressed: string[] = [];
   const s = setup({ visible: async () => true, answer: () => ({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] }), screenDialog: {
@@ -1989,12 +1989,29 @@ test("an answer pressed on screen that did not take is not counted as answered: 
   } });
   try {
     await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your approval for the plan" });
-    await waitFor(() => s.has("did not take on screen (1)") === 1);
+    await waitFor(() => s.has("was not confirmed on screen (1)") === 1);
     expect(pressed).toEqual(["1"]);
     expect(s.has("answered from the chat")).toBe(0);
     expect(s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown" && !update.screen)).toHaveLength(1);
     expect(s.updates.some(update => update.kind === "dialog" && update.dialog === undefined)).toBe(false);
     expect(s.delivery.activity("work", "sibling")).toBe("dialog");
+  } finally { s.delivery.stop(); }
+});
+
+test("a screen-only dialog gone before its answer could be pressed closes truthfully: nothing pressed, no notice to go to the terminal", async () => {
+  const drawn: ScreenDialog = { question: "Trust this repository?", options: [{ key: "decline", label: "No" }, { key: "trust", label: "Yes" }] };
+  let visible = true;
+  const s = setup({ visible: async () => visible, answer: () => ({ kind: "answers", answers: [{ chosen: ["Yes"] }] }), screenDialog: {
+    read: async () => drawn,
+    choose: async () => { visible = false; return "gone"; },
+  } });
+  try {
+    await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your input" });
+    await waitFor(() => s.updates.some(update => update.kind === "dialog" && update.dialog === undefined));
+    expect(s.has("was gone before its answer came")).toBe(1);
+    expect(s.has("answered from the chat")).toBe(0);
+    expect(s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown" && !update.screen)).toEqual([]);
+    expect(s.delivery.activity("work", "sibling")).not.toBe("dialog");
   } finally { s.delivery.stop(); }
 });
 
@@ -2007,7 +2024,7 @@ test("an answer whose pressing failed midway is unknown, not counted as answered
   try {
     await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your approval for the plan" });
     await waitFor(() => s.has("whether 1 was pressed is unknown") === 1);
-    expect(s.has("did not take")).toBe(0);
+    expect(s.has("not confirmed on screen")).toBe(0);
     expect(s.has("answered from the chat")).toBe(0);
     expect(s.updates.filter(update => update.kind === "dialog" && update.dialog === "unknown" && !update.screen)).toHaveLength(1);
     expect(s.delivery.activity("work", "sibling")).toBe("dialog");

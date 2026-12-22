@@ -97,8 +97,32 @@ export function trustSelection(plain: string): string | undefined {
 
 /** The dialog at the bottom of a plain (no colours) screen, if its options can be answered safely. */
 export function screenDialogOf(plain: string): ScreenDialog | undefined {
+  return dialogAt(plain)?.dialog;
+}
+
+/**
+ * The dialog's own lines on a plain screen, from its top rule through its options and the `❯` line, as drawn:
+ * what must hold still before a key goes to it (a spinner or a subagent's progress above it may keep moving).
+ */
+export function screenDialogRegion(plain: string): string | undefined {
+  return dialogAt(plain)?.region;
+}
+
+const words = (text: string) => text.replace(/\s+/g, " ").trim();
+/**
+ * The same question and options, whatever the layout: wrapped otherwise (a resized window) it is still that dialog.
+ * Looser than `sameScreenDialog`, which tells a key may go to it; this one tells it is still there.
+ */
+export const sameAsked = (a: ScreenDialog, b: ScreenDialog) => words(a.question) === words(b.question)
+  && a.options.length === b.options.length && a.options.every((option, at) => option.key === b.options[at]!.key && words(option.label) === words(b.options[at]!.label));
+
+function dialogAt(plain: string): { dialog: ScreenDialog; region: string } | undefined {
   const unnumbered = workspaceTrustOf(plain)?.dialog ?? classifierBillingOf(plain);
-  if (unnumbered) return unnumbered;
+  if (unnumbered) {
+    // Both are the last thing on screen, below their top rule.
+    const lines = plain.trimEnd().split("\n");
+    return { dialog: unnumbered, region: lines.slice(lines.findLastIndex(line => RULE.test(line))).join("\n") };
+  }
   const lines = plain.replace(/\s+$/, "").split("\n");
   // The options: the last run of numbered lines (an option's own second line may sit between two of them).
   let last = -1;
@@ -127,7 +151,7 @@ export function screenDialogOf(plain: string): ScreenDialog | undefined {
   if (!question) return undefined;
   // What is drawn, whole (the question and labels shown are cut to fit): the same dialog is the same text, to the end.
   const drawn = lines.slice(top + 1, last + 1).map(line => line.replace(/^\s*❯/, " ").trimEnd()).join("\n");
-  return { question: cut(question, DIALOG_LIMITS.text), options, drawn };
+  return { dialog: { question: cut(question, DIALOG_LIMITS.text), options, drawn }, region: lines.slice(top, last + 1).join("\n") };
 }
 
 /** The same dialog: what Household put to the person is still what is drawn, every character of it. */
