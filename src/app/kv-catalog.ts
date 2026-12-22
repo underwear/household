@@ -18,6 +18,7 @@ const forgets = (scope: string) => ({ forgets: scope });
 
 export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "agents.last-placement.", scope: "bot", forget: forgets("placement record") },
+  { prefix: "agents.unreadable.v1", scope: "workspace", forget: kept("entries from before the agents' records that could not become one, kept as they were for the owner (the daemon's log says so at each start)") },
   { prefix: "capabilities.drafts.v1.", scope: "workspace", forget: forgets("capability drafts") },
   { prefix: "capabilities.revisions.v1.", scope: "workspace", forget: kept("the owner's history of a capability: names the bot whose draft the owner applied; no bot reads it") },
   { prefix: "capabilities.tests.v1.", scope: "workspace", forget: kept("a capability's test results (from before v2, migrated)") },
@@ -38,7 +39,7 @@ export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "inboxes.renames.v1", scope: "workspace", forget: kept("inboxes' former names: no bot's") },
   { prefix: "network.temporary-grants.v1", scope: "bot", forget: forgets("network grants") },
   { prefix: "scouts.drafts.v1.", scope: "workspace", forget: forgets("scout drafts") },
-  { prefix: "scouts.runs.v1", scope: "workspace", forget: kept("scout runs, by their own ids (never reused): each keeps its own cleanup (D-4)") },
+  { prefix: "scouts.runs.v1", scope: "workspace", forget: kept("scout runs from before the agents' records (core's first migration moves them into the table `agents`, then removes the key)") },
   { prefix: "sideworkers.v1", scope: "workspace", forget: forgets("sideworker names") },
 ];
 

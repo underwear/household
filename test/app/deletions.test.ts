@@ -1,6 +1,7 @@
 // Deletion by intent (B5): only what the owner (or a helper's own end) asked to delete goes, only the VM and disk it
 // identified, and it goes for good, across failures and restarts; anything else of this Household's no longer placed
 // is stopped and kept.
+import { Database } from "bun:sqlite";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, spyOn, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -16,6 +17,8 @@ import { callControl } from "../../src/infra/control-socket";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { waitFor } from "../helpers";
 import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { SqliteAgentRecords } from "../../src/infra/agent-record-store";
+import { backToV016, editWorkers, storedRuns, storedWorkers } from "../agent-records-helpers";
 
 /** A store whose writes fail while `failing` is set, as a locked or full database's would. */
 function flakyStore() {
@@ -345,7 +348,7 @@ test("a helper cut off by a restart is deleted after it: a scout run that was ru
   const first = await started(f);
   await first.daemon.stop();
   // The sideworker's close got as far as its record: closing, its VM still there.
-  f.read((store) => store.set("sideworkers.v1", JSON.stringify(JSON.parse(store.get("sideworkers.v1")!).map((worker: object) => ({ ...worker, closing: true })))));
+  f.read((store) => editWorkers(store.agentRecords, (worker) => ({ ...worker, closing: true })));
   const daemon = await f.start();
   try {
     expect(f.runtime.containers.has(vmOf(first.scout))).toBe(false);
@@ -604,12 +607,12 @@ test("a sideworker's close asks only for its own VM: one launched for another ag
     // Its VM cannot go now: the close fails, the record stays closing, the deletion asked.
     f.runtime.removeContainer = async (name) => { if (name === vmOf(FIXTURE.worker)) throw new Error("runtime busy"); return remove(name); };
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/sideworkers/${FIXTURE.worker}`))!.status).not.toBe(200);
-    expect(f.read((store) => JSON.parse(store.get("sideworkers.v1")!))).toMatchObject([{ name: FIXTURE.worker, closing: true }]);
+    expect(f.read((store) => storedWorkers(store.agentRecords))).toMatchObject([{ name: FIXTURE.worker, closing: true }]);
     // A later reload deletes it: the close is done, no one closes it again.
     f.runtime.removeContainer = remove;
     await callControl(f.paths.socket, "/reload");
     expect(f.runtime.containers.has(vmOf(FIXTURE.worker))).toBe(false);
-    await waitFor(() => f.read((store) => JSON.parse(store.get("sideworkers.v1")!)).length === 0, 5000);
+    await waitFor(() => f.read((store) => storedWorkers(store.agentRecords)).length === 0, 5000);
   } finally {
     f.runtime.removeContainer = remove;
     await daemon.stop();
@@ -641,7 +644,7 @@ test("with records of what to delete it cannot read, the daemon starts and delet
   await daemon.stop();
   f.read((store) => {
     store.set("deletions.v1", "{ half a record");
-    store.set("sideworkers.v1", JSON.stringify(JSON.parse(store.get("sideworkers.v1")!).map((worker: object) => ({ ...worker, closing: true }))));
+    editWorkers(store.agentRecords, (worker) => ({ ...worker, closing: true }));
   });
   daemon = await f.start();
   try {
@@ -826,7 +829,7 @@ test("a sideworker is admitted on the reload queue: a bot a running reload place
     const answer = (await spawning).result;
     expect(answer.isError).toBe(true);
     expect(answer.content[0].text).toContain("taken by a VM or an agent");
-    expect(f.read((store) => JSON.parse(store.get("sideworkers.v1")!) as { name: string }[]).map(({ name }) => name)).toEqual([FIXTURE.worker]);
+    expect(f.read((store) => storedWorkers(store.agentRecords)).map(({ name }) => name)).toEqual([FIXTURE.worker]);
   } finally {
     f.gateway.reconcile = reconcile;
     await daemon.stop();
@@ -910,7 +913,7 @@ test("a workspace removed (its mark failing) and restored before the owner's Ret
       // Restored by hand, the scout run still active: the records still wait for the owner, recorded by what each VM is.
       writeFileSync(f.paths.configFile, before);
       await callControl(f.paths.socket, "/reload");
-      const workers = () => f.read((store) => (JSON.parse(store.get("sideworkers.v1") ?? "[]") as { name: string }[]).map(({ name }) => name));
+      const workers = () => f.read((store) => storedWorkers(store.agentRecords).map(({ name }) => name));
       expect(workers()).toEqual(variant === "pruned" ? [] : [FIXTURE.worker]);
       expect(intents(f).map(({ pet, reason, role }) => `${pet}:${reason}:${role}`).sort()).toEqual([`${FIXTURE.bot}:workspace:bot`, `${FIXTURE.worker}:workspace:sideworker`, `${scout}:workspace:scout`].sort());
       expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("running"); // the restored workspace's bot runs
@@ -939,7 +942,7 @@ test("a workspace removed (its mark failing) and restored before the owner's Ret
         expect(published.has(pet)).toBe(false);
       }
       expect(workers()).toEqual([]);
-      expect(f.read((store) => (JSON.parse(store.get("scouts.runs.v1")!) as { id: string; status: string }[]).find((run) => run.id === scout)!.status)).toBe("cancelled");
+      expect(f.read((store) => storedRuns(store.agentRecords).find((run) => run.id === scout)!.status)).toBe("cancelled");
       if (variant === "survives") expect(f.lines.some((line) => line.includes(`sideworker ${FIXTURE.house}/${FIXTURE.worker} closed: its VM was deleted (your human removed it)`))).toBe(true);
       // The bot: its VM untouched, running, with a token.
       expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("running");
@@ -965,8 +968,27 @@ async function restoredWithLiveHelpers(f: HouseholdFixture) {
   await callControl(f.paths.socket, "/reload");
   return { daemon, scout };
 }
-const workerRecords = (f: HouseholdFixture) => f.read((store) => (JSON.parse(store.get("sideworkers.v1") ?? "[]") as { name: string }[]).map(({ name }) => name));
-const scoutStatus = (f: HouseholdFixture, id: string) => f.read((store) => (JSON.parse(store.get("scouts.runs.v1")!) as { id: string; status: string }[]).find((run) => run.id === id)!.status);
+/** Every write of the agents' records whose role `when` names throws (a full or locked database), until restored. */
+function failAgentWrites(when: (role: string) => boolean): { mockRestore(): void } {
+  const { insert, update, delete: remove } = SqliteAgentRecords.prototype;
+  const spies = [
+    spyOn(SqliteAgentRecords.prototype, "insert").mockImplementation(function (this: SqliteAgentRecords, identity, projection, data) {
+      if (when(identity.role)) throw new Error("disk full");
+      return insert.call(this, identity, projection, data);
+    }),
+    spyOn(SqliteAgentRecords.prototype, "update").mockImplementation(function (this: SqliteAgentRecords, agentId, projection, data) {
+      if (when(this.get(agentId)?.role ?? "")) throw new Error("disk full");
+      return update.call(this, agentId, projection, data);
+    }),
+    spyOn(SqliteAgentRecords.prototype, "delete").mockImplementation(function (this: SqliteAgentRecords, agentId) {
+      if (when(this.get(agentId)?.role ?? "")) throw new Error("disk full");
+      return remove.call(this, agentId);
+    }),
+  ];
+  return { mockRestore: () => { for (const spy of spies) spy.mockRestore(); } };
+}
+const workerRecords = (f: HouseholdFixture) => f.read((store) => storedWorkers(store.agentRecords).map(({ name }) => name));
+const scoutStatus = (f: HouseholdFixture, id: string) => f.read((store) => storedRuns(store.agentRecords).find((run) => run.id === id)!.status);
 /** The restored bot's removal, which took its files: its Retry refused while it is in the config; forgotten instead. */
 const forgetRestoredBot = async (f: HouseholdFixture) => {
   const vm = intents(f).find((intent) => intent.pet === FIXTURE.bot)!.vm!;
@@ -983,11 +1005,7 @@ const retryAll = async (f: HouseholdFixture, names: string[]) => {
 test("a helper is retired before its deletion is done: its record failing to be written keeps the deletion in force, and nothing comes back", async () => {
   const f = await householdFixture();
   const { daemon, scout } = await restoredWithLiveHelpers(f);
-  const set = SqliteStore.prototype.set;
-  const failing = spyOn(SqliteStore.prototype, "set").mockImplementation(function (this: SqliteStore, key: string, value: string) {
-    if (key === "sideworkers.v1" || key === "scouts.runs.v1") throw new Error("disk full");
-    return set.call(this, key, value);
-  });
+  const failing = failAgentWrites(() => true);
   const reconcile = f.gateway.reconcile.bind(f.gateway);
   try {
     expect(workerRecords(f)).toEqual([FIXTURE.worker]);
@@ -1058,13 +1076,9 @@ test("a crash between a helper's retirement and its deletion's end: a new daemon
 test("a prune that cannot be written keeps the worker's record; Retry and a restart retire it before its deletion is done, and nothing comes back", async () => {
   const f = await householdFixture();
   const { daemon } = await started(f);
-  const set = SqliteStore.prototype.set;
   // The workspace removed, its mark failing (its VMs wait for the owner), and the sideworker's prune failing too.
   const written = spyOn(Deletions.prototype, "written").mockImplementation(() => { throw new Error("database is locked"); });
-  const failing = spyOn(SqliteStore.prototype, "set").mockImplementation(function (this: SqliteStore, key: string, value: string) {
-    if (key === "sideworkers.v1") throw new Error("disk full");
-    return set.call(this, key, value);
-  });
+  const failing = failAgentWrites((role) => role === "sideworker");
   try {
     await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=keep`);
     written.mockRestore();
@@ -1106,13 +1120,9 @@ test("a prune that cannot be written keeps the worker's record; Retry and a rest
 test("a scout is retired with one write: its cleanup's later writes failing neither revive it nor keep its deletion from being done", async () => {
   const f = await householdFixture();
   const { daemon, scout } = await restoredWithLiveHelpers(f);
-  const set = SqliteStore.prototype.set;
   let runWrites = 0;
   // The run's retirement is written; every later write of the runs (its cleanup) fails.
-  const failing = spyOn(SqliteStore.prototype, "set").mockImplementation(function (this: SqliteStore, key: string, value: string) {
-    if (key === "scouts.runs.v1" && ++runWrites > 1) throw new Error("disk full");
-    return set.call(this, key, value);
-  });
+  const failing = failAgentWrites((role) => role === "scout" && ++runWrites > 1);
   const reconcile = f.gateway.reconcile.bind(f.gateway);
   try {
     f.runtime.calls = [];
@@ -1177,3 +1187,73 @@ test("what is set aside is swept only once its move is recorded as done, or its 
   store.set("deletions.v1", "not json");
   expect(new Deletions(store).removable()).toBeUndefined();
 });
+
+// B15: an upgrade from v0.16 finds the agents' records under the old keys; core's first migration moves them, and
+// whatever was under way goes on as on any restart.
+test("an upgrade with a scout run running and a sideworker closing: both are deleted after it, as on any restart", async () => {
+  const f = await householdFixture();
+  const first = await started(f);
+  await first.daemon.stop();
+  f.read((store) => editWorkers(store.agentRecords, (worker) => ({ ...worker, closing: true })));
+  backToV016(f.paths.database);
+  const daemon = await f.start();
+  try {
+    for (const pet of [first.scout, FIXTURE.worker]) expect([pet, f.runtime.containers.has(vmOf(pet)), f.runtime.disks.has(diskOf(pet))]).toEqual([pet, false, false]);
+    expect(intents(f)).toEqual([]);
+    expect(f.read((store) => [storedWorkers(store.agentRecords), storedRuns(store.agentRecords).map(({ id, status }) => [id, status])])).toEqual([[], [[first.scout, "cancelled"]]]);
+    expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("running");
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("a sideworker's deletion asked before the upgrade (its VM could not go then) is carried out after it, bound to its incarnation", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  const remove = f.runtime.removeContainer.bind(f.runtime);
+  await waitFor(() => f.runtime.containers.has(vmOf(FIXTURE.worker)), 5000);
+  const worker = f.read((store) => store.incarnations.current(FIXTURE.house, FIXTURE.worker))!;
+  try {
+    f.runtime.removeContainer = async (name) => { if (name === vmOf(FIXTURE.worker)) throw new Error("runtime busy"); return remove(name); };
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/sideworkers/${FIXTURE.worker}`))!.status).not.toBe(200);
+  } finally {
+    f.runtime.removeContainer = remove;
+    await daemon.stop();
+  }
+  expect(intents(f).map(({ pet, role }) => `${pet}:${role}`)).toEqual([`${FIXTURE.worker}:sideworker`]);
+  backToV016(f.paths.database);
+  const again = await f.start();
+  try {
+    await callControl(f.paths.socket, "/reload");
+    expect(f.runtime.containers.has(vmOf(FIXTURE.worker))).toBe(false);
+    await waitFor(() => f.read((store) => storedWorkers(store.agentRecords)).length === 0, 5000);
+    expect(intents(f)).toEqual([]);
+    expect(f.read((store) => store.incarnations.byId(worker.id)?.retired)).toBeDefined();
+    expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("running");
+  } finally {
+    await again.stop();
+  }
+}, 20_000);
+
+test("a sideworker cut off mid-start by the upgrade starts after it: its task goes to it once, and once only across another restart", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  f.read((store) => editWorkers(store.agentRecords, (worker) => ({ ...worker, starting: { task: "UPGRADE_TASK" } })));
+  backToV016(f.paths.database);
+  const tasks = () => {
+    const db = new Database(f.paths.database, { readonly: true });
+    try { return db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM messages WHERE pet = ? AND text LIKE '%UPGRADE_TASK%'").get(FIXTURE.worker)!.n; } finally { db.close(); }
+  };
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.read((store) => storedWorkers(store.agentRecords)[0]?.starting === undefined), 10_000);
+    expect(tasks()).toBe(1);
+    expect(f.read((store) => store.agentRecords.list("sideworker").map(({ state }) => state))).toEqual(["active"]);
+  } finally { await daemon.stop(); }
+  const again = await f.start();
+  try {
+    await waitFor(() => f.runtime.containers.get(vmOf(FIXTURE.worker))?.state === "running", 5000);
+    expect(tasks()).toBe(1);
+  } finally { await again.stop(); }
+}, 30_000);

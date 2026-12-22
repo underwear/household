@@ -25,6 +25,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { waitFor } from "../helpers";
 import { ref, text } from "./fake-channel";
 import { FAKE_HARNESS, fakeHarness, FIXTURE, FIXTURE_CHANNEL, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { setWorkers, storedWorkers } from "../agent-records-helpers";
 
 const vmOf = (pet: string) => `household.${FIXTURE.house}.${pet}`;
 const homes = (f: HouseholdFixture) => join(f.paths.stateDir, "homes");
@@ -998,7 +999,7 @@ test("a sideworker that never started frees its name: the bot spawns it again, a
     const spawn = async () => (await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "sideworker_spawn", arguments: { name: "sw-fail", cwd: "/home/agent/projects/one", task: "Count", cpus: 1, memoryMiB: 512, worktree: false } } })).result;
     f.runtime.runContainer = async (spec) => { if (spec.name === vmOf("sw-fail")) throw new Error("no room"); return run(spec); };
     expect((await spawn()).isError).toBeFalsy();
-    await waitFor(() => !f.read((store) => store.get("sideworkers.v1") ?? "").includes("sw-fail"), 5000);
+    await waitFor(() => !f.read((store) => storedWorkers(store.agentRecords).some(({ name }) => name === "sw-fail")), 5000);
     expect(incarnationOf(f, "sw-fail")).toBeUndefined();
     // Its name is no hold: a bot may take it (and, deleted, give it back).
     f.runtime.runContainer = run;
@@ -1228,12 +1229,12 @@ test("a sideworker's identity survives no crash between its retirement and its r
     };
     const daemon = await f.start();
     const run = f.runtime.runContainer.bind(f.runtime);
-    type Persisting = { persist(next: { name: string }[]): void };
+    type Persisting = { persist(next: { name: string }[], ...rest: unknown[]): void };
     const persist = (Sideworkers.prototype as unknown as Persisting).persist;
     let failed = false;
-    const cut = spyOn(Sideworkers.prototype as unknown as Persisting, "persist").mockImplementation(function (this: Persisting, next) {
+    const cut = spyOn(Sideworkers.prototype as unknown as Persisting, "persist").mockImplementation(function (this: Persisting, next, ...rest) {
       if (failed && !next.some((worker) => worker.name === "sw-cut")) throw new Error("killed");
-      return persist.call(this, next);
+      return persist.call(this, next, ...rest);
     });
     try {
       await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
@@ -1241,7 +1242,7 @@ test("a sideworker's identity survives no crash between its retirement and its r
       const spawned = (await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "sideworker_spawn", arguments: { name: "sw-cut", cwd: "/home/agent/projects/one", task: "Count", cpus: 1, memoryMiB: 512, worktree: false } } })).result;
       expect(spawned.isError).toBeFalsy();
       await waitFor(() => f.lines.some((line) => line.includes("sideworker work/sw-cut did not start")), 5000);
-      expect([f.read((store) => store.get("sideworkers.v1") ?? "").includes("sw-cut"), incarnationOf(f, "sw-cut")]).toEqual([true, undefined]);
+      expect([f.read((store) => storedWorkers(store.agentRecords).some(({ name }) => name === "sw-cut")), incarnationOf(f, "sw-cut")]).toEqual([true, undefined]);
     } finally {
       cut.mockRestore();
       f.runtime.runContainer = run;
@@ -1249,7 +1250,7 @@ test("a sideworker's identity survives no crash between its retirement and its r
     }
     const again = await f.start();
     try {
-      expect(f.read((store) => store.get("sideworkers.v1") ?? "").includes("sw-cut")).toBe(false);
+      expect(f.read((store) => storedWorkers(store.agentRecords).some(({ name }) => name === "sw-cut"))).toBe(false);
       expect((await addBot(f, "sw-cut"))!.status).toBe(201);
     } finally { await again.stop(); }
   }
@@ -1260,7 +1261,7 @@ test("a sideworker's identity survives no crash between its retirement and its r
     await waitFor(() => f.runtime.containers.get(vmOf(FIXTURE.worker))?.state === "running", 5000);
     const worker = incarnationOf(f, FIXTURE.worker)!;
     await daemon.stop();
-    f.read((store) => store.set("sideworkers.v1", "[]"));
+    f.read((store) => setWorkers(store.agentRecords, []));
     f.runtime.containers.delete(vmOf(FIXTURE.worker));
     const again = await f.start();
     try {
@@ -1775,7 +1776,7 @@ test("a first VM listing that fails at the start makes the sideworkers' recovery
   const worker = incarnationOf(f, FIXTURE.worker)!;
   await daemon.stop();
   // Its record gone (as a crash may leave it), its VM still there: only a listing tells the two cases apart.
-  f.read((store) => store.set("sideworkers.v1", "[]"));
+  f.read((store) => setWorkers(store.agentRecords, []));
   // A new daemon process has listed nothing yet (the fixture's plane outlives the daemon: emptied as one would be).
   const real = f.runtime.listContainers.bind(f.runtime);
   f.runtime.listContainers = async () => [];
@@ -1844,7 +1845,7 @@ test("while the old homes are not attributed, a VM under the name proves a bot's
     writeFileSync(join(homeOf(f, FIXTURE.worker), "precious.txt"), "the worker's");
   } finally { await daemon.stop(); }
   // Its record gone, its VM stopped and kept; a bot configured under its name before the upgrade.
-  f.read((store) => store.set("sideworkers.v1", "[]"));
+  f.read((store) => setWorkers(store.agentRecords, []));
   f.runtime.containers.get(vmOf(FIXTURE.worker))!.state = "stopped";
   await new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, FIXTURE.worker, { title: "Worker", agent: FAKE_HARNESS, key: "fake" });
   beforeIncarnations(f);
@@ -1890,7 +1891,7 @@ test("the sideworkers' recovery left for a failed start runs at the first reload
   const worker = incarnationOf(f, FIXTURE.worker)!;
   await daemon.stop();
   // Its record and its VM gone (a crash), its identity live.
-  f.read((store) => store.set("sideworkers.v1", "[]"));
+  f.read((store) => setWorkers(store.agentRecords, []));
   f.runtime.containers.delete(vmOf(FIXTURE.worker));
   const real = f.runtime.listContainers.bind(f.runtime);
   f.runtime.listContainers = async () => [];

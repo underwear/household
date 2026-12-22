@@ -148,7 +148,7 @@ function contents(db: Database): Record<string, string[]> {
 const registryOf = (core: readonly OwnerMigration[], ...owners: { owner: string; migrations: OwnerMigration[] }[]) =>
   new MigrationRegistry([{ owner: CORE_OWNER, migrations: core, required: true }, ...owners]);
 
-test("a database v0.15 left (user_version 24, with data) upgrades: nothing changes but owner_versions, core at 0", () => {
+test("a database v0.15 left (user_version 24, with data) upgrades: nothing changes but owner_versions and core's own steps (B15: the agents' records, none here)", () => {
   const path = join(tempDir(), "household.db");
   v22Database(path);
   const old = new Database(path);
@@ -166,30 +166,33 @@ test("a database v0.15 left (user_version 24, with data) upgrades: nothing chang
   store.close();
   const upgraded = new Database(path);
   expect(upgraded.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
-  expect(schemaOf(upgraded).filter((row) => row.tbl_name !== "owner_versions")).toEqual(schema);
-  const { owner_versions: versions, ...rest } = contents(upgraded);
+  expect(schemaOf(upgraded).filter((row) => row.tbl_name !== "owner_versions" && row.tbl_name !== "agents")).toEqual(schema);
+  const { owner_versions: versions, agents, ...rest } = contents(upgraded);
   expect(rest).toEqual(data);
-  expect(versions).toEqual([JSON.stringify({ owner: "core", version: 0 })]);
+  expect(agents).toEqual([]);
+  expect(versions).toEqual([JSON.stringify({ owner: "core", version: CORE_MIGRATIONS.length })]);
   upgraded.close();
 });
 
-test("a fresh database's schema is v0.15's plus owner_versions, core at 0", () => {
+test("a fresh database's schema is v0.15's plus owner_versions and core's own steps (B15: the agents' records)", () => {
   const old = new Database(":memory:");
   historyTo(old, V015);
   const path = join(tempDir(), "household.db");
   new SqliteStore(path).close();
   const fresh = new Database(path);
-  expect(schemaOf(fresh).filter((row) => row.tbl_name !== "owner_versions")).toEqual(schemaOf(old));
+  expect(schemaOf(fresh).filter((row) => row.tbl_name !== "owner_versions" && row.tbl_name !== "agents")).toEqual(schemaOf(old));
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "owner_versions").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_owner_versions_1"], ["table", "owner_versions"]]);
+  expect(schemaOf(fresh).filter((row) => row.tbl_name === "agents").map(({ type, name }) => [type, name])).toEqual([["index", "agents_by_name"], ["index", "sqlite_autoindex_agents_1"], ["table", "agents"]]);
   expect(ownerVersions(fresh)).toEqual([{ owner: "core", version: CORE_MIGRATIONS.length }]);
-  expect(CORE_MIGRATIONS.length).toBe(0); // the bridge: core starts where the history ends
+  // The bridge: core starts at 0 where the history ends; its first step (B15) made the agents' records.
+  expect(CORE_MIGRATIONS.length).toBe(1);
   fresh.close();
   old.close();
 });
 
 test("an owner newer than the code is refused for itself only: the database opens, core and the others still migrate", () => {
   const path = join(tempDir(), "household.db");
-  new SqliteStore(path).close();
+  new SqliteStore(path, registryOf([])).close();
   const seed = new Database(path);
   seed.run("CREATE TABLE p_notes_items (text TEXT); INSERT INTO p_notes_items VALUES ('kept'); INSERT INTO owner_versions VALUES ('notes', 3)");
   seed.close();
@@ -261,7 +264,7 @@ test("an owner the code no longer knows (a plugin taken out) keeps its version a
   expect(store.dataProblems).toEqual([]);
   store.close();
   const db = new Database(path);
-  expect(ownerVersions(db)).toEqual([{ owner: "core", version: 0 }, { owner: "notes", version: 1 }]);
+  expect(ownerVersions(db)).toEqual([{ owner: "core", version: CORE_MIGRATIONS.length }, { owner: "notes", version: 1 }]);
   expect(tables(db)).toContain("p_notes");
   db.close();
 });
@@ -322,7 +325,7 @@ test("a step's handle and its statements stop working when the step returns", ()
 
 test("SQLite rolling an owner's transaction back under a step (a conflict, caught): nothing it writes after stays, no version is stamped", () => {
   const path = join(tempDir(), "household.db");
-  new SqliteStore(path).close();
+  new SqliteStore(path, registryOf([])).close();
   // Sol's case, with the ROLLBACK where a step's SQL cannot say it (\`INSERT OR ROLLBACK\` itself is refused: next test):
   // a table's own conflict clause. The conflict ends the transaction; the step catches it and writes on.
   const raw = new Database(path);
@@ -357,7 +360,7 @@ test("SQLite rolling an owner's transaction back under a step (a conflict, caugh
 
 test("a step that swallows SQLite's rollback and writes nothing more still fails: no version is stamped outside its transaction", () => {
   const path = join(tempDir(), "household.db");
-  new SqliteStore(path).close();
+  new SqliteStore(path, registryOf([])).close();
   const raw = new Database(path);
   raw.run("CREATE TABLE p_strict (a TEXT UNIQUE ON CONFLICT ROLLBACK); INSERT INTO p_strict VALUES ('taken')");
   raw.close();
@@ -548,14 +551,14 @@ test("two connections migrating the frozen history at once: each step runs exact
   expect(await other()).toEqual(CLEAN);
   const after = new Database(path);
   expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
-  expect(ownerVersions(after)).toEqual([{ owner: "core", version: 0 }]);
+  expect(ownerVersions(after)).toEqual([{ owner: "core", version: CORE_MIGRATIONS.length }]);
   after.close();
 });
 
 test("house migrate lists an owner's steps still to run, backs up for them, and never refuses a database for a plugin's newer data", () => {
   const dir = tempDir();
   const paths = { configFile: join(dir, "household.yaml"), database: join(dir, "household.db") };
-  new SqliteStore(paths.database).close();
+  new SqliteStore(paths.database, registryOf([])).close();
   const seed = new Database(paths.database);
   seed.run("INSERT INTO owner_versions VALUES ('notes', 5)");
   seed.close();
@@ -566,7 +569,8 @@ test("house migrate lists an owner's steps still to run, backs up for them, and 
     { id: 1, store: "database", name: "database tables of Household 0 → 1" },
     { id: 1, store: "database", name: "database tables of later 0 → 1" },
   ]);
-  expect(inspectMigrations(paths, tempDir()).pending.filter((each) => each.store === "database")).toEqual([]); // today's: none
+  // Today's: core's own steps (B15's agents' records).
+  expect(inspectMigrations(paths, tempDir()).pending.filter((each) => each.store === "database")).toEqual([{ id: CORE_MIGRATIONS.length, store: "database", name: `database tables of Household 0 → ${CORE_MIGRATIONS.length}` }]);
 
   const core = new Database(paths.database);
   core.run("UPDATE owner_versions SET version = 4 WHERE owner = 'core'");

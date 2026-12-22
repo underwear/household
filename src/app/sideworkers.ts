@@ -1,5 +1,7 @@
 import type { PlaceLink } from "./chat";
 import { assertWorkspaceCapacity, requestedResources, workspaceBudget, type ResourceAllocation } from "../core/resources";
+import { sideworkerProjection, workspaceAllocations } from "../core/agent-records";
+import type { AgentRecordStore } from "../infra/agent-record-store";
 import type { MessageRef } from "../core/channel";
 import { channelKey, parsePlaceKey, petPlaceKey } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
@@ -83,10 +85,20 @@ export function sideworkerFinished(worker: Pick<SideworkerRecord, "name">): stri
   return cardText({ title: `⏹ Sideworker ⛏️ ${html(worker.name)} finished`, note: "Its VM is removed; its thread and the shared project files remain." });
 }
 export const SIDEWORKER_IDLE_MS = 30 * 60_000;
+/**
+ * Where the sideworkers' name history is kept (`.used-names`, `.used-by`); their records were kept under the key
+ * itself until they moved into the agents' records (infra/sqlite-schema.ts `agentsFromRecords`).
+ */
 export const SIDEWORKER_STATE_KEY = "sideworkers.v1";
 const STATE_KEY = SIDEWORKER_STATE_KEY;
 export interface SideworkerDeps {
-  otherAllocations?(house: string): ResourceAllocation[];
+  /**
+   * What runs in each workspace besides its configured bots (core/agent-records.ts `workspaceAllocations`: the
+   * daemon's, with its bots' VMs); without it, the agents' records alone.
+   */
+  allocations?(house: string): ResourceAllocation[];
+  /** The spawned agents' records, where each worker's is kept (its own data, `SideworkerRecord`, as the role's). */
+  registry: AgentRecordStore;
   /**
    * Where a worker's parent is, as Chat validated it (`Chat.spawnPlace`): the channel, the place it is in and that
    * place's public id. Throws when there is none it may spawn from.
@@ -144,8 +156,11 @@ export interface SideworkerDeps {
   admit?<T>(job: () => Promise<T>): Promise<T>;
   /** The bot's incarnation while it is active (`activity`), else undefined: a spawn is bound to the one it was asked by. */
   parentIdentity?(house: string, pet: string): string | undefined;
-  /** A worker admitted under `name`: its incarnation, bound to its bot's (`IncarnationStore`). */
-  incarnate?(house: string, name: string, parent: string): void;
+  /**
+   * A worker admitted under `name`: its incarnation, bound to its bot's (`IncarnationStore`). Resolves to its id, if
+   * one was made: recorded with the worker's record, in the same transaction.
+   */
+  incarnate?(house: string, name: string, parent: string): string | undefined;
   /**
    * A worker's record about to be dropped: its incarnation is retired first unless a deletion of its VM is in force
    * (which retires it once the VM is gone). A start that failed before any VM, a close, a removed bot's: the name is free
@@ -180,6 +195,8 @@ export interface SideworkerDeps {
 /** Durable workers reuse the pet lifecycle and channel routing, without becoming editable config pets. */
 export class Sideworkers {
   private records: SideworkerRecord[];
+  /** Each record's id among the agents' records (`AgentIdentity.agentId`): the same object for its whole life here. */
+  private readonly ids = new WeakMap<SideworkerRecord, string>();
   private readonly usedNames: Set<string>;
   /** Which bot last used each name (`house/name`): a name goes to another bot only with a fresh home. */
   private readonly usedBy: Record<string, string>;
@@ -197,7 +214,11 @@ export class Sideworkers {
   private readonly botErrors: BotErrors;
   constructor(private readonly deps: SideworkerDeps) {
     this.botErrors = deps.botErrors ?? botErrors(failureLog((text) => deps.log(text)));
-    this.records = JSON.parse(deps.store.get(STATE_KEY) ?? "[]");
+    this.records = deps.registry.list("sideworker").map((row) => {
+      const record = JSON.parse(row.data) as SideworkerRecord;
+      this.ids.set(record, row.agentId);
+      return record;
+    });
     this.usedNames = new Set(JSON.parse(deps.store.get(`${STATE_KEY}.used-names`) ?? "[]"));
     this.usedBy = JSON.parse(deps.store.get(`${STATE_KEY}.used-by`) ?? "{}");
     this.now = deps.now ?? Date.now;
@@ -237,11 +258,12 @@ export class Sideworkers {
     return gone.map((worker) => structuredClone(worker));
   }
   list(house: string): SideworkerRecord[] { return this.records.filter(item => item.house === house).map(item => structuredClone(item)); }
-  allocations(house: string): ResourceAllocation[] { return this.list(house).map(w => ({ name: w.name, kind: "sideworker", cpus: w.cpus, memoryMiB: w.memoryMiB, state: w.closing ? "closing" : "allocated" })); }
+  /** What runs in the workspace besides its configured bots (`SideworkerDeps.allocations`). */
+  private allocations(house: string): ResourceAllocation[] { return this.deps.allocations?.(house) ?? workspaceAllocations(this.deps.registry.list(), house); }
   async resources(caller: PetIdentity) {
     const house = (await this.deps.configured()).houses.find(h => h.name === caller.house);
     if (!house) throw new HouseholdError("Unknown workspace");
-    return workspaceBudget(house, [...this.allocations(house.name), ...this.deps.otherAllocations?.(house.name) ?? []]);
+    return workspaceBudget(house, this.allocations(house.name));
   }
   worker(house: string, name: string) { return this.records.find(item => item.house === house && item.name === name); }
   /**
@@ -255,14 +277,30 @@ export class Sideworkers {
     return `Household: your VM was restarted (a Household update, a restart or a changed launch). Your agent session may be a new one, without your earlier conversation. Your home, your working directory ${worker.cwd} with its uncommitted changes, and your Docker data are as they were; running processes are not. Your task came from your parent ${worker.parent}: decide yourself whether to pick it up where it stopped, and tell your parent or your human if it matters. This is a notice, not a new task.`;
   }
   /**
-   * The records as they are to be (`next`, with the names in use), written first; memory takes them only once written.
-   * A failed write throws with memory as it was (the names may be on disk ahead of it: a name marked used too early is
-   * harmless). Every change to the records goes through this or `patch`.
+   * The records as they are to be (`next`, with the names in use), written first, in one transaction: the names, then
+   * the records (one gone from `next` is removed, a new one registered), then `also` (what goes with them: a new
+   * worker's incarnation). Memory takes them only once written; a failed write throws with memory and the records as
+   * they were. Every change to the records goes through this or `patch`.
    */
-  private persist(next: SideworkerRecord[], names: ReadonlySet<string> = this.usedNames, by: Readonly<Record<string, string>> = this.usedBy): void {
-    this.deps.store.set(`${STATE_KEY}.used-names`, JSON.stringify([...names]));
-    this.deps.store.set(`${STATE_KEY}.used-by`, JSON.stringify(by));
-    this.deps.store.set(STATE_KEY, JSON.stringify(next));
+  private persist(next: SideworkerRecord[], names: ReadonlySet<string> = this.usedNames, by: Readonly<Record<string, string>> = this.usedBy, also?: (agentId: (record: SideworkerRecord) => string) => void): void {
+    const ids = new Map<SideworkerRecord, string>();
+    const registry = this.deps.registry;
+    registry.transaction(() => {
+      this.deps.store.set(`${STATE_KEY}.used-names`, JSON.stringify([...names]));
+      this.deps.store.set(`${STATE_KEY}.used-by`, JSON.stringify(by));
+      for (const record of next) ids.set(record, this.ids.get(record) ?? `agt-${randomBytes(12).toString("hex")}`);
+      const kept = new Set(ids.values());
+      // The store as `next` says, whatever memory held: a record only the store still has goes too (`vmDeleted`).
+      for (const row of registry.list("sideworker")) if (!kept.has(row.agentId)) registry.delete(row.agentId);
+      for (const record of next) {
+        const agentId = ids.get(record)!;
+        if (!registry.update(agentId, sideworkerProjection(record), JSON.stringify(record))) {
+          registry.insert({ agentId, house: record.house, name: record.name, role: "sideworker", parent: record.parent, created: record.createdAt }, sideworkerProjection(record), JSON.stringify(record));
+        }
+      }
+      also?.((record) => ids.get(record)!);
+    });
+    for (const [record, agentId] of ids) this.ids.set(record, agentId);
     this.records = next;
   }
   /**
@@ -271,7 +309,8 @@ export class Sideworkers {
    */
   private patch(record: SideworkerRecord, changes: { [K in keyof SideworkerRecord]?: SideworkerRecord[K] | undefined }): void {
     const next = Object.fromEntries(Object.entries({ ...record, ...changes }).filter(([, value]) => value !== undefined)) as unknown as SideworkerRecord;
-    if (this.records.includes(record)) this.deps.store.set(STATE_KEY, JSON.stringify(this.records.map(item => item === record ? next : item)));
+    const agentId = this.ids.get(record);
+    if (this.records.includes(record) && agentId !== undefined) this.deps.registry.update(agentId, sideworkerProjection(next), JSON.stringify(next));
     for (const key of Object.keys(record)) delete (record as unknown as Record<string, unknown>)[key];
     Object.assign(record, next);
   }
@@ -396,7 +435,7 @@ export class Sideworkers {
       // The bot sizes each worker for its job: there is no workspace default to fall back on.
       if (input.cpus === undefined || input.memoryMiB === undefined) throw new HouseholdError("Choose cpus and memoryMiB for the sideworker's VM: workspace_resources shows what is free");
       const resources = requestedResources({ cpus: input.cpus, memoryMiB: input.memoryMiB });
-      assertWorkspaceCapacity(house, [...this.allocations(caller.house), ...this.deps.otherAllocations?.(caller.house) ?? []], resources);
+      assertWorkspaceCapacity(house, this.allocations(caller.house), resources);
       if (typeof input.cwd !== "string" || !input.cwd.startsWith("/") || /[\x00-\x1f]/.test(input.cwd) || input.cwd.length > 4096) throw new HouseholdError("cwd must be an absolute guest directory path");
       // Still there once its turn in the queue comes: a channel removed or closed meanwhile spawns nothing (checked
       // again at admission, after the worktree is made).
@@ -459,12 +498,15 @@ export class Sideworkers {
         // And still in the conversation it asked from, now that its worktree is made: none closed or dropped meanwhile.
         if (!this.stillThere(caller, destination, latest)) throw new HouseholdError(originGone);
         // Check and publish synchronously, with no await between: scouts see this allocation before any VM work starts.
-        assertWorkspaceCapacity(latest, [...this.allocations(caller.house), ...this.deps.otherAllocations?.(caller.house) ?? []], resources);
+        assertWorkspaceCapacity(latest, this.allocations(caller.house), resources);
         record.starting = { task: input.task, ...(reused ? { reused: true } : {}) };
-        this.persist([...this.records, record], new Set(this.usedNames).add(key), { ...this.usedBy, [key]: caller.pet });
+        // Its record, then its own incarnation, bound to its bot's (what makes its home that bot's, whatever the name
+        // is later), in one transaction.
+        this.persist([...this.records, record], new Set(this.usedNames).add(key), { ...this.usedBy, [key]: caller.pet }, (agentId) => {
+          const incarnation = this.deps.incarnate?.(caller.house, name, caller.pet);
+          this.deps.registry.identify(agentId(record), { ...(incarnation ? { incarnation } : {}), ...(admittedUnder ? { parentIncarnation: admittedUnder } : {}) });
+        });
         this.usedNames.add(key); this.usedBy[key] = caller.pet;
-        // Its own incarnation, bound to its bot's: what makes its home that bot's, whatever the name is later.
-        this.deps.incarnate?.(caller.house, name, caller.pet);
       });
       // The VM comes up in the background; its parent's place hears at once that it is starting (`begin`).
       this.resume(record, true);
@@ -618,7 +660,7 @@ export class Sideworkers {
   vmDeleted(house: string, name: string): void {
     // What the store holds decides: a record there is retired even if memory lost it (a write that failed after memory
     // changed, by an older Household); only when neither has one is there nothing to retire.
-    const stored = (JSON.parse(this.deps.store.get(STATE_KEY) ?? "[]") as SideworkerRecord[]).some(item => item.house === house && item.name === name);
+    const stored = this.deps.registry.list("sideworker").some(item => item.house === house && item.name === name);
     const worker = this.worker(house, name);
     if (!worker && !stored) return;
     const live = !worker?.closing;

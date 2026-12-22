@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { dedicatedAuthRoot } from "../../src/app/codex-auth-backup";
-import { parseManifest, stamp, type BackupDeps } from "../../src/app/backup";
+import { parseManifest, sideworkerBackupStamp, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
 import { exportHousehold } from "../../src/app/export";
 import { importHousehold } from "../../src/app/import";
@@ -22,6 +22,8 @@ import { tarArchive, tempDir } from "../helpers";
 import { FakeRuntime } from "./fake-runtime";
 import { searchHistory } from "../../src/infra/history-store";
 import { v22Database } from "../infra/v22-database";
+import { setWorkers, storedWorkers } from "../agent-records-helpers";
+import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
 
 const SIBLING = "household.work.sibling";
 const HOME = `${SIBLING}.home`;
@@ -396,7 +398,7 @@ test("import refuses what is not a backup this Household can restore, before any
       db.run("UPDATE owner_versions SET version = 7 WHERE owner = 'core'");
       db.close();
     }),
-  ).toBe("the backup's database has Household's own data at version 7, newer than this Household knows (0): update Household first");
+  ).toBe(`the backup's database has Household's own data at version 7, newer than this Household knows (${CORE_MIGRATIONS.length}): update Household first`);
   expect(await refuse((dir) => writeFileSync(join(dir, "manifest.json"), '{"format":1}'))).toBe(
     "archive format 1 is from before secrets were included; export again",
   );
@@ -638,16 +640,29 @@ test("shared skills roundtrip once per house, retain scripts/assets, and old bac
 test("export refuses active workers before archiving homes; closed workers permit backup", async () => {
   const { paths, runtime, deps } = await household();
   const store = new SqliteStore(paths.database);
-  store.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-review", parent: "sibling" }]));
+  setWorkers(store.agentRecords, [{ house: "work", name: "sw-review", parent: "sibling" }]);
   const file = join(tempDir(), "workers.tar.gz");
   await expect(exportHousehold(deps, file)).rejects.toThrow("Close all sideworkers before backup or restore");
   expect(existsSync(file)).toBe(false);
   expect(runtime.calls).toEqual([]);
-  store.set("sideworkers.v1", "[]");
+  setWorkers(store.agentRecords, []);
   store.set("sideworkers.v1.used-names", '["work/sw-review"]');
   await exportHousehold(deps, file);
   expect(existsSync(file)).toBe(true);
   store.close();
+});
+
+test("the backup's sideworker check reads a database from before the agents' records too (an archive's, not migrated yet)", () => {
+  const path = join(tempDir(), "household.db");
+  const legacy = new Database(path);
+  legacy.run("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  legacy.run("INSERT INTO state VALUES ('sideworkers.v1', ?), ('sideworkers.v1.used-names', '[\"work/sw-review\"]')", [JSON.stringify([{ house: "work", name: "sw-review", parent: "sibling" }])]);
+  legacy.close();
+  expect(() => sideworkerBackupStamp(path)).toThrow("Close all sideworkers before backup or restore");
+  const closed = new Database(path);
+  closed.run("UPDATE state SET value = '[]' WHERE key = 'sideworkers.v1'");
+  closed.close();
+  expect(sideworkerBackupStamp(path)).toBe('["work/sw-review"]');
 });
 
 test("export discards a backup if a worker was created and closed while homes were being read", async () => {
@@ -670,9 +685,9 @@ test("import refuses current workers even when configured pets are stopped", asy
   const target = await household();
   target.runtime.containers.clear();
   const store = new SqliteStore(target.paths.database);
-  store.set("sideworkers.v1", '[{"house":"work","name":"sw-review","parent":"sibling"}]');
+  setWorkers(store.agentRecords, [{ house: "work", name: "sw-review", parent: "sibling" }]);
   await expect(importHousehold(target.deps, file, { force: true })).rejects.toThrow("Close all sideworkers before backup or restore");
-  expect(store.get("sideworkers.v1")).toContain("sw-review");
+  expect(storedWorkers(store.agentRecords).map(({ name }) => name)).toEqual(["sw-review"]);
   expect(target.runtime.calls).toEqual([]);
   store.close();
 });

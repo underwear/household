@@ -1,5 +1,6 @@
 import { InboxEventStore } from "./inbox-event-store";
 import { MemoryStore } from "./memory-store";
+import { SqliteAgentRecords, type AgentRecordStore } from "./agent-record-store";
 import { IncarnationStore } from "./incarnation-store";
 import type { AgentEvent } from "../core/agent-events";
 import { CronStore } from "./cron-store";
@@ -65,6 +66,7 @@ export const BOT_TABLES_KEPT: Readonly<Record<string, string>> = {
   chat_messages: "the workspace's chat as the people saw it: who a message was to, and where; no bot reads it but through its journal",
   home_owners: "whose each home is, by incarnation: a deletion releases its own as it moves them; another's stays",
   incarnations: "the lives of names: a deletion retires the bot's (and its sideworkers'), never removes it, so what is bound to one stays bound to it",
+  agents: "the spawned agents' records: a bot's sideworkers go with it (`Sideworkers.expanded`), its scout runs stay, each with its own cleanup (D-4)",
 };
 
 /**
@@ -267,6 +269,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
   readonly incarnations: IncarnationStore;
+  /** The spawned agents' records (core/agent-records.ts). */
+  readonly agentRecords: AgentRecordStore;
   /** The owners' data its schema migration left behind as it opened (newer than this Household knows, or failed). */
   readonly dataProblems: readonly OwnerProblem[];
 
@@ -288,6 +292,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
     this.incarnations = new IncarnationStore(this.db);
+    this.agentRecords = new SqliteAgentRecords(this.db);
   }
 
   /**

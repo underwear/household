@@ -6,7 +6,7 @@ import { channelName, type ChannelKinds, type ChannelKindSpec, type Platform, ty
 import { unknownFeatures } from "../core/house-features";
 import { shownName } from "../core/names";
 import type { House, Household, Owner } from "../core/household";
-import { beyondHost, petResources, type HostCapacity } from "../core/resources";
+import { beyondHost, petResources, type HostCapacity, type ResourceAllocation } from "../core/resources";
 import { ConfigStore } from "../infra/config-store";
 import { hostCapacity } from "../infra/host";
 import { agentCheck, type Agents } from "./agents";
@@ -38,8 +38,9 @@ export const knownPlatforms = (): Platforms => REGISTRY.platforms;
 /**
  * household.yaml at `path`, its channels' own fields read by their kinds' adapters (this build's); a channel of a kind
  * it does not know is kept, unavailable. `check`: the app's check beyond the schema (`configCheck`), for what edits it.
+ * `allocations`: what runs besides the configured bots (`agentAllocations`), for an edit's budget and name checks.
  */
-export const householdConfig = (path: string, check?: (household: Household) => string[]) => new ConfigStore(path, knownChannelKinds(), check);
+export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[]) => new ConfigStore(path, knownChannelKinds(), check, allocations);
 
 /** The inbox sources that read a messenger's bot themselves (its one reader), by source kind: that messenger. */
 const INBOX_BOT_PLATFORMS: ReadonlyMap<string, Platform> = new Map([["telegram-bot", "telegram"]]);

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Scouts } from "../../src/app/scouts";
+import { memoryAgents, seedAgents } from "../agent-records-helpers";
 import { ScoutSecretRequests } from "../../src/app/scout-secrets";
 import type { ScoutDeps } from "../../src/app/scouts";
 import type { ScoutRun } from "../../src/core/scouts";
@@ -7,13 +8,13 @@ import type { PostRef } from "../../src/core/channel";
 import { scoutDefinitionSchema } from "../../src/infra/config-schema";
 const definition = { ...scoutDefinitionSchema.parse({ name: "expert", description: "Test" }), agent: "codex-app-server", key: "codex", resources: { cpus: 1, memoryMiB: 1024 } };
 function fixture() {
-  const values = new Map<string, string>();
+  const registry = memoryAgents();
   const sent: string[] = [], delivered: string[] = [];
   let decide: ((answer: "yes" | "no" | undefined) => void) | undefined;
   const run: ScoutRun = { capabilities: [], id: "scout-test", house: "work", scout: "expert", parent: "pet", task: "test", report: "owner", status: "done", createdAt: Date.now(), steps: 0, actions: [], secretRequests: [{ key: "token", status: "pending" }], files: [], definition };
-  values.set("scouts.runs.v1", JSON.stringify([run]));
+  seedAgents(registry, { scouts: [run] });
   const deps: ScoutDeps = {
-    store: { get: key => values.get(key), set: (key, value) => { values.set(key, value); }, delete: key => { values.delete(key); } }, configured: async () => ({ daemon: {}, keys: [], houses: [] }),
+    registry, configured: async () => ({ daemon: {}, keys: [], houses: [] }),
     place: () => { throw new Error("not called"); }, choose: async (_caller, _card, signal) => new Promise(resolve => { decide = resolve; signal.addEventListener("abort", () => resolve(undefined)); }),
     prepare: async () => undefined, launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {},
     send: (_h, _p, text) => { sent.push(text); }, secret: async (_r, _k, value) => { delivered.push(value); }, log: () => {},
@@ -130,8 +131,8 @@ test("a failed delivery whose failure cannot be recorded either leaves the reque
   await f.scouts.askSecret(self, "pin");
   // Delivery fails, and so does every write after the claim.
   let failWrites = false;
-  const set = f.deps.store.set.bind(f.deps.store);
-  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  const update = f.deps.registry.update.bind(f.deps.registry);
+  f.deps.registry.update = (id, projection, data) => { if (failWrites) throw new Error("disk full"); return update(id, projection, data); };
   f.deps.secret = async () => { failWrites = true; throw new Error("VM unreachable"); };
   await f.scouts.giveSecret(caller, self.pet, "pin", "1234");
   f.decide("yes"); await settle(); await settle();
@@ -153,8 +154,8 @@ test("overlapping approvals from both cards: when the first delivery's outcome c
   f.deps.notice = async (_r, text) => { notices.push(text); };
   let failWrites = false, release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  const set = f.deps.store.set.bind(f.deps.store);
-  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  const update = f.deps.registry.update.bind(f.deps.registry);
+  f.deps.registry.update = (id, projection, data) => { if (failWrites) throw new Error("disk full"); return update(id, projection, data); };
   f.deps.secret = async (_r, _k, value) => { await gate; f.delivered.push(value); failWrites = true; };
   const pin = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status;
   await f.scouts.askSecret(self, "pin");
@@ -187,8 +188,8 @@ test("a stale Deny or an escalation that expired from before the uncertainty doe
   const cards: ((answer: "yes" | "no" | undefined) => void)[] = [];
   f.deps.choose = async (_caller, _card, signal) => new Promise(resolve => { cards.push(resolve); signal.addEventListener("abort", () => resolve(undefined)); });
   let failWrites = false;
-  const set = f.deps.store.set.bind(f.deps.store);
-  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  const update = f.deps.registry.update.bind(f.deps.registry);
+  f.deps.registry.update = (id, projection, data) => { if (failWrites) throw new Error("disk full"); return update(id, projection, data); };
   f.deps.secret = async (_r, _k, value) => { f.delivered.push(value); failWrites = true; };
   const pin = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status;
   await f.scouts.askSecret(self, "pin");
@@ -214,8 +215,8 @@ test("an escalation opened after a delivery became uncertain, then expired, leav
   f.deps.choose = async (_caller, _card, signal) => new Promise(resolve => { cards.push(resolve); signal.addEventListener("abort", () => resolve(undefined)); });
   f.deps.log = (line) => { logs.push(line); };
   let failWrites = false;
-  const set = f.deps.store.set.bind(f.deps.store);
-  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  const update = f.deps.registry.update.bind(f.deps.registry);
+  f.deps.registry.update = (id, projection, data) => { if (failWrites) throw new Error("disk full"); return update(id, projection, data); };
   f.deps.secret = async (_r, _k, value) => { f.delivered.push(value); failWrites = true; };
   const pin = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "pin")!.status;
   await f.scouts.askSecret(self, "pin");
@@ -282,8 +283,8 @@ test("an escalation that expires when its refusal cannot be written: the timer t
   finally { globalThis.setTimeout = realSetTimeout; }
   expect(timers).toHaveLength(1);
   let failWrites = true;
-  const set = f.deps.store.set.bind(f.deps.store);
-  f.deps.store.set = (key: string, value: string) => { if (failWrites) throw new Error("disk full"); set(key, value); };
+  const update = f.deps.registry.update.bind(f.deps.registry);
+  f.deps.registry.update = (id, projection, data) => { if (failWrites) throw new Error("disk full"); return update(id, projection, data); };
   expect(() => timers[0]!()).not.toThrow();
   await settle();
   process.off("unhandledRejection", onRejection);

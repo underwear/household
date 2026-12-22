@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Scouts } from "../../src/app/scouts";
+import { memoryAgents, seedAgents } from "../agent-records-helpers";
 import type { ScoutDeps } from "../../src/app/scouts";
 import type { ScoutFile, ScoutRun } from "../../src/core/scouts";
 import { scoutDefinitionSchema } from "../../src/infra/config-schema";
@@ -10,11 +11,11 @@ const files: ScoutFile[] = [{ id: "file-1", type: "pdf", size: 184320, sha256: "
 
 /** A running scout whose owner cards are answered in order by `answers` (undefined: left open). */
 function fixture(answers: ("yes" | "no")[], names: Record<string, string> = { "file-1": "ticket.pdf", "file-2": "receipt.html" }, overrides: Partial<ScoutDeps> = {}) {
-  const values = new Map<string, string>(), sent: string[] = [], cards: string[] = [], passed: string[][] = [];
+  const registry = memoryAgents(), sent: string[] = [], cards: string[] = [], passed: string[][] = [];
   const run: ScoutRun = { capabilities: [], id: "scout-test", house: "work", scout: "browser", parent: "sibling", task: "test", report: "pet", status: "running", createdAt: Date.now(), steps: 0, actions: [], secretRequests: [], files: [], definition };
-  values.set("scouts.runs.v1", JSON.stringify([run]));
+  seedAgents(registry, { scouts: [run] });
   const deps: ScoutDeps = {
-    store: { get: key => values.get(key), set: (key, value) => { values.set(key, value); }, delete: key => { values.delete(key); } }, configured: async () => ({ daemon: {}, keys: [], secrets: [], houses: [] }),
+    registry, configured: async () => ({ daemon: {}, keys: [], secrets: [], houses: [] }),
     place: () => { throw new Error("not called"); }, choose: async (_caller, card) => { cards.push(card.text); return answers.shift(); },
     prepare: async () => undefined, launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {},
     send: (_h, _p, text) => { sent.push(text); }, secret: async () => {}, log: () => {},

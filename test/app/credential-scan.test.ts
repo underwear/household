@@ -28,6 +28,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { serveWeb } from "../../src/infra/web-server";
 import { fakeTelegram } from "../fake-telegram";
 import { tempDir } from "../helpers";
+import { setWorkers } from "../agent-records-helpers";
 
 /**
  * Stored credentials are write-only: no answer of the web API, to any route and method, carries one. Every route of
@@ -92,8 +93,8 @@ function fixture() {
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, async () => ({ items: [] }));
   const kept: KeptVm[] = [{ house: "work", pet: "old", state: "stopped", vm: "id:o" }];
   const deletions = new Deletions(new SqliteStore(":memory:"));
-  db.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-scan", parent: "sibling", cwd: "/home/agent/projects/demo", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
-  const sideworkers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  setWorkers(db.agentRecords, [{ house: "work", name: "sw-scan", parent: "sibling", cwd: "/home/agent/projects/demo", createdAt: 1, cpus: 1, memoryMiB: 512 }]);
+  const sideworkers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, registry: db.agentRecords, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
   const onboarding = new Onboarding({
     watch: messengerSetup(telegram.url).watch,
     checkGroup: messengerSetup(telegram.url).checkGroup,

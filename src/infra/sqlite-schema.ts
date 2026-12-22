@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { External, SenderRef } from "../core/channel";
 import type { IdKind } from "../core/ids";
 import type { ChannelFacts, ChatSender } from "../core/message";
-import { CORE_OWNER, newerDatabase, type MigrationRegistry, type OwnerMigration, type OwnerMigrations, type OwnerProblem } from "./migration-registry";
+import { CORE_OWNER, newerDatabase, type MigrationRegistry, type OwnerMigration, type OwnerMigrations, type OwnerProblem, type StepDatabase } from "./migration-registry";
 
 /*
  * Frozen copies of what the history's steps called in core (core/channels `parsePlaceKey`, core/ids `makeId` and
@@ -519,8 +519,109 @@ export const SCHEMA_HISTORY: readonly (string | ((db: Database) => void))[] = MI
 /** The schema version this code migrates databases to; a database with a newer one is not opened. */
 export const SCHEMA_VERSION = MIGRATIONS.length;
 
+/** The key-value records core's first step moves into `agents` (their old home: the records' `state` table). */
+export const LEGACY_AGENT_KEYS = { sideworkers: "sideworkers.v1", scouts: "scouts.runs.v1" } as const;
+/** Where entries that could not become an agent's record are kept, as they were (`agentsFromRecords`). */
+export const UNREADABLE_AGENTS_KEY = "agents.unreadable.v1";
+
+/*
+ * Frozen copies of core/agent-records.ts' projections as they were when the step below was written: a later change to
+ * core's never changes what it did (test/infra/agent-records-migration.test.ts pins that they agree today).
+ */
+const frozenAmount = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+const frozenText = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+type Entry = Record<string, unknown>;
+const frozenSideworker = (worker: Entry) => ({
+  state: worker.closing ? "closing" : worker.starting ? "starting" : "active", status: null,
+  cpus: frozenAmount(worker.cpus), memoryMiB: frozenAmount(worker.memoryMiB),
+  launch: worker.launch && typeof worker.launch === "object" ? JSON.stringify(worker.launch) : null,
+});
+const frozenScout = (run: Entry) => {
+  const status = typeof run.status === "string" ? run.status : "cancelled";
+  const definition = (run.definition && typeof run.definition === "object" ? run.definition : {}) as Entry;
+  const resources = (definition.resources && typeof definition.resources === "object" ? definition.resources : {}) as Entry;
+  const agent = frozenText(definition.agent), key = frozenText(definition.key);
+  const launch = agent !== undefined && key !== undefined
+    ? JSON.stringify(Object.fromEntries(Object.entries({ agent, key, model: frozenText(definition.model), reasoningEffort: frozenText(definition.reasoningEffort), mode: frozenText(definition.mode) }).filter(([, value]) => value !== undefined)))
+    : null;
+  return { state: run.cleanupPending ? "cleanup" : ["done", "failed", "cancelled"].includes(status) ? "ended" : "active", status, cpus: frozenAmount(resources.cpus), memoryMiB: frozenAmount(resources.memoryMiB), launch };
+};
+
+/**
+ * Core's step 1 (B15): the spawned agents' records move out of the key-value records into the table `agents`, in one
+ * transaction with the table made and core's version recorded (a crash leaves the database as it was; the next open
+ * runs it again). Each entry keeps its order and becomes one row, its data exactly as it was. Set aside, as it was,
+ * under `UNREADABLE_AGENTS_KEY` (reported at the start): an entry with no house or name (a scout run: id), and a second
+ * entry for a sideworker's house and name or a scout run's id (the first is moved). A key that is not a JSON list
+ * stops the step with its name only (never its value): the database is not opened, as the services' own read would
+ * have stopped the start before.
+ */
+function agentsFromRecords(db: StepDatabase): undefined {
+  db.run(`CREATE TABLE agents (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL UNIQUE,
+    house TEXT NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('sideworker', 'scout')),
+    parent TEXT,
+    incarnation TEXT,
+    parent_incarnation TEXT,
+    created INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('starting', 'active', 'closing', 'cleanup', 'ended')),
+    status TEXT,
+    cpus INTEGER NOT NULL,
+    memory_mib INTEGER NOT NULL,
+    launch TEXT,
+    data TEXT NOT NULL
+  )`);
+  db.run("CREATE INDEX agents_by_name ON agents (house, name)");
+  const read = (key: string): unknown[] => {
+    const raw = db.query<{ value: string }>("SELECT value FROM state WHERE key = ?").get(key)?.value;
+    if (raw === undefined) return [];
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { parsed = undefined; }
+    if (!Array.isArray(parsed)) throw new Error(`the records under ${key} are not a list Household can read; fix or remove them, or restore a backup`);
+    return parsed;
+  };
+  const unreadable: { key: string; why: string; entry: unknown }[] = [];
+  const insert = db.prepare("INSERT INTO agents (agent_id, house, name, role, parent, incarnation, parent_incarnation, created, state, status, cpus, memory_mib, launch, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  // A sideworker's own id, made here as the services make one (`agt-` and 24 hex digits; the history imports nothing).
+  const sideworker = db.prepare("INSERT INTO agents (agent_id, house, name, role, parent, incarnation, parent_incarnation, created, state, status, cpus, memory_mib, launch, data) VALUES ('agt-' || lower(hex(randomblob(12))), ?, ?, 'sideworker', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  // A live sideworker incarnation under the name: never a bot's, never a retired or dormant one.
+  const incarnation = db.prepare<{ id: string; parent: string | null }>("SELECT id, parent FROM incarnations WHERE house = ? AND name = ? AND role = 'sideworker' AND retired IS NULL AND dormant = 0");
+  const own = (entry: unknown): entry is Entry => !!entry && typeof entry === "object" && !Array.isArray(entry);
+  const seen = new Set<string>();
+  for (const entry of read(LEGACY_AGENT_KEYS.sideworkers)) {
+    if (!own(entry) || typeof entry.house !== "string" || typeof entry.name !== "string") { unreadable.push({ key: LEGACY_AGENT_KEYS.sideworkers, why: "no workspace or name", entry }); continue; }
+    const at = JSON.stringify([entry.house, entry.name]);
+    if (seen.has(at)) { unreadable.push({ key: LEGACY_AGENT_KEYS.sideworkers, why: "a second record for its name", entry }); continue; }
+    seen.add(at);
+    const live = incarnation.get(entry.house, entry.name);
+    const envelope = frozenSideworker(entry);
+    sideworker.run(entry.house, entry.name, frozenText(entry.parent) ?? null, live?.id ?? null, live?.parent ?? null,
+      frozenAmount(entry.createdAt), envelope.state, envelope.status, envelope.cpus, envelope.memoryMiB, envelope.launch, JSON.stringify(entry));
+  }
+  const ids = new Set<string>();
+  for (const entry of read(LEGACY_AGENT_KEYS.scouts)) {
+    if (!own(entry) || typeof entry.house !== "string" || typeof entry.id !== "string") { unreadable.push({ key: LEGACY_AGENT_KEYS.scouts, why: "no workspace or id", entry }); continue; }
+    if (ids.has(entry.id)) { unreadable.push({ key: LEGACY_AGENT_KEYS.scouts, why: "a second record for its id", entry }); continue; }
+    ids.add(entry.id);
+    const envelope = frozenScout(entry);
+    insert.run(entry.id, entry.house, entry.id, "scout", frozenText(entry.parent) ?? null, null, frozenText(entry.parentIncarnation) ?? null,
+      frozenAmount(entry.createdAt), envelope.state, envelope.status, envelope.cpus, envelope.memoryMiB, envelope.launch, JSON.stringify(entry));
+  }
+  if (unreadable.length) {
+    const before = db.query<{ value: string }>("SELECT value FROM state WHERE key = ?").get(UNREADABLE_AGENTS_KEY)?.value;
+    let kept: unknown;
+    try { kept = before === undefined ? [] : JSON.parse(before); } catch { kept = []; }
+    db.run("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [UNREADABLE_AGENTS_KEY, JSON.stringify([...(Array.isArray(kept) ? kept : []), ...unreadable])]);
+  }
+  db.run("DELETE FROM state WHERE key IN (?, ?)", [LEGACY_AGENT_KEYS.sideworkers, LEGACY_AGENT_KEYS.scouts]);
+  return undefined;
+}
+
 /** Household's own schema changes after the frozen history, in order (owner `core`). Append only. */
-export const CORE_MIGRATIONS: readonly OwnerMigration[] = [];
+export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords];
 
 /** Household's own owner: required (no database opens without it). */
 export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migrations: CORE_MIGRATIONS, required: true });

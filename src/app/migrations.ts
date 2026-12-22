@@ -15,7 +15,7 @@ import type { Paths } from "../infra/paths";
 import type { InboxRenaming, KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import { roleOf } from "../core/agent-profile";
-import { SIDEWORKER_STATE_KEY } from "./sideworkers";
+import type { AgentRecordStore } from "../infra/agent-record-store";
 import { SCHEMA_VERSION } from "../infra/sqlite-store";
 import { coreMigrations } from "../infra/sqlite-schema";
 import { HouseholdError } from "../core/errors";
@@ -40,7 +40,7 @@ import { VERSION } from "./version";
  */
 
 export interface StateContext {
-  records: KeyValueStore & KeyListing & InboxRenaming & { readonly incarnations: IncarnationStore };
+  records: KeyValueStore & KeyListing & InboxRenaming & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore };
   /** For a step that reads the config or changes it with the database (`upgradeInboxes`). */
   config: Pick<ConfigStore, "document" | "renameInbox" | "load">;
   /** This install's own key (`infra/secrets.ts` `installKey`): for what a step notes of a URL, never the URL itself. */
@@ -69,19 +69,27 @@ export const STATE_MIGRATIONS: readonly StateMigration[] = [
 
 /**
  * Incarnations (D-37) for what was there before they were kept, once: a bot of the config its live incarnation; a
- * running sideworker its own, bound to its bot's. Each one's chat history is all of it (it is the same agent). No home is claimed here: whose each one is comes from the
- * conservative rule (D-38, `ownLegacyHomes`), run at each start after a fresh VM inventory. Safe to run again.
+ * running sideworker its own, bound to its bot's, recorded with its record (`AgentRecordStore.identify`: where none
+ * is yet). Each one's chat history is all of it (it is the same agent). No home is claimed here: whose each one is comes from the
+ * conservative rule (D-38, `ownLegacyHomes`), run at each start after a fresh VM inventory. Safe to run again. The
+ * sideworkers are read from the agents' records: the database's own migration (core's first step) moved them there
+ * before this runs, whatever version the database is from.
  */
 export async function backfillIncarnations({ records, config }: StateContext): Promise<void> {
   const household = await config.load();
   const store = records.incarnations;
-  const workers = JSON.parse(records.get(SIDEWORKER_STATE_KEY) ?? "[]") as { house: string; name: string; parent: string }[];
+  const workers = records.agentRecords.list("sideworker");
   const running = (house: string, name: string) => workers.some((worker) => worker.house === house && worker.name === name);
   for (const house of household.houses) for (const pet of house.pets) {
     if (roleOf(pet) !== "bot" || running(house.name, pet.name)) continue;
     store.ensure(house.name, pet.name, "bot", undefined, "all");
   }
-  for (const worker of workers) store.ensure(worker.house, worker.name, "sideworker", store.current(worker.house, worker.parent)?.id, "all");
+  for (const worker of workers) {
+    const parent = worker.parent === undefined ? undefined : store.current(worker.house, worker.parent)?.id;
+    store.ensure(worker.house, worker.name, "sideworker", parent, "all");
+    const own = store.current(worker.house, worker.name);
+    if (own?.role === "sideworker") records.agentRecords.identify(worker.agentId, { incarnation: own.id, ...(own.parent ? { parentIncarnation: own.parent } : {}) });
+  }
   // The deletions recorded before incarnations keep B5's meaning (`DeletionIntent.legacy`): none is bound to anyone.
   // Records that cannot be read are left as they are (nothing is deleted for them anyway).
   const raw = records.get(DELETIONS_KEY);

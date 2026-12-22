@@ -14,6 +14,8 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
 import { HouseholdError } from "../../src/core/errors";
+import { setWorkers } from "../agent-records-helpers";
+import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
 
 function household() {
   const dir = tempDir();
@@ -96,7 +98,7 @@ test("a first start is no news: a config written without a version and a new dat
   const old = household();
   writeFileSync(old.configFile, OLD);
   const kept = new SqliteStore(old.database);
-  kept.set("sideworkers.v1", "[]");
+  kept.set("sideworkers.v1.used-names", "[]");
   const said: string[] = [];
   await migrateHousehold({ config: new ConfigStore(old.configFile, knownChannelKinds()), records: kept, key: KEY, log: (text) => said.push(text) });
   expect(said).toContain("migration 1 (config): a workspace's default scout becomes the General scout");
@@ -152,11 +154,11 @@ test("a database from a newer Household (its schema, or Household's own data) is
     expect((error as Error).message).toBe(`this database (${paths.database}) is from a newer Household (schema ${SCHEMA_VERSION + 1}); update Household`);
   }
   newer(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-  newer("UPDATE owner_versions SET version = 1 WHERE owner = 'core'");
+  newer(`UPDATE owner_versions SET version = ${CORE_MIGRATIONS.length + 1} WHERE owner = 'core'`);
   for (const run of [() => inspectMigrations(paths, tempDir()), () => backUpBeforeMigrating(paths)]) {
     const error = refusal(run);
     expect(error).toBeInstanceOf(HouseholdError);
-    expect((error as Error).message).toBe(`this database (${paths.database}) is from a newer Household (Household's own data at version 1); update Household`);
+    expect((error as Error).message).toBe(`this database (${paths.database}) is from a newer Household (Household's own data at version ${CORE_MIGRATIONS.length + 1}); update Household`);
   }
   expect(refusal(() => new SqliteStore(paths.database))).toBeInstanceOf(HouseholdError);
 });
@@ -715,7 +717,7 @@ test("incarnations are backfilled once: each bot and running sideworker its own 
   const store = new SqliteStore(":memory:");
   try {
     // As Sideworkers keeps them: one running (sw-one), two closed (sw-old; desk, whose name is a bot of the config now).
-    store.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent/work", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
+    setWorkers(store.agentRecords, [{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent/work", createdAt: 1, cpus: 1, memoryMiB: 512 }]);
     store.set("sideworkers.v1.used-names", JSON.stringify(["work/sw-one", "work/sw-old", "work/desk"]));
     store.set("sideworkers.v1.used-by", JSON.stringify({ "work/sw-one": "sibling", "work/sw-old": "sibling", "work/desk": "sibling" }));
     // Chat history from before: every backfilled incarnation's is its own (no cut).
@@ -728,6 +730,9 @@ test("incarnations are backfilled once: each bot and running sideworker its own 
     expect([incarnations.owner("work", "sibling"), incarnations.owner("work", "desk"), incarnations.owner("work", "sw-one"), incarnations.owner("work", "sw-old")]).toEqual([undefined, undefined, undefined, undefined]);
     expect(incarnations.children(sibling.id).map(({ name }) => name)).toEqual(["sw-one"]);
     expect([sibling, desk, worker].map(({ historyFloor }) => historyFloor)).toEqual([0, 0, 0]);
+    // Its record says whose it is now (its own id never changes).
+    const [record] = store.agentRecords.list("sideworker");
+    expect([record!.incarnation, record!.parentIncarnation, record!.agentId]).toEqual([worker.id, sibling.id, expect.stringMatching(/^agt-/)]);
     // Once: recorded as run, and the same again changes nothing.
     expect(await migrateHousehold({ config, records: store, key: KEY, migrations: MIGRATIONS.filter((each) => each.id === 13) })).toEqual([]);
     await backfillIncarnations({ records: store, config, key: KEY });
