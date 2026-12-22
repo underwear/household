@@ -9,11 +9,14 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { whatsappOperation } from "../../src/infra/whatsapp/operations";
 import { HouseholdError } from "../../src/core/errors";
 import type { House } from "../../src/core/household";
+import { Revocations, type CallerGate } from "../../src/app/revocations";
 
 const caller = { house: "home", pet: "alice" };
 const ME = { jid: "34600111222@s.whatsapp.net", phone: "34600111222", name: "Igor" };
 interface Fake { options: WhatsAppClientOptions; sent: { chat: string; text?: string; file?: string; emoji?: string; quoted?: string; sender?: string }[]; ended: boolean; loggedOut: boolean; codes: string[] }
-function setup(approval?: ConnectorWriteApproval) {
+function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
+  /** Run as a number is looked up with WhatsApp (a test's moment between that and the send). */
+  const hooks: { resolving?: () => void } = {};
   const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, { name: "worker", sideworker: { parent: "alice", cwd: "/" } }, { name: "scout", scout: {} as any }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
   const store = new SqliteStore(":memory:");
   const writes = new ConnectorWrites(store, approval);
@@ -27,7 +30,7 @@ function setup(approval?: ConnectorWriteApproval) {
       sendText: async (chat, text, quoted) => { fake.sent.push({ chat, text, ...(quoted ? { quoted: quoted.id } : {}) }); return { id: `sent-${fake.sent.length}` }; },
       sendFile: async (chat, file) => { fake.sent.push({ chat, file: `${file.name}:${file.mimetype}` }); return { id: "file-1" }; },
       react: async (chat, target, emoji) => { fake.sent.push({ chat, emoji, quoted: target.id, ...(target.sender ? { sender: target.sender } : {}) }); },
-      resolve: async phone => phone.startsWith("0") ? undefined : `${phone}@s.whatsapp.net`,
+      resolve: async phone => { hooks.resolving?.(); return phone.startsWith("0") ? undefined : `${phone}@s.whatsapp.net`; },
       download: async () => new Uint8Array([1, 2, 3]),
       logout: async () => { fake.loggedOut = true; },
       end: () => { fake.ended = true; },
@@ -36,7 +39,7 @@ function setup(approval?: ConnectorWriteApproval) {
   const files = { read: async () => new Uint8Array([9]), save: async (_c: unknown, name: string, bytes: Uint8Array) => { saved.push({ name, bytes }); return `inbox/${name}`; } };
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
-  const service = new WhatsAppConnectors(store, store.whatsapp, files, writes, factory, undefined, undefined, (c) => lives.get(c.pet));
+  const service = new WhatsAppConnectors(store, store.whatsapp, files, writes, factory, undefined, undefined, (c) => lives.get(c.pet), gate);
   service.setHouses([house, { ...house, name: "other" }]);
   /** Pairs a phone: the pairing's client shows a QR, then the phone approves it. */
   const connect = async (input: Record<string, unknown> = {}, me = ME) => {
@@ -49,7 +52,7 @@ function setup(approval?: ConnectorWriteApproval) {
     if (result.status !== "connected") throw new Error(`not connected: ${JSON.stringify(result)}`);
     return { id: result.connection, client };
   };
-  return { lives, store, service, writes, clients, saved, house, connect };
+  return { lives, store, service, writes, clients, saved, house, connect, hooks };
 }
 
 test("the WhatsApp Web version is WhatsApp's current one: kept six hours, asked again after a refusal, Baileys' own when it cannot be asked", async () => {
@@ -507,4 +510,19 @@ test("an unknown operation or wrong parameters are refusals the bot reads (House
   expect(() => whatsappOperation("chats.delete", {})).toThrow(new HouseholdError("Unknown WhatsApp operation; call household_connectors_whatsapp_operations"));
   expect(() => whatsappOperation("chats.list", { limit: 1000 })).toThrow(HouseholdError);
   expect(() => whatsappOperation("chats.list", { limit: 1000 })).toThrow("Invalid parameters: limit:");
+});
+
+test("a send whose bot loses its access while its recipient is looked up sends nothing, even once the bot is admitted again", async () => {
+  const revocations = new Revocations();
+  const s = setup(undefined, revocations);
+  const { id, client } = await s.connect();
+  s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "auto" });
+  // As the agent API takes the call: its signal fenced by the bot's admission then.
+  s.hooks.resolving = () => { revocations.revoke([caller]); revocations.lift([caller]); };
+  await expect(s.service.request(caller, id, "messages.send", { to: "+34600111222", text: "hi" }, revocations.fence(caller))).rejects.toThrow();
+  expect(client.sent).toEqual([]);
+  // Admitted again, a new call sends.
+  s.hooks.resolving = undefined;
+  await s.service.request(caller, id, "messages.send", { to: "+34600111222", text: "hi" }, revocations.fence(caller));
+  expect(client.sent).toEqual([{ chat: "34600111222@s.whatsapp.net", text: "hi" }]);
 });

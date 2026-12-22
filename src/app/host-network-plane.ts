@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { Server, Socket } from "node:net";
 import { join } from "node:path";
-import { openUntil, type Identify, type PetIdentity, type PetTokenIdentity } from "../core/egress";
+import { openUntil, type Identify, type PetIdentity, type PetTokenIdentity, type TokenHolder } from "../core/egress";
 import type { Endpoint, Reach } from "../core/network-policy";
 import { ensureCertificates } from "../infra/certificates";
 import { startInterceptor, type Interceptor, type InterceptorOptions } from "../infra/mitm-server";
@@ -12,7 +12,7 @@ import { ownAddresses, type Resolve } from "../infra/public-resolve";
 import { startRelay } from "../infra/relay-server";
 import { pruneSecrets, writeSecrets } from "../infra/secrets";
 import { AGENT_API_SECRET, petCredentials } from "./gateway";
-import type { CallerGate } from "./revocations";
+import type { Admission, CallerGate } from "./revocations";
 import type { AgentApiAccess, PetKeys, SubjectSpec } from "./gateway";
 
 export interface HostNetworkPlaneOptions {
@@ -81,6 +81,9 @@ export class HostNetworkPlane {
 
   constructor(private readonly options: HostNetworkPlaneOptions) {}
 
+  /** The revocations it checks (`HostNetworkPlaneOptions.gate`): the daemon checks it is the one it revokes in. */
+  get gate(): CallerGate | undefined { return this.options.gate; }
+
   get proxyPort(): number {
     const address = this.proxy?.address();
     if (!address || typeof address === "string") throw new Error("the host proxy is not listening");
@@ -109,10 +112,19 @@ export class HostNetworkPlane {
     this.meter = meter;
     await ensureCertificates(this.options.tlsDir, []);
     const plane = this;
-    // A token the policy still lists, of an agent revoked meanwhile, identifies nobody.
+    // A token the policy still lists, of an agent revoked meanwhile, identifies nobody. One identified is admitted as it
+    // is now (`gate`): what it then does (a tunnel registered after DNS, a relay call forwarded after its body) goes on
+    // only while that admission holds.
+    const admissions = new WeakMap<object, Admission>();
     const identify: Identify = (caller) => {
       const pet = identifyPet(this.snapshot.policy, caller);
-      return pet && this.options.gate?.revoked(pet) ? undefined : pet;
+      if (!pet || this.options.gate?.revoked(pet)) return undefined;
+      if (this.options.gate) admissions.set(pet, this.options.gate.admit(pet));
+      return pet;
+    };
+    const stillAdmitted = (pet: object) => {
+      const admission = admissions.get(pet);
+      return !this.options.gate || (admission !== undefined && this.options.gate.admitted(admission));
     };
     try {
       this.proxy = await startProxy({
@@ -121,8 +133,10 @@ export class HostNetworkPlane {
         rules: () => this.snapshot.policy.rules,
         identify,
         identified: (socket, pet, target, opened) => {
-          if (this.options.gate?.revoked(pet)) return void socket.destroy();
-          const hash = this.snapshot.policy.tokens?.find((entry) => entry.house === pet.house && entry.pet === pet.pet)?.sha256;
+          if (!stillAdmitted(pet)) return void socket.destroy();
+          // The token it authenticated with, as it was then: still published for it, never a newer one of its name.
+          const authenticated = (pet as Partial<TokenHolder>).generation;
+          const hash = this.snapshot.policy.tokens?.find((entry) => entry.house === pet.house && entry.pet === pet.pet && entry.sha256 === authenticated)?.sha256;
           if (!hash) return void socket.destroy();
           const tunnel: Tunnel = { hash, pet, target, opened };
           this.capabilities.set(socket, tunnel);
@@ -145,6 +159,7 @@ export class HostNetworkPlane {
         port: this.options.relayPort,
         policy: () => this.snapshot.policy,
         identify,
+        fence: (pet) => admissions.get(pet)?.signal,
         secret: () => this.readSecret(AGENT_API_SECRET),
         bodyDeadlineMs: this.options.bodyDeadlineMs,
         maxOpenPerPet: this.options.maxOpenPerPet,

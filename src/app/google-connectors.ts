@@ -286,7 +286,12 @@ export class GoogleConnectors {
         const access = await this.access(this.allowed(caller, id, spec.service, write));
         this.allowed(caller, id, spec.service, write);
         controller.signal.throwIfAborted(); signal?.throwIfAborted();
-        const call: Call = (target, request = {}, timeoutMs = 30_000) => this.fetcher(target, { ...request, headers: { ...request.headers as Record<string, string>, authorization: `Bearer ${access}` }, redirect: "error", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]) });
+        // Every provider request is checked first, synchronously: one whose bot lost its access since its admission
+        // (its fenced signal), or whose connection changed, sends nothing; an upload's bytes included.
+        const call: Call = (target, request = {}, timeoutMs = 30_000) => {
+          controller.signal.throwIfAborted(); signal?.throwIfAborted();
+          return this.fetcher(target, { ...request, headers: { ...request.headers as Record<string, string>, authorization: `Bearer ${access}` }, redirect: "error", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]) });
+        };
         let data: any, download: Awaited<ReturnType<GoogleConnectors["download"]>> | undefined;
         if (spec.file === "upload") data = await this.upload(call, url, String(init.body), file!);
         else if (spec.file === "download") download = await this.download(call, url, review as { id: string; exportMimeType?: keyof typeof DRIVE_EXPORTS });

@@ -13,6 +13,7 @@ import { callControl } from "../../src/infra/control-socket";
 import { waitFor } from "../helpers";
 import { petPlaceKey } from "../../src/core/channels";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { Revocations } from "../../src/app/revocations";
 
 /**
  * What `tools/list` answers each kind of caller of the fixture's daemon (all features on, crons, memory, inboxes,
@@ -162,6 +163,22 @@ test("the profile is asked first: a tool's own condition is never asked for a ca
   expect([...new Set(asked)].sort()).toEqual(["sibling cron_list", "sibling memory_get", "sw-one memory_get"]);
 });
 
+test("every tool call's work is fenced by its bot's admission as the call is taken: a revocation stops it, a recovery never revives it", async () => {
+  const revocations = new Revocations();
+  const directory = agentDirectory([{ house: "work", pet: "sibling" }], [], [{ house: "work", pet: "sibling", placement: "bot", sha256: "digest-sibling" }]);
+  let seen: AbortSignal | undefined;
+  const { promise: never } = Promise.withResolvers<void>();
+  const waits = { name: "memory_get", description: "waits", inputSchema: { type: "object" as const, properties: {}, additionalProperties: false }, call: async (_caller: PetIdentity, _args: unknown, signal?: AbortSignal) => { seen = signal; await never; return ""; } };
+  const routes = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) },
+    (caller) => (revocations.revoked(caller) ? undefined : directory.profileOfCaller(caller)), undefined, undefined, undefined, undefined, [waits], undefined, undefined, undefined, (caller, signal) => revocations.fence(caller, signal));
+  void routes({ house: "work", pet: "sibling", placement: "bot", generation: "digest-sibling" } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_get", arguments: {} } }) })).catch(() => {});
+  await waitFor(() => seen !== undefined);
+  expect(seen!.aborted).toBe(false);
+  revocations.revoke([{ house: "work", pet: "sibling" }]);
+  revocations.lift([{ house: "work", pet: "sibling" }]);
+  expect(seen!.aborted).toBe(true);
+});
+
 /** What the relay answers a VM's token: its HTTP status, and the tool names when it lets the request through. */
 async function relayList(f: HouseholdFixture, token: string) {
   const response = await fetch(`${f.gateway.relayUrl}/mcp`, { method: "POST", headers: { "x-household-token": token, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
@@ -303,10 +320,9 @@ test("a request the relay accepted under a token revoked before it is dispatched
     const fresh = f.tokens.tokenFor(botIdentity);
     expect(fresh).not.toBe(old);
     expect(f.gateway.policy.tokens.find((entry) => entry.pet === FIXTURE.bot)?.placement).toBe("bot");
-    // The request accepted under the old token is dispatched now: nothing.
+    // The request accepted under the old token is not dispatched at all: its admission ended with the bot's removal.
     rest.resolve();
-    const answer = (await (await pending).json()) as { result: { tools: Tools } };
-    expect(answer.result.tools).toEqual([]);
+    expect((await pending).status).toBe(502);
     // The new token is the bot's.
     expect((await relayList(f, fresh)).tools).toContain("cron_list");
   } finally {
