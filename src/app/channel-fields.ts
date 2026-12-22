@@ -1,10 +1,12 @@
 import { httpTokenCheck } from "../channel-adapters/http";
 import { checkSlackTokens, resolveSlackDm, slackTokenCheck, slackAppTokenCheck, SlackWebApi } from "../channel-adapters/slack";
 import { checkBotToken, checkGroup, getMe, telegramBotToken, watchChats, watchSetup } from "../channel-adapters/telegram";
-import { channelName, type ChannelConfig, type ChannelKinds, type FieldCheck, type WatchChats } from "../core/channels";
+import { channelName, issueField, type ChannelConfig, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import type { House, Household } from "../core/household";
 import type { FoundGroup, WatchBot } from "../core/onboarding";
+import { fieldIssueMessage, type ConfigIssue } from "../core/workspace-problems";
+import { ConfigInvalid } from "../infra/config-schema";
 import type { AlsoChannel } from "../infra/config-store";
 import { channelBotKey, inboxBotKey, knownChannelKinds } from "./kinds";
 
@@ -155,6 +157,24 @@ export async function checkFields(
     }
   }
   return { own, also };
+}
+
+/**
+ * What the config refuses of the fields a form gave a channel of workspace `house` (a `ConfigInvalid` of its kind's
+ * schema, every issue at one of its channels), as the form's own words: each field by its label (`spec`'s), and what is
+ * wrong with it, never its value. Anything else is left as it is (the error given back).
+ */
+export function fieldRefusal(spec: Pick<ChannelKindSpec, "chat" | "fields"> | undefined, house: string, error: unknown): unknown {
+  const ofChannel = ({ path }: ConfigIssue) => path.length >= 4 && path[0] === "houses" && path[1] === house && path[2] === "channels" && typeof path[3] === "number";
+  if (!(error instanceof ConfigInvalid) || error.list.length === 0 || !error.list.every(ofChannel)) return error;
+  const said = error.list.map((issue) => {
+    const key = issueField(issue);
+    const message = fieldIssueMessage(issue);
+    if (key === undefined) return `The channel has ${message}: remove it in household.yaml`;
+    const label = key === spec?.chat.key ? spec.chat.label : spec?.fields.find((field) => field.key === key)?.label ?? key;
+    return message === "required" ? `${label} is required` : `${label}: ${message}`;
+  });
+  return new HouseholdError([...new Set(said)].join("\n"));
 }
 
 /** How the channel's fields that have a check are shown (its bot's @username), by key, from memory; null for a value that is not such. */

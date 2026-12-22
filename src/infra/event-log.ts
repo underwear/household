@@ -4,7 +4,7 @@ import { RotatingLog, type Rotation } from "./log-files";
 import type { ProxyLogEntry } from "./proxy-server";
 
 export type HouseholdEvent =
-  | { ts: string; type: "daemon"; level: "info" | "error"; message: string }
+  | { ts: string; type: "daemon"; level: "info" | "warn" | "error"; message: string }
   | ({ type: "proxy" } & ProxyLogEntry)
   | { ts: string; type: "agent"; house: string; pet: string; event: AgentEvent };
 
@@ -30,6 +30,11 @@ export class EventLog {
 
   info(message: string): void {
     this.append({ ts: new Date().toISOString(), type: "daemon", level: "info", message });
+  }
+
+  /** Something kept or ignored the owner may want to look at, which stops nothing (a config section this build doesn't use). */
+  warn(message: string): void {
+    this.append({ ts: new Date().toISOString(), type: "daemon", level: "warn", message });
   }
 
   error(message: string): void {
@@ -63,7 +68,7 @@ export function formatEvent(event: HouseholdEvent): string {
 }
 
 function describe(event: HouseholdEvent): string {
-  if (event.type === "daemon") return `${event.level === "error" ? "ERROR " : ""}${event.message}`;
+  if (event.type === "daemon") return `${event.level === "error" ? "ERROR " : event.level === "warn" ? "WARN  " : ""}${event.message}`;
   if (event.type === "agent") return `BOT   ${event.house}/${event.pet} ${describeAgent(event.event)}`;
   const who = event.subject ? describeSubject(event.subject) : "unknown";
   const why = event.reason ? ` (${event.reason})` : "";

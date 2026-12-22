@@ -236,10 +236,18 @@ export interface ChannelConfig {
    * its history), and closed. `kind`: its kind is none this build knows (its messenger removed, a config from a newer
    * Household): a warning, its workspace runs. `fields`: its kind refuses its own fields (`ChannelKindSpec.schema`):
    * what pauses its workspace (`workspaceProblems`). Its `chat` and `token` are then only what the file holds there, as
-   * text (empty when it holds none), and none of its other fields is read.
+   * text (empty when it holds none), and none of its other fields is read. `readable`, of one whose kind refuses some
+   * fields: those it took that are no secret (its chat among them), as text, by key: what a form may show to fix the
+   * rest; absent when there are none.
    */
-  unavailable?: { cause: "kind" } | { cause: "fields"; issues: ConfigIssue[] };
+  unavailable?: { cause: "kind" } | { cause: "fields"; issues: ConfigIssue[]; readable?: Record<string, string> };
 }
+
+/**
+ * The field of a channel's own an issue of its kind's is about (`chat`, `port`; at `path[4]` of a channel's issue: the
+ * config's `houses.<name>.channels[i]`); undefined for one about the channel as a whole (a field its kind doesn't have).
+ */
+export const issueField = (issue: ConfigIssue): string | undefined => (typeof issue.path[4] === "string" ? issue.path[4] : undefined);
 
 /**
  * A channel's kind as it may be shown (a warning, a log line, the admin): as the config writes it when that is a plain

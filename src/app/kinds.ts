@@ -152,16 +152,21 @@ export const workspaceOwnerProblems = (platforms: Platforms, house: House): stri
 /**
  * What of the config this build keeps as written and does not use, one line each: an owner on a platform it does not
  * have (it makes nobody an owner), a key of a provider no harness of it takes (no bot runs on it: its bots are
- * unavailable, needing a key), a feature it does not have (ignored). None of it pauses anything. Each is named by its
+ * unavailable, needing a key), a feature it does not have (ignored), plugins sections (Household-wide and a
+ * workspace's: reserved for plugins, read by nothing here). None of it pauses anything. Each is named by its
  * place or its own name, never by what the file holds there, unless that is a plain name (`shownName`).
  */
-export function configWarnings(platforms: Platforms, agents: Agents, household: Pick<Household, "houses" | "keys">): string[] {
+export function configWarnings(platforms: Platforms, agents: Agents, household: Pick<Household, "houses" | "keys" | "pluginSections">): string[] {
   const taken = new Set([...agents.values()].flatMap((agent) => agent.providers));
+  // Each of its plugins sections by its name when that is a plain name; Household reads nothing in them.
+  const plugins = (sections: string[] | undefined) => (sections?.length ? [`plugins sections kept as written, Household reads nothing in them: ${sections.map((name) => shownName(name, "section")).join(", ")}`] : []);
   return [
+    ...plugins(household.pluginSections).map((line) => `Household-wide ${line}`),
     ...household.keys.filter((key) => !taken.has(key.provider)).map((key) => `key ${key.name}: no harness of this Household takes its provider '${shownName(key.provider, "provider")}' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it`),
     ...household.houses.flatMap((house) => [
       ...house.people.owners.flatMap((owner, index) => platforms.has(owner.platform) ? [] : [`workspace ${house.name}: owner ${index + 1} is on a platform this Household doesn't have, '${shownName(owner.platform, "platform")}' (one removed, or the config is from a newer Household): it is kept as written, and makes nobody an owner`]),
       ...unknownFeatures(house).map((feature) => `workspace ${house.name}: feature '${shownName(feature, "feature")}' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored`),
+      ...plugins(house.pluginSections).map((line) => `workspace ${house.name}: ${line}`),
     ]),
   ];
 }

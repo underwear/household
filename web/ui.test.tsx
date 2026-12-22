@@ -723,6 +723,42 @@ test("a channel of a kind this Household doesn't have: listed as the config has 
   expect(switches[1]).not.toContain("disabled");
 });
 
+test("a channel whose settings its kind refuses (B11's fixtures): its row says they need fixing and why, no value; Edit opens with what can be shown, the refused field empty with its issue beside it", async () => {
+  const { http, httpEndpoint } = await import("../src/channel-adapters/http");
+  const { slackPrivate } = await import("../src/channel-adapters/slack");
+  const { SlackSetup } = await import("./components/slack-setup");
+  const refusedKinds = [telegramPrivate, httpEndpoint, slackPrivate];
+  const withHttp = [...platforms, { platform: http.platform, label: http.label, icon: http.icon, ownerId: http.ownerId }];
+  const on = { ...work, features: { scouts: false, preview: false, sideworkers: true, inboxes: false, httpChannels: true } };
+  // As GET gives it: what the kind took that is no secret; the refused port empty; nothing of the token.
+  const endpoint = { id: "0.cccccccccccccccc", kind: "http-endpoint", platform: "http", label: "HTTP endpoint", name: "HomePod", ownName: "HomePod", note: null, fields: { token: "", port: "", bindAddress: "127.0.0.1", authHeader: "", waitSeconds: "", replyText: "ok" }, secrets: {}, shown: {}, chat: "hp", pets: ["sibling"], default: null, forwardGeneral: false,
+    problem: "its settings are not ones its kind takes (port: a port is 1 to 65535; a field its kind doesn't have); its workspace is paused until they are fixed", unavailable: "fields" as const,
+    issues: [{ field: "port", message: "a port is 1 to 65535" }, { field: null, message: "a field its kind doesn't have" }] };
+  const page = renderToStaticMarkup(<ChannelsPage house={{ ...on, channels: [endpoint] }} ask={() => {}} save={async () => {}} kinds={refusedKinds} platforms={withHttp} />);
+  const row = page.split('class="list-row').slice(1).find((each) => each.includes("HomePod"))!;
+  expect(row).toContain('<span class="id ellipsis">Settings need fixing</span>');
+  expect(row).toContain("port: a port is 1 to 65535");
+  expect(row).not.toContain("undefined");
+  expect(row).not.toContain("POST http");
+  expect(row).toContain(">Edit<");
+  const edit = renderToStaticMarkup(<ChannelDialog house={on} kinds={refusedKinds} channel={endpoint} onClose={() => {}} save={async () => {}} />);
+  expect(edit).toMatch(/>Port<\/label><input[^>]*value=""[^>]*\/><p[^>]*class="error">A port is 1 to 65535\.<\/p>/);
+  expect(edit).toMatch(/>Listen on<\/label><input[^>]*value="127\.0\.0\.1"/);
+  expect(edit).toMatch(/>Reply text<\/label><input[^>]*value="ok"/);
+  expect(edit).toMatch(/>Path<\/label><input[^>]*readOnly=""[^>]*value="hp"/);
+  expect(edit).toContain("This channel has a field its kind doesn&#x27;t have: remove it in household.yaml.");
+  // A Telegram DM whose chat its kind refuses: the chat names the channel, so the edit says it can't change it.
+  const dm = { ...work.channels[0]!, id: "1.dddddddddddddddd", fields: { token: "" }, secrets: {}, shown: {}, chat: "", unavailable: "fields" as const, issues: [{ field: "chat", message: "must be a Telegram chat id (a private chat's: your user id, digits)" }] };
+  const dmEdit = renderToStaticMarkup(<ChannelDialog house={work} kinds={refusedKinds} channel={dm} onClose={() => {}} save={async () => {}} />);
+  expect(dmEdit).toMatch(/>Chat id<\/label><input[^>]*readOnly=""[^>]*value=""[^>]*\/><p[^>]*class="error">Must be a Telegram chat id \(a private chat&#x27;s: your user id, digits\)\. It names the channel, so it can&#x27;t be changed here: remove the channel and add it again\.<\/p>/);
+  expect(dmEdit).toContain("Leave empty to keep the current one"); // its token is not what is wrong
+  // Slack's refused app token: said beside it, and not kept by leaving it empty.
+  const slackDm = { ...work.channels[0]!, id: "2.eeeeeeeeeeeeeeee", kind: "slack-private", platform: "slack", label: "Slack Bot DM", name: "Slack", ownName: "Slack", fields: { token: "", appToken: "" }, secrets: {}, shown: {}, chat: "TTEST:DONE", unavailable: "fields" as const, issues: [{ field: "appToken", message: "a Socket Mode app token is printable ASCII without spaces" }] };
+  const slackEdit = renderToStaticMarkup(<SlackSetup house={work} spec={slackPrivate} channel={slackDm} onClose={() => {}} back={() => {}} save={async () => {}} />);
+  expect(slackEdit).toMatch(/>Socket Mode app token<\/label><input[^>]*\/><p[^>]*class="error">A Socket Mode app token is printable ASCII without spaces\.<\/p>/);
+  expect(slackEdit.match(/Leave empty to keep the current one/g)).toHaveLength(1); // the bot token's only
+});
+
 test("Add bot: with every channel of the workspace one this Household can't use, it says none can be joined, never an empty list", () => {
   const unknown = { ...work.channels[0]!, id: "0.eeeeeeeeeeeeeeee", kind: "matrix-room", label: "matrix-room", name: "matrix-room", chat: "", fields: {}, secrets: {}, shown: {}, unavailable: "kind" as const };
   const html = renderToStaticMarkup(<BotDialog agents={agents} keys={keys} house={{ ...work, channels: [unknown] }} capacity={capacity} onClose={() => {}} save={async () => {}} />);

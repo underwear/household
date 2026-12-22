@@ -1682,6 +1682,48 @@ test("an HTTP endpoint is added only with its beta on; its caller is an owner wh
   expect(((await (await call("PATCH", "/api/houses/work/channels/homepod", { waitSeconds: "121" })).json()) as { error: string }).error).toContain("waiting is 0 to 120");
 });
 
+test("a channel whose settings its kind refuses (B11's fixtures) shows what is wrong by field and none of the values; an edit by its id that fixes them goes through, one that doesn't names the field in the form's words", async () => {
+  const PASTED = "sk-pasted-into-the-wrong-field-0123";
+  const config = CONFIG.replace("    pets:\n", "    features: {httpChannels: true}\n    pets:\n") +
+    `      - {kind: http-endpoint, name: HomePod, token: "a-token-of-twenty-chars", chat: hp, port: 99999, bindAddress: 127.0.0.1, replyText: ok, pets: [sibling]}\n` +
+    `      - {kind: telegram-dm, token: "${OTHER_BOT}", chat: -5, pets: [sibling]}\n` +
+    `      - {kind: slack-private, token: "${SLACK_BOT}", appToken: "${PASTED} x", chat: "TTEST:DONE", pets: []}\n` +
+    `      - {kind: telegram-group, token: "${PASTED} y", chat: -1001234567890, pets: []}\n`;
+  const { call, signIn, store, text } = setup(config);
+  await signIn();
+  const view = async () => ((await (await call("GET", "/api/houses/work")).json()) as HouseView).channels;
+  const [, endpoint, dm, slackDm, group] = await view();
+  // What the kind took and is no secret, for the form; the refused field empty, its issue by field; no value refused, no token.
+  expect(endpoint).toMatchObject({ unavailable: "fields", chat: "hp", fields: { token: "", port: "", bindAddress: "127.0.0.1", authHeader: "", waitSeconds: "", replyText: "ok" }, secrets: {}, shown: {}, issues: [{ field: "port", message: "a port is 1 to 65535" }] });
+  expect(dm).toMatchObject({ unavailable: "fields", chat: "", fields: { token: "" }, issues: [{ field: "chat", message: "must be a Telegram chat id (a private chat's: your user id, digits)" }] });
+  expect(slackDm).toMatchObject({ unavailable: "fields", chat: "TTEST:DONE", fields: { token: "", appToken: "" }, issues: [{ field: "appToken", message: "a Socket Mode app token is printable ASCII without spaces" }] });
+  expect(group).toMatchObject({ unavailable: "fields", chat: "-1001234567890", fields: { token: "" }, issues: [{ field: "token", message: "a bot token is printable ASCII without spaces" }] });
+  const said = JSON.stringify(await view());
+  for (const value of ["99999", "a-token-of-twenty-chars", OTHER_BOT, SLACK_BOT, PASTED, "-5"]) expect(said).not.toContain(value);
+  // The form as it opens: the refused field left empty, or given wrong, is named by its label; nothing is written.
+  const before = await text();
+  const form = { token: "", port: "", bindAddress: "127.0.0.1", authHeader: "", waitSeconds: "", replyText: "ok", name: "HomePod", note: null, pets: ["sibling"], default: null };
+  const patch = async (id: string, body: object) => { const answer = await call("PATCH", `/api/houses/work/channels/${encodeURIComponent(id)}`, body); return [answer.status, ((await answer.json()) as { error?: string }).error ?? null]; };
+  expect(await patch(endpoint!.id, form)).toEqual([400, "Port is required"]);
+  expect(await patch(endpoint!.id, { ...form, port: "8790", replyText: "", waitSeconds: "121" })).toEqual([400, "Reply text is required\nWait for the bot, seconds: waiting is 0 to 120"]);
+  expect(await text()).toBe(before);
+  // Fixed: written, its token kept; the channel reads.
+  expect(await patch(endpoint!.id, { ...form, port: "8790" })).toEqual([200, null]);
+  expect((await store.load()).houses[0]!.channels[1]).toMatchObject({ kind: "http-endpoint", chat: "hp", port: 8790, token: "a-token-of-twenty-chars", replyText: "ok" });
+  const fixed = (await view())[1]!;
+  expect(fixed.unavailable).toBeUndefined();
+  expect(fixed.issues).toBeUndefined();
+  // Slack's refused app token: given again, by its id as read now.
+  expect(await patch((await view())[3]!.id, { token: "", appToken: "xapp-short" })).toEqual([400, "Expected a Slack app-level token (xapp-…) with connections:write."]);
+  expect(await patch((await view())[3]!.id, { token: "", appToken: SLACK_APP })).toEqual([200, null]);
+  expect((await store.load()).houses[0]!.channels[3]).toMatchObject({ kind: "slack-private", token: SLACK_BOT, appToken: SLACK_APP });
+  // Telegram's refused token, likewise; its chat (refused in the DM) names the channel and is never changed by an edit.
+  expect(await patch((await view())[4]!.id, { token: OTHER_BOT })).toEqual([200, null]);
+  expect((await store.load()).houses[0]!.channels[4]).toMatchObject({ kind: "telegram-group", token: OTHER_BOT, chat: "-1001234567890" });
+  expect(await text()).not.toContain(PASTED);
+  expect((await view())[2]).toMatchObject({ unavailable: "fields", chat: "" });
+});
+
 test("an HTTP endpoint's owner is explicit and goes with it: asked for when it is added, never given unasked, removed with the endpoint", async () => {
   const { call, signIn, store } = setup();
   await signIn();

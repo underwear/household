@@ -47,6 +47,14 @@ export function placementLines(report: { unavailable?: PlacementProblem[]; onLas
 }
 
 /**
+ * What `house status` says of the channels Household cannot open as the config has them: each by its workspace and
+ * place, its kind (as a plain name only) and why; never a value of its settings.
+ */
+export function channelLines(report: { channelsUnavailable?: { house: string; channel: number; kind: string; reason: string }[] }): string[] {
+  return (report.channelsUnavailable ?? []).map(({ house, channel, kind, reason }) => `channel ${channel} of workspace ${house} (${kind}): not open: ${reason}`);
+}
+
+/**
  * What `house bot send` and `house scout send` say of a message handed over: queued behind what waits, or, its bot
  * unable to run now, kept until it can (no depth: the daemon does not count such a queue).
  */

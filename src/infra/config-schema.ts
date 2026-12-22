@@ -5,7 +5,7 @@ import { featureSwitchesSchema, previewSettingsSchema } from "../core/house-feat
 import { workspaceResourcesSchema, petCpuSchema, petMemorySchema } from "../core/resources";
 import { validTimezone } from "../core/timezone";
 import { z } from "zod";
-import { CHANNEL_KINDS, type ChannelConfig, type ChannelKinds } from "../core/channels";
+import { CHANNEL_KINDS, issueField, type ChannelConfig, type ChannelKinds } from "../core/channels";
 import { CREDENTIAL_MAX, credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { emojiOf } from "../core/emoji";
 import { environmentSetupProblem } from "../core/environment";
@@ -415,10 +415,26 @@ function readChannel(kinds: ChannelKinds, path: PropertyKey[], channel: { kind: 
   if (!spec) return { ...common, ...identity, unavailable: { cause: "kind" } };
   if (!spec.schema) return { ...common, ...identity, unavailable: { cause: "fields", issues: [unknownKindIssue(kinds, path)] } };
   const read = spec.schema.safeParse(own);
-  if (!read.success) return { ...common, ...identity, unavailable: { cause: "fields", issues: read.error.issues.map((issue) => ({ path: [...path, ...issue.path], message: issue.message })) } };
+  if (!read.success) {
+    // A field missing is said so, not as the schema's type words ("expected string, received undefined").
+    const issues = read.error.issues.map((issue) => ({ path: [...path, ...issue.path], message: issue.path.length === 1 && own[String(issue.path[0])] === undefined ? "required" : issue.message }));
+    // What it took of its fields, no secret among them, as the file has them: a form shows them while the rest is fixed.
+    const refused = new Set(issues.map(issueField));
+    const readable = Object.fromEntries([spec.chat, ...spec.fields].flatMap(({ key, secret }) => {
+      const value = own[key];
+      return secret || refused.has(key) || (typeof value !== "string" && typeof value !== "number") ? [] : [[key, String(value)]];
+    }));
+    return { ...common, ...identity, unavailable: { cause: "fields", issues, ...(Object.keys(readable).length ? { readable } : {}) } };
+  }
   // Its token and chat as its kind read them (trimmed, a chat id as text).
   return { ...read.data, ...common, token: asText(read.data.token), chat: asText(read.data.chat) };
 }
+
+/** The names of a `plugins` map's sections, when it has any: nothing of what they hold. */
+const sectionsOf = (plugins: Record<string, unknown> | null | undefined): { pluginSections?: string[] } => {
+  const names = Object.keys(plugins ?? {});
+  return names.length ? { pluginSections: names } : {};
+};
 
 /**
  * Validates the plain-JS form of household.yaml and turns it into the domain model. A channel's own fields are its
@@ -436,6 +452,7 @@ export function parseHousehold(raw: unknown, source: string, kinds: ChannelKinds
   const household: Household = {
     daemon: result.data?.daemon ?? {},
     ...(result.data?.timezone ? {timezone: result.data.timezone} : {}),
+    ...sectionsOf(result.data?.plugins),
     keys: Object.entries(result.data?.keys ?? {}).map(([keyName, { provider, value, note: said, houses, allowOverage }]) => ({ name: keyName, provider, value, ...(said === undefined ? {} : { note: said }), ...(houses === undefined ? {} : { houses }), ...(allowOverage ? { allowOverage } : {}) })),
     houses: Object.entries(result.data?.houses ?? {}).map(([houseName, value]) => ({
       name: houseName,
@@ -472,6 +489,7 @@ export function parseHousehold(raw: unknown, source: string, kinds: ChannelKinds
       people: { owners: value.people?.owners ?? [] },
       channels: value.channels.map(({ kind, name: shown, note: said, pets, default: first, ...own }, index) =>
         readChannel(kinds, ["houses", houseName, "channels", index], { kind, ...(shown === undefined ? {} : { name: shown }), ...(said === undefined ? {} : { note: said }), pets, ...(first === undefined ? {} : { default: first }) }, own)),
+      ...sectionsOf(value.plugins),
     })),
   };
   return household;

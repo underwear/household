@@ -4,6 +4,7 @@ import { api, type ChannelFields, type ChannelKindView, type ChannelView, type W
 import { Dialog } from "./dialog";
 import { CheckList, SelectField, TextField } from "./fields";
 import { channelLabel } from "./workspaces";
+import { ChannelIssues, chatIssue, issueText } from "./channel-issues";
 import { credentialWords } from "../../src/core/credentials";
 
 const STEPS = ["App", "Your account", "Bots"] as const;
@@ -40,11 +41,12 @@ export function SlackSetup({ house, spec, channel, onClose, back, save }: {
       {text} ↗
     </a>
   );
-  const kept = (key: string) => `Leave empty to keep the current one${channel?.secrets[key] ? ` (${credentialWords(channel.secrets[key])})` : ""}.`;
+  // One its kind refuses (`ChannelView.issues`) is said beside it, and must be given again.
+  const kept = (key: string) => (issueText(channel, key) ? undefined : `Leave empty to keep the current one${channel?.secrets[key] ? ` (${credentialWords(channel.secrets[key])})` : ""}.`);
   const tokens = (
     <>
-      <TextField label="Bot token" type="password" mono placeholder="xoxb-…" value={token} onChange={setToken} hint={channel ? kept("token") : "OAuth & Permissions → Bot User OAuth Token."} />
-      <TextField label="Socket Mode app token" type="password" mono placeholder="xapp-…" value={appToken} onChange={setAppToken} hint={channel ? kept("appToken") : "Basic Information → App-Level Tokens, with connections:write."} />
+      <TextField label="Bot token" type="password" mono placeholder="xoxb-…" value={token} onChange={setToken} hint={channel ? kept("token") : "OAuth & Permissions → Bot User OAuth Token."} error={issueText(channel, "token")} />
+      <TextField label="Socket Mode app token" type="password" mono placeholder="xapp-…" value={appToken} onChange={setAppToken} hint={channel ? kept("appToken") : "Basic Information → App-Level Tokens, with connections:write."} error={issueText(channel, "appToken")} />
     </>
   );
   return (
@@ -116,8 +118,9 @@ export function SlackSetup({ house, spec, channel, onClose, back, save }: {
                 )}
                 {channel && (
                   <>
+                    <ChannelIssues channel={channel} />
                     {tokens}
-                    <TextField label={spec.chat.label} mono readOnly value={chat ?? ""} onChange={() => {}} hint={<>Your DM with the bot. {link(slackUrl(channel.chat), "Open in Slack")}</>} />
+                    <TextField label={spec.chat.label} mono readOnly value={chat ?? ""} onChange={() => {}} hint={channel.chat ? <>Your DM with the bot. {link(slackUrl(channel.chat), "Open in Slack")}</> : undefined} error={chatIssue(channel, spec.chat.key)} />
                   </>
                 )}
                 <TextField label="Name" value={name} onChange={setName} placeholder={spec.label} />

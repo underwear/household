@@ -302,6 +302,10 @@ test("an owner's note is added, changed and removed in place (comments kept); re
   expect((await config.load()).houses[0]!.people.owners[1]).toEqual({ platform: "telegram", id: "100200300" });
   await config.removeOwner("work", "telegram", "777"); // an {id, note} item
   expect((await config.load()).houses[0]!.people.owners).toEqual([{ platform: "telegram", id: "100200300" }]);
+  // The platform's last one: its key goes too.
+  await config.removeOwner("work", "telegram", "100200300");
+  expect((await config.load()).houses[0]!.people.owners).toEqual([]);
+  expect(await text()).not.toContain("telegram:");
   await expect(config.updateOwner("work", "telegram", "1", "x")).rejects.toThrow("workspace 'work' has no owner telegram 1");
 });
 
@@ -898,25 +902,25 @@ test("a config of known kinds only reads and writes back byte for byte: reading 
   expect(workspaceProblems((await config.load()).houses)).toEqual([]);
 });
 
-test("a channel's own fields, read by its kind: what a write that breaks them is refused with is what it always was, at its place", async () => {
+test("a channel's own fields, read by its kind: what a write that breaks them is refused with is what it always was, at its place (a field missing: required)", async () => {
   const cases: [Record<string, unknown>, string][] = [
     [{ kind: "telegram-private", token: "1:a", chat: "x1" }, "✖ must be a Telegram chat id (a private chat's: your user id, digits)\n  → at houses.work.channels[0].chat"],
     [{ kind: "telegram-private", token: "a b", chat: "1" }, "✖ a bot token is printable ASCII without spaces\n  → at houses.work.channels[0].token"],
     [{ kind: "telegram-private", token: " ", chat: "1" }, "✖ a bot token is empty\n  → at houses.work.channels[0].token\n✖ a bot token is printable ASCII without spaces\n  → at houses.work.channels[0].token"],
-    [{ kind: "telegram-private", chat: "1" }, "✖ Invalid input: expected string, received undefined\n  → at houses.work.channels[0].token"],
+    [{ kind: "telegram-private", chat: "1" }, "✖ required\n  → at houses.work.channels[0].token"],
     [{ kind: "telegram-private", token: "1:a", chat: "1", extra: 2 }, '✖ Unrecognized key: "extra"\n  → at houses.work.channels[0]'],
     [{ kind: "telegram-dm", token: "1:a", chat: "1", forwardGeneral: true }, '✖ Unrecognized key: "forwardGeneral"\n  → at houses.work.channels[0]'],
     [{ kind: "telegram-group", token: "1:a", chat: "-5" }, "✖ must be a Telegram supergroup id (-100…)\n  → at houses.work.channels[0].chat"],
     [{ kind: "telegram-plain-group", token: "1:a", chat: "5" }, "✖ must be a Telegram group id (a negative number)\n  → at houses.work.channels[0].chat"],
     [{ kind: "slack-private", token: "xoxb-1", chat: "x", appToken: "xapp-1" }, "✖ Slack private address must be T…:D… (workspace:DM)\n  → at houses.work.channels[0].chat"],
-    [{ kind: "slack-private", token: "xoxb-1", chat: "T1:D1" }, "✖ Invalid input: expected string, received undefined\n  → at houses.work.channels[0].appToken"],
+    [{ kind: "slack-private", token: "xoxb-1", chat: "T1:D1" }, "✖ required\n  → at houses.work.channels[0].appToken"],
     [{ kind: "http-endpoint", token: "short", chat: "hp", port: "8790", replyText: "ok" }, "✖ an endpoint token has at least 16 characters\n  → at houses.work.channels[0].token"],
     [{ kind: "http-endpoint", token: "x".repeat(20), chat: "hp", port: "x", replyText: "ok" }, "✖ Invalid input\n  → at houses.work.channels[0].port"],
     [{ kind: "http-endpoint", token: "x".repeat(20), chat: "hp", port: "70000", replyText: "ok" }, "✖ a port is 1 to 65535\n  → at houses.work.channels[0].port"],
     [{ kind: "http-endpoint", token: "x".repeat(20), chat: "hp", port: "8790", replyText: "ok", bindAddress: "x" }, "✖ Use an IPv4 or IPv6 listening address\n  → at houses.work.channels[0].bindAddress"],
     [{ kind: "http-endpoint", token: "x".repeat(20), chat: "hp", port: "8790", replyText: "ok", authHeader: "a b" }, "✖ a header name: letters, digits and -\n  → at houses.work.channels[0].authHeader"],
     [{ kind: "http-endpoint", token: "x".repeat(20), chat: "hp", port: "8790", replyText: "ok", waitSeconds: "999" }, "✖ waiting is 0 to 120\n  → at houses.work.channels[0].waitSeconds"],
-    [{ kind: "http-endpoint", token: "x".repeat(20), chat: "hp", port: "8790" }, "✖ Invalid input: expected string, received undefined\n  → at houses.work.channels[0].replyText"],
+    [{ kind: "http-endpoint", token: "x".repeat(20), chat: "hp", port: "8790" }, "✖ required\n  → at houses.work.channels[0].replyText"],
   ];
   for (const [channel, said] of cases) {
     const { config, text, path } = store();
@@ -1316,6 +1320,9 @@ test("an owner is removed by its id, whatever its platform's name: one of a conf
   const stale = config.ownerRef(read, "work", 0);
   expect((await config.removeOwnerByRef("work", ref)).removed).toEqual({ platform: "what's app", id: "2" });
   expect((await config.load()).houses[0]!.people.owners).toEqual([{ platform: "telegram", id: "1" }]);
+  // A platform's last owner takes its key with it: no empty list is left (`"what's app": []`).
+  expect(await text()).not.toContain("app");
+  expect(await text()).toContain("telegram: [ 1 ]");
   const before = await text();
   await expect(config.removeOwnerByRef("work", stale)).rejects.toThrow("the page is out of date");
   await expect(config.removeOwnerByRef("work", "0.zz")).rejects.toThrow("the page is out of date");
