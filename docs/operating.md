@@ -122,16 +122,17 @@ The admin shows them under **Logs** on a bot's page. A bot that keeps trying a h
 - Look at **Console**: the harness may be waiting for an answer on screen.
 - Use each Telegram bot token in one place only; `house doctor` flags Telegram settings that are off.
 - **Unavailable** on its card, or in `house status`: its settings don't work as they are, and it says what it needs (its harness, model, key or sign-in). It is stopped with everything of it kept; fix that and it starts again. See [when a bot can't run as configured](../bots/#when-a-bot-can-t-run-as-configured).
-- **A banner over the whole workspace**: its config can't apply as written. See below.
+- **A banner over the whole workspace**: the workspace is paused, because its config can't apply as written. See below.
 
-### A workspace is kept at its last working config
+### A workspace is paused
 
-Household refuses an owner it can't use or a budget its bots would go past when you save in the admin or the CLI. Edited by hand in `household.yaml` (or when this computer offers less than before), such a workspace holds up no other: every other workspace applies as usual, and this one waits for you to fix it.
+Household refuses an owner it can't use, or a budget its bots, sideworkers and scouts would go past, when you save in the admin or the CLI. Typed into `household.yaml` by hand, such a workspace holds up no other: every other workspace applies as usual, and this one is **paused** until you fix it.
 
-- **While Household runs,** the workspace stays as it last worked. Its bots run as they did, with the hosts, secrets, folders, channels and owners they had. Nothing you add or change applies yet: no new bot, host, secret or folder, no new setting. What you remove or turn off still goes at once (a bot, an owner, a channel, a host, a secret, a shared folder), and doesn't come back until the workspace is fixed.
-- **After Household restarts,** there is nothing it last worked as. The workspace doesn't start: its bots are unavailable, needing their workspace, stopped with everything of theirs kept, and its channels and inboxes stay closed. Messages for its bots wait in their queues.
-- **Where it shows:** a banner on each of the workspace's pages and its bots' in the admin, `house status`, `house doctor` and the reload's warnings say "kept at its last working config" or "not started", and why.
-- **Fix it** (the owner's id, the bots' sizes or the budget, or close a sideworker or scout) and reload: the workspace applies as written.
+- **Its bots wait.** Each is unavailable, needing its workspace: stopped with its VM, home, memory, scheduled tasks, grants and connected accounts kept, and its conversation not reset. This is the same whether it was running before or Household just started.
+- **Nothing of it runs or opens.** Its channels and inboxes are closed, its bots reach no host and get no secret, and no sideworker or scout starts in it, whether a bot or you ask. A network approval decided meanwhile grants nothing.
+- **What reaches its bots waits.** Messages and inbox events stay in their queues, in order, and are delivered once it runs.
+- **Where it shows:** a banner on each of the workspace's pages and its bots' in the admin, `house status`, `house doctor` and the reload's warnings say "workspace … is paused", and why.
+- **Fix it** (the owner's id, a bot's size or the budget, or close a sideworker or scout) and reload: the workspace starts as written.
 
 ### The model stops answering
 
