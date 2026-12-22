@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { knownAgents } from "../../src/app/agents";
-import { BotReservations } from "../../src/app/bot-reservations";
+import { BotReservations, WrittenBots } from "../../src/app/bot-reservations";
 import { openChannels } from "../../src/app/channels";
 import { startDaemon, type ApiAnswer, type ApiCall } from "../../src/app/daemon";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -51,7 +51,8 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
   const services = testServices(paths, runtime);
   const store = new SqliteStore(":memory:");
   const events = new EventLog(paths.eventLog, () => {});
-  const reservations = new BotReservations(waitMs);
+  const writtenBots = new WrittenBots();
+  const reservations = new BotReservations(waitMs, (bot) => writtenBots.usedBy(bot));
   /** Each inbox read of a bot, by its id, as it began; where in the calls each ended; the inbox reads under way, by bot. */
   const inboxReads: string[] = [];
   const inboxEnds: number[] = [];
@@ -96,7 +97,7 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
   const running = await startDaemon({
     paths, config: new ConfigStore(paths.configFile), agents: knownAgents(), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), pets: services.pets, events,
     messages: store, records: store, history: { search: async () => ({ records: [], more: false }) },
-    openChannels: openChannels({ state: store, events, telegramApi: api.url, reservations }), channelChecks: new Map(), telegramApi: api.url, sessions: store, inboxPoller, reservations,
+    openChannels: openChannels({ state: store, events, telegramApi: api.url, reservations }), channelChecks: new Map(), telegramApi: api.url, sessions: store, inboxPoller, reservations, writtenBots,
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
   });
   stops.push(() => running.stop());

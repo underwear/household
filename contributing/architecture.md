@@ -352,6 +352,9 @@ inbox (`HouseInboxes`' lease), takes it once as it starts and holds it for its w
 waits for it in the background as long as it takes, says after 5 s who it waits for (the channel's or inbox's problem;
 not running meanwhile), and reads the moment it has it. A reader for a while (the setup's wait, a chat list) never
 waits on one for good: it is refused while one holds or wants the bot, and is stopped for one, its lookups cut short.
+Nor does it ever get the lock of a bot the config as written gives a channel or an inbox: the lock asks `WrittenBots`
+as it grants it, and every config write (`followWrittenConfig`, on `ConfigStore.onWrite`) and every reload (a hand
+edit) updates that view and stops such a reader at once.
 Every reader lets the lock go itself, once its last read has settled; stopping it lets nothing go. So at most one read
 of a bot is ever under way, whatever reloads, failures and slow reads come in whatever order, and no reload waits on a
 lock. A reader that takes a bot over says the subscription it wants (`allowed_updates`): Telegram keeps the last one a

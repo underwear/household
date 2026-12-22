@@ -52,7 +52,6 @@ import type { ClaudeSignins } from "./claude-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
-import type { BotReservations } from "./bot-reservations";
 import { DEFAULT_BOT, SETUP_FEATURES, PROVIDERS as SETUP_PROVIDERS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize } from "../core/onboarding";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
@@ -139,8 +138,6 @@ export interface WebRoutesDeps {
   applyWaitMs?: number;
   /** The setup's sign-ins and waits for a bot's first message. */
   onboarding?: Onboarding;
-  /** The one lock per bot (`BotReservations`): a reader for a while of a bot the written config now gives a channel stops at once. */
-  reservations?: Pick<BotReservations, "stopShort">;
   /** The lists of chats a bot sees, for a new channel's chat; none: no kind's chat is picked here. */
   chatWatches?: Pick<ChatWatches, "start" | "status" | "stop">;
   /** How the kinds whose chat is picked (`pickChat`) watch a bot no channel runs, by kind (`chatWatchers`). */
@@ -562,14 +559,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    * reloaded once. A write that fails takes back the pieces before it (the workspace, with its channel and bot; a
    * pasted key), so nothing half made is left.
    */
-  /**
-   * The written config now gives the bot of `token` (a channel of `kind`'s) to a channel: whatever reads it for a while
-   * (a list of its groups, the setup's wait) stops at once, before the reload gets to it (`BotReservations.stopShort`).
-   */
-  const stopShort = (kind: string, token: string | undefined) => {
-    const bot = token === undefined ? undefined : channelBotKey(kind, token);
-    if (bot !== undefined) deps.reservations?.stopShort(bot);
-  };
   const setUp = async (body: z.infer<typeof setupBody>): Promise<[WriteView, number]> => {
     const household = await config.load();
     const house = body.workspace.name.trim();
@@ -616,10 +605,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       await config.createHouse(house);
       houseMade = true;
       await config.setWorkspaceResources(house, budget);
-      if (channel) {
-        await config.addChannel(house, channel.fields, channel.also, channel.owner);
-        stopShort(channel.fields.kind, channel.fields.token); // the setup's own wait for it too
-      }
+      if (channel) await config.addChannel(house, channel.fields, channel.also, channel.owner);
       await config.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE }, channel ? [channel.fields.chat] : []);
       // Setup's helpers on (scouts going on seed the workspace's General scout).
       const made = findHouse(await config.load(), house)!;
@@ -1025,7 +1011,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const owner = destination ? { platform: "slack", id: destination.owner } : callerOwns ? callerOwner({ kind, chat }) : undefined;
       // A guest endpoint never inherits an owner entry its path has (one an older Household left behind).
       const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner({ kind, chat }) : undefined);
-      stopShort(kind, kept.token);
       if (kept.token) deps.onboarding?.release(kept.token); // a setup's wait on this bot would take the daemon's updates
       return written(after, name!, `is in a ${kind} chat${endpoint ? (callerOwns ? `, its callers owner http ${chat.trim()}` : ", its callers guests") : ""}`, 201);
     }],
@@ -1044,7 +1029,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.chat });
       const fields = { ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       const after = await config.updateChannel(name!, chat!.trim(), fields, also);
-      stopShort(known.kind, kept.token);
       if (kept.token) deps.onboarding?.release(kept.token);
       if (also.length > 0) events.info(`web: workspace ${name}: its bot's new token also went to its channels of chat ${also.map((other) => other.chat).join(", ")}`);
       return written(after, name!, `changed its channel of chat ${chat}`);
