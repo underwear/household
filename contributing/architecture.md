@@ -78,7 +78,11 @@ reload until fixed, through the same unavailable path (`withHeldWorkspaces`): it
 "workspace"`, revoked as the verdict is in, before publication, never rolled back), its channels and inboxes closed,
 its network and grants unpublished. A reader outside the reload (an approval, the grant and secret updates, an
 admission, the scout timer) that finds a config that would pause a workspace refuses its own action and queues a
-reload (`pausedReason`); it pauses nothing itself. A paused workspace's config drives no cleanup (`frozen`: sideworker
+reload (`pausedReason`, `askReload`: joined only to one that has not read the config yet, skipped for a config the
+last reload failed on); it pauses nothing itself. A grant's publication goes by the verdict of its own read, and
+withholds the grant when that pauses its workspace. Pausing waits for what was being typed to its bots, and its
+mailboxes stay whatever its config lists. Saving is stricter than the pause rule: it also counts the sideworkers and
+scouts running. A paused workspace's config drives no cleanup (`frozen`: sideworker
 records, request services, drafts, the scout timer). The reload that runs it again publishes its grants in force.
 Pause reasons name fields by place, never a value of the config. Nothing of a paused workspace is ever merged with an earlier config. Every other workspace applies. Edits reach the
 config in two ways: most web-admin features are `/api` routes that the CLI calls too, over the control socket
