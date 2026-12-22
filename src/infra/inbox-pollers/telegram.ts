@@ -51,9 +51,11 @@ export function createTelegramBotReader(transport: Transport = fetch) {
       const state = saved?.success ? saved.data : { skip: initial === "new" ? info.pending_update_count : 0, offset: undefined, lastUpdateAt: undefined };
       // After a week without updates Telegram may choose a lower random ID.
       if (state.lastUpdateAt && Date.now() - state.lastUpdateAt >= 7 * 86400000) state.offset = undefined;
-      const params: Record<string, string> = { limit: "50", timeout: "10" };
+      // Telegram's own default subscription, said every time: every kind of update but chat_member and the reactions,
+      // what a dedicated bot gives when nothing ever narrowed it. Telegram keeps the last list a reader gave, so a list of
+      // the bot's groups (or the setup's wait) read before would otherwise leave it narrowed to messages for good.
+      const params: Record<string, string> = { limit: "50", timeout: "10", allowed_updates: "[]" };
       if (state.offset !== undefined) params.offset = String(state.offset);
-      // Do not change allowed_updates: preserve the bot's existing subscription settings.
       const parsed = z.array(updateSchema).max(50).safeParse(await call(source, "getUpdates", signal, params));
       if (!parsed.success) throw new InboxPollError("Invalid Telegram updates response.");
       const updates = parsed.data.sort((a, b) => a.update_id - b.update_id);

@@ -42,6 +42,11 @@ export class BotReservations {
     return this.owners.get(bot);
   }
 
+  /** What owns each bot now. */
+  owned(): ReadonlyMap<string, BotOwner> {
+    return this.owners;
+  }
+
   /** What the applied config reads for good, by bot: a reader of one of them stops first. */
   async own(owners: ReadonlyMap<string, BotOwner>): Promise<void> {
     this.owners = new Map(owners);
@@ -81,6 +86,15 @@ export class BotReservations {
     await reader.stop(why);
     if (this.readers.get(bot) === reader) this.readers.delete(bot);
   }
+}
+
+/**
+ * What a reload owns while it runs: the bots of the config it applies and of the one before, the new owner where both
+ * name one. A bot leaves its old owner only once that owner's reader has stopped (the reload owns `next` alone then),
+ * so nothing that may still read a bot is ever without its reservation, a reload that fails included.
+ */
+export function ownedDuring(before: ReadonlyMap<string, BotOwner>, next: ReadonlyMap<string, BotOwner>): Map<string, BotOwner> {
+  return new Map([...before, ...next]);
 }
 
 /**

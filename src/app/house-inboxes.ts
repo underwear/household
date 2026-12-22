@@ -27,6 +27,10 @@ export class HouseInboxes {
   private blocked = new Set<string>();
   private finished = new Map<string, Promise<void>>();
   private active = new Map<string, AbortController>();
+  /** The source each poll under way reads, by inbox: one whose source changed is stopped (`setHouses`). */
+  private reading = new Map<string, string>();
+  /** The polls `setHouses` stopped, until they have ended: what `drained` waits for. */
+  private stopping: Promise<void>[] = [];
   constructor(
     private readonly store: KeyValueStore,
     private readonly deliver: {
@@ -65,8 +69,23 @@ export class HouseInboxes {
     this.subscribed = new Map(houses.flatMap((house) => (house.inboxes ?? []).flatMap((inbox) => inbox.pets.map((pet) => [`${house.name}/${pet}`, this.incarnations?.of(house.name, pet)] as const))));
     for (const [key, controller] of this.active) {
       const found = houses.filter(h => houseFeatures(h).inboxes).flatMap(h => (h.inboxes ?? []).map(i => ({ key: stateKey(h.name, i.name), inbox: i }))).find(i => i.key === key);
-      if (!found?.inbox.enabled) controller.abort();
+      // Gone, paused, or reading another source now (a bot's token changed): its poll under way stops.
+      if (!found?.inbox.enabled || JSON.stringify(found.inbox.source) !== this.reading.get(key)) {
+        controller.abort();
+        const finished = this.finished.get(key);
+        if (finished) this.stopping.push(finished);
+      }
     }
+  }
+
+  /**
+   * Resolves once the polls `setHouses` stopped have ended (their source no longer read): a reload waits for it before
+   * another reader takes their bots (`BotReservations`).
+   */
+  async drained(): Promise<void> {
+    const stopping = this.stopping;
+    this.stopping = [];
+    await Promise.all(stopping);
   }
   private config(house: string, name: string) {
     const inbox = this.houses.find(h => h.name === house)?.inboxes?.find(i => i.name === name);
@@ -185,6 +204,7 @@ export class HouseInboxes {
     const state = this.state(house, inbox);
     const controller = new AbortController();
     this.active.set(key, controller);
+    this.reading.set(key, JSON.stringify(inbox.source));
     let finish!: () => void;
     this.finished.set(key, new Promise<void>(resolve => { finish = resolve; }));
     const save = () => this.store.set(key, JSON.stringify(state));
@@ -254,6 +274,7 @@ export class HouseInboxes {
         }
       } finally {
         this.active.delete(key);
+        this.reading.delete(key);
         this.finished.delete(key);
         finish();
       }
