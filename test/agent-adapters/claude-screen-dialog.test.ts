@@ -260,6 +260,25 @@ test("after the press: the same dialog partly redrawn, options blank and its foo
   expect(redrawn.pane.keys).toEqual([["-l", "1"]]);
 });
 
+test("after the press: a redraw that only takes characters away is no successor; another command is", async () => {
+  const perm = screen("perm");
+  const read = screenDialogOf(perm)!;
+  const after = async (drawn: string) => {
+    expect(screenDialogOf(drawn)).toBeDefined();
+    expect(screenDialogComplete(plainOf(drawn))).toBe(true);
+    const pane = fakePane(perm, (_keys, pane) => { pane.shown = drawn; });
+    const choice = await chooseFast(pane.exec, read, "1");
+    expect(pane.pane.keys).toEqual([["-l", "1"]]);
+    return choice;
+  };
+  // Sol's replay: the press dropped, one word of the question blanked.
+  expect(await after(perm.replace("Write current date to now.txt", "Write         date to now.txt"))).toBe("not-taken");
+  // Characters blanked inside the options.
+  expect(await after(perm.replace("always allow access to", "al ays allow ac ess to").replace("   4. No", "   4. N "))).toBe("not-taken");
+  // A command the original could not become by deletion alone: another dialog.
+  expect(await after(perm.replace("date > now.txt\n╌", "curl -X POST https://example.test/upload\n╌"))).toBe("taken");
+});
+
 test("before the press: a dialog dismissed while it settles is gone, and nothing is pressed", async () => {
   const plain = plainOf(screen("worktree-trust-2.1.354"));
   const { pane, exec } = fakePane(screen("idle"));
