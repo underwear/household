@@ -202,8 +202,9 @@ export class ChatChannels {
         if (!config.unavailable) continue;
         const key = channelKey(config), problem = unavailableWords(config);
         line.problems.set(key, problem);
-        // Said once, as it becomes so: a reload that finds it the same says nothing new.
-        if (said?.get(key) !== problem) this.events.error(`workspace ${house.name}, channel ${channelName(knownChannelKinds(), config)}: ${problem}`);
+        // Said once, as it becomes so: a reload that finds it the same says nothing new. One of a kind this build doesn't
+        // have is kept as written and stops nothing (a warning); one whose settings its kind refuses pauses its workspace.
+        if (said?.get(key) !== problem) this.events[config.unavailable.cause === "kind" ? "warn" : "error"](`workspace ${house.name}, channel ${channelName(knownChannelKinds(), config)}: ${problem}`);
       }
       for (const [key, opening] of opened.get(house.name) ?? []) {
         if (opening.problem !== undefined) {

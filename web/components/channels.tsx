@@ -1,4 +1,5 @@
 import { SlackSetup, slackUrl } from "./slack-setup";
+import { ChannelIssues, chatIssue, issueText } from "./channel-issues";
 import { Fragment, useState } from "react";
 import { houseFeatures } from "../../src/core/house-features";
 import { credentialWords } from "../../src/core/credentials";
@@ -77,11 +78,14 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
                   <span className="strong ellipsis">{channelLabel(channel)}</span>
                   <span className="id ellipsis">
                     {/* A field that says what it is (a token: its bot) shows that, not the value. */}
-                    {channel.kind === "http-endpoint"
+                    {/* One whose kind refuses its settings shows none of them, only that they need fixing (and why, below). */}
+                    {channel.unavailable === "fields"
+                      ? "Settings need fixing"
+                      : channel.kind === "http-endpoint"
                       ? endpointSummary(channel)
                       : [...Object.entries(channel.fields).map(([key, value]) => (key in channel.shown ? (channel.shown[key] ?? "") : value)).filter(Boolean), ...(channel.kind === "slack-private" ? [] : [`chat ${channel.chat}`]), ...(channel.forwardGeneral ? ["General → default bot"] : [])].join(" · ")}
                     {/* A Slack DM's id says nothing to a person: a way to it instead. */}
-                    {channel.kind === "slack-private" && (
+                    {channel.kind === "slack-private" && !channel.unavailable && (
                       <>
                         {" · "}
                         <a href={slackUrl(channel.chat)} target="_blank" rel="noreferrer" className="text-link">
@@ -238,6 +242,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
   // The channel's own order (who was there first), new ones at the end.
   const chosen = pets.flatMap((name) => house.pets.filter((pet) => pet.name === name));
   const spec = kinds.find((candidate) => candidate.kind === kind);
+  const issue = (key: string) => issueText(channel, key);
 
   if (!spec) {
     return (
@@ -300,13 +305,15 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
             {spec.kind === "telegram-private" && <p className="hint">{betaTag}{" "}Threaded Mode is in beta. Topic behavior may vary between Telegram clients.</p>}
             {spec.kind === "http-endpoint" && <p className="hint">{betaTag}{" "}Keep the endpoint on your network, or behind HTTPS at your router.</p>}
             {spec.kind === "http-endpoint" && !channel && <EndpointCaller owner={callerOwns} onChange={setCallerOwns} path={chat.trim()} />}
+            <ChannelIssues channel={channel} />
             {spec.fields
               .filter((field) => field.wide)
               .map((field) => (
                 <Fragment key={field.key}>
                   <TextField
                     label={field.label}
-                    hint={channel && field.secret ? `Leave empty to keep the current one${channel.secrets[field.key] ? ` (${credentialWords(channel.secrets[field.key]!)})` : ""}. Household never shows a saved one.` : field.hint}
+                    hint={channel && field.secret && !issue(field.key) ? `Leave empty to keep the current one${channel.secrets[field.key] ? ` (${credentialWords(channel.secrets[field.key]!)})` : ""}. Household never shows a saved one.` : field.hint}
+                    error={issue(field.key)}
                     help={field.help}
                     mono={field.mono}
                     // A secret is typed unseen; only a token just generated here shows, to be copied.
@@ -326,7 +333,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
             {/* A new group channel's chat: picked from the groups its bot sees, once its token is in (or typed below). */}
             {!channel && spec.pickChat && <ChatPicker house={house.name} kind={spec.kind} token={own.token ?? ""} chat={chat} onPick={(picked) => setChatField(chatFieldAfter(chatField, { picked }))} />}
             {(() => {
-              const chatField = <TextField label={spec.chat.label} hint={spec.chat.hint} help={spec.chat.help} mono={spec.chat.mono} placeholder={spec.chat.placeholder} readOnly={channel !== undefined} value={chat} onChange={setChat} />;
+              const chatField = <TextField label={spec.chat.label} hint={spec.chat.hint} help={spec.chat.help} mono={spec.chat.mono} placeholder={spec.chat.placeholder} readOnly={channel !== undefined} value={chat} onChange={setChat} error={chatIssue(channel, spec.chat.key)} />;
               const narrow = spec.fields.filter((field) => !field.wide);
               // Two to a row with the kind's other fields; alone, its own row.
               if (narrow.length === 0) return chatField;
@@ -342,6 +349,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                       placeholder={field.placeholder}
                       value={own[field.key] ?? ""}
                       onChange={(value) => setOwn({ ...own, [field.key]: value })}
+                      error={issue(field.key)}
                     />
                   ))}
                   {chatField}

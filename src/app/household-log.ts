@@ -79,7 +79,7 @@ export function logLine(event: HouseholdEvent): LogEvent | undefined {
   if (event.type === "daemon") {
     const pet = PET_IN_MESSAGE.exec(event.message);
     const house = pet?.[1] ?? HOUSE_IN_MESSAGE.exec(event.message)?.[1];
-    return { at: event.ts, kind: "daemon", level: event.level === "error" ? "error" : "info", ...(house ? { house } : {}), ...(pet ? { pet: pet[2] } : {}), text: escapeControls(event.message) };
+    return { at: event.ts, kind: "daemon", level: event.level === "error" || event.level === "warn" ? event.level : "info", ...(house ? { house } : {}), ...(pet ? { pet: pet[2] } : {}), text: escapeControls(event.message) };
   }
   if (event.type === "agent") {
     // A call of Household's own tools that failed is no problem of the bot's harness: a refusal is the bot's answer, and

@@ -76,7 +76,7 @@ A channel's settings belong to its messenger. When `household.yaml` lists a chan
 - **Nothing of it is lost.** Its conversations, history and the bots' last places in it are kept for when the messenger is back.
 - **It can be removed, not edited.** Household can't check settings it doesn't know, so it shows only the channel's kind, name and bots, never its settings (its chat and token included); edit the file to change them. Saving refuses a new channel of a kind it doesn't have.
 
-A channel of a kind Household has, but with settings its messenger doesn't take (a typo made by hand), is a problem of its workspace: the workspace is paused until it is fixed, and the channel says which setting is wrong and why, without showing what you typed. A bare number too long for YAML to keep exactly (a chat id of 20 digits, say) is refused wherever it is in a channel: quote it.
+A channel of a kind Household has, but with settings its messenger doesn't take (a typo made by hand), is a problem of its workspace: the workspace is paused until it is fixed, and the channel says its settings need fixing, which setting is wrong and why, without showing what you typed. You can fix it in the admin: its edit shows the settings Household could read (never a token), leaves the wrong one empty with what is wrong beside it, and saving a right value resumes the workspace. Its chat is the exception: it names the channel, so a wrong one means removing the channel and adding it again. A bare number too long for YAML to keep exactly (a chat id of 20 digits, say) is refused wherever it is in a channel: quote it.
 
 ### Owners and guests
 

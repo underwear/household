@@ -68,7 +68,7 @@ import { petEnvironment } from "./environment";
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { homeProblems, channelKey, channelName, parsePlaceKey } from "../core/channels";
+import { homeProblems, channelKey, channelName, parsePlaceKey, shownKind } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
@@ -106,7 +106,7 @@ import { AgentModels } from "./agent-models";
 import { agentRoutes, toolFailureLog } from "./agent-routes";
 import type { AgentAdapter } from "../core/agent";
 import { DEFAULT_AGENT, hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placeEffective, readiness, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type UnplacedPet } from "./agents";
-import { openChannels } from "./channels";
+import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
@@ -288,6 +288,11 @@ export interface StatusReport {
   onLast?: PlacementProblem[];
   /** The workspaces whose config as written cannot apply, each with why: paused until it is fixed. */
   workspacesHeld?: HeldWorkspace[];
+  /**
+   * The channels this Household cannot open as the config has them (`ChannelConfig.unavailable`), each by its workspace
+   * and place (from 1), its kind as `shownKind` shows it and why: never a value of its settings.
+   */
+  channelsUnavailable?: { house: string; channel: number; kind: string; reason: string }[];
   /**
    * Data the database's migration left as it was when the daemon started (newer than this Household knows, or its
    * upgrade failed), one line each.
@@ -1109,6 +1114,10 @@ export async function startDaemon(deps: DaemonDeps) {
       pets: [...shown?.map(asShown) ?? placed.map(({ house, pet, agent }) => ({ house, pet, agent: agent.name, container: petContainer(house, pet), state: "unknown" })), ...unavailableStates()],
       ...(unavailable.length ? { unavailable: unavailable.map(asProblem) } : {}), ...(onLast.length ? { onLast: onLast.map(asProblem) } : {}),
       ...(heldHouses.size ? { workspacesHeld: [...heldHouses].map(([house, reason]) => ({ house, reason })) } : {}),
+      ...(() => {
+        const closed = (lastRead?.houses ?? []).flatMap((house) => house.channels.flatMap((channel, index) => channel.unavailable ? [{ house: house.name, channel: index + 1, kind: shownKind(channel.kind), reason: unavailableWords(channel) }] : []));
+        return closed.length ? { channelsUnavailable: closed } : {};
+      })(),
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
@@ -2048,7 +2057,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // What this build keeps as written and does not use (an owner on a platform it does not have, a key of a provider
       // no harness takes, a feature it does not have): it pauses nothing; said in the log once, and in each reload's warnings.
       const unused = configWarnings(knownPlatforms(), agents, written);
-      for (const warning of unused) if (!keptUnused.has(warning)) events.error(warning);
+      for (const warning of unused) if (!keptUnused.has(warning)) events.warn(warning);
       keptUnused = new Set(unused);
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
       failedOn = digest;

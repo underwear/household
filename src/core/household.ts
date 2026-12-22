@@ -112,6 +112,8 @@ export interface House {
   people: People;
   /** The chats the house is in, each with the pets placed in it (core/channels.ts). */
   channels: ChannelConfig[];
+  /** The names of its `plugins` sections (`plugins.<id>`), kept as written: Household reads nothing in them. */
+  pluginSections?: string[];
 }
 
 export interface Household {
@@ -121,6 +123,8 @@ export interface Household {
   /** The agent-provider keys the pets run on, in the config's order (core/keys.ts). */
   keys: AgentKey[];
   houses: House[];
+  /** The names of its Household-wide `plugins` sections, kept as written: Household reads nothing in them. */
+  pluginSections?: string[];
 }
 
 export function findHouse(household: Household, name: string): House | undefined {

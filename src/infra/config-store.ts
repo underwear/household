@@ -248,7 +248,7 @@ export class ConfigStore {
       if (!owner || this.ownerRef(read, house, index) !== given) throw new StaleChannel("the page is out of date (Household restarted, or its config changed since): look again");
       const path = ["houses", house, "people", "owners", owner.platform];
       ownerList(doc, path);
-      removeItems(doc, path, (item) => itemOwnerId(item) === owner.id);
+      removeOwnerItem(doc, path, owner.id);
       [removed, at] = [owner, index];
     });
     return { household, removed: removed!, index: at };
@@ -823,7 +823,7 @@ export class ConfigStore {
         const path = ["houses", house, "people", "owners", gone.platform];
         if (knownHouse(household, house).people.owners.some(other => sameOwner(other, gone))) {
           ownerList(doc, path);
-          removeItems(doc, path, (item) => itemOwnerId(item) === gone.id);
+          removeOwnerItem(doc, path, gone.id);
         }
       }
       if (newOwner) {
@@ -879,7 +879,7 @@ export class ConfigStore {
       if (still) return;
       const path = ["houses", house, "people", "owners", gone.platform];
       ownerList(doc, path);
-      removeItems(doc, path, (item) => itemOwnerId(item) === gone.id);
+      removeOwnerItem(doc, path, gone.id);
       ownerRemoved = { platform: gone.platform, id: gone.id };
     });
     return { household, removed: removed!, index: at, ...(ownerRemoved ? { ownerRemoved } : {}) };
@@ -924,7 +924,7 @@ export class ConfigStore {
       const owner = held && !(PLATFORMS as readonly string[]).includes(held.platform) ? held : ownerOf(platform, id);
       const path = ["houses", house, "people", "owners", owner.platform];
       ownerList(doc, path);
-      removeItems(doc, path, (item) => itemOwnerId(item) === owner.id);
+      removeOwnerItem(doc, path, owner.id);
     });
   }
 
@@ -1437,6 +1437,18 @@ function itemOwnerId(item: unknown): string | undefined {
  * Every owner write goes through here first: the list and each owner in it are made this workspace's own (`unshared`),
  * so adding, changing or removing an owner here never changes another workspace that shares them by YAML alias.
  */
+/**
+ * Removes the owner `id` from the platform's list at `path` (`ownerList` made it one); the platform's key goes with its
+ * last owner, so no empty list is left behind (`signal: []`).
+ */
+function removeOwnerItem(doc: Document, path: string[], id: string): void {
+  const before = doc.getIn(path, true);
+  const had = isSeq(before) ? before.items.length : 0;
+  removeItems(doc, path, (item) => itemOwnerId(item) === id);
+  const after = doc.getIn(path, true);
+  if (had > 0 && isSeq(after) && after.items.length === 0) doc.deleteIn(path);
+}
+
 function ownerList(doc: Document, path: string[]): void {
   unshared(doc, path);
   const items = doc.getIn(path, true);

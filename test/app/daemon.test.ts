@@ -3,6 +3,7 @@ import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { channelLines } from "../../src/cli/status";
 import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
@@ -874,10 +875,14 @@ test("a channel of a kind this Household doesn't have: the daemon starts, the re
     expect(opened.filter((each) => each.includes("matrix-room"))).toEqual([]);
     const said = "workspace work, channel matrix-room: this Household has no messenger for its kind 'matrix-room' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept";
     expect(lines.filter((line) => line.includes(said))).toHaveLength(1);
+    // Kept as written, stopping nothing: a warning, not an error.
+    expect(lines.find((line) => line.includes(said))).toContain(`WARN  ${said}`);
     // A reload says it again in its warnings, and logs it no more.
     const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
     expect(warnings).toContain(said);
     expect(lines.filter((line) => line.includes(said))).toHaveLength(1);
+    // `house status` names it: its place, its kind (a plain name) and why.
+    expect(channelLines((await status(paths.socket))!)).toEqual([`channel 1 of workspace work (matrix-room): not open: ${said.slice("workspace work, channel matrix-room: ".length)}`]);
     // The admin and the CLI's view show it, unavailable, as the config has it; never its token.
     const view = (await api("GET", "/api/houses/work"))!.body as HouseView;
     expect(view.paused).toBeUndefined();
@@ -942,8 +947,12 @@ test("a key provider, owner platform and feature this Household doesn't have, an
       "key gem: no harness of this Household takes its provider 'gemini' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it",
       "workspace work: owner 2 is on a platform this Household doesn't have, 'whatsapp' (one removed, or the config is from a newer Household): it is kept as written, and makes nobody an owner",
       "workspace work: feature 'teleport' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored",
+      "Household-wide plugins sections kept as written, Household reads nothing in them: weather",
+      "workspace work: plugins sections kept as written, Household reads nothing in them: weather",
     ];
     for (const line of said) expect(lines.filter((each) => each.includes(line))).toHaveLength(1);
+    // Kept, stopping nothing: a warning, never an error.
+    for (const line of said) expect(lines.find((each) => each.includes(line))).toContain(`WARN  ${line}`);
     // A reload says them again in its warnings, and logs them no more.
     const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
     for (const line of said) expect(warnings).toContain(line);

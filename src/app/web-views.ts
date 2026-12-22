@@ -255,6 +255,12 @@ export interface ChannelView {
    * kind does not take its settings (its workspace is paused until they are fixed). Absent when it can.
    */
   unavailable?: "kind" | "fields";
+  /**
+   * Of one whose kind refuses its settings (`unavailable: "fields"`): what is wrong, each by the field it is about (its
+   * key; null for the channel as a whole, a field its kind doesn't have) and in the kind's words, holding no value.
+   * Its `fields` and `chat` then hold only what the kind took (no secret); a refused one is empty.
+   */
+  issues?: { field: string | null; message: string }[];
 }
 
 export interface HouseView {

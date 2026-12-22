@@ -112,9 +112,12 @@ export function workspaceProblems(houses: House[]): WorkspaceProblem[] {
  */
 export function fieldIssueWords(issue: ConfigIssue): string {
   const field = issue.path.slice(4).map((part, index) => (typeof part === "number" ? `[${part}]` : `${index ? "." : ""}${String(part)}`)).join("");
-  const said = /^Unrecognized keys?:/.test(issue.message) ? "a field its kind doesn't have" : issue.message;
+  const said = fieldIssueMessage(issue);
   return field ? `${field}: ${said}` : said;
 }
+
+/** What a channel's kind says of a field it refuses, without the field: a field it doesn't have is said, not named. */
+export const fieldIssueMessage = (issue: ConfigIssue): string => (/^Unrecognized keys?:/.test(issue.message) ? "a field its kind doesn't have" : issue.message);
 
 /** What pauses workspace `house`, by `workspaceProblems` of `houses` (the config it is read with): one line each, none when it applies. */
 export const workspaceProblemReasons = (houses: House[], house: string): string[] =>

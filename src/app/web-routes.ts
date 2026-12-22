@@ -26,7 +26,8 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, shownKind, type WatchChats } from "../core/channels";
+import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, issueField, shownKind, type WatchChats } from "../core/channels";
+import { fieldIssueMessage } from "../core/workspace-problems";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
 import { PET_NAME_PATTERN, shownName } from "../core/names";
@@ -38,7 +39,7 @@ import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
 import { agentHosts, agentOf, DEFAULT_AGENT, type Agents } from "./agents";
-import { builtinRefusal, checkFields, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
+import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks, type MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
 import { channelScope, describeCredential, type CredentialTimes, type GeneratedTokens } from "./credentials";
@@ -387,8 +388,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         ? { platform: owner.platform, id: owner.id, note: owner.note ?? null, problem: ownerProblem(deps.platforms, owner) ?? null, ref: ownerRefOf(index) }
         : { platform: shownName(owner.platform, "platform"), id: owner.id, note: owner.note ?? null, problem: UNKNOWN_PLATFORM_OWNER, unknownPlatform: true as const, ref: ownerRefOf(index) }),
       // One this build cannot read (its kind unknown, its fields refused) shows none of what its fields hold, its chat and
-      // token included: only its kind, its own name, note and bots, and why. Every one is named by its id (`channelRef`).
-      channels: house.channels.map((channel, index) => { const read = !channel.unavailable; return {
+      // token included: only its kind, its own name, note and bots, and why. One whose kind refuses some of its fields
+      // shows, for its form, those its kind took that are no secret (its chat among them), and what is wrong with each of
+      // the rest, by field, never its value. Every one is named by its id (`channelRef`).
+      channels: house.channels.map((channel, index) => { const read = !channel.unavailable; const refused = channel.unavailable?.cause === "fields" ? channel.unavailable : undefined; return {
           id: idOf(index),
           kind: shownKind(channel.kind),
           platform: deps.channelKinds.get(channel.kind)?.platform ?? "",
@@ -397,7 +400,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           ownName: channel.name ?? null,
           note: channel.note ?? null,
           // A secret field (a bot's or an endpoint's token) never goes back: what it is shows in `shown` and `secrets`.
-          fields: !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
+          fields: refused ? Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : refused.readable?.[key] ?? ""])) : !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
           secrets: !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).flatMap(({ key, secret, issued }) => {
             const value = (channel as unknown as Record<string, unknown>)[key];
             if (!secret || typeof value !== "string" || !value) return [];
@@ -408,12 +411,13 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
             return [[key, { ...described, ...(deps.credentialTimes?.of(scope) ?? { createdAt: null, updatedAt: null }) }]];
           })),
           shown: read ? fieldsShown(deps.checks, channel) : {},
-          chat: read ? channel.chat : "",
+          chat: read ? channel.chat : refused?.readable?.chat ?? "",
           pets: channel.pets.filter(name => { const pet = house.pets.find(pet => pet.name === name); return !pet || profileOf(pet).listedInChannel; }),
           default: defaultPet(channel) ?? null,
           forwardGeneral: channel.forwardGeneral === true,
           problem: channel.unavailable ? unavailableWords(channel) : deps.channelProblem(house.name, channelKey(channel)) ?? null,
           ...(channel.unavailable ? { unavailable: channel.unavailable.cause } : {}),
+          ...(refused ? { issues: refused.issues.map((issue) => ({ field: issueField(issue) ?? null, message: fieldIssueMessage(issue) })) } : {}),
         }; }),
       pets: house.pets.map((pet) => {
         // A pet whose agent, model or key is wrong (typed in by hand) is shown, marked: the page can fix it.
@@ -1056,7 +1060,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // An endpoint's caller is an owner when the owner said so: whoever holds its token (it goes with the endpoint).
       const owner = destination ? { platform: "slack", id: destination.owner } : callerOwns ? callerOwner({ kind, chat }) : undefined;
       // A guest endpoint never inherits an owner entry its path has (one an older Household left behind).
-      const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner({ kind, chat }) : undefined);
+      const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner({ kind, chat }) : undefined).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(kind), name!, error); });
       if (kept.token) deps.onboarding?.release(kept.token); // a setup's wait on this bot would take the daemon's updates
       return written(after, name!, `is in a ${kind} chat${endpoint ? (callerOwns ? `, its callers owner http ${chat.trim()}` : ", its callers guests") : ""}`, 201);
     }],
@@ -1077,7 +1081,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // A new token of its bot goes to the house's other channels on that bot too (`also`): one token per bot.
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.unavailable ? undefined : known.chat, ref });
       const fields = { ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
-      const after = await config.updateChannel(name!, id, fields, also);
+      // What its kind refuses of them is said by the form's labels, never as the schema's own report.
+      const after = await config.updateChannel(name!, id, fields, also).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(known.kind), name!, error); });
       if (kept.token) deps.onboarding?.release(kept.token);
       if (also.length > 0) events.info(`web: workspace ${name}: its bot's new token also went to its channels of chat ${also.map((other) => other.chat).join(", ")}`);
       return written(after, name!, `changed its channel ${channelName(deps.channelKinds, known)}`);
