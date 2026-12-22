@@ -73,12 +73,14 @@ function setup(approval?: ConnectorWriteApproval) {
   const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, { name: "worker", sideworker: { parent: "alice", cwd: "/" } }, { name: "scout", scout: {} as any }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
   const store = new SqliteStore(":memory:");
   const writes = new ConnectorWrites(store, approval);
-  const service = new MicrosoftConnectors(store, { id: "client-id" }, fetcher, () => now, writes);
+  /** Each bot's live incarnation, by name (none unless a test sets one). */
+  const lives = new Map<string, string>();
+  const service = new MicrosoftConnectors(store, { id: "client-id" }, fetcher, () => now, writes, (c) => lives.get(c.pet));
   service.setHouses([house, { ...house, name: "other" }]);
   const advance = (ms = 5000) => { now += ms; };
   const begin = (write = false) => service.begin("home", { pets: ["alice"], write }, "session");
   const connect = async (write = false) => { const p = await begin(write); advance(); await service.poll("home", p.id, "session"); return service.list("home").connections.at(-1)!.id; };
-  return { writes, service, store, house, calls, begin, connect, advance, refreshes: () => refreshes, api: (f: MicrosoftFetch) => { api = f; }, token: (f: MicrosoftFetch) => { token = f; }, identity: (s: string) => { identity = s; } };
+  return { lives, writes, service, store, house, calls, begin, connect, advance, refreshes: () => refreshes, api: (f: MicrosoftFetch) => { api = f; }, token: (f: MicrosoftFetch) => { token = f; }, identity: (s: string) => { identity = s; } };
 }
 
 test("device enrollment asks for least privilege, no secret or callback; device code and tokens stay on host", async () => {
@@ -185,6 +187,40 @@ test("isolates houses/bots, inherits parent grants and revokes disabled bots", a
   expect(() => s.service.setPets("home", id, ["scout"])).toThrow();
   s.service.setHouses([{ ...s.house, pets: s.house.pets.map(p => p.name === "alice" ? { ...p, enabled: false } : p) }]);
   expect(s.service.accounts({ ...caller, pet: "worker" })).toEqual([]);
+});
+
+test("Reconnect keeps a bound bot that is disabled or held back now; a new connection still can't bind one", async () => {
+  const s = setup();
+  await s.connect();
+  const disabled = [{ ...s.house, pets: s.house.pets.map(p => p.name === "alice" ? { ...p, enabled: false } : p) }, { ...s.house, name: "other" }];
+  const heldBack = [{ ...s.house, pets: s.house.pets.filter(p => p.name !== "alice" && p.name !== "worker") }, { ...s.house, name: "other" }];
+  for (const houses of [disabled, heldBack]) {
+    s.service.setHouses(houses);
+    await expect(s.service.begin("home", { pets: ["alice"] }, "session")).rejects.toThrow("Select enabled configured bots");
+    await expect(s.service.begin("home", { pets: ["alice"], connection: crypto.randomUUID() }, "session")).rejects.toThrow("Connection not found");
+    const p = await s.service.begin("home", { pets: ["alice", "bob"], connection: s.service.list("home").connections[0]!.id }, "session");
+    s.advance();
+    // A reload meanwhile keeps the sign-in: the bot is still bound to the connection it reconnects.
+    s.service.setHouses(houses);
+    expect((await s.service.poll("home", p.id, "session")).status).toBe("connected");
+    expect(s.service.list("home").connections.map(c => c.pets)).toEqual([["alice", "bob"]]);
+    s.service.setPets("home", s.service.list("home").connections[0]!.id, ["alice"]);
+  }
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(s.service.accounts(caller)).toHaveLength(1);
+});
+
+test("a sign-in under way binds no bot deleted meanwhile, nor one made again under its name", async () => {
+  const s = setup();
+  s.lives.set("alice", "alice-1"); s.lives.set("bob", "bob-1");
+  const p = await s.service.begin("home", { pets: ["alice", "bob"] }, "session");
+  s.service.forgetBot("home", "alice"); s.lives.set("alice", "alice-2");
+  s.lives.set("bob", "bob-2");
+  s.advance();
+  expect((await s.service.poll("home", p.id, "session")).status).toBe("connected");
+  expect(s.service.list("home").connections[0]!.pets).toEqual([]);
+  expect(s.service.accounts(caller)).toEqual([]);
+  expect(s.service.accounts({ ...caller, pet: "bob" })).toEqual([]);
 });
 
 test("write needs explicit opt-in AND granted scope, catalog respects per-account rights", async () => {

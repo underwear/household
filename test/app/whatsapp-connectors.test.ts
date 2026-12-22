@@ -34,7 +34,9 @@ function setup(approval?: ConnectorWriteApproval) {
     };
   };
   const files = { read: async () => new Uint8Array([9]), save: async (_c: unknown, name: string, bytes: Uint8Array) => { saved.push({ name, bytes }); return `inbox/${name}`; } };
-  const service = new WhatsAppConnectors(store, store.whatsapp, files, writes, factory);
+  /** Each bot's live incarnation, by name (none unless a test sets one). */
+  const lives = new Map<string, string>();
+  const service = new WhatsAppConnectors(store, store.whatsapp, files, writes, factory, undefined, undefined, (c) => lives.get(c.pet));
   service.setHouses([house, { ...house, name: "other" }]);
   /** Pairs a phone: the pairing's client shows a QR, then the phone approves it. */
   const connect = async (input: Record<string, unknown> = {}, me = ME) => {
@@ -47,7 +49,7 @@ function setup(approval?: ConnectorWriteApproval) {
     if (result.status !== "connected") throw new Error(`not connected: ${JSON.stringify(result)}`);
     return { id: result.connection, client };
   };
-  return { store, service, writes, clients, saved, house, connect };
+  return { lives, store, service, writes, clients, saved, house, connect };
 }
 
 test("the WhatsApp Web version is WhatsApp's current one: kept six hours, asked again after a refusal, Baileys' own when it cannot be asked", async () => {
@@ -182,6 +184,33 @@ test("WhatsApp unlinking the device marks it for pairing again and cuts bots off
   await expect(s.service.request(caller, id, "messages.send", { to: "+34600999888", text: "hi" })).rejects.toThrow("pair it again");
   // Reads of what was kept still work.
   expect(await s.service.request(caller, id, "chats.list", {})).toMatchObject({ trust: "external" });
+});
+
+test("Pair again keeps a bound bot that is held back now; a new pairing still can't bind one", async () => {
+  const s = setup(), { id } = await s.connect();
+  s.service.setHouses([{ ...s.house, pets: s.house.pets.filter(p => p.name !== "alice" && p.name !== "worker") }, { ...s.house, name: "other" }]);
+  expect(() => s.service.begin("home", { pets: ["alice"] }, "session")).toThrow("Select configured bots");
+  expect(() => s.service.begin("home", { pets: ["alice"], connection: crypto.randomUUID() }, "session")).toThrow("Connection not found");
+  await s.connect({ pets: ["alice", "bob"], connection: id });
+  expect(s.service.list("home").connections.map(c => c.pets)).toEqual([["alice", "bob"]]);
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(s.service.accounts(caller)).toHaveLength(1);
+});
+
+test("a pairing under way binds no bot deleted meanwhile, nor one made again under its name: a replacement has no access", async () => {
+  const s = setup();
+  s.lives.set("alice", "alice-1"); s.lives.set("bob", "bob-1");
+  const p = s.service.begin("home", { pets: ["alice", "bob"] }, "session");
+  // alice deleted, and a new alice made under her name; bob's incarnation replaced with no forgetBot seen.
+  s.service.forgetBot("home", "alice"); s.lives.set("alice", "alice-2");
+  s.lives.set("bob", "bob-2");
+  const client = s.clients.at(-1)!;
+  client.options.events.qr("2@qr-payload");
+  client.options.events.open(ME);
+  expect(await s.service.poll("home", p.id, "session")).toMatchObject({ status: "connected" });
+  expect(s.service.list("home").connections[0]!.pets).toEqual([]);
+  expect(s.service.accounts(caller)).toEqual([]);
+  expect(s.service.accounts({ ...caller, pet: "bob" })).toEqual([]);
 });
 
 test("bots read chats, messages and contacts; names come from contacts and groups", async () => {

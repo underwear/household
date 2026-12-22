@@ -54,11 +54,13 @@ function setup(store = new SqliteStore(":memory:"), now?: () => number, approval
   const saved: { name: string; bytes: string }[] = [];
   const files = { read: async () => Buffer.from(attachment), save: async (_c: unknown, name: string, bytes: Uint8Array) => { saved.push({ name, bytes: Buffer.from(bytes).toString() }); return ".household/inbox/test.txt"; } };
   const writes = new ConnectorWrites(store, writeApproval);
-  const service = new MailConnectors(store, files, approval, driver, now, writes);
+  /** Each bot's live incarnation, by name (none unless a test sets one). */
+  const lives = new Map<string, string>();
+  const service = new MailConnectors(store, files, approval, driver, now, writes, (c) => lives.get(c.pet));
   service.setHouses([house, { ...house, name: "other" }]);
   const connect = async (policy = "approval", changes: object = {}) => (await service.save("home", { ...config(policy), ...changes })).id;
   const pending = async () => { await waitFor(() => service.list("home").sends.some(s => s.state === "pending")); return service.list("home").sends.find(s => s.state === "pending")!; };
-  return { writes, service, store, house, files, calls, saved, connect, pending, driver, behavior: (f: MailDriver) => { behavior = f; }, attachment: (s: string) => { attachment = s; } };
+  return { lives, writes, service, store, house, files, calls, saved, connect, pending, driver, behavior: (f: MailDriver) => { behavior = f; }, attachment: (s: string) => { attachment = s; } };
 }
 
 test("mail enrollment probes both endpoints; credentials stay on host and blank edit retains them", async () => {
@@ -121,6 +123,20 @@ test("mail grants isolate workspaces, bots and scouts; sideworkers inherit enabl
   }
   s.house.pets[0]!.enabled = false; s.service.setHouses([s.house]);
   expect(s.service.accounts({ ...caller, pet: "worker" })).toEqual([]);
+});
+
+test("a mail connection saved while a bot is deleted and made again under its name binds none of it: the replacement has no access", async () => {
+  const s = setup();
+  s.lives.set("alice", "alice-1"); s.lives.set("bob", "bob-1");
+  let probed: (() => void) | undefined;
+  s.behavior(async (_c, op) => { if (op === "probe") await new Promise<void>(resolve => { probed = resolve; }); return { ok: true }; });
+  const saving = s.service.save("home", { ...config("auto"), pets: ["alice", "bob"] });
+  await waitFor(() => probed !== undefined);
+  s.service.forgetBot("home", "alice"); s.lives.set("alice", "alice-2");
+  probed!();
+  expect((await saving).pets).toEqual(["bob"]);
+  expect(s.service.accounts(caller)).toEqual([]);
+  expect(s.service.accounts({ ...caller, pet: "bob" })).toHaveLength(1);
 });
 
 test("disabled sending and mailbox changes are independently enforced through closed operations", async () => {

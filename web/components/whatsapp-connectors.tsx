@@ -2,7 +2,8 @@ import { CONNECTOR_ACCESS_OPTIONS, connectorAccessWords, type ConnectorWritePoli
 import { useEffect, useRef, useState } from "react";
 import { api, type WhatsAppConnectionView, type WhatsAppConnectorsView, type WhatsAppPollView } from "../api";
 import { Dialog } from "./dialog";
-import { ChoiceList, FormGroup, SwitchList, TextField } from "./fields";
+import { ChoiceList, FormGroup, SwitchList, TextField, type SwitchOption } from "./fields";
+import { withBound } from "./connector-bots";
 
 export const whatsappAccessWords = (c: Pick<WhatsAppConnectionView, "writePolicy">) => connectorAccessWords(c.writePolicy);
 /** «Connected», «Connecting…»: how the linked device is doing right now. */
@@ -29,7 +30,7 @@ const METHODS = [
 /** The name, access and bots of one account; used when adding it and in its settings. */
 function Choices({ name, setName, access, setAccess, pets, setPets, options, placeholder }: {
   name: string; setName: (v: string) => void; access: ConnectorWritePolicy; setAccess: (v: ConnectorWritePolicy) => void;
-  pets: string[]; setPets: (f: (v: string[]) => string[]) => void; options: { value: string; label: string }[]; placeholder: string;
+  pets: string[]; setPets: (f: (v: string[]) => string[]) => void; options: SwitchOption[]; placeholder: string;
 }) {
   return <>
     <TextField label="Name" hint="Optional: how you and your bots tell this account apart, like Personal or Work." value={name} onChange={setName} placeholder={placeholder} maxLength={64} />
@@ -45,7 +46,7 @@ function Choices({ name, setName, access, setAccess, pets, setPets, options, pla
  * fresh; the dialog asks for it every two seconds and closes once the phone approves.
  */
 export function WhatsAppSetup({ house, existing, options, onClose, saved, back }: {
-  house: string; existing?: WhatsAppConnectionView; options: { value: string; label: string }[];
+  house: string; existing?: WhatsAppConnectionView; options: SwitchOption[];
   onClose: () => void; saved: () => Promise<void>; back?: () => void;
 }) {
   const [name, setName] = useState(existing && existing.name !== existing.account && existing.name !== existing.phone ? existing.name : "");
@@ -114,7 +115,7 @@ export function WhatsAppSetup({ house, existing, options, onClose, saved, back }
       {state?.status === "connected" && <p className="hint" role="status">Connected. Loading recent chats…</p>}
     </> : <>
       <p className="dialog-text">{existing ? "Link this account again: it keeps its history. These choices replace its name, access and bots." : "Household joins your WhatsApp as a linked device, like WhatsApp Web, and keeps what it sees from then on (plus the recent history WhatsApp shares when linking). Add more numbers the same way."}</p>
-      <Choices name={name} setName={setName} access={access} setAccess={setAccess} pets={pets} setPets={setPets} options={options} placeholder={existing?.account ?? "Personal"} />
+      <Choices name={name} setName={setName} access={access} setAccess={setAccess} pets={pets} setPets={setPets} options={withBound(options, existing?.pets)} placeholder={existing?.account ?? "Personal"} />
       <ChoiceList label="Pair with" value={method} onChange={v => setMethod(v as "qr" | "code")} options={METHODS} />
       {method === "code" && <TextField label="Phone number" hint="With its country code." value={phone} onChange={setPhone} placeholder="+34600111222" />}
       <p className="hint">Keys and history stay on this computer; what a bot reads goes to its AI provider and chat. This is not an official WhatsApp app: keep sending to what people asked for, as WhatsApp may block numbers that send like robots.</p>
@@ -123,7 +124,7 @@ export function WhatsAppSetup({ house, existing, options, onClose, saved, back }
 }
 
 /** An account's name, access and bots; changes apply at once and cancel sends waiting for approval. */
-export function WhatsAppSettings({ house, connection: c, options, onClose, saved }: { house: string; connection: WhatsAppConnectionView; options: { value: string; label: string }[]; onClose: () => void; saved: () => Promise<void> }) {
+export function WhatsAppSettings({ house, connection: c, options, onClose, saved }: { house: string; connection: WhatsAppConnectionView; options: SwitchOption[]; onClose: () => void; saved: () => Promise<void> }) {
   const [name, setName] = useState(c.name !== c.account && c.name !== c.phone ? c.name : "");
   const [access, setAccess] = useState<ConnectorWritePolicy>(c.writePolicy);
   const [pets, setPets] = useState(c.pets);
@@ -132,6 +133,6 @@ export function WhatsAppSettings({ house, connection: c, options, onClose, saved
     body: `${c.phone}${c.account && c.account !== c.name ? ` (${c.account})` : ""}. ${c.chats} chats and ${c.messages} messages kept. Changes apply right away and cancel messages waiting for your approval.`,
     confirmLabel: "Save", busyLabel: "Saving…",
     onConfirm: async () => { await api.saveWhatsApp(house, c.id, { name: name.trim() || (c.account ?? c.phone), pets, writePolicy: access }); await saved(); },
-    children: <Choices name={name} setName={setName} access={access} setAccess={setAccess} pets={pets} setPets={setPets} options={options} placeholder={c.account ?? c.phone} />,
+    children: <Choices name={name} setName={setName} access={access} setAccess={setAccess} pets={pets} setPets={setPets} options={withBound(options, c.pets)} placeholder={c.account ?? c.phone} />,
   }} />;
 }

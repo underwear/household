@@ -780,26 +780,28 @@ export async function startDaemon(deps: DaemonDeps) {
   let appliedHousehold: Household | undefined;
   // The owner's approval cards (a connector's change, an email), each with its result written on it once over.
   const approvals = approvalCards(chat, () => timezone);
-  const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, (caller) => records.incarnations.current(caller.house, caller.pet)?.id);
+  /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
+  const incarnationOf = (caller: { house: string; pet: string }) => records.incarnations.current(caller.house, caller.pet)?.id;
+  const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf);
   const mailInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const mailOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const mailConnectors = new MailConnectors(records, {
     read: homeAccess.outboxReader(mailOutboxFiles),
     save: homeAccess.inboxSaver(mailInboxFiles),
-  }, approvals.mail, undefined, undefined, connectorWrites, (caller) => records.incarnations.current(caller.house, caller.pet)?.id);
+  }, approvals.mail, undefined, undefined, connectorWrites, incarnationOf);
   const mailRoutes = mailConnectorRoutes(mailConnectors);
-  const microsoftConnectors = new MicrosoftConnectors(records, undefined, undefined, undefined, connectorWrites);
+  const microsoftConnectors = new MicrosoftConnectors(records, undefined, undefined, undefined, connectorWrites, incarnationOf);
   const microsoftRoutes = microsoftConnectorRoutes(microsoftConnectors);
   const googleConnectors = new GoogleConnectors(records, undefined, undefined, undefined, connectorWrites, {
     read: homeAccess.outboxReader(mailOutboxFiles),
     save: homeAccess.inboxSaver(mailInboxFiles),
-  });
+  }, incarnationOf);
   const slackInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const slackOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const slackConnectors = new SlackConnectors(records, undefined, undefined, undefined, {
     read: homeAccess.outboxReader(slackOutboxFiles),
     save: homeAccess.inboxSaver(slackInboxFiles),
-  }, connectorWrites);
+  }, connectorWrites, incarnationOf);
   const googleRoutes = googleConnectorRoutes(googleConnectors);
   const slackRoutes = slackConnectorRoutes(slackConnectors);
   const whatsappInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
@@ -807,12 +809,14 @@ export async function startDaemon(deps: DaemonDeps) {
   const whatsappConnectors = deps.whatsapp ? new WhatsAppConnectors(records, deps.whatsapp, {
     read: homeAccess.outboxReader(whatsappOutboxFiles),
     save: homeAccess.inboxSaver(whatsappInboxFiles),
-  }, connectorWrites, undefined, undefined, text => events.info(text)) : undefined;
+  }, connectorWrites, undefined, undefined, text => events.info(text), incarnationOf) : undefined;
   const whatsappRoutes = whatsappConnectors ? whatsappConnectorRoutes(whatsappConnectors) : async () => undefined;
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
   const connectorRouters: (((request: Request) => Promise<Response | undefined>) & { summary?: (house: string) => ConnectorSummary })[] = [googleRoutes, slackRoutes, microsoftRoutes, mailRoutes, whatsappRoutes];
   /** Every connector's connections, for what they all do alike (stop; forget a deleted bot). */
   const connectorServices = [googleConnectors, microsoftConnectors, mailConnectors, slackConnectors, whatsappConnectors];
+  /** The bots bound to any connection of the workspace, of every connector. */
+  const boundToConnections = (house: string) => connectorServices.flatMap((connectors) => connectors?.boundBots(house) ?? []);
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
@@ -1280,8 +1284,9 @@ export async function startDaemon(deps: DaemonDeps) {
       return homeArchive.refusal(house, [...(ownsHome(house, pet, own) ? [pet] : []), ...ownedWorkers(house, pet, own)].map((name) => homeVolume(house, name)), files); // home-paths: a deletion's checks, on the reload queue
     },
     sideworkersOf: (house, pet) => sideworkers.list(house).filter((worker) => worker.parent === pet).map((worker) => worker.name),
-    leftBehind: async (house, pet) => records.hasBotRecords(house, pet) || ownedWorkers(house, pet, incarnations.held(house, pet)?.id).length > 0 || await homeArchive.exists(homeVolume(house, pet)), // home-paths: looks whether a home is there
-    leftNames: async (house) => [...new Set([...records.botsWithRecords(house), ...(await homeArchive.homes()).filter((home) => home.house === house).map((home) => home.name), ...incarnations.ofHouse(house).filter((each) => each.role === "bot").map((each) => each.name)])],
+    // A connection still binding it counts too: a bot taken out by hand keeps its bindings until it is deleted.
+    leftBehind: async (house, pet) => records.hasBotRecords(house, pet) || ownedWorkers(house, pet, incarnations.held(house, pet)?.id).length > 0 || boundToConnections(house).includes(pet) || await homeArchive.exists(homeVolume(house, pet)), // home-paths: looks whether a home is there
+    leftNames: async (house) => [...new Set([...records.botsWithRecords(house), ...boundToConnections(house), ...(await homeArchive.homes()).filter((home) => home.house === house).map((home) => home.name), ...incarnations.ofHouse(house).filter((each) => each.role === "bot").map((each) => each.name)])],
     // The name's live or dormant incarnation (a bot from before incarnations, out of the config): what a deletion takes.
     incarnation: (house, name) => incarnations.held(house, name)?.id,
     nameInUse,

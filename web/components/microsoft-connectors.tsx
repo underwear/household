@@ -2,7 +2,7 @@ import { CONNECTOR_ACCESS_OPTIONS, connectorAccessWords, connectorWritePolicy, t
 import { useEffect, useRef, useState } from "react";
 import { api, type MicrosoftAuthorizationView, type MicrosoftConnectionView, type MicrosoftConnectorsView } from "../api";
 import { Dialog } from "./dialog";
-import { ChoiceList, FormGroup, SwitchList } from "./fields";
+import { ChoiceList, FormGroup, SwitchList, type SwitchOption } from "./fields";
 
 export const microsoftAccessWords = (c: Pick<MicrosoftConnectionView, "writable" | "writePolicy">) => connectorAccessWords(c.writable ? connectorWritePolicy(c.writePolicy, true) : "disabled");
 export function useMicrosoftConnections(house: string) {
@@ -16,7 +16,7 @@ export function useMicrosoftConnections(house: string) {
 /** Device-code enrollment: only the user code reaches the browser; the host polls and holds the secret device code. */
 export function MicrosoftSetup({ house, ready, existing, options, onClose, saved, back }: {
   house: string; ready: boolean; existing?: MicrosoftConnectionView;
-  options: { value: string; label: string }[]; onClose: () => void; saved: () => Promise<void>; back?: () => void;
+  options: SwitchOption[]; onClose: () => void; saved: () => Promise<void>; back?: () => void;
 }) {
   const [pets, setPets] = useState(existing?.pets ?? []);
   const [access, setAccess] = useState<ConnectorWritePolicy>(connectorWritePolicy(existing?.writePolicy, existing?.writable === true));
@@ -62,7 +62,7 @@ export function MicrosoftSetup({ house, ready, existing, options, onClose, saved
     onConfirm: async () => {
       if (authorization) { reset(); return "stay"; }
       if (!ready) throw new Error("Microsoft isn't set up on this host. Use an official release or configure its OAuth client ID.");
-      const result = await api.authorizeMicrosoft(house, pets, access !== "disabled", access);
+      const result = await api.authorizeMicrosoft(house, pets, access !== "disabled", access, existing?.id);
       if (!mounted.current) { void api.cancelMicrosoft(house, result.id).catch(() => {}); return "stay"; }
       current.current = result; setAuthorization(result); setError(""); return "stay";
     },

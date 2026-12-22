@@ -13,6 +13,7 @@ import type { WhatsAppConnectionView } from "../api";
 import { workspacePath, redirect } from "../router";
 import { Dialog, useDialog } from "./dialog";
 import { ChoiceList, FormGroup, SwitchList } from "./fields";
+import { sharable } from "./connector-bots";
 import { Cell, List, ListRow, Page, Section } from "./layout";
 import { relative } from "./bot-crons";
 
@@ -203,7 +204,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
           ))}
         </List>
       </Section>
-      {setup?.type === "mail" && <MailSetup key={setup.mail?.id ?? "new"} house={house.name} existing={setup.mail} options={sharable(house)} waiting={setup.mail ? waiting(setup.mail) : 0}
+      {setup?.type === "mail" && <MailSetup key={setup.mail?.id ?? "new"} house={house.name} existing={setup.mail} options={sharable(house, setup.mail?.pets)} waiting={setup.mail ? waiting(setup.mail) : 0}
         back={setup.mail ? undefined : () => setSetup({})} onClose={() => setSetup(undefined)}
         saved={async () => { await mail.refresh(); notify(setup.mail ? "Mail settings saved" : "Mail connected"); }} />}
       {setup?.type === "whatsapp" && <WhatsAppSetup key={setup.whatsapp?.id ?? "new"} house={house.name} existing={setup.whatsapp} options={sharable(house)}
@@ -213,7 +214,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
         saved={async () => { await whatsapp.refresh(); notify("WhatsApp settings saved"); }} />}
       {setup && setup.type !== "mail" && setup.type !== "slack" && setup.type !== "microsoft" && setup.type !== "whatsapp" && <ConnectorSetup onWhatsApp={() => setSetup({ type: "whatsapp" })} onMail={() => setSetup({ type: "mail" })} onMicrosoft={() => setSetup({ type: "microsoft" })} onSlack={() => setSetup({ type: "slack" })} house={house} ready={!!view?.ready} existing={setup.existing} onClose={() => setSetup(undefined)} />}
       {setup?.type === "microsoft" && <MicrosoftSetup key={setup.microsoft?.id ?? "new"} house={house.name} ready={!!microsoft.ready} existing={setup.microsoft}
-        options={sharable(house)} back={setup.microsoft ? undefined : () => setSetup({})} onClose={() => setSetup(undefined)}
+        options={sharable(house, setup.microsoft?.pets)} back={setup.microsoft ? undefined : () => setSetup({})} onClose={() => setSetup(undefined)}
         saved={async () => { await microsoft.refresh(); notify("Microsoft To Do connected"); }} />}
       {setup?.type === "slack" && (
         <SlackSetup
@@ -333,8 +334,6 @@ function ConnectionRow({ house, type, title, sub, connection: c, notices = [], s
   );
 }
 
-/** The bots an account can be shared with: sideworkers follow their parent, so they are not listed. */
-const sharable = (house: WorkspaceView) => house.pets.filter((p) => !p.sideworker).map((p) => ({ value: p.name, label: `${p.emoji ?? "🤖"} ${p.title}` }));
 
 /**
  * Add connector, in two steps: what to connect, then the provider's form (services and bots), which leaves for its
@@ -367,7 +366,7 @@ export function ConnectorSetup({ house, ready, existing, onClose, onSlack, onMic
             return "stay";
           }
           if (!services.length) throw new Error("Choose at least one service.");
-          const { url } = await api.connectGoogle(house.name, services, pets, access !== "disabled", access);
+          const { url } = await api.connectGoogle(house.name, services, pets, access !== "disabled", access, existing?.id);
           window.location.assign(url);
           return "stay";
         },
@@ -399,7 +398,7 @@ export function ConnectorSetup({ house, ready, existing, onClose, onSlack, onMic
                 <SwitchList label="Google services" options={SERVICES.map((s) => ({ value: s.id, label: s.label, description: s[access === "disabled" ? "read" : "write"] }))} on={services} onToggle={(id) => setServices(toggle(services, id as GoogleService))} />
               </FormGroup>
               <FormGroup title="Bot access">
-                <SwitchList label="Bot access" options={sharable(house)} on={pets} onToggle={(id) => setBots(toggle(pets, id))} />
+                <SwitchList label="Bot access" options={sharable(house, existing?.pets)} on={pets} onToggle={(id) => setBots(toggle(pets, id))} />
                 <p className="hint">Optional: with none, the account stays private until you grant access.</p>
               </FormGroup>
               <p className="hint">
@@ -416,7 +415,7 @@ export function ConnectorSetup({ house, ready, existing, onClose, onSlack, onMic
 }
 
 /** Which bots may use one account; Google's take effect on a bot's next request, Slack's at once. */
-function BotAccess({ house, title, body, pets: initial, policy: initialPolicy, onClose, save }: { house: WorkspaceView; title: string; body: string; pets: string[]; policy: ConnectorWritePolicy; onClose: () => void; save: (pets: string[], policy: ConnectorWritePolicy) => Promise<void> }) {
+export function BotAccess({ house, title, body, pets: initial, policy: initialPolicy, onClose, save }: { house: WorkspaceView; title: string; body: string; pets: string[]; policy: ConnectorWritePolicy; onClose: () => void; save: (pets: string[], policy: ConnectorWritePolicy) => Promise<void> }) {
   const [pets, setBots] = useState(initial);
   const [policy, setPolicy] = useState(initialPolicy);
   return (
@@ -432,7 +431,7 @@ function BotAccess({ house, title, body, pets: initial, policy: initialPolicy, o
           <>
             <ChoiceList label="Access" value={policy} onChange={value => setPolicy(value as ConnectorWritePolicy)} options={[...CONNECTOR_ACCESS_OPTIONS]} />
             <p className="hint">Changing this mode cancels pending approvals. If the account lacks write permissions, reconnect it to grant them.</p>
-            <SwitchList label="Bot access" options={sharable(house)} on={pets} onToggle={(id) => setBots(toggle(pets, id))} />
+            <SwitchList label="Bot access" options={sharable(house, initial)} on={pets} onToggle={(id) => setBots(toggle(pets, id))} />
             <p className="hint">Sideworkers get their parent's access. Scouts never have any.</p>
           </>
         ),
