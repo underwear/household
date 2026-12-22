@@ -1,38 +1,31 @@
-import { channelName, type ChannelKinds } from "../core/channels";
 import { HouseholdError } from "../core/errors";
-import type { House } from "../core/household";
 
 /**
- * What the applied config gives a messenger's bot to for good: a channel or an inbox. Only a policy, for the readers
- * for a while (a list of a bot's groups, the setup's wait): they never take a bot so given. Who reads a bot is the
- * lock's (`BotReservations.acquire`), never this.
+ * A reader of a messenger's bot for good: a channel's poller or an inbox. It takes the bot's lock once, as it starts,
+ * waiting as long as it takes, and holds it for its whole run. `words`: who it is now (read live, so a bot moved to
+ * another workspace or channel is named as it is).
  */
-export interface BotOwner {
+export interface LongReader {
   kind: "channel" | "inbox";
-  house: string;
-  /** The channel's or inbox's name, for the words of a refusal. */
-  name: string;
+  words: () => string;
 }
 
 /**
- * A reader of a bot, as it holds the bot's lock: a channel's poller or an inbox's read (for good), or the setup's wait
- * or a list of a bot's groups (for a while: `stop` ends its reads, `why` said to whoever looks at it, and resolves once
- * they have ended, its last confirmation with the messenger included; its lock is let go then, by the reader).
+ * A reader for a while: the setup's wait for a new bot's first message, or a list of a bot's groups. It takes only a
+ * bot nothing reads or wants to, and gives way: `stop` ends its reads (`why` said to whoever looks at it) at once and
+ * returns; it lets the lock go itself once they have settled.
  */
-export type BotReader = BotOwner | { kind: "setup" | "watch"; stop: (why: string) => Promise<void> };
+export interface ShortReader {
+  kind: "setup" | "watch";
+  stop: (why: string) => void;
+}
 
-type Temporary = Extract<BotReader, { stop: unknown }>;
-/** A reader for a while: the setup's wait, a list of a bot's groups. */
-const temporary = (reader: BotReader): reader is Temporary => reader.kind === "setup" || reader.kind === "watch";
+export type BotReader = LongReader | ShortReader;
 
-/** An owner in words: "workspace work's channel Family". */
-export const ownerWords = (owner: BotOwner) => `workspace ${owner.house}'s ${owner.kind} ${owner.name}`;
+const short = (reader: BotReader): reader is ShortReader => reader.kind === "setup" || reader.kind === "watch";
 
 /** A reader in words. */
-const readerWords = (reader: BotReader) => (temporary(reader) ? (reader.kind === "setup" ? "the setup" : "a list of this bot's groups") : ownerWords(reader));
-
-/** Why a reader for a while stops for `next`. */
-const stopWords = (next: BotReader) => (temporary(next) ? (next.kind === "setup" ? "the setup watches this bot now" : "another list of this bot's groups reads it now") : `${ownerWords(next)} reads this bot now`);
+const readerWords = (reader: BotReader) => (short(reader) ? (reader.kind === "setup" ? "the setup" : "a list of this bot's groups") : reader.words());
 
 interface Held {
   reader: BotReader;
@@ -40,80 +33,96 @@ interface Held {
   released: Promise<void>;
 }
 
+/** Waits until `promise` settles or `signal` aborts. */
+function until(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = () => {
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    signal.addEventListener("abort", done, { once: true });
+    void promise.then(done, done);
+  });
+}
+
 /**
- * One lock per messenger bot (by `<platform>:<bot>`: `channelBotKey`, `inboxBotKey`), held by the reader that actually
- * reads it: Telegram gives a bot's updates to one reader at a time (a second one cuts the first one's poll short, 409)
- * and forgets what a reader confirmed. A reader takes the lock before its first read and lets it go itself, only once
- * its last read has settled (stopped, and its poll under way returned): stopping a reader lets nothing go. Taking a
- * held lock waits for it to be let go, `waitMs` at most; a reader that could not take it does not read (what was a
- * channel's or an inbox's is said by `settle`). A reader for a while holding it is stopped for any other reader, and
- * the bots the applied config gives a channel or an inbox (`own`) are never taken by one. So at most one read per bot
- * is ever under way, whatever reloads, failures and slow reads come in whatever order.
+ * One lock per messenger bot (by `<platform>:<bot>`: `channelBotKey`, `inboxBotKey`), held by the reader that reads it:
+ * Telegram gives a bot's updates to one reader at a time (a second one cuts the first one's poll short, 409) and
+ * forgets what a reader confirmed. Every reader lets the lock go itself, only once its last read has settled: stopping
+ * it lets nothing go, so at most one read per bot is ever under way.
+ *
+ * A reader for good (`hold`) waits for the lock in the background as long as it takes (stopped, it stops waiting),
+ * says after `waitMs` who it waits for, and reads the moment it has it; a reader for a while holding it is stopped for
+ * it. A reader for a while (`take`) never waits on one for good: it is refused while one holds or wants the bot, and
+ * stops another reader for a while (waiting `waitMs` at most for it to let go). Nothing waits on a reader for a while
+ * with no end, and no reload waits on any lock.
  */
 export class BotReservations {
-  private owners = new Map<string, BotOwner>();
   private readonly held = new Map<string, Held>();
-  private readonly attempts = new Set<Promise<unknown>>();
-  private refused: string[] = [];
+  /** The readers for good waiting for each bot. */
+  private readonly wanting = new Map<string, Set<LongReader>>();
 
   constructor(private readonly waitMs = 5_000) {}
-
-  /** What the applied config gives `bot` to (a channel, an inbox): a policy for the readers for a while, nothing more. */
-  ownerOf(bot: string): BotOwner | undefined {
-    return this.owners.get(bot);
-  }
 
   /** Who holds `bot`'s lock now, reading it. */
   holderOf(bot: string): BotReader | undefined {
     return this.held.get(bot)?.reader;
   }
 
-  /** What the applied config gives its bots to: a reader for a while of one of them stops (and lets it go) first. */
-  async own(owners: ReadonlyMap<string, BotOwner>): Promise<void> {
-    this.owners = new Map(owners);
-    await Promise.all([...this.held].filter(([bot, { reader }]) => owners.has(bot) && temporary(reader)).map(([bot, held]) => this.drop(bot, held, `${ownerWords(owners.get(bot)!)} reads this bot now`)));
-  }
-
   /**
-   * `reader` takes `bot`'s lock: at once when nobody holds it; once a reader for a while holding it has stopped and let
-   * it go; else once its holder lets it go, `waitMs` at most. Resolves to the letting go, for the reader to call once
-   * its last read has settled; undefined when it could not take it in time, or `signal` aborted first.
+   * `reader`, for good, takes `bot`'s lock, waiting for whoever holds it to let it go (a reader for a while is stopped
+   * for it), with no end but `signal`. After `waitMs` still waiting, `waiting` is told who holds it (again whenever that
+   * changes). Resolves to the letting go, for the reader to call once its last read has settled; undefined: stopped.
    */
-  acquire(bot: string, reader: BotReader, signal?: AbortSignal): Promise<(() => void) | undefined> {
-    const attempt = this.acquiring(bot, reader, signal);
-    this.attempts.add(attempt);
-    void attempt.finally(() => this.attempts.delete(attempt));
-    return attempt;
-  }
-
-  private async acquiring(bot: string, reader: BotReader, signal?: AbortSignal): Promise<(() => void) | undefined> {
-    const deadline = Date.now() + this.waitMs;
-    for (;;) {
-      if (signal?.aborted) return undefined;
+  async hold(bot: string, reader: LongReader, signal: AbortSignal, waiting?: (holder: string) => void): Promise<(() => void) | undefined> {
+    const wanting = this.wanting.get(bot) ?? this.wanting.set(bot, new Set()).get(bot)!;
+    wanting.add(reader);
+    let late = false;
+    let told: string | undefined;
+    const tell = () => {
       const held = this.held.get(bot);
-      if (!held) return this.hold(bot, reader);
-      if (temporary(held.reader)) {
-        await this.drop(bot, held, stopWords(reader));
-        continue;
+      if (!late || !held) return;
+      const words = readerWords(held.reader);
+      if (words !== told) waiting?.((told = words));
+    };
+    const timer = setTimeout(() => { late = true; tell(); }, this.waitMs);
+    try {
+      for (;;) {
+        if (signal.aborted) return undefined;
+        const held = this.held.get(bot);
+        if (!held) return this.lock(bot, reader);
+        if (short(held.reader)) held.reader.stop(`${reader.words()} reads this bot now`);
+        tell();
+        await until(held.released, signal);
       }
-      const left = deadline - Date.now();
-      if (left <= 0) {
-        if (!temporary(reader)) this.refused.push(`${ownerWords(reader)}: ${readerWords(held.reader)} still reads its bot, so it does not start yet; the next reload tries again`);
-        return undefined;
-      }
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
-      await Promise.race([
-        held.released,
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, left); }),
-        new Promise<void>((resolve) => { onAbort = () => resolve(); signal?.addEventListener("abort", onAbort, { once: true }); }),
-      ]);
+    } finally {
       clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      wanting.delete(reader);
+      if (wanting.size === 0) this.wanting.delete(bot);
     }
   }
 
-  private hold(bot: string, reader: BotReader): () => void {
+  /**
+   * A reader for a while takes `bot`'s lock: refused while a reader for good holds or wants it; another reader for a
+   * while holding it is stopped first (given `waitMs` to let it go, else this one is refused).
+   */
+  async take(bot: string, reader: ShortReader): Promise<() => void> {
+    for (let deadline = Date.now() + this.waitMs; ;) {
+      const wanted = [...this.wanting.get(bot) ?? []][0];
+      if (wanted) throw new HouseholdError(`${wanted.words()} is about to read this bot, and a bot has one reader: nothing else may read it now`);
+      const held = this.held.get(bot);
+      if (!held) return this.lock(bot, reader);
+      if (!short(held.reader)) throw new HouseholdError(`${held.reader.words()} reads this bot, and a bot has one reader: nothing else may read it now`);
+      const left = deadline - Date.now();
+      if (left <= 0) throw new HouseholdError(`${readerWords(held.reader)} still reads this bot: try again in a moment`);
+      held.reader.stop(reader.kind === "setup" ? "the setup watches this bot now" : "another list of this bot's groups reads it now");
+      const timeout = AbortSignal.timeout(left);
+      await until(held.released, timeout);
+    }
+  }
+
+  private lock(bot: string, reader: BotReader): () => void {
     let letGo!: () => void;
     const held: Held = { reader, released: new Promise<void>((resolve) => { letGo = resolve; }) };
     this.held.set(bot, held);
@@ -122,64 +131,4 @@ export class BotReservations {
       letGo();
     };
   }
-
-  /**
-   * A reader for a while (`setup`, `watch`) takes `bot`'s lock: refused when the applied config gives the bot to a
-   * channel or an inbox, or when its holder does not let it go in time.
-   */
-  async take(bot: string, reader: Temporary): Promise<() => void> {
-    const refuse = (owner: BotOwner) => new HouseholdError(`${ownerWords(owner)} reads this bot: nothing else may`);
-    const owner = this.owners.get(bot);
-    if (owner) throw refuse(owner);
-    const release = await this.acquire(bot, reader);
-    if (!release) throw new HouseholdError(`${readerWords(this.held.get(bot)?.reader ?? reader)} still reads this bot: try again in a moment`);
-    const now = this.owners.get(bot);
-    if (now) {
-      release();
-      throw refuse(now);
-    }
-    return release;
-  }
-
-  /** A channel of `bot` is about to be saved: a reader for a while of it stops (and lets it go) first. */
-  async yield(bot: string): Promise<void> {
-    const held = this.held.get(bot);
-    if (held && temporary(held.reader)) await this.drop(bot, held, "a channel of this bot was saved");
-  }
-
-  /**
-   * Resolves once every taking of a lock under way has taken it or given up, to what the channels and inboxes that
-   * gave up since it was last asked were told (a reload's warnings).
-   */
-  async settle(): Promise<string[]> {
-    while (this.attempts.size > 0) await Promise.allSettled([...this.attempts]);
-    const refused = this.refused;
-    this.refused = [];
-    return refused;
-  }
-
-  private async drop(bot: string, held: Held, why: string): Promise<void> {
-    if (temporary(held.reader)) await held.reader.stop(why);
-    await held.released;
-    if (this.held.get(bot) === held) this.held.delete(bot);
-  }
-}
-
-/**
- * The bots the houses' channels and inboxes are given, by bot (`channelBotKey`, `inboxBotKey`): what `own` is told at
- * a reload. A built-in channel reads no bot.
- */
-export function botOwners(houses: readonly House[], kinds: ChannelKinds, channelBot: (kind: string, token: string) => string | undefined, inboxBot: (source: { kind: string; token?: unknown }) => string | undefined): Map<string, BotOwner> {
-  const owners = new Map<string, BotOwner>();
-  for (const house of houses) {
-    for (const channel of house.channels) {
-      const bot = kinds.get(channel.kind)?.builtin ? undefined : channelBot(channel.kind, channel.token);
-      if (bot !== undefined && !owners.has(bot)) owners.set(bot, { kind: "channel", house: house.name, name: channelName(kinds, channel) });
-    }
-    for (const inbox of house.inboxes ?? []) {
-      const bot = inboxBot(inbox.source);
-      if (bot !== undefined && !owners.has(bot)) owners.set(bot, { kind: "inbox", house: house.name, name: inbox.name });
-    }
-  }
-  return owners;
 }

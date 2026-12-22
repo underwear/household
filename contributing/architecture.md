@@ -347,16 +347,15 @@ listed from that channel (`Channel.seenChats`), never polled a second time; any 
 (`chatWatchers` in `app/channel-fields.ts`) for a bounded time.
 **One reader per bot** (`app/bot-reservations.ts`): Telegram gives a bot's updates to one reader at a time, so the
 daemon holds one lock per bot (`channelBotKey`/`inboxBotKey` in `app/kinds.ts`, from `PlatformSpec.botOf`), held by the
-reader that actually reads it: a channel's poller (`TelegramBot`'s `hold`, from `openChannels`) for as long as it polls,
-an inbox (`HouseInboxes`' `hold`) for each read, the setup's wait and a chat list for as long as they watch. A reader
-takes the lock before its first read and lets it go itself once its last read has settled; stopping it lets nothing
-go. Taking a held lock waits for it (5 s at most): a channel that could not take it does not poll yet, said by the
-reload (`BotReservations.settle`), and the next reload tries again (`TelegramBot.resume`); an inbox read is refused
-and checked again later. A reader for a while is stopped for anyone else, and never takes a bot the applied config
-gives a channel or an inbox (`BotReservations.own`, a policy only). So at most one read of a bot is ever under way,
-whatever reloads, failures and slow reads come in whatever order; nothing is inferred from the config about who reads.
-A reader that takes a bot over says the subscription it wants (`allowed_updates`): Telegram keeps the last one a reader
-gave. `house onboard` watches a new bot through the daemon's own setup wait when a daemon runs.
+reader that actually reads it. A reader for good, a channel's poller (`TelegramBot`'s `hold`, from `openChannels`) or an
+inbox (`HouseInboxes`' lease), takes it once as it starts and holds it for its whole run, between its reads too; it
+waits for it in the background as long as it takes, says after 5 s who it waits for (the channel's or inbox's problem;
+not running meanwhile), and reads the moment it has it. A reader for a while (the setup's wait, a chat list) never
+waits on one for good: it is refused while one holds or wants the bot, and is stopped for one, its lookups cut short.
+Every reader lets the lock go itself, once its last read has settled; stopping it lets nothing go. So at most one read
+of a bot is ever under way, whatever reloads, failures and slow reads come in whatever order, and no reload waits on a
+lock. A reader that takes a bot over says the subscription it wants (`allowed_updates`): Telegram keeps the last one a
+reader gave. `house onboard` watches a new bot through the daemon's own setup wait when a daemon runs.
 Today: Telegram (several kinds), Slack, an HTTP endpoint, and the built-in web chat.
 
 The flow of a message:

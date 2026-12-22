@@ -213,6 +213,11 @@ export class TelegramChannel implements Channel, BotChat {
     return this.bot.leave(this);
   }
 
+  /** Why it does not receive now: its bot waits for another reader of it to stop (`TelegramBot.problem`). */
+  readerProblem(): string | undefined {
+    return this.bot.problem();
+  }
+
   /** The groups its bot has seen while it polled (every channel of the bot sees the same). */
   seenChats(): SeenChat[] {
     return this.bot.seenChats();

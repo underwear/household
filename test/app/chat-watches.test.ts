@@ -1,12 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
-import { BotReservations, botOwners, type BotOwner } from "../../src/app/bot-reservations";
+import { BotReservations } from "../../src/app/bot-reservations";
 import { chatWatchers } from "../../src/app/channel-fields";
 import { openChannels } from "../../src/app/channels";
 import { Chat } from "../../src/app/chat";
 import { ChatWatches, type WatchedBot } from "../../src/app/chat-watches";
 import { Dialogs } from "../../src/app/dialogs";
-import { channelBotKey, inboxBotKey, knownChannelKinds } from "../../src/app/kinds";
+import { channelBotKey } from "../../src/app/kinds";
 import { Onboarding } from "../../src/app/onboarding";
 import type { SeenChat } from "../../src/core/channel";
 import type { ChannelConfig, WatchChats } from "../../src/core/channels";
@@ -52,13 +52,17 @@ function watches(live: (house: string) => { chats: SeenChat[]; running: boolean 
 
 const of = (watcher: WatchChats, token = TOKEN): WatchedBot => ({ token, bot: BOT, platform: "telegram", watcher });
 const group = (id: string, title: string, at = 1, by?: number): SeenChat => ({ id, title, type: "group", at, ...(by === undefined ? {} : { by: String(by) }) });
-const owned = (owner: BotOwner) => new Map([[BOT, owner]]);
+/** A reader for good (a channel's poller, an inbox) of the bot, as `words`: it holds the bot from now, until `stop`. */
+function longReader(reservations: BotReservations, words: string, kind: "channel" | "inbox" = "channel") {
+  const abort = new AbortController();
+  const holding = reservations.hold(BOT, { kind, words: () => words }, abort.signal);
+  return { holding, stop: async () => { abort.abort(); (await holding)?.(); } };
+}
 
 test("a bot a channel of the workspace runs is not read again: the list is what its channels see, or that the channel isn't running", async () => {
   const { watcher, runs } = fakeWatcher();
   let running = true;
-  const { made, reservations } = watches(() => ({ chats: [group("-42", "Family", 1, OLEG)], running }));
-  await reservations.own(owned({ kind: "channel", house: "work", name: "DM" }));
+  const { made } = watches(() => ({ chats: [group("-42", "Family", 1, OLEG)], running }));
   const id = await made.start("work", of(watcher));
   expect(made.status("work", id)).toEqual({ status: "live", chats: [{ id: "-42", title: "Family", type: "group", at: 1, byOwner: true }] });
   running = false;
@@ -66,14 +70,24 @@ test("a bot a channel of the workspace runs is not read again: the list is what 
   expect(runs).toEqual([]); // no second reader
 });
 
-test("a bot an inbox reads, or another workspace's channel, in any workspace, is refused: one reader per bot", async () => {
+test("a bot an inbox reads, or another workspace's channel, in any workspace, is refused at once: one reader per bot", async () => {
   const { watcher, runs } = fakeWatcher();
   const { made, reservations } = watches();
-  await reservations.own(owned({ kind: "inbox", house: "work", name: "updates" }));
+  const inbox = longReader(reservations, "workspace work's inbox updates", "inbox");
+  await inbox.holding;
   await expect(made.start("work", of(watcher))).rejects.toThrow("workspace work's inbox updates reads this bot, and a bot has one reader");
-  await reservations.own(owned({ kind: "channel", house: "home", name: "DM" }));
+  await inbox.stop();
+  const channel = longReader(reservations, "workspace home's channel DM");
+  await channel.holding;
   await expect(made.start("work", of(watcher))).rejects.toThrow("workspace home's channel DM reads this bot");
+  // One that waits for the bot (another holds it) is not passed by a list either.
+  const waiting = longReader(reservations, "workspace home's inbox updates", "inbox");
+  await channel.stop();
+  await expect(made.start("work", of(watcher))).rejects.toThrow(/workspace home's inbox updates (is about to read|reads) this bot/);
+  await waiting.stop();
   expect(runs).toEqual([]);
+  // A channel of this workspace the config gives the bot but that does not run yet: refused, never watched meanwhile.
+  await expect(made.start("work", of(watcher), true)).rejects.toThrow("this bot's channel is not running yet");
 });
 
 test("a bot nothing owns is watched: the owner's groups first, a stranger's of the same name after and marked; titles safe to show; never its token", async () => {
@@ -133,19 +147,20 @@ test("one reader per bot: of two lists of it started at once, one reads; a later
   expect(made.status("work", third).status).toBe("watching");
 });
 
-test("a channel or an inbox of the bot in ANY workspace, by a reload, a setup or a hand edit, stops the watch before it reads; a saved channel too", async () => {
+test("a channel or an inbox of the bot in ANY workspace, starting, stops the watch and reads only once the watch's reads have ended", async () => {
   const { watcher, runs } = fakeWatcher([group("-1", "Family")]);
   const { made, reservations } = watches();
   const id = await made.start("work", of(watcher));
-  // A reload opens another workspace's channel on the bot (its setup, or a hand edit): the watch's reads end first.
-  await reservations.own(owned({ kind: "channel", house: "home", name: "DM" }));
-  expect(runs[0]!.ended).toBe(true);
+  await waitFor(() => runs.length === 1);
+  // Another workspace's channel on the bot starts (a reload, its setup, a hand edit): the watch gives way, at once.
+  const channel = longReader(reservations, "workspace home's channel DM");
   expect(made.status("work", id)).toMatchObject({ status: "ended", note: "workspace home's channel DM reads this bot now" });
-  await reservations.own(new Map());
-  const again = await made.start("work", of(watcher));
-  await reservations.yield(BOT); // a channel of it about to be saved
-  expect(runs[1]!.ended).toBe(true);
-  expect(made.status("work", again)).toMatchObject({ status: "ended", note: "a channel of this bot was saved" });
+  expect(runs[0]!.ended).toBe(false); // its last confirmation still under way...
+  expect(reservations.holderOf(BOT)?.kind).toBe("watch"); // ...so the channel waits for it
+  await channel.holding;
+  expect(runs[0]!.ended).toBe(true);
+  expect(reservations.holderOf(BOT)?.kind).toBe("channel");
+  await channel.stop();
 });
 
 test("the setup's wait for a bot and a list of its groups take it from each other, each once the other's reads have ended", async () => {
@@ -163,7 +178,7 @@ test("the setup's wait for a bot and a list of its groups take it from each othe
     },
     checkGroup: async (_token, chat) => ({ id: chat, title: "Home", problems: [] }),
     apply: async () => {},
-    reserve: async (kind, token, stop) => reservations.take(channelBotKey(kind, token)!, { kind: "setup", stop }),
+    reserve: async (kind, token, stop) => reservations.take(channelBotKey(kind, token)!, { kind: "setup", stop: (why) => void stop(why) }),
   });
   stops.push(() => onboarding.stopAll());
   const listen = onboarding.listen(TOKEN, "lab", "telegram-dm", "@bot");
@@ -176,13 +191,15 @@ test("the setup's wait for a bot and a list of its groups take it from each othe
   await waitFor(() => waits.length === 2);
   expect(runs[0]!.ended).toBe(true);
   expect(made.status("work", id)).toMatchObject({ status: "ended", note: "the setup watches this bot now" });
-  // An inbox owns it: the setup's wait stops, and a new one is refused.
-  await reservations.own(owned({ kind: "inbox", house: "home", name: "updates" }));
+  // An inbox takes it: the setup's wait stops, and a new one is refused at once.
+  const inbox = longReader(reservations, "workspace home's inbox updates", "inbox");
+  await inbox.holding;
   expect(waits[1]!.ended).toBe(true);
   onboarding.relisten(listen);
   await waitFor(() => onboarding.status(listen).status === "failed");
-  expect(onboarding.status(listen).error).toBe("workspace home's inbox updates reads this bot: nothing else may");
+  expect(onboarding.status(listen).error).toBe("workspace home's inbox updates reads this bot, and a bot has one reader: nothing else may read it now");
   expect(waits).toHaveLength(2);
+  await inbox.stop();
 });
 
 test("a watch nobody asks about stops reading (the form closed), and is forgotten later", async () => {
@@ -197,18 +214,6 @@ test("a watch nobody asks about stops reading (the form closed), and is forgotte
   expect(() => made.status("work", idle)).toThrow(NotFoundError);
 });
 
-test("the applied config's channels and inboxes own their bots, by bot whatever its token; a built-in channel owns none", () => {
-  const house = (name: string, channels: ChannelConfig[], inboxes: House["inboxes"] = []): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels, inboxes });
-  const owners = botOwners([
-    house("work", [{ kind: "telegram-dm", token: TOKEN, chat: String(OLEG), pets: [] }, { kind: "web", token: "", chat: "web:admin", pets: [] }]),
-    house("home", [{ kind: "telegram-group", token: "123456:another-token-of-the-same-bot-000", chat: "-100123456789", pets: [] }], [{ name: "updates", title: "Updates", enabled: true, intervalSeconds: 60, channel: "1", pets: [], source: { kind: "telegram-bot", token: "777:inbox-token-0123456789abcdefghij" } } as never]),
-  ], knownChannelKinds(), channelBotKey, inboxBotKey);
-  expect([...owners]).toEqual([
-    [BOT, { kind: "channel", house: "work", name: "Telegram Bot DM" }],
-    ["telegram:777", { kind: "inbox", house: "home", name: "updates" }],
-  ]);
-});
-
 test("with the daemon's chat and a Bot API that answers a second reader with a 409: a watch, then a channel of its bot in another workspace, never read at once", async () => {
   const records = new SqliteStore(":memory:");
   stops.push(() => records.close());
@@ -216,17 +221,14 @@ test("with the daemon's chat and a Bot API that answers a second reader with a 4
   stops.push(api.stop);
   const events = new EventLog(join(tempDir(), "events.jsonl"), () => {});
   const delivery = { send: () => ({ activity: "idle" as const, queued: 1 }), answered: () => {}, interrupt: async () => ({ status: "idle" as const }), reject: () => true };
-  const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url }), events, new Dialogs(events), records);
-  stops.push(() => chat.stop());
   const reservations = new BotReservations();
+  const chat = new Chat(delivery, openChannels({ state: records, events, telegramApi: api.url, reservations }), events, new Dialogs(events), records);
+  stops.push(() => chat.stop());
   const made = new ChatWatches({ reservations, live: (house, bot) => chat.seenChats(house, bot), taken: () => [], owners: () => [String(OLEG)] });
   stops.push(() => made.stopAll());
   const dm: ChannelConfig = { kind: "telegram-dm", token: TOKEN, chat: String(OLEG), pets: ["sibling"] };
   const house = (name: string, channels: ChannelConfig[]): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [{ platform: "telegram", id: String(OLEG) }] }, channels });
-  const reload = async (houses: House[]) => {
-    await reservations.own(botOwners(houses, knownChannelKinds(), channelBotKey, inboxBotKey)); // as the daemon's reload does
-    await chat.setHouses(houses);
-  };
+  const reload = (houses: House[]) => chat.setHouses(houses);
   const watcher = chatWatchers(api.url).get("telegram-plain-group")!;
 
   // A new bot: workspace work watches it, and sees the group the owner adds it to.

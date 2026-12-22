@@ -174,6 +174,11 @@ export interface Channel {
    * newest first), read from what the channel receives anyway: never a second connection to the messenger.
    */
   seenChats?(): SeenChat[];
+  /**
+   * Optional: why it does not receive now, while it would: its messenger's bot is still read by another reader of this
+   * Household, which it waits for (it receives the moment that stops). Undefined: it receives.
+   */
+  readerProblem?(): string | undefined;
   /** Whether sender `ref` is the person the config names by `id` (in `people.owners`: a Telegram user id, …). */
   isSender(ref: SenderRef, id: string): boolean;
   /**

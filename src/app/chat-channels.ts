@@ -251,9 +251,10 @@ export class ChatChannels {
     }
   }
 
-  /** Why the house's channel (by key) is not open, when the config lists it and it could not open. */
+  /** Why the house's channel (by key) does not receive: it could not open, or it waits for its bot's other reader to stop. */
   problem(house: string, key: string): string | undefined {
-    return this.lines.get(house)?.problems.get(key);
+    const line = this.lines.get(house);
+    return line?.problems.get(key) ?? line?.channels.get(key)?.readerProblem?.();
   }
 
   /**
@@ -267,7 +268,7 @@ export class ChatChannels {
     const chats = new Map<string, SeenChat>();
     const open = on.flatMap((config) => line.channels.get(channelKey(config)) ?? []);
     for (const channel of open) for (const chat of channel.seenChats?.() ?? []) if (!chats.has(chat.id)) chats.set(chat.id, chat);
-    return { chats: [...chats.values()].sort((a, b) => b.at - a.at), running: open.length > 0 };
+    return { chats: [...chats.values()].sort((a, b) => b.at - a.at), running: open.some((channel) => channel.readerProblem?.() === undefined) };
   }
 
   /** Household's ids of the house's channels, minted in config order the first time a channel is seen. */
