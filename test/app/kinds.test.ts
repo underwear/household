@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
 import { checkFields } from "../../src/app/channel-fields";
 import { withBuiltinChannels } from "../../src/app/channels";
-import { botKeyProblems, channelBotKey, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems } from "../../src/app/kinds";
+import { botKeyProblems, channelBotKey, configCheck, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems } from "../../src/app/kinds";
 import { isTelegramId } from "../../src/channel-adapters/telegram";
 import { audienceOf, BUILTIN_OWNER_PLATFORMS, ownerPlatformNames, platformOf, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { knownAgents } from "../../src/app/agents";
+import { callerOwner } from "../../src/core/channels";
+import { ConfigStore } from "../../src/infra/config-store";
+import { tempDir } from "../helpers";
 
 const dm: ChannelConfig = { kind: "telegram-private", token: "b", chat: "100200300", pets: [] };
 const house = (owners: House["people"]["owners"], channels = [dm]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners }, channels });
@@ -84,7 +90,18 @@ test("a bot serves one workspace on one token, whatever kind of channel runs it:
   expect(inboxBotKey({ kind: "rss" })).toBeUndefined();
   expect(botKeyProblems([workspace("work", [{ kind: "telegram-dm", token: A, chat: "1" }, { kind: "telegram-group", token: A, chat: "-100123456789" }])])).toEqual([]);
   expect(botKeyProblems([workspace("work", [{ kind: "telegram-dm", token: A, chat: "1" }]), workspace("home", [{ kind: "telegram-group", token: B, chat: "-100123456789" }])]))
-    .toEqual(["houses.home.channels[0].token: the same bot as workspace work's, and a bot serves one workspace"]);
+    .toEqual(["workspace home, channel of chat -100123456789: the same bot as workspace work's, and a bot serves one workspace"]);
   expect(botKeyProblems([workspace("work", [{ kind: "telegram-dm", token: A, chat: "1" }, { kind: "telegram-group", token: B, chat: "-100123456789" }])]))
-    .toEqual(["houses.work.channels[1].token: another token of a bot this workspace already runs: one token per bot"]);
+    .toEqual(["workspace work, channel of chat -100123456789: another token of a bot this workspace already runs: one token per bot"]);
+});
+
+test("a config whose bot runs on two tokens (left so by an older Household) still takes edits that add no problem: an unrelated channel goes", async () => {
+  const dir = tempDir();
+  const A = `4242:${"A".repeat(35)}`, B = `4242:${"B".repeat(35)}`, OTHER = `4343:${"C".repeat(35)}`;
+  writeFileSync(join(dir, "household.yaml"), `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "${OTHER}", chat: 7, pets: []}\n      - {kind: telegram-dm, token: "${B}", chat: 100200300, pets: []}\n      - {kind: telegram-plain-group, token: "${A}", chat: -42, pets: []}\n`);
+  const store = new ConfigStore(join(dir, "household.yaml"), configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }));
+  const { household } = await store.removeChannel("work", "7", callerOwner);
+  expect(household.houses[0]!.channels.map((channel) => channel.chat)).toEqual(["100200300", "-42"]);
+  // ...while one that adds such a problem is refused.
+  await expect(store.addChannel("work", { kind: "telegram-group", token: `4242:${"D".repeat(35)}`, chat: "-100123456789", pets: [] })).rejects.toThrow("another token of a bot this workspace already runs");
 });

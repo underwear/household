@@ -55,13 +55,15 @@ export function botKeyProblems(houses: House[]): string[] {
   const first = new Map<string, { house: string; token: string }>();
   const problems: string[] = [];
   for (const house of houses) {
-    for (const [index, channel] of house.channels.entries()) {
+    for (const channel of house.channels) {
       const key = channelBotKey(channel.kind, channel.token);
       if (key === undefined) continue;
       const seen = first.get(key);
       if (!seen) first.set(key, { house: house.name, token: channel.token });
-      else if (seen.house !== house.name && seen.token !== channel.token) problems.push(`houses.${house.name}.channels[${index}].token: the same bot as workspace ${seen.house}'s, and a bot serves one workspace`);
-      else if (seen.house === house.name && seen.token !== channel.token) problems.push(`houses.${house.name}.channels[${index}].token: another token of a bot this workspace already runs: one token per bot`);
+      // Named by its chat, never by its place in the list: a config edit is refused only for the problems it adds, so an
+      // unrelated channel removed before it must not make an old problem read as a new one.
+      else if (seen.house !== house.name && seen.token !== channel.token) problems.push(`workspace ${house.name}, channel of chat ${channel.chat}: the same bot as workspace ${seen.house}'s, and a bot serves one workspace`);
+      else if (seen.house === house.name && seen.token !== channel.token) problems.push(`workspace ${house.name}, channel of chat ${channel.chat}: another token of a bot this workspace already runs: one token per bot`);
     }
   }
   return problems;
