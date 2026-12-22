@@ -45,13 +45,17 @@ export class ChatPickSession {
     private readonly options = CHAT_PICK,
   ) {}
 
-  /** The token field now: a new (non-empty) token is asked about once it rests; an empty one shows nothing. */
+  /**
+   * The token field now: a new (non-empty) token is asked about once it rests; an empty one shows nothing. The groups
+   * of the token before go at once, never left to pick from while the new one waits.
+   */
   typed(value: string): void {
     const token = value.trim();
     if (token === this.token) return;
     this.token = token;
     this.end();
     if (!token) return this.show({ phase: "idle" });
+    this.show({ phase: "starting" });
     const generation = this.generation;
     this.timer = this.clock.setTimeout(() => void this.begin(generation), this.options.settleMs);
   }
@@ -134,11 +138,14 @@ export function ChatPickList({ state, chat, onPick, again }: { state: ChatPickSt
   if (state.phase === "starting") return <p className="hint">Looking for the bot's groups…</p>;
   if (state.phase === "refused") return <p className="hint">The bot's groups could not be listed: {state.error}</p>;
   if (state.status === "failed") return <p className="hint">The bot's groups could not be listed: {state.error ?? "its messenger refused"}</p>;
+  // A bot with Group Privacy on (the default) is told only what mentions it: adding it, or a mention, shows a group.
   const lead = state.status === "watching"
-    ? `Add ${state.bot} to your group and write there: the group shows up here.`
+    ? `Add ${state.bot} to your group, or mention it there: the group shows up here.`
     : state.status === "live"
-      ? `Groups ${state.bot} has seen while its channels run. Add it to another and write there to see it here.`
-      : `Stopped looking for ${state.bot}'s groups.`;
+      ? `Groups ${state.bot} has seen while its channels run. Add it to another group, or mention it there, to see that one here.`
+      : state.status === "not-running"
+        ? `${state.bot}'s channel isn't running, so nothing reads the bot now: see why under Channels, or type the group's id.`
+        : `Stopped looking for ${state.bot}'s groups${state.note ? `: ${state.note}` : ""}.`;
   return (
     <div className="stack gap-2">
       <p className="hint">
@@ -155,7 +162,8 @@ export function ChatPickList({ state, chat, onPick, again }: { state: ChatPickSt
           label="Groups the bot sees"
           value={chat.trim()}
           onChange={onPick}
-          options={state.chats.map((each) => ({ value: each.id, label: each.title || "(no title)", description: `${each.type} · ${each.id}` }))}
+          // Anyone may add the bot to a group of theirs, under any name: the groups your owners brought it to come first.
+          options={state.chats.map((each) => ({ value: each.id, label: each.title || "(no title)", description: [each.type, each.id, each.byOwner ? "added by an owner" : "added by someone else"].join(" · ") }))}
         />
       )}
     </div>
