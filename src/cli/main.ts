@@ -16,7 +16,7 @@ import { backupRuntime } from "../app/backup-runtime";
 import { askDaemonMicrosandbox, microvmRuntime } from "../app/runtime-services";
 import { attachPet } from "../app/attach";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelName, defaultPet } from "../core/channels";
+import { callerOwner, channelName, defaultPet, shownKind } from "../core/channels";
 import { findHouse, petDisplay } from "../core/household";
 import { formatEndpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
@@ -297,7 +297,9 @@ async function list(paths: Paths): Promise<void> {
     house.channels.forEach((channel, index) => {
       const first = defaultPet(channel);
       const placed = channel.pets.map((pet) => (pet === first && channel.pets.length > 1 ? `${pet} (default)` : pet)).join(", ");
-      console.log(`  ${index + 1}. ${channelName(knownChannelKinds(), channel)}  ${channel.kind}  chat ${channel.chat}  bots: ${placed || "-"}${channel.unavailable ? `  ! ${unavailableWords(channel)}` : ""}`);
+      // One this build cannot read: nothing of what its fields hold (its chat included), only its kind and why.
+      const what = channel.unavailable ? `${shownKind(channel.kind)}  bots: ${placed || "-"}  ! ${unavailableWords(channel)}` : `${channel.kind}  chat ${channel.chat}  bots: ${placed || "-"}`;
+      console.log(`  ${index + 1}. ${channelName(knownChannelKinds(), channel)}  ${what}`);
     });
     for (const volume of house.volumes ?? []) console.log(`  volume ${volume.name}  ${volume.path} → /volumes/${volume.name}  ${volume.access === "write" ? "read-write" : "read-only"}  bots: ${volume.bots.join(", ") || "-"}`);
   }

@@ -44,11 +44,15 @@ function where(fields: Record<string, string>, path: string): string {
   return `POST http://${host}:${fields.port}/${path}`;
 }
 
-/** The workspace as the admin shows it, with endpoint `path` in it: the one refusal for a path it has none at. */
-async function withEndpoint(paths: Paths, house: string, path: string): Promise<HouseView> {
+/**
+ * The workspace as the admin shows it, with endpoint `path` in it, and that endpoint's id (what its edits name it by:
+ * never a chat another channel may share): the one refusal for a path it has none at.
+ */
+async function withEndpoint(paths: Paths, house: string, path: string): Promise<{ view: HouseView; id: string }> {
   const view = await api<HouseView>(paths, "GET", `/api/houses/${enc(house)}`);
-  if (!view.channels.some((channel) => channel.kind === KIND && channel.chat === path)) throw new HouseholdError(`workspace '${house}' has no HTTP endpoint ${path}: house endpoint ls ${house}`);
-  return view;
+  const endpoint = view.channels.find((channel) => channel.kind === KIND && !channel.unavailable && channel.chat === path);
+  if (!endpoint) throw new HouseholdError(`workspace '${house}' has no HTTP endpoint ${path}: house endpoint ls ${house}`);
+  return { view, id: endpoint.id };
 }
 
 /** Runs one of these commands; false when `command` is none of them. */
@@ -85,17 +89,17 @@ export async function runEndpoints(paths: Paths, command: string | undefined, ar
     return true;
   }
   if (verb === "token" && house && path && args.length === 3) {
-    await withEndpoint(paths, house, path);
+    const { id } = await withEndpoint(paths, house, path);
     const token = await newToken(paths);
-    await api<WriteView>(paths, "PATCH", `${channels(house)}/${enc(path)}`, { token });
+    await api<WriteView>(paths, "PATCH", `${channels(house)}/${enc(id)}`, { token });
     say(`endpoint ${path} of workspace '${house}' has a new token; the old one no longer works`);
     say(`token (shown once: copy it now): ${token}`);
     return true;
   }
   if (verb === "rm" && house && path && args.length === 3) {
-    const view = await withEndpoint(paths, house, path);
+    const { view, id } = await withEndpoint(paths, house, path);
     const owner = view.owners.some((each) => each.platform === "http" && each.id === path);
-    await api<WriteView>(paths, "DELETE", `${channels(house)}/${enc(path)}`);
+    await api<WriteView>(paths, "DELETE", `${channels(house)}/${enc(id)}`);
     say(`endpoint ${path} removed from workspace '${house}'${owner ? `, and its callers' owner http ${path} with it` : ""}`);
     return true;
   }

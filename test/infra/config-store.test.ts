@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { chmodSync, lstatSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { configDigest, ConfigStore, NotFoundError } from "../../src/infra/config-store";
+import { channelRef, configDigest, ConfigStore, findChannel, NotFoundError } from "../../src/infra/config-store";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ENVIRONMENT_SETUP_MAX_BYTES } from "../../src/core/environment";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { workspaceProblems } from "../../src/core/workspace-problems";
+import { channelName } from "../../src/core/channels";
 import { capabilityDefinitionSchema, issuesText, scoutDefinitionSchema } from "../../src/infra/config-schema";
 import { tempDir } from "../helpers";
 
@@ -194,7 +195,7 @@ test("a channel's problems no longer make the config unreadable: they are its wo
   // A channel's own fields are its kind's: one it refuses is its workspace's problem, said as the schema said it.
   const chat = await store(yaml("pets: []").replace("chat: 1", "chat: -100")).config.load();
   expect(chat.houses[0]!.channels[0]!.unavailable).toEqual({ cause: "fields", issues: [{ path: ["houses", "work", "channels", 0, "chat"], message: "must be a Telegram chat id (a private chat's: your user id, digits)" }] });
-  expect(workspaceProblems(chat.houses).map(({ reason }) => reason)).toEqual(["channel 1 has a setting its kind doesn't take"]);
+  expect(workspaceProblems(chat.houses).map(({ reason }) => reason)).toEqual(["channel 1's settings: chat: must be a Telegram chat id (a private chat's: your user id, digits)"]);
   // A kind this build does not know: the channel is kept, unavailable, and nothing of its workspace is a problem.
   const unknown = await store(yaml("pets: []").replace("telegram-private", "whatsapp")).config.load();
   expect(unknown.houses[0]!.channels[0]).toEqual({ kind: "whatsapp", token: "b", chat: "1", pets: [], unavailable: { cause: "kind" } });
@@ -261,7 +262,8 @@ test("owners by platform: `owners: {telegram: [ids]}`; the old shapes say what t
   const fieldsOf = async (text: string) => workspaceProblems((await store(text).config.load()).houses).filter(({ fields }) => fields).map(({ issue }) => issuesText([issue])).join("\n");
   expect(await fieldsOf(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: web, token: b, chat: admin}\n`)).toBe("✖ Invalid discriminator value. Expected 'telegram-private' | 'telegram-dm' | 'telegram-group' | 'telegram-plain-group' | 'slack-private' | 'http-endpoint'\n  → at houses.work.channels[0].kind");
   const chat = `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-private, token: b, chat: 12345678901234567890}\n`;
-  expect(await fieldsOf(chat)).toBe("✖ too large for a YAML number: quote it\n  → at houses.work.channels[0].chat");
+  // A number YAML has rounded: the config is refused where it is, as it always was (an edit would write it back rounded).
+  await expect(store(chat).config.load()).rejects.toThrow("✖ too large for a YAML number: quote it\n  → at houses.work.channels[0].chat");
 });
 
 test("an owner is a bare id or {id, note}; a note is one line of 200 characters at most; a channel may have one too", async () => {
@@ -862,7 +864,7 @@ test("a channel of a kind this Household doesn't have reads, kept as written and
   await config.removePet("work", "sibling");
   expect((await config.load()).houses[0]!.channels[0]!.pets).toEqual([]);
   expect(await text()).toContain("homeserver: https://m.example.org\n        pets: []\n        encryption: { enabled: true, devices: [ a, b ] }\n");
-  expect((await config.removeChannel("work", "!abc:example.org")).removed).toMatchObject({ kind: "matrix-room", chat: "!abc:example.org" });
+  expect((await config.removeChannel("work", channelRef(0, (await config.load()).houses[0]!.channels[0]!))).removed).toMatchObject({ kind: "matrix-room", chat: "!abc:example.org" });
   expect(await text()).not.toContain("matrix-room");
 });
 
@@ -938,4 +940,63 @@ test("what keeps a workspace from applying, though the config reads, is refused 
   await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
   await expect(config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 3600, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "telegram-bot", token: "11:zzzzzzzzzzzzzzzzzzzzzzzz" } } as never, true)).rejects.toThrow(refused("✖ Inbox 'work/feed': Telegram bot is already used by a channel or another inbox. Use a dedicated bot."));
   expect(workspaceProblems((await config.load()).houses)).toEqual([]);
+});
+
+test("any kind reads: one that is not a plain name is unavailable like any other unknown one, and shown as such, never as written", async () => {
+  const { config } = store(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: "example/matrix room\\n", chat: 1}\n      - {kind: example/matrix, chat: 2}\n`);
+  const [house] = (await config.load()).houses;
+  expect(house!.channels.map(({ kind, unavailable }) => [kind, unavailable])).toEqual([["example/matrix room\n", { cause: "kind" }], ["example/matrix", { cause: "kind" }]]);
+  expect(house!.channels.map((channel) => channelName(knownChannelKinds(), channel))).toEqual(["(a kind that is not a plain name)", "example/matrix"]);
+  await expect(store(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: "", chat: 1}\n`).config.load()).rejects.toThrow("a channel's kind is empty");
+});
+
+test("a bare whole number past 2^53 in any channel's own fields, read or not, is refused where it is: quoted, it is kept as written through edits", async () => {
+  const yaml = (chat: string, extra = "") => `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: matrix-room, chat: ${chat}${extra}}\n`;
+  await expect(store(yaml("12345678901234567890")).config.load()).rejects.toThrow("✖ too large for a YAML number: quote it\n  → at houses.work.channels[0].chat");
+  await expect(store(yaml("1", ", rooms: [{id: 12345678901234567890}]")).config.load()).rejects.toThrow("✖ too large for a YAML number: quote it\n  → at houses.work.channels[0].rooms[0].id");
+  const { config, text } = store(yaml('"12345678901234567890"', ", size: 9007199254740991"));
+  await config.allowHost("work", "example.com");
+  expect(await text()).toContain('chat: "12345678901234567890", size: 9007199254740991 }');
+});
+
+test("an edit that adds one more of a problem already there is refused: problems are counted, not only named", async () => {
+  const { config, text, path } = store(`houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n    channels:\n      - {kind: telegram-private, token: "1:a", chat: 1, pets: [sibling]}\n      - {kind: telegram-private, token: "1:a", chat: 1, pets: [sibling]}\n      - {kind: matrix-room, chat: r}\n      - {kind: matrix-room, chat: r}\n`);
+  await config.allowHost("work", "example.com"); // what is there holds up no other edit
+  const before = await text();
+  await expect(config.addChannel("work", { kind: "telegram-private", token: "1:a", chat: "1", pets: ["sibling"] })).rejects.toThrow(`invalid config ${path}:\n✖ houses.work.channels[4]: the same chat as an earlier channel (telegram-private, chat 1)`);
+  await expect(config.addChannel("work", { kind: "matrix-room", chat: "r" } as never)).rejects.toThrow("houses.work.channels[4].kind");
+  expect(await text()).toBe(before);
+  // Removing one of them is fine.
+  await config.removeChannel("work", channelRef(1, (await config.load()).houses[0]!.channels[1]!));
+  expect(workspaceProblems((await config.load()).houses)).toEqual([]);
+});
+
+test("an inbox on a bot a channel reads, typed in by hand, is renamed all the same (a migration's rename): its problem is its bot's, not its name's", async () => {
+  const { config } = store(`houses:\n  work:\n    network: {allow: []}\n    features: {inboxes: true}\n    pets:\n      sibling:\n    channels:\n      - {kind: telegram-private, token: "11:aa", chat: 1, pets: [sibling]}\n    inboxes:\n      - {name: feed, title: Feed, enabled: true, intervalSeconds: 3600, channel: "1", pets: [sibling], quiet: [], delivery: announce, initial: new, source: {kind: telegram-bot, token: "11:zzzzzzzzzzzzzzzzzzzzzzzz"}}\n`);
+  expect(workspaceProblems((await config.load()).houses).map(({ reason }) => reason)).toEqual(["inbox 1 reads a bot a channel or another inbox already reads"]);
+  await config.renameInbox("work", "feed", "news", () => true);
+  expect((await config.load()).houses[0]!.inboxes!.map(({ name }) => name)).toEqual(["news"]);
+});
+
+test("a channel is removed or changed by its id, which names that one channel as it is: never another on the same chat, one without a chat too; a stale id or an ambiguous chat is refused", async () => {
+  const { config, text } = store(`houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n    channels:\n      - {kind: telegram-dm, token: "1:a", chat: 5, pets: [sibling]}\n      - {kind: matrix-room, chat: 5}\n      - {kind: matrix-room, homeserver: x}\n      - {kind: other-room, homeserver: y}\n`);
+  const ids = async () => (await config.load()).houses[0]!.channels.map((channel, index) => channelRef(index, channel));
+  const [dm, unknown, chatless] = await ids();
+  // By chat: the one channel this build reads there (the unknown one on the same chat is never it).
+  expect(findChannel(await config.load(), "work", "5")).toMatchObject({ index: 0, channel: { kind: "telegram-dm" } });
+  // The unknown one on chat 5, by its id: the Telegram DM stays.
+  expect((await config.removeChannel("work", unknown!)).removed).toMatchObject({ kind: "matrix-room", chat: "5" });
+  expect(await text()).toContain("kind: telegram-dm");
+  // Its id is stale now (the list moved): refused, nothing removed.
+  await expect(config.removeChannel("work", chatless!)).rejects.toThrow("workspace 'work' has no such channel now (it was changed or removed meanwhile)");
+  const [, first, second] = await ids();
+  expect(first).not.toBe(second);
+  expect((await config.removeChannel("work", second!)).index).toBe(2);
+  expect(await text()).toContain("homeserver: x");
+  expect(await text()).not.toContain("homeserver: y");
+  await config.updateChannel("work", dm!, { name: "DM" });
+  expect((await config.load()).houses[0]!.channels[0]!.name).toBe("DM");
+  // Two channels this build reads on one chat (a hand edit): its chat names neither.
+  const two = store(`houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "1:a", chat: 5}\n      - {kind: telegram-private, token: "2:b", chat: 5}\n`);
+  await expect(two.config.removeChannel("work", "5")).rejects.toThrow("workspace 'work' has 2 channels of chat '5': name the one you mean by its id");
 });

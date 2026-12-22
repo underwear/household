@@ -39,8 +39,8 @@ const work: WorkspaceView = {
     { platform: "telegram", id: "@oleg", note: null, problem: "'@oleg' is not a Telegram user id" },
   ],
   channels: [
-    { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: "test bot, delete later", fields: { token: "" }, secrets: { token: { last4: "wxyz", length: "32–63", fingerprint: "1a2b3c4d", createdAt: null, updatedAt: null } }, shown: { token: "@my_household_bot" }, chat: "100200300", pets: ["sibling", "chair"], default: "sibling", forwardGeneral: false, problem: null },
-    { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "Telegram Bot DM (threaded)", ownName: null, note: null, fields: { token: "" }, secrets: { token: { last4: null, length: "under 16", fingerprint: null, createdAt: null, updatedAt: null } }, shown: { token: null }, chat: "42", pets: [], default: null, forwardGeneral: false, problem: "its token is not a bot token" },
+    { id: "0.aaaaaaaaaaaaaaaa", kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: "test bot, delete later", fields: { token: "" }, secrets: { token: { last4: "wxyz", length: "32–63", fingerprint: "1a2b3c4d", createdAt: null, updatedAt: null } }, shown: { token: "@my_household_bot" }, chat: "100200300", pets: ["sibling", "chair"], default: "sibling", forwardGeneral: false, problem: null },
+    { id: "1.bbbbbbbbbbbbbbbb", kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "Telegram Bot DM (threaded)", ownName: null, note: null, fields: { token: "" }, secrets: { token: { last4: null, length: "under 16", fingerprint: null, createdAt: null, updatedAt: null } }, shown: { token: null }, chat: "42", pets: [], default: null, forwardGeneral: false, problem: "its token is not a bot token" },
   ],
   pets: [
     { name: "sibling", title: "Sibling", ownTitle: "Sibling", display: "🦉 Sibling", emoji: "🦉", ownEmoji: "🦉", aliases: ["Sib"], agent: "claude-code-tmux", model: "opus", settings: {}, mode: "manual", key: "claude", problem: null, state: "running" },
@@ -695,7 +695,7 @@ test("an HTTP endpoint (beta): offered only with its beta on; its form starts fr
   expect(fresh).toMatch(/>Header<\/label><input[^>]*value="Authorization"/);
   expect(fresh).toMatch(/>Wait for the bot, seconds<\/label><input[^>]*value="20"/);
   expect(fresh).toContain("Whoever holds the token speaks to the bot as you");
-  const channel = { kind: "http-endpoint", platform: "http", label: "HTTP endpoint", name: "HomePod", ownName: "HomePod", note: null, fields: { token: "", port: "8790", bindAddress: "192.168.1.20", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, secrets: { token: { last4: "9f8e", length: "32–63", fingerprint: "0badf00d", createdAt: null, updatedAt: null } }, shown: { token: "token set" }, chat: "homepod", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null };
+  const channel = { id: "0.cccccccccccccccc", kind: "http-endpoint", platform: "http", label: "HTTP endpoint", name: "HomePod", ownName: "HomePod", note: null, fields: { token: "", port: "8790", bindAddress: "192.168.1.20", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, secrets: { token: { last4: "9f8e", length: "32–63", fingerprint: "0badf00d", createdAt: null, updatedAt: null } }, shown: { token: "token set" }, chat: "homepod", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null };
   const page = renderToStaticMarkup(<ChannelsPage house={{ ...on, channels: [channel], owners: [{ platform: "http", id: "homepod", note: null, problem: null }] }} ask={() => {}} save={async () => {}} kinds={endpointKinds} platforms={withHttp} />);
   expect(page).toContain("POST http://192.168.1.20:8790/homepod · Authorization · token set · waits 20 s");
   expect(page).not.toContain("chat homepod");
@@ -707,11 +707,11 @@ test("an HTTP endpoint (beta): offered only with its beta on; its form starts fr
 });
 
 test("a channel of a kind this Household doesn't have: listed as the config has it, why it is closed, and Remove only; a bot's page can't move it either", () => {
-  const unknown = { kind: "matrix-room", platform: "", label: "matrix-room", name: "matrix-room", ownName: null, note: null, fields: {}, secrets: {}, shown: {}, chat: "room-1", pets: ["sibling"], default: null, forwardGeneral: false, problem: "this Household has no messenger for its kind 'matrix-room'", unavailable: "kind" as const };
+  const unknown = { id: "0.dddddddddddddddd", kind: "matrix-room", platform: "", label: "matrix-room", name: "matrix-room", ownName: null, note: null, fields: {}, secrets: {}, shown: {}, chat: "", pets: ["sibling"], default: null, forwardGeneral: false, problem: "this Household has no messenger for its kind 'matrix-room'", unavailable: "kind" as const };
   const house = { ...work, channels: [unknown, work.channels[0]!] };
   const page = renderToStaticMarkup(<ChannelsPage house={house} ask={() => {}} save={async () => {}} kinds={kinds} platforms={platforms} />);
   const rows = page.split('class="list-row').slice(1);
-  const row = rows.find((each) => each.includes("room-1"))!;
+  const row = rows.find((each) => each.includes("has no messenger"))!;
   expect(row).toContain("this Household has no messenger for its kind");
   expect(row).toContain(">Remove<");
   expect(row).not.toContain(">Edit<");

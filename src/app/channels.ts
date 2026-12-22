@@ -4,8 +4,9 @@ import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken } from "../cha
 import { isBotToken, TelegramBot, TelegramChannel } from "../channel-adapters/telegram";
 import { WEB_CHAT, WebChannel } from "../channel-adapters/web";
 import type { Channel } from "../core/channel";
-import { channelKey, channelName, defaultPet, petPlaceKey, type ChannelConfig, type ChannelKind } from "../core/channels";
+import { channelKey, channelName, defaultPet, petPlaceKey, shownKind, type ChannelConfig, type ChannelKind } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
+import { fieldIssueWords } from "../core/workspace-problems";
 import type { House, Pet } from "../core/household";
 import type { EventLog } from "../infra/event-log";
 import type { KeyValueStore } from "../infra/sqlite-store";
@@ -52,8 +53,8 @@ export function withBuiltinChannels(house: House): House {
  * fields): it stays in the config as it is, its places and history kept.
  */
 export function unavailableWords(config: Pick<ChannelConfig, "kind" | "unavailable">): string {
-  if (config.unavailable?.cause === "fields") return "its settings are not ones its kind takes (saving it in Household says which); its workspace is paused until they are fixed";
-  return `this Household has no messenger for its kind '${config.kind}' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept`;
+  if (config.unavailable?.cause === "fields") return `its settings are not ones its kind takes (${config.unavailable.issues.map(fieldIssueWords).join("; ")}); its workspace is paused until they are fixed`;
+  return `this Household has no messenger for its kind '${shownKind(config.kind)}' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept`;
 }
 
 /** Where an HTTP endpoint listens, as its server is known: one per address and port. */

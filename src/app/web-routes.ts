@@ -26,13 +26,13 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, type WatchChats } from "../core/channels";
+import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, shownKind, type WatchChats } from "../core/channels";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
 import { PET_NAME_PATTERN } from "../core/names";
 import { formatAllowEntry, sameEndpoint } from "../core/network-policy";
 import { NOTE_MAX } from "../infra/config-schema";
-import { NotFoundError, type ConfigStore } from "../infra/config-store";
+import { channelRef, findChannel, NotFoundError, type ConfigStore } from "../infra/config-store";
 import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
@@ -370,16 +370,19 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ...(deps.networkRequests ? { temporary: deps.networkRequests.active(house.name) } : {}),
       ...((paused) => (paused === undefined ? {} : { paused }))(deps.heldWorkspace?.(house.name)),
       owners: house.people.owners.map((owner) => ({ platform: owner.platform, id: owner.id, note: owner.note ?? null, problem: ownerProblem(deps.platforms, owner) ?? null })),
-      channels: house.channels.map((channel) => ({
-          kind: channel.kind,
+      // One this build cannot read (its kind unknown, its fields refused) shows none of what its fields hold, its chat and
+      // token included: only its kind, its own name, note and bots, and why. Every one is named by its id (`channelRef`).
+      channels: house.channels.map((channel, index) => { const read = !channel.unavailable; return {
+          id: channelRef(index, channel),
+          kind: shownKind(channel.kind),
           platform: deps.channelKinds.get(channel.kind)?.platform ?? "",
-          label: deps.channelKinds.get(channel.kind)?.label ?? channel.kind,
+          label: deps.channelKinds.get(channel.kind)?.label ?? shownKind(channel.kind),
           name: channelName(deps.channelKinds, channel),
           ownName: channel.name ?? null,
           note: channel.note ?? null,
           // A secret field (a bot's or an endpoint's token) never goes back: what it is shows in `shown` and `secrets`.
-          fields: Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
-          secrets: Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).flatMap(({ key, secret, issued }) => {
+          fields: !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
+          secrets: !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).flatMap(({ key, secret, issued }) => {
             const value = (channel as unknown as Record<string, unknown>)[key];
             if (!secret || typeof value !== "string" || !value) return [];
             // A typed token (an endpoint's, not one Household generated) may be guessable from any of it: that it is
@@ -388,14 +391,14 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
             const described = issued || deps.generatedTokens?.generated(scope, value) ? describeCredential(value, "token") : { last4: null, length: null, fingerprint: null };
             return [[key, { ...described, ...(deps.credentialTimes?.of(scope) ?? { createdAt: null, updatedAt: null }) }]];
           })),
-          shown: fieldsShown(deps.checks, channel),
-          chat: channel.chat,
+          shown: read ? fieldsShown(deps.checks, channel) : {},
+          chat: read ? channel.chat : "",
           pets: channel.pets.filter(name => { const pet = house.pets.find(pet => pet.name === name); return !pet || profileOf(pet).listedInChannel; }),
           default: defaultPet(channel) ?? null,
           forwardGeneral: channel.forwardGeneral === true,
           problem: channel.unavailable ? unavailableWords(channel) : deps.channelProblem(house.name, channelKey(channel)) ?? null,
           ...(channel.unavailable ? { unavailable: channel.unavailable.cause } : {}),
-        })),
+        }; }),
       pets: house.pets.map((pet) => {
         // A pet whose agent, model or key is wrong (typed in by hand) is shown, marked: the page can fix it.
         const found = agentOf(deps.agents, pet, keys, house.name);
@@ -1041,24 +1044,26 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const household = await config.load();
       const house = findHouse(household, name!);
       if (!house) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
-      const known = house.channels.find((channel) => channel.chat === chat!.trim());
-      if (!known) throw new NotFoundError(`workspace '${name}' has no channel of chat '${chat}'`);
+      // By its id, or the chat of the one channel this build reads there: resolved again under the config's lock.
+      const { channel: known } = findChannel(household, name!, chat!);
       // A secret field left empty (the form never had it) stays as it is.
       for (const field of deps.channelKinds.get(known.kind)?.fields ?? []) if (field.secret && !own[field.key]?.trim()) delete own[field.key];
       ownFields(known.kind, own);
       generalForwarding(deps.channelKinds, known.kind, forwardGeneral);
       // A new token of its bot goes to the house's other channels on that bot too (`also`): one token per bot.
-      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.chat });
+      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.unavailable ? undefined : known.chat });
       const fields = { ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       const after = await config.updateChannel(name!, chat!.trim(), fields, also);
       if (kept.token) deps.onboarding?.release(kept.token);
       if (also.length > 0) events.info(`web: workspace ${name}: its bot's new token also went to its channels of chat ${also.map((other) => other.chat).join(", ")}`);
-      return written(after, name!, `changed its channel of chat ${chat}`);
+      return written(after, name!, `changed its channel ${channelName(deps.channelKinds, known)}`);
     }],
     ["DELETE", at("/channels/([^/]+)"), async ({ params: [name, chat] }) => {
       // An endpoint's owner was given with it and goes with it: a later endpoint of the same path starts with no trust.
-      const { household, ownerRemoved } = await config.removeChannel(name!, chat!, callerOwner);
-      return written(household, name!, `is no longer in chat ${chat}${ownerRemoved ? `, nor has owner ${ownerRemoved.platform} ${ownerRemoved.id}` : ""}`);
+      // By its id (or the chat of the one channel this build reads there), resolved under the config's lock; said by its
+      // kind and place, never by what the file holds.
+      const { household, removed, index, ownerRemoved } = await config.removeChannel(name!, chat!, callerOwner);
+      return written(household, name!, `no longer has channel ${index + 1} (${deps.channelKinds.get(removed.kind)?.label ?? shownKind(removed.kind)})${ownerRemoved ? `, nor has owner ${ownerRemoved.platform} ${ownerRemoved.id}` : ""}`);
     }],
     ["POST", at("/owners"), async ({ request, params: [name] }) => {
       const { platform, id, note } = await bodyOf(request, ownerBody);

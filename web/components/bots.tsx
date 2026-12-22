@@ -67,7 +67,7 @@ export function BotsPage({ house, save, agents, keys = [], capacity }: SectionPr
                   </span>
                   <span className="bot-card-channels">
                     {house.channels.filter((channel) => channel.pets.includes(pet.name)).map((channel) => (
-                      <span key={channel.chat} className="bot-card-channel">
+                      <span key={channel.id} className="bot-card-channel">
                         <MessagesSquare size={13} strokeWidth={1.75} aria-hidden />
                         <span className="ellipsis">{channelLabel(channel)}</span>
                         {channel.default === pet.name && channel.pets.length > 1 && <span className="faint">default</span>}
@@ -467,7 +467,7 @@ function AddBotDialog({ agents, keys = [], house, capacity, onClose, save }: { a
                 <div className="field">
                   <span className="field-label">Channels</span>
                   {house.channels.length ? (
-                    <SwitchList label="Channels" options={house.channels.map((channel) => ({ value: channel.chat, label: channel.name, description: channel.label }))} on={channels}
+                    <SwitchList label="Channels" options={house.channels.filter((channel) => !channel.unavailable).map((channel) => ({ value: channel.chat, label: channel.name, description: channel.label }))} on={channels}
                       onToggle={(chat) => setChannels((chosen) => (chosen.includes(chat) ? chosen.filter((each) => each !== chat) : [...chosen, chat]))} />
                   ) : (
                     <p className="list-empty">No channels in {house.name} yet. Add one on the Channels page, then switch the bot on in it from its Channels tab.</p>

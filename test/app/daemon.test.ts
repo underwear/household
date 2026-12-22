@@ -878,12 +878,19 @@ test("a channel of a kind this Household doesn't have: the daemon starts, the re
     // The admin and the CLI's view show it, unavailable, as the config has it; never its token.
     const view = (await api("GET", "/api/houses/work"))!.body as HouseView;
     expect(view.paused).toBeUndefined();
-    expect(view.channels[0]).toMatchObject({ kind: "matrix-room", label: "matrix-room", name: "matrix-room", chat: "room-1", pets: ["chair"], fields: {}, unavailable: "kind", problem: said.slice("workspace work, channel matrix-room: ".length) });
-    expect(view.channels[1]).toMatchObject({ kind: "telegram-private", problem: null });
+    expect(view.channels[0]).toEqual({ id: expect.stringMatching(/^0\.[0-9a-f]{16}$/), kind: "matrix-room", platform: "", label: "matrix-room", name: "matrix-room", ownName: null, note: null, fields: {}, secrets: {}, shown: {}, chat: "", pets: ["chair"], default: "chair", forwardGeneral: false, unavailable: "kind", problem: said.slice("workspace work, channel matrix-room: ".length) });
+    expect(view.channels[1]).toMatchObject({ kind: "telegram-private", chat: "1", problem: null });
     expect(view.channels[1]!.unavailable).toBeUndefined();
-    expect([...lines, ...warnings, JSON.stringify(view)].filter((line) => line.includes("syt-not-a-real-token"))).toEqual([]);
+    // Nothing of what its fields hold, its chat and token included, reaches the admin or the logs.
+    expect([...lines, ...warnings, JSON.stringify(view)].filter((line) => line.includes("syt-not-a-real-token") || line.includes("room-1") || line.includes("m.example.org"))).toEqual([]);
     // Its block stays in the file as written.
     expect(await Bun.file(paths.configFile).text()).toContain("homeserver: https://m.example.org} # a plugin's");
+    // Removed by its id, said by its kind and place: the other channel stays.
+    expect((await api("DELETE", `/api/houses/work/channels/${encodeURIComponent(view.channels[0]!.id)}`))!.status).toBe(200);
+    expect(await Bun.file(paths.configFile).text()).not.toContain("matrix-room");
+    expect(lines.some((line) => line.includes("workspace work no longer has channel 1 (matrix-room)"))).toBe(true);
+    expect(((await api("GET", "/api/houses/work"))!.body as HouseView).channels.map(({ kind }) => kind)).toEqual(["telegram-private"]);
+    expect([...lines].filter((line) => line.includes("room-1"))).toEqual([]);
   } finally {
     await daemon.stop();
   }
@@ -899,16 +906,16 @@ test("each check of a workspace's config that once made the whole config unreada
     expect(await placement(paths)).toEqual({ unavailable: [], onLast: [], states: ["cat running", "sibling running"] });
     const OTHER = "778:another-bot-for-the-daemon-tests";
     const cases: [string, string][] = [
-      ["    channels:\n      - {kind: telegram-private, token: '" + OTHER + "', chat: -5, pets: [sibling]}\n", "channel 1 has a setting its kind doesn't take"],
+      ["    channels:\n      - {kind: telegram-private, token: '" + OTHER + "', chat: -5, pets: [sibling]}\n", "channel 1's settings: chat: must be a Telegram chat id (a private chat's: your user id, digits)"],
       ["    channels:\n      - {kind: telegram-private, token: '" + OTHER + "', chat: 2, pets: [ghost]}\n", "channel 1 lists a bot this workspace doesn't have"],
       ["    channels:\n      - {kind: telegram-private, token: '" + BOT + "', chat: 2, pets: [sibling]}\n", "channel 1 runs on another workspace's bot"],
       ["    features: {inboxes: true}\n    channels:\n      - {kind: telegram-private, token: '" + OTHER + "', chat: 2, pets: [sibling]}\n    inboxes:\n      - {name: feed, title: Feed, enabled: true, intervalSeconds: 3600, channel: '2', pets: [sibling], quiet: [], delivery: announce, initial: new, source: {kind: telegram-bot, token: '" + BOT.replace("token-of", "tokenof") + "'}}\n", "inbox 1 reads a bot a channel or another inbox already reads"],
       ["    volumes:\n      a: {path: /data/shared, access: read, bots: [ghost]}\n", "volume 1 is for a bot this workspace doesn't have"],
-      ["    volumes:\n      a: {path: /data/shared, access: write, bots: [sibling]}\n      b: {path: /data/shared/inner, access: read, bots: [sibling]}\n", "volume 1's folder is inside a read-write volume's, or holds another volume's while it is read-write"],
-      ["    secrets:\n      token: {value: v, hosts: [a.example.com], env: TOKEN}\n    capabilities:\n      - {name: heroku, keys: [{secret: token, via: gateway}]}\n", "capability 1 uses a key that is not a secret restricted to it"],
+      ["    volumes:\n      a: {path: /data/shared, access: write, bots: [sibling]}\n      b: {path: /data/shared/inner, access: read, bots: [sibling]}\n", "volume 1 is read-write, and its folder holds another volume's"],
+      ["    secrets:\n      token: {value: v, hosts: [a.example.com], env: TOKEN}\n    capabilities:\n      - {name: heroku, keys: [{secret: token, via: gateway}]}\n", "capability 1's key 1 is a secret not restricted to this capability"],
       ["    capabilities:\n      - {name: heroku, owner: nobody}\n", "capability 1 belongs to a scout blueprint this workspace doesn't have"],
-      ["    capabilities:\n      - {name: own, owner: s2}\n    scouts:\n      - {name: s1, description: d, capabilities: [own]}\n      - {name: s2, description: d}\n", "scout blueprint 1 uses another blueprint's own capability"],
-      ["    scouts:\n      - {name: s1, description: d, capabilities: [missing]}\n", "scout blueprint 1 uses a capability this workspace doesn't have, or puts one environment variable in its VM twice"],
+      ["    capabilities:\n      - {name: own, owner: s2}\n    scouts:\n      - {name: s1, description: d, capabilities: [own]}\n      - {name: s2, description: d}\n", "scout blueprint 1's capability 1 is another blueprint's own"],
+      ["    scouts:\n      - {name: s1, description: d, capabilities: [missing]}\n", "scout blueprint 1's capability 1 is none this workspace has"],
       ["    scouts:\n      - {name: s1, description: d, routine: [sibling]}\n", "scout blueprint 1 is routine, and its network is not limited to exact hosts"],
       ["    secrets:\n      one: {value: v, hosts: [a.example.com], env: TOKEN}\n      two: {value: v, hosts: [b.example.com], env: TOKEN}\n", "secrets 1 and 2 use the same environment variable"],
     ];
@@ -930,6 +937,32 @@ test("each check of a workspace's config that once made the whole config unreada
     await daemon.stop();
   }
 }, 60_000);
+
+test("a bot given to a second workspace by hand pauses the one not running it, whichever comes first in the file; with neither running it, the later one", async () => {
+  const { paths, runtime, deps, network } = setup();
+  runtime.output = () => READY;
+  const dm = (pets: string) => `    channels:\n      - {kind: telegram-private, token: '${BOT}', chat: 1, pets: [${pets}]}\n`;
+  await Bun.write(paths.configFile, houses(workspace("home", { pets: ["cat: {key: claude}"] }), workspace("work", { pets: ["sibling: {key: claude}"], more: dm("sibling") })));
+  let daemon = await startDaemon(deps);
+  try {
+    expect(await pausedOf(paths)).toEqual([]);
+    // Typed in by hand: the first workspace in the file gets work's running bot too. Work keeps it; home is paused.
+    await Bun.write(paths.configFile, houses(workspace("home", { pets: ["cat: {key: claude}"], more: dm("cat") }), workspace("work", { pets: ["sibling: {key: claude}"], more: dm("sibling") })));
+    const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
+    expect(await pausedOf(paths)).toEqual(["home"]);
+    expect(warnings).toContain("workspace home is paused: channel 1 runs on a bot another workspace's channel gives too. Its bots wait; fix it and it starts.");
+    expect(await placement(paths)).toEqual({ unavailable: ["cat: workspace"], onLast: [], states: ["sibling running", "cat unavailable"] });
+    // Again: still home, the one paused (work still runs it).
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(await pausedOf(paths)).toEqual(["home"]);
+    await daemon.stop();
+    // A start with neither running it: the later one in the file.
+    daemon = await startDaemon({ ...deps, network: network() });
+    expect(await pausedOf(paths)).toEqual(["work"]);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
 
 test("one workspace's bots past its budget hold up no other: it is paused, and an approval decided meanwhile grants its bot nothing; once within it, it applies", async () => {
   const { paths, runtime, deps, channels } = setup();

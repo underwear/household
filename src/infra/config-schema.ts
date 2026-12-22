@@ -189,13 +189,23 @@ const secretValue = z.string().trim().min(1, "a secret's value is empty").max(CR
  * adapter reads and checks that (`ChannelKindSpec.schema`, `parseHousehold`), so a kind this build does not know, or
  * fields its kind refuses, never make the config unreadable.
  */
+const COMMON = new Set(["kind", "name", "note", "pets", "default"]);
 const channel = z.looseObject({
-  // A name, whichever: one this build does not know is said in warnings as it is written.
-  kind: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "a channel's kind is a name: letters, digits, '.', '_' and '-', 64 at most"),
+  // Any name: one this build does not know makes the channel unavailable (`readChannel`), never the config unreadable.
+  kind: z.string().min(1, "a channel's kind is empty"),
   name: z.string().trim().min(1).max(64).optional(),
   note,
   pets: list(petName),
   default: petName.optional(),
+}).superRefine((value, ctx) => {
+  // A whole number past 2^53 written bare is one YAML has rounded already, and an edit anywhere would write it back
+  // rounded: refused where it is, in any of the channel's own fields (its kind's, read or not), as an owner's id is.
+  const walk = (at: unknown, path: PropertyKey[]) => {
+    if (typeof at === "number" && Number.isInteger(at) && !Number.isSafeInteger(at)) ctx.addIssue({ code: "custom", path, message: TOO_LARGE });
+    else if (Array.isArray(at)) at.forEach((item, index) => walk(item, [...path, index]));
+    else if (at !== null && typeof at === "object") for (const [key, item] of Object.entries(at)) walk(item, [...path, key]);
+  };
+  for (const [key, item] of Object.entries(value)) if (!COMMON.has(key)) walk(item, [key]);
 });
 
 const houseNames = z.array(name).min(1).optional();
