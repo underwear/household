@@ -12,7 +12,7 @@ import { ChoiceList, Fold, SelectField, StepperField, SwitchList, TextField } fr
 import { FormGrid, Page } from "./layout";
 import { channelLabel } from "./workspaces";
 import { Link } from "./link";
-import { ownBots, petState, workerCount, workersOf } from "./bot-state";
+import { availabilityText, ownBots, petState, workerCount, workersOf } from "./bot-state";
 import type { SectionProps } from "./section";
 
 /**
@@ -83,6 +83,7 @@ export function BotsPage({ house, save, agents, keys = [], capacity }: SectionPr
                   </span>
                   <BotResourceSummary pet={pet} sample={samples[pet.name]} />
                   {pet.problem && <span className="error">{pet.problem}</span>}
+                  {availabilityText(pet) && <span className={pet.availability?.state === "unavailable" ? "error" : "caution"}>{availabilityText(pet)}</span>}
                 </Link>
               </li>
             );

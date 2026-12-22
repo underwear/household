@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { keptLines, storageLines, subjectLine } from "../../src/cli/status";
+import { keptLines, placementLines, storageLines, subjectLine } from "../../src/cli/status";
 
 test("`house status` names each network subject, an agent by its role", () => {
   expect(subjectLine({ kind: "house", name: "work" })).toBe("workspace work");
@@ -31,4 +31,15 @@ test("`house status` says why the daemon runs no msb command when its microsandb
   const moved = "microsandbox's storage moved while Household runs (sandboxes /a → /b); restart Household after stopping its bots";
   expect(storageLines({ storageMoved: moved })).toEqual([`microsandbox: ${moved}`]);
   expect(storageLines({})).toEqual([]);
+});
+
+test("house status says which bots cannot run as configured, what each needs, and which run on their last working settings", () => {
+  expect(placementLines({})).toEqual([]);
+  expect(placementLines({
+    unavailable: [{ house: "work", pet: "sibling", needs: "harness", reason: "unknown harness 'tester'" }],
+    onLast: [{ house: "work", pet: "chair", needs: "model", reason: "unknown model 'opus-typo'" }],
+  })).toEqual([
+    "bot work/sibling: unavailable: needs its harness: unknown harness 'tester' (stopped; its messages, memory and grants are kept until this is fixed)",
+    "bot work/chair: runs on its last working settings: its model as configured is wrong: unknown model 'opus-typo'",
+  ]);
 });

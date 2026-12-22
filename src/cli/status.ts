@@ -1,4 +1,5 @@
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine, type KeptVm } from "../app/deletions";
+import type { PlacementProblem } from "../app/daemon";
 
 /** The roles of the subject kinds a daemon reported before agent subjects: a scout run's, a sign-in VM's. */
 const LEGACY_ROLES: Readonly<Record<string, string>> = { scout: "scout", household: "utility" };
@@ -29,4 +30,15 @@ export function keptLines(report: { kept?: KeptVm[]; deletionRecords?: { entries
 /** What `house status` says of microsandbox: why the daemon runs no msb command, when it does not (its storage moved). */
 export function storageLines(report: { storageMoved?: string }): string[] {
   return report.storageMoved ? [`microsandbox: ${report.storageMoved}`] : [];
+}
+
+/**
+ * What `house status` says of the bots that do not run as configured: one unavailable (stopped, everything of it kept)
+ * with what it needs and why, and one on its last working settings with what is wrong.
+ */
+export function placementLines(report: { unavailable?: PlacementProblem[]; onLast?: PlacementProblem[] }): string[] {
+  return [
+    ...(report.unavailable ?? []).map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: unavailable: needs its ${needs}: ${reason} (stopped; its messages, memory and grants are kept until this is fixed)`),
+    ...(report.onLast ?? []).map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}`),
+  ];
 }

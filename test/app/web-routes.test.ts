@@ -298,7 +298,7 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
       // Never its token (write-only): what it is, its bot (its id until Telegram has said its @username), and what tells it apart.
       { kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: null, fields: { token: "" }, secrets: { token: { ...describeCredential(BOT, "token"), createdAt: null, updatedAt: null } }, shown: { token: expect.stringMatching(/^(bot 4242|@fake_bot)$/) as never }, chat: "100200300", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null },
     ],
-    pets: [{ name: "sibling", cpus: 2, memoryMiB: 1024, enabled: true, title: "Sibling", ownTitle: null, display: "🤖 Sibling", emoji: "🤖", ownEmoji: null, aliases: [], agent: "claude-code-tmux", model: "opus", reasoningEffort: null, settings: {}, lifecycle: null, mode: "bypassPermissions", key: "claude", problem: null, state: "running", homePlace: null }],
+    pets: [{ name: "sibling", cpus: 2, memoryMiB: 1024, enabled: true, title: "Sibling", ownTitle: null, display: "🤖 Sibling", emoji: "🤖", ownEmoji: null, aliases: [], agent: "claude-code-tmux", model: "opus", reasoningEffort: null, settings: {}, lifecycle: null, mode: "bypassPermissions", key: "claude", problem: null, state: "running", homePlace: null, availability: null }],
   };
   const list = await call("GET", "/api/houses");
   expect(list.headers.get("cache-control")).toBe("no-store");

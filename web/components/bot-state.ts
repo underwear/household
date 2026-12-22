@@ -3,6 +3,7 @@ export function petState(state: string): { tone: "idle" | "busy" | "danger" | "o
   if (state === "disabled") return { tone: "off", label: "Disabled" };
   if (state === "running") return { tone: "idle", label: "Running" };
   if (state === "missing") return { tone: "off", label: "Not started" };
+  if (state === "unavailable") return { tone: "danger", label: "Unavailable" };
   if (state === "exited" || state === "dead") return { tone: "danger", label: "Stopped" };
   return { tone: "busy", label: state.charAt(0).toUpperCase() + state.slice(1) };
 }
@@ -23,3 +24,17 @@ export const withWorkers = <P extends Bot>(pets: P[]) => [
 
 /** "2 sideworkers", or nothing for none. */
 export const workerCount = (n: number) => (n === 0 ? undefined : `${n} sideworker${n === 1 ? "" : "s"}`);
+
+/**
+ * What a bot that does not run as configured says, in the owner's words: unavailable (stopped, everything of it kept)
+ * or on its last working settings, with what it needs. Its reason too when its page shows no problem of its own (a
+ * sign-in with no token, its bot unavailable). Nothing for one that runs as configured.
+ */
+export function availabilityText(pet: { problem: string | null; availability?: { state: "unavailable" | "last-working"; needs: string; reason: string } | null }): string | undefined {
+  const { availability } = pet;
+  if (!availability) return undefined;
+  const why = pet.problem ? "" : `: ${availability.reason}`;
+  return availability.state === "unavailable"
+    ? `Unavailable: needs its ${availability.needs}${why}. It is stopped; its messages, memory and grants are kept, and it starts again once this is fixed.`
+    : `Runs on its last working settings: its ${availability.needs} as configured is wrong${why}. Fix it to run as configured.`;
+}
