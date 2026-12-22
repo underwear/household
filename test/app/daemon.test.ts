@@ -969,6 +969,9 @@ test("a key provider, owner platform and feature this Household doesn't have, an
     const now = (await api("GET", "/api/houses/work"))!.body as HouseView;
     expect((await api("DELETE", `/api/houses/work/owners/${now.owners[0]!.ref}`))!.status).toBe(200);
     expect(((await api("GET", "/api/houses/work"))!.body as HouseView).owners).toEqual([]);
+    // Said by its place: an owner's id is a person's, and what a removal says is logged.
+    expect(lines.filter((line) => line.includes("no longer has owner"))).not.toEqual([]);
+    expect(lines.filter((line) => line.includes("+34600000000") || line.includes("owner 1 (") )).toEqual([]);
   } finally {
     await daemon.stop();
   }
