@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { keptLines, placementLines, storageLines, subjectLine } from "../../src/cli/status";
+import { keptLines, placementLines, queuedLine, storageLines, subjectLine } from "../../src/cli/status";
 
 test("`house status` names each network subject, an agent by its role", () => {
   expect(subjectLine({ kind: "house", name: "work" })).toBe("workspace work");
@@ -42,4 +42,13 @@ test("house status says which bots cannot run as configured, what each needs, an
     "bot work/sibling: unavailable: needs its harness: unknown harness 'tester' (stopped; its messages, memory and grants are kept until this is fixed)",
     "bot work/chair: runs on its last working settings: its model as configured is wrong: unknown model 'opus-typo'",
   ]);
+});
+
+test("a message handed to a bot or a scout: queued behind what waits, or kept until one that can't run can, never an undefined count", () => {
+  expect(queuedLine("work/sibling", { activity: "busy", queued: 2 }, "bot")).toBe("queued for work/sibling (bot is busy, 2 waiting)");
+  expect(queuedLine("scout-1", { activity: "idle", queued: 1 }, "scout")).toBe("queued for scout-1 (it is idle, 1 waiting)");
+  for (const [target, who] of [["work/sibling", "bot"], ["scout-1", "scout"]] as const) {
+    const line = queuedLine(target, { activity: "idle", waiting: true }, who);
+    expect(line).toBe(`queued for ${target}: the ${who} can't run right now (\`house status\` says why); it gets this once it can`);
+  }
 });

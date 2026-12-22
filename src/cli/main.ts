@@ -25,7 +25,7 @@ import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, removalLines, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
-import { keptLines, placementLines, subjectLine, storageLines } from "./status";
+import { keptLines, placementLines, queuedLine, subjectLine, storageLines } from "./status";
 import { connectCodex } from "../app/codex-login";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -526,9 +526,7 @@ async function main(argv: string[]): Promise<void> {
       text: words.join(" "),
     });
     if (!result) throw new HouseholdError("daemon not running; start it with `house start`");
-    console.log(result.waiting
-      ? `queued for ${house}/${pet}: the bot can't run right now (\`house status\` says why); it gets this once it can`
-      : `queued for ${house}/${pet} (bot is ${result.activity}, ${result.queued} waiting)`);
+    console.log(queuedLine(`${house}/${pet}`, result, "bot"));
     return;
   }
   if (command === "pet" && args[0] === "attach" && args.length === 3) {
