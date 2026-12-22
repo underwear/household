@@ -122,6 +122,16 @@ The admin shows them under **Logs** on a bot's page. A bot that keeps trying a h
 - Look at **Console**: the harness may be waiting for an answer on screen.
 - Use each Telegram bot token in one place only; `house doctor` flags Telegram settings that are off.
 - **Unavailable** on its card, or in `house status`: its settings don't work as they are, and it says what it needs (its harness, model, key or sign-in). It is stopped with everything of it kept; fix that and it starts again. See [when a bot can't run as configured](../bots/#when-a-bot-can-t-run-as-configured).
+- **A banner over the whole workspace**: its config can't apply as written. See below.
+
+### A workspace is kept at its last working config
+
+Household refuses an owner it can't use or a budget its bots would go past when you save in the admin or the CLI. Edited by hand in `household.yaml` (or when this computer offers less than before), such a workspace holds up no other: every other workspace applies as usual, and this one waits for you to fix it.
+
+- **While Household runs,** the workspace stays as it last worked. Its bots run as they did, with the hosts, secrets, folders, channels and owners they had. Nothing you add or change applies yet: no new bot, host, secret or folder, no new setting. What you remove or turn off still goes at once (a bot, an owner, a channel, a host, a secret, a shared folder), and doesn't come back until the workspace is fixed.
+- **After Household restarts,** there is nothing it last worked as. The workspace doesn't start: its bots are unavailable, needing their workspace, stopped with everything of theirs kept, and its channels and inboxes stay closed. Messages for its bots wait in their queues.
+- **Where it shows:** a banner on each of the workspace's pages and its bots' in the admin, `house status`, `house doctor` and the reload's warnings say "kept at its last working config" or "not started", and why.
+- **Fix it** (the owner's id, the bots' sizes or the budget, or close a sideworker or scout) and reload: the workspace applies as written.
 
 ### The model stops answering
 

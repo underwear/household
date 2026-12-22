@@ -68,9 +68,15 @@ when it opens) and binds its listeners: the agent API and web ports are read onl
 `daemon.agentPort` or `daemon.webPort` needs a restart.
 
 A reload (`house reload`, any CLI or web edit) re-reads the config and applies it: resolve each bot's harness, model
-and key (`placePets` in `app/agents.ts`), publish the gateway policy, reconcile the VMs, reopen what changed in the
-channels. What a reload guarantees is its preflight: the config is checked first and a config error, reported for all
-bots at once, stops it before anything is touched, so a typo leaves everything running as it was. Edits reach the
+and key (`placeEffective` in `app/agents.ts`), publish the gateway policy, reconcile the VMs, reopen what changed in the
+channels. A config that does not parse stops it before anything is touched. Past that, a problem stays where it is: a
+bot whose harness, model or key is wrong runs on its last working model or is unavailable (stopped and kept), and the
+rest apply. A workspace whose config cannot apply as a whole (an owner its platform cannot have, its bots and helpers
+past its budget: `workspaceOwnerProblems`, `budgetProblems`) is kept at what last applied of it (`lastApplied` in
+`app/daemon.ts`, in memory), less what its config has removed since (`core/kept-workspace.ts`): nothing it adds or
+changes applies, and what it removes goes at once. With nothing applied of it since the daemon started, it is held: its
+agents unavailable (`needs: "workspace"`), its channels and inboxes closed, its network empty. Every other workspace
+applies. The grant and secret updates between reloads follow the same rule for a kept workspace. Edits reach the
 config in two ways: most web-admin features are `/api` routes that the CLI calls too, over the control socket
 (`cli/commands.ts`); older CLI commands still edit through `ConfigStore` in-process (`cli/main.ts`) and then ask the
 daemon to reload. New features take the first way.
