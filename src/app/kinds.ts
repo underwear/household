@@ -3,7 +3,6 @@ import { slack, slackPrivate } from "../channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
 import { web, webChat } from "../channel-adapters/web";
 import { channelName, type ChannelKinds, type ChannelKindSpec, type Platform, type PlatformSpec } from "../core/channels";
-import { HouseholdError } from "../core/errors";
 import type { House, Household, Owner } from "../core/household";
 import { beyondHost, petResources, type HostCapacity } from "../core/resources";
 import { hostCapacity } from "../infra/host";
@@ -114,6 +113,16 @@ export function ownerProblems(platforms: Platforms, houses: House[]): string[] {
   );
 }
 
+/**
+ * The workspace's owners that are wrong, in the owner's words, one line each: what keeps it at its last working config
+ * (the daemon) and what doctor says of it.
+ */
+export const workspaceOwnerProblems = (platforms: Platforms, house: House): string[] =>
+  house.people.owners.flatMap((owner) => {
+    const problem = ownerProblem(platforms, owner);
+    return problem === undefined ? [] : [`an owner on ${owner.platform}: ${problem}`];
+  });
+
 /** A pet given more than `host` has, one line per resource: its VM could not start there. */
 export const hostProblems = (host: HostCapacity, houses: House[]) =>
   houses.flatMap((house) => house.pets.flatMap((pet) => beyondHost(petResources(pet), host).map((problem) => `bot ${house.name}/${pet.name}: ${problem}`)));
@@ -125,9 +134,3 @@ export const configCheck = (agents: Agents, host: HostCapacity = hostCapacity())
   ...ownerProblems(knownPlatforms(), household.houses),
   ...botKeyProblems(household.houses),
 ];
-
-/** Refuses houses whose owners are wrong (before a reload touches anything), all at once. */
-export function assertOwners(houses: House[]): void {
-  const problems = ownerProblems(knownPlatforms(), houses);
-  if (problems.length > 0) throw new HouseholdError(problems.join("\n"));
-}

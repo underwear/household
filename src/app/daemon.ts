@@ -23,7 +23,8 @@ import { HouseInboxes } from "./house-inboxes";
 import type { LiveNotice } from "./chat";
 import { askRedactedDialog, logSafeAgentEvent } from "./scout-redaction";
 import { ScoutSecretRequests } from "./scout-secrets";
-import { workspaceBudget, type HostCapacity } from "../core/resources";
+import { budgetProblems, type HostCapacity } from "../core/resources";
+import { keptAllow, keptSecretsOf, keptText, keptWorkspace, type KeptState } from "../core/kept-workspace";
 import { Scouts, scoutTools } from "./scouts";
 import { agentDirectory, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf } from "../core/agent-profile";
 import { AMBIGUOUS_PLACEMENT, subjectHouse, type AgentSubject } from "../core/egress";
@@ -101,13 +102,13 @@ import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, toolFailureLog } from "./agent-routes";
 import type { AgentAdapter } from "../core/agent";
-import { DEFAULT_AGENT, hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placeEffective, readiness, type Agents, type LastGood, type PlacedPet, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placeEffective, readiness, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type UnplacedPet } from "./agents";
 import { openChannels } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
-import { assertOwners, channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms } from "./kinds";
+import { channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery } from "./delivery";
 import type { ConnectorSummary } from "../core/connectors";
@@ -235,6 +236,14 @@ interface Pausing {
   settled: boolean;
 }
 
+/**
+ * A workspace whose config as written cannot apply (an owner its platform cannot have, more than its budget), and why:
+ * kept at its last working config (`last`), or, with none since Household started, not started (its agents unavailable).
+ */
+export interface KeptWorkspace extends KeptState {
+  house: string;
+}
+
 /** A bot the config cannot run as it is: what it needs (harness, model, key, …), and why, as its owner is told. */
 export interface PlacementProblem {
   house: string;
@@ -272,6 +281,8 @@ export interface StatusReport {
   unavailable?: PlacementProblem[];
   /** The bots running on their last working model or reasoning effort, with the config's problem. */
   onLast?: PlacementProblem[];
+  /** The workspaces whose config as written cannot apply: each kept at its last working config, or not started. */
+  workspacesKept?: KeptWorkspace[];
   /**
    * Data the database's migration left as it was when the daemon started (newer than this Household knows, or its
    * upgrade failed), one line each.
@@ -367,6 +378,19 @@ export async function startDaemon(deps: DaemonDeps) {
   let unavailable: UnplacedPet[] = [];
   /** The bots running on their last working model or reasoning effort, each with the config's problem. */
   let onLast: UnplacedPet[] = [];
+  /**
+   * The workspaces whose config as written cannot apply now, by name, as the last reload found them. Each is kept at
+   * what last applied of it (`lastApplied`, less what its config has removed since: `keptWorkspace`), or, with nothing
+   * of it applied since Household started, held: its agents unavailable (`needs: "workspace"`), its channels and
+   * inboxes not opened, its network allowing nothing.
+   */
+  let keptHouses = new Map<string, KeptWorkspace>();
+  /**
+   * What last applied of each workspace, its config as written (helpers not in it), by name: what it is kept at while
+   * its config cannot apply. A kept one's is what it was kept at, so nothing removed meanwhile comes back. In memory
+   * only: after a restart a workspace whose config cannot apply has none, and is held.
+   */
+  const lastApplied = new Map<string, House>();
   /**
    * What each incarnation last ran on, as a launch of it took effect (`PetPlane.onLaunched`): the one model and effort
    * a typo may fall back to. In memory only, so a restart forgets it; dropped with the incarnation's deletion.
@@ -999,6 +1023,7 @@ export async function startDaemon(deps: DaemonDeps) {
       state, subjects, ...(kept.length ? { kept } : {}), ...(homeLeftovers.length ? { homeLeftovers } : {}), ...(unresolvedHomes.length ? { unresolvedHomes: unresolvedHomes.map(({ house, name, why }) => `${homeArchive.home(homeVolume(house, name))} (${why})`) } : {}), ...(unreadable.broken || unreadable.entries ? { deletionRecords: unreadable } : {}), // home-paths: names a home to the owner
       pets: [...shown?.map(asShown) ?? placed.map(({ house, pet, agent }) => ({ house, pet, agent: agent.name, container: petContainer(house, pet), state: "unknown" })), ...unavailableStates()],
       ...(unavailable.length ? { unavailable: unavailable.map(asProblem) } : {}), ...(onLast.length ? { onLast: onLast.map(asProblem) } : {}),
+      ...(keptHouses.size ? { workspacesKept: [...keptHouses.values()] } : {}),
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
@@ -1247,10 +1272,12 @@ export async function startDaemon(deps: DaemonDeps) {
     changed: () => enqueue(async () => {
       if (!appliedHousehold) return;
       const latest = await config.load();
-      // Only network settings change here: approvals and expiry never restart pets or their dialogs.
-      const household = { ...appliedHousehold, houses: appliedHousehold.houses.map((house) => ({
-        ...house, network: latest.houses.find(({ name }) => name === house.name)?.network ?? house.network,
-      })) };
+      // Only network settings change here: approvals and expiry never restart pets or their dialogs. A workspace kept at
+      // its last working config (or held) takes only what its config has removed (`keptAllow`): nothing new.
+      const household = { ...appliedHousehold, houses: appliedHousehold.houses.map((house) => {
+        const now = latest.houses.find(({ name }) => name === house.name)?.network ?? house.network;
+        return { ...house, network: keptHouses.has(house.name) ? { ...house.network, allow: keptAllow(house.network.allow, now.allow) } : now };
+      }) };
       await applyPlacement(household, placed);
       appliedHousehold = household;
     }),
@@ -1258,9 +1285,15 @@ export async function startDaemon(deps: DaemonDeps) {
   // Secrets affect gateway substitution immediately. Placeholder env vars refresh at the next VM start.
   const applySecrets = () => enqueue(async () => {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
-    const latest = await config.load();
+    const written = await config.load();
     await credentials.now();
-    const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
+    // A workspace kept at its last working config (or held) takes only what its config has removed: no new secret.
+    const secretsOf = (name: string) => {
+      const now = written.houses.find(each => each.name === name)?.secrets ?? [];
+      return keptHouses.has(name) ? keptSecretsOf(appliedHousehold?.houses.find(each => each.name === name)?.secrets, now) : now;
+    };
+    const latest = { ...written, houses: written.houses.map(house => ({ ...house, secrets: secretsOf(house.name) })) };
+    const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: secretsOf(house.name) })) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
     const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), knownChannelKinds(), lastOf).placed;
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
@@ -1865,28 +1898,36 @@ export async function startDaemon(deps: DaemonDeps) {
       // The deletions in force before the config is read: one carried out now for a name this config places was asked
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
-      const configured = await config.load();
+      const written = await config.load();
       await credentials.now();
       // Removals cut off between their intent and their config edit: in force if the edit landed, dropped if not.
-      for (const id of deletions.settle(configured, await config.digest())) before.add(id);
-      for (const house of configured.houses) {
+      for (const id of deletions.settle(written, await config.digest())) before.add(id);
+      // Workspace by workspace: one whose config cannot apply (an owner its platform cannot have; its bots and helpers
+      // past its budget, beyond what last applied) holds up no other. It is kept at what last applied of it, less what
+      // its config has removed since (`keptWorkspace`): nothing it adds or changes applies. With nothing of it applied
+      // since Household started, it is held: its agents unavailable below, nothing of it opened, its network empty.
+      // Edits through Household refuse such a config already (`ConfigStore`): this is a hand edit's, or the host's.
+      const keeping = new Map<string, KeptWorkspace>();
+      for (const house of written.houses) {
         // Helpers being removed do not count here: closing them is how an owner gets back under the budget, and each
-        // close reloads; counting them would refuse that reload too.
+        // close reloads; counting them would keep the workspace for that reload too.
         const allocations = (config.resourceAllocations?.(house.name) ?? []).filter(a => a.state !== "closing" && a.state !== "cleanup");
-        const budget = workspaceBudget(house, allocations);
-        const previous = appliedHousehold?.houses.find(h => h.name === house.name);
-        const before = workspaceBudget(previous ?? { ...house, pets: house.pets.filter(p => p.enabled === false) }, allocations);
-        for (const key of ["cpus", "memoryMiB"] as const) {
-          const excess = budget.reserved[key] + budget.helpers[key] - budget.total[key];
-          const oldExcess = before ? before.reserved[key] + before.helpers[key] - before.total[key] : 0;
-          if (excess > Math.max(0, oldExcess) || excess > 0 && house.pets.some(p => p.enabled !== false && previous?.pets.some(old => old.name === p.name && old.enabled === false))) throw new HouseholdError(`Workspace '${house.name}' resource budget exceeded (${key}); close sideworkers or scouts, or increase capacity, before reloading.`);
-        }
+        const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house, allocations, lastApplied.get(house.name))];
+        if (problems.length) keeping.set(house.name, { house: house.name, reason: problems.join("; "), last: lastApplied.has(house.name) });
       }
+      const heldHouses = new Map([...keeping.values()].filter(({ last }) => !last).map(({ house, reason }) => [house, reason]));
+      const configured = keeping.size === 0 ? written : { ...written, houses: written.houses.map((house) => {
+        if (!keeping.has(house.name)) return house;
+        const last = lastApplied.get(house.name);
+        return last ? keptWorkspace(last, house) : { ...house, network: { ...house.network, allow: [] } };
+      }) };
+      /** The workspaces whose channels and inboxes run: all but those held. */
+      const running = (houses: House[]) => heldHouses.size ? houses.filter((house) => !heldHouses.has(house.name)) : houses;
       const { household: allowed, clashes } = placeable(configured);
       for (const clash of clashes) events.error(clash);
-      const checked = scouts.expanded(sideworkers.expanded(allowed));
-      // A bot whose harness, model or key is wrong no longer holds up the others: it is placed on its own (below).
-      assertOwners(checked.houses); // an owner id typed wrong still changes nothing
+      // The helpers as this config leaves them, before the deletions run: one whose bot is gone from it (a kept
+      // workspace's too) is closed, its deletion asked (`Sideworkers.expanded`, `Scouts.expanded`).
+      scouts.expanded(sideworkers.expanded(allowed));
       // The sideworkers' recovery, if the start could not list the VMs: once a listing works.
       if (recoveryPending) {
         try { await pets.inventory(); recoverSideworkers(); recoveryPending = false; }
@@ -1994,7 +2035,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // Bot by bot: one whose harness, model or key is wrong never holds up the rest. It runs on its last working model
       // or effort if only those are wrong, else it is unavailable, its sideworkers and scout runs with it: paused at
       // once (its mailbox kept, its queue with it), its VM stopped below and kept, its session never reset.
-      const effective = placeEffective(agents, household, knownChannelKinds(), lastOf);
+      // A workspace held runs none of its agents: each unavailable, needing its workspace.
+      const effective = withHeldWorkspaces(placeEffective(agents, household, knownChannelKinds(), lastOf), heldHouses);
       const pausing = pauseFor(effective.unavailable);
       const wasPlaced = new Set(placed.map((pet) => `${pet.house}/${pet.pet}`));
       // Failed before its publication completed: what this paused is let go again (`rollBack`), as there.
@@ -2017,11 +2059,11 @@ export async function startDaemon(deps: DaemonDeps) {
         // in the background, and holds it for its whole run, so two never read one bot, whatever order this reload stops
         // and starts them in; the reload waits on no lock. (What the written config gives away is followed by
         // `refreshWritten` and every write, never set here from this read, which a later write may have passed.)
-        houseInboxes.setHouses(houses.map((house) => {
+        houseInboxes.setHouses(running(houses).map((house) => {
           const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
         }));
-        withdrawInboxEvents(houses);
+        withdrawInboxEvents(running(houses));
         for (const pet of configuredWanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
         // A pet gone from the config keeps no grant: the network applied next has none of its. One withheld for an
         // overlapping share only (a temporary hold), or unavailable, keeps its grants and its requests waiting: it is still
@@ -2029,7 +2071,7 @@ export async function startDaemon(deps: DaemonDeps) {
         const keep = composed.houses.flatMap((house) => house.pets.map((pet) => ({ house: house.name, pet: pet.name })));
         networkRequests.setPets(keep);
         // Nor drafts, nor their outcome notices: a bot made again under its name inherits none. Never in a reload's way.
-        try { scoutDrafts.prune(configured); } catch (error) { events.error(`scout drafts not pruned: ${(error as Error).message}`); }
+        try { scoutDrafts.prune(written); } catch (error) { events.error(`scout drafts not pruned: ${(error as Error).message}`); }
         secretRequests.setPets(keep);
         volumeRequests.setPets(keep);
         await previews.reconcile(houses);
@@ -2045,6 +2087,10 @@ export async function startDaemon(deps: DaemonDeps) {
       timezone = householdTimezone(household.timezone);
       crons?.setTimezone(timezone);
       appliedHousehold = household;
+      // What applied of each workspace is what it is kept at, should its config not apply later: a held one has none.
+      keptHouses = keeping;
+      for (const name of [...lastApplied.keys()]) if (!written.houses.some((house) => house.name === name)) lastApplied.delete(name);
+      for (const house of configured.houses) if (!heldHouses.has(house.name)) lastApplied.set(house.name, house);
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
       for (const pet of wanted) placedOnce.add(`${pet.house}/${pet.pet}`);
       for (const { house, pet, state } of unavailable) if (!notStarted.has(`${house}/${pet}`)) notStarted.set(`${house}/${pet}`, `unavailable: needs its ${state.needs}: ${state.reason}`);
@@ -2054,18 +2100,20 @@ export async function startDaemon(deps: DaemonDeps) {
         const agent = agentNamed(household, house, pet);
         return { house, pet, ...(agent ? { agent } : {}) };
       }), { flush: false, eligible: (house, pet, message) => { const found = houses.find((each) => each.name === house); return !!found && inboxStillFor(found, pet, message.ref); } });
-      await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
+      await pets.progress.run("opening chat channels", () => chat.setHouses(running(houses)));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
-      const homes = homeProblems(knownChannelKinds(), houses);
+      const homes = homeProblems(knownChannelKinds(), running(houses));
       for (const warning of homes) events.info(warning);
       const placementWarnings = [
-        ...unavailable.map(({ house, pet, state }) => `workspace ${house}: ${roleWord(household, house, pet)} ${pet} is unavailable: needs its ${state.needs}: ${state.reason}`),
+        ...[...keeping.values()].map((kept) => `workspace ${kept.house}: ${keptText(kept)}`),
+        // A held workspace's agents: said once, for the workspace.
+        ...unavailable.filter(({ state }) => state.needs !== "workspace").map(({ house, pet, state }) => `workspace ${house}: ${roleWord(household, house, pet)} ${pet} is unavailable: needs its ${state.needs}: ${state.reason}`),
         ...onLast.map(({ house, pet, state }) => `workspace ${house}: bot ${pet} runs on its last working ${state.needs}: ${state.reason}`),
       ];
       for (const warning of placementWarnings) events.error(warning);
-      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...placementWarnings, ...homes, ...houses.flatMap((house) =>
+      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...placementWarnings, ...homes, ...running(houses).flatMap((house) =>
         house.channels.flatMap((channel) => {
           const problem = chat.problem(house.name, channelKey(channel));
           return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];
@@ -2082,7 +2130,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // A held bot's VM stopped: its hold commits, and what it had been given is lost with its session.
       for (const { house, pet } of stopped) delivery.stopped(house, pet);
       for (const { house, pet } of stopped) {
-        const why = notStarted.get(`${house}/${pet}`) ?? (configured.houses.some((each) => each.name === house && each.pets.some((item) => item.name === pet)) ? "held back (house doctor says why)" : undefined);
+        const why = notStarted.get(`${house}/${pet}`) ?? (written.houses.some((each) => each.name === house && each.pets.some((item) => item.name === pet)) ? "held back (house doctor says why)" : undefined);
         events.info(why !== undefined ? `bot ${house}/${pet}: stopped, not started: ${why}` : `bot ${house}/${pet}: stopped, not in the config; its VM and Docker disk are kept: delete it with \`house bot remove ${house} ${pet}\` or add it back`);
       }
       // Not the reload's failure: a kept VM has no gateway token, so it reaches nothing meanwhile; a pet not placed on
@@ -2097,8 +2145,8 @@ export async function startDaemon(deps: DaemonDeps) {
       }
       // Relaunched (or no longer to be): delivery goes on, into the new session once it is ready.
       awaitRelaunches(deferred);
-      houseInboxes.setHouses(houses);
-      withdrawInboxEvents(houses);
+      houseInboxes.setHouses(running(houses));
+      withdrawInboxEvents(running(houses));
       return warnings;
   };
   /** A reload asked for (CLI, web UI): one that fails is logged. */
@@ -2179,6 +2227,10 @@ export async function startDaemon(deps: DaemonDeps) {
           const off = unavailable.find(named), last = onLast.find(named);
           const found = off ?? last;
           return found && { state: off ? "unavailable" : "last-working", needs: found.state.needs, reason: found.state.reason };
+        },
+        keptWorkspace: (house) => {
+          const kept = keptHouses.get(house);
+          return kept && { reason: kept.reason, last: kept.last };
         },
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,

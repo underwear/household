@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { messengerSetup } from "../../src/app/channel-fields";
-import { doctor, placementFindings, type DoctorDeps } from "../../src/app/doctor";
+import { doctor, keptFindings, placementFindings, type DoctorDeps } from "../../src/app/doctor";
 import { VERSION } from "../../src/app/version";
 import { ConfigStore } from "../../src/infra/config-store";
 import { resolvePaths } from "../../src/infra/paths";
@@ -121,12 +121,16 @@ test("a Telegram that does not answer is unreachable, not a refusal", async () =
   ]);
 });
 
-test("an owner the config names wrong is a config failure", async () => {
+test("an owner the config names wrong, or bots past the budget, fail their workspace alone: the config and the other workspaces are checked on", async () => {
   const { paths, check } = await setup(healthy);
   mkdirSync(dirname(paths.configFile), { recursive: true });
-  writeFileSync(paths.configFile, "houses:\n  work:\n    network: {allow: []}\n    people: {owners: {telegram: ['@oleg']}}\n", { mode: 0o600 });
-  const config = (await check()).find((finding) => finding.text.startsWith("config:"));
-  expect(config).toEqual({ ok: false, text: "config: houses.work.people.owners.telegram: '@oleg' is not a Telegram user id (A number; @userinfobot tells yours.)" });
+  writeFileSync(paths.configFile, "houses:\n  work:\n    network: {allow: []}\n    people: {owners: {telegram: ['@oleg']}}\n  home:\n    network: {allow: []}\n    resources: {cpus: 2, memoryMiB: 2048}\n    pets:\n      cat: {cpus: 4}\n  play:\n    network: {allow: []}\n", { mode: 0o600 });
+  const findings = await check();
+  expect(findings.find((finding) => finding.text.startsWith("config:"))?.text).toStartWith("config: valid, workspaces: work, home, play");
+  expect(findings.filter((finding) => finding.text.startsWith("workspace "))).toEqual([
+    { ok: false, text: "workspace work: its config cannot apply: an owner on telegram: '@oleg' is not a Telegram user id (A number; @userinfobot tells yours.) (Household keeps it at its last working config, or does not start it, until this is fixed)" },
+    { ok: false, text: "workspace home: its config cannot apply: its bots, sideworkers and scouts take 4 vCPU, more than its budget of 2 vCPU: lower a bot's size, turn a bot off, close a sideworker or scout, or raise the workspace's budget (Household keeps it at its last working config, or does not start it, until this is fixed)" },
+  ]);
 });
 
 test("a token that is no bot token is a failure, and is never sent to Telegram", async () => {
@@ -279,4 +283,19 @@ test("what the daemon says of bots that do not run as configured: unavailable fo
     { ok: false, text: "bot work/signed: unavailable, needs its key: key 'sub': Claude sign-in is not signed in (no token) (stopped, everything of it kept, until this is fixed)" },
     { ok: true, warning: true, text: "bot work/chair: runs on its last working settings: its model as configured is wrong: unknown model 'opus-typo'" },
   ]);
+});
+
+test("what the daemon says of a workspace whose config cannot apply: kept at its last working config, or not started; its bots are not named one by one", () => {
+  const status = {
+    workspacesKept: [
+      { house: "work", reason: "an owner on telegram: '@oleg' is not a Telegram user id", last: true },
+      { house: "home", reason: "an owner on telegram: '@vera' is not a Telegram user id", last: false },
+    ],
+    unavailable: [{ house: "home", pet: "cat", needs: "workspace" as const, reason: "an owner on telegram: '@vera' is not a Telegram user id" }],
+  };
+  expect(keptFindings(status)).toEqual([
+    { ok: false, text: "workspace work: kept at its last working config: an owner on telegram: '@oleg' is not a Telegram user id (what you add or change waits until this is fixed; what you remove goes at once)" },
+    { ok: false, text: "workspace home: not started: an owner on telegram: '@vera' is not a Telegram user id (it has not run since Household started, so its bots wait, stopped with everything of theirs kept, until this is fixed)" },
+  ]);
+  expect(placementFindings(status)).toEqual([]);
 });
