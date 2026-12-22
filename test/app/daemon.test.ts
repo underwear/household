@@ -900,6 +900,29 @@ test("a channel of a kind this Household doesn't have: the daemon starts, the re
   }
 }, 15_000);
 
+test("a paused workspace with a channel of a kind Household doesn't have: that one says why it is unavailable, the others that they wait for the workspace; only the web chat opens", async () => {
+  const { paths, runtime, deps } = setup();
+  runtime.output = () => READY;
+  const opened: string[] = [];
+  const openChannels = (list: House[]) => { for (const house of list) for (const channel of house.channels) opened.push(`${house.name}/${channel.kind}`); return deps.openChannels(list); };
+  const more = `    channels:\n      - {kind: matrix-room, chat: room-1, pets: [sibling]}\n      - {kind: telegram-private, token: '${BOT}', chat: 1, pets: [sibling]}\n      - {kind: telegram-dm, token: '${BOT}', chat: -5, pets: [sibling]}\n`;
+  await Bun.write(paths.configFile, houses(workspace("work", { pets: ["sibling: {key: claude}"], more })));
+  const daemon = await startDaemon({ ...deps, openChannels });
+  const api = (method: string, path: string) => callControl<ApiAnswer>(paths.socket, "/api", { method, path });
+  try {
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    const view = (await api("GET", "/api/houses/work"))!.body as HouseView;
+    expect(view.channels.map(({ kind, unavailable, problem }) => [kind, unavailable ?? null, problem])).toEqual([
+      ["matrix-room", "kind", "this Household has no messenger for its kind 'matrix-room' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept"],
+      ["telegram-private", null, "not open while its workspace is paused"],
+      ["telegram-dm", "fields", "its settings are not ones its kind takes (chat: must be a Telegram chat id (a private chat's: your user id, digits)); its workspace is paused until they are fixed"],
+    ]);
+    expect(opened.filter((each) => !each.endsWith("/web"))).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
 test("each check of a workspace's config that once made the whole config unreadable pauses only its workspace now; once fixed it applies", async () => {
   const { paths, runtime, deps } = setup();
   runtime.output = () => READY;
