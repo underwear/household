@@ -1,24 +1,45 @@
 import { expect, test } from "bun:test";
 import { AMBIGUOUS_PLACEMENT } from "../../src/core/egress";
-import { agentDirectory, BOT_ONLY_TOOLS, connectorOwner, mayUseTool, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf, SCOUT_ONLY_TOOLS, SCOUT_TOOLS, type AgentProfile } from "../../src/core/agent-profile";
+import { agentDirectory, BOT_ONLY_TOOLS, connectorOwner, mayUseTool, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf, SCOUT_ONLY_TOOLS, SCOUT_TOOLS, type AgentProfile, type AgentRole } from "../../src/core/agent-profile";
 
 const scout = { definition: "meter", parent: "sibling", homePath: "/runs/s-1/home", instructions: "", network: { kind: "allowlist" as const, allow: [] } };
 const sideworker = { parent: "sibling", cwd: "/home/agent/work" };
 
 test("profileOf: each role's profile, with a helper's parent", () => {
   const table: [ReturnType<typeof roleOf>, Parameters<typeof profileOf>[0], AgentProfile][] = [
-    ["bot", {}, { role: "bot", tools: { kind: "except", names: SCOUT_ONLY_TOOLS }, network: "workspace", connectors: "own", memory: "own", volumes: "own", crons: true, lifecycle: true, listedInChannel: true, attachHint: true }],
-    ["sideworker", { sideworker }, { role: "sideworker", parent: "sibling", tools: { kind: "except", names: [...BOT_ONLY_TOOLS, ...SCOUT_ONLY_TOOLS] }, network: "workspace", connectors: "parent", memory: "parent", volumes: "parent", crons: false, lifecycle: false, listedInChannel: false, attachHint: true }],
-    ["scout", { scout }, { role: "scout", parent: "sibling", tools: { kind: "allowlist", names: SCOUT_TOOLS }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false }],
+    ["bot", {}, { role: "bot", tools: { kind: "except", names: SCOUT_ONLY_TOOLS }, network: "workspace", connectors: "own", memory: "own", volumes: "own", crons: true, lifecycle: true, listedInChannel: true, attachHint: true, home: "own", internalWorkShown: false, internalFailureTold: false }],
+    ["sideworker", { sideworker }, { role: "sideworker", parent: "sibling", tools: { kind: "except", names: [...BOT_ONLY_TOOLS, ...SCOUT_ONLY_TOOLS] }, network: "workspace", connectors: "parent", memory: "parent", volumes: "parent", crons: false, lifecycle: false, listedInChannel: false, attachHint: true, home: "origin", internalWorkShown: true, internalFailureTold: true }],
+    ["scout", { scout }, { role: "scout", parent: "sibling", tools: { kind: "allowlist", names: SCOUT_TOOLS }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false, home: "origin", internalWorkShown: true, internalFailureTold: false }],
   ];
   for (const [role, pet, profile] of table) {
     expect(roleOf(pet)).toBe(role);
     expect(profileOf(pet)).toEqual(profile);
   }
   // A sign-in VM is no pet: its profile is only the table's.
-  expect(PROFILES.utility).toEqual({ role: "utility", tools: { kind: "none" }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false });
+  expect(PROFILES.utility).toEqual({ role: "utility", tools: { kind: "none" }, network: "own", connectors: "none", memory: "none", volumes: "none", crons: false, lifecycle: false, listedInChannel: false, attachHint: false, home: "none", internalWorkShown: false, internalFailureTold: false });
   // A pet's helper fields are what make it a helper, whatever else it has.
   expect(roleOf({ sideworker: undefined, scout: undefined })).toBe("bot");
+});
+
+test("the chat's predicates read from the profile as the chat's own checks of a pet's helper fields did", () => {
+  type Pet = { scout?: typeof scout; sideworker?: typeof sideworker };
+  // What the chat asked of a pet before it asked its profile, check by check.
+  const old = (pet: Pet) => ({
+    attachHint: !pet.scout, // `house bot attach` named in a terminal notice; a scout's says /stop alone
+    parent: pet.sideworker?.parent ?? pet.scout?.parent,
+    home: pet.sideworker || pet.scout ? "origin" as const : "own" as const, // a helper's posts go to its origin channel; a bot's to its own home
+    internalWorkShown: !!(pet.sideworker || pet.scout), // a turn on internal messages alone shows live
+    internalFailureTold: !!pet.sideworker, // an internal message it could not answer is told
+    listedInChannel: !pet.scout && !pet.sideworker, // listed in a misdirected message's "write in a bot's own thread"
+  });
+  const table: [AgentRole, Pet][] = [["bot", {}], ["sideworker", { sideworker }], ["scout", { scout }]];
+  for (const [role, pet] of table) {
+    const { attachHint, parent, home, internalWorkShown, internalFailureTold, listedInChannel } = profileOf(pet);
+    expect([role, { attachHint, parent, home, internalWorkShown, internalFailureTold, listedInChannel }]).toEqual([roleOf(pet), old(pet)]);
+  }
+  // A utility is in no chat: no home, nothing shown or told, never listed, no session to attach to.
+  const { attachHint, parent, home, internalWorkShown, internalFailureTold, listedInChannel } = PROFILES.utility;
+  expect({ attachHint, parent, home, internalWorkShown, internalFailureTold, listedInChannel }).toEqual({ attachHint: false, parent: undefined, home: "none", internalWorkShown: false, internalFailureTold: false, listedInChannel: false });
 });
 
 test("mayUseTool: all but the scout-only ones, all but the bot-only and scout-only ones, the allowlist, or none", () => {

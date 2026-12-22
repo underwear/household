@@ -1,5 +1,5 @@
 import { html, showsInFull, TOO_LONG_TO_REVIEW } from "../core/card";
-import { profileOf, roleOf } from "../core/agent-profile";
+import { profileOf } from "../core/agent-profile";
 import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
@@ -424,7 +424,7 @@ export class Chat {
     const or = (spot: Spot | undefined): Target => (usable({ spot }) ? { spot: spot! } : web ? { spot: web } : {});
     const kinds = knownChannelKinds();
     const spec = (spot: Spot) => kinds.get(this.channels.configOf(house, spot.key)?.kind ?? "");
-    if (roleOf(found) !== "bot") return or(spots.find((spot) => spot.key === parsePlaceKey(found.originPlace)?.channel));
+    if (profileOf(found).home === "origin") return or(spots.find((spot) => spot.key === parsePlaceKey(found.originPlace)?.channel));
     const named = homeChannel(kinds, this.channels.house(house)!, found);
     if (named === "web") return or(web);
     if (named) return or(spots.find((spot) => spot.key === channelKey(named)));
@@ -617,7 +617,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const found = this.channels.spotsOf(house, pet).found;
     if (!spot || !config || !found) return undefined;
     const kinds = knownChannelKinds();
-    const named = roleOf(found) === "bot" ? homeChannel(kinds, this.channels.house(house)!, found) : undefined;
+    const named = profileOf(found).home === "own" ? homeChannel(kinds, this.channels.house(house)!, found) : undefined;
     const chosen = named === "web" ? this.channels.isBuiltin(house, spot.key) : named !== undefined && channelKey(named) === spot.key;
     return { channel: this.records.channelId(house, spot.key), name: channelName(kinds, config), default: !chosen };
   }
@@ -1337,9 +1337,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const { messages } = update;
     if (update.kind === "failed") {
       const found = this.channels.spotsOf(house, pet).found;
-      const worker = !!found && roleOf(found) === "sideworker";
+      const told = !!found && profileOf(found).internalFailureTold;
       // Nobody waits for an answer to a cron's message, nor to a group's line nobody addressed to the pet.
-      const [first, ...more] = messages.filter((message) => message.origin !== "cron" && !unaddressed(message) && (message.origin !== "internal" || worker));
+      const [first, ...more] = messages.filter((message) => message.origin !== "cron" && !unaddressed(message) && (message.origin !== "internal" || told));
       if (!first) return;
       const what = more.length === 0 ? quote(first.text) : `${quote(first.text)} and ${more.length} more`;
       const text =
@@ -1405,7 +1405,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const at = last && this.channels.spotAt(house, last.place!);
     // Delegated work has no chat-origin place. A worker's own thread still shows its native progress;
     // internal reminders delivered to ordinary pets and scheduled tasks remain silent.
-    const internalWork = roleOf(found) !== "bot" && messages.some(message => message.origin === "internal");
+    const internalWork = profileOf(found).internalWorkShown && messages.some(message => message.origin === "internal");
     // Only lines of a group's that are nobody's in particular where it answers: the bot reads, and may say nothing; no
     // live message, no typing in the group for that (the same rule as `conversation`).
     // An inbox's event is no conversation either: no live message, no typing in its channel.
