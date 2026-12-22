@@ -20,21 +20,27 @@ export async function written(write: Promise<unknown>): Promise<string | undefin
   try {
     const answer = await write;
     const view = (answer && typeof answer === "object" ? answer : {}) as WriteView;
-    // Saved into a workspace its config still pauses (a problem this save did not add): said, with why.
-    if (view.paused) return `Saved. This workspace ${pausedWords(view.paused)}`;
-    // Saved; the reload is still going (a bot starting holds it): not a failure, but not done yet either.
-    if (view.applying) return "Saved. Household is still applying it (a bot is starting): give it a minute.";
-    // Behind a reload under way: the removal runs after it.
-    if (view.queued) return "Waiting for the reload under way: the removal runs right after it. Kept VMs, on the Workspaces page, shows how it goes.";
-    // Removed: what became of each VM and disk, said as it is when not both are gone.
-    const partial = (view.outcomes ?? []).filter((outcome) => outcome.vm !== "deleted" || outcome.disk !== "deleted" || outcome.files === "pending");
-    if (partial.length) return `Removed from the config. ${partial.map(outcomeText).join(" ")}`;
-    if (view.deleting?.length) return `Removed. The VM of ${view.deleting.join(", ")} could not be deleted yet: Household tries again on each reload, and its log says why.`;
-    return undefined;
+    const said = writeText(view);
+    // Saved into a workspace its config still pauses (a problem this write did not add): said after it, with why.
+    if (!view.paused) return said;
+    return `${said ?? "Saved."} This workspace ${pausedWords(view.paused)}`;
   } catch (error) {
     if (error instanceof NotApplied) return error.message;
     throw error;
   }
+}
+
+/** What a done write says beside its pause, if anything: still applying, queued, or what became of what it removed. */
+function writeText(view: WriteView): string | undefined {
+  // Saved; the reload is still going (a bot starting holds it): not a failure, but not done yet either.
+  if (view.applying) return "Saved. Household is still applying it (a bot is starting): give it a minute.";
+  // Behind a reload under way: the removal runs after it.
+  if (view.queued) return "Waiting for the reload under way: the removal runs right after it. Kept VMs, on the Workspaces page, shows how it goes.";
+  // Removed: what became of each VM and disk, said as it is when not both are gone.
+  const partial = (view.outcomes ?? []).filter((outcome) => outcome.vm !== "deleted" || outcome.disk !== "deleted" || outcome.files === "pending");
+  if (partial.length) return `Removed from the config. ${partial.map(outcomeText).join(" ")}`;
+  if (view.deleting?.length) return `Removed. The VM of ${view.deleting.join(", ")} could not be deleted yet: Household tries again on each reload, and its log says why.`;
+  return undefined;
 }
 
 /**

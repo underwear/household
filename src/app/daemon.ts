@@ -2224,7 +2224,7 @@ export async function startDaemon(deps: DaemonDeps) {
         const agent = agentNamed(household, house, pet);
         return { house, pet, ...(agent ? { agent } : {}) };
       }), { flush: false, frozen, eligible: (house, pet, message) => { const found = houses.find((each) => each.name === house); return !!found && inboxStillFor(found, pet, message.ref); } });
-      await pets.progress.run("opening chat channels", () => chat.setHouses(followed(houses)));
+      await pets.progress.run("opening chat channels", () => chat.setHouses(followed(houses), frozen));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.

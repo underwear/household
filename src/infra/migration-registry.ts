@@ -14,7 +14,6 @@ import { HouseholdError } from "../core/errors";
  * still opens. An owner the database has a version of but the code does not know (a plugin taken out) is left alone.
  */
 
-/** Household's own owner: its schema after the frozen history (infra/sqlite-schema.ts `CORE_MIGRATIONS`). */
 /**
  * The refusal of a database a newer Household wrote (`what`: its schema, or its own data's version): what to do, in
  * plain words, never a stack. Nothing of it is changed.
@@ -22,6 +21,7 @@ import { HouseholdError } from "../core/errors";
 export const newerDatabase = (path: string, what: string): HouseholdError =>
   new HouseholdError(`this database (${path}) is from a newer Household (${what}); update Household`);
 
+/** Household's own owner: its schema after the frozen history (infra/sqlite-schema.ts `CORE_MIGRATIONS`). */
 export const CORE_OWNER = "core";
 
 /** A statement of a step's handle: usable while the step runs, never after. */

@@ -29,7 +29,7 @@ import { testServices } from "./test-services";
 import { HostNetworkPlane } from "../../src/app/host-network-plane";
 import { PetTokenRegistry } from "../../src/infra/pet-token-registry";
 import { FakeRuntime } from "./fake-runtime";
-import { channelKey } from "../../src/core/channels";
+import { channelKey, petPlaceKey } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
 import { decide, openUntil, subjectHouse } from "../../src/core/egress";
 import { identityOf, launchChanges } from "../../src/app/pet-plane";
@@ -1680,11 +1680,17 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
   try {
     const chatOf = async () => ((await api("GET", "/api/houses/work/chat"))!.body as ChatAgentsView);
     expect((await chatOf()).agents.map(({ name }) => name)).toEqual(["sibling"]);
+    // Where its bot was last written to: its Telegram chat (what its replies' topic falls back on).
+    const LAST = "chat.last-place.work/sibling";
+    const telegram = petPlaceKey("sibling", channelKey((await config.load()).houses.find(({ name }) => name === "work")!.channels[0]!));
+    deps.records.set(LAST, telegram);
     // By hand: its budget below its bot.
     await budgetByHand(paths, 1);
     expect((await callControl<ReloadReport>(paths.socket, "/reload"))!.warnings).toContain(PAUSED(BUDGET));
     expect(await pausedOf(paths)).toEqual(["work"]);
     polls = 0;
+    // Its Telegram chat closed meanwhile, never gone: the last place in it is kept.
+    expect(deps.records.get(LAST)).toBe(telegram);
 
     // Its inbox: listed as written, marked paused with why; never checked meanwhile, by hand or by the timer.
     const inboxes = (await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[];
@@ -1712,7 +1718,8 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
     expect(shown.out.join("\n")).toContain(`workspace 'work' is paused: ${BUDGET}.`);
     expect(shown.out.join("\n")).toContain("kept for later");
     const typed = await said(() => runChat(paths, "chat", ["send", "work", "sibling", "and this"], {}));
-    expect(typed.out).toEqual([expect.stringMatching(/^sent as m\d+$/), expect.stringContaining(`workspace 'work' is paused: ${BUDGET}.`)]);
+    // Said once, by `house chat send` itself (the generic write's line is for a write's answer, with its workspace).
+    expect([typed.out, typed.err]).toEqual([[expect.stringMatching(/^sent as m\d+$/), expect.stringContaining(`workspace 'work' is paused: ${BUDGET}.`)], []]);
 
     // The rest of its owner's views read as ever: its bots and channels, connectors, the bot's scheduled tasks.
     const view = (await api("GET", "/api/houses/work"))!.body as HouseView;
@@ -1728,6 +1735,7 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
     expect(await pausedOf(paths)).toEqual([]);
     expect(((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).map(({ status }) => status.paused)).toEqual([undefined]);
     expect((await chatOf()).paused).toBeUndefined();
+    expect(deps.records.get(LAST)).toBe(telegram);
     await waitFor(() => runtime.execs.some((exec) => exec.startsWith("household.work.sibling: tmux load-buffer") && exec.includes("kept for later")), 5_000);
   } finally {
     await daemon.stop();

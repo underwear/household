@@ -381,6 +381,11 @@ test("a write the daemon saved but could not apply is done, with a warning; any 
 test("a save into a workspace that stays paused is done, and the toast says it stays paused, and why", async () => {
   expect(await written(Promise.resolve({ house: {}, paused: "its enabled bots take 2 vCPU, more than its budget of 1 vCPU" }))).toBe("Saved. This workspace is paused: its enabled bots take 2 vCPU, more than its budget of 1 vCPU. Its bots wait; fix it and it starts.");
   expect(await written(Promise.resolve({ house: {} }))).toBeUndefined();
+  // A removal in a paused workspace: what became of what it removed, then the pause.
+  const removal = { house: {}, paused: "its enabled bots take 2 vCPU, more than its budget of 1 vCPU", outcomes: [{ pet: "beta", vm: "needs-owner", disk: "kept" }], unconfirmed: ["beta"] };
+  expect(await written(Promise.resolve(removal))).toBe("Removed from the config. beta: its VM's deletion waits for your confirmation under Kept VMs. This workspace is paused: its enabled bots take 2 vCPU, more than its budget of 1 vCPU. Its bots wait; fix it and it starts.");
+  expect(await written(Promise.resolve({ ...removal, outcomes: [{ pet: "beta", vm: "deleted", disk: "deleted", files: "pending" }] }))).toStartWith("Removed from the config. beta: its VM was deleted, its Docker disk deleted. Its files are not removed yet; Household tries again on each reload. This workspace is paused:");
+  expect(await written(Promise.resolve({ house: {}, applying: true, paused: "why" }))).toBe("Saved. Household is still applying it (a bot is starting): give it a minute. This workspace is paused: why. Its bots wait; fix it and it starts.");
 });
 
 test("a key in the bot form's select: name, kind, then the start of its note", () => {

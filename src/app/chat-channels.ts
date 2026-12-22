@@ -169,6 +169,11 @@ export class ChatChannels {
     houses: House[],
     receive: (house: string, key: string, channel: Channel, message: InboundMessage) => Promise<string | void>,
     disconnect: (channels: Channel[]) => Promise<void>,
+    /**
+     * The workspaces given with their channels held back (paused: its web chat alone): what its bots were last written
+     * to in its other channels is theirs still, kept for when those open again (`forgetGoneChannels` skips them).
+     */
+    held: ReadonlySet<string> = new Set(),
   ): Promise<void> {
     // Every house has the built-in channels (the web chat) besides what its config lists: added here only, so all of
     // Chat sees them and nothing else does.
@@ -199,7 +204,7 @@ export class ChatChannels {
       const gone = [...before].filter(([key, channel]) => line.channels.get(key) !== channel).map(([, channel]) => channel);
       stopping.push(...gone);
       this.lines.set(house.name, line);
-      this.forgetGoneChannels(house);
+      if (!held.has(house.name)) this.forgetGoneChannels(house);
     }
     // End conversations on the old channels before any of their connections stop.
     await disconnect(stopping);
