@@ -551,8 +551,10 @@ export async function startDaemon(deps: DaemonDeps) {
     threadLink: worker => chat.placeLink(worker.house, worker.name, worker.announcement?.place ?? worker.originPlace),
     rewrite: (worker, notice, text, link) => chat.rewrite(worker.house, notice, text, undefined, link),
     // Under that home's lock, while it is still the one the spawn was asked with (D-39): never one taken since.
-    resetSession: (house, name, agent, owner) => homeAccess.ownedBy(house, name, owner).run(async (volume) => {
+    resetSession: (house, name, agent, owner, stillAsked) => homeAccess.ownedBy(house, name, owner).run(async (volume) => {
       const adapter = agents.get(agent);
+      // Under the home's lock, after its wait: the spawn still stands right before its session is reset.
+      stillAsked?.();
       if (adapter) await pets.resetSession(volume, adapter);
     }),
     homeOwner: (house, name) => records.incarnations.owner(house, name),
@@ -1202,7 +1204,9 @@ export async function startDaemon(deps: DaemonDeps) {
     if (own) lastGood.set(own.id, { harness: pet.agent.name, model: pet.model, ...(pet.reasoningEffort === undefined ? {} : { reasoningEffort: pet.reasoningEffort }) });
   };
   // Asked before each launch of a reconcile: what is placed may have shrunk since it began.
-  pets.mayLaunch = (house, pet) => placed.some((each) => each.house === house && each.pet === pet) && !delivery.isHeld(house, pet);
+  // And right before the launch itself, after every await of its preparation (a scout run whose calling bot lost its
+  // access meanwhile included).
+  pets.mayLaunch = (house, pet) => placed.some((each) => each.house === house && each.pet === pet) && !delivery.isHeld(house, pet) && !scouts.lapsed(pet);
   pets.scoutSetupDone = async (house, pet) => {
     if (!scoutSetup.delete(`${house}/${pet}`) || !appliedHousehold) return;
     // Inside a reload's launch: what this may shrink, the reload's next launches and resumes look at again.

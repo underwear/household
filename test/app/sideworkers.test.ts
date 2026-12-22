@@ -941,3 +941,21 @@ test("sideworker_spawn passes its call's fenced signal on: a call whose bot lost
   await expect(spawn.call(parent, task, AbortSignal.abort())).rejects.toThrow("lost its access");
   expect(f.workers.list("home")).toEqual([]);
 });
+
+test("a name reused: its bot losing its access while the former home's lock is waited for resets nothing and spawns nothing", async () => {
+  const resets: string[] = [];
+  const call = new AbortController();
+  let revokeWhileWaiting = false;
+  // As the daemon does: wait for the home's lock, then, under it, check the spawn still stands, then reset.
+  const f = fixture({ resetSession: async (house, name, _agent, _owner, stillAsked) => {
+    if (revokeWhileWaiting) call.abort();
+    await Bun.sleep(1);
+    stillAsked?.();
+    resets.push(`${house}/${name}`);
+  } });
+  await spawned(f, parent, task);
+  await f.workers.close(parent, task.name);
+  revokeWhileWaiting = true;
+  await expect(f.workers.spawn(parent, task, call.signal)).rejects.toThrow("lost its access");
+  expect([resets, f.workers.list("home")]).toEqual([[], []]);
+});

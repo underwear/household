@@ -298,10 +298,15 @@ export class GoogleConnectors {
         else {
           const response = await call(target, { method: init.method, body: init.body, headers: init.headers as Record<string, string> | undefined });
           if (!response.ok) { await response.body?.cancel(); throw new GoogleHttpError(response.status); }
-          const raw = await boundedText(response);
+          // Confirmed: a change whose answer cannot be read to its end any more (cut off meanwhile) is done all the same.
+          let raw: string;
+          try { raw = await boundedText(response); }
+          catch (error) { if (!write) throw error; raw = ""; }
           data = spec.text ? { text: raw } : !raw.trim() ? { done: true } : spec.message ? decodeMail(JSON.parse(raw)) : JSON.parse(raw);
         }
-        if (controller.signal.aborted) throw new Error("cancelled");
+        // A read cancelled meanwhile gives nothing; a change Google confirmed is recorded as done whatever happens next:
+        // no check sits between its confirmation and its result.
+        if (controller.signal.aborted && !write) throw new Error("cancelled");
         if (draft) {
           // Sent: the draft goes, so it is not sent twice, but only the revision sent; a newer one (edited meanwhile)
           // stays. A draft that stays is said so, never an error (the email went).
@@ -310,7 +315,11 @@ export class GoogleConnectors {
           let cleanup: "deleted" | "kept" | "edited" | "unchecked" = "unchecked";
           try {
             const unchanged = (await this.draftRevision(draft.id, draft.access, signal)) === draft.revision;
-            cleanup = !unchanged ? "edited" : await call(new URL(`/gmail/v1/users/me/drafts/${encodeURIComponent(draft.id)}`, "https://www.googleapis.com"), { method: "DELETE" }).then(async (response) => { await response.body?.cancel(); return response.ok; }, () => false) ? "deleted" : "kept";
+            if (!unchanged) cleanup = "edited";
+            else {
+              cleanup = "kept";
+              if (await call(new URL(`/gmail/v1/users/me/drafts/${encodeURIComponent(draft.id)}`, "https://www.googleapis.com"), { method: "DELETE" }).then(async (response) => { await response.body?.cancel(); return response.ok; }, () => false)) cleanup = "deleted";
+            }
           } catch { /* unchecked */ }
           data = { ...data, draft: cleanup === "deleted" ? "deleted" : cleanup === "kept" ? "kept: Household could not delete it; delete it in Gmail so it is not sent again" : cleanup === "edited" ? "kept: it was edited after it was sent; the newer version stays in your drafts" : "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again" };
         }

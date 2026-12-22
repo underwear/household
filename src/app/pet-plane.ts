@@ -658,6 +658,8 @@ export class PetPlane {
           continue;
         }
         if (current && current.state !== "stopped") await this.progress.run("sending stopped notice", () => onStopped({ house: placed.house, pet: placed.pet }), placed);
+        // Asked again after every await of its preparation, right before the launch: nothing waits between.
+        if (this.mayLaunch && !this.mayLaunch(placed.house, placed.pet)) continue;
         await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.runContainer(withLineage(vm.spec, current, placed)), placed), placed);
         moved?.();
         started.push(placed);
@@ -684,7 +686,9 @@ export class PetPlane {
       await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
       if (change === "adopt") { await this.launch(name, vm, async () => {}, placed); moved?.(); continue; } // it runs with its launch as it is
       if (!this.runtime.startContainer) throw new Error("runtime does not support starting a bot VM");
-      // Recorded once it has started with it: a boot that fails leaves the launch it last ran with on record.
+      // Recorded once it has started with it: a boot that fails leaves the launch it last ran with on record. Asked
+      // again right before it, after every await of its preparation.
+      if (this.mayLaunch && !this.mayLaunch(placed.house, placed.pet)) continue;
       await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.startContainer!(name), placed), placed);
       moved?.();
       started.push(placed);

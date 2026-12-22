@@ -47,3 +47,15 @@ test("a fence is released once its call is over: thousands of calls leave nothin
   expect(inFlight.signal.aborted).toBe(true);
   inFlight.release();
 });
+
+test("releasing a fence twice changes nothing more", () => {
+  const revocations = new Revocations();
+  const held = listenerCount(revocations.admit(chair).signal);
+  const other = revocations.fence(chair);
+  const fence = revocations.fence(chair);
+  fence.release();
+  fence.release();
+  expect(held()).toBe(1);
+  other.release();
+  expect(held()).toBe(0);
+});
