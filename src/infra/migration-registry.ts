@@ -137,7 +137,8 @@ export class MigrationRegistry {
         if (version === known) return;
         for (const step of migrations.slice(version)) {
           if (typeof step === "string") {
-            db.run(step);
+            db.run(controlFree(step));
+            stillInTransaction(db);
             continue;
           }
           const handle = stepHandle(db);
@@ -151,7 +152,9 @@ export class MigrationRegistry {
             result.then(undefined, () => {}); // its own failure is no one's to handle: the step has failed already
             throw new Error("a step returned a promise: steps run synchronously, inside the transaction");
           }
+          stillInTransaction(db);
         }
+        stillInTransaction(db); // never a version stamped outside the transaction its steps ran in
         db.run("INSERT INTO owner_versions (owner, version) VALUES (?, ?) ON CONFLICT (owner) DO UPDATE SET version = excluded.version", [owner, known]);
       }).immediate();
       return newer;
@@ -168,13 +171,84 @@ export class MigrationRegistry {
 const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";
 
-/** What a thrown value says, whatever it is: formatting it never throws. */
+/** What a thrown value says, always a string: formatting it never throws (a symbol for a message, a getter that throws). */
 function describe(cause: unknown): string {
   try {
-    return cause instanceof Error ? cause.message : String(cause);
+    return String(cause instanceof Error ? cause.message : cause);
   } catch {
     return "an unknown error";
   }
+}
+
+/**
+ * Throws when SQLite has ended the owner's transaction under it (a conflict clause `OR ROLLBACK`, `RAISE(ROLLBACK)`):
+ * whatever ran after that wrote in autocommit, and the owner must fail, its version not stamped.
+ */
+function stillInTransaction(db: Database): void {
+  if (!db.inTransaction) throw new Error("the owner's transaction ended under its steps (SQLite rolled it back): nothing more is written, and its version is not recorded");
+}
+
+/** SQL split into what it says: words, quoted text (exactly as written), other characters; no whitespace, no comments. */
+export function sqlTokens(sql: string): { kind: "word" | "quoted" | "other"; text: string }[] {
+  const tokens: { kind: "word" | "quoted" | "other"; text: string }[] = [];
+  let at = 0;
+  while (at < sql.length) {
+    const char = sql[at]!;
+    const close = char === "[" ? "]" : char;
+    if (char === "'" || char === '"' || char === "`" || char === "[") {
+      let end = at + 1;
+      // A quote doubled inside its quotes is the quote itself ('it''s').
+      while (end < sql.length && !(sql[end] === close && (close === "]" || sql[end + 1] !== close))) end += sql[end] === close ? 2 : 1;
+      tokens.push({ kind: "quoted", text: sql.slice(at, end + 1) });
+      at = end + 1;
+    } else if (sql.startsWith("--", at)) {
+      const end = sql.indexOf("\n", at);
+      at = end < 0 ? sql.length : end;
+    } else if (sql.startsWith("/*", at)) {
+      const end = sql.indexOf("*/", at + 2);
+      at = end < 0 ? sql.length : end + 2;
+    } else if (/\s/.test(char)) {
+      at++;
+    } else if (/[\w$]/.test(char)) {
+      const word = /^[\w$]+/.exec(sql.slice(at))![0];
+      tokens.push({ kind: "word", text: word });
+      at += word.length;
+    } else {
+      tokens.push({ kind: "other", text: char });
+      at++;
+    }
+  }
+  return tokens;
+}
+
+/** What a step's SQL may not say: it runs inside its owner's transaction, which only the registry opens and ends. */
+const TRANSACTION_STATEMENTS = new Set(["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]);
+
+/**
+ * `sql`, when it neither opens nor ends a transaction: no BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT or RELEASE statement,
+ * and no ROLLBACK anywhere (`INSERT OR ROLLBACK`, `ON CONFLICT ROLLBACK`, `RAISE(ROLLBACK, …)`), outside quoted text.
+ * A trigger's own BEGIN … END is allowed.
+ */
+export function controlFree(sql: string): string {
+  let start = true, trigger = false, body = false;
+  for (const { kind, text } of sqlTokens(sql)) {
+    const word = kind === "word" ? text.toUpperCase() : undefined;
+    if (word === "ROLLBACK") throw new Error("a step's SQL says ROLLBACK: only the registry ends its transaction");
+    if (text === ";") {
+      start = true;
+      if (!body) trigger = false;
+      continue;
+    }
+    if (start && body && word === "END") body = trigger = false; // the trigger's own end
+    else if (start && !body && word !== undefined && TRANSACTION_STATEMENTS.has(word)) throw new Error(`a step's SQL says ${word}: only the registry opens and ends its transaction`);
+    else if (word === "TRIGGER") trigger = true;
+    else if (trigger && !body && word === "BEGIN") {
+      body = true; // its statements follow
+      continue;
+    }
+    start = false;
+  }
+  return sql;
 }
 
 /** `db` for one step, until `expire`: then it and its statements throw. */
@@ -182,10 +256,11 @@ function stepHandle(db: Database): { db: StepDatabase; expire(): void } {
   let live = true;
   const check = () => {
     if (!live) throw new Error("a migration step's database is used after the step returned: its transaction has ended");
+    stillInTransaction(db);
   };
   const statement = <Row>(sql: string): StepStatement<Row> => {
     check();
-    const prepared = db.prepare<Row, SQLQueryBindings[]>(sql);
+    const prepared = db.prepare<Row, SQLQueryBindings[]>(controlFree(sql));
     return {
       get: (...params) => (check(), prepared.get(...params)),
       all: (...params) => (check(), prepared.all(...params)),
@@ -194,7 +269,7 @@ function stepHandle(db: Database): { db: StepDatabase; expire(): void } {
   };
   return {
     db: {
-      run: (sql, params = []) => (check(), db.run(sql, params)),
+      run: (sql, params = []) => (check(), db.run(controlFree(sql), params)),
       query: statement,
       prepare: statement,
     },

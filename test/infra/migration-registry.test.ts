@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { parseSync } from "oxc-parser";
 import { inspectMigrations } from "../../src/app/migrations";
 import { HouseholdError } from "../../src/core/errors";
-import { CORE_OWNER, MigrationRegistry, type OwnerMigration, type StepDatabase, type StepStatement } from "../../src/infra/migration-registry";
+import { controlFree, CORE_OWNER, MigrationRegistry, sqlTokens, type OwnerMigration, type StepDatabase, type StepStatement } from "../../src/infra/migration-registry";
 import { CORE_MIGRATIONS, coreMigrations, SCHEMA_HISTORY } from "../../src/infra/sqlite-schema";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
@@ -34,40 +34,12 @@ function declaration(program: { body: unknown[] }, name: string): string {
 }
 
 /**
- * SQL as its meaning: outside quotes ('…', "…", `…`), without comments (`--`, `/* *\/`) and with only the spaces that
+ * SQL as its meaning (`sqlTokens`): outside quotes ('…', "…", `…`, […]), without comments and with only the spaces that
  * separate two words; quoted text exactly as it is.
  */
 function sqlOf(sql: string): string {
-  let out = "", space = false, at = 0;
-  const word = (char: string | undefined) => char !== undefined && /[\w$]/.test(char);
-  const emit = (text: string) => {
-    if (space && word(out.at(-1)) && word(text[0])) out += " ";
-    out += text;
-    space = false;
-  };
-  while (at < sql.length) {
-    const char = sql[at]!;
-    if (char === "'" || char === '"' || char === "`") {
-      let end = at + 1;
-      while (end < sql.length && !(sql[end] === char && sql[end + 1] !== char)) end += sql[end] === char ? 2 : 1; // '' is a quote
-      emit(sql.slice(at, end + 1));
-      at = end + 1;
-    } else if (sql.startsWith("--", at)) {
-      const end = sql.indexOf("\n", at);
-      at = end < 0 ? sql.length : end;
-      space = true;
-    } else if (sql.startsWith("/*", at)) {
-      const end = sql.indexOf("*/", at + 2);
-      at = end < 0 ? sql.length : end + 2;
-      space = true;
-    } else if (/\s/.test(char)) {
-      at++;
-      space = true;
-    } else {
-      emit(char);
-      at++;
-    }
-  }
+  let out = "";
+  for (const { text } of sqlTokens(sql)) out += (/[\w$]$/.test(out) && /^[\w$]/.test(text) ? " " : "") + text;
   return out;
 }
 
@@ -348,16 +320,101 @@ test("a step's handle and its statements stop working when the step returns", ()
   store.close();
 });
 
+test("SQLite rolling an owner's transaction back under a step (a conflict, caught): nothing it writes after stays, no version is stamped", () => {
+  const path = join(tempDir(), "household.db");
+  new SqliteStore(path).close();
+  // Sol's case, with the ROLLBACK where a step's SQL cannot say it (\`INSERT OR ROLLBACK\` itself is refused: next test):
+  // a table's own conflict clause. The conflict ends the transaction; the step catches it and writes on.
+  const raw = new Database(path);
+  raw.run("CREATE TABLE p_seen (a TEXT); CREATE TABLE p_strict (a TEXT UNIQUE ON CONFLICT ROLLBACK); INSERT INTO p_strict VALUES ('taken')");
+  raw.close();
+  let afterwards: unknown;
+  const rolling = (db: StepDatabase) => {
+    db.run("INSERT INTO p_seen VALUES ('in the transaction')");
+    try {
+      db.prepare("INSERT INTO p_strict VALUES (?)").run("taken"); // SQLite rolls the whole transaction back
+    } catch { /* caught */ }
+    try {
+      db.run("INSERT INTO p_seen VALUES ('after it')"); // in autocommit, were it allowed
+    } catch (error) {
+      afterwards = error;
+    }
+    return undefined;
+  };
+  const store = new SqliteStore(path, registryOf([], { owner: "notes", migrations: [rolling] }, { owner: "after", migrations: ["CREATE TABLE p_after (a TEXT)"] }));
+  const ended = "the owner's transaction ended under its steps (SQLite rolled it back): nothing more is written, and its version is not recorded";
+  expect(store.dataProblems.map(({ owner, error }) => [owner, error.message])).toEqual([
+    ["notes", `the data of notes could not be upgraded from version 0 to 1 (${ended}): it is left as it was; the next start tries again`],
+  ]);
+  expect((afterwards as Error).message).toBe(ended);
+  store.close();
+  const db = new Database(path);
+  expect(db.query("SELECT a FROM p_seen").all()).toEqual([]);
+  expect(db.query("SELECT a FROM p_strict").all()).toEqual([{ a: "taken" }]);
+  expect(ownerVersions(db)).toEqual([{ owner: "after", version: 1 }, { owner: "core", version: 0 }]);
+  db.close();
+});
+
+test("a step that swallows SQLite's rollback and writes nothing more still fails: no version is stamped outside its transaction", () => {
+  const path = join(tempDir(), "household.db");
+  new SqliteStore(path).close();
+  const raw = new Database(path);
+  raw.run("CREATE TABLE p_strict (a TEXT UNIQUE ON CONFLICT ROLLBACK); INSERT INTO p_strict VALUES ('taken')");
+  raw.close();
+  const quiet = (db: StepDatabase) => {
+    try {
+      db.run("INSERT INTO p_strict VALUES ('taken')");
+    } catch { /* caught */ }
+    return undefined;
+  };
+  const store = new SqliteStore(path, registryOf([], { owner: "notes", migrations: [quiet, "CREATE TABLE p_notes (a TEXT)"] }));
+  expect(store.dataProblems.map(({ owner, kind }) => [owner, kind])).toEqual([["notes", "failed"]]);
+  store.close();
+  const db = new Database(path);
+  expect(ownerVersions(db)).toEqual([{ owner: "core", version: 0 }]);
+  expect(tables(db)).not.toContain("p_notes");
+  db.close();
+});
+
+test("a step's SQL neither opens nor ends a transaction (outside quotes); a trigger's own BEGIN … END is fine", () => {
+  for (const sql of ["BEGIN", "commit", "END TRANSACTION", "ROLLBACK", "SAVEPOINT s", "RELEASE s", "SELECT 1; COMMIT; BEGIN", "INSERT OR ROLLBACK INTO t VALUES (1)", "UPDATE OR ROLLBACK t SET a = 1", "CREATE TABLE t (a UNIQUE ON CONFLICT ROLLBACK)", "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT RAISE(ROLLBACK, 'no'); END"]) {
+    expect(() => controlFree(sql), sql).toThrow("only the registry");
+  }
+  const fine = [
+    "CREATE TABLE t (a TEXT); INSERT INTO t VALUES ('BEGIN; COMMIT; ROLLBACK'); -- ROLLBACK\n/* COMMIT */ SELECT \"end\" FROM t",
+    "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO u VALUES (new.a); UPDATE u SET b = CASE WHEN b THEN 1 ELSE 0 END; END; CREATE INDEX i ON t (a)",
+  ];
+  for (const sql of fine) expect(controlFree(sql)).toBe(sql);
+  for (const step of SCHEMA_HISTORY) if (typeof step === "string") expect(controlFree(step)).toBe(step); // every trigger of the history
+  // Refused as a string step, and through a step's handle; the owner fails, nothing of it stays.
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path, registryOf([],
+    { owner: "plain", migrations: ["CREATE TABLE p_plain (a TEXT); COMMIT; INSERT INTO p_plain VALUES ('x')"] },
+    { owner: "coded", migrations: ["CREATE TABLE p_coded (a TEXT)", (db) => { db.run("INSERT OR ROLLBACK INTO p_coded VALUES ('x')"); return undefined; }] },
+  ));
+  expect(store.dataProblems.map(({ owner, error }) => [owner, error.message])).toEqual([
+    ["plain", "the data of plain could not be upgraded from version 0 to 1 (a step's SQL says COMMIT: only the registry opens and ends its transaction): it is left as it was; the next start tries again"],
+    ["coded", "the data of coded could not be upgraded from version 0 to 2 (a step's SQL says ROLLBACK: only the registry ends its transaction): it is left as it was; the next start tries again"],
+  ]);
+  store.close();
+  const db = new Database(path);
+  expect(tables(db)).not.toContain("p_plain");
+  expect(tables(db)).not.toContain("p_coded");
+  db.close();
+});
+
 test("a step that throws what is not an Error (null, an object with no prototype) fails its owner only: the database opens, the others migrate", () => {
   const path = join(tempDir(), "household.db");
   const store = new SqliteStore(path, registryOf([],
     { owner: "odd", migrations: [() => { throw null; }] },
     { owner: "bare", migrations: [() => { throw Object.create(null); }] },
+    { owner: "symbol", migrations: [() => { throw Object.assign(new Error(), { message: Symbol("why") }); }] },
     { owner: "after", migrations: ["CREATE TABLE p_after (a TEXT)"] },
   ));
   expect(store.dataProblems.map(({ owner, error }) => [owner, error.message])).toEqual([
     ["odd", "the data of odd could not be upgraded from version 0 to 1 (null): it is left as it was; the next start tries again"],
     ["bare", "the data of bare could not be upgraded from version 0 to 1 (an unknown error): it is left as it was; the next start tries again"],
+    ["symbol", "the data of symbol could not be upgraded from version 0 to 1 (Symbol(why)): it is left as it was; the next start tries again"],
   ]);
   store.close();
   const db = new Database(path);
@@ -381,9 +438,9 @@ async function until(path: string): Promise<void> {
 }
 
 /**
- * A process that waits for file `go`, writes file `ready`, then runs `body` (TypeScript, given `path`, `Database`,
- * `SqliteStore`, `MigrationRegistry`, `notes`: an owner of one step that inserts a seed) on the database at `path`,
- * and prints what it left behind.
+ * A process that waits for file `go`, then runs `body` (TypeScript, given `path`, `Database`, `MigrationRegistry`,
+ * `migrate`, `coreMigrations`, `notes`: an owner of one step that inserts a seed, and `ready()`, which writes file
+ * `ready`: called once it has opened the database, just before it tries for the lock) and prints what it left behind.
  */
 async function second(path: string, files: { go: string; ready: string }, body: string) {
   const src = (file: string) => JSON.stringify(join(import.meta.dir, "../../src/infra", file));
@@ -391,12 +448,12 @@ async function second(path: string, files: { go: string; ready: string }, body: 
   await Bun.write(script, `
     import { Database } from "bun:sqlite";
     import { existsSync, writeFileSync } from "node:fs";
-    import { SqliteStore } from ${src("sqlite-store.ts")};
     import { MigrationRegistry } from ${src("migration-registry.ts")};
+    import { coreMigrations, migrate } from ${src("sqlite-schema.ts")};
     const path = ${JSON.stringify(path)};
     const notes = { owner: "notes", migrations: [(db) => { db.run("INSERT INTO p_notes_seeds VALUES (1)"); return undefined; }] };
+    const ready = () => writeFileSync(${JSON.stringify(files.ready)}, "");
     while (!existsSync(${JSON.stringify(files.go)})) Bun.sleepSync(2);
-    writeFileSync(${JSON.stringify(files.ready)}, "");
     ${body}
   `);
   const run = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "pipe" });
@@ -415,7 +472,9 @@ test("two connections migrating an owner at once: its version is read under the 
   const other = await second(path, files, `
     const db = new Database(path);
     db.run("PRAGMA busy_timeout = 5000");
-    console.log(JSON.stringify(new MigrationRegistry([notes]).migrate(db).map((problem) => problem.error.message)));
+    const registry = new MigrationRegistry([notes]);
+    ready();
+    console.log(JSON.stringify(registry.migrate(db).map((problem) => problem.error.message)));
     db.close();
   `);
   const db = new Database(path);
@@ -448,9 +507,14 @@ test("two connections migrating the frozen history at once: each step runs exact
   // This connection holds the write lock while the other starts opening at 23, then runs step 24 itself and commits.
   db.run("BEGIN IMMEDIATE");
   const other = await second(path, files, `
-    const store = new SqliteStore(path);
-    console.log(JSON.stringify(store.dataProblems));
-    store.close();
+    // As \`SqliteStore\` opens it (the file is in WAL mode already), with the signal between opening and migrating.
+    const db = new Database(path, { strict: true });
+    db.run("PRAGMA busy_timeout = 5000");
+    db.query("SELECT count(*) FROM sqlite_master").get();
+    const registry = new MigrationRegistry([coreMigrations()]);
+    ready();
+    console.log(JSON.stringify(migrate(db, registry)));
+    db.close();
   `);
   writeFileSync(files.go, "");
   await until(files.ready);
