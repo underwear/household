@@ -60,10 +60,11 @@ export class SeenChats {
       if (from !== undefined) this.gone(String(from), true);
       const to = groupId(message.migrate_to_chat_id);
       if (group && to !== undefined) {
-        // Who brought the bot to the group goes to the supergroup it became: read before the old id goes.
+        // Who brought the bot to the group goes to the supergroup it became, read before the old id goes, and over
+        // whoever wrote first in the supergroup (its notice, or a message, may have come first).
         const was = this.chats.get(String(group.id))?.by;
         this.gone(String(group.id), true);
-        this.put({ id: String(to), title: group.title, type: "supergroup", at, ...(was ?? by ? { by: was ?? by } : {}) }, false);
+        this.put({ id: String(to), title: group.title, type: "supergroup", at, ...(was ?? by ? { by: was ?? by } : {}) }, was !== undefined);
       } else if (group) this.put({ ...group, id: String(group.id), at, ...(inherited ?? by ? { by: inherited ?? by } : {}) }, inherited !== undefined);
     }
     const member = fields(read.my_chat_member);
