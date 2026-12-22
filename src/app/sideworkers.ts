@@ -144,6 +144,8 @@ export interface SideworkerDeps {
    * places it again (`resumeStarts`), never rolled back.
    */
   held?(house: string, pet: string): boolean;
+  /** Whether the worker is placed now (what a waiting start goes on from, `resumeStarts`). */
+  placed?(house: string, pet: string): boolean;
   /** Confirm the worker's destination exists before handing it any task. */
   ensurePlace?(house: string, pet: string): Promise<void>;
   dispatch(caller: PetIdentity, to: string, task: string, ref?: MessageRef): Promise<unknown>;
@@ -441,10 +443,10 @@ export class Sideworkers {
     });
   }
   /** Runs (or, after a restart, resumes) a worker's start in the background. */
-  private resume(record: SideworkerRecord, announce: boolean): void {
+  private resume(record: SideworkerRecord, announce: boolean, placed = false): void {
     const key = `${record.house}/${record.name}`;
     this.spawning.add(key);
-    const started = this.begin({ house: record.house, pet: record.parent }, record, announce);
+    const started = this.begin({ house: record.house, pet: record.parent }, record, announce, placed);
     this.starts.set(key, started);
     void started.finally(() => { if (this.starts.get(key) === started) this.starts.delete(key); });
   }
@@ -464,11 +466,16 @@ export class Sideworkers {
     return true;
   }
   /**
-   * The starts that wait for their worker to be placed again (`held`), resumed once it is: after every reload. One
-   * running already, closing, or still held is left as it is.
+   * The starts that wait for their worker to be placed again (`held`), resumed once a reload placed it: after every
+   * reload, from that placement (no reload of their own). One running already, closing, still held, or not placed is
+   * left as it is.
    */
   resumeStarts(): void {
-    for (const worker of this.records) if (worker.starting && !worker.closing && !this.starts.has(`${worker.house}/${worker.name}`) && !this.deps.held?.(worker.house, worker.name)) this.resume(worker, !worker.announcement);
+    for (const worker of this.records) {
+      if (!worker.starting || worker.closing || this.starts.has(`${worker.house}/${worker.name}`)) continue;
+      if (this.deps.held?.(worker.house, worker.name) || !this.deps.placed?.(worker.house, worker.name)) continue;
+      this.resume(worker, !worker.announcement, true);
+    }
   }
   /** Settles once the worker's background start did (up with its task, or failed and rolled back). */
   started(house: string, name: string): Promise<void> { return this.starts.get(`${house}/${name}`) ?? Promise.resolve(); }
@@ -477,7 +484,7 @@ export class Sideworkers {
    * either way (an internal notice), and so is the person, on the announcement. One that did not come up is rolled
    * back: its VM goes, and its thread with it. Never rejects.
    */
-  private async begin(caller: PetIdentity, record: SideworkerRecord, announce: boolean): Promise<void> {
+  private async begin(caller: PetIdentity, record: SideworkerRecord, announce: boolean, placed = false): Promise<void> {
     const { house, name, worktree } = record;
     const { task, reused } = record.starting!;
     if (announce) {
@@ -488,7 +495,9 @@ export class Sideworkers {
     }
     try {
       try {
-        await this.deps.reload();
+        // Placed by a reload already (`resumeStarts`): it goes on from that placement, with no reload of its own whose
+        // failure could be taken for its own.
+        if (!placed) await this.deps.reload();
         if (this.held(house, name)) return;
         await this.deps.ensurePlace?.(house, name);
         if (!await this.deps.ready(house, name)) throw new HouseholdError("Sideworker VM started, but its harness did not become ready");

@@ -2247,6 +2247,42 @@ test("a resumed sideworker holds restored follow-ups until ready and dispatches 
   } finally { await daemon.stop(); }
 });
 
+test("a sideworker whose bot is unavailable mid-start waits, and starts from the reload that places them again: one task, no deletion, no reload of its own", async () => {
+  const { paths, config, runtime, deps, lines } = setup();
+  runtime.output = () => READY;
+  const tasks: string[] = [];
+  const agents = new Map(knownAgents()).set("tester", tester("refuse", {
+    isReady: async () => ({ ready: true }),
+    dialogVisible: async () => false,
+    async send(_exec, text) { if (text.includes("INITIAL_TASK")) tasks.push(text); return { status: "sent" }; },
+  }));
+  // Its bot's sign-in is gone as Household starts, with the worker's start (cut off by a restart) still to finish.
+  let signedIn = false;
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
+  await config.createHouse("work");
+  await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addPet("work", "sibling", { key: "sub", agent: "tester" });
+  await connect(config, "work");
+  deps.records.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 1, memoryMiB: 1024, starting: { task: "INITIAL_TASK", reused: true } }]));
+  const daemon = await startDaemon({ ...deps, agents, keepers });
+  try {
+    await waitFor(() => lines.some((line) => line.includes("sideworker work/sw-one: its start waits")));
+    expect((await placement(paths)).unavailable).toEqual(["sibling: key", "sw-one: key"]);
+    signedIn = true;
+    const reloads = () => lines.filter((line) => line.includes("reconciled:")).length;
+    const before = reloads();
+    await callControl(paths.socket, "/reload");
+    await waitFor(() => tasks.length === 1);
+    await Bun.sleep(200);
+    expect(tasks).toHaveLength(1);
+    expect(reloads() - before).toBe(1);
+    expect(JSON.parse(deps.records.get("sideworkers.v1")!)[0]).toMatchObject({ name: "sw-one" });
+    expect(JSON.parse(deps.records.get("sideworkers.v1")!)[0].starting).toBeUndefined();
+    expect(JSON.parse(deps.records.get("deletions.v1") ?? "[]")).toEqual([]);
+    expect(runtime.calls.filter((call) => call.startsWith("rm"))).toEqual([]);
+  } finally { await daemon.stop(); }
+});
+
 test("write-only credentials: the control socket's answers (status, reload, dashboard, send, the API) carry no stored value", async () => {
   const { paths, config, runtime, deps } = setup();
   runtime.output = () => READY;
