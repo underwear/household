@@ -72,11 +72,12 @@ and key (`placeEffective` in `app/agents.ts`), publish the gateway policy, recon
 channels. A config that does not parse stops it before anything is touched. Past that, a problem stays where it is: a
 bot whose harness, model or key is wrong runs on its last working model or is unavailable (stopped and kept), and the
 rest apply. A workspace whose config cannot apply as a whole (an owner its platform cannot have, its bots and helpers
-past its budget: `workspaceOwnerProblems`, `budgetProblems`) is kept at what last applied of it (`lastApplied` in
-`app/daemon.ts`, in memory), less what its config has removed since (`core/kept-workspace.ts`): nothing it adds or
-changes applies, and what it removes goes at once. With nothing applied of it since the daemon started, it is held: its
-agents unavailable (`needs: "workspace"`), its channels and inboxes closed, its network empty. Every other workspace
-applies. The grant and secret updates between reloads follow the same rule for a kept workspace. Edits reach the
+past its budget: `workspaceVerdict` in `app/daemon.ts`, from `workspaceOwnerProblems` and `budgetProblems`) is paused
+on every reload until fixed, through the same unavailable path (`withHeldWorkspaces`): its agents unavailable
+(`needs: "workspace"`, stopped and kept, revoked), its channels and inboxes closed, its network empty, no scout or
+sideworker admitted (`pausedReason`, asked by their admission and by a scout's `prepare` on the same read as its
+secrets), no grant or secret update between reloads reaching it. Nothing of a paused workspace is ever merged with
+an earlier config. Every other workspace applies. Edits reach the
 config in two ways: most web-admin features are `/api` routes that the CLI calls too, over the control socket
 (`cli/commands.ts`); older CLI commands still edit through `ConfigStore` in-process (`cli/main.ts`) and then ask the
 daemon to reload. New features take the first way.
