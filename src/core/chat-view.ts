@@ -73,13 +73,19 @@ export function entryLinkAllowed(url: string): boolean {
 /** A bot, sideworker or scout of a workspace, as the chat lists them. */
 export interface ChatAgentsView {
   agents: { name: string; title: string; emoji: string; role: "bot" | "sideworker" | "scout"; parent?: string; incarnation: string | null; ended?: true }[];
+  /** Its workspace is paused, and why: its history reads as ever, and what is written is kept for its bots, which wait. */
+  paused?: string;
 }
 export interface ChatChannelView {
   channel: { id: string; kind: string; name: string; platform: string; builtin: boolean; open: boolean };
   writable: boolean;
   home: boolean;
 }
-export interface ChatChannelsView { name: string; title: string; incarnation: string | null; channels: ChatChannelView[] }
+export interface ChatChannelsView {
+  name: string; title: string; incarnation: string | null; channels: ChatChannelView[];
+  /** Its workspace is paused, and why (`ChatAgentsView.paused`). */
+  paused?: string;
+}
 
 /** Who an entry is from. `household`: Household's own words; `quoted`: content Household passed on from elsewhere. */
 export type ChatAuthor =

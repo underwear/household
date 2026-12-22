@@ -18,7 +18,8 @@ import { roleOf } from "../core/agent-profile";
 import { SIDEWORKER_STATE_KEY } from "./sideworkers";
 import { SCHEMA_VERSION } from "../infra/sqlite-store";
 import { coreMigrations } from "../infra/sqlite-schema";
-import { CORE_OWNER, MigrationRegistry } from "../infra/migration-registry";
+import { HouseholdError } from "../core/errors";
+import { CORE_OWNER, MigrationRegistry, newerDatabase } from "../infra/migration-registry";
 import { configVersionOf } from "../infra/yaml-doc";
 import { VERSION } from "./version";
 
@@ -256,13 +257,13 @@ export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">,
   let owners: ReturnType<MigrationRegistry["pending"]> = [];
   if (existsSync(paths.configFile)) {
     const version = configVersionOf(parseDocument(readFileSync(paths.configFile, "utf8")));
-    if (version > CONFIG_VERSION) throw new Error(`${paths.configFile} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION})`);
+    if (version > CONFIG_VERSION) throw new HouseholdError(`this config (${paths.configFile}) is from a newer Household (config version ${version}); update Household`);
     config = { version, latest: CONFIG_VERSION };
   }
   if (existsSync(paths.database)) {
     const target = join(dir, "household.db");
     const schema = snapshotDatabase(paths.database, target);
-    if (schema > SCHEMA_VERSION) throw new Error(`${paths.database} has schema ${schema}, newer than this Household knows (${SCHEMA_VERSION})`);
+    if (schema > SCHEMA_VERSION) throw newerDatabase(paths.database, `schema ${schema}`);
     database = { schema, latest: SCHEMA_VERSION };
     const db = new Database(target, { readonly: true });
     try {
@@ -272,7 +273,7 @@ export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">,
       db.close();
     }
     const core = owners.find((owner) => owner.newer && owner.owner === CORE_OWNER);
-    if (core) throw new Error(`${paths.database} has Household's own data at version ${core.version}, newer than this Household knows (${core.latest})`);
+    if (core) throw newerDatabase(paths.database, `Household's own data at version ${core.version}`);
   }
   const pending: MigrationReport["pending"] = [];
   if (database && database.schema < database.latest) pending.push({ id: database.latest, store: "database", name: `database schema ${database.schema} → ${database.latest}` });

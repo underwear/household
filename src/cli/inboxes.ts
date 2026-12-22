@@ -38,8 +38,9 @@ async function form(file: string | undefined): Promise<Record<string, unknown>> 
   return parsed as Record<string, unknown>;
 }
 
-/** «2 failed checks: <why>», «checked 2026-12-19 10:04», or «not checked yet». */
+/** «2 failed checks: <why>», «checked 2026-12-19 10:04», or «not checked yet»; its workspace paused first, with why. */
 function health(status: InboxView["status"]): string {
+  if (status.paused !== undefined) return `not checked while its workspace is paused: ${status.paused}`;
   if (status.error) return `${status.failures} failed check${status.failures === 1 ? "" : "s"}: ${status.error}`;
   return status.lastCheck ? `checked ${status.lastCheck.slice(0, 16).replace("T", " ")} UTC` : "not checked yet";
 }

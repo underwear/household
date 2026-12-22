@@ -94,12 +94,18 @@ export function botKeyProblems(houses: House[]): string[] {
 export const implicitOwners = (platforms: Platforms = knownPlatforms()): Owner[] =>
   [...platforms.values()].flatMap((spec) => (spec.implicitOwner === undefined ? [] : [{ platform: spec.platform, id: spec.implicitOwner }]));
 
+/**
+ * A platform's hint on its ids, in parentheses after what is wrong: the form's sentence (`A number; … yours.`) without
+ * its full stop, since the line goes on (a pause's reason is followed by ". Its bots wait").
+ */
+const idHint = (hint: string | undefined): string => (hint ? ` (${hint.replace(/\.$/, "")})` : "");
+
 /** What is wrong with one owner: a platform this build does not know, an id that is not one of the platform's. */
 export function ownerProblem(platforms: Platforms, { platform, id }: Owner): string | undefined {
   const spec = platforms.get(platform);
   if (!spec) return `unknown platform '${platform}' (known: ${[...platforms.values()].filter((each) => each.implicitOwner === undefined).map((each) => each.platform).join(", ")})`;
   if (spec.implicitOwner !== undefined) return `${spec.label}'s owner is built in: whoever signs in to Household is it, and no config lists one`;
-  if (!spec.valid(id)) return `'${id}' is not a ${spec.ownerId.label}${spec.ownerId.hint ? ` (${spec.ownerId.hint})` : ""}`;
+  if (!spec.valid(id)) return `'${id}' is not a ${spec.ownerId.label}${idHint(spec.ownerId.hint)}`;
   return undefined;
 }
 
@@ -125,7 +131,7 @@ export const workspaceOwnerProblems = (platforms: Platforms, house: House): stri
     const which = `owner ${index + 1}`;
     if (!spec) return [`${which} is on a platform this Household doesn't know`];
     if (spec.implicitOwner !== undefined) return [`${which} is on ${spec.label}, whose owner is built in (whoever signs in to Household): no config lists one`];
-    return [`${which} (on ${spec.label}) is not a valid ${spec.ownerId.label}${spec.ownerId.hint ? ` (${spec.ownerId.hint})` : ""}`];
+    return [`${which} (on ${spec.label}) is not a valid ${spec.ownerId.label}${idHint(spec.ownerId.hint)}`];
   });
 
 /** A pet given more than `host` has, one line per resource: its VM could not start there. */

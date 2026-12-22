@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { External, SenderRef } from "../core/channel";
 import type { IdKind } from "../core/ids";
 import type { ChannelFacts, ChatSender } from "../core/message";
-import { CORE_OWNER, type MigrationRegistry, type OwnerMigration, type OwnerMigrations, type OwnerProblem } from "./migration-registry";
+import { CORE_OWNER, newerDatabase, type MigrationRegistry, type OwnerMigration, type OwnerMigrations, type OwnerProblem } from "./migration-registry";
 
 /*
  * Frozen copies of what the history's steps called in core (core/channels `parsePlaceKey`, core/ids `makeId` and
@@ -535,7 +535,7 @@ export function migrate(db: Database, registry: MigrationRegistry): OwnerProblem
   // (`BEGIN IMMEDIATE`): two connections opening the database at once never run a step twice.
   const step = db.transaction((): boolean => {
     const { user_version: version } = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
-    if (version > SCHEMA_VERSION) throw new Error(`${db.filename} has schema ${version}, newer than this Household knows`);
+    if (version > SCHEMA_VERSION) throw newerDatabase(db.filename, `schema ${version}`);
     if (version === SCHEMA_VERSION) return false;
     const sql = MIGRATIONS[version]!;
     if (typeof sql === "string") db.run(sql);

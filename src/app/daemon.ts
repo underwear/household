@@ -1041,8 +1041,14 @@ export async function startDaemon(deps: DaemonDeps) {
    * A bot's state as the owner sees it, in `house status` and the admin alike: one waiting to restart between its turns,
    * or saving its work before a restart, reads as restarting.
    */
-  /** The unavailable agents as status lists them: `unavailable`, never a VM state (their VMs are stopped and kept). */
-  const unavailableStates = (): PetStatus[] => unavailable.map(({ house, pet }) => ({ house, pet, agent: appliedHousehold?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet)?.agent ?? DEFAULT_AGENT, container: petContainer(house, pet), state: "unavailable" }));
+  /**
+   * Whether the agent is off by its owner's choice in a paused workspace: disabled, it would not run there anyway, so it
+   * reads as disabled (as anywhere else), not as unavailable.
+   */
+  const offInPaused = ({ house, pet, state }: UnplacedPet): boolean =>
+    state.needs === "workspace" && appliedHousehold?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet)?.enabled === false;
+  /** The unavailable agents as status lists them: `unavailable`, never a VM state (their VMs are stopped and kept); `disabled` for one `offInPaused`. */
+  const unavailableStates = (): PetStatus[] => unavailable.map((each) => ({ house: each.house, pet: each.pet, agent: appliedHousehold?.houses.find((item) => item.name === each.house)?.pets.find((item) => item.name === each.pet)?.agent ?? DEFAULT_AGENT, container: petContainer(each.house, each.pet), state: offInPaused(each) ? "disabled" : "unavailable" }));
   const asProblem = ({ house, pet, state }: UnplacedPet): PlacementProblem => ({ house, pet, needs: state.needs, reason: state.reason });
   const asShown = (status: PetStatus): PetStatus => (status.state === "running" && (relaunches.has(`${status.house}/${status.pet}`) || environment.isRestarting?.(status.house, status.pet)) ? { ...status, state: "restarting" } : status);
   const report = async (): Promise<StatusReport> => {
@@ -2033,6 +2039,12 @@ export async function startDaemon(deps: DaemonDeps) {
       const frozen: ReadonlySet<string> = new Set(holding.keys());
       /** The workspaces whose channels and inboxes run: all but those paused. */
       const running = (houses: House[]) => holding.size ? houses.filter((house) => !holding.has(house.name)) : houses;
+      /**
+       * The workspaces as Chat follows them: those running whole, a paused one with its web chat alone (built in, on
+       * this host): its owner reads its history and writes there, and what they write is kept for its bots, which wait,
+       * as for any bot that can't run. None of its other channels opens.
+       */
+      const followed = (houses: House[]) => holding.size ? houses.map((house) => (holding.has(house.name) ? { ...house, channels: [], inboxes: [] } : house)) : houses;
       const { household: allowed, clashes } = placeable(configured);
       for (const clash of clashes) events.error(clash);
       // The helpers as this config leaves them, before the deletions run: one whose bot is gone from it (a kept
@@ -2176,6 +2188,8 @@ export async function startDaemon(deps: DaemonDeps) {
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
         }));
         withdrawInboxEvents(running(houses));
+        // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile.
+        houseInboxes.setPaused(new Map(written.houses.filter((house) => holding.has(house.name)).map((house) => [house.name, { reason: holding.get(house.name)!, inboxes: house.inboxes ?? [] }])));
         for (const pet of configuredWanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
         // A pet gone from the config keeps no grant: the network applied next has none of its. One withheld for an
         // overlapping share only (a temporary hold), or unavailable, keeps its grants and its requests waiting: it is still
@@ -2210,7 +2224,7 @@ export async function startDaemon(deps: DaemonDeps) {
         const agent = agentNamed(household, house, pet);
         return { house, pet, ...(agent ? { agent } : {}) };
       }), { flush: false, frozen, eligible: (house, pet, message) => { const found = houses.find((each) => each.name === house); return !!found && inboxStillFor(found, pet, message.ref); } });
-      await pets.progress.run("opening chat channels", () => chat.setHouses(running(houses)));
+      await pets.progress.run("opening chat channels", () => chat.setHouses(followed(houses)));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
@@ -2336,13 +2350,17 @@ export async function startDaemon(deps: DaemonDeps) {
         availability: (house, pet) => {
           const named = (each: UnplacedPet) => each.house === house && each.pet === pet;
           const off = unavailable.find(named), last = onLast.find(named);
+          // A disabled bot of a paused workspace is disabled, its workspace's pause said once, for the workspace.
+          if (off && offInPaused(off)) return undefined;
           const found = off ?? last;
           return found && { state: off ? "unavailable" : "last-working", needs: found.state.needs, reason: found.state.reason };
         },
         heldWorkspace: (house) => heldHouses.get(house),
+        pausedBy: (house) => workspaceVerdict(house),
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),
+          paused: (house) => heldHouses.get(house),
           endedRuns: (house) => scouts.list(house).filter((run) => ["done", "failed", "cancelled"].includes(run.status))
             .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent })),
           // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens.

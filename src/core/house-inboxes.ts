@@ -99,8 +99,11 @@ export interface InboxView {
   /** Its URL had parts that may be credentials (a token-like path segment, a query), shown as `…` (`inboxUrlView`). */
   urlHidden: boolean;
   credentials: Record<string, CredentialView>;
-  /** `waiting`: it waits for its messenger bot, still read by another reader of this Household (said once that has taken a while). */
-  status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean; waiting?: string };
+  /**
+   * `waiting`: it waits for its messenger bot, still read by another reader of this Household (said once that has taken
+   * a while). `paused`: its workspace is paused, and why: it is not checked until that is fixed.
+   */
+  status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean; waiting?: string; paused?: string };
 }
 
 /**

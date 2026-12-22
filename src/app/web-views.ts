@@ -300,6 +300,11 @@ export interface WriteView {
   unconfirmed?: string[];
   /** Waiting behind a reload under way: the removal runs after it (HTTP 202). */
   queued?: true;
+  /**
+   * Saved, and the workspace's config as written still pauses it (a problem the write did not add, typed in by hand):
+   * why. Its bots wait until that is fixed.
+   */
+  paused?: string;
 }
 
 /** A ChatGPT sign-in started for the web: where to go and the code to enter there. */

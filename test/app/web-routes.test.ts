@@ -376,7 +376,7 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     ["POST", "/api/houses/work/channels", { kind: "whatsapp", chat: "1" }, 400, "unknown channel kind 'whatsapp' (known: telegram-dm, telegram-group, telegram-plain-group, slack-private, telegram-private, http-endpoint)"],
     ["POST", "/api/houses/work/owners", { platform: "web", id: "admin" }, 400, "Web chat's owner is built in"],
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: " " }, 400, "is not a person's id"],
-    ["POST", "/api/houses/work/owners", { platform: "telegram", id: "@oleg" }, 400, "'@oleg' is not a Telegram user id (A number; @userinfobot tells yours.)"], // the platform's check
+    ["POST", "/api/houses/work/owners", { platform: "telegram", id: "@oleg" }, 400, "'@oleg' is not a Telegram user id (A number; @userinfobot tells yours)"], // the platform's check
     ["POST", "/api/houses/work/owners", { platform: "telegram", id: "9007199254740992" }, 400, "is not a Telegram user id"], // past 2^53 - 1
     ["POST", "/api/houses/work/owners", { platform: "Telegram", id: "1" }, 400, "unknown platform 'Telegram' (known: telegram, slack, http)"],
     ["POST", "/api/houses/work/owners", { id: "7" }, 400, "platform"],

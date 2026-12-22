@@ -40,6 +40,9 @@ import { runMore } from "../../src/cli/commands";
 import { runEndpoints } from "../../src/cli/endpoints";
 import { runInboxes } from "../../src/cli/inboxes";
 import { runConnectors } from "../../src/cli/connectors";
+import { runChat } from "../../src/cli/chat";
+import type { InboxView } from "../../src/core/house-inboxes";
+import type { ChatAgentsView, ChatPageView } from "../../src/core/chat-view";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
@@ -781,7 +784,7 @@ const access = (paths: ReturnType<typeof resolvePaths>, house: string, hosts: st
   };
 };
 const pausedOf = async (paths: ReturnType<typeof resolvePaths>) => ((await status(paths.socket))!.workspacesHeld ?? []).map(({ house }) => house);
-const OLEG = "owner 1 (on Telegram) is not a valid Telegram user id (A number; @userinfobot tells yours.)";
+const OLEG = "owner 1 (on Telegram) is not a valid Telegram user id (A number; @userinfobot tells yours)";
 /** Waits until status lists the workspace paused (a reload queued meanwhile has run). */
 const untilPaused = async (paths: ReturnType<typeof resolvePaths>, house: string) => {
   for (let i = 0; i < 100 && !(await pausedOf(paths)).includes(house); i++) await Bun.sleep(50);
@@ -1595,9 +1598,10 @@ test("a workspace whose config cannot apply at the start is paused: its bots una
     await Bun.write(paths.configFile, (await import("yaml")).stringify(yaml));
     // An inbox event queued for its bot from before.
     deps.records.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"queued before\"}", origin: "inbox", ref: "house-inbox:feed:e1:sibling" as never });
+    // Each workspace Chat opened, with the kinds of the channels it opened of it.
     const opened: string[][] = [];
     runtime.calls = [];
-    daemon = await startDaemon({ ...deps, network: network(), openChannels: (list: House[]) => { opened.push(list.map(({ name }) => name)); return deps.openChannels(list); } });
+    daemon = await startDaemon({ ...deps, network: network(), openChannels: (list: House[]) => { opened.push(list.map(({ name, channels }) => `${name}: ${channels.map(({ kind }) => kind).join(", ")}`)); return deps.openChannels(list); } });
     expect(await pausedOf(paths)).toEqual(["work"]);
     expect(await placement(paths)).toEqual({ unavailable: ["sibling: workspace"], onLast: [], states: ["cat running", "sibling unavailable"] });
     expect((await status(paths.socket))!.unavailable![0]!.reason).toBe(OLEG);
@@ -1607,7 +1611,8 @@ test("a workspace whose config cannot apply at the start is paused: its bots una
     expect(runtime.containers.get("household.work.sibling")?.state).toBe("stopped");
     expect(access(paths, "work", ["b.example.com"])).toEqual({ hosts: [], tokens: [], keys: [] });
     expect(access(paths, "home", [])).toMatchObject({ tokens: ["cat"] });
-    expect(opened.every((list) => !list.includes("work"))).toBe(true);
+    // Its web chat alone (built in, on this host): its owner reads and writes there, for its bots to get once it runs.
+    expect(opened.every((list) => list.filter((each) => each.startsWith("work:")).every((each) => each === "work: web"))).toBe(true);
     // What reaches its bot meanwhile is kept, and its sender told it waits; the inbox event waits too, judged by none
     // of the config that cannot apply.
     expect(await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "when you are back" })).toMatchObject({ queued: 2, waiting: true });
@@ -1619,7 +1624,7 @@ test("a workspace whose config cannot apply at the start is paused: its bots una
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(await pausedOf(paths)).toEqual([]);
     expect(runtime.calls).toContain("start household.work.sibling");
-    expect(opened.at(-1)).toContain("work");
+    expect(opened.at(-1)).toContain("work: telegram-private, web");
     expect(access(paths, "work", []).tokens).toEqual(["sibling"]);
     await waitFor(() => runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes("queued before")), 5_000);
     await waitFor(() => runtime.execs.includes("household.work.sibling: tmux load-buffer -b household - < when you are back"), 5_000);
@@ -1627,6 +1632,152 @@ test("a workspace whose config cannot apply at the start is paused: its bots una
     await daemon.stop();
   }
 }, 20_000);
+
+/** What `house …` (run in this process, as the CLI runs it) printed, out and err, and what it threw. */
+async function said(run: () => Promise<unknown>): Promise<{ out: string[]; err: string[]; error?: string }> {
+  const out: string[] = [], err: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void out.push(text));
+  const warn = spyOn(console, "warn").mockImplementation((text: string) => void err.push(text));
+  try { await run(); return { out, err }; }
+  catch (error) { return { out, err, error: (error as Error).message }; }
+  finally { log.mockRestore(); warn.mockRestore(); }
+}
+
+/** Workspace work's CPU budget typed into household.yaml by hand (8 GiB of RAM). */
+async function budgetByHand(paths: ReturnType<typeof resolvePaths>, cpus: number): Promise<void> {
+  const YAML = await import("yaml");
+  const yaml = YAML.parse(await Bun.file(paths.configFile).text());
+  yaml.houses.work.resources = { cpus, memoryMiB: 8192 };
+  await Bun.write(paths.configFile, YAML.stringify(yaml));
+}
+
+/** The web chat as Household opens it (built in, `openChannels`); the other channels, the tests' fakes. */
+const withWebChat = (deps: ReturnType<typeof setup>["deps"]) => {
+  const real = openChannels({ state: deps.records, events: deps.events });
+  return (houses: House[]) => {
+    const web = real(houses.map((house) => ({ ...house, channels: house.channels.filter((channel) => channel.kind === "web") })));
+    const rest = deps.openChannels(houses.map((house) => ({ ...house, channels: house.channels.filter((channel) => channel.kind !== "web") })));
+    return new Map(houses.map((house) => [house.name, new Map<string, Opened>([...(rest.get(house.name) ?? []), ...(web.get(house.name) ?? [])])]));
+  };
+};
+
+const BUDGET = "its enabled bots take 2 vCPU, more than its budget of 1 vCPU: make a bot smaller, turn one off or remove it, or raise the workspace's budget";
+
+test("a paused workspace's inboxes and web chat stay its owner's to see, in the admin's routes and the CLI: marked paused, never checked; what is written there waits for its bot", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  let polls = 0;
+  const inboxPoller = Object.assign(async () => { polls++; return { items: [] }; }, {});
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  await config.createHouse("home");
+  await config.addPet("home", "cat", { key: "claude" });
+  const daemon = await startDaemon({ ...deps, inboxPoller, crons: deps.messages.crons, openChannels: withWebChat(deps) });
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    const chatOf = async () => ((await api("GET", "/api/houses/work/chat"))!.body as ChatAgentsView);
+    expect((await chatOf()).agents.map(({ name }) => name)).toEqual(["sibling"]);
+    // By hand: its budget below its bot.
+    await budgetByHand(paths, 1);
+    expect((await callControl<ReloadReport>(paths.socket, "/reload"))!.warnings).toContain(PAUSED(BUDGET));
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    polls = 0;
+
+    // Its inbox: listed as written, marked paused with why; never checked meanwhile, by hand or by the timer.
+    const inboxes = (await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[];
+    expect(inboxes.map(({ inbox, status }) => [inbox.name, inbox.title, status.paused])).toEqual([["feed", "Feed", BUDGET]]);
+    const poll = (await api("POST", "/api/houses/work/inboxes/feed/poll"))!;
+    expect([poll.status, (poll.body as { error: string }).error]).toEqual([400, `This workspace ${PAUSED(BUDGET).slice("workspace work ".length)}`]);
+    // An owner's edit of it is taken, and says the workspace stays paused.
+    const edited = (await api("PUT", "/api/houses/work/inboxes/feed", { ...inboxes[0]!.inbox, title: "Feed 2" }))!;
+    expect([edited.status, (edited.body as { paused?: string }).paused]).toEqual([200, BUDGET]);
+    expect(((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).map(({ inbox, status }) => [inbox.title, status.paused])).toEqual([["Feed 2", BUDGET]]);
+    // The CLI, through the same routes.
+    expect((await said(() => runInboxes(paths, "inbox", ["ls", "work"]))).out.join("\n")).toContain("feed  \"Feed 2\"  rss");
+    expect((await said(() => runInboxes(paths, "inbox", ["ls", "work"]))).out.join("\n")).toContain(`not checked while its workspace is paused: ${BUDGET}`);
+    expect(JSON.parse((await said(() => runInboxes(paths, "inbox", ["show", "work", "feed"]))).out.join("\n"))).toMatchObject({ name: "feed", title: "Feed 2" });
+    expect((await said(() => runInboxes(paths, "inbox", ["run", "work", "feed"]))).error).toContain("This workspace is paused");
+
+    // Its web chat: its bots, marked paused; what the owner writes is kept for the bot, which waits.
+    expect(await chatOf()).toEqual({ agents: [expect.objectContaining({ name: "sibling" })], paused: BUDGET });
+    const sent = (await api("POST", "/api/houses/work/pets/sibling/chat/messages", { text: "kept for later", incarnation: ((await api("GET", "/api/houses/work/pets/sibling/chat"))!.body as { incarnation: string | null }).incarnation }))!;
+    expect(sent.body).toMatchObject({ id: expect.any(String), paused: BUDGET });
+    expect(deps.messages.unfinished("work", "sibling").map(({ text, status }) => `${status} ${text}`)).toEqual(["received kept for later"]);
+    const page = (await api("GET", "/api/houses/work/pets/sibling/chat/messages"))!.body as ChatPageView;
+    expect(page.entries.some((entry) => entry.body.markup === "plain" && entry.body.text === "kept for later")).toBe(true);
+    const shown = await said(() => runChat(paths, "chat", ["work", "sibling"], {}));
+    expect(shown.out.join("\n")).toContain(`workspace 'work' is paused: ${BUDGET}.`);
+    expect(shown.out.join("\n")).toContain("kept for later");
+    const typed = await said(() => runChat(paths, "chat", ["send", "work", "sibling", "and this"], {}));
+    expect(typed.out).toEqual([expect.stringMatching(/^sent as m\d+$/), expect.stringContaining(`workspace 'work' is paused: ${BUDGET}.`)]);
+
+    // The rest of its owner's views read as ever: its bots and channels, connectors, the bot's scheduled tasks.
+    const view = (await api("GET", "/api/houses/work"))!.body as HouseView;
+    expect([view.paused, view.pets.map(({ name }) => name), view.channels.map(({ kind }) => kind)]).toEqual([BUDGET, ["sibling"], ["telegram-private"]]);
+    expect((await api("GET", "/api/houses/work/connectors"))!.status).toBe(200);
+    expect((await api("GET", "/api/houses/work/pets/sibling/crons"))!.status).toBe(200);
+    expect(polls).toBe(0);
+    expect(access(paths, "work", []).tokens).toEqual([]);
+
+    // Fixed: it runs, and what waited reaches its bot.
+    await budgetByHand(paths, 4);
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(await pausedOf(paths)).toEqual([]);
+    expect(((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).map(({ status }) => status.paused)).toEqual([undefined]);
+    expect((await chatOf()).paused).toBeUndefined();
+    await waitFor(() => runtime.execs.some((exec) => exec.startsWith("household.work.sibling: tmux load-buffer") && exec.includes("kept for later")), 5_000);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("a save into a paused workspace that adds no problem is taken, and its answer says the workspace stays paused, and why: the API and the CLI", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  const daemon = await startDaemon(deps);
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    // Nothing to say of a workspace that runs.
+    expect(((await api("PATCH", "/api/houses/work/pets/sibling", { title: "Sib" }))!.body as { paused?: string }).paused).toBeUndefined();
+    await budgetByHand(paths, 1);
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    // The same budget, and a bot's title: taken, still paused, said with why.
+    const budget = (await api("PUT", "/api/houses/work/resources", { cpus: 1, memoryMiB: 8192 }))!;
+    expect([budget.status, (budget.body as { paused?: string }).paused]).toEqual([200, BUDGET]);
+    const title = (await api("PATCH", "/api/houses/work/pets/sibling", { title: "Sibling" }))!;
+    expect([title.status, (title.body as { paused?: string }).paused]).toEqual([200, BUDGET]);
+    // One that would add to it is refused, as ever.
+    expect((await api("PUT", "/api/houses/work/resources", { cpus: 1, memoryMiB: 512 }))!.status).toBe(400);
+    // The CLI says so, after what it did.
+    const set = await said(() => runMore(paths, "workspace", ["budget", "work"], { cpus: "1" }));
+    expect([set.error, set.out[0], set.err]).toEqual([undefined, "workspace 'work' budget set to 1 vCPU, 8 GiB", [`workspace 'work' ${PAUSED(BUDGET).slice("workspace work ".length)}`]]);
+    // Fixed through Household: nothing more to say.
+    expect(((await api("PUT", "/api/houses/work/resources", { cpus: 2, memoryMiB: 8192 }))!.body as { paused?: string }).paused).toBeUndefined();
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("a disabled bot of a paused workspace reads as disabled, as anywhere else, in status and the admin; the enabled one as unavailable", async () => {
+  const { paths, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await Bun.write(paths.configFile, houses(workspace("work", { owners: ["@oleg"], pets: ["sibling: {key: claude}", "beta: {key: claude, enabled: false}"] })));
+  const daemon = await startDaemon(deps);
+  try {
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    expect((await placement(paths)).states.sort()).toEqual(["beta disabled", "sibling unavailable"]);
+    const view = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "GET", path: "/api/houses/work" }))!.body as HouseView;
+    expect(view.pets.map(({ name, state, availability }) => [name, state, availability?.needs ?? null])).toEqual([["sibling", "unavailable", "workspace"], ["beta", "disabled", null]]);
+  } finally {
+    await daemon.stop();
+  }
+});
 
 test("a route opened to a bot that cannot run finds its mailbox: its first message is kept and queued, never refused as an unknown bot", async () => {
   const { paths, config, runtime, deps, lines } = setup();

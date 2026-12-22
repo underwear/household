@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { checkFields } from "../../src/app/channel-fields";
 import { withBuiltinChannels } from "../../src/app/channels";
-import { botKeyProblems, channelBotKey, configCheck, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems } from "../../src/app/kinds";
+import { botKeyProblems, channelBotKey, configCheck, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
+import { pausedWords } from "../../src/core/resource-state";
 import { isTelegramId } from "../../src/channel-adapters/telegram";
 import { audienceOf, BUILTIN_OWNER_PLATFORMS, ownerPlatformNames, platformOf, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
@@ -36,11 +37,19 @@ test("owners: validate assigned identities, while channels do not require an own
   const platforms = knownPlatforms();
   expect(ownerProblems(platforms, [house([{ platform: "telegram", id: "100200300" }])])).toEqual([]);
   expect(ownerProblems(platforms, [house([{ platform: "telegram", id: "@oleg" }])])).toEqual([
-    "houses.work.people.owners.telegram: '@oleg' is not a Telegram user id (A number; @userinfobot tells yours.)",
+    "houses.work.people.owners.telegram: '@oleg' is not a Telegram user id (A number; @userinfobot tells yours)",
   ]);
   expect(ownerProblems(platforms, [house([])])).toEqual([]);
   expect(ownerProblems(platforms, [house([{ platform: "slack", id: "TTEST:UOWNER" }])])).toEqual([]); // owner on another platform
   expect(ownerProblems(platforms, [house([], [])])).toEqual([]);
+});
+
+test("a workspace paused for a wrong owner says why in one sentence: the id's hint keeps no full stop of its own inside the line", () => {
+  const [reason] = workspaceOwnerProblems(knownPlatforms(), house([{ platform: "telegram", id: "@oleg" }]));
+  expect(reason).toBe("owner 1 (on Telegram) is not a valid Telegram user id (A number; @userinfobot tells yours)");
+  const said = `workspace work ${pausedWords(reason!)}`;
+  expect(said).toBe("workspace work is paused: owner 1 (on Telegram) is not a valid Telegram user id (A number; @userinfobot tells yours). Its bots wait; fix it and it starts.");
+  expect(said).not.toContain(".).");
 });
 
 test("pets given more than the host has: a line per pet and resource, the defaults counted for unset values", () => {

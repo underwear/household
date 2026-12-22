@@ -83,6 +83,11 @@ export interface WebRoutesDeps {
   availability?(house: string, pet: string): PetAvailability | undefined;
   /** Why the workspace is paused (its config as written cannot apply); undefined when it applies. */
   heldWorkspace?(house: string): string | undefined;
+  /**
+   * Why the workspace's config `house` (as just written) pauses it, from that config alone (the daemon's verdict): a
+   * save that adds no problem is taken, and its answer says the workspace stays paused, and why.
+   */
+  pausedBy?(house: House): string | undefined;
   /** The web chat's API (`chatRoutes`). */
   chatRoutes?: (request: Request) => Promise<Response | undefined>;
   previews?: Pick<Previews, "list" | "close">;
@@ -468,7 +473,13 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const written = async (household: Household, name: string, what: string, status = 200): Promise<Response> => {
     events.info(`web: workspace ${name} ${what}`);
     const state = await applied();
-    return json({ house: await viewOf(household, name), ...state } satisfies WriteView, status);
+    return json({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name) } satisfies WriteView, status);
+  };
+  /** What a write's answer says of its workspace when the config as written leaves it paused: why (`WriteView.paused`). */
+  const pausedAfter = (household: Household, name: string): Pick<WriteView, "paused"> => {
+    const house = findHouse(household, name);
+    const reason = house && deps.pausedBy?.(house);
+    return reason === undefined ? {} : { paused: reason };
   };
   /**
    * After a removal: as `written`, and the bots whose VMs it could not delete yet (`deleting`), once the reload is
@@ -498,7 +509,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ...unconfirmed.map((pet): DeletionOutcome => ({ pet, vm: "needs-owner", disk: "kept" })),
     ];
     const pending = state.applying ? deleting : outcomes.filter((outcome) => outcome.vm === "pending" || outcome.vm === "failed").map((outcome) => outcome.pet);
-    return json({ house: await viewOf(household, name), ...state, ...(pending.length ? { deleting: pending } : {}), ...(outcomes.length ? { outcomes } : {}), ...(unconfirmed.length ? { unconfirmed } : {}) } satisfies WriteView);
+    return json({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name), ...(pending.length ? { deleting: pending } : {}), ...(outcomes.length ? { outcomes } : {}), ...(unconfirmed.length ? { unconfirmed } : {}) } satisfies WriteView);
   };
   /**
    * What becomes of the files of the bots a removal deletes, as the owner chose (`?files=keep|delete`): never assumed,

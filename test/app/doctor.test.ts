@@ -128,7 +128,7 @@ test("an owner the config names wrong, or bots past the budget, fail their works
   const findings = await check();
   expect(findings.find((finding) => finding.text.startsWith("config:"))?.text).toStartWith("config: valid, workspaces: work, home, play");
   expect(findings.filter((finding) => finding.text.startsWith("workspace "))).toEqual([
-    { ok: false, text: "workspace work: its config cannot apply: owner 1 (on Telegram) is not a valid Telegram user id (A number; @userinfobot tells yours.) (Household pauses it until this is fixed: its bots wait)" },
+    { ok: false, text: "workspace work: its config cannot apply: owner 1 (on Telegram) is not a valid Telegram user id (A number; @userinfobot tells yours) (Household pauses it until this is fixed: its bots wait)" },
     { ok: false, text: "workspace home: its config cannot apply: its enabled bots take 4 vCPU, more than its budget of 2 vCPU: make a bot smaller, turn one off or remove it, or raise the workspace's budget (Household pauses it until this is fixed: its bots wait)" },
   ]);
 });
@@ -283,6 +283,30 @@ test("what the daemon says of bots that do not run as configured: unavailable fo
     { ok: false, text: "bot work/signed: unavailable, needs its key: key 'sub': Claude sign-in is not signed in (no token) (stopped, everything of it kept, until this is fixed)" },
     { ok: true, warning: true, text: "bot work/chair: runs on its last working settings: its model as configured is wrong: unknown model 'opus-typo'" },
   ]);
+});
+
+test("a bot the daemon runs on its last working settings is only its warning: no config failure contradicts it, and doctor passes", async () => {
+  const { paths, config, check } = await setup(healthy);
+  await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-doctor-test" });
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  // By hand: a model the harness does not know (offline, the config check finds the bot unavailable).
+  writeFileSync(paths.configFile, (await Bun.file(paths.configFile).text()).replace("key: claude", "key: claude\n        model: opus-typo"), { mode: 0o600 });
+  const offline = (await check()).filter((finding) => finding.text.startsWith("bot work/sibling"));
+  expect(offline.map(({ ok, text }) => [ok, text.split(":").slice(0, 2).join(":")])).toEqual([[false, "bot work/sibling: unavailable, needs its model"]]);
+  // The daemon runs it on its last working model.
+  const reason = offline[0]!.text.split("needs its model: ")[1]!.split(" (one that has run")[0]!;
+  mkdirSync(dirname(paths.socket), { recursive: true });
+  const daemon = Bun.serve({ unix: paths.socket, fetch: () => Response.json({ result: { state: "running", pets: [{ house: "work", pet: "sibling", agent: "claude-code-tmux", container: "household.work.sibling", state: "running" }], subjects: [], onLast: [{ house: "work", pet: "sibling", needs: "model", reason }] } }) });
+  try {
+    const findings = await check();
+    expect(findings.filter((finding) => finding.text.startsWith("bot work/sibling"))).toEqual([
+      { ok: true, warning: true, text: `bot work/sibling: runs on its last working settings: its model as configured is wrong: ${reason}` },
+    ]);
+    expect(findings.every((finding) => finding.ok)).toBe(true); // what `house doctor` exits 0 on
+  } finally {
+    await daemon.stop(true);
+  }
 });
 
 test("what the daemon says of a paused workspace, and why; its bots are not named one by one", () => {
