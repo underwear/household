@@ -24,6 +24,7 @@ import { WebChannel, webChat } from "../../src/channel-adapters/web";
 import { approvalCards } from "../../src/app/approval-cards";
 import { ConnectorWrites } from "../../src/app/connector-writes";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
+import { ChatCommands, coreChatCommands, STOP_COMMAND, type ChatCommandCall } from "../../src/core/chat-command";
 
 /** work's private chat with its bot: both pets in it, sibling gets General. */
 const DM: ChannelConfig = { kind: "telegram-private", token: "telegram-work", chat: "1", pets: ["sibling", "chair"], default: "sibling" };
@@ -59,7 +60,7 @@ const FROM = '"from":{"id":"p1","name":"Oleg","trust":"owner"}';
 const CHANNEL = { id: "c1", kind: "telegram-private", name: "Telegram Bot DM (threaded)", audience: "private" as const };
 
 /** `refused`: keys of channels that cannot open (a refused token): each says why instead. */
-function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWaitMs = 1000, refused = new Set<string>() } = {}) {
+function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWaitMs = 1000, refused = new Set<string>(), commands = undefined as ChatCommands | undefined } = {}) {
   const calls: string[] = [];
   const headers: any[] = [];
   const stops: ({ status: "stopped" | "idle" | "failed"; leftover?: string } | { status: "fenced"; reason: string })[] = [];
@@ -132,7 +133,7 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
       permissionWaitMs: 30_000,
       stopWaitMs,
     },
-    { timing: { chatGapMs: 10 } },
+    { timing: { chatGapMs: 10 }, ...(commands ? { commands } : {}) },
   );
   return { chat, calls, opened, byKey, lines, records, stops, headers, webs, delivery };
 }
@@ -1303,6 +1304,64 @@ test("stop: the live message's button (owner only, a toast; only its own turn) a
   expect(channel.calls.slice(before).some((call) => call.includes("not doing anything"))).toBe(false);
   expect(calls.filter((call) => call.startsWith("send"))).toEqual([]);
   await chat.stop();
+});
+
+test("a registered chat command: the owner's runs once (a replay runs nothing), in the bot's own place; anyone else's is refused, a forward's or an edit's goes to the bot", async () => {
+  const runs: string[] = [];
+  const ping = { name: "ping", where: "own-place" as const, trust: "owner" as const, refused: "Only the owner can ping it",
+    async run({ pet, say }: ChatCommandCall) { runs.push(pet.name); await say(`pong from ${pet.name}`); } };
+  const { chat, opened, calls } = setup({ commands: new ChatCommands([STOP_COMMAND, ping]) });
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  await channel.say(text("/PING", { ref: ref("p1"), place: SIBLING, external: {} }));
+  await channel.say(text("/PING", { ref: ref("p1"), place: SIBLING, external: {} })); // replayed
+  expect(runs).toEqual(["sibling"]);
+  expect(channel.calls.filter((call) => call.includes("pong from sibling"))).toHaveLength(1);
+  // A guest's: refused, in the command's words; replayed, refused no more.
+  const guest = { ref: "fake.user.9" as SenderRef, name: "Guest" };
+  await channel.say(text("/ping", { ref: ref("p2"), place: SIBLING, external: {}, from: guest }));
+  await channel.say(text("/ping", { ref: ref("p2"), place: SIBLING, external: {}, from: guest }));
+  expect(channel.calls.filter((call) => call.includes("Only the owner can ping it"))).toHaveLength(1);
+  expect(runs).toEqual(["sibling"]);
+  // Not the command: a forward of it, an edit (this one of the command, kept in no journal: it reaches nobody), one with
+  // arguments. The forward and the one with arguments are the bot's, as any message.
+  await channel.say(text("/ping", { ref: ref("p3"), place: SIBLING, external: {}, relayed: true }));
+  await channel.say(text("/ping", { ref: ref("p4"), place: SIBLING, external: {}, edits: ref("p1") }));
+  await channel.say(text("/ping now", { ref: ref("p5"), place: SIBLING, external: {} }));
+  expect(runs).toEqual(["sibling"]);
+  expect(calls.filter((call) => call.startsWith("send work/sibling")).map((call) => call.split(":")[0])).toEqual([`send work/sibling ${ref("p3")}`, `send work/sibling ${ref("p5")}`]);
+  // Without it in the registry it is a message like any other.
+  const { chat: plain, opened: plainOpened, calls: plainCalls } = setup();
+  await plain.setHouses([work()]);
+  await plainOpened[0]!.say(text("/ping", { ref: ref("p6"), place: SIBLING, external: {} }));
+  expect(plainCalls.filter((call) => call.startsWith(`send work/sibling ${ref("p6")}`))).toHaveLength(1);
+  await plain.stop();
+  await chat.stop();
+});
+
+test("a guest's /stop and a forwarded /stop stop nothing", async () => {
+  const { chat, opened, calls } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t1", messages: [message({}, SIBLING)] });
+  await channel.say(text("/stop", { ref: ref("g1"), place: SIBLING, external: {}, from: { ref: "fake.user.9" as SenderRef, name: "Guest" } }));
+  await waitFor(() => channel.calls.some((call) => call.includes("Only the owner can stop it")));
+  await channel.say(text("/stop", { ref: ref("g2"), place: SIBLING, external: {}, relayed: true }));
+  expect(calls.some((call) => call.startsWith("interrupt"))).toBe(false);
+  // The forward is the bot's to read, as any forward.
+  expect(calls.filter((call) => call.startsWith(`send work/sibling ${ref("g2")}`))).toHaveLength(1);
+  await chat.stop();
+});
+
+test("chat commands: a name is a lowercase word, never `secret`, registered once; `/name` alone, any case, is the command", () => {
+  const commands = coreChatCommands();
+  expect(commands.find(" /Stop ")).toBe(STOP_COMMAND);
+  for (const text of ["/stop now", "/stop@other_bot", "stop", "/stopper", "please /stop"]) expect(commands.find(text)).toBeUndefined();
+  expect(() => commands.add(STOP_COMMAND)).toThrow("registered already");
+  for (const name of ["secret", "Ping", "pi ng", ""]) expect(() => commands.add({ ...STOP_COMMAND, name })).toThrow("cannot be a chat command's name");
+  // Each registry is its own: one's commands are not another's.
+  commands.add({ ...STOP_COMMAND, name: "halt" });
+  expect(coreChatCommands().find("/halt")).toBeUndefined();
 });
 
 test("stop while a dialog of the pet waits here: the dialog is refused with an interrupt (no Escape), its card \"Stopped\"", async () => {

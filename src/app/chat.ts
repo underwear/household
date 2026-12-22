@@ -28,11 +28,9 @@ import { TokenBucket } from "./token-bucket";
 import { knownChannelKinds } from "./kinds";
 import { Live, LIVE_TIMING, type LiveSpot, type LiveTiming } from "./live";
 import { CLOCK, type Clock } from "../core/clock";
+import { coreChatCommands, type ChatCommands, type StopOutcome } from "../core/chat-command";
 
 export type { Opened, OpenChannels } from "./chat-channels";
-
-/** `/stop`: the channel takes off the bot's own name (Telegram: `/stop@house_bot`); one for another bot keeps it. */
-const STOP_COMMAND = /^\/stop$/i;
 
 /** What a stop came to, for the one who pressed the button. */
 const STOP_TOASTS = { stopped: "Stopped", idle: "Nothing to stop", failed: "Could not stop" };
@@ -320,6 +318,8 @@ export class Chat {
   private readonly rejectedRefs = new Set<MessageRef>();
   /** Each pet's turn as it goes, in one status post (the live message). */
   private readonly live: Live;
+  /** What a person may type for Household to do (`/stop`): Household's own unless given. */
+  private readonly commands: ChatCommands;
 
   constructor(
     private readonly delivery: Pick<Delivery, "send" | "answered" | "reject" | "interrupt" | "fenced">,
@@ -332,10 +332,11 @@ export class Chat {
      */
     private readonly records: ChatRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
     private readonly limits = LIMITS,
-    live: { timing?: LiveTiming; clock?: Clock } = {},
+    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands } = {},
   ) {
     this.channels = new ChatChannels(open, events, records, limits.stopWaitMs);
-    this.live = new Live(events, live.timing ?? LIVE_TIMING, live.clock ?? CLOCK);
+    this.live = new Live(events, options.timing ?? LIVE_TIMING, options.clock ?? CLOCK);
+    this.commands = options.commands ?? coreChatCommands();
   }
 
   /**
@@ -1417,7 +1418,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * Stops the pet's turn (its stop button, `/stop`): the agent is interrupted, and its live message collapses as
    * stopped (no agent reports an interruption). False when it is in no turn; a failure is told in its place.
    */
-  private async stopPet(house: string, pet: string, who = this.bind(house, pet), at?: { channel: Channel; place: Place }): Promise<{ status: "stopped" | "idle" | "failed" } | { status: "fenced"; reason: string }> {
+  private async stopPet(house: string, pet: string, who = this.bind(house, pet), at?: { channel: Channel; place: Place }): Promise<StopOutcome> {
     const turn = this.live.turnOf(house, pet); // the turn being stopped: not one that starts meanwhile
     // Where it is told, decided before the stop is awaited: its result where `/stop` was typed (else as any notice of
     // the turn); its unsent draft, the owner's own words, only at a private home: never in a group, whatever turn ran.
@@ -1573,23 +1574,24 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (original && !this.ownNow(house, pet.name, original)) {
       return this.events.info(`workspace ${house}: an edit of ${original.id} was dropped: it is not in the journal of the ${pet.name} there now (a former life's, or kept in none)`);
     }
-    // `/stop` in the pet's own place (not relayed, not an edit): Household stops the pet; the pet never gets it.
-    // Kept by its ref in no journal, so a channel replaying it stops nothing twice.
+    // A command (`/stop`) in the pet's own place (not relayed, not an edit, no files): Household runs it; the pet
+    // never gets it. Kept by its ref in no journal, so a channel replaying it runs nothing twice.
     const fromGeneral = !thread && !topic && place.kind === "house-inbox" && channel.forwardsInbox === true;
-    if (message.kind === "text" && (topic || thread === pet || fromGeneral || !thread && channel.inInbox?.(petPlace(pet, petPlaceKey(pet.name, key)))) && message.edits === undefined && !message.relayed && !message.attachments && STOP_COMMAND.test(message.text.trim())) {
-      const stopping = channel.stopDefaultPet ? configured.pets.find(candidate => candidate.name === defaultPet(config)) : pet;
-      if (!stopping) return;
+    const command = message.kind === "text" && message.edits === undefined && !message.relayed && !message.attachments ? this.commands.find(message.text) : undefined;
+    const places = { "own-place": () => !!(topic || thread === pet || fromGeneral || !thread && channel.inInbox?.(petPlace(pet, petPlaceKey(pet.name, key)))) };
+    if (command && message.kind === "text" && places[command.where]()) {
+      // In a shared conversation whose controls are its default bot's, the command is for that bot.
+      const target = channel.stopDefaultPet ? configured.pets.find(candidate => candidate.name === defaultPet(config)) : pet;
+      if (!target) return;
       if (this.records.recordByRef(house, message.ref)) return;
       const sender: ChatSender = { kind: "person", ref: message.from.ref, name: message.from.name };
-      this.records.remember(house, { refs: [message.ref], place: place.id, pet: stopping.name, journals: [], sender, text: message.text, excerpt: message.text });
+      this.records.remember(house, { refs: [message.ref], place: place.id, pet: target.name, journals: [], sender, text: message.text, excerpt: message.text });
       const at = { channel, place };
-      const who = this.bind(house, stopping.name);
-      if (trust !== "owner") return this.noticeIn(house, who, at, "Only the owner can stop it", [message.ref]);
+      const who = this.bind(house, target.name);
+      const say = (text: string) => this.noticeIn(house, who, at, text, [message.ref]);
+      if (trust !== command.trust) return say(command.refused);
       this.seen(house, channel, message.ref);
-      const stopped = await this.stopPet(house, stopping.name, who, at);
-      if (stopped.status === "idle") await this.noticeIn(house, who, at, `${petTitle(stopping)} is not doing anything right now`, [message.ref]);
-      else if (stopped.status === "fenced") await this.noticeIn(house, who, at, stopped.reason, [message.ref]);
-      return;
+      return command.run({ house, pet: target, say, stop: () => this.stopPet(house, target.name, who, at) });
     }
     // Routed to the pet as it was when the message came (`secretFor`): one that replaced it while the secret guard waited gets none of it.
     if (this.bind(house, pet.name).life !== secretFor.life) return this.events.info(`workspace ${house}: a message for ${pet.name}, which was replaced meanwhile, was dropped`);

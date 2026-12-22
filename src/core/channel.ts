@@ -168,7 +168,7 @@ export interface Channel {
   forward?(ref: MessageRef, place: Place): Promise<PostRef[]>;
   /** What people write in the inbox goes to a bot, forwarded into its place (`forward`): the channel's `forwardGeneral`, now. */
   readonly forwardsInbox?: boolean;
-  /** Stop controls in a shared conversation target its configured default pet. */
+  /** Stop controls and chat commands (`ChatCommand`) in a shared conversation target its configured default pet. */
   readonly stopDefaultPet?: boolean;
   /** Adapter-discovered shared topics, persisted by the adapter; routed to the channel's default bot. */
   listPlaces?(): Place[];

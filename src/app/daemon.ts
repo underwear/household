@@ -6,6 +6,7 @@ import { MailConnectors } from "./mail-connectors";
 import { mailConnectorTools } from "./mail-connector-tools";
 import { mailConnectorRoutes } from "./mail-connector-routes";
 import { petContainer } from "../core/names";
+import { coreChatCommands } from "../core/chat-command";
 import { microsoftConnectorTools } from "./microsoft-connector-tools";
 import { microsoftConnectorRoutes } from "./microsoft-connector-routes";
 import { SlackConnectors } from "./slack-connectors";
@@ -800,7 +801,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // Each mailbox is its incarnation's: an outcome that comes back after a deletion retired it settles nothing.
     (house, pet) => records.incarnations.current(house, pet)?.id,
   );
-  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records);
+  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands() });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
