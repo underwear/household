@@ -1,9 +1,35 @@
 import type { Database } from "bun:sqlite";
 import type { External, SenderRef } from "../core/channel";
-import { parsePlaceKey } from "../core/channels";
-import { makeId, parseId, type IdKind } from "../core/ids";
+import type { IdKind } from "../core/ids";
 import type { ChannelFacts, ChatSender } from "../core/message";
 import { CORE_OWNER, type MigrationRegistry, type OwnerMigration, type OwnerMigrations, type OwnerProblem } from "./migration-registry";
+
+/*
+ * Frozen copies of what the history's steps called in core (core/channels `parsePlaceKey`, core/ids `makeId` and
+ * `parseId`) as they were then: pinned with the history, so a change to core's never changes what a past step does.
+ */
+
+const PREFIX = { message: "m", person: "p", channel: "c" } as const;
+
+const ID = /^([mpc])([1-9]\d{0,14})$/;
+
+const makeId = (kind: keyof typeof PREFIX, seq: number) => `${PREFIX[kind]}${seq}`;
+
+function parseId(value: string): { kind: keyof typeof PREFIX; seq: number } | undefined {
+  const match = ID.exec(value);
+  if (!match) return undefined;
+  const kind = (Object.keys(PREFIX) as (keyof typeof PREFIX)[]).find((candidate) => PREFIX[candidate] === match[1])!;
+  return { kind, seq: Number(match[2]) };
+}
+
+function parsePlaceKey(key: string | undefined): { channel: string; pet?: string; topic?: string } | undefined {
+  const at = key?.indexOf("@") ?? -1;
+  if (key === undefined || at < 0) return undefined;
+  const [what, channel] = [key.slice(0, at), key.slice(at + 1)];
+  if (what === "inbox") return { channel };
+  if (what.startsWith("topic:") && what.length > 6) return { channel, topic: what.slice(6) };
+  return what.startsWith("pet:") ? { channel, pet: what.slice(4) } : undefined;
+}
 
 /** The house's number for `value` among its channels, places or people, minted if it has none yet. */
 export function mint(db: Database, house: string, kind: Exclude<IdKind, "message"> | "place", value: string): number {
@@ -505,14 +531,18 @@ export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migra
  * history or core is newer, or whose core fails to upgrade, is not opened.
  */
 export function migrate(db: Database, registry: MigrationRegistry): OwnerProblem[] {
-  const { user_version: version } = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
-  if (version > SCHEMA_VERSION) throw new Error(`${db.filename} has schema ${version}, newer than this Household knows`);
-  MIGRATIONS.slice(version).forEach((sql, i) =>
-    db.transaction(() => {
-      if (typeof sql === "string") db.run(sql);
-      else sql(db);
-      db.run(`PRAGMA user_version = ${version + i + 1}`);
-    })(),
-  );
+  // One step at a time, each in a transaction that reads the version under the write lock it records it under
+  // (`BEGIN IMMEDIATE`): two connections opening the database at once never run a step twice.
+  const step = db.transaction((): boolean => {
+    const { user_version: version } = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
+    if (version > SCHEMA_VERSION) throw new Error(`${db.filename} has schema ${version}, newer than this Household knows`);
+    if (version === SCHEMA_VERSION) return false;
+    const sql = MIGRATIONS[version]!;
+    if (typeof sql === "string") db.run(sql);
+    else sql(db);
+    db.run(`PRAGMA user_version = ${version + 1}`);
+    return true;
+  });
+  while (step.immediate()) { /* the next step */ }
   return registry.migrate(db);
 }

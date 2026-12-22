@@ -7,7 +7,8 @@ import { HouseholdError } from "../core/errors";
  * `core` there at 0. From then on each owner (Household's core now, each plugin later) has its own ordered list of
  * steps and its own version, the number of its steps a database has had: append only, never renumbered.
  *
- * Each owner's pending steps run in one transaction of their own, and its version is recorded in it: a step that
+ * Each owner's pending steps run in one transaction of their own (`BEGIN IMMEDIATE`), which reads its version, runs
+ * them and records the new version: two connections opening the database at once never run a step twice. A step that
  * throws rolls back that owner's steps only, and the owners after it still migrate. A database whose version of an
  * owner is newer than the code's list is refused for that owner only: its data is left as it is, and the database
  * still opens. An owner the database has a version of but the code does not know (a plugin taken out) is left alone.
@@ -16,8 +17,12 @@ import { HouseholdError } from "../core/errors";
 /** Household's own owner: its schema after the frozen history (infra/sqlite-schema.ts `CORE_MIGRATIONS`). */
 export const CORE_OWNER = "core";
 
-/** One step of an owner's schema: SQL, or code given the database (inside the owner's transaction). */
-export type OwnerMigration = string | ((db: Database) => void);
+/**
+ * One step of an owner's schema: SQL, or code given the database (inside the owner's transaction). Synchronous: the
+ * return type `undefined` makes an async function a type error, and a step that returns a promise anyway fails (it
+ * could not finish inside the transaction).
+ */
+export type OwnerMigration = string | ((db: Database) => undefined);
 
 /** An owner's steps, in order. */
 export interface OwnerMigrations {
@@ -47,9 +52,11 @@ export class MigrationRegistry {
 
   constructor(lists: readonly OwnerMigrations[]) {
     const seen = new Set<string>();
-    for (const { owner } of lists) {
+    for (const [index, { owner, required }] of lists.entries()) {
       if (!/^[a-z][a-z0-9-]*$/.test(owner)) throw new Error(`migration owner '${owner}': a lower-case name (letters, digits, -)`);
       if (seen.has(owner)) throw new Error(`migration owner '${owner}' is listed twice`);
+      // A required owner's problem stops the rest: none may have migrated before it.
+      if (required && lists.slice(0, index).some((other) => !other.required)) throw new Error(`migration owner '${owner}' is required: it comes before the owners that are not`);
       seen.add(owner);
     }
     this.lists = lists;
@@ -96,26 +103,43 @@ export class MigrationRegistry {
   }
 
   private migrateOwner(db: Database, owner: string, migrations: readonly OwnerMigration[], required: boolean | undefined): OwnerProblem | undefined {
-    const version = db.query<{ version: number }, [string]>("SELECT version FROM owner_versions WHERE owner = ?").get(owner)?.version ?? 0;
     const known = migrations.length;
     const data = dataOf(owner, required);
-    if (version > known) {
-      const error = new HouseholdError(`${data} is version ${version}, newer than this Household knows (${known}): it is left as it is; update Household, or restore a backup from before`);
-      return { owner, kind: "newer", version, known, error };
-    }
-    if (version === known) return undefined;
+    let version: number | undefined;
+    let newer: OwnerProblem | undefined;
     try {
+      // The version is read under the write lock it is recorded under: another connection's run is seen whole or not at all.
       db.transaction(() => {
+        version = db.query<{ version: number }, [string]>("SELECT version FROM owner_versions WHERE owner = ?").get(owner)?.version ?? 0;
+        if (version > known) {
+          const error = new HouseholdError(`${data} is version ${version}, newer than this Household knows (${known}): it is left as it is; update Household, or restore a backup from before`);
+          newer = { owner, kind: "newer", version, known, error };
+          return;
+        }
+        if (version === known) return;
         for (const step of migrations.slice(version)) {
-          if (typeof step === "string") db.run(step);
-          else step(db);
+          if (typeof step === "string") {
+            db.run(step);
+            continue;
+          }
+          const result: unknown = step(db);
+          if (isThenable(result)) {
+            result.then(undefined, () => {}); // its own failure is no one's to handle: the step has failed already
+            throw new Error("a step returned a promise: steps run synchronously, inside the transaction");
+          }
         }
         db.run("INSERT INTO owner_versions (owner, version) VALUES (?, ?) ON CONFLICT (owner) DO UPDATE SET version = excluded.version", [owner, known]);
-      })();
-      return undefined;
+      }).immediate();
+      return newer;
     } catch (cause) {
-      const error = new HouseholdError(`${data} could not be upgraded from version ${version} to ${known} (${(cause as Error).message}): it is left as it was; the next start tries again`);
-      return { owner, kind: "failed", version, known, error };
+      const why = cause instanceof Error ? cause.message : String(cause);
+      const from = version === undefined ? "" : ` from version ${version}`;
+      const error = new HouseholdError(`${data} could not be upgraded${from} to ${known} (${why}): it is left as it was; the next start tries again`);
+      return { owner, kind: "failed", version: version ?? 0, known, error };
     }
   }
 }
+
+/** Whether a step's result is a promise (or any thenable): what a synchronous step never returns. */
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";

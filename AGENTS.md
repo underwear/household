@@ -38,7 +38,7 @@ New production code under `src/` and `web/` follows these rules; tests and `scri
 - Parity: an end-user feature works in the web admin, the `house` CLI, bot tools (MCP) where a bot needs it, and `docs/`. Implement it once as an app `/api` route; the web and the CLI (`cli/commands.ts`, over the control socket) both call it. Don't duplicate logic in the CLI.
 - Users see "workspace", "bot", "harness"; code says house, pet, agent (`cli/terminology.ts`). Use the users' words in everything they read.
 - `docs/` is public user documentation (`bun scripts/build-docs.ts` publishes it; a new page needs an entry there): concepts, when to use what, decisions and trade-offs. No click-path walkthroughs, no internals. Contributor material goes in `contributing/`.
-- A change in what household.yaml or the database holds is an append-only migration (`infra/config-migrations.ts`, `app/migrations.ts`, `infra/sqlite-schema.ts`).
+- A change in what household.yaml or the database holds is an append-only migration (`infra/config-migrations.ts`, `app/migrations.ts`, `CORE_MIGRATIONS` in `infra/sqlite-schema.ts`). The database's shared history (`SCHEMA_HISTORY`, `user_version`) is frozen: never edit or append to it.
 
 ## Build, test, run
 

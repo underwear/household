@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseSync } from "oxc-parser";
 import { inspectMigrations } from "../../src/app/migrations";
 import { HouseholdError } from "../../src/core/errors";
 import { CORE_OWNER, MigrationRegistry, type OwnerMigration } from "../../src/infra/migration-registry";
@@ -17,50 +18,81 @@ const V015 = 24;
 const sha = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
 
 /**
- * A top-level declaration of infra/sqlite-schema.ts as written there (its doc comment aside): the source a frozen
- * step runs, read from the file so that it does not depend on how Bun prints a function.
+ * The source text of a frozen step or helper, as its meaning: its syntax tree (top-level declaration `name` of
+ * infra/sqlite-schema.ts, read from the file so that it does not depend on how Bun prints a function) without
+ * positions, raw spellings or comments, whitespace in its strings collapsed. Reformatting it changes nothing here.
  */
-function declaration(source: string, name: string): string {
-  const start = /^(?:export )?(?:function|const|type) (\w+)/;
-  const lines = source.split("\n");
-  const at = lines.findIndex((line) => start.exec(line)?.[1] === name);
-  if (at < 0) throw new Error(`no declaration ${name} in sqlite-schema.ts`);
-  let end = at + 1;
-  while (end < lines.length && !start.test(lines[end]!) && !/^(\/\*\*|\/\/)/.test(lines[end]!)) end++;
-  return lines.slice(at, end).join("\n").trimEnd();
+function declaration(program: { body: unknown[] }, name: string): string {
+  type Node = { type: string; id?: { name?: string }; declaration?: Node; declarations?: { id: { name?: string } }[] };
+  const named = (node: Node): boolean =>
+    node.id?.name === name || !!node.declarations?.some((each) => each.id.name === name) || (!!node.declaration && named(node.declaration));
+  const node = (program.body as Node[]).find(named);
+  if (!node) throw new Error(`no declaration ${name} in sqlite-schema.ts`);
+  const found = node.declaration && named(node.declaration) ? node.declaration : node; // `export` is no part of it
+  return JSON.stringify(found, (key, value: unknown) =>
+    ["start", "end", "range", "loc", "raw"].includes(key) ? undefined : typeof value === "string" ? value.replace(/\s+/g, " ").trim() : value,
+  );
 }
+
+/** SQL as its meaning: without `--` comments, whitespace collapsed. */
+const sqlOf = (sql: string) => sql.replace(/--[^\n]*/g, " ").replace(/\s+/g, " ").trim();
+
+const schemaSource = () => {
+  const path = join(import.meta.dir, "../../src/infra/sqlite-schema.ts");
+  return parseSync(path, readFileSync(path, "utf8"), { sourceType: "module", lang: "ts", preserveParens: false }).program;
+};
 
 /** The frozen history's steps, by position: SQL by its text, a function by its source (`name:hash`). */
 const HISTORY_HASHES = [
-  "33684c65c0f4c4f0", "ffb25ad52826e7d8", "2553789e8d951fb7", "514d109592a6e62e", "b8fc28de51ffdb56",
-  "05b5503f56d06950", "placeAndPersonIds:a015cf80e2335989", "d20f4a51a9a7980f", "7490981319e7f6a0",
-  "recordKeysAndSenders:b075093f776ab4ad", "recordChannels:c379e08e8898b67f", "33796a5a81531ea3",
-  "journalsAndChannels:4909d982ac2b1858", "4b5747affd774bd2", "138be36c648e2b98", "40aa77f4e87dd75e",
-  "8256990fcdcb6e12", "6ef50701c8e7ecf6", "db4755f3a1bea60f", "a191af21f5f10f49", "6dcded1474daf0a3",
-  "8662f05025807896", "ba6b48ffbd9d0394", "55f09a0f07978ea3", "bf646be5f4208401",
+  "78c2f2f1a624c3eb", "bc80066fa617934a", "2553789e8d951fb7", "1e448548da982765", "22ef38e8a2be28f1",
+  "ca665c7586a9331e", "placeAndPersonIds:36df8bf0eca30b97", "85642da896ef7f39", "3ff0da4b9e4cf6f8",
+  "recordKeysAndSenders:1f0b81bf2c45f9a3", "recordChannels:574d4a4c2987ed76", "33796a5a81531ea3",
+  "journalsAndChannels:e2ec9d5b31ca256b", "bdeb2c8ebc0ce57e", "5701298cbe15f3d5", "40aa77f4e87dd75e",
+  "8256990fcdcb6e12", "94737dee1ad7897e", "e64d484ad815aa9e", "c65211760209b297", "6dcded1474daf0a3",
+  "8662f05025807896", "5dc00745eb04a98e", "a55fd90c580333e4", "b73c48966fb952d6",
 ];
 
-/** What the history's functions reach in the same file: changing one changes what a past step did. */
+/**
+ * What the history's functions reach: in the same file, and the frozen copies of core's helpers they call
+ * (`PREFIX`, `ID`, `makeId`, `parseId`, `parsePlaceKey`). Changing one changes what a past step did.
+ */
 const HELPER_HASHES: Record<string, string> = {
-  mint: "9af823dfc4759e31",
-  houseOf: "63c2b1c13cdb94df",
-  CHAT_SEARCH: "f58cc402a36bdb32",
-  CHANNEL_MAX: "a6c9da38e57611db",
-  OldChannel: "54846ddec9ec037d",
-  channelColumn: "fdd41f8396d674cc",
-  factsColumn: "c7a7fe8d40fb6ff3",
-  QueuedMeta: "f15410d7e7c5ac9c",
-  channelOf: "d80a474dc8ace236",
-  shownOf: "a582773cb30e30e4",
-  floorKey: "66954bd22ddbb641",
+  mint: "ba84c8531ec96b1f",
+  houseOf: "eacc12d534f14a6c",
+  CHAT_SEARCH: "3d407449586cb1df",
+  CHANNEL_MAX: "3f55202992054da8",
+  OldChannel: "5d93b0bfe2ebd976",
+  channelColumn: "721476faeb321d6c",
+  factsColumn: "4115d00072675fb3",
+  QueuedMeta: "fe8a684d72ce1b78",
+  channelOf: "4140d0ce85348f77",
+  shownOf: "fd56e74db3461bc4",
+  floorKey: "9406097c62dda0e7",
+  PREFIX: "a006a1d263bd2688",
+  ID: "e7f8fa592a395685",
+  makeId: "bc8d1043af039c9e",
+  parseId: "d4cfb35ffbb77841",
+  parsePlaceKey: "809006c93e0f315a",
 };
 
 test("the shared history is frozen: no step is edited, moved or added (a new one goes into CORE_MIGRATIONS)", () => {
-  const source = readFileSync(join(import.meta.dir, "../../src/infra/sqlite-schema.ts"), "utf8");
-  const hashes = SCHEMA_HISTORY.map((step) => (typeof step === "string" ? sha(step) : `${step.name}:${sha(declaration(source, step.name))}`));
+  const program = schemaSource();
+  const hashes = SCHEMA_HISTORY.map((step) => (typeof step === "string" ? sha(sqlOf(step)) : `${step.name}:${sha(declaration(program, step.name))}`));
   expect(hashes).toEqual(HISTORY_HASHES);
   expect(SCHEMA_VERSION).toBe(HISTORY_HASHES.length);
-  expect(Object.fromEntries(Object.keys(HELPER_HASHES).map((name) => [name, sha(declaration(source, name))]))).toEqual(HELPER_HASHES);
+  expect(Object.fromEntries(Object.keys(HELPER_HASHES).map((name) => [name, sha(declaration(program, name))]))).toEqual(HELPER_HASHES);
+  // Nothing the history runs comes from elsewhere: from other files it takes types only (the registry is no step's).
+  type Import = { type: string; importKind?: string; source: { value: string } };
+  const imported = (program.body as Import[]).filter((node) => node.type === "ImportDeclaration" && node.importKind !== "type").map((node) => node.source.value);
+  expect(imported).toEqual(["./migration-registry"]);
+});
+
+test("the frozen hashes ignore formatting and comments, not meaning", () => {
+  const parse = (source: string) => parseSync("x.ts", source, { sourceType: "module", lang: "ts", preserveParens: false }).program;
+  const base = declaration(parse("function f(db: D) {\n  db.run(`SELECT  1;`);\n}"), "f");
+  expect(declaration(parse("// a note\nexport function f(db: D) { /* why */ db.run(`SELECT 1;`) }"), "f")).toBe(base);
+  expect(declaration(parse("function f(db: D) { db.run(`SELECT 2;`); }"), "f")).not.toBe(base);
+  expect(sqlOf("CREATE TABLE t (a);\n  -- a note\n  CREATE INDEX i ON t(a);")).toBe(sqlOf("CREATE TABLE t (a); CREATE INDEX i ON t(a);"));
 });
 
 /** Runs the history's steps up to `version` as the Household of that version did (one transaction each). */
@@ -207,10 +239,103 @@ test("an owner the code no longer knows (a plugin taken out) keeps its version a
   db.close();
 });
 
-test("owners are named once each, in lower case", () => {
+test("owners are named once each, in lower case, the required ones first", () => {
   expect(() => new MigrationRegistry([coreMigrations(), coreMigrations()])).toThrow("listed twice");
   expect(() => new MigrationRegistry([{ owner: "Notes", migrations: [] }])).toThrow("lower-case");
-  expect(new MigrationRegistry([coreMigrations()]).owners()).toEqual(["core"]);
+  expect(() => new MigrationRegistry([{ owner: "notes", migrations: [] }, coreMigrations()])).toThrow("migration owner 'core' is required: it comes before the owners that are not");
+  expect(new MigrationRegistry([coreMigrations(), { owner: "notes", migrations: [] }]).owners()).toEqual(["core", "notes"]);
+});
+
+test("a step is synchronous: an async one does not type-check, and one that returns a promise fails, its owner's version not stamped", async () => {
+  // @ts-expect-error: a step returns undefined, never a promise
+  const typed: OwnerMigration = async () => {};
+  expect(typeof typed).toBe("function");
+  let finished = false;
+  const later = (async (db: Database) => {
+    await Promise.resolve();
+    db.run("INSERT INTO p_notes VALUES ('too late')");
+    finished = true;
+  }) as unknown as OwnerMigration;
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path, registryOf([], { owner: "notes", migrations: ["CREATE TABLE p_notes (a TEXT)", later] }, { owner: "after", migrations: ["CREATE TABLE p_after (a TEXT)"] }));
+  expect(store.dataProblems.map(({ owner, kind, error }) => ({ owner, kind, message: error.message }))).toEqual([
+    { owner: "notes", kind: "failed", message: "the data of notes could not be upgraded from version 0 to 2 (a step returned a promise: steps run synchronously, inside the transaction): it is left as it was; the next start tries again" },
+  ]);
+  await Bun.sleep(0);
+  store.close();
+  expect(finished).toBe(false); // what it did after the transaction found the connection closed
+  const db = new Database(path);
+  expect(ownerVersions(db)).toEqual([{ owner: "after", version: 1 }, { owner: "core", version: 0 }]);
+  expect(tables(db)).not.toContain("p_notes");
+  db.close();
+});
+
+test("a step that throws what is not an Error (null) fails its owner only: the database opens, the others migrate", () => {
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path, registryOf([], { owner: "odd", migrations: [() => { throw null; }] }, { owner: "after", migrations: ["CREATE TABLE p_after (a TEXT)"] }));
+  expect(store.dataProblems.map(({ owner, error }) => [owner, error.message])).toEqual([
+    ["odd", "the data of odd could not be upgraded from version 0 to 1 (null): it is left as it was; the next start tries again"],
+  ]);
+  store.close();
+  const db = new Database(path);
+  expect(ownerVersions(db)).toEqual([{ owner: "after", version: 1 }, { owner: "core", version: 0 }]);
+  db.close();
+});
+
+/**
+ * Two processes running `body` (TypeScript, given `path`, `MigrationRegistry`, `SqliteStore`, `Database`, `coreMigrations`
+ * and `notes`: an owner whose second step holds its transaction 400 ms, so the other comes while it runs) on the
+ * database at `path` at once; each prints what it left behind.
+ */
+async function twice(path: string, body: string): Promise<{ code: number; out: string; err: string }[]> {
+  const src = (file: string) => JSON.stringify(join(import.meta.dir, "../../src/infra", file));
+  const script = join(tempDir(), "open.ts");
+  await Bun.write(script, `
+    import { Database } from "bun:sqlite";
+    import { SqliteStore } from ${src("sqlite-store.ts")};
+    import { MigrationRegistry } from ${src("migration-registry.ts")};
+    import { coreMigrations } from ${src("sqlite-schema.ts")};
+    const path = process.argv[2];
+    const slow = (db) => { db.run("INSERT INTO p_notes_seeds VALUES (1)"); Bun.sleepSync(400); return undefined; };
+    const notes = { owner: "notes", migrations: ["CREATE TABLE IF NOT EXISTS p_notes_seeds (n INTEGER)", slow] };
+    ${body}
+  `);
+  const runs = [0, 1].map(() => Bun.spawn([process.execPath, script, path], { stdout: "pipe", stderr: "pipe" }));
+  return Promise.all(runs.map(async (run) => ({ code: await run.exited, out: (await new Response(run.stdout).text()).trim(), err: await new Response(run.stderr).text() })));
+}
+
+const CLEAN = { code: 0, out: "[]", err: "" };
+
+test("two connections migrating an owner at once: its version is read under the write lock, so its steps run exactly once", async () => {
+  const path = join(tempDir(), "household.db");
+  new SqliteStore(path).close(); // the history and core done: only the owner's steps are left to race
+  const results = await twice(path, `
+    const db = new Database(path);
+    db.run("PRAGMA busy_timeout = 5000");
+    const problems = new MigrationRegistry([coreMigrations(), notes]).migrate(db);
+    console.log(JSON.stringify(problems.map((problem) => problem.error.message)));
+    db.close();
+  `);
+  expect(results).toEqual([CLEAN, CLEAN]);
+  const db = new Database(path);
+  expect(db.query("SELECT count(*) AS n FROM p_notes_seeds").get()).toEqual({ n: 1 });
+  expect(ownerVersions(db)).toEqual([{ owner: "core", version: 0 }, { owner: "notes", version: 2 }]);
+  db.close();
+});
+
+test("two stores opening a new database at once: each step of the history and of an owner runs exactly once", async () => {
+  const path = join(tempDir(), "household.db");
+  const results = await twice(path, `
+    const store = new SqliteStore(path, new MigrationRegistry([coreMigrations(), notes]));
+    console.log(JSON.stringify(store.dataProblems.map((problem) => problem.error.message)));
+    store.close();
+  `);
+  expect(results).toEqual([CLEAN, CLEAN]);
+  const db = new Database(path);
+  expect(db.query("SELECT count(*) AS n FROM p_notes_seeds").get()).toEqual({ n: 1 });
+  expect(ownerVersions(db)).toEqual([{ owner: "core", version: 0 }, { owner: "notes", version: 2 }]);
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
+  db.close();
 });
 
 test("house migrate lists an owner's steps still to run, backs up for them, and never refuses a database for a plugin's newer data", () => {
