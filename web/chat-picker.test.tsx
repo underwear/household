@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ChatPickList, ChatPickSession, type ChatPickState, type ChatWatchCalls, type PickClock } from "./components/chat-picker";
+import { ChatPickList, ChatPickSession, chatFieldAfter, type ChatPickState, type ChatWatchCalls, type PickClock } from "./components/chat-picker";
 import { ChannelDialog } from "./components/channels";
 import { telegramDm, telegramPlainGroup } from "../src/channel-adapters/telegram/kind";
 import type { ChatWatchView, WorkspaceView } from "./api";
@@ -125,4 +125,14 @@ test("a new group channel's form offers the bot's groups under its token; an edi
   const channel = { kind: "telegram-plain-group", chat: "-42", name: "Family", ownName: null, pets: [], fields: {}, shown: {}, secrets: {}, platform: "telegram" };
   const edit = renderToStaticMarkup(<ChannelDialog house={house} kinds={[telegramPlainGroup]} channel={channel as never} onClose={() => {}} save={async () => {}} />);
   expect(edit).not.toContain("list the groups");
+});
+
+test("a group picked from one token's list goes when the token changes; an id typed by hand stays", () => {
+  const picked = chatFieldAfter({ value: "", picked: false }, { picked: "-42" });
+  expect(picked).toEqual({ value: "-42", picked: true });
+  expect(chatFieldAfter(picked, { token: true })).toEqual({ value: "", picked: false });
+  const typed = chatFieldAfter(picked, { typed: "-1001234567890" });
+  expect(chatFieldAfter(typed, { token: true })).toEqual({ value: "-1001234567890", picked: false });
+  // Picked, then edited by hand: the owner's own now.
+  expect(chatFieldAfter(chatFieldAfter(picked, { typed: "-421" }), { token: true })).toEqual({ value: "-421", picked: false });
 });
