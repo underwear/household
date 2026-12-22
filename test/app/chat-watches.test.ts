@@ -250,3 +250,49 @@ test("with the daemon's chat and a Bot API that answers a second reader with a 4
   await Bun.sleep(50);
   expect(api.conflicts).toEqual([]); // never two readers at once
 });
+
+/** A config store over a temp file with workspace work (its DM on another bot), followed by a lock as the daemon wires it. */
+async function writtenSetup() {
+  const { writeFileSync } = await import("node:fs");
+  const { ConfigStore } = await import("../../src/infra/config-store");
+  const { WrittenBots, followWrittenConfig } = await import("../../src/app/bot-reservations");
+  const file = join(tempDir(), "household.yaml");
+  writeFileSync(file, `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "777:${"D".repeat(35)}", chat: "1", pets: []}\n`);
+  const store = new ConfigStore(file);
+  const written = new WrittenBots();
+  const reservations = new BotReservations(1_000, (bot) => written.usedBy(bot));
+  await followWrittenConfig(store, written, reservations);
+  const made = new ChatWatches({ reservations, live: () => undefined, taken: () => [], owners: () => [] });
+  stops.push(() => made.stopAll());
+  return { store, reservations, made };
+}
+
+test("a list queued for a bot while a channel on it is saved never reads it: the lock checks the written config as it grants", async () => {
+  const { store, made } = await writtenSetup();
+  // The first list's reads end slowly once stopped (its last confirmation), so a second one waits for the lock.
+  const runs: string[] = [];
+  const watcher: WatchChats = async (token, { signal }) => {
+    runs.push(token);
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    await Bun.sleep(100);
+    return "stopped";
+  };
+  await made.start("work", of(watcher, "123456:first-token-of-this-bot-00000000"));
+  const queued = made.start("work", of(watcher, "123456:second-token-of-this-bot-0000000")).then(() => "listed", (error: Error) => error.message);
+  await Bun.sleep(20); // the second waits for the first to let go
+  await store.addChannel("work", { kind: "telegram-plain-group", token: TOKEN, chat: "-42", pets: [] });
+  expect(await queued).toBe("workspace work's channel Telegram Bot Group uses this bot now: its groups are not listed here");
+  expect(runs).toEqual(["123456:first-token-of-this-bot-00000000"]); // the queued one never read
+});
+
+test("an inbox saved on a bot stops a list of it at the write, with no reload", async () => {
+  const { store, reservations, made } = await writtenSetup();
+  const { watcher, runs } = fakeWatcher([group("-1", "Family")]);
+  const id = await made.start("work", of(watcher));
+  await waitFor(() => runs.length === 1);
+  await store.putInbox("work", { name: "updates", title: "Updates", enabled: true, intervalSeconds: 60, channel: "1", pets: [], source: { kind: "telegram-bot", token: TOKEN } } as never, true);
+  expect(made.status("work", id)).toMatchObject({ status: "ended", note: "a channel or inbox of this bot was saved" });
+  await waitFor(() => reservations.holderOf(BOT) === undefined);
+  expect(runs[0]!.ended).toBe(true);
+  await expect(made.start("work", of(watcher))).rejects.toThrow("workspace work's inbox updates uses this bot now");
+});

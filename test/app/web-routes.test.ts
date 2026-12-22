@@ -34,7 +34,7 @@ import { serveWeb, type WebAssets } from "../../src/infra/web-server";
 import { fakeTelegram } from "../fake-telegram";
 import { Onboarding } from "../../src/app/onboarding";
 import { ChatWatches, type ChatWatchView } from "../../src/app/chat-watches";
-import { BotReservations } from "../../src/app/bot-reservations";
+import { BotReservations, followWrittenConfig, WrittenBots } from "../../src/app/bot-reservations";
 import type { SeenChat } from "../../src/core/channel";
 import { tempDir, waitFor } from "../helpers";
 import { describeCredential, keyCredentialKind } from "../../src/app/credentials";
@@ -82,7 +82,7 @@ const CONFIG =
   `# my household\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work: # the rich house\n    network:\n      allow: [github.com] # keep me\n    pets:\n      sibling:\n        key: claude\n` +
   `    people: {owners: {telegram: [100200300]}}\n    channels:\n      - {kind: telegram-private, name: DM, token: "${BOT}", chat: 100200300, pets: [sibling]}\n`;
 
-function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], crons?: Crons, memory?: PetMemory, monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding, currentBoot?: WebRoutesDeps["currentBoot"], more?: (telegramApi: string) => Partial<WebRoutesDeps>) {
+function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], crons?: Crons, memory?: PetMemory, monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding, currentBoot?: WebRoutesDeps["currentBoot"], more?: (telegramApi: string, store: ConfigStore) => Partial<WebRoutesDeps>) {
   const dir = tempDir();
   const telegram = fakeTelegram(BOT, BOT_NEW, OTHER_BOT);
   servers.push({ stop: async () => telegram.stop() });
@@ -154,7 +154,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       host: HOST,
       applyWaitMs: 200,
       onboarding: onboarding?.(store, telegram.url),
-      ...more?.(telegram.url),
+      ...more?.(telegram.url, store),
     }),
   });
   servers.push(server);
@@ -1496,13 +1496,16 @@ test("setup: a bot Household runs already is not listened to (its updates are th
 
 /** The chat lists over the routes: the bot `running` names (`telegram:<id>`) is one work's DM channel runs (its channels see `seen`). */
 function chatWatchesOf(running: string, seen: SeenChat[] = []) {
-  const reservations = new BotReservations();
+  // As the daemon has them: the lock asks what the written config gives a channel or an inbox, followed write by write.
+  const written = new WrittenBots();
+  const reservations = new BotReservations(undefined, (bot) => written.usedBy(bot));
   /** The bots work's channels run, as applied. */
   const applied = new Set([running]);
-  const more = (telegramApi: string): Partial<WebRoutesDeps> => {
+  const more = (telegramApi: string, store: ConfigStore): Partial<WebRoutesDeps> => {
+    void followWrittenConfig(store, written, reservations);
     const watches = new ChatWatches({ reservations, live: (house, bot) => (house === "work" && applied.has(bot) ? { chats: seen, running: true } : undefined), taken: () => ["-77"], owners: () => ["100200300"] });
     servers.push({ stop: () => watches.stopAll() });
-    return { chatWatches: watches, reservations, chatWatchers: messengerSetup(telegramApi).chatWatchers };
+    return { chatWatches: watches, chatWatchers: messengerSetup(telegramApi).chatWatchers };
   };
   return { more, reservations, applied };
 }
@@ -1605,6 +1608,21 @@ test("one bot, one token: a new channel on another token of a bot the workspace 
   const added = await call("POST", "/api/houses/work/channels", { kind: "telegram-plain-group", chat: "-42", token: BOT_NEW, pets: [] });
   expect(added.status).toBe(201);
   expect((await store.load()).houses[0]!.channels.map((channel) => [channel.kind, channel.token])).toEqual([["telegram-private", BOT_NEW], ["telegram-plain-group", BOT_NEW]]);
+});
+
+test("a channel saved while a list's route checks the token (after it read the config, before the lock): the list never reads the bot", async () => {
+  const { more } = chatWatchesOf("telegram:4242");
+  const { call, signIn, telegram, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);
+  await signIn();
+  telegram.slow("getMe", 300); // the token's check with Telegram takes a while
+  const asked = call("POST", "/api/houses/work/chat-watches", { kind: "telegram-plain-group", token: OTHER_BOT });
+  await Bun.sleep(100); // the route has read the config, and is checking the token
+  await store.addChannel("work", { kind: "telegram-plain-group", token: OTHER_BOT, chat: "-42", pets: [] });
+  const answer = await asked;
+  expect(answer.status).toBe(400);
+  expect(((await answer.json()) as { error: string }).error).toBe("workspace work's channel Telegram Bot Group uses this bot now: its groups are not listed here");
+  await Bun.sleep(50);
+  expect(telegram.calls.filter((each) => each.method === "getUpdates" && each.bot === "4343")).toEqual([]);
 });
 
 test("the setup's wait for a bot is not started again (/again) once the written config gives the bot a channel, its reload failed or not", async () => {

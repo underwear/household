@@ -1,4 +1,7 @@
 import { HouseholdError } from "../core/errors";
+import type { House, Household } from "../core/household";
+import type { ConfigStore } from "../infra/config-store";
+import { botAssignments } from "./kinds";
 
 /**
  * A reader of a messenger's bot for good: a channel's poller or an inbox. It takes the bot's lock once, as it starts,
@@ -63,7 +66,14 @@ export class BotReservations {
   /** The readers for good waiting for each bot. */
   private readonly wanting = new Map<string, Set<LongReader>>();
 
-  constructor(private readonly waitMs = 5_000) {}
+  constructor(
+    private readonly waitMs = 5_000,
+    /**
+     * What the config as last written gives `bot` to (a channel, an inbox), in words; none: nothing (`WrittenBots`).
+     * Asked at the very moment the lock would go to a reader for a while, so none ever reads a bot so given.
+     */
+    private readonly assigned: (bot: string) => string | undefined = () => undefined,
+  ) {}
 
   /** Who holds `bot`'s lock now, reading it. */
   holderOf(bot: string): BotReader | undefined {
@@ -112,7 +122,12 @@ export class BotReservations {
       const wanted = [...this.wanting.get(bot) ?? []][0];
       if (wanted) throw new HouseholdError(`${wanted.words()} is about to read this bot, and a bot has one reader: nothing else may read it now`);
       const held = this.held.get(bot);
-      if (!held) return this.lock(bot, reader);
+      if (!held) {
+        // Granted only if the config as written gives the bot nothing, checked right here: nothing awaits in between.
+        const used = this.assigned(bot);
+        if (used) throw new HouseholdError(`${used} uses this bot now: ${reader.kind === "setup" ? "the setup cannot watch it" : "its groups are not listed here"}`);
+        return this.lock(bot, reader);
+      }
       if (!short(held.reader)) throw new HouseholdError(`${held.reader.words()} reads this bot, and a bot has one reader: nothing else may read it now`);
       const left = deadline - Date.now();
       if (left <= 0) throw new HouseholdError(`${readerWords(held.reader)} still reads this bot: try again in a moment`);
@@ -140,4 +155,38 @@ export class BotReservations {
       letGo();
     };
   }
+}
+
+/**
+ * The bots the config as last written gives a channel or an inbox (`botAssignments`), in memory: told of every config
+ * the store writes (`followWrittenConfig`) and of every config a reload reads (a hand edit made outside the daemon).
+ */
+export class WrittenBots {
+  private used = new Map<string, string>();
+
+  set(houses: readonly House[]): void {
+    this.used = botAssignments(houses);
+  }
+
+  usedBy(bot: string): string | undefined {
+    return this.used.get(bot);
+  }
+
+  bots(): string[] {
+    return [...this.used.keys()];
+  }
+}
+
+/**
+ * `written` follows every config `config` writes, as it is written (still under its lock, before the write returns),
+ * and a reader for a while of a bot it gives a channel or an inbox stops at once (`stopShort`): whatever wrote it (a
+ * route, the setup, the CLI through the daemon). Resolves once `written` has the config as it is now.
+ */
+export async function followWrittenConfig(config: Pick<ConfigStore, "onWrite" | "withCurrent">, written: WrittenBots, reservations: Pick<BotReservations, "stopShort">): Promise<void> {
+  const take = (household: Household) => {
+    written.set(household.houses);
+    for (const bot of written.bots()) reservations.stopShort(bot);
+  };
+  config.onWrite(take);
+  await config.withCurrent(take);
 }

@@ -46,24 +46,24 @@ export const channelBotKey = (kind: string, token: string): string | undefined =
 export const inboxBotKey = (source: { kind: string; token?: unknown }): string | undefined =>
   typeof source.token === "string" ? botKey(INBOX_BOT_PLATFORMS.get(source.kind), source.token) : undefined;
 
-/** What in `houses` uses bot `bot` (`channelBotKey`, `inboxBotKey`), in words: "workspace work's channel DM"; none: nothing. */
-export function botUsedBy(houses: readonly House[], bot: string): string | undefined {
+/** What in `houses` uses each bot (`channelBotKey`, `inboxBotKey`), in words: "workspace work's channel DM"; the first, by bot. */
+export function botAssignments(houses: readonly House[]): Map<string, string> {
+  const used = new Map<string, string>();
   for (const house of houses) {
-    const channel = house.channels.find((each) => !REGISTRY.kinds.get(each.kind)?.builtin && channelBotKey(each.kind, each.token) === bot);
-    if (channel) return `workspace ${house.name}'s channel ${channelName(REGISTRY.kinds, channel)}`;
-    const inbox = (house.inboxes ?? []).find((each) => inboxBotKey(each.source) === bot);
-    if (inbox) return `workspace ${house.name}'s inbox ${inbox.name}`;
+    for (const channel of house.channels) {
+      const bot = REGISTRY.kinds.get(channel.kind)?.builtin ? undefined : channelBotKey(channel.kind, channel.token);
+      if (bot !== undefined && !used.has(bot)) used.set(bot, `workspace ${house.name}'s channel ${channelName(REGISTRY.kinds, channel)}`);
+    }
+    for (const inbox of house.inboxes ?? []) {
+      const bot = inboxBotKey(inbox.source);
+      if (bot !== undefined && !used.has(bot)) used.set(bot, `workspace ${house.name}'s inbox ${inbox.name}`);
+    }
   }
-  return undefined;
+  return used;
 }
 
-/** The bots the channels and inboxes of `houses` use (`channelBotKey`, `inboxBotKey`). */
-export function botsUsed(houses: readonly House[]): string[] {
-  return [...new Set(houses.flatMap((house) => [
-    ...house.channels.flatMap((channel) => REGISTRY.kinds.get(channel.kind)?.builtin ? [] : [channelBotKey(channel.kind, channel.token) ?? []].flat()),
-    ...(house.inboxes ?? []).flatMap((inbox) => [inboxBotKey(inbox.source) ?? []].flat()),
-  ]))];
-}
+/** What in `houses` uses bot `bot`, in words (`botAssignments`); none: nothing. */
+export const botUsedBy = (houses: readonly House[], bot: string): string | undefined => botAssignments(houses).get(bot);
 
 /**
  * A bot serves one workspace, on one token, whatever kind of channel runs it: a channel on a bot another workspace's

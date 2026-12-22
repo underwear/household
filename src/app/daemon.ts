@@ -102,9 +102,9 @@ import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placePets, ty
 import { openChannels } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
-import { BotReservations } from "./bot-reservations";
+import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
-import { assertOwners, botsUsed, botUsedBy, channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms } from "./kinds";
+import { assertOwners, channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery } from "./delivery";
 import type { ConnectorSummary } from "../core/connectors";
@@ -150,6 +150,8 @@ export interface DaemonDeps {
    * when absent. Tests make one that waits less than its 5 s.
    */
   reservations?: BotReservations;
+  /** What the config as last written gives a channel or an inbox, the one `reservations` asks; a new one when absent. */
+  writtenBots?: WrittenBots;
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
@@ -785,9 +787,12 @@ export async function startDaemon(deps: DaemonDeps) {
   // Noted from every write of the config under its lock, and from the current config at each reload: never a snapshot.
   const credentials = reconcileCredentials(config, credentialTimes, generatedTokens);
   let appliedHousehold: Household | undefined;
-  // One reader per messenger bot: the applied config's channels and inboxes own theirs; a list of a bot's groups or the
-  // setup's wait reads only a bot nothing owns, and stops before anything else reads it.
-  const reservations = deps.reservations ?? new BotReservations();
+  // One reader per messenger bot (`BotReservations`), and what the config as last written gives a channel or an inbox
+  // (`WrittenBots`): a list of a bot's groups or the setup's wait never gets the lock of a bot so given, and stops the
+  // moment a config write gives it so (`followWrittenConfig`, whatever wrote it).
+  const writtenBots = deps.writtenBots ?? new WrittenBots();
+  const reservations = deps.reservations ?? new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
+  await followWrittenConfig(config, writtenBots, reservations).catch(() => undefined); // a config that cannot be read: the first reload says so
   // The chats a bot sees, for the owner to pick a new channel's chat: what its open channels receive, else a short watch.
   const chatWatches = new ChatWatches({
     reservations,
@@ -1730,9 +1735,10 @@ export async function startDaemon(deps: DaemonDeps) {
       // inboxes already running in the same channel: a new one waits for its channel and bots, at the end.
       // Who reads a bot is its lock's (`BotReservations`): each channel's poller and each inbox takes it as it starts,
       // in the background, and holds it for its whole run, so two never read one bot, whatever order this reload stops
-      // and starts them in; the reload waits on no lock. A reader for a while (a list of a bot's groups, the setup's
-      // wait) of a bot this config gives a channel or an inbox (a hand edit too) stops now, never waited for.
-      for (const bot of botsUsed(houses)) reservations.stopShort(bot, "a channel or inbox of this bot is in the config now");
+      // and starts them in; the reload waits on no lock. A hand edit made outside the daemon is known from here on: a
+      // reader for a while of a bot it gives a channel or an inbox stops now, never waited for, and none starts again.
+      writtenBots.set(houses);
+      for (const bot of writtenBots.bots()) reservations.stopShort(bot, "a channel or inbox of this bot is in the config now");
       houseInboxes.setHouses(houses.map((house) => {
         const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
         return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
@@ -1814,10 +1820,8 @@ export async function startDaemon(deps: DaemonDeps) {
     checkGroup: messengers.checkGroup,
     reserve: async (kind, token, stop) => {
       const bot = channelBotKey(kind, token);
+      // Only a bot the config as written gives nothing: checked by the lock as it would grant it (`WrittenBots`).
       if (bot === undefined) return () => {};
-      // Only a bot the config as written gives nothing (a channel saved by hand, its reload failed, still reads it).
-      const used = botUsedBy((await config.load()).houses, bot);
-      if (used) throw new HouseholdError(`${used} uses this bot now: the setup cannot watch it`);
       return reservations.take(bot, { kind: "setup", stop: (why) => void stop(why) });
     },
     apply: applyConfig,
@@ -1859,7 +1863,6 @@ export async function startDaemon(deps: DaemonDeps) {
         ...(deps.host ? { host: deps.host } : {}),
         onboarding,
         chatWatches,
-        reservations,
         chatWatchers: messengers.chatWatchers,
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
@@ -2171,7 +2174,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   process.on("SIGTERM", () => onSignal("SIGTERM"));
   let daemon;
   // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike.
-  const reservations = new BotReservations();
+  const writtenBots = new WrittenBots();
+  const reservations = new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
   try {
     daemon = await startDaemon({
       paths,
@@ -2189,6 +2193,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       history,
       openChannels: openChannels({ state: store, events, telegramApi, reservedPorts: () => reservedPorts, reservations }),
       reservations,
+      writtenBots,
       channelChecks: channelChecks(telegramApi),
       telegramApi,
       sessions: store,
