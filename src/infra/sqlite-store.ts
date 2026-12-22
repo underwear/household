@@ -273,13 +273,30 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   /** `registry`: whose schema it migrates as it opens, after the frozen history; Household's own core unless given. */
   constructor(path: string, registry = new MigrationRegistry([coreMigrations()])) {
     this.db = new Database(path, { create: true, strict: true });
-    this.db.run("PRAGMA journal_mode = WAL");
+    // Another connection migrating it as it opens (`migrate`) holds the write lock a while: wait for it.
+    this.db.run("PRAGMA busy_timeout = 5000");
+    this.walMode();
     this.dataProblems = migrate(this.db, registry);
     this.crons = new CronStore(this.db);
     this.memory = new MemoryStore(this.db);
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
     this.incarnations = new IncarnationStore(this.db);
+  }
+
+  /**
+   * The database in WAL mode, set once: another connection that opened a new database at the same moment may have
+   * set it and be writing already, and setting it then fails without waiting.
+   */
+  private walMode(): void {
+    const wal = () => this.db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal";
+    if (wal()) return;
+    try {
+      this.db.run("PRAGMA journal_mode = WAL");
+    } catch (error) {
+      this.db.query("SELECT count(*) FROM sqlite_master").get(); // reads the file's header: its mode, as the other set it
+      if (!wal()) throw error;
+    }
   }
 
   cronEvent(ids: number[], event: AgentEvent) { this.crons.event(ids,event); }

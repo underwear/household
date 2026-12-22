@@ -569,11 +569,19 @@ change them in the repository. Calling details of a tool belong in its MCP descr
 - **Migrations**: three stores, each versioned. The database's shared schema history (`SCHEMA_HISTORY` in
   `infra/sqlite-schema.ts`, `PRAGMA user_version`) is frozen: a test pins each step's hash. Its last step made
   `owner_versions`; from there each owner of tables has its own ordered list and version (`infra/migration-registry.ts`):
-  Household's core in `CORE_MIGRATIONS` (append new schema changes there), each plugin later. An owner's pending steps
-  run in one transaction of their own. An owner whose data is newer than the code, or whose upgrade fails, is left as
-  it is, and the database still opens (`SqliteStore.dataProblems`, shown by `house status` and `house doctor`); only
-  the core is required (newer or failing, the database does not open). Config migrations
-  (`infra/config-migrations.ts`) and state migrations (`app/migrations.ts`) share one append-only id sequence. Before
+  Household's core in `CORE_MIGRATIONS` (append new schema changes there), each plugin later. The frozen steps call
+  only what is pinned with them: frozen copies of the core helpers they used live in `sqlite-schema.ts`. Steps are
+  synchronous. An owner's pending steps run in one `BEGIN IMMEDIATE` transaction that reads its version, runs them and
+  records the new version (each history step likewise), so two connections opening the database at once never run a
+  step twice. An owner whose data is newer than the code, or whose upgrade fails, is left as it is, and the database
+  still opens (`SqliteStore.dataProblems`, shown by `house status` and `house doctor`); only the core is required
+  (newer or failing, the database does not open), and required owners come first. Config migrations
+  (`infra/config-migrations.ts`) and state migrations (`app/migrations.ts`) share one append-only id sequence. They
+  are not split per owner yet: household.yaml has one `version`, shared with the state migrations' record
+  (`household.migrations.v1`), so splitting the config would split those too; and a per-owner version map in the
+  YAML would itself be a config change with nothing to use it, since no plugin owns a config section yet. When one
+  does, its version belongs inside its own `plugins.<id>` section (opaque to the core), migrated by the plugin host
+  when the plugin is turned on. Before
   migrating, the daemon copies the config and database aside; a migration is never undone. To go back, stop the
   daemon and run `house migrate restore <backup>` (`house migrate backups` lists them). A store newer than the code
   is refused.
