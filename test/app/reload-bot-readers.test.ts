@@ -98,11 +98,12 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
   const config = new ConfigStore(paths.configFile);
   let gate: Promise<void> | undefined;
   let held = 0;
-  const digest = config.digest.bind(config);
-  config.digest = async () => {
+  const loadWithDigest = config.loadWithDigest.bind(config);
+  config.loadWithDigest = async () => {
+    const read = await loadWithDigest();
     held++;
     if (gate) await gate;
-    return digest();
+    return read;
   };
   const running = await startDaemon({
     paths, config, agents: knownAgents(), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), revocations: services.revocations, pets: services.pets, events,

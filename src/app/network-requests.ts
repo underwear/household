@@ -76,6 +76,13 @@ export function networkCard(text: string, endpoint: string, scout = false, lan =
 /** What a bot is told when its workspace is paused as its owner decides: that, never why. */
 const PAUSED = "Your workspace is paused, so nothing was granted. Ask your human: once it runs again, ask for the host again.";
 
+/**
+ * A temporary grant an approval stages for the one publication that validates it: its workspace, bot and entry.
+ * `accept`: called by that publication, in its own step, once it published it: only then is it in force, for every
+ * publication after.
+ */
+export interface StagedGrant extends PetGrant { house: string; accept(): void }
+
 export interface NetworkRequestOptions {
   store: KeyValueStore;
   /** Current effective policy, including the agent's hosts; undefined when the house or pet no longer exists. */
@@ -107,9 +114,10 @@ export interface NetworkRequestOptions {
   allowed?(house: string, pet: string): void;
   /**
    * Apply effective policies immediately; expiry calls the same seam. Reject when application failed. Resolves to the
-   * workspaces that publication found paused (by the config it read): their grants were not published.
+   * workspaces that publication found paused (by the config it read): their grants were not published. `staged`: a new
+   * grant that publication alone is to carry (and validate): no other publication sees it before it is accepted.
    */
-  changed(): Promise<ReadonlySet<string> | void>;
+  changed(staged?: StagedGrant): Promise<ReadonlySet<string> | void>;
   clock?: Clock;
   waitMs?: number;
 }
@@ -369,26 +377,20 @@ export class NetworkRequests {
         }
         const expiresAt = this.clock.now() + NETWORK_TTL_MS;
         const grant: TemporaryGrant = { house, pet, domain, port, addresses, reason, expiresAt };
-        // What it replaces has run out (one in force would have made the request already allowed).
-        this.grants = [...this.grants.filter((other) => !sameGrant(other, house, pet, domain, port)), grant];
-        let paused: ReadonlySet<string> | void;
-        try {
-          this.persist();
-          paused = await this.options.changed();
-        } catch (error) {
-          // Only the new grant goes: others may have changed meanwhile (a pet that left took its own).
-          this.grants = this.grants.filter((other) => other !== grant);
-          try { this.persist(); } catch { /* The failed new grant is never effective in memory. */ }
-          await this.options.changed().catch(() => {});
-          throw error;
-        }
-        // Paused as it was applied (by the config read for that publication, which withheld the grant): it goes, never in
-        // force.
-        if (paused?.has(house) || !this.options.policy(house, pet)) {
-          this.grants = this.grants.filter((other) => other !== grant);
-          try { this.persist(); } catch { /* published nowhere: a paused workspace's grants are not */ }
-          return { domain, port, status: "unavailable", message: PAUSED } as NetworkRequestResult;
-        }
+        // Private to the publication that validates it (`changed`'s `staged`): it joins the grants in force, which every
+        // other publication carries, only once that one accepted it.
+        let accepted = false;
+        const accept = () => {
+          // What it replaces has run out (one in force would have made the request already allowed).
+          const before = this.grants;
+          this.grants = [...this.grants.filter((other) => !sameGrant(other, house, pet, domain, port)), grant];
+          // One that cannot be kept is not in force: the next publication drops it, and its request is said failed.
+          try { this.persist(); } catch (error) { this.grants = before; throw error; }
+          accepted = true;
+        };
+        const paused = await this.options.changed({ house, pet, entry: grantEntry(grant), accept });
+        // Paused as it was applied (by the config read for that publication, which withheld it): never in force.
+        if (!accepted || paused?.has(house) || !this.options.policy(house, pet)) return { domain, port, status: "unavailable", message: PAUSED } as NetworkRequestResult;
         this.scheduleExpiry();
         return { domain, port, status: "temporary", expiresAt } as NetworkRequestResult;
       });
