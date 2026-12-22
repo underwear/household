@@ -5,7 +5,7 @@ import { parseSigninMarker, SIGNIN_PREFIX, SIGNIN_SCOPES } from "./signin";
 import { readAnthropicAllowance } from "./allowance";
 import { answerFor, askOf } from "./dialogs";
 import { translateHook } from "./translate";
-import { sameAsked, sameScreenDialog, screenDialogOf, screenDialogRegion, trustSelection, unnumberedKeys } from "./screen-dialog";
+import { sameAsked, sameScreenDialog, screenDialogComplete, screenDialogOf, screenDialogRegion, trustSelection, unnumberedKeys } from "./screen-dialog";
 
 /**
  * Placeholder in the shape of a `claude setup-token` OAuth token (a subscription's). Claude Code sends it as
@@ -159,13 +159,13 @@ const HIGHLIGHT_LOOKS = 10;
 const OUTCOME_LOOKS = 10;
 
 /** One look at the pane: whether the input box is there, else the dialog it shows (and its own lines), if any. */
-type Look = { plain: string; box: boolean; dialog?: ScreenDialog; region?: string };
+type Look = { plain: string; box: boolean; dialog?: ScreenDialog; region?: string; complete?: boolean };
 async function look(exec: Exec): Promise<Look | undefined> {
   const raw = await screen(exec);
   if (raw === undefined) return undefined;
   const plain = plainScreen(raw), box = inputBox(raw) !== undefined;
   const dialog = box ? undefined : screenDialogOf(plain);
-  return { plain, box, ...(dialog ? { dialog, region: screenDialogRegion(plain)! } : {}) };
+  return { plain, box, ...(dialog ? { dialog, region: screenDialogRegion(plain)!, complete: screenDialogComplete(plain) } : {}) };
 }
 /** That very dialog, character for character: a key may go to it. */
 const showing = (seen: Look | undefined, dialog: ScreenDialog) => !!seen?.dialog && sameScreenDialog(seen.dialog, dialog);
@@ -176,14 +176,15 @@ async function paneFree(exec: Exec): Promise<boolean> {
 
 /**
  * Watches whether `dialog` has gone, one look after another: at once when the input box is back, or when two looks
- * in a row show the same other dialog, other by what it asks (not merely wrapped otherwise). A miss, a blank, torn
- * or unknown frame, or that dialog redrawn tells nothing, however often it repeats.
+ * in a row show the same other dialog, drawn whole (its footer there) and other by what it says (not merely wrapped
+ * otherwise). A miss, a blank, torn, partly drawn or unknown frame, or that dialog redrawn tells nothing, however
+ * often it repeats.
  */
 function goneWatch(dialog: ScreenDialog) {
   let other: ScreenDialog | undefined;
   return (seen: Look | undefined): boolean => {
     if (seen?.box) return true;
-    const next = seen?.dialog && !sameAsked(seen.dialog, dialog) ? seen.dialog : undefined;
+    const next = seen?.dialog && seen.complete && !sameAsked(seen.dialog, dialog) ? seen.dialog : undefined;
     const twice = !!next && !!other && sameAsked(next, other);
     other = next;
     return twice;
@@ -230,7 +231,8 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
       await Bun.sleep(timing.lookMs);
       if (!(await paneFree(exec))) return "not-taken";
       const moved = await look(exec);
-      if (goneMoving(moved)) return "not-taken";
+      // Gone before Enter (dismissed in the terminal, say): the arrow answers nothing, so nothing was answered.
+      if (goneMoving(moved)) return "gone";
       if (showing(moved, dialog) && trustSelection(moved!.plain) === key) break;
     }
   }
