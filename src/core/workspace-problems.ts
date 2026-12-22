@@ -22,6 +22,9 @@ export interface ConfigIssue {
  * - `fields`: a channel's own fields its kind refuses (`ChannelKindSpec.schema`), said as a schema says them, with where.
  * - `key`: the same problem before and after an edit has the same key: named by what it is about (a channel by its
  *   kind and chat), never by its place in a list, so an edit that removes an earlier channel adds no problem.
+ * - `channel`: the index of the channel it is about, in its house's list.
+ * - `shared`: a bot two workspaces' channels give: `house` is the later one in the file; this is the earlier one's
+ *   channel and what pausing it would say. Which of the two pauses is the daemon's to say (the one not running the bot).
  */
 export interface WorkspaceProblem {
   house: string;
@@ -29,6 +32,8 @@ export interface WorkspaceProblem {
   reason: string;
   key: string;
   fields?: true;
+  channel?: number;
+  shared?: { house: string; channel: number; reason: string };
 }
 
 /**
@@ -42,19 +47,19 @@ export interface WorkspaceProblem {
 export function workspaceProblems(houses: House[]): WorkspaceProblem[] {
   const problems: WorkspaceProblem[] = [];
   /** A channel's problem: keyed by the channel's kind and chat, and by what is said of it past its place. */
-  const ofChannel = (house: House, index: number, issue: ConfigIssue, reason: string, fields?: true) => {
+  const ofChannel = (house: House, index: number, issue: ConfigIssue, reason: string, fields?: true, shared?: WorkspaceProblem["shared"]) => {
     const channel = house.channels[index]!;
     const past = issue.message.replace(/^houses\.[^:]*?channels\[\d+\]/, "");
-    problems.push({ house: house.name, issue, reason, key: `${house.name}\0${channelKey(channel)}\0${fields ? JSON.stringify(issue.path.slice(4).map(String)) : ""}\0${past}`, ...(fields ? { fields } : {}) });
+    problems.push({ house: house.name, issue, reason, key: `${house.name}\0${channelKey(channel)}\0${fields ? JSON.stringify(issue.path.slice(4).map(String)) : ""}\0${past}`, channel: index, ...(fields ? { fields } : {}), ...(shared ? { shared } : {}) });
   };
   for (const house of houses) for (const [index, channel] of house.channels.entries()) {
     if (channel.unavailable?.cause !== "fields") continue;
-    for (const issue of channel.unavailable.issues) ofChannel(house, index, issue, `channel ${index + 1} has a setting its kind doesn't take`, true);
+    for (const issue of channel.unavailable.issues) ofChannel(house, index, issue, `channel ${index + 1}'s settings: ${fieldIssueWords(issue)}`, true);
   }
   for (const house of houses) for (const { channel, message, reason } of channelFindings(house)) ofChannel(house, channel, { path: [], message }, reason);
-  for (const { house, channel, message, reason } of botFindings(houses)) ofChannel(houses.find((each) => each.name === house)!, channel, { path: [], message }, reason);
-  const root = (house: string, message: string, reason: string) => { problems.push({ house, issue: { path: [], message }, reason, key: `${house}\0${message}` }); };
-  for (const { house, message, reason } of inboxBotFindings(houses)) root(house, message, reason);
+  for (const { house, channel, message, reason, first } of botFindings(houses)) ofChannel(houses.find((each) => each.name === house)!, channel, { path: [], message }, reason, undefined, { ...first, reason: `channel ${first.channel + 1} runs on a bot another workspace's channel gives too` });
+  // An inbox's by its bot, never its name: a rename (migration 12's) adds no problem.
+  for (const { house, bot, message, reason } of inboxBotFindings(houses)) problems.push({ house, issue: { path: [], message }, reason, key: `${house}\0inbox bot\0${bot}` });
   for (const house of houses) {
     const at = (path: PropertyKey[], message: string, reason: string) => { problems.push({ house: house.name, issue: { path, message }, reason, key: `${house.name}\0${message}` }); };
     const volumes = house.volumes ?? [];
@@ -62,22 +67,24 @@ export function workspaceProblems(houses: House[]): WorkspaceProblem[] {
       at([], `volume '${house.name}/${volume.name}' is for unknown bot '${bot}'`, `volume ${index + 1} is for a bot this workspace doesn't have`);
     for (const [index, volume] of volumes.entries()) {
       const nested = nestingIn(houses, house.name, volume.name, volume.path, volume.access);
-      if (nested) at([], `volume '${house.name}/${volume.name}': ${nested}`, `volume ${index + 1}'s folder is inside a read-write volume's, or holds another volume's while it is read-write`);
+      if (nested) at([], `volume '${house.name}/${volume.name}': ${nested}`, nested.startsWith("That folder holds") ? `volume ${index + 1} is read-write, and its folder holds another volume's` : `volume ${index + 1}'s folder is inside a read-write volume's`);
     }
     const capabilities = house.capabilities ?? [];
-    for (const [index, capability] of capabilities.entries()) for (const key of capability.keys) {
+    for (const [index, capability] of capabilities.entries()) for (const [which, key] of capability.keys.entries()) {
       const secret = (house.secrets ?? []).find(item => item.name === key.secret);
       if (!secret || !secret.onlyForCapabilities?.includes(capability.name))
-        at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' key '${key.secret}' must be a secret restricted to this capability and workspace`, `capability ${index + 1} uses a key that is not a secret restricted to it`);
+        at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' key '${key.secret}' must be a secret restricted to this capability and workspace`, `capability ${index + 1}'s key ${which + 1} is ${secret ? "a secret not restricted to this capability" : "no secret of this workspace"}`);
     }
     for (const [index, capability] of capabilities.entries()) if (capability.owner && !house.scouts?.some(scout => scout.name === capability.owner))
       at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' belongs to unknown scout blueprint '${capability.owner}'`, `capability ${index + 1} belongs to a scout blueprint this workspace doesn't have`);
     for (const [index, scout] of (house.scouts ?? []).entries()) {
       const here = ["houses", house.name, "scouts", index];
       const which = `scout blueprint ${index + 1}`;
-      for (const name of scout.capabilities) if (capabilities.find(capability => capability.name === name)?.owner) at(here, `scout '${house.name}/${scout.name}': '${name}' is another blueprint's own capability`, `${which} uses another blueprint's own capability`);
+      for (const [listed, name] of scout.capabilities.entries()) if (capabilities.find(capability => capability.name === name)?.owner) at(here, `scout '${house.name}/${scout.name}': '${name}' is another blueprint's own capability`, `${which}'s capability ${listed + 1} is another blueprint's own`);
       const own = scoutProblems({ capabilities: blueprintCapabilities(scout, capabilities) }, capabilities, secret => (house.secrets ?? []).find(item => item.name === secret)?.env);
-      for (const problem of own) at(here, `scout '${house.name}/${scout.name}': ${problem}`, `${which} uses a capability this workspace doesn't have, or puts one environment variable in its VM twice`);
+      // `scoutProblems` says the capabilities it lacks first, in the blueprint's order, then the variables put twice.
+      const missing = blueprintCapabilities(scout, capabilities).flatMap((name) => capabilities.some(capability => capability.name === name) ? [] : [scout.capabilities.indexOf(name)]);
+      for (const problem of own) at(here, `scout '${house.name}/${scout.name}': ${problem}`, problem.startsWith("unknown capability") ? `${which}'s capability ${(missing.shift() ?? -1) + 1} is none this workspace has` : `${which} puts one environment variable in its VM twice, from its capabilities' keys`);
       // Routine skips the owner's Run and Pass: only for a scout that reaches listed hosts alone, so a bot's errand cannot carry its data anywhere.
       for (const bot of scout.routine ?? []) if (!house.pets.some(pet => pet.name === bot)) at(here, `scout '${house.name}/${scout.name}' is routine for unknown bot '${bot}'`, `${which} is routine for a bot this workspace doesn't have`);
       const blocker = scout.routine?.length ? routineBlocker(blueprintNetwork(scout, capabilities)) : undefined;
@@ -97,6 +104,16 @@ export function workspaceProblems(houses: House[]): WorkspaceProblem[] {
     }
   }
   return problems;
+}
+
+/**
+ * A channel's field its kind refuses, in this build's words: the field, then what the schema says of it (its words
+ * hold no value; a field its kind does not have is said, not named).
+ */
+export function fieldIssueWords(issue: ConfigIssue): string {
+  const field = issue.path.slice(4).map((part, index) => (typeof part === "number" ? `[${part}]` : `${index ? "." : ""}${String(part)}`)).join("");
+  const said = /^Unrecognized keys?:/.test(issue.message) ? "a field its kind doesn't have" : issue.message;
+  return field ? `${field}: ${said}` : said;
 }
 
 /** What pauses workspace `house`, by `workspaceProblems` of `houses` (the config it is read with): one line each, none when it applies. */

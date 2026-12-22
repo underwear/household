@@ -3,6 +3,7 @@ import { parse } from "yaml";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { workspaceProblemReasons, workspaceProblems } from "../../src/core/workspace-problems";
 import { parseHousehold } from "../../src/infra/config-schema";
+import { unavailableWords } from "../../src/app/channels";
 
 const read = (text: string) => parseHousehold(parse(text), "test", knownChannelKinds());
 
@@ -30,7 +31,7 @@ test("a workspace's problems: the config check's words for an edit, and by place
   const household = read(CONFIG);
   const problems = workspaceProblems(household.houses);
   expect(problems.map(({ house, reason }) => `${house}: ${reason}`)).toEqual([
-    "work: channel 2 has a setting its kind doesn't take",
+    "work: channel 2's settings: chat: must be a Telegram supergroup id (-100…)",
     "work: channel 3 lists a bot this workspace doesn't have",
     "work: channel 3 has two bots or more and no default one",
     "work: channel 3 runs on another workspace's bot",
@@ -56,4 +57,53 @@ test("a problem keeps its key when an earlier channel goes: an edit that removes
   // Its words follow its place (channels[1] now), its key does not.
   expect(after.map(({ issue }) => issue.message)[1]).toBe("houses.work.channels[1].pets: 'ghost-bot' is not a bot of workspace work");
   expect(after.filter(({ key }) => !before.includes(key))).toEqual([]);
+});
+
+test("a channel of a kind this build does not know is weighed against nothing: no shared bot, chat, mode or bots of its own pause anything", () => {
+  const household = read(`houses:
+  home:
+    network: {allow: []}
+    pets:
+      cat:
+    channels:
+      - {kind: matrix-room, chat: a}
+      - {kind: telegram-private, token: "11:aa", chat: 5, pets: [cat]}
+  work:
+    network: {allow: []}
+    pets:
+      sibling:
+    channels:
+      - {kind: matrix-room, chat: b}
+      - {kind: other-room, token: "11:aa", chat: 5, pets: [ghost, sibling, sibling]}
+      - {kind: telegram-dm, token: "33:cc", chat: 5, pets: [sibling]}
+      - {kind: telegram-private, token: "33:cc", chat: "x", pets: [sibling]}
+`);
+  // The last one's fields are refused (its own problem); it shares no chat, mode or bot with anything either.
+  expect(workspaceProblems(household.houses).map(({ house, reason }) => `${house}: ${reason}`)).toEqual(["work: channel 4's settings: chat: must be a Telegram chat id (a private chat's: your user id, digits)"]);
+});
+
+test("what is wrong with a channel's settings is said field by field (no value), in the pause and on the channel; a scout's, capability's and volume's by place", () => {
+  const household = read(`houses:
+  work:
+    network: {allow: []}
+    features: {httpChannels: true}
+    pets:
+      sibling:
+    channels:
+      - {kind: http-endpoint, token: "a-token-of-twenty-chars", chat: hp, port: 99999, replyText: ok, pets: [sibling], secret-pasted-here: 1}
+    secrets:
+      token: {value: v, hosts: [a.example.com], env: TOKEN, onlyForCapabilities: [heroku]}
+    capabilities:
+      - {name: heroku, keys: [{secret: token, via: gateway}, {secret: nothing, via: gateway}]}
+    scouts:
+      - {name: s1, description: d, capabilities: [heroku, absent]}
+`);
+  expect(workspaceProblemReasons(household.houses, "work")).toEqual([
+    "channel 1's settings: port: a port is 1 to 65535",
+    "channel 1's settings: a field its kind doesn't have",
+    "capability 1's key 2 is no secret of this workspace",
+    "scout blueprint 1's capability 2 is none this workspace has",
+  ]);
+  expect(unavailableWords(household.houses[0]!.channels[0]!)).toBe("its settings are not ones its kind takes (port: a port is 1 to 65535; a field its kind doesn't have); its workspace is paused until they are fixed");
+  expect(workspaceProblemReasons(household.houses, "work").join(" ")).not.toContain("secret-pasted-here");
 });

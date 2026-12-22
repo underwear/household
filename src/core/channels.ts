@@ -240,8 +240,14 @@ export interface ChannelConfig {
   unavailable?: { cause: "kind" } | { cause: "fields"; issues: ConfigIssue[] };
 }
 
+/**
+ * A channel's kind as it may be shown (a warning, a log line, the admin): as the config writes it when that is a plain
+ * name; any other (one this build does not know may be anything) is said, not shown.
+ */
+export const shownKind = (kind: string) => (/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,63}$/.test(kind) ? kind : "(a kind that is not a plain name)");
+
 /** The channel's name: the config's, or its kind's label. Shown to pets in the header, and in the UI. */
-export const channelName = (kinds: ChannelKinds, channel: ChannelConfig) => channel.name ?? kinds.get(channel.kind)?.label ?? channel.kind;
+export const channelName = (kinds: ChannelKinds, channel: ChannelConfig) => channel.name ?? kinds.get(channel.kind)?.label ?? shownKind(channel.kind);
 
 /**
  * Names a channel inside Household, in its places' keys: from what it is (kind, chat), never from where it is in
@@ -318,19 +324,22 @@ export function parsePlaceKey(key: string | undefined): { channel: string; pet?:
 }
 
 /**
- * A bot serves one house: a token that channels of two houses give, one each (the second house's): what an owner is
- * told (`message`, with where) and what pauses that house (`reason`, by the channel's place, no value of the config).
+ * A bot serves one house: a token that channels of two houses give, one each (the second house's, with the `first`
+ * channel that gives it): what an owner is told (`message`, with where) and what pauses that house (`reason`, by the
+ * channel's place, no value of the config).
  * Two tokens of one bot are only told apart by its kind's adapter (the daemon then keeps the bot with the house it
  * serves, and a form refuses another house's bot).
  */
-export function botFindings(houses: House[]): { house: string; channel: number; message: string; reason: string }[] {
-  const owner = new Map<string, string>();
-  const found: { house: string; channel: number; message: string; reason: string }[] = [];
+export function botFindings(houses: House[]): { house: string; channel: number; message: string; reason: string; first: { house: string; channel: number } }[] {
+  const owner = new Map<string, { house: string; channel: number }>();
+  const found: { house: string; channel: number; message: string; reason: string; first: { house: string; channel: number } }[] = [];
   for (const house of houses) {
     for (const [index, channel] of house.channels.entries()) {
+      // A channel this build cannot read has no bot it knows of: its token is only what the file holds there.
+      if (channel.unavailable) continue;
       const first = owner.get(channel.token);
-      if (first !== undefined && first !== house.name) found.push({ house: house.name, channel: index, message: `houses.${house.name}.channels[${index}].token: the same bot as workspace ${first}'s, and a bot serves one workspace`, reason: `channel ${index + 1} runs on another workspace's bot` });
-      else owner.set(channel.token, house.name);
+      if (first !== undefined && first.house !== house.name) found.push({ house: house.name, channel: index, message: `houses.${house.name}.channels[${index}].token: the same bot as workspace ${first.house}'s, and a bot serves one workspace`, reason: `channel ${index + 1} runs on another workspace's bot`, first });
+      else if (first === undefined) owner.set(channel.token, { house: house.name, channel: index });
     }
   }
   return found;
@@ -354,14 +363,17 @@ export function channelFindings(house: House): { channel: number; message: strin
   const seen = new Set<string>();
   const telegramChats = new Map<string, string>();
   house.channels.forEach((channel, index) => {
+    // One of a kind this build does not know is only warned of: nothing of it is weighed against anything.
+    if (channel.unavailable?.cause === "kind") return;
     const at = `houses.${house.name}.channels[${index}]`;
     const which = `channel ${index + 1}`;
     const problem = (message: string, reason: string) => found.push({ channel: index, message, reason: `${which} ${reason}` });
+    // Its chat and bot as its kind read them: one whose fields its kind refused (its workspace paused for that) has none.
     const key = channelKey(channel);
-    if (seen.has(key)) problem(`${at}: the same chat as an earlier channel (${channel.kind}, chat ${channel.chat})`, "is the same chat as an earlier channel");
-    seen.add(key);
+    if (!channel.unavailable && seen.has(key)) problem(`${at}: the same chat as an earlier channel (${channel.kind}, chat ${channel.chat})`, "is the same chat as an earlier channel");
+    if (!channel.unavailable) seen.add(key);
     // One Telegram chat, one mode: a DM threaded or plain, a group with topics or without.
-    if (channel.kind.startsWith("telegram-")) {
+    if (!channel.unavailable && channel.kind.startsWith("telegram-")) {
       const address = `${channel.token.split(":")[0]}/${channel.chat}`;
       const previous = telegramChats.get(address);
       if (previous && previous !== channel.kind) problem(`${at}: this Telegram chat already uses ${previous}; choose one mode for it`, "is a chat an earlier channel already has in another mode");

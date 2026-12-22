@@ -40,7 +40,7 @@ export const MORE_USAGE = `  house workspace show <workspace>             a work
   house timezone [<zone>]        the Household timezone (IANA, e.g. Europe/Madrid): show it, or set it
   house key set <name> [--note <text>] [--value <value>]
                                  change a key's note or value (the value from stdin when neither is given)
-  house channel set <workspace> <chat> [--bots a,b] [--default a] [--name <name>] [--note <text>] [--token -] [--app-token -] [--forward-general on|off]
+  house channel set <workspace> <chat or id> [--bots a,b] [--default a] [--name <name>] [--note <text>] [--token -] [--app-token -] [--forward-general on|off]
                                  --token - (or --app-token -): a new token, pasted when asked (hidden) or piped in;
                                  never on the command line, where the shell's history and the process list keep it
   house channel chats <workspace> <chat> | <workspace> --kind telegram-group|telegram-plain-group
@@ -230,7 +230,8 @@ async function showHouse(paths: Paths, house: string): Promise<void> {
   for (const pet of view.pets) {
     console.log(`  bot ${pet.name}  "${pet.display}"  ${pet.enabled ? pet.state : "disabled"}  ${pet.agent} ${pet.model}  ${allocation(pet)}${pet.problem ? `  ! ${pet.problem}` : ""}`);
   }
-  for (const channel of view.channels) console.log(`  channel ${channel.name}  ${channel.kind}  chat ${channel.chat}  bots: ${channel.pets.join(", ") || "-"}${channel.problem ? `  ! ${channel.problem}` : ""}`);
+  // Its id names it to `house channel set`; one this Household cannot read shows no chat.
+  for (const channel of view.channels) console.log(`  channel ${channel.name}  ${channel.kind}  ${channel.unavailable ? "" : `chat ${channel.chat}  `}id ${channel.id}  bots: ${channel.pets.join(", ") || "-"}${channel.problem ? `  ! ${channel.problem}` : ""}`);
   for (const owner of view.owners) console.log(`  owner ${owner.platform} ${owner.id}${owner.note ? `  (${owner.note})` : ""}`);
   console.log(`  allow: ${view.allow.map((entry) => entry.host + (entry.byAgent ? " (harness)" : "")).join(", ") || "-"}`);
   for (const grant of view.temporary ?? []) console.log(`  temporary: ${JSON.stringify(grant)}`);

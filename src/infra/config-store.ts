@@ -699,23 +699,28 @@ export class ConfigStore {
     });
   }
 
-  /** Changes the house's channel of chat `chat` (not its chat), and those `also` names; the config's rules check the result. */
-  async updateChannel(house: string, chat: string, fields: ChannelFields, also: AlsoChannel[] = []): Promise<Household> {
+  /**
+   * Changes the house's channel `address` names (`channelIndex`: its id, or the chat of one this build reads), not its
+   * chat, and those `also` names (by chat); the config's rules check the result.
+   */
+  async updateChannel(house: string, address: string, fields: ChannelFields, also: AlsoChannel[] = []): Promise<Household> {
     return this.edit((doc, household) => {
-      for (const each of [{ chat, fields }, ...also]) setFields(doc, ["houses", house, "channels", channelIndex(household, house, each.chat)], each.fields);
+      for (const each of [{ chat: address, fields }, ...also]) setFields(doc, ["houses", house, "channels", channelIndex(household, house, each.chat)], each.fields);
     });
   }
 
-  /** Removes the house's channel of chat `chat`. Resolves to the household written and the channel removed. */
   /**
-   * Removes the house's channel of chat `chat`; `owner(removed)` names an owner that goes with it in the same edit (an
-   * HTTP endpoint's caller, whose trust was given with the endpoint). `ownerRemoved`: that owner was there and is gone.
+   * Removes the house's channel `address` names (`channelIndex`: its id, or the chat of one this build reads), resolved
+   * under the config's lock; `owner(removed)` names an owner that goes with it in the same edit (an HTTP endpoint's
+   * caller, whose trust was given with the endpoint). Resolves to the household written, the channel removed and where
+   * it was; `ownerRemoved`: that owner was there and is gone.
    */
-  async removeChannel(house: string, chat: string, owner?: (removed: ChannelConfig) => { platform: string; id: string } | undefined): Promise<{ household: Household; removed: ChannelConfig; ownerRemoved?: { platform: string; id: string } }> {
+  async removeChannel(house: string, address: string, owner?: (removed: ChannelConfig) => { platform: string; id: string } | undefined): Promise<{ household: Household; removed: ChannelConfig; index: number; ownerRemoved?: { platform: string; id: string } }> {
     let removed: ChannelConfig | undefined;
     let ownerRemoved: { platform: string; id: string } | undefined;
+    let at = -1;
     const household = await this.edit((doc, read) => {
-      const index = channelIndex(read, house, chat);
+      const index = (at = channelIndex(read, house, address));
       removed = knownHouse(read, house).channels[index];
       doc.deleteIn(["houses", house, "channels", index]);
       const named = removed && owner?.(removed);
@@ -727,7 +732,7 @@ export class ConfigStore {
       removeItems(doc, path, (item) => itemOwnerId(item) === gone.id);
       ownerRemoved = { platform: gone.platform, id: gone.id };
     });
-    return { household, removed: removed!, ...(ownerRemoved ? { ownerRemoved } : {}) };
+    return { household, removed: removed!, index: at, ...(ownerRemoved ? { ownerRemoved } : {}) };
   }
 
   /**
@@ -911,8 +916,8 @@ export class ConfigStore {
       if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
       const before = new Set(this.check(household));
       // What already keeps a workspace from applying (typed in by hand: the daemon pauses it) holds up no edit, and can be fixed here.
-      const problemsBefore = new Set(workspaceProblems(household.houses).map(({ key }) => key));
-      const unknownBefore = new Set(unknownKinds(household).map(({ key }) => key));
+      const problemsBefore = workspaceProblems(household.houses);
+      const unknownBefore = unknownKinds(household);
       // Most edits return nothing of the kind (a one-line arrow may return whatever its call does).
       const returned: unknown = change(doc, household), touched = Array.isArray(returned) ? returned as PropertyKey[][] : [];
       let written: Household;
@@ -922,12 +927,12 @@ export class ConfigStore {
         throw error;
       }
       // Nor one that writes a channel of a kind this build does not know, or adds what keeps a workspace from applying.
-      const unknown = unknownKinds(written).find(({ key }) => !unknownBefore.has(key));
+      const [unknown] = more(unknownBefore, unknownKinds(written));
       if (unknown) {
         const issue = unknownKindIssue(this.kinds, ["houses", unknown.house, "channels", unknown.index]);
         throw new ConfigInvalid(this.path, issuesText([issue]), [issue], "edit", touched);
       }
-      const problems = workspaceProblems(written.houses).filter(({ key }) => !problemsBefore.has(key));
+      const problems = more(problemsBefore, workspaceProblems(written.houses));
       if (problems.length > 0) throw problemsInvalid(this.path, problems, touched);
       if (configVersionOf(doc) < 4 && written.houses.some(house => house.secrets?.length)) throw new HouseholdError("Workspace secrets need config migration first: run house migrate apply, or start Household to migrate with a backup");
       const problem = this.overBudget(household, written);
@@ -945,6 +950,20 @@ export class ConfigStore {
       return written;
     });
   }
+}
+
+/**
+ * What `after` has more of than `before`, by key: one more of a problem there already (a third copy of a channel
+ * written twice) is more, though its key is not new.
+ */
+function more<T extends { key: string }>(before: readonly T[], after: readonly T[]): T[] {
+  const left = new Map<string, number>();
+  for (const { key } of before) left.set(key, (left.get(key) ?? 0) + 1);
+  return after.filter(({ key }) => {
+    const count = left.get(key) ?? 0;
+    left.set(key, count - 1);
+    return count <= 0;
+  });
 }
 
 /**
@@ -1083,12 +1102,39 @@ function knownPet(household: Household, house: string, pet: string): House {
   return found;
 }
 
-/** Where in the house's list its channel of chat `chat` is. */
-function channelIndex(household: Household, house: string, chat: string): number {
+/**
+ * A channel's id, as the admin and the CLI name it: its place in its house's list and a digest of its kind and chat,
+ * so it names one channel as it is now, never another (one moved, changed or removed meanwhile is not found), whatever
+ * its kind, with a chat or none. Holds nothing of what the channel's fields hold; no chat of a kind this build reads looks like one.
+ */
+export function channelRef(index: number, channel: Pick<ChannelConfig, "kind" | "chat">): string {
+  return `${index}.${createHash("sha256").update(`${channel.kind}\0${channel.chat}`).digest("hex").slice(0, 16)}`;
+}
+
+/**
+ * The house's channel `address` names, and where: by its id (`channelRef`), any one of them; by its chat (what forms
+ * and the CLI have always given), only one this build reads (never one of a kind it does not know, or whose fields it
+ * refused: its chat is only what the file holds there), and only when exactly one has that chat.
+ */
+export function findChannel(household: Household, house: string, address: string): { index: number; channel: ChannelConfig } {
   const { channels } = knownHouse(household, house);
-  const index = channels.findIndex((channel) => channel.chat === chat.trim());
-  if (index < 0) throw new NotFoundError(`workspace '${house}' has no channel of chat '${chat}' (its chats: ${channels.map((channel) => channel.chat).join(", ") || "none"})`);
-  return index;
+  const given = address.trim();
+  if (/^\d+\.[0-9a-f]{16}$/.test(given)) {
+    const index = Number(given.split(".")[0]);
+    const channel = channels[index];
+    if (channel && channelRef(index, channel) === given) return { index, channel };
+    throw new NotFoundError(`workspace '${house}' has no such channel now (it was changed or removed meanwhile): look again and retry`);
+  }
+  const readable = channels.flatMap((channel, index) => (channel.unavailable ? [] : [{ index, channel }]));
+  const found = readable.filter(({ channel }) => channel.chat === given);
+  if (found.length > 1) throw new HouseholdError(`workspace '${house}' has ${found.length} channels of chat '${given}': name the one you mean by its id`);
+  if (!found[0]) throw new NotFoundError(`workspace '${house}' has no channel of chat '${address}' (its chats: ${readable.map(({ channel }) => channel.chat).join(", ") || "none"})`);
+  return found[0];
+}
+
+/** Where in the house's list the channel `address` names is (`findChannel`). */
+function channelIndex(household: Household, house: string, address: string): number {
+  return findChannel(household, house, address).index;
 }
 
 /**

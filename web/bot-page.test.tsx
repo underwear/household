@@ -28,7 +28,7 @@ test("joining and leaving a channel: who stays the default", () => {
 
 const owl: BotView = { name: "owl", title: "Owl", ownTitle: "Owl", display: "🦉 Owl", emoji: "🦉", ownEmoji: "🦉", aliases: [], agent: "a", model: "m", settings: {}, mode: null, key: "k", problem: null, state: "running" };
 const cat: BotView = { ...owl, name: "cat", title: "Cat", ownTitle: null, display: "🐈 Cat", emoji: "🐈" };
-const channel = (chat: string, pets: string[], first: string | null) => ({ kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: chat, ownName: chat, note: null, fields: {}, secrets: {}, shown: {}, chat, pets, default: first, forwardGeneral: false, problem: null });
+const channel = (chat: string, pets: string[], first: string | null) => ({ id: `0.${chat}`, kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: chat, ownName: chat, note: null, fields: {}, secrets: {}, shown: {}, chat, pets, default: first, forwardGeneral: false, problem: null });
 const house: WorkspaceView = { name: "work", allow: [], owners: [], pets: [owl, cat], channels: [channel("home", ["owl", "cat"], "cat"), channel("lab", [], null)] };
 const capacity = { host: { cpus: 10, memoryMiB: 32768 }, houses: [house] };
 
@@ -232,7 +232,7 @@ test("confirming a removal that took a bot's files says its files go too", () =>
 });
 
 const homeBot: BotView = { ...owl, homePlace: { channel: "c1", name: "DM", default: true } };
-const channelView = (chat: string, kind: string, pets: string[], name = chat): ChannelView => ({ kind, platform: "telegram", label: "Telegram Bot DM (threaded)", name, ownName: name, note: null, fields: {}, secrets: {}, shown: {}, chat, pets, default: null, forwardGeneral: false, problem: null });
+const channelView = (chat: string, kind: string, pets: string[], name = chat): ChannelView => ({ id: `0.${kind}.${chat}`, kind, platform: "telegram", label: "Telegram Bot DM (threaded)", name, ownName: name, note: null, fields: {}, secrets: {}, shown: {}, chat, pets, default: null, forwardGeneral: false, problem: null });
 const homeHouse: WorkspaceView = { name: "work", allow: [], owners: [], pets: [homeBot], channels: [channelView("100", "telegram-private", ["owl"], "DM"), channelView("101", "telegram-private", ["owl"], "DM again"), channelView("8080", "http-endpoint", ["owl"], "Hook"), channelView("200", "telegram-private", [], "Other")] };
 const homeKinds: Pick<ChannelKindView, "kind" | "oneWay" | "builtin">[] = [{ kind: "telegram-private" }, { kind: "http-endpoint", oneWay: true }, { kind: "web", builtin: true }];
 

@@ -172,7 +172,7 @@ export function WorkspacesTable({ houses, platforms }: { houses: WorkspaceView[]
             ) : (
               <Cluster gap={2}>
                 {house.channels.map((channel) => (
-                  <Chip key={channel.chat} title={channelLabel(channel)} lead={<PlatformIcon platforms={platforms} platform={channel.platform} small />}>
+                  <Chip key={channel.id} title={channelLabel(channel)} lead={<PlatformIcon platforms={platforms} platform={channel.platform} small />}>
                     {channelLabel(channel)}
                   </Chip>
                 ))}

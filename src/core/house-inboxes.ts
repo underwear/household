@@ -176,16 +176,16 @@ export class InboxPollError extends Error {}
 
 /**
  * Bot API has one update queue per bot, including across houses and rotated tokens: an inbox on a bot a channel or an
- * earlier inbox reads, one each (the inbox's house): as the owner is told it (`message`) and as it pauses that house
- * (`reason`: by the inbox's place, no value of the config).
+ * earlier inbox reads, one each (the inbox's house, and the bot's id): as the owner is told it (`message`) and as it
+ * pauses that house (`reason`: by the inbox's place, no value of the config).
  */
-export function inboxBotFindings(houses: House[]): { house: string; message: string; reason: string }[] {
+export function inboxBotFindings(houses: House[]): { house: string; bot: string; message: string; reason: string }[] {
   const used = new Set(houses.flatMap(h => h.channels.filter(c => (c.kind === "telegram-private" || c.kind === "telegram-dm" || c.kind === "telegram-group" || c.kind === "telegram-plain-group")).map(c => c.token.split(":")[0])));
-  const found: { house: string; message: string; reason: string }[] = [];
+  const found: { house: string; bot: string; message: string; reason: string }[] = [];
   for (const house of houses) for (const [index, inbox] of (house.inboxes ?? []).entries()) {
     if (inbox.source.kind !== "telegram-bot") continue;
     const id = inbox.source.token.split(":")[0]!;
-    if (used.has(id)) found.push({ house: house.name, message: `Inbox '${house.name}/${inbox.name}': Telegram bot is already used by a channel or another inbox. Use a dedicated bot.`, reason: `inbox ${index + 1} reads a bot a channel or another inbox already reads` });
+    if (used.has(id)) found.push({ house: house.name, bot: id, message: `Inbox '${house.name}/${inbox.name}': Telegram bot is already used by a channel or another inbox. Use a dedicated bot.`, reason: `inbox ${index + 1} reads a bot a channel or another inbox already reads` });
     used.add(id);
   }
   return found;

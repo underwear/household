@@ -108,7 +108,7 @@ import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fie
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
-import { workspaceProblemReasons } from "../core/workspace-problems";
+import { workspaceProblems } from "../core/workspace-problems";
 import { channelBotKey, configCheck, householdConfig, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
@@ -413,9 +413,21 @@ export async function startDaemon(deps: DaemonDeps) {
    * workspace. Undefined when it can apply.
    */
   const workspaceVerdict = (house: House, household: Pick<Household, "houses">): string | undefined => {
-    const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house), ...workspaceProblemReasons(household.houses, house.name)];
+    const own = pausedBy(household).filter((problem) => problem.house === house.name).map(({ reason }) => reason);
+    const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house), ...new Set(own)];
     return problems.length ? problems.join("; ") : undefined;
   };
+  /**
+   * `workspaceProblems` of the config `household`, each the problem of the workspace it pauses: a bot two workspaces'
+   * channels give pauses the one that is not running it now (as last applied, not paused), the later one in the file
+   * when neither or both are, so a hand edit that gives a running bot to another workspace never stops it.
+   */
+  const pausedBy = (household: Pick<Household, "houses">) => workspaceProblems(household.houses).map((problem) => {
+    if (!problem.shared || problem.channel === undefined) return problem;
+    const token = household.houses.find(({ name }) => name === problem.house)?.channels[problem.channel]?.token;
+    const runs = (house: string) => !heldHouses.has(house) && !!appliedHousehold?.houses.find(({ name }) => name === house)?.channels.some((channel) => !channel.unavailable && channel.token === token);
+    return runs(problem.house) && !runs(problem.shared.house) ? { ...problem, house: problem.shared.house, reason: problem.shared.reason } : problem;
+  });
   /**
    * Why the workspace is paused, or would be by its config `house` as just read (in `household`); changes nothing
    * (what prunes asks it, a reload's own work included).

@@ -203,6 +203,11 @@ export interface ChannelView {
   platform: string;
   /** Its kind's label («Telegram Bot DM (threaded)»). */
   label: string;
+  /**
+   * What names it in the admin's and the CLI's edits (`channelRef`): its place and a digest of what it is, so an edit
+   * reaches this one channel as it is now, never another of the same chat. Opaque.
+   */
+  id: string;
   /** The config's name, or its kind's. */
   name: string;
   /** The config's name, if it sets one. */

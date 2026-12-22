@@ -74,9 +74,9 @@ A channel's settings belong to its messenger. When `household.yaml` lists a chan
 - **The channel is unavailable.** It stays in the file exactly as you wrote it, comments included, and Household opens nothing for it. The admin, `house status` and the reload's warnings say so, naming the channel and its kind.
 - **Its bots keep running.** They are only missing that channel; a bot that had no other one is still yours in the web chat.
 - **Nothing of it is lost.** Its conversations, history and the bots' last places in it are kept for when the messenger is back.
-- **It can be removed, not edited.** Household can't check settings it doesn't know, so it shows them as they are; edit the file to change them. Saving refuses a new channel of a kind it doesn't have.
+- **It can be removed, not edited.** Household can't check settings it doesn't know, so it shows only the channel's kind, name and bots, never its settings (its chat and token included); edit the file to change them. Saving refuses a new channel of a kind it doesn't have.
 
-A channel of a kind Household has, but with settings its messenger doesn't take (a typo made by hand), is a problem of its workspace: the workspace is paused until it is fixed, as below.
+A channel of a kind Household has, but with settings its messenger doesn't take (a typo made by hand), is a problem of its workspace: the workspace is paused until it is fixed, and the channel says which setting is wrong and why, without showing what you typed. A bare number too long for YAML to keep exactly (a chat id of 20 digits, say) is refused wherever it is in a channel: quote it.
 
 ### Owners and guests
 

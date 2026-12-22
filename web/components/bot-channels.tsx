@@ -30,7 +30,8 @@ export function placing(channel: Pick<ChannelView, "pets" | "default">, pet: str
  */
 export function homeChoices(house: Pick<WorkspaceView, "channels">, pet: Pick<BotView, "name" | "home" | "homePlace">, kinds: readonly Pick<ChannelKindView, "kind" | "oneWay" | "builtin">[]): { options: SelectOption[]; value: string; dangling?: string } {
   const byKind = new Map(kinds.map((kind) => [kind.kind as string, kind]));
-  const chats = house.channels.filter((channel) => canBeHome(byKind, channel, pet.name)).filter((channel, at, all) => all.findIndex((each) => each.chat === channel.chat) === at);
+  // One this Household cannot read shows no chat: never a home to pick.
+  const chats = house.channels.filter((channel) => !channel.unavailable && canBeHome(byKind, channel, pet.name)).filter((channel, at, all) => all.findIndex((each) => each.chat === channel.chat) === at);
   const resolved = pet.homePlace?.default ? pet.homePlace.name : undefined;
   const options: SelectOption[] = [
     { value: "", label: resolved ? `Default: ${resolved}` : "Default" },
@@ -87,10 +88,10 @@ export function BotChannels({ house, pet, platforms, kinds = [], refresh, notify
   const [busy, setBusy] = useState<string>();
   const titles = new Map(house.pets.map((each) => [each.name, each]));
   const place = async (channel: ChannelView, pets: string[], first: string | null, done: string) => {
-    setBusy(channel.chat);
+    setBusy(channel.id);
     try {
       const configured = pets.filter(name => !house.pets.find(pet => pet.name === name)?.sideworker);
-      const warning = await written(api.placeBots(house.name, channel.chat, configured, first));
+      const warning = await written(api.placeBots(house.name, channel.id, configured, first));
       notify(warning ?? done, warning !== undefined);
     } catch (e) {
       notify((e as Error).message, true);
@@ -122,7 +123,7 @@ export function BotChannels({ house, pet, platforms, kinds = [], refresh, notify
           const readOnly = channel.unavailable === "kind";
           return (
             <ListRow
-              key={channel.chat}
+              key={channel.id}
               actions={
                 <>
                   {inside && others.length > 0 &&

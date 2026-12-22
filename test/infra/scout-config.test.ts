@@ -24,7 +24,7 @@ test("scout and capability defaults and validation", () => {
   expect(() => parseHousehold(config([definition(), definition()]), "test", knownChannelKinds())).toThrow("unique");
   // What keeps a workspace from applying is its workspace's (paused, an edit refused), not the config's.
   const missing = parseHousehold(config([definition({ capabilities: ["missing"] })]), "test", knownChannelKinds());
-  expect(workspaceProblems(missing.houses).map(({ issue, reason }) => [issue.message, reason])).toEqual([["scout 'work/breaker': unknown capability 'missing'", "scout blueprint 1 uses a capability this workspace doesn't have, or puts one environment variable in its VM twice"]]);
+  expect(workspaceProblems(missing.houses).map(({ issue, reason }) => [issue.message, reason])).toEqual([["scout 'work/breaker': unknown capability 'missing'", "scout blueprint 1's capability 1 is none this workspace has"]]);
 });
 
 test("a scout's network: open unless a capability limits it, then only their hosts and the workspace's", () => {

@@ -39,7 +39,7 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
         : `${house.name} leaves this chat.`,
       confirmLabel: "Remove",
       danger: true,
-      onConfirm: () => save(api.removeChannel(house.name, channel.chat), `Channel ${channel.name} removed`),
+      onConfirm: () => save(api.removeChannel(house.name, channel.id), `Channel ${channel.name} removed`),
     });
   // Owners on the platforms some kind of channel offered is on, or some owner already is.
   const used = platforms.filter((platform) => offeredKinds(house, kinds).some((kind) => kind.platform === platform.platform) || house.owners.some((owner) => owner.platform === platform.platform));
@@ -70,7 +70,7 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
           ))}
           {house.channels.map((channel) => (
             // One of a kind this Household doesn't have is shown as the config has it: removed here, never edited.
-            <ListRow key={channel.chat} actions={<RowActions onEdit={channel.unavailable === "kind" ? undefined : () => setEditing(channel)} onRemove={() => remove(channel)} />}>
+            <ListRow key={channel.id} actions={<RowActions onEdit={channel.unavailable === "kind" ? undefined : () => setEditing(channel)} onRemove={() => remove(channel)} />}>
               <Cell>
                 <PlatformIcon platforms={platforms} platform={channel.platform} />
                 <span className="cell-lines">
@@ -127,7 +127,7 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
           channel={editing === "new" ? undefined : editing}
           onClose={() => setEditing(undefined)}
           save={(kind, fields) =>
-            editing === "new" ? save(api.addChannel(house.name, kind, fields), "Channel added") : save(api.updateChannel(house.name, editing.chat, fields), "Channel saved")
+            editing === "new" ? save(api.addChannel(house.name, kind, fields), "Channel added") : save(api.updateChannel(house.name, editing.id, fields), "Channel saved")
           }
         />
       )}
