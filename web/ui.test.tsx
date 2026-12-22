@@ -35,8 +35,8 @@ const work: WorkspaceView = {
     { host: "api.anthropic.com", byAgent: true },
   ],
   owners: [
-    { platform: "telegram", id: "100200300", note: "Vera", problem: null },
-    { platform: "telegram", id: "@oleg", note: null, problem: "'@oleg' is not a Telegram user id" },
+    { platform: "telegram", id: "100200300", note: "Vera", problem: null, ref: "0.0000000000000000" },
+    { platform: "telegram", id: "@oleg", note: null, problem: "'@oleg' is not a Telegram user id", ref: "1.0000000000000000" },
   ],
   channels: [
     { id: "0.aaaaaaaaaaaaaaaa", kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: "test bot, delete later", fields: { token: "" }, secrets: { token: { last4: "wxyz", length: "32–63", fingerprint: "1a2b3c4d", createdAt: null, updatedAt: null } }, shown: { token: "@my_household_bot" }, chat: "100200300", pets: ["sibling", "chair"], default: "sibling", forwardGeneral: false, problem: null },
@@ -140,7 +140,7 @@ test("key screens render", () => {
   const adding = renderToStaticMarkup(<OwnerDialog platforms={platforms} noteMax={200} onClose={() => {}} save={async () => {}} />);
   expect(adding).toMatch(/<select[^>]*><option value="telegram" selected="">Telegram<\/option><\/select>/); // the platform, even with one
   expect(adding).toMatch(/maxLength="200"/);
-  const editing = renderToStaticMarkup(<OwnerDialog platforms={platforms} owner={{ platform: "telegram", id: "777", note: "Vera", problem: null }} onClose={() => {}} save={async () => {}} />);
+  const editing = renderToStaticMarkup(<OwnerDialog platforms={platforms} owner={{ platform: "telegram", id: "777", note: "Vera", problem: null, ref: "0.0000000000000000" }} onClose={() => {}} save={async () => {}} />);
   expect(editing).not.toContain("<select"); // only the note: another id is another owner
   expect(editing).toContain("Vera");
   expect(adding).toMatch(/<label[^>]*>Telegram user id<\/label><input[^>]*placeholder="100200300"/); // its id as the platform describes it
@@ -696,7 +696,7 @@ test("an HTTP endpoint (beta): offered only with its beta on; its form starts fr
   expect(fresh).toMatch(/>Wait for the bot, seconds<\/label><input[^>]*value="20"/);
   expect(fresh).toContain("Whoever holds the token speaks to the bot as you");
   const channel = { id: "0.cccccccccccccccc", kind: "http-endpoint", platform: "http", label: "HTTP endpoint", name: "HomePod", ownName: "HomePod", note: null, fields: { token: "", port: "8790", bindAddress: "192.168.1.20", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20" }, secrets: { token: { last4: "9f8e", length: "32–63", fingerprint: "0badf00d", createdAt: null, updatedAt: null } }, shown: { token: "token set" }, chat: "homepod", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null };
-  const page = renderToStaticMarkup(<ChannelsPage house={{ ...on, channels: [channel], owners: [{ platform: "http", id: "homepod", note: null, problem: null }] }} ask={() => {}} save={async () => {}} kinds={endpointKinds} platforms={withHttp} />);
+  const page = renderToStaticMarkup(<ChannelsPage house={{ ...on, channels: [channel], owners: [{ platform: "http", id: "homepod", note: null, problem: null, ref: "0.0000000000000000" }] }} ask={() => {}} save={async () => {}} kinds={endpointKinds} platforms={withHttp} />);
   expect(page).toContain("POST http://192.168.1.20:8790/homepod · Authorization · token set · waits 20 s");
   expect(page).not.toContain("chat homepod");
   expect(page).toContain('<span class="strong ellipsis">HTTP</span><span class="id ellipsis">homepod</span>'); // its caller, an owner
@@ -738,7 +738,7 @@ test("an edit refused as out of date (Household restarted, another edit first) i
 });
 
 test("an owner on a platform this Household doesn't have, and a key of a provider no harness takes: shown with why, never edited as such", () => {
-  const stranger = { platform: "whatsapp", id: "+34600000000", note: null, problem: "This Household doesn't have this platform", unknownPlatform: true as const };
+  const stranger = { platform: "whatsapp", id: "+34600000000", note: null, problem: "This Household doesn't have this platform", unknownPlatform: true as const, ref: "0.0000000000000000" };
   const owners = renderToStaticMarkup(<OwnersSection house={{ ...work, owners: [stranger] }} ask={() => {}} save={async () => {}} platforms={platforms} />);
   expect(owners).toContain("This Household doesn&#x27;t have this platform");
   expect(owners).not.toContain(">Edit<"); // removed, never edited

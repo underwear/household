@@ -25,7 +25,7 @@ import { workspaceProblems } from "../core/workspace-problems";
 import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, capabilityDefinitionSchema } from "./config-schema";
 import { withFileLock } from "./file-lock";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
-import { configVersionOf, setConfigVersion, setIn } from "./yaml-doc";
+import { configVersionOf, setConfigVersion, setIn, unshared } from "./yaml-doc";
 
 /** An edit named something the config does not have: a house, a pet, a channel. */
 export class NotFoundError extends HouseholdError {}
@@ -152,6 +152,8 @@ export class ConfigStore {
    */
   /** Its channels' ids, under a key of its own (`channelIds`). */
   private readonly ids = channelIds(randomBytes(32));
+  /** Its owners' ids, under a key of their own (`ownerRef`). */
+  private readonly ownerIds = channelIds(randomBytes(32));
   /** The revision of each household this store read or wrote (`revisionOf`). */
   private readonly revisions = new WeakMap<Household, string>();
 
@@ -220,6 +222,35 @@ export class ConfigStore {
    */
   channelRef(household: Household, house: string, index: number): string {
     return this.ids.ref(this.revisionOf(household), house, index);
+  }
+
+  /**
+   * The id of the owner at `index` of house `house`'s owners in `household` (one this store read or wrote), as a channel's
+   * (`channelRef`): good until the config is written again, and holding nothing of the owner. What the admin removes an
+   * owner by, whatever its platform's name is (one this build does not have may be anything).
+   */
+  ownerRef(household: Household, house: string, index: number): string {
+    return this.ownerIds.ref(this.revisionOf(household), house, index);
+  }
+
+  /**
+   * Removes the owner of the house its id names (`ownerRef`), resolved under the config's lock: one of a config written
+   * since is refused, never another owner taken for it. Resolves to the household written and the owner removed.
+   */
+  async removeOwnerByRef(house: string, ref: string): Promise<{ household: Household; removed: Owner; index: number }> {
+    let removed: Owner | undefined;
+    let at = -1;
+    const household = await this.edit((doc, read) => {
+      const owners = knownHouse(read, house).people.owners;
+      const given = ref.trim(), index = Number(given.split(".")[0]);
+      const owner = /^\d+\.[0-9a-f]{16}$/.test(given) ? owners[index] : undefined;
+      if (!owner || this.ownerRef(read, house, index) !== given) throw new StaleChannel("the page is out of date (Household restarted, or its config changed since): look again");
+      const path = ["houses", house, "people", "owners", owner.platform];
+      ownerList(doc, path);
+      removeItems(doc, path, (item) => itemOwnerId(item) === owner.id);
+      [removed, at] = [owner, index];
+    });
+    return { household, removed: removed!, index: at };
   }
 
   /**
@@ -355,13 +386,21 @@ export class ConfigStore {
   /**
    * Sets the features this build has (`HOUSE_FEATURES`; any other name is refused) and the preview settings. Each switch
    * given is set in place: the others, a feature this build does not have among them, stay as written, comments too.
+   * What another workspace shares by YAML alias is copied to it first (`unshared`): a save changes this workspace only.
    */
   async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures>; preview: PreviewSettings }): Promise<Household> {
     const value = houseFeatureSettingsSchema.parse(settings);
     return this.edit((doc, household) => {
       const house = knownHouse(household, name);
+      // Its own first: a switch or map shared by YAML alias with another workspace changes there not at all.
+      unshared(doc, ["houses", name, "features"]);
       if (!isMap(doc.getIn(["houses", name, "features"], true))) setIn(doc, ["houses", name, "features"], doc.createNode({}));
-      for (const [feature, on] of Object.entries(value.features)) if (on !== undefined) setIn(doc, ["houses", name, "features", feature], doc.createNode(on));
+      for (const [feature, on] of Object.entries(value.features)) {
+        if (on === undefined) continue;
+        unshared(doc, ["houses", name, "features", feature]);
+        setIn(doc, ["houses", name, "features", feature], doc.createNode(on));
+      }
+      unshared(doc, ["houses", name, "preview"]);
       setIn(doc, ["houses", name, "preview"], doc.createNode(value.preview));
       // Scouts turned on for the first time: the open tools and the General scout made of them, on a pet's agent.
       if (value.features.scouts && !house.capabilities?.length && !house.scouts?.length) {

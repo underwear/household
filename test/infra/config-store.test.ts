@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { configDigest, ConfigStore, NotFoundError } from "../../src/infra/config-store";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ENVIRONMENT_SETUP_MAX_BYTES } from "../../src/core/environment";
-import { knownChannelKinds } from "../../src/app/kinds";
+import { configCheck, knownChannelKinds } from "../../src/app/kinds";
+import { knownAgents } from "../../src/app/agents";
 import { workspaceProblems } from "../../src/core/workspace-problems";
 import { HouseholdError } from "../../src/core/errors";
 import { houseFeatures, unknownFeatures } from "../../src/core/house-features";
@@ -1271,4 +1272,52 @@ test("plugins' sections: maps core reads nothing in; a number YAML has rounded i
   await expect(store(yaml("", "    plugins:\n      weather: [12345678901234567890]\n")).config.load()).rejects.toThrow("✖ too large for a YAML number: quote it\n  → at houses.work.plugins.weather[0]");
   // A feature is a switch, whatever its name.
   await expect(store(yaml("", "    features: { teleport: yes }\n")).config.load()).rejects.toThrow("→ at houses.work.features.teleport");
+});
+
+test("a bot on a key of a provider no harness takes holds up no other key's save; that key goes once no bot names it", async () => {
+  const path = join(tempDir(), "household.yaml");
+  writeFileSync(path, "keys:\n  gem:\n    provider: gemini\n    value: g-not-a-real-key\n  claude:\n    provider: anthropic\n    value: sk-ant-api03-not-a-real-key\nhouses:\n  work:\n    network: { allow: [] }\n    pets:\n      chair:\n        key: gem\n");
+  const config = new ConfigStore(path, knownChannelKinds(), configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }));
+  // Its problem says the same whatever other keys there are: adding, changing and removing them goes through.
+  await config.addKey("api", { provider: "anthropic", value: "sk-ant-api03-another" });
+  await config.updateKey("api", { note: "spare" });
+  await config.removeKey("api");
+  await expect(config.removeKey("gem")).rejects.toThrow("key 'gem' is in use by work/chair: give it another key first");
+  await config.updatePet("work", "chair", { key: "claude" });
+  await config.removeKey("gem");
+  expect((await config.load()).keys.map(({ name }) => name)).toEqual(["claude"]);
+});
+
+test("saving a workspace's features changes no other that shares them by YAML alias; an aliased one gets its own copy, unknown switches kept", async () => {
+  const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
+  const yaml = `houses:\n  a:\n    network: { allow: [] }\n    features: &f\n      scouts: true\n      teleport: true # newer\n  b:\n    network: { allow: [] }\n    features: *f\n  c:\n    network: { allow: [] }\n    features: { inboxes: &on true }\n  d:\n    network: { allow: [] }\n    features: { preview: *on }\n`;
+  const featuresOf = async (config: ConfigStore) => Object.fromEntries((await config.load()).houses.map((house) => [house.name, house.features]));
+  // The anchored one: the workspaces that alias it keep what they had.
+  const first = store(yaml);
+  await first.config.setHouseFeatures("a", { features: { scouts: false }, preview });
+  expect(await featuresOf(first.config)).toMatchObject({ a: { scouts: false, teleport: true }, b: { scouts: true, teleport: true } });
+  // The aliasing one: its own copy, a feature this build lacks kept in it; the anchored one unchanged.
+  const second = store(yaml);
+  await second.config.setHouseFeatures("b", { features: { scouts: false }, preview });
+  expect(await featuresOf(second.config)).toMatchObject({ a: { scouts: true, teleport: true }, b: { scouts: false, teleport: true } });
+  expect(await second.text()).toContain("    features: &f\n      scouts: true\n      teleport: true # newer\n");
+  // One switch anchored and aliased by another workspace's.
+  const third = store(yaml);
+  await third.config.setHouseFeatures("c", { features: { inboxes: false }, preview });
+  expect(await featuresOf(third.config)).toMatchObject({ c: { inboxes: false }, d: { preview: true } });
+});
+
+test("an owner is removed by its id, whatever its platform's name: one of a config written since is refused", async () => {
+  const { config, text } = store(`houses:\n  work:\n    network: { allow: [] }\n    people:\n      owners:\n        telegram: [1]\n        "what's app": [2] # a newer Household's\n`);
+  const read = await config.load();
+  const ref = config.ownerRef(read, "work", 1);
+  expect(ref).toMatch(/^1\.[0-9a-f]{16}$/);
+  expect(ref).not.toContain("app");
+  const stale = config.ownerRef(read, "work", 0);
+  expect((await config.removeOwnerByRef("work", ref)).removed).toEqual({ platform: "what's app", id: "2" });
+  expect((await config.load()).houses[0]!.people.owners).toEqual([{ platform: "telegram", id: "1" }]);
+  const before = await text();
+  await expect(config.removeOwnerByRef("work", stale)).rejects.toThrow("the page is out of date");
+  await expect(config.removeOwnerByRef("work", "0.zz")).rejects.toThrow("the page is out of date");
+  expect(await text()).toBe(before);
 });

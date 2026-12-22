@@ -139,13 +139,13 @@ Household refuses some settings when you save in the admin or the CLI: an owner 
 
 ### Settings this Household doesn't have
 
-A `household.yaml` from a newer Household, or one whose harness, messenger or feature was removed, may hold what this one can't use. It starts all the same and keeps each such part as you wrote it, comments included, whatever you save elsewhere:
+A `household.yaml` from a newer Household, or one whose harness, messenger or feature was removed, may hold what this one can't use. It starts all the same and keeps each such part's values and comments, whatever you save elsewhere:
 
 - **A key of a provider no harness takes:** kept, and its value goes nowhere; its bots are unavailable until they get a key that works. See [Provider keys](../keys/#a-key-household-can-t-use).
 - **An owner on a messenger Household doesn't have:** kept, and makes nobody an owner. It doesn't pause the workspace: its other owners and the web chat's stay. See [Channels](../channels/#owners-and-guests).
 - **A channel of a kind Household doesn't have:** unavailable, its bots running in their other places. See [Channels](../channels/#a-channel-household-can-t-use).
 - **A feature Household doesn't have** under a workspace's `features`: kept and ignored. The features it has keep their switches and defaults.
-- **A `plugins` section,** for the whole Household or under a workspace: reserved for plugins. Household reads nothing in it and keeps it as written.
+- **A `plugins` section,** for the whole Household or under a workspace: reserved for plugins. Household reads nothing in it and keeps its values and comments. It must be a map, and a whole number in it past 9007199254740991 (2^53 − 1) must be quoted: YAML would round it, so Household refuses the file until it is.
 
 `house doctor` and each reload's warnings list them; none of them pauses anything. Saving through the admin or the CLI still refuses a provider, messenger or feature Household doesn't have.
 

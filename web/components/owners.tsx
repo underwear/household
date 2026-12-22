@@ -45,7 +45,8 @@ export function OwnersSection({ house, ask, save, platforms, noteMax }: SectionP
             body: "They become a guest.",
             confirmLabel: "Remove",
             danger: true,
-            onConfirm: () => save(api.removeOwner(house.name, owner.platform, owner.id), `${shown(owner)} removed`),
+            // By its id: one on a platform this Household doesn't have is shown by no name it could be found by.
+            onConfirm: () => save(api.removeOwnerByRef(house.name, owner.ref), `${shown(owner)} removed`),
           });
         }}
       />

@@ -314,6 +314,8 @@ export const api = {
   stopChatWatch: (house: string, id: string) => call<void>("DELETE", under(house, "chat-watches", id)),
   addOwner: (house: string, platform: string, id: string, note?: string | null) => call<WriteView>("POST", `${housePath(house)}/owners`, { platform, id, note }),
   updateOwner: (house: string, platform: string, id: string, note: string | null) => call<WriteView>("PATCH", `${under(house, "owners", platform)}/${encodeURIComponent(id)}`, { note }),
+  /** By its id in the view (`OwnerView.ref`): whatever its platform's name is. */
+  removeOwnerByRef: (house: string, ref: string) => call<WriteView>("DELETE", `${under(house, "owners", ref)}`),
   removeOwner: (house: string, platform: string, id: string) => call<WriteView>("DELETE", `${under(house, "owners", platform)}/${encodeURIComponent(id)}`),
   /** A new pet, in the house's channels of `channels` (their chats) from the start. */
   /** `channels`: the ids of the channels it joins (`ChannelView.id`). */

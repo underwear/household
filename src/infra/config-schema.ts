@@ -197,8 +197,9 @@ function refuseRounded(value: unknown, path: PropertyKey[], ctx: z.RefinementCtx
 }
 
 /**
- * Sections reserved for plugins (`plugins.<id>`: Household-wide, and a workspace's own): core reads nothing in them and
- * checks only that each is a map; an edit anywhere keeps them as written, comments and all.
+ * Sections reserved for plugins (`plugins.<id>`: Household-wide, and a workspace's own): core reads nothing in them. It
+ * checks only that `plugins` itself is a map (a plugin's own entry may be anything) and that no whole number in it is
+ * one YAML has rounded; an edit anywhere keeps its values and comments.
  */
 const plugins = z.record(z.string(), z.unknown()).nullish().superRefine((value, ctx) => refuseRounded(value, [], ctx));
 

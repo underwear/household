@@ -295,7 +295,7 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
       { host: "github.com", byAgent: false },
       { host: "api.anthropic.com", byAgent: true },
     ],
-    owners: [{ platform: "telegram", id: "100200300", note: null, problem: null }],
+    owners: [{ platform: "telegram", id: "100200300", note: null, problem: null, ref: expect.stringMatching(/^\d+\.[0-9a-f]{16}$/) }],
     channels: [
       // Never its token (write-only): what it is, its bot (its id until Telegram has said its @username), and what tells it apart.
       { id: expect.stringMatching(/^0\.[0-9a-f]{16}$/) as never, kind: "telegram-private", platform: "telegram", label: "Telegram Bot DM (threaded)", name: "DM", ownName: "DM", note: null, fields: { token: "" }, secrets: { token: { ...describeCredential(BOT, "token"), createdAt: null, updatedAt: null } }, shown: { token: expect.stringMatching(/^(bot 4242|@fake_bot)$/) as never }, chat: "100200300", pets: ["sibling"], default: "sibling", forwardGeneral: false, problem: null },
@@ -476,11 +476,11 @@ test("channels, owners and pets: added, changed and removed in household.yaml (c
   const house = async (response: Response) => ((await response.json()) as WriteView).house!;
 
   // Owners: one more, then it goes again.
-  const oleg = { platform: "telegram" as const, id: "100200300", note: null, problem: null };
-  expect((await house(await call("POST", "/api/houses/work/owners", { platform: "telegram", id: "777" }))).owners).toEqual([oleg, { platform: "telegram" as const, id: "777", note: null, problem: null }]);
+  const oleg = { platform: "telegram" as const, id: "100200300", note: null, problem: null, ref: expect.stringMatching(/^\d+\.[0-9a-f]{16}$/) };
+  expect((await house(await call("POST", "/api/houses/work/owners", { platform: "telegram", id: "777" }))).owners).toEqual([oleg, { platform: "telegram" as const, id: "777", note: null, problem: null, ref: expect.stringMatching(/^\d+\.[0-9a-f]{16}$/) }]);
   expect(await text()).toContain("{ owners: { telegram: [ 100200300, 777 ] } }"); // the flow style the file had
   const noted = await house(await call("PATCH", "/api/houses/work/owners/telegram/777", { note: " Vera " }));
-  expect(noted.owners[1]).toEqual({ platform: "telegram", id: "777", note: "Vera", problem: null });
+  expect(noted.owners[1]).toEqual({ platform: "telegram", id: "777", note: "Vera", problem: null, ref: expect.stringMatching(/^\d+\.[0-9a-f]{16}$/) });
   expect((await call("PATCH", "/api/houses/work/owners/telegram/1", { note: "x" })).status).toBe(404);
   expect((await house(await call("POST", "/api/houses/work/owners", { platform: "telegram", id: "778", note: "test" }))).owners[2]).toMatchObject({ id: "778", note: "test" });
   await call("DELETE", "/api/houses/work/owners/telegram/778");
