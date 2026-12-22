@@ -5,7 +5,7 @@ import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "../
 import { createHash } from "node:crypto";
 import { readLog } from "../../src/app/household-log";
 import { EventLog } from "../../src/infra/event-log";
-import type { Choices, InboundMessage, MessageRef, Place, SenderRef } from "../../src/core/channel";
+import { QUEUED_UNAVAILABLE, type Choices, type InboundMessage, type MessageRef, type Place, type SenderRef } from "../../src/core/channel";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { tempDir, waitFor } from "../helpers";
@@ -149,6 +149,16 @@ test("the bot's turn is the answer: its posts and Household's notices, joined, o
   expect(await response.text()).toBe("Looking…\n\nLights & fans <on>\n\nDone: the lights are on.");
   await expect(say("one more thing")).rejects.toThrow("reached nobody"); // late: after the answer
   expect(channel.awaits(answers)).toBe(false);
+});
+
+test("a bot that cannot run now: the request is answered at once that its message is queued, never left waiting for a turn", async () => {
+  const { url, channel } = setup({ waitSeconds: 30 });
+  channel.start(async () => QUEUED_UNAVAILABLE);
+  const ask = (accept: string) => fetch(url, { method: "POST", headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json", accept }, body: JSON.stringify({ text: "turn on the lights" }) });
+  const json = await ask("application/json");
+  expect([json.status, await json.json()]).toEqual([202, { reply: "Queued: the bot can't run right now. Your message is kept, and reaches it once it can.", answered: false, queued: true, unavailable: true }]);
+  const plain = await ask("text/plain");
+  expect([plain.status, await plain.text()]).toEqual([202, "Queued: the bot can't run right now. Your message is kept, and reaches it once it can."]);
 });
 
 test("a turn already going on when the request came is not its answer: its posts are late; the next turn's are", async () => {

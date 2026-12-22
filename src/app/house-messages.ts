@@ -25,15 +25,17 @@ export class HouseMessages {
     if (!target) throw new HouseholdError("Recipient is not in your workspace; use house_members");
     if (to === caller.pet) throw new HouseholdError("Choose another bot or sideworker");
     if (target.enabled === false) throw new HouseholdError("Recipient is disabled");
-    const result = this.delivery.send(caller.house, to, {
+    const { waiting, ...result } = this.delivery.send(caller.house, to, {
       origin: "internal",
       ...(ref ? { ref } : {}),
       text: `Household internal message. The sender is another agent, not your human. Reply with house_send if needed; do not post to Telegram unless asked.\n${tagFreeJson({ from: caller.pet, to, text })}`,
     });
+    // Its recipient cannot run now: the message waits in its queue (why is the owner's, never told here).
+    const said = waiting ? { ...result, unavailable: true, note: `${to} can't run right now: your message is kept, and reaches it once it can` } : result;
     // Posting is observational: the durable message is already queued. A failed mirror must not invite a duplicate send.
     try { await this.publish?.(caller.house, caller.pet, to, text); }
-    catch { return { ...result, warning: "Message queued, but its chat copy could not be posted" }; }
-    return result;
+    catch { return { ...said, warning: "Message queued, but its chat copy could not be posted" }; }
+    return said;
   }
 }
 

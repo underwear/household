@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import { HouseMessages, houseMessageTools } from "../../src/app/house-messages";
 import type { MessageDraft } from "../../src/core/message";
 
-function setup(failPost = false) {
+function setup(failPost = false, waiting = false) {
   const queued: { house: string; pet: string; draft: MessageDraft }[] = [];
   const posted: string[][] = [];
   const messages = new HouseMessages(house => house === "work" ? [
     { name: "sibling", title: "Sibling" }, { name: "worker-1", parent: "sibling" }, { name: "paused", enabled: false },
   ] : [{ name: "foreign" }], {
-    send(house, pet, draft) { queued.push({ house, pet, draft }); return { activity: "idle", queued: 1 }; },
+    send(house, pet, draft) { queued.push({ house, pet, draft }); return { activity: "idle", queued: 1, ...(waiting ? { waiting: true as const } : {}) }; },
   }, async (...args) => { posted.push(args); if (failPost) throw new Error("offline"); });
   return { messages, queued, posted };
 }
@@ -45,4 +45,10 @@ test("MCP send awaits delivery and exposes no sender or house override", async (
   const tool = houseMessageTools(messages).find(tool => tool.name === "house_send")!;
   expect(Object.keys(tool.inputSchema.properties!)).toEqual(["to", "text"]);
   expect(JSON.parse(await tool.call({ house: "work", pet: "worker-1" }, { to: "sibling", text: "Done" }))).toMatchObject({ queued: 1 });
+});
+
+test("a recipient that cannot run now: the message is queued, and the sender told it waits, never why", async () => {
+  const { messages, queued } = setup(false, true);
+  expect(await messages.send({ house: "work", pet: "sibling" }, "worker-1", "Hi")).toEqual({ activity: "idle", queued: 1, unavailable: true, note: "worker-1 can't run right now: your message is kept, and reaches it once it can" });
+  expect(queued).toHaveLength(1);
 });

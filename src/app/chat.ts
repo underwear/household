@@ -4,7 +4,7 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
+import { DownloadRefused, QUEUED_UNAVAILABLE, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -284,6 +284,8 @@ export class Chat {
   private readonly noted = new Set<string>();
   /** Places of pets gone from their channel that were told so this run, by `house/id`. */
   private readonly told = new Set<string>();
+  /** Places told this run that their bot cannot run now (its messages wait), by `house/pet/place`: once until it takes one again. */
+  private readonly toldWaiting = new Set<string>();
   /** When a person was last told that their message where no bot reads goes to nobody, by `house/channel/sender`. */
   private readonly misdirectedAt = new Map<string, number>();
   /** When General was last told where a person's forwarded messages went, by `house/place/sender`. */
@@ -1615,7 +1617,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       // Replaced while the copy was made: the bot now under the name never wrote to that person.
       if (this.bind(house, pet.name).life !== secretFor.life) return this.events.info(`workspace ${house}: a message for ${pet.name}, which was replaced meanwhile, was dropped`);
     }
-    this.delivery.send(house, pet.name, { text, origin: "chat", ref, ...(edits === undefined ? {} : { edits }), header: { event, ...envelope }, ...where, ...files });
+    const sent = this.delivery.send(house, pet.name, { text, origin: "chat", ref, ...(edits === undefined ? {} : { edits }), header: { event, ...envelope }, ...where, ...files });
+    const told = `${house}/${pet.name}/${place.id}`;
+    if (!sent.waiting) { this.toldWaiting.delete(told); return; }
+    // Its bot cannot run now: the message is kept and queued. Its sender is told so once (never why: that is the
+    // owner's, in status), not for a group's line nobody addressed to it; a channel that answers itself says it there.
+    if (!channel.oneWay && !replay && !(group && !group.addressed) && !this.toldWaiting.has(told)) {
+      this.toldWaiting.add(told);
+      await this.noticeIn(house, pet.name, { channel, place }, `${petTitle(pet)} can't run right now. Your messages are kept, and reach it once it can.`, [ref]);
+    }
+    return QUEUED_UNAVAILABLE;
   }
 
   /**
