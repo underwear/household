@@ -3,7 +3,7 @@ import { Fragment, useState } from "react";
 import { houseFeatures } from "../../src/core/house-features";
 import { credentialWords } from "../../src/core/credentials";
 import { api, type ChannelFields, type ChannelKindView, type ChannelView, type WorkspaceView, type PlatformView } from "../api";
-import { ChatPicker } from "./chat-picker";
+import { ChatPicker, chatFieldAfter, type ChatField } from "./chat-picker";
 import { Dialog } from "./dialog";
 import { CheckList, ChoiceList, SelectField, Switch, TextField } from "./fields";
 import { channelLabel } from "./workspaces";
@@ -220,7 +220,10 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
   const [own, setOwn] = useState<Record<string, string>>(channel?.fields ?? initialFields(kinds.find((each) => each.kind === chosenKind)));
   /** The endpoint token Generate made here: shown as typed so it can be copied now, the one time it is seen. */
   const [generated, setGenerated] = useState<string>();
-  const [chat, setChat] = useState(channel?.chat ?? "");
+  // Whether the chat was picked from the bot's groups: a token changed takes a picked one away, never a typed one.
+  const [chatField, setChatField] = useState<ChatField>({ value: channel?.chat ?? "", picked: false });
+  const chat = chatField.value;
+  const setChat = (typed: string) => setChatField(chatFieldAfter(chatField, { typed }));
   /** The kind the fields were typed for: going back and on to the same kind keeps them. */
   const [typedFor, setTypedFor] = useState(channel?.kind ?? chosenKind);
   const [name, setName] = useState(channel?.ownName ?? "");
@@ -309,7 +312,10 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                     type={field.secret && !(generated && own[field.key] === generated) ? "password" : undefined}
                     placeholder={channel && field.secret ? channel.shown[field.key] ?? field.placeholder : field.placeholder}
                     value={own[field.key] ?? ""}
-                    onChange={(value) => setOwn({ ...own, [field.key]: value })}
+                    onChange={(value) => {
+                      if (field.key === "token" && value.trim() !== (own.token ?? "").trim()) setChatField(chatFieldAfter(chatField, { token: true }));
+                      setOwn({ ...own, [field.key]: value });
+                    }}
                   />
                   {spec.kind === "http-endpoint" && field.key === "token" && (
                     <EndpointTokenActions token={own[field.key] ?? ""} generate={() => void api.endpointToken().then(({ token }) => { setGenerated(token); setOwn({ ...own, token }); })} />
@@ -317,7 +323,7 @@ export function ChannelDialog({ house, kinds, platforms = [], noteMax, channel, 
                 </Fragment>
               ))}
             {/* A new group channel's chat: picked from the groups its bot sees, once its token is in (or typed below). */}
-            {!channel && spec.pickChat && <ChatPicker house={house.name} kind={spec.kind} token={own.token ?? ""} chat={chat} onPick={setChat} />}
+            {!channel && spec.pickChat && <ChatPicker house={house.name} kind={spec.kind} token={own.token ?? ""} chat={chat} onPick={(picked) => setChatField(chatFieldAfter(chatField, { picked }))} />}
             {(() => {
               const chatField = <TextField label={spec.chat.label} hint={spec.chat.hint} help={spec.chat.help} mono={spec.chat.mono} placeholder={spec.chat.placeholder} readOnly={channel !== undefined} value={chat} onChange={setChat} />;
               const narrow = spec.fields.filter((field) => !field.wide);

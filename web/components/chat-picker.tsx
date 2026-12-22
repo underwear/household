@@ -109,6 +109,23 @@ export class ChatPickSession {
   }
 }
 
+/** A new channel's chat field: its value, and whether it was picked from a bot's list of groups (not typed). */
+export interface ChatField {
+  value: string;
+  picked: boolean;
+}
+
+/**
+ * The chat field after what the owner did: picked a group from the list, typed an id, or changed the bot's token. A
+ * group picked from the last token's list goes with that token (it may be no group of the new bot's, and the channel
+ * would be saved for it unseen); an id typed by hand stays.
+ */
+export function chatFieldAfter(field: ChatField, event: { picked: string } | { typed: string } | { token: true }): ChatField {
+  if ("picked" in event) return { value: event.picked, picked: true };
+  if ("typed" in event) return { value: event.typed, picked: false };
+  return field.picked ? { value: "", picked: false } : field;
+}
+
 const pageClock: PickClock = { setTimeout: (run, ms) => setTimeout(run, ms), clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>) };
 
 /**
