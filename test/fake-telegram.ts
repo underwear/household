@@ -9,7 +9,8 @@ export interface BotCall {
 
 /**
  * A fake Bot API on 127.0.0.1: records every call, serves queued updates to getUpdates (honouring the offset,
- * which confirms and drops what came before it, and the limit, like Telegram), answers createForumTopic with fresh thread ids (editForumTopic renames them, as Telegram does:
+ * which confirms and drops what came before it, and the limit, like Telegram; a second reader's poll cuts the one
+ * under way short with a 409, recorded in `conflicts`), answers createForumTopic with fresh thread ids (editForumTopic renames them, as Telegram does:
  * TOPIC_NOT_MODIFIED for the same name; deleteForumTopic deletes them) and sendMessage with fresh message ids (kept in `messages`). `fail` makes the next calls of a method fail.
  * Files added with `file` are given by getFile and downloaded from `/file/bot<token>/<path>` (method `file` for `fail`).
  */
@@ -23,6 +24,9 @@ export function fakeTelegram(token: string, ...others: string[]) {
   const botMember = { status: "administrator", can_manage_topics: true, can_delete_messages: true };
   const botInfo = { has_topics_enabled: true };
   let nextUpdate = 1;
+  /** Each bot's long poll under way, by `bot<token>`; the bots whose poll a second reader cut short (409), by id. */
+  const polling = new Map<string, { cut: boolean; gone: AbortSignal }>();
+  const conflicts: string[] = [];
   let nextThread = 100;
   /** Thread names, by chat and thread id (`chat/thread`). */
   const topics = new Map<string, string>();
@@ -55,12 +59,26 @@ export function fakeTelegram(token: string, ...others: string[]) {
         return Response.json({ ok: false, error_code: code, description, parameters: { retry_after } }, { status: code });
       }
       if (method === "getUpdates") {
-        // An offset confirms what came before it: Telegram forgets those updates.
-        if (params.offset > 0) updates.splice(0, updates.length, ...updates.filter((update) => update.update_id >= params.offset));
-        const pending = () => updates.filter((update) => update.update_id >= (params.offset ?? 0));
-        // A short long poll: answers as soon as there is something, or empty after a moment.
-        for (let i = 0; i < 10 && pending().length === 0; i++) await Bun.sleep(10);
-        return Response.json({ ok: true, result: pending().slice(0, params.limit ?? 100) });
+        // A second reader of the bot cuts the first one's long poll short with a 409, as Telegram does.
+        const before = polling.get(bot);
+        if (before) before.cut = true;
+        const mine = { cut: false, gone: request.signal };
+        polling.set(bot, mine);
+        try {
+          // An offset confirms what came before it: Telegram forgets those updates.
+          if (params.offset > 0) updates.splice(0, updates.length, ...updates.filter((update) => update.update_id >= params.offset));
+          const pending = () => updates.filter((update) => update.update_id >= (params.offset ?? 0));
+          // A short long poll: answers as soon as there is something, or empty after a moment.
+          for (let i = 0; i < 10 && pending().length === 0 && !mine.cut; i++) await Bun.sleep(10);
+          if (mine.cut) {
+            // Only a reader still waiting for its answer is cut short: one that hung up (cancelled) is no second reader.
+            if (!mine.gone.aborted) conflicts.push(bot.slice(3).split(":")[0]!);
+            return Response.json({ ok: false, error_code: 409, description: "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running" }, { status: 409 });
+          }
+          return Response.json({ ok: true, result: pending().slice(0, params.limit ?? 100) });
+        } finally {
+          if (polling.get(bot) === mine) polling.delete(bot);
+        }
       }
       if (method === "getFile") {
         const file = files.get(params.file_id);
@@ -97,6 +115,8 @@ export function fakeTelegram(token: string, ...others: string[]) {
   return {
     url: `http://127.0.0.1:${server.port}`,
     calls, chatInfo, botMember, botInfo,
+    /** The bots (by id) whose long poll another reader cut short with a 409: two readers at once. */
+    conflicts,
     /** Messages sent, with the ids they got. */
     messages,
     /** Thread names as Telegram has them, by `chat/thread`. */

@@ -129,13 +129,16 @@ export interface ChannelTool {
 /**
  * A chat a channel's bot is in or was written to in, as its messenger names it, for the owner to pick as a new
  * channel's chat: its id there (the config's `chat`), its title as its members wrote it (untrusted text: shown as
- * text only, `shownChatTitle`), its type in the messenger's words (a group, a forum), and when it was last seen.
+ * text only, `shownChatTitle`), its type in the messenger's words (a group, a forum), when it was last seen, and who
+ * brought the bot there (`by`: the person's id on the messenger, as an owner's is written), when the messenger said.
+ * Anyone may add a bot to a group of theirs: only `by` tells the owner's groups from a stranger's of the same name.
  */
 export interface SeenChat {
   id: string;
   title: string;
   type: string;
   at: number;
+  by?: string;
 }
 
 /**

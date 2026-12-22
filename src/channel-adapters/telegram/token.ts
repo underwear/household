@@ -52,11 +52,12 @@ const DESCRIBE_TIMEOUT_MS = 2_000;
  * for a while), never holding up a page.
  */
 export function telegramBotToken(apiBase?: string, now = () => Date.now(), requireTopics = true): FieldCheck {
+  // What is known of each bot, by its id: never by its token, which no memory here outlives the call it came with.
   const known = new Map<string, { shown: string | null; at: number; failures: number; asking?: boolean }>();
-  const ask = (value: string) => {
-    const entry = known.get(value) ?? { shown: null, at: 0, failures: 0 };
+  const ask = (value: string, id: string) => {
+    const entry = known.get(id) ?? { shown: null, at: 0, failures: 0 };
     entry.asking = true;
-    known.set(value, entry);
+    known.set(id, entry);
     getMe(value, apiBase, DESCRIBE_TIMEOUT_MS).then(
       (me) => Object.assign(entry, { shown: me.username ? `@${me.username}` : null, at: now(), failures: 0, asking: false }),
       () => Object.assign(entry, { at: now(), failures: entry.failures + 1, asking: false }),
@@ -75,7 +76,7 @@ export function telegramBotToken(apiBase?: string, now = () => Date.now(), requi
       }
       if (requireTopics && !me.has_topics_enabled) throw new HouseholdError(`@${me.username} has threads off: turn on Threaded Mode in @BotFather (Bot Settings → Threads Settings), then try again`);
       const shown = `@${me.username}`;
-      known.set(value, { shown, at: now(), failures: 0 });
+      known.set(shape[1]!, { shown, at: now(), failures: 0 });
       return { value, identity: shape[1]!, shown };
     },
     identityOf(value) {
@@ -84,9 +85,9 @@ export function telegramBotToken(apiBase?: string, now = () => Date.now(), requi
     describe(value) {
       const id = TOKEN.exec(value)?.[1];
       if (id === undefined) return null;
-      const entry = known.get(value);
+      const entry = known.get(id);
       const wait = entry && (entry.failures > 0 ? Math.min(FIRST_BACKOFF_MS * 2 ** (entry.failures - 1), MAX_BACKOFF_MS) : FRESH_MS);
-      if (!entry?.asking && (!entry || now() - entry.at >= wait!)) ask(value);
+      if (!entry?.asking && (!entry || now() - entry.at >= wait!)) ask(value, id);
       return entry?.shown ?? `bot ${id}`;
     },
   };

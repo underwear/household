@@ -1,9 +1,10 @@
 import type { SeenChat } from "../../core/channel";
 import type { WatchChats } from "../../core/channels";
 import { BotApi, TelegramError } from "./bot-api";
+import { pause } from "./pause";
 
-/** How many chats are kept (the newest), and how much of a title (it is cut again where it is shown). */
-const MAX_CHATS = 50;
+/** How many chats are kept, and how much of a title (it is cut again where it is shown). */
+const MAX_CHATS = 200;
 const MAX_TITLE = 256;
 /** How long one getUpdates of a watch waits for updates. */
 const POLL_SECONDS = 10;
@@ -16,6 +17,11 @@ type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields | undefined => (value && typeof value === "object" && !Array.isArray(value) ? value as Fields : undefined);
 /** A group's id: Telegram's are negative (a user's, positive, is no group). */
 const groupId = (value: unknown): number | undefined => (Number.isSafeInteger(value) && (value as number) < 0 ? value as number : undefined);
+/** Who did something in a chat (`from`): a user's id, as an owner's is written. */
+const senderOf = (value: unknown): string | undefined => {
+  const id = fields(value)?.id;
+  return Number.isSafeInteger(id) && (id as number) > 0 ? String(id) : undefined;
+};
 
 /** A chat as an update names it, when it is a group: its id, title and type, checked field by field (it came off the network). */
 function groupOf(chat: unknown): { id: number; title: string; type: string } | undefined {
@@ -27,9 +33,11 @@ function groupOf(chat: unknown): { id: number; title: string; type: string } | u
 }
 
 /**
- * The groups a bot has seen, from its updates: one it was added to or written in (newest first, the last
- * MAX_CHATS), one it left or was removed from no more, and a group that became a supergroup (turning on Topics does)
- * under its new id only. Whatever an update holds is checked before it counts; anything else is passed over.
+ * The groups a bot has seen, from its updates: one it was added to or written in (newest first), one it left or was
+ * removed from no more, and a group that became a supergroup (turning on Topics does) under its new id only. Each
+ * says who added the bot there (`by`: whoever last added or promoted it), else who first wrote there. Anyone may add a
+ * bot to a group, so past MAX_CHATS the oldest group of whoever brought the most goes first: a stranger's many groups
+ * never push out the few of the owner. Whatever an update holds is checked before it counts; anything else is passed over.
  */
 export class SeenChats {
   private readonly chats = new Map<string, SeenChat>();
@@ -45,20 +53,26 @@ export class SeenChats {
       if (!message) continue;
       const at = typeof message.date === "number" && Number.isFinite(message.date) ? message.date * 1000 : now;
       const group = groupOf(message.chat);
+      const by = senderOf(message.from);
       const from = groupId(message.migrate_from_chat_id);
       if (from !== undefined) this.gone(String(from), true);
       const to = groupId(message.migrate_to_chat_id);
       if (group && to !== undefined) {
         this.gone(String(group.id), true);
-        this.put({ id: String(to), title: group.title, type: "supergroup", at });
-      } else if (group) this.put({ ...group, id: String(group.id), at });
+        const was = this.chats.get(String(group.id))?.by;
+        this.gone(String(group.id), true);
+        this.put({ id: String(to), title: group.title, type: "supergroup", at, ...(was ?? by ? { by: was ?? by } : {}) }, false);
+      } else if (group) this.put({ ...group, id: String(group.id), at, ...(by ? { by } : {}) }, false);
     }
     const member = fields(read.my_chat_member);
     const group = groupOf(member?.chat);
     if (!member || !group) return;
     const status = fields(member.new_chat_member)?.status;
     if (status === "left" || status === "kicked") this.gone(String(group.id), false);
-    else this.put({ ...group, id: String(group.id), at: typeof member.date === "number" && Number.isFinite(member.date) ? member.date * 1000 : now });
+    else {
+      const by = senderOf(member.from);
+      this.put({ ...group, id: String(group.id), at: typeof member.date === "number" && Number.isFinite(member.date) ? member.date * 1000 : now, ...(by ? { by } : {}) }, true);
+    }
   }
 
   /** The groups seen, newest first. */
@@ -66,13 +80,25 @@ export class SeenChats {
     return [...this.chats.values()].sort((a, b) => b.at - a.at).map((chat) => ({ ...chat }));
   }
 
-  private put(chat: SeenChat): void {
+  /** `adds`: the bot was added or promoted there, by `chat.by`; a message's sender only counts where nobody is known yet. */
+  private put(chat: SeenChat, adds: boolean): void {
     if (this.moved.has(chat.id)) return;
+    const known = this.chats.get(chat.id);
     // A message without a title (an edit) keeps the one known.
-    const title = chat.title || this.chats.get(chat.id)?.title || "";
+    const title = chat.title || known?.title || "";
+    const by = adds ? chat.by ?? known?.by : known?.by ?? chat.by;
     this.chats.delete(chat.id);
-    this.chats.set(chat.id, { ...chat, title });
-    if (this.chats.size > MAX_CHATS) this.chats.delete(this.list().at(-1)!.id);
+    this.chats.set(chat.id, { id: chat.id, title, type: chat.type, at: chat.at, ...(by ? { by } : {}) });
+    if (this.chats.size > MAX_CHATS) this.evict();
+  }
+
+  /** The oldest group of whoever brought the most. */
+  private evict(): void {
+    const counts = new Map<string, number>();
+    for (const chat of this.chats.values()) counts.set(chat.by ?? "", (counts.get(chat.by ?? "") ?? 0) + 1);
+    const most = Math.max(...counts.values());
+    const oldest = [...this.chats.values()].filter((chat) => counts.get(chat.by ?? "") === most).sort((a, b) => a.at - b.at)[0]!;
+    this.chats.delete(oldest.id);
   }
 
   private gone(id: string, moved: boolean): void {
@@ -112,7 +138,7 @@ export function watchChats(apiBase?: string): WatchChats {
             if (error instanceof TelegramError && error.code === 409) offset = 0; // another client's: never cut its poll short
             throw error;
           }
-          await new Promise((resolve) => setTimeout(resolve, Math.min(wait, Math.max(0, deadline - Date.now()))));
+          await pause(Math.min(wait, Math.max(0, deadline - Date.now())), signal); // cancelling never waits it out
           wait = Math.min(wait * 2, 30_000);
           continue;
         }
