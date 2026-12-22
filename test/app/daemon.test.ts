@@ -17,6 +17,7 @@ import type { Opened } from "../../src/app/chat";
 import { WebChannel } from "../../src/channel-adapters/web";
 import { ConfigStore } from "../../src/infra/config-store";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
+import { capabilityDefinitionSchema } from "../../src/infra/config-schema";
 import { callControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
@@ -779,129 +780,191 @@ const access = (paths: ReturnType<typeof resolvePaths>, house: string, hosts: st
     keys: (policy.keys ?? []).filter((each) => each.house === house).map(({ pet }) => pet).sort(),
   };
 };
-const keptOf = async (paths: ReturnType<typeof resolvePaths>) => ((await status(paths.socket))!.workspacesKept ?? []).map(({ house, last }) => `${house}: ${last ? "last working" : "not started"}`);
+const pausedOf = async (paths: ReturnType<typeof resolvePaths>) => ((await status(paths.socket))!.workspacesHeld ?? []).map(({ house }) => house);
 const OLEG = "an owner on telegram: '@oleg' is not a Telegram user id (A number; @userinfobot tells yours.)";
+const PAUSED = (reason: string) => `workspace work is paused: ${reason}. Its bots wait; fix it and it starts.`;
 
-test("one workspace's wrong owner holds up no other: it stays at its last working config, what was removed from it goes, nothing added comes; once fixed it applies", async () => {
+test("one workspace's wrong owner holds up no other: it is paused, running or not before, its bots stopped and kept with no access; once fixed it applies", async () => {
   const { paths, runtime, deps } = setup();
   runtime.output = () => READY;
   await Bun.write(paths.configFile, houses(
-    workspace("work", { allow: ["a.example.com"], pets: ["sibling: {key: claude}", "chair: {key: claude}", "owl: {key: claude}"] }),
+    workspace("work", { allow: ["a.example.com"], pets: ["sibling: {key: claude}", "chair: {key: claude}"] }),
     workspace("home", { pets: ["cat: {key: claude}"] }),
   ));
   const daemon = await startDaemon(deps);
   const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
   try {
-    expect(access(paths, "work", ["a.example.com"])).toEqual({ hosts: ["a.example.com"], tokens: ["chair", "owl", "sibling"], keys: ["chair", "owl", "sibling"] });
-    // By hand: an owner id typed wrong, and in the same edit a host and a bot added, one host and one bot removed, one
-    // bot turned off. The other workspace gets a bot too.
+    expect(access(paths, "work", ["a.example.com"])).toEqual({ hosts: ["a.example.com"], tokens: ["chair", "sibling"], keys: ["chair", "sibling"] });
+    // By hand: an owner id typed wrong, and in the same edit a host and a bot added. The other workspace gets a bot too.
     runtime.calls = [];
     await Bun.write(paths.configFile, houses(
-      workspace("work", { allow: ["b.example.com"], owners: ["@oleg"], pets: ["sibling: {key: claude}", "owl: {key: claude, enabled: false}", "newbie: {key: claude}"] }),
+      workspace("work", { allow: ["a.example.com", "b.example.com"], owners: ["@oleg"], pets: ["sibling: {key: claude}", "chair: {key: claude}", "newbie: {key: claude}"] }),
       workspace("home", { pets: ["cat: {key: claude}", "dog: {key: claude}"] }),
     ));
     const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
-    expect(warnings).toContain(`workspace work: kept at its last working config: ${OLEG} (what you add or change waits until this is fixed; what you remove goes at once)`);
-    // The other workspace applies; the kept one's running bot goes on untouched, the bot taken out and the one turned
-    // off stop (their VMs kept), and the bot added does not start.
+    expect(warnings).toContain(PAUSED(OLEG));
+    // Its bots, though they ran, are stopped and kept (never removed), and lose their access at once; the other applies.
     expect(runtime.calls).toContain("run household.home.dog");
-    expect(runtime.calls.filter((call) => call.includes("household.work."))).toEqual(expect.arrayContaining(["stop household.work.chair", "stop household.work.owl"]));
-    expect(runtime.calls.filter((call) => call.includes("household.work.sibling") || call.includes("household.work.newbie"))).toEqual([]);
-    expect(runtime.calls.filter((call) => call.startsWith("rm"))).toEqual([]);
-    expect(await keptOf(paths)).toEqual(["work: last working"]);
-    // The admin shows it on the workspace (its pages and its bots'); the other workspace applies, nothing shown.
-    expect(((await api("GET", "/api/houses/work"))!.body as HouseView).kept).toEqual({ reason: OLEG, last: true });
-    expect(((await api("GET", "/api/houses/home"))!.body as HouseView).kept).toBeUndefined();
-    // Its access: what it had, less what was removed; nothing added. (A bot turned off is placed, stopped, as anywhere.)
-    expect(access(paths, "work", ["a.example.com", "b.example.com"])).toEqual({ hosts: [], tokens: ["owl", "sibling"], keys: ["owl", "sibling"] });
+    expect(runtime.calls.filter((call) => call.includes("household.work."))).toEqual(["stop household.work.chair", "stop household.work.sibling"].sort((a, b) => runtime.calls.indexOf(a) - runtime.calls.indexOf(b)));
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    expect(await placement(paths)).toEqual({ unavailable: ["sibling: workspace", "chair: workspace", "newbie: workspace"], onLast: [], states: ["cat running", "dog running", "sibling unavailable", "chair unavailable", "newbie unavailable"] });
+    expect(access(paths, "work", ["a.example.com", "b.example.com"])).toEqual({ hosts: [], tokens: [], keys: [] });
     expect(access(paths, "home", [])).toMatchObject({ tokens: ["cat", "dog"] });
+    expect(deps.revocations.revoked({ house: "work", pet: "sibling" })).toBe(true);
+    // The admin shows it on the workspace (its pages and its bots'); the other workspace, nothing.
+    expect(((await api("GET", "/api/houses/work"))!.body as HouseView).paused).toBe(OLEG);
+    expect(((await api("GET", "/api/houses/home"))!.body as HouseView).paused).toBeUndefined();
 
-    // Put back by hand while it is kept: a bot removed meanwhile does not come back, nor a host.
+    // A secret saved through Household meanwhile reaches no VM of it; in the other workspace it applies at once.
+    expect((await api("POST", "/api/houses/work/secrets", { name: "qa", value: "qa-paused-one", hosts: ["s.example.com"], env: "SECRET_QA" }))!.status).toBe(201);
+    expect((await api("POST", "/api/houses/home/secrets", { name: "qa", value: "qa-home-one", hosts: ["h.example.com"], env: "SECRET_QA" }))!.status).toBe(201);
+    expect(access(paths, "work", ["s.example.com"])).toEqual({ hosts: [], tokens: [], keys: [] });
+    expect(access(paths, "home", ["h.example.com"]).hosts).toEqual(["h.example.com"]);
+    // Another reload, still wrong: still paused, its bots still revoked, nothing started.
     runtime.calls = [];
-    await Bun.write(paths.configFile, houses(
-      workspace("work", { allow: ["a.example.com", "b.example.com"], owners: ["@oleg"], pets: ["sibling: {key: claude}", "owl: {key: claude, enabled: false}", "newbie: {key: claude}", "chair: {key: claude}"] }),
-      workspace("home", { pets: ["cat: {key: claude}", "dog: {key: claude}"] }),
-    ));
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(runtime.calls.filter((call) => call.includes("household.work."))).toEqual([]);
-    expect(access(paths, "work", ["a.example.com", "b.example.com"])).toEqual({ hosts: [], tokens: ["owl", "sibling"], keys: ["owl", "sibling"] });
-
-    // A secret added through Household meanwhile waits with the rest; in the other workspace it applies at once.
-    expect((await api("POST", "/api/houses/work/secrets", { name: "qa", value: "qa-kept-one", hosts: ["s.example.com"], env: "SECRET_QA" }))!.status).toBe(201);
-    expect((await api("POST", "/api/houses/home/secrets", { name: "qa", value: "qa-home-one", hosts: ["h.example.com"], env: "SECRET_QA" }))!.status).toBe(201);
-    expect(access(paths, "work", ["s.example.com"]).hosts).toEqual([]);
-    expect(access(paths, "home", ["h.example.com"]).hosts).toEqual(["h.example.com"]);
+    expect(deps.revocations.revoked({ house: "work", pet: "sibling" })).toBe(true);
 
     // Fixed: the next reload applies all of it.
     runtime.calls = [];
     await Bun.write(paths.configFile, (await Bun.file(paths.configFile).text()).replace("'@oleg'", "'1'"));
-    const fixed = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
-    expect(fixed.warnings.filter((warning) => warning.includes("kept at"))).toEqual([]);
-    expect(await keptOf(paths)).toEqual([]);
-    expect(runtime.calls).toEqual(expect.arrayContaining(["run household.work.newbie", "start household.work.chair"]));
-    expect(access(paths, "work", ["a.example.com", "b.example.com", "s.example.com"])).toEqual({ hosts: ["a.example.com", "b.example.com", "s.example.com"], tokens: ["chair", "newbie", "owl", "sibling"], keys: ["chair", "newbie", "owl", "sibling"] });
+    expect((await callControl<ReloadReport>(paths.socket, "/reload"))!.warnings.filter((warning) => warning.includes("paused"))).toEqual([]);
+    expect(await pausedOf(paths)).toEqual([]);
+    expect(runtime.calls).toEqual(expect.arrayContaining(["run household.work.newbie", "start household.work.chair", "start household.work.sibling"]));
+    expect(access(paths, "work", ["a.example.com", "b.example.com", "s.example.com"])).toEqual({ hosts: ["a.example.com", "b.example.com", "s.example.com"], tokens: ["chair", "newbie", "sibling"], keys: ["chair", "newbie", "sibling"] });
+    expect(deps.revocations.revoked({ house: "work", pet: "sibling" })).toBe(false);
   } finally {
     await daemon.stop();
   }
 }, 15_000);
 
-test("one workspace's bots past its budget hold up no other: its bots stay as they ran, the other workspace applies; once within it, it applies", async () => {
+test("one workspace's bots past its budget hold up no other: it is paused, and an approval decided meanwhile grants its bot nothing; once within it, it applies", async () => {
   const { paths, runtime, deps, channels } = setup();
   runtime.output = () => READY;
   const budget = `    resources: {cpus: 4, memoryMiB: 4096}\n    channels:\n      - {kind: telegram-private, token: "${BOT}", chat: 1, pets: [sibling]}\n`;
   await Bun.write(paths.configFile, houses(workspace("work", { more: budget, pets: ["sibling: {key: claude, cpus: 2}"] }), workspace("home", { pets: ["cat: {key: claude}"] })));
   const daemon = await startDaemon({ ...deps, networkResolve: async () => ["140.82.112.6"] });
   try {
+    // Its bot asks for a host; the card waits for its owner.
+    const channel = channels.get("work")!;
+    const before = channel.calls.length;
+    const pending = callMcp(paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain: "api.github.com", reason: "GitHub API for the requested issue lookup" } } });
+    await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach api.github.com</b>")));
+    const card = `post-${channel.calls.length}`;
+    // By hand, meanwhile: its bot past the budget.
     runtime.calls = [];
     await Bun.write(paths.configFile, houses(
       workspace("work", { more: budget, allow: ["b.example.com"], pets: ["sibling: {key: claude, cpus: 6}"] }),
       workspace("home", { allow: ["h.example.com"], pets: ["cat: {key: claude}", "dog: {key: claude}"] }),
     ));
     const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
-    expect(warnings).toContain("workspace work: kept at its last working config: its bots, sideworkers and scouts take 6 vCPU, more than its budget of 4 vCPU: lower a bot's size, turn a bot off, close a sideworker or scout, or raise the workspace's budget (what you add or change waits until this is fixed; what you remove goes at once)");
-    expect(runtime.calls).toContain("run household.home.dog");
-    expect(runtime.calls.filter((call) => call.includes("household.work."))).toEqual([]);
-    expect(access(paths, "work", ["b.example.com"])).toEqual({ hosts: [], tokens: ["sibling"], keys: ["sibling"] });
+    expect(warnings).toContain(PAUSED("its bots, sideworkers and scouts take 6 vCPU, more than its budget of 4 vCPU: lower a bot's size, remove a bot, close a sideworker or scout, or raise the workspace's budget"));
+    expect(runtime.calls).toEqual(expect.arrayContaining(["run household.home.dog", "stop household.work.sibling"]));
+    expect(access(paths, "work", ["b.example.com"])).toEqual({ hosts: [], tokens: [], keys: [] });
     expect(access(paths, "home", ["h.example.com"])).toEqual({ hosts: ["h.example.com"], tokens: ["cat", "dog"], keys: ["cat", "dog"] });
-    expect(await keptOf(paths)).toEqual(["work: last working"]);
-    // Its owner's decisions on cards still apply (a grant for its bot); the network applied with them brings in nothing
-    // its config added.
+    // The approval comes too late: its bot gets nothing, temporary or for good.
+    await channel.press(card, 0, "Allow 15 min").catch(() => {});
+    expect(JSON.parse((await pending).result.content[0].text).status).not.toMatch(/temporary|permanent/);
+    expect(policyOf(paths).rules.find((rule) => subjectHouse(rule.subject) === "work")!.grants ?? []).toEqual([]);
+
+    // Within its budget again (raised): it applies.
+    await Bun.write(paths.configFile, (await Bun.file(paths.configFile).text()).replace("resources: {cpus: 4, memoryMiB: 4096}", "resources: {cpus: 6, memoryMiB: 4096}"));
+    expect((await callControl<ReloadReport>(paths.socket, "/reload"))!.warnings.filter((warning) => warning.includes("paused"))).toEqual([]);
+    expect(access(paths, "work", ["b.example.com"])).toEqual({ hosts: ["b.example.com"], tokens: ["sibling"], keys: ["sibling"] });
+    expect(await pausedOf(paths)).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("a grant applied between reloads takes no host from a workspace whose config, as it reads now, would be paused", async () => {
+  const { paths, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  const chat = `    channels:\n      - {kind: telegram-private, token: "${BOT}", chat: 1, pets: [sibling]}\n`;
+  await Bun.write(paths.configFile, houses(workspace("work", { more: chat, pets: ["sibling: {key: claude}"] }), workspace("home", { pets: ["cat: {key: claude}"] })));
+  const daemon = await startDaemon({ ...deps, networkResolve: async () => ["140.82.112.6"] });
+  try {
+    // By hand, not reloaded yet: a wrong owner and a host in workspace home.
+    await Bun.write(paths.configFile, houses(workspace("work", { more: chat, pets: ["sibling: {key: claude}"] }), workspace("home", { owners: ["@oleg"], allow: ["b.example.com"], pets: ["cat: {key: claude}"] })));
+    // The other workspace's owner grants its bot a host: the network applied with it reads every workspace's.
     const channel = channels.get("work")!;
     const before = channel.calls.length;
     const pending = callMcp(paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain: "api.github.com", reason: "GitHub API for the requested issue lookup" } } });
     await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach api.github.com</b>")));
     await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
     expect(JSON.parse((await pending).result.content[0].text).status).toBe("temporary");
-    const work = () => policyOf(paths).rules.find((rule) => subjectHouse(rule.subject) === "work")!;
-    expect(work().grants!.map(({ pet, entry }) => `${pet} ${entry.host}`)).toEqual(["sibling api.github.com"]);
-    expect(access(paths, "work", ["b.example.com"]).hosts).toEqual([]);
-
-    // Within its budget again (raised): it applies (its bot goes to the size it asks for now, as any change of size does).
-    await Bun.write(paths.configFile, (await Bun.file(paths.configFile).text()).replace("resources: {cpus: 4, memoryMiB: 4096}", "resources: {cpus: 6, memoryMiB: 4096}"));
-    expect((await callControl<ReloadReport>(paths.socket, "/reload"))!.warnings.filter((warning) => warning.includes("kept at"))).toEqual([]);
-    expect(access(paths, "work", ["b.example.com"]).hosts).toEqual(["b.example.com"]);
-    expect(await keptOf(paths)).toEqual([]);
+    expect(access(paths, "home", ["b.example.com"]).hosts).toEqual([]);
   } finally {
     await daemon.stop();
   }
 }, 15_000);
 
-test("a workspace whose config cannot apply after a restart has nothing to keep: its bots are unavailable, stopped and kept, nothing of it opens; the others run; once fixed it starts", async () => {
-  const { paths, runtime, deps, network } = setup();
+test("a paused workspace admits no scout or sideworker, by its bot or its owner, and no secret of it reaches a VM", async () => {
+  const { paths, config, runtime, deps } = setup();
   runtime.output = () => READY;
-  const channel = (pets: string) => `    channels:\n      - {kind: telegram-private, token: "${BOT}", chat: 1, pets: [${pets}]}\n`;
-  const good = houses(workspace("work", { more: channel("sibling"), pets: ["sibling: {key: claude}"] }), workspace("home", { pets: ["cat: {key: claude}"] }));
-  await Bun.write(paths.configFile, good);
+  await Bun.write(paths.configFile, `version: ${CONFIG_VERSION}\n${await Bun.file(paths.configFile).text()}`);
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await config.setHouseFeatures("work", { features: { scouts: true, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.addSecret("work", "vmkey", { value: "vm-secret-value-1", hosts: ["api.example.com"], env: "VM_KEY", onlyForCapabilities: ["probe"] });
+  await config.addCapability("work", capabilityDefinitionSchema.parse({ name: "probe", install: "echo", network: { any: false, allow: ["api.example.com"] }, keys: [{ secret: "vmkey", via: "vm", env: "VM_KEY" }] }));
+  await config.addScout("work", { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: ["probe"] });
+  const daemon = await startDaemon(deps);
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    await Bun.write(paths.configFile, (await Bun.file(paths.configFile).text()).replace("houses:\n  work:\n", "houses:\n  work:\n    people: {owners: {telegram: ['@oleg']}}\n"));
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    // Its bot has no access: no tool answers it, a spawn of a sideworker or a scout included.
+    for (const [name, args] of [["sideworker_spawn", { cwd: "/home/agent", task: "x" }], ["scout_spawn", { scout: "breaker", task: "x" }]] as const) {
+      const answer = await callMcp(paths, "sibling", { method: "tools/call", params: { name, arguments: args } }).catch((error: Error) => ({ error }));
+      expect(JSON.stringify(answer)).not.toContain("\"result\":{\"content\"");
+    }
+    // Its owner's own scout run, and a capability test, are refused, saying why; nothing is prepared or launched.
+    const before = [...runtime.calls];
+    const run = await api("POST", "/api/houses/work/scouts/breaker/runs", { task: "look" });
+    expect(run!.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(run!.body)).toContain("This workspace is paused");
+    const test = await api("POST", "/api/houses/work/capabilities/probe/test");
+    expect(JSON.stringify(test!.body)).toContain("This workspace is paused");
+    expect(runtime.calls.filter((call) => !before.includes(call) && call.includes("household.work."))).toEqual([]);
+    // No VM's storage holds its secret.
+    const files = readdirSync(paths.stateDir, { recursive: true }).map(String).filter((file) => existsSync(join(paths.stateDir, file)) && !file.endsWith(".db") && !file.includes("household.db"));
+    const holding = files.filter((file) => { try { return readFileSync(join(paths.stateDir, file), "utf8").includes("vm-secret-value-1"); } catch { return false; } });
+    expect(holding).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("a workspace whose config cannot apply at the start is paused: its bots unavailable, stopped and kept, nothing of it opens, its queue and inbox events kept; once fixed it starts and gets them", async () => {
+  const { paths, config, runtime, deps, network } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  await config.createHouse("home");
+  await config.addPet("home", "cat", { key: "claude" });
   let daemon = await startDaemon(deps);
   try {
     expect(runtime.containers.get("household.work.sibling")?.state).toBe("running");
     await daemon.stop();
-    // Typed in by hand while Household was down: a wrong owner, and a host its bots are to reach.
-    await Bun.write(paths.configFile, houses(workspace("work", { owners: ["@oleg"], allow: ["b.example.com"], more: channel("sibling"), pets: ["sibling: {key: claude}"] }), workspace("home", { pets: ["cat: {key: claude}"] })));
+    // Typed in by hand while Household was down: a wrong owner, a host, and its inbox paused.
+    const good = await Bun.file(paths.configFile).text();
+    const yaml = (await import("yaml")).parse(good);
+    yaml.houses.work.people.owners.telegram = ["@oleg"];
+    yaml.houses.work.network.allow = ["b.example.com"];
+    yaml.houses.work.inboxes[0].enabled = false;
+    await Bun.write(paths.configFile, (await import("yaml")).stringify(yaml));
+    // An inbox event queued for its bot from before.
+    deps.records.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"queued before\"}", origin: "inbox", ref: "house-inbox:feed:e1:sibling" as never });
     const opened: string[][] = [];
     runtime.calls = [];
     daemon = await startDaemon({ ...deps, network: network(), openChannels: (list: House[]) => { opened.push(list.map(({ name }) => name)); return deps.openChannels(list); } });
-    expect(await keptOf(paths)).toEqual(["work: not started"]);
+    expect(await pausedOf(paths)).toEqual(["work"]);
     expect(await placement(paths)).toEqual({ unavailable: ["sibling: workspace"], onLast: [], states: ["cat running", "sibling unavailable"] });
     expect((await status(paths.socket))!.unavailable![0]!.reason).toBe(OLEG);
     // Its VM stopped and kept; no token, key or host for it; its channel not opened.
@@ -911,23 +974,21 @@ test("a workspace whose config cannot apply after a restart has nothing to keep:
     expect(access(paths, "work", ["b.example.com"])).toEqual({ hosts: [], tokens: [], keys: [] });
     expect(access(paths, "home", [])).toMatchObject({ tokens: ["cat"] });
     expect(opened.every((list) => !list.includes("work"))).toBe(true);
-    // What reaches its bot meanwhile is kept, and its sender told it waits.
-    expect(await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "when you are back" })).toMatchObject({ queued: 1, waiting: true });
-    expect(deps.messages.unfinished("work", "sibling").map(({ text }) => text)).toEqual(["when you are back"]);
-    // Still wrong on the next reload: still held (nothing of it applied to keep), never taken as its own last config.
-    await callControl<ReloadReport>(paths.socket, "/reload");
-    expect(await keptOf(paths)).toEqual(["work: not started"]);
-    expect(access(paths, "work", ["b.example.com"])).toEqual({ hosts: [], tokens: [], keys: [] });
+    // What reaches its bot meanwhile is kept, and its sender told it waits; the inbox event waits too, judged by none
+    // of the config that cannot apply.
+    expect(await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "when you are back" })).toMatchObject({ queued: 2, waiting: true });
+    expect(deps.messages.unfinished("work", "sibling").map(({ status }) => status)).toEqual(["received", "received"]);
 
-    // Fixed: it starts, its channel opens, and what waited is delivered.
+    // Fixed (as it was): it starts, its channel opens, and what waited is delivered.
     runtime.calls = [];
-    await Bun.write(paths.configFile, (await Bun.file(paths.configFile).text()).replace("'@oleg'", "'1'"));
+    await Bun.write(paths.configFile, good);
     await callControl<ReloadReport>(paths.socket, "/reload");
-    expect(await keptOf(paths)).toEqual([]);
+    expect(await pausedOf(paths)).toEqual([]);
     expect(runtime.calls).toContain("start household.work.sibling");
     expect(opened.at(-1)).toContain("work");
-    expect(access(paths, "work", ["b.example.com"])).toEqual({ hosts: ["b.example.com"], tokens: ["sibling"], keys: ["sibling"] });
-    await waitFor(() => runtime.execs.includes("household.work.sibling: tmux load-buffer -b household - < when you are back"));
+    expect(access(paths, "work", []).tokens).toEqual(["sibling"]);
+    await waitFor(() => runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes("queued before")), 5_000);
+    await waitFor(() => runtime.execs.includes("household.work.sibling: tmux load-buffer -b household - < when you are back"), 5_000);
   } finally {
     await daemon.stop();
   }
@@ -2479,7 +2540,7 @@ test("secret add/rotate/remove hot-applies gateway rules without restarting a pe
   } finally { await daemon.stop(); }
 });
 
-test("an out-of-process pet growth that overcommits active helpers keeps its workspace as it ran; closing the helper gets it applied", async () => {
+test("an out-of-process pet growth that overcommits active helpers pauses its workspace; closing the helper gets it applied", async () => {
   const { paths, config, deps, runtime } = setup();
   runtime.output = () => READY;
   await config.createHouse("work");
@@ -2489,15 +2550,13 @@ test("an out-of-process pet growth that overcommits active helpers keeps its wor
   try {
     // Simulate a hand edit or an older CLI with no live allocation callback.
     await new ConfigStore(paths.configFile).updatePet("work", "sibling", { cpus: 4 });
-    const before = [...runtime.calls];
     const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
-    expect(warnings).toContain("workspace work: kept at its last working config: its bots, sideworkers and scouts take 10 vCPU, more than its budget of 8 vCPU: lower a bot's size, turn a bot off, close a sideworker or scout, or raise the workspace's budget (what you add or change waits until this is fixed; what you remove goes at once)");
-    expect(runtime.calls.filter((call) => call.includes("household.work.sibling") && !before.includes(call))).toEqual([]);
+    expect(warnings).toContain("workspace work is paused: its bots, sideworkers and scouts take 10 vCPU, more than its budget of 8 vCPU: lower a bot's size, remove a bot, close a sideworker or scout, or raise the workspace's budget. Its bots wait; fix it and it starts.");
     // Closing the helper, as the reason says, gets it back under the budget: its own reload applies the workspace.
     const closed = await callControl<{status: number}>(paths.socket, "/api", {method: "DELETE", path: "/api/houses/work/sideworkers/sw-one"});
     expect(closed!.status).toBe(200);
     await callControl<ReloadReport>(paths.socket, "/reload");
-    expect((await status(paths.socket))!.workspacesKept).toBeUndefined();
+    expect((await status(paths.socket))!.workspacesHeld).toBeUndefined();
   } finally { await daemon.stop(); }
 });
 

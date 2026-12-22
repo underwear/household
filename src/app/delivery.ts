@@ -141,7 +141,7 @@ export class Delivery {
    * `held`: the bots of the config that cannot run now (unavailable). Each keeps its mailbox, paused (`hold`), its
    * queue with it; one with no mailbox yet gets one, paused, on the adapter given (none: what reaches it is only stored
    * until it is placed). A bot placed again resumes on its own mailbox, once its restart lets it (`resume`); queued inbox
-   * events no longer `eligible` for it are taken out first, never given to it. `flush: false` makes the mailboxes
+   * events no longer `eligible` for it are taken out first, never given to it (and only then: a held bot's are kept). `flush: false` makes the mailboxes
    * without sending anything yet (`retry` starts each): a reload makes them before the chat routes to them.
    */
   setPets(pets: PlacedPet[], held: readonly { house: string; pet: string; agent?: PlacedPet["agent"] }[] = [], options: { flush?: boolean; eligible?: (house: string, pet: string, message: Message) => boolean } = {}): void {
@@ -163,7 +163,9 @@ export class Delivery {
       if (this.boxes.has(name)) continue;
       if (!each.agent) { this.waiting.add(name); continue; }
       this.waiting.delete(name);
-      this.open(each.house, each.pet, each.agent, each.agent.home, false, options.eligible);
+      // Its queue taken up as it is: what is eligible for it is judged only once it is placed again (below), by the
+      // config that then applies, never by one that cannot (a paused workspace's).
+      this.open(each.house, each.pet, each.agent, each.agent.home, false);
     }
     for (const [name, placed] of wanted) {
       const { house, pet, agent } = placed;

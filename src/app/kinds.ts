@@ -114,7 +114,7 @@ export function ownerProblems(platforms: Platforms, houses: House[]): string[] {
 }
 
 /**
- * The workspace's owners that are wrong, in the owner's words, one line each: what keeps it at its last working config
+ * The workspace's owners that are wrong, in the owner's words, one line each: what pauses it
  * (the daemon) and what doctor says of it.
  */
 export const workspaceOwnerProblems = (platforms: Platforms, house: House): string[] =>

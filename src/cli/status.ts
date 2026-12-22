@@ -1,6 +1,6 @@
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine, type KeptVm } from "../app/deletions";
-import type { KeptWorkspace, PlacementProblem } from "../app/daemon";
-import { keptText } from "../core/kept-workspace";
+import type { HeldWorkspace, PlacementProblem } from "../app/daemon";
+import { pausedWords } from "../core/resource-state";
 
 /** The roles of the subject kinds a daemon reported before agent subjects: a scout run's, a sign-in VM's. */
 const LEGACY_ROLES: Readonly<Record<string, string>> = { scout: "scout", household: "utility" };
@@ -37,9 +37,9 @@ export function storageLines(report: { storageMoved?: string }): string[] {
  * What `house status` says of the bots that do not run as configured: one unavailable (stopped, everything of it kept)
  * with what it needs and why, and one on its last working settings with what is wrong.
  */
-export function placementLines(report: { unavailable?: PlacementProblem[]; onLast?: PlacementProblem[]; workspacesKept?: KeptWorkspace[] }): string[] {
+export function placementLines(report: { unavailable?: PlacementProblem[]; onLast?: PlacementProblem[]; workspacesHeld?: HeldWorkspace[] }): string[] {
   return [
-    ...(report.workspacesKept ?? []).map((kept) => `workspace ${kept.house}: ${keptText(kept)}`),
+    ...(report.workspacesHeld ?? []).map(({ house, reason }) => `workspace ${house} ${pausedWords(reason)}`),
     // A workspace's agents unavailable for their workspace: said once, for the workspace, above.
     ...(report.unavailable ?? []).filter(({ needs }) => needs !== "workspace").map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: unavailable: needs its ${needs}: ${reason} (stopped; its messages, memory and grants are kept until this is fixed)`),
     ...(report.onLast ?? []).map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}`),

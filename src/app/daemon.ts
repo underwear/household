@@ -24,7 +24,7 @@ import type { LiveNotice } from "./chat";
 import { askRedactedDialog, logSafeAgentEvent } from "./scout-redaction";
 import { ScoutSecretRequests } from "./scout-secrets";
 import { budgetProblems, type HostCapacity } from "../core/resources";
-import { keptAllow, keptSecretsOf, keptText, keptWorkspace, type KeptState } from "../core/kept-workspace";
+import { pausedWords } from "../core/resource-state";
 import { Scouts, scoutTools } from "./scouts";
 import { agentDirectory, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf } from "../core/agent-profile";
 import { AMBIGUOUS_PLACEMENT, subjectHouse, type AgentSubject } from "../core/egress";
@@ -238,10 +238,11 @@ interface Pausing {
 
 /**
  * A workspace whose config as written cannot apply (an owner its platform cannot have, more than its budget), and why:
- * kept at its last working config (`last`), or, with none since Household started, not started (its agents unavailable).
+ * paused, its agents unavailable (`needs: "workspace"`) and nothing of it opened, until its config is fixed.
  */
-export interface KeptWorkspace extends KeptState {
+export interface HeldWorkspace {
   house: string;
+  reason: string;
 }
 
 /** A bot the config cannot run as it is: what it needs (harness, model, key, …), and why, as its owner is told. */
@@ -281,8 +282,8 @@ export interface StatusReport {
   unavailable?: PlacementProblem[];
   /** The bots running on their last working model or reasoning effort, with the config's problem. */
   onLast?: PlacementProblem[];
-  /** The workspaces whose config as written cannot apply: each kept at its last working config, or not started. */
-  workspacesKept?: KeptWorkspace[];
+  /** The workspaces whose config as written cannot apply, each with why: paused until it is fixed. */
+  workspacesHeld?: HeldWorkspace[];
   /**
    * Data the database's migration left as it was when the daemon started (newer than this Household knows, or its
    * upgrade failed), one line each.
@@ -379,18 +380,15 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The bots running on their last working model or reasoning effort, each with the config's problem. */
   let onLast: UnplacedPet[] = [];
   /**
-   * The workspaces whose config as written cannot apply now, by name, as the last reload found them. Each is kept at
-   * what last applied of it (`lastApplied`, less what its config has removed since: `keptWorkspace`), or, with nothing
-   * of it applied since Household started, held: its agents unavailable (`needs: "workspace"`), its channels and
-   * inboxes not opened, its network allowing nothing.
+   * The workspaces whose config as written cannot apply (an owner its platform cannot have, more than its budget), by
+   * name, with why, as the last reload held them: paused, on every reload until fixed, through the unavailable path.
+   * Its agents are unavailable (`needs: "workspace"`): stopped and kept, mailboxes paused, no token, key or caller
+   * entry. Its channels and inboxes are not opened, its network allows nothing, and no scout or sideworker is admitted
+   * in it (`pausedReason`). Its grants, requests, bindings, last places and queues stay.
    */
-  let keptHouses = new Map<string, KeptWorkspace>();
-  /**
-   * What last applied of each workspace, its config as written (helpers not in it), by name: what it is kept at while
-   * its config cannot apply. A kept one's is what it was kept at, so nothing removed meanwhile comes back. In memory
-   * only: after a restart a workspace whose config cannot apply has none, and is held.
-   */
-  const lastApplied = new Map<string, House>();
+  let heldHouses = new Map<string, string>();
+  /** The config as last read (a reload, a grant or secret update): its secrets are masked in logs, applied or not. */
+  let lastRead: Household | undefined;
   /**
    * What each incarnation last ran on, as a launch of it took effect (`PetPlane.onLaunched`): the one model and effort
    * a typo may fall back to. In memory only, so a restart forgets it; dropped with the incarnation's deletion.
@@ -401,6 +399,22 @@ export async function startDaemon(deps: DaemonDeps) {
     const own = records.incarnations.current(house, pet);
     return own ? lastGood.get(own.id) : undefined;
   };
+  /**
+   * Why the workspace's config `house` (as written) cannot apply, in the owner's words: an owner its platform cannot
+   * have, its bots, sideworkers and scouts past its budget. Undefined when it can. Helpers being removed do not count:
+   * closing them is how an owner gets back under the budget, and each close reloads.
+   */
+  const workspaceVerdict = (house: House): string | undefined => {
+    const allocations = (config.resourceAllocations?.(house.name) ?? []).filter(a => a.state !== "closing" && a.state !== "cleanup");
+    const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house, allocations)];
+    return problems.length ? problems.join("; ") : undefined;
+  };
+  /**
+   * Why the workspace is paused now: as the last reload held it, or (given its config as just read) as that config
+   * would hold it. What admits a scout or a sideworker, and every update between reloads, asks this.
+   */
+  const pausedReason = (house: string | House): string | undefined =>
+    typeof house === "string" ? heldHouses.get(house) : heldHouses.get(house.name) ?? workspaceVerdict(house);
   /** The workspaces with only the agents that may act now: what is unplaced (`list`) taken out. */
   const withoutUnplaced = (houses: House[], list: readonly { house: string; pet: string }[]): House[] =>
     houses.map((house) => withoutPets(house, new Set(list.filter((each) => each.house === house.name).map((each) => each.pet))));
@@ -416,10 +430,12 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   let monitoring: Monitoring | undefined;
   // What a bot may be told of a failure, and the owner's log of the rest: every secret of the config and of a scout taken out.
-  const failures = failureLog((text) => events.error(text), (house, pet) => [...appliedHousehold ? householdSecrets(appliedHousehold) : [], ...scouts.secretValues(house, pet)]);
+  /** Every secret saved in the config, whether published or not: what logs and errors mask. */
+  const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold) : [], ...lastRead ? householdSecrets(lastRead) : []];
+  const failures = failureLog((text) => events.error(text), (house, pet) => [...savedSecrets(), ...scouts.secretValues(house, pet)]);
   /** An error's words as the log may keep them: the config's secrets and every credential shape out, at the first write. Never throws. */
   const loggable = (error: unknown) => {
-    try { return redactSecrets(error instanceof Error ? error.message : describeError(error), appliedHousehold ? householdSecrets(appliedHousehold) : []); }
+    try { return redactSecrets(error instanceof Error ? error.message : describeError(error), savedSecrets()); }
     catch { return "[details withheld: they could not be redacted]"; }
   };
   /** Logs a failure on its way up: whatever happens to the log line, the failure itself goes on unchanged. */
@@ -578,7 +594,7 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   const sideworkers = new Sideworkers({
     otherAllocations: house => [...scouts.allocations(house), ...pets.resourceAllocations(house)],
-    store: records, agents, place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
+    store: records, agents, paused: (house) => pausedReason(house), place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
     // In its parent's place: it is starting; then that it is up (with a button to its own thread), or why not; once closed, that it is finished.
     announce: (worker, text) => chat.announce(worker.house, worker.parent, text, undefined, worker.originPlace),
     threadLink: worker => chat.placeLink(worker.house, worker.name, worker.announcement?.place ?? worker.originPlace),
@@ -725,7 +741,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const scout = placed.find(p => p.house === house && p.pet === pet)?.scout;
       return scout ? scoutInbox(scout) : undefined; // home-paths: a scout run's own storage, no bot's home
     }, botError, (house, pet) => homeAccess.capture(house, pet)),
-    (house, pet, event) => logSafeAgentEvent(event, text => scouts.redact(house, pet, text), () => [...appliedHousehold ? householdSecrets(appliedHousehold) : [], ...scouts.secretValues(house, pet), ...liveSubscriptionTokens()]),
+    (house, pet, event) => logSafeAgentEvent(event, text => scouts.redact(house, pet, text), () => [...savedSecrets(), ...scouts.secretValues(house, pet), ...liveSubscriptionTokens()]),
     (house, pet) => {
       const worker = sideworkers.worker(house, pet);
       // Checked again right before each submission: nothing goes to an agent being deleted.
@@ -749,13 +765,16 @@ export async function startDaemon(deps: DaemonDeps) {
   const settingUp = (house: string, pet: string) => scoutSetup.has(`${house}/${pet}`);
   const scouts = new Scouts({
     otherAllocations: house => [...sideworkers.allocations(house), ...pets.resourceAllocations(house)],
-    store: records, configured: () => config.load(),
+    store: records, configured: () => config.load(), paused: (house) => pausedReason(house),
     place: (house,pet,place,byOwner)=>chat.spawnPlace(house,pet,place,byOwner),
     choose: (caller,card,signal,channel,origin,privately)=>privately?chat.ownerCard(caller.house,caller.pet,card,signal,undefined,undefined,chat.privateAdmission(caller.house,caller.pet)):chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
     prepare: async (run,values,inVm)=>{
       // One read: the values the VM is made with are the ones its logs mask (a rotation cannot come between).
       const current=await config.load();
-      const owned=current.houses.find(house => house.name === run.house)?.secrets ?? [];
+      const written=current.houses.find(house => house.name === run.house);
+      // The same read its secrets come from: a workspace paused, or one this config would pause, gives none to a VM.
+      if(!written||pausedReason(written)!==undefined)throw new HouseholdError("its workspace is paused: nothing of the run is prepared");
+      const owned=written.secrets ?? [];
       inVm?.(scoutStorage.vmValues(run.house,run.definition,run.capabilities,owned));
       const material=await scoutStorage.prepare(run.house,run.id,run.definition,{capabilities:run.capabilities,values,ownedSecrets:owned,sharedSkills:await new HouseSkills(houseSkillsRoot(paths.stateDir)).ensure(run.house)});
       // No capability limits it: any host, any port. A limit's own `*` stays as written (its port too).
@@ -841,7 +860,7 @@ export async function startDaemon(deps: DaemonDeps) {
   // A test's output is its install log: whatever went into the VM (a `via: "vm"` key) is masked, by the run while it
   // lives and by the workspace's secrets as configured, before it is kept and again when it is read.
   const capabilityTests = new CapabilityTests({store:records,
-    secrets:()=>appliedHousehold?householdSecrets(appliedHousehold):[],
+    secrets:()=>savedSecrets(),
     launch:async(house,capability)=>{const r=await scouts.launchProbe(house,capability);return {
     result: async()=>{const setup=pets.environmentSetupResult(house,r.id);const log=await pets.exec(house,r.id,30_000)(["bash","-lc","tail -n 200 ~/environment/setup.log 2>/dev/null"]).catch(()=>undefined);return {ok:setup?.status!=="failed",output:scouts.redact(house,r.id,log?.output??"")};},
     close:()=>scouts.end(r,"cancelled"),
@@ -1023,7 +1042,7 @@ export async function startDaemon(deps: DaemonDeps) {
       state, subjects, ...(kept.length ? { kept } : {}), ...(homeLeftovers.length ? { homeLeftovers } : {}), ...(unresolvedHomes.length ? { unresolvedHomes: unresolvedHomes.map(({ house, name, why }) => `${homeArchive.home(homeVolume(house, name))} (${why})`) } : {}), ...(unreadable.broken || unreadable.entries ? { deletionRecords: unreadable } : {}), // home-paths: names a home to the owner
       pets: [...shown?.map(asShown) ?? placed.map(({ house, pet, agent }) => ({ house, pet, agent: agent.name, container: petContainer(house, pet), state: "unknown" })), ...unavailableStates()],
       ...(unavailable.length ? { unavailable: unavailable.map(asProblem) } : {}), ...(onLast.length ? { onLast: onLast.map(asProblem) } : {}),
-      ...(keptHouses.size ? { workspacesKept: [...keptHouses.values()] } : {}),
+      ...(heldHouses.size ? { workspacesHeld: [...heldHouses].map(([house, reason]) => ({ house, reason })) } : {}),
       web: webStatus(), ...(operations.length ? { operations } : {}), ...(!shown ? { petStatusUnavailable: true as const } : {}),
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
@@ -1252,6 +1271,8 @@ export async function startDaemon(deps: DaemonDeps) {
     clock: deps.networkClock,
     store: records,
     policy: (house, pet) => {
+      // A paused workspace's bots get no grant: an approval decided meanwhile, temporary or permanent, finds none.
+      if (pausedReason(house) !== undefined) return undefined;
       const configured = appliedHousehold?.houses.find(({ name }) => name === house);
       const own = placed.find((p) => p.house === house && p.pet === pet && profileOf(p).network === "own");
       if (own) return agentSubjects([own], settingUp)[0]?.policy;
@@ -1272,11 +1293,12 @@ export async function startDaemon(deps: DaemonDeps) {
     changed: () => enqueue(async () => {
       if (!appliedHousehold) return;
       const latest = await config.load();
-      // Only network settings change here: approvals and expiry never restart pets or their dialogs. A workspace kept at
-      // its last working config (or held) takes only what its config has removed (`keptAllow`): nothing new.
+      lastRead = latest;
+      // Only network settings change here: approvals and expiry never restart pets or their dialogs. A workspace paused,
+      // or one its config as read now would pause, allows nothing.
       const household = { ...appliedHousehold, houses: appliedHousehold.houses.map((house) => {
-        const now = latest.houses.find(({ name }) => name === house.name)?.network ?? house.network;
-        return { ...house, network: keptHouses.has(house.name) ? { ...house.network, allow: keptAllow(house.network.allow, now.allow) } : now };
+        const now = latest.houses.find(({ name }) => name === house.name);
+        return { ...house, network: now && pausedReason(now) === undefined ? now.network : { ...house.network, allow: [] } };
       }) };
       await applyPlacement(household, placed);
       appliedHousehold = household;
@@ -1286,14 +1308,12 @@ export async function startDaemon(deps: DaemonDeps) {
   const applySecrets = () => enqueue(async () => {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
     const written = await config.load();
+    lastRead = written;
     await credentials.now();
-    // A workspace kept at its last working config (or held) takes only what its config has removed: no new secret.
-    const secretsOf = (name: string) => {
-      const now = written.houses.find(each => each.name === name)?.secrets ?? [];
-      return keptHouses.has(name) ? keptSecretsOf(appliedHousehold?.houses.find(each => each.name === name)?.secrets, now) : now;
-    };
-    const latest = { ...written, houses: written.houses.map(house => ({ ...house, secrets: secretsOf(house.name) })) };
-    const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: secretsOf(house.name) })) };
+    const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: written.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
+    // A workspace paused, or one its config as read now would pause, gives its agents no secret (it has none placed,
+    // or its reload is about to hold them).
+    const latest = { ...written, houses: written.houses.map(house => pausedReason(house) === undefined ? house : { ...house, secrets: [] }) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
     const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), knownChannelKinds(), lastOf).placed;
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
@@ -1899,30 +1919,22 @@ export async function startDaemon(deps: DaemonDeps) {
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
       const written = await config.load();
+      lastRead = written;
       await credentials.now();
       // Removals cut off between their intent and their config edit: in force if the edit landed, dropped if not.
       for (const id of deletions.settle(written, await config.digest())) before.add(id);
-      // Workspace by workspace: one whose config cannot apply (an owner its platform cannot have; its bots and helpers
-      // past its budget, beyond what last applied) holds up no other. It is kept at what last applied of it, less what
-      // its config has removed since (`keptWorkspace`): nothing it adds or changes applies. With nothing of it applied
-      // since Household started, it is held: its agents unavailable below, nothing of it opened, its network empty.
-      // Edits through Household refuse such a config already (`ConfigStore`): this is a hand edit's, or the host's.
-      const keeping = new Map<string, KeptWorkspace>();
+      // Workspace by workspace: one whose config cannot apply (an owner its platform cannot have; its bots, sideworkers
+      // and scouts past its budget) holds up no other. It is paused, on every reload until fixed: its agents unavailable
+      // below (`needs: "workspace"`), nothing of it opened, its network allowing nothing. Edits through Household refuse
+      // such a config already (`ConfigStore`): this is a hand edit's.
+      const holding = new Map<string, string>();
       for (const house of written.houses) {
-        // Helpers being removed do not count here: closing them is how an owner gets back under the budget, and each
-        // close reloads; counting them would keep the workspace for that reload too.
-        const allocations = (config.resourceAllocations?.(house.name) ?? []).filter(a => a.state !== "closing" && a.state !== "cleanup");
-        const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house, allocations, lastApplied.get(house.name))];
-        if (problems.length) keeping.set(house.name, { house: house.name, reason: problems.join("; "), last: lastApplied.has(house.name) });
+        const reason = workspaceVerdict(house);
+        if (reason !== undefined) holding.set(house.name, reason);
       }
-      const heldHouses = new Map([...keeping.values()].filter(({ last }) => !last).map(({ house, reason }) => [house, reason]));
-      const configured = keeping.size === 0 ? written : { ...written, houses: written.houses.map((house) => {
-        if (!keeping.has(house.name)) return house;
-        const last = lastApplied.get(house.name);
-        return last ? keptWorkspace(last, house) : { ...house, network: { ...house.network, allow: [] } };
-      }) };
-      /** The workspaces whose channels and inboxes run: all but those held. */
-      const running = (houses: House[]) => heldHouses.size ? houses.filter((house) => !heldHouses.has(house.name)) : houses;
+      const configured = holding.size === 0 ? written : { ...written, houses: written.houses.map((house) => holding.has(house.name) ? { ...house, network: { ...house.network, allow: [] } } : house) };
+      /** The workspaces whose channels and inboxes run: all but those paused. */
+      const running = (houses: House[]) => holding.size ? houses.filter((house) => !holding.has(house.name)) : houses;
       const { household: allowed, clashes } = placeable(configured);
       for (const clash of clashes) events.error(clash);
       // The helpers as this config leaves them, before the deletions run: one whose bot is gone from it (a kept
@@ -2036,7 +2048,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // or effort if only those are wrong, else it is unavailable, its sideworkers and scout runs with it: paused at
       // once (its mailbox kept, its queue with it), its VM stopped below and kept, its session never reset.
       // A workspace held runs none of its agents: each unavailable, needing its workspace.
-      const effective = withHeldWorkspaces(placeEffective(agents, household, knownChannelKinds(), lastOf), heldHouses);
+      const effective = withHeldWorkspaces(placeEffective(agents, household, knownChannelKinds(), lastOf), holding);
       const pausing = pauseFor(effective.unavailable);
       const wasPlaced = new Set(placed.map((pet) => `${pet.house}/${pet.pet}`));
       // Failed before its publication completed: what this paused is let go again (`rollBack`), as there.
@@ -2087,10 +2099,7 @@ export async function startDaemon(deps: DaemonDeps) {
       timezone = householdTimezone(household.timezone);
       crons?.setTimezone(timezone);
       appliedHousehold = household;
-      // What applied of each workspace is what it is kept at, should its config not apply later: a held one has none.
-      keptHouses = keeping;
-      for (const name of [...lastApplied.keys()]) if (!written.houses.some((house) => house.name === name)) lastApplied.delete(name);
-      for (const house of configured.houses) if (!heldHouses.has(house.name)) lastApplied.set(house.name, house);
+      heldHouses = holding;
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
       for (const pet of wanted) placedOnce.add(`${pet.house}/${pet.pet}`);
       for (const { house, pet, state } of unavailable) if (!notStarted.has(`${house}/${pet}`)) notStarted.set(`${house}/${pet}`, `unavailable: needs its ${state.needs}: ${state.reason}`);
@@ -2107,7 +2116,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const homes = homeProblems(knownChannelKinds(), running(houses));
       for (const warning of homes) events.info(warning);
       const placementWarnings = [
-        ...[...keeping.values()].map((kept) => `workspace ${kept.house}: ${keptText(kept)}`),
+        ...[...holding].map(([house, reason]) => `workspace ${house} ${pausedWords(reason)}`),
         // A held workspace's agents: said once, for the workspace.
         ...unavailable.filter(({ state }) => state.needs !== "workspace").map(({ house, pet, state }) => `workspace ${house}: ${roleWord(household, house, pet)} ${pet} is unavailable: needs its ${state.needs}: ${state.reason}`),
         ...onLast.map(({ house, pet, state }) => `workspace ${house}: bot ${pet} runs on its last working ${state.needs}: ${state.reason}`),
@@ -2228,17 +2237,14 @@ export async function startDaemon(deps: DaemonDeps) {
           const found = off ?? last;
           return found && { state: off ? "unavailable" : "last-working", needs: found.state.needs, reason: found.state.reason };
         },
-        keptWorkspace: (house) => {
-          const kept = keptHouses.get(house);
-          return kept && { reason: kept.reason, last: kept.last };
-        },
+        heldWorkspace: (house) => heldHouses.get(house),
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),
           endedRuns: (house) => scouts.list(house).filter((run) => ["done", "failed", "cancelled"].includes(run.status))
             .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent })),
           // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens.
-          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, [...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens()]) : [],
+          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, [...lastRead ? chatSecrets(lastRead) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens()]) : [],
         }),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,
@@ -2278,7 +2284,7 @@ export async function startDaemon(deps: DaemonDeps) {
         forgetSignin: (key) => signinState.lock(key, () => signinStore.remove(key)), // after any renewal of it
         credentialTimes,
         generatedTokens,
-        secretValues: () => appliedHousehold ? householdSecrets(appliedHousehold) : [],
+        secretValues: () => savedSecrets(),
         terminalSnapshot: async (house, pet, agent) => {
           const current = placed.find((item) => item.house === house && item.pet === pet && item.agent.name === agent);
           return current ? pets.terminalSnapshot(current) : undefined;
@@ -2339,7 +2345,7 @@ export async function startDaemon(deps: DaemonDeps) {
       if (webOff !== undefined) return { off: webOff };
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
-  }, { log: (line) => events.error(line), secrets: () => appliedHousehold ? householdSecrets(appliedHousehold) : [] });
+  }, { log: (line) => events.error(line), secrets: () => savedSecrets() });
   let agentApi: ReturnType<typeof serveAgentApi> | undefined;
   // A bot that keeps trying a host its policy does not allow: one line for the repeats, not one each.
   const denies = new DenyFolding((entry) => events.append({ type: "proxy", ...entry }));

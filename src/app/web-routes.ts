@@ -64,7 +64,6 @@ import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/ho
 import { ensureFolder, inspectFolder, mountable } from "../infra/volume-folders";
 import { join } from "node:path";
 import type { PetAvailability, VolumesView } from "./web-views";
-import type { KeptState } from "../core/kept-workspace";
 import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type FilesChoice, type Removal, type RemovalDeps } from "./deletions";
 import { homeVolume } from "./homes";
 
@@ -82,8 +81,8 @@ export interface WebRoutesDeps {
   homePlace?(house: string, pet: string): { channel: string; name: string; default: boolean } | undefined;
   /** How a bot runs when not as configured (unavailable, or on its last working settings); undefined when it does. */
   availability?(house: string, pet: string): PetAvailability | undefined;
-  /** Why the workspace's config as written cannot apply, and whether it is kept at its last working config; undefined when it applies. */
-  keptWorkspace?(house: string): KeptState | undefined;
+  /** Why the workspace is paused (its config as written cannot apply); undefined when it applies. */
+  heldWorkspace?(house: string): string | undefined;
   /** The web chat's API (`chatRoutes`). */
   chatRoutes?: (request: Request) => Promise<Response | undefined>;
   previews?: Pick<Previews, "list" | "close">;
@@ -361,7 +360,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         ...implied.map((host) => ({ host: formatAllowEntry(host), byAgent: true })),
       ],
       ...(deps.networkRequests ? { temporary: deps.networkRequests.active(house.name) } : {}),
-      ...((kept) => (kept ? { kept } : {}))(deps.keptWorkspace?.(house.name)),
+      ...((paused) => (paused === undefined ? {} : { paused }))(deps.heldWorkspace?.(house.name)),
       owners: house.people.owners.map((owner) => ({ platform: owner.platform, id: owner.id, note: owner.note ?? null, problem: ownerProblem(deps.platforms, owner) ?? null })),
       channels: house.channels.map((channel) => ({
           kind: channel.kind,

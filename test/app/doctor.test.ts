@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { messengerSetup } from "../../src/app/channel-fields";
-import { doctor, keptFindings, placementFindings, type DoctorDeps } from "../../src/app/doctor";
+import { doctor, heldFindings, placementFindings, type DoctorDeps } from "../../src/app/doctor";
 import { VERSION } from "../../src/app/version";
 import { ConfigStore } from "../../src/infra/config-store";
 import { resolvePaths } from "../../src/infra/paths";
@@ -128,8 +128,8 @@ test("an owner the config names wrong, or bots past the budget, fail their works
   const findings = await check();
   expect(findings.find((finding) => finding.text.startsWith("config:"))?.text).toStartWith("config: valid, workspaces: work, home, play");
   expect(findings.filter((finding) => finding.text.startsWith("workspace "))).toEqual([
-    { ok: false, text: "workspace work: its config cannot apply: an owner on telegram: '@oleg' is not a Telegram user id (A number; @userinfobot tells yours.) (Household keeps it at its last working config, or does not start it, until this is fixed)" },
-    { ok: false, text: "workspace home: its config cannot apply: its bots, sideworkers and scouts take 4 vCPU, more than its budget of 2 vCPU: lower a bot's size, turn a bot off, close a sideworker or scout, or raise the workspace's budget (Household keeps it at its last working config, or does not start it, until this is fixed)" },
+    { ok: false, text: "workspace work: its config cannot apply: an owner on telegram: '@oleg' is not a Telegram user id (A number; @userinfobot tells yours.) (Household pauses it until this is fixed: its bots wait)" },
+    { ok: false, text: "workspace home: its config cannot apply: its bots, sideworkers and scouts take 4 vCPU, more than its budget of 2 vCPU: lower a bot's size, remove a bot, close a sideworker or scout, or raise the workspace's budget (Household pauses it until this is fixed: its bots wait)" },
   ]);
 });
 
@@ -285,17 +285,11 @@ test("what the daemon says of bots that do not run as configured: unavailable fo
   ]);
 });
 
-test("what the daemon says of a workspace whose config cannot apply: kept at its last working config, or not started; its bots are not named one by one", () => {
+test("what the daemon says of a paused workspace, and why; its bots are not named one by one", () => {
   const status = {
-    workspacesKept: [
-      { house: "work", reason: "an owner on telegram: '@oleg' is not a Telegram user id", last: true },
-      { house: "home", reason: "an owner on telegram: '@vera' is not a Telegram user id", last: false },
-    ],
+    workspacesHeld: [{ house: "home", reason: "an owner on telegram: '@vera' is not a Telegram user id" }],
     unavailable: [{ house: "home", pet: "cat", needs: "workspace" as const, reason: "an owner on telegram: '@vera' is not a Telegram user id" }],
   };
-  expect(keptFindings(status)).toEqual([
-    { ok: false, text: "workspace work: kept at its last working config: an owner on telegram: '@oleg' is not a Telegram user id (what you add or change waits until this is fixed; what you remove goes at once)" },
-    { ok: false, text: "workspace home: not started: an owner on telegram: '@vera' is not a Telegram user id (it has not run since Household started, so its bots wait, stopped with everything of theirs kept, until this is fixed)" },
-  ]);
+  expect(heldFindings(status)).toEqual([{ ok: false, text: "workspace home is paused: an owner on telegram: '@vera' is not a Telegram user id. Its bots wait; fix it and it starts." }]);
   expect(placementFindings(status)).toEqual([]);
 });

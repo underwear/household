@@ -14,6 +14,9 @@ import type { SideworkerWorktree } from "./sideworker-workspace";
 import type { PostedNotice } from "../core/channel";
 import { cardText, html } from "../core/card";
 import { HouseholdError } from "../core/errors";
+
+/** What a bot is told of a paused workspace: that, never why (the reason is its owner's). */
+const PAUSED = "This workspace is paused: no sideworker can start in it now";
 import { botErrors, failureLog, type BotErrors } from "./bot-errors";
 
 /** Resolved adapter settings captured at spawn; credential values never enter worker state. */
@@ -112,6 +115,11 @@ export interface SideworkerDeps {
   /** The incarnation the home under the name is recorded as owned by now. */
   homeOwner?(house: string, name: string): string | undefined;
   configured(): Promise<Household>;
+  /**
+   * Why the workspace (its config `house`, as just read) is paused: its config cannot apply, its agents wait. No worker
+   * is admitted in it meanwhile. Undefined when it runs.
+   */
+  paused?(house: House): string | undefined;
   reload(): Promise<unknown>;
   /**
    * The worker's VM and Docker disk are to go (a deletion intent, app/deletions.ts): said before the reload that
@@ -358,6 +366,7 @@ export class Sideworkers {
       const house = config.houses.find(item => item.name === caller.house);
       const parent = house?.pets.find(item => item.name === caller.pet);
       if (!house || !parent || parent.enabled === false) throw new HouseholdError("Only an enabled bot may spawn sideworkers");
+      if (this.deps.paused?.(house) !== undefined) throw new HouseholdError(PAUSED);
       if (!houseFeatures(house).sideworkers) throw new HouseholdError("Sideworkers are disabled in this workspace. Ask your human to enable them in Workspace Settings.");
       if (input.profile !== undefined && (typeof input.profile !== "string" || !input.profile)) throw new HouseholdError("profile must name a configured workspace sideworker profile");
       const selected = input.profile === undefined ? parent : house.sideworkerProfiles?.find(profile => profile.name === input.profile);
@@ -431,6 +440,7 @@ export class Sideworkers {
         // The saved config as it is after that wait: from here to the record taking the name there is no await.
         const latest = (await this.deps.configured()).houses.find(h => h.name === caller.house);
         if (!latest) throw new HouseholdError("Workspace was removed");
+        if (this.deps.paused?.(latest) !== undefined) throw new HouseholdError(PAUSED);
         if (latest.pets.some(pet => pet.name === name) || this.worker(caller.house, name)) throw new HouseholdError("This worker name is in use by a running sideworker or a bot; close it first or choose another name");
         // Still the bot that asked, and active: one deleted (or put in another's place) meanwhile spawns nothing.
         stillAsked();

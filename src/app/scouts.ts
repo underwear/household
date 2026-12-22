@@ -18,12 +18,21 @@ import { withoutHidden } from "../core/hidden-text";
 import { channelKey, parsePlaceKey, petPlaceKey } from "../core/channels";
 import { quietly } from "./quietly";
 import { HouseholdError } from "../core/errors";
+import { pausedWords } from "../core/resource-state";
+
+/** What a bot is told of a paused workspace: that, never why (the reason is its owner's). */
+const PAUSED = "This workspace is paused: no scout can start in it now";
 import { valuesRedactor } from "../core/redact";
 import type { HomeHandle } from "./homes";
 
 export interface ScoutDeps {
   otherAllocations?(house: string): ResourceAllocation[];
   store: KeyValueStore; configured(): Promise<Household>;
+  /**
+   * Why the workspace (its config `house`, as just read) is paused: its config cannot apply, its agents wait. No run
+   * is admitted, prepared or launched in it meanwhile. Undefined when it runs.
+   */
+  paused?(house: House): string | undefined;
   /**
    * Where a run's caller is, as Chat validated it (`Chat.spawnPlace`): the channel, the place it is in and that place's
    * public id. Throws when there is none it may spawn from.
@@ -257,7 +266,7 @@ export class Scouts {
     return r;
   }
   private self(c: PetIdentity) { const r=this.require(c,c.pet); if (terminal(r.status)) throw new HouseholdError("This scout has ended"); return r; }
-  private async house(c: PetIdentity) { const h=(await this.deps.configured()).houses.find(h=>h.name===c.house); if (!h || !houseFeatures(h).scouts || !h.pets.some(p=>p.name===c.pet && p.enabled!==false)) throw new HouseholdError("Scouts are disabled or caller is not an enabled bot"); return h; }
+  private async house(c: PetIdentity) { const h=(await this.deps.configured()).houses.find(h=>h.name===c.house); if (!h || !houseFeatures(h).scouts || !h.pets.some(p=>p.name===c.pet && p.enabled!==false)) throw new HouseholdError("Scouts are disabled or caller is not an enabled bot"); if (this.deps.paused?.(h)!==undefined) throw new HouseholdError(PAUSED); return h; }
   enabled(c: PetIdentity, houses: House[]) { return !!houses.find(h=>h.name===c.house && houseFeatures(h).scouts && h.pets.some(p=>p.name===c.pet)); }
   /** Blueprints a pet may call by name: what they are for, the shared capabilities they tick (their own stays unnamed), and whether it runs them as routine. */
   async catalog(c: PetIdentity) { const house=await this.house(c); return (house.scouts??[]).map(scout=>({name:scout.name,title:scout.title,description:scout.description,capabilities:scout.capabilities,network:scoutNetworkWords(scout,house.capabilities??[]),...(routineFor(scout,house.capabilities??[],c.pet)?{routine:true}:{})})); }
@@ -418,6 +427,8 @@ export class Scouts {
   async ownerSpawn(house:string,scout:string,input:{task:unknown;pet?:unknown;place?:unknown;placement?:unknown}) {
     const h=(await this.deps.configured()).houses.find(each=>each.name===house);
     if(!h)throw new HouseholdError("Unknown workspace");
+    const paused=this.deps.paused?.(h);
+    if(paused!==undefined)throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
     if(input.pet!==undefined&&(typeof input.pet!=="string"||!input.pet))throw new HouseholdError("'pet' must name a bot of the workspace");
     const enabled=h.pets.filter(p=>p.enabled!==false); // the config's: bots only
     const pet=(input.pet as string|undefined)??(enabled.find(p=>h.channels.some(ch=>ch.pets.includes(p.name)))??enabled[0])?.name;
@@ -446,6 +457,8 @@ export class Scouts {
     if(terminal(r.status))return;
     const h=(await this.deps.configured()).houses.find(h=>h.name===r.house);
     if(!h||!houseFeatures(h).scouts){await this.end(r,"cancelled");return;}
+    // Its workspace paused since it was asked: nothing of it is prepared (no secret is read for it) or launched.
+    if(this.deps.paused?.(h)!==undefined){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its workspace is paused. Run it again once it runs.");return;}
     assertWorkspaceCapacity(h, [...this.allocations(r.house).filter(a => a.name !== r.id), ...this.deps.otherAllocations?.(r.house) ?? []], d.resources);
     // Its bot lost its access since it called it: nothing of the run is prepared or launched.
     // Checked synchronously right before each step (`lapsed`), never awaited between the check and the step.
@@ -970,6 +983,8 @@ export class Scouts {
     const r=await this.serial(async()=>{
       const config=await this.deps.configured(),h=config.houses.find(h=>h.name===house);
       if(!h||!houseFeatures(h).scouts)throw new HouseholdError("Scouts are disabled");
+      const paused=this.deps.paused?.(h);
+      if(paused!==undefined)throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
       const owner=capability.owner?h.scouts?.find(s=>s.name===capability.owner):undefined,runtime=scoutRuntime(h,owner);
       if(!runtime.agent)throw new HouseholdError(owner?"Choose a harness first (Scouts → Settings, or this scout's own)":"Choose the scouts' harness first (Scouts → Settings)");
       assertWorkspaceCapacity(h, [...this.allocations(house), ...this.deps.otherAllocations?.(house) ?? []], runtime.resources);

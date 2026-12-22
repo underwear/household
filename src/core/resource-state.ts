@@ -28,11 +28,16 @@ export interface Unavailable {
  * What an unavailable bot is missing, as its owner names it: a harness this build has, a model of its harness, a
  * reasoning effort its model takes, a permission mode of its harness, settings its harness has, a key it can run on;
  * for a sideworker or a scout run, its bot (unavailable itself); for any agent of a workspace whose config cannot apply
- * and that has applied nothing since Household started (an owner its platform cannot have, more than its budget), that
- * workspace.
+ * (an owner its platform cannot have, more than its budget: the workspace is paused), that workspace.
  */
 export const RESOURCE_NEEDS = ["harness", "model", "reasoning effort", "permission mode", "settings", "key", "bot", "workspace"] as const;
 export type ResourceNeed = (typeof RESOURCE_NEEDS)[number];
 
 /** A resource unavailable until `needs` is put right, for `reason`. */
 export const unavailable = (needs: ResourceNeed, reason: string): Unavailable => ({ kind: "unavailable", needs, reason });
+
+/**
+ * A paused workspace (its config cannot apply: an owner its platform cannot have, more than its budget) as its owner is
+ * told, after "workspace <name> " or "This workspace ": why, and what comes of it.
+ */
+export const pausedWords = (reason: string) => `is paused: ${reason}. Its bots wait; fix it and it starts.`;
