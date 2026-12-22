@@ -152,7 +152,8 @@ async function present(deps: OnboardDeps, household: Household): Promise<string[
 
 /** A channel in a word or two: a Telegram one by its bot's @username, when Telegram tells; else its kind's label. */
 async function channelName(deps: OnboardDeps, channel: House["channels"][number]): Promise<string> {
-  const token = (channel as { token?: string }).token;
+  // One this build cannot read: its token is only what the file holds there, and is never sent to Telegram.
+  const token = channel.unavailable ? undefined : (channel as { token?: string }).token;
   const bot = channel.kind.startsWith("telegram") && token ? await deps.botName(token).catch(() => undefined) : undefined;
   return bot ?? CHANNELS.find((each) => each.kind === channel.kind)?.label ?? channel.kind;
 }
@@ -322,7 +323,7 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
   t.say(`${green("✓")} ${bot}.`);
   const needsGroup = chosen.kind === "telegram-group";
   const identity = token.split(":")[0];
-  const running = (await config.load()).houses.some((each) => each.channels.some((channel) => (channel as { token?: string }).token?.split(":")[0] === identity));
+  const running = (await config.load()).houses.some((each) => each.channels.some((channel) => !channel.unavailable && (channel as { token?: string }).token?.split(":")[0] === identity));
   let contact: Contact | undefined;
   let group: FoundGroup | undefined;
   if (running) {

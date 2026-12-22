@@ -115,7 +115,7 @@ export async function checkFields(
   checks: ChannelChecks,
   kind: string,
   given: Record<string, string>,
-  { household, house, chat, ref }: { household: Household; house: string; chat?: string; ref: (index: number, channels: readonly ChannelConfig[]) => string },
+  { household, house, chat, ref }: { household: Household; house: string; chat?: string; ref: (household: Household, house: string, index: number) => string },
 ): Promise<{ own: Record<string, string>; also: AlsoChannel[] }> {
   const own: Record<string, string> = { ...given };
   const also: AlsoChannel[] = [];
@@ -123,7 +123,7 @@ export async function checkFields(
   if (spec?.builtin) throw new HouseholdError(builtinRefusal(spec.label));
   const current = household.houses.find((each) => each.name === house)?.channels.find((channel) => channel.chat === chat);
   // Every channel's id as read now, before any check waits on its service.
-  const ids = new Map(household.houses.map((each) => [each.name, each.channels.map((_, index) => ref(index, each.channels))]));
+  const ids = new Map(household.houses.map((each) => [each.name, each.channels.map((_, index) => ref(household, each.name, index))]));
   for (const [key, raw] of Object.entries(given)) {
     const check = checks.get(kind)?.get(key);
     if (!check) continue;

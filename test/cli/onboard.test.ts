@@ -79,7 +79,7 @@ function setup(overrides: Partial<OnboardDeps> = {}) {
     return io;
   };
   const house = async (name = "home") => (await config.load()).houses.find((each) => each.name === name)!;
-  return { config, calls, run, house };
+  return { config, calls, run, house, paths };
 }
 
 /** The group the bot is found in. */
@@ -292,4 +292,18 @@ test("a group stuck on something: another group's id can be typed at the check, 
   expect(checked).toEqual(["-5198099867", GROUP]);
   expect(io.said()).toContain("a negative number starting with -100");
   expect((await house()).channels).toMatchObject([{ kind: "telegram-group", chat: GROUP }]);
+});
+
+test("run again with a channel whose settings its kind refuses: its token is never sent to Telegram to name its bot", async () => {
+  const asked: string[] = [];
+  const { config, run, paths } = setup({ botName: async (token) => { asked.push(token); return BOTS[token]!; } });
+  await run(FIRST);
+  const unread = "9999:unread-token-of-a-broken-channel";
+  const text = await Bun.file(paths.configFile).text();
+  await Bun.write(paths.configFile, text.replace("    channels:\n", `    channels:\n      - { kind: telegram-private, token: "${unread}", chat: not-a-chat }\n`));
+  expect((await config.load()).houses[0]!.channels[0]!.unavailable?.cause).toBe("fields");
+  asked.length = 0;
+  await run(["", "", "", "n"]).catch(() => undefined);
+  expect(asked.length).toBeGreaterThan(0);
+  expect(asked).not.toContain(unread);
 });
