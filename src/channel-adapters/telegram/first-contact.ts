@@ -14,10 +14,10 @@ interface Update {
  * What a group still needs to be a channel with a topic per bot: Topics on (which makes it a supergroup), and the
  * bot an administrator that may manage topics and delete messages (as the channel checks when it opens).
  */
-export async function groupProblems(api: BotApi, chat: string | number): Promise<FoundGroup> {
-  const info = await api.call<{ id: number; type: string; title?: string; is_forum?: boolean }>("getChat", { chat_id: chat });
-  const me = await api.call<{ id: number }>("getMe", {});
-  const member = await api.call<{ status: string; can_manage_topics?: boolean; can_delete_messages?: boolean }>("getChatMember", { chat_id: chat, user_id: me.id });
+export async function groupProblems(api: BotApi, chat: string | number, signal?: AbortSignal): Promise<FoundGroup> {
+  const info = await api.call<{ id: number; type: string; title?: string; is_forum?: boolean }>("getChat", { chat_id: chat }, { signal });
+  const me = await api.call<{ id: number }>("getMe", {}, { signal });
+  const member = await api.call<{ status: string; can_manage_topics?: boolean; can_delete_messages?: boolean }>("getChatMember", { chat_id: chat, user_id: me.id }, { signal });
   const problems: string[] = [];
   if (info.type !== "supergroup" || !info.is_forum) problems.push("turn on Topics in the group's settings");
   if (member.status !== "administrator") problems.push("make the bot an administrator of the group, with Manage topics and Delete messages");
@@ -57,10 +57,10 @@ export async function watchSetup(token: string, { apiBase, timeoutMs = 180_000, 
   const moved = new Set<number>();
   const ready = () => !!contact && (!group || (!!found && found.problems.length === 0));
   const seeGroup = async (chat: Chat) => {
-    if (!group || (chat.type !== "group" && chat.type !== "supergroup")) return;
+    if (signal?.aborted || !group || (chat.type !== "group" && chat.type !== "supergroup")) return;
     if (moved.has(chat.id) || (chat.type === "group" && foundSuper)) return;
     try {
-      found = await groupProblems(api, chat.id);
+      found = await groupProblems(api, chat.id, signal); // stopped, it asks Telegram nothing more
     } catch {
       return; // the bot is not in it (any more), or Telegram did not answer: the next update says again
     }
@@ -105,7 +105,7 @@ export async function watchSetup(token: string, { apiBase, timeoutMs = 180_000, 
       }
       await seeUpdate(update);
     }
-    if (updates.length) await api.call("getUpdates", { offset, timeout: 0 }).catch(() => undefined);
+    if (updates.length) await api.call("getUpdates", { offset, timeout: 0 }, { signal }).catch(() => undefined);
     if (ready()) return "done";
   }
   return "timeout";

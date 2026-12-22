@@ -41,6 +41,8 @@ export function everyWords(seconds: number): string {
 export function inboxState({ inbox, status }: InboxView): { tone: string; label: string } {
   if (!inbox.enabled) return { tone: "off", label: "Paused" };
   if (status.running) return { tone: "busy", label: "Checking…" };
+  // Its messenger bot is still read by another part of Household: it reads the moment that stops.
+  if (status.waiting) return { tone: "busy", label: "Waiting for its bot" };
   if (status.error) return status.failures >= 3 ? { tone: "danger", label: "Needs attention" } : { tone: "busy", label: "Retrying" };
   if (!status.initialized) return { tone: "busy", label: "First check soon" };
   return { tone: "idle", label: "Watching" };
@@ -220,6 +222,11 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                         })
                       )}
                     </span>
+                    {status.waiting && inbox.enabled && (
+                      <span className="inbox-problem">
+                        <span className="faint">{status.waiting}: it reads the moment that stops.</span>
+                      </span>
+                    )}
                     {status.error && inbox.enabled && (
                       <span className="inbox-problem">
                         <span className="error">{status.error}</span>

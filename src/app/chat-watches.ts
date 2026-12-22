@@ -4,7 +4,7 @@ import { shownChatTitle, type WatchChats } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import { redactValues } from "../core/redact";
 import { NotFoundError } from "../infra/config-store";
-import { ownerWords, type BotReservations } from "./bot-reservations";
+import type { BotReservations } from "./bot-reservations";
 
 /** How long a watch reads its bot's updates at most, and how many. */
 export const WATCH_MS = 2 * 60_000;
@@ -46,7 +46,7 @@ export interface ChatWatchView {
 
 export interface ChatWatchDeps {
   /** The one reservation per bot (`BotReservations`). */
-  reservations: Pick<BotReservations, "ownerOf" | "take">;
+  reservations: Pick<BotReservations, "take">;
   /**
    * What the house's open channels on `bot` see, and whether one of them is open; undefined when none of the house's
    * channels (as applied) is on it (`Chat.seenChats`).
@@ -107,19 +107,20 @@ export class ChatWatches {
   }
 
   /**
-   * A list of `bot`'s chats for house `house` (its token checked already): its channels' view when one of them runs it,
-   * else a watch of it, once whatever read it before has stopped. Refused when another workspace's channel, or an
-   * inbox, reads it.
+   * A list of `bot`'s chats for house `house` (its token checked already): its channels' view when one of them (as
+   * applied) is on it, else a watch of it under the bot's lock, refused while anything else reads or wants to read it
+   * (another workspace's channel, an inbox). `configured`: the config gives the bot a channel of this house, which then
+   * must run (not yet: refused, never watched meanwhile).
    */
-  async start(house: string, { token, bot, platform, watcher }: WatchedBot): Promise<string> {
+  async start(house: string, { token, bot, platform, watcher }: WatchedBot, configured = false): Promise<string> {
     await this.sweep();
-    const owner = this.deps.reservations.ownerOf(bot);
-    if (owner && !(owner.kind === "channel" && owner.house === house)) throw new HouseholdError(`${ownerWords(owner)} reads this bot, and a bot has one reader: its groups are not listed here`);
+    const live = this.deps.live(house, bot) !== undefined;
+    if (configured && !live) throw new HouseholdError("this bot's channel is not running yet (Household has not applied it): wait for it to run, then ask again");
     for (const [id] of [...this.watches.entries()].sort(([, a], [, b]) => a.at - b.at).slice(0, Math.max(0, this.watches.size - MAX_WATCHES + 1))) await this.end(id);
     const id = randomUUID();
-    const watch: Watch = { house, token, bot, platform, abort: new AbortController(), running: Promise.resolve(), status: owner ? "live" : "watching", chats: [], at: this.now() };
-    if (!owner) {
-      const release = await this.deps.reservations.take(bot, { kind: "watch", stop: (why) => this.halt(watch, why) });
+    const watch: Watch = { house, token, bot, platform, abort: new AbortController(), running: Promise.resolve(), status: live ? "live" : "watching", chats: [], at: this.now() };
+    if (!live) {
+      const release = await this.deps.reservations.take(bot, { kind: "watch", stop: (why) => void this.halt(watch, why) });
       this.read(watch, watcher, release);
     } else delete watch.token;
     this.watches.set(id, watch);

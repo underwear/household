@@ -32,7 +32,7 @@ afterEach(async () => {
  * inbox); and, given, workspace home with its DM and a feed inbox posting there.
  */
 const yaml = ({ group, inbox, inboxName = "updates", home = false }: { group: boolean; inbox?: string; inboxName?: string; home?: boolean }) =>
-  `daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: {allow: []}\n    features: {inboxes: true}\n` +
+  `daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  lab:\n    network: {allow: []}\n  work:\n    network: {allow: []}\n    features: {inboxes: true}\n` +
   `    channels:\n      - {kind: telegram-dm, token: "${DM}", chat: 1, pets: []}\n${group ? `      - {kind: telegram-plain-group, token: "${X}", chat: -42, pets: []}\n` : ""}` +
   (inbox ? `    inboxes:\n      - {name: ${inboxName}, title: Updates, enabled: true, intervalSeconds: 60, channel: "1", pets: [], source: {kind: telegram-bot, token: "${inbox}"}}\n` : "") +
   (home ? `  home:\n    network: {allow: []}\n    features: {inboxes: true}\n    channels:\n      - {kind: telegram-dm, token: "${HOME}", chat: 2, pets: []}\n    inboxes:\n      - {name: feed, title: Feed, enabled: true, intervalSeconds: 60, initial: latest, channel: "2", pets: [], source: {kind: rss, url: "https://feeds.example.com/news"}}\n` : "");
@@ -61,10 +61,12 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
   const feedReads: number[] = [];
   const lockOf = (bot: string) => reservations.holderOf(`telegram:${bot}`)?.kind;
   api.hooks.getUpdates = (bot, params) => {
-    // A channel's poll asks for presses; an inbox's read does not.
-    if (!params.allowed_updates?.includes("callback_query")) return;
-    if ((inboxReading.get(bot) ?? 0) > 0) violations.push(`a channel read bot ${bot} while an inbox read it`);
-    if (lockOf(bot) !== "channel") violations.push(`a channel read bot ${bot} without its lock (${lockOf(bot)})`);
+    // A channel's poll asks for presses; an inbox's read (checked as it begins, below) asks for []; the rest is a
+    // reader for a while's (a list of the bot's groups, the setup's wait), its last confirmation asking for nothing.
+    const kinds = params.allowed_updates?.includes("callback_query") ? ["channel"] : Array.isArray(params.allowed_updates) && params.allowed_updates.length === 0 ? undefined : ["watch", "setup"];
+    if (!kinds) return;
+    if ((inboxReading.get(bot) ?? 0) > 0) violations.push(`a ${kinds[0]} read bot ${bot} while an inbox read it`);
+    if (!kinds.includes(lockOf(bot) ?? "")) violations.push(`a ${kinds[0]} read bot ${bot} without its lock (${lockOf(bot)})`);
   };
   const inboxPoller: Poller = async (source, _cursor, _initial, signal) => {
     if (source.kind === "rss") {
@@ -109,8 +111,10 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
     const answer = await call("POST", `/api/houses/work/inboxes/${name}/poll`);
     return answer.status < 300 ? "polled" : (answer.body as { error: string }).error;
   };
-  /** What work's inbox `name` last said went wrong; undefined when nothing did. */
-  const inboxError = async (name: string) => ((await call("GET", "/api/houses/work/inboxes")).body as { inbox: { name: string }; status: { error?: string } }[]).find((each) => each.inbox.name === name)?.status.error;
+  /** How work's inbox `name` is now: what last went wrong, how many checks failed, what it waits for. */
+  const inboxStatus = async (name: string) => ((await call("GET", "/api/houses/work/inboxes")).body as { inbox: { name: string }; status: { error?: string; failures: number; waiting?: string } }[]).find((each) => each.inbox.name === name)?.status;
+  /** Why workspace `house`'s channel of chat `chat` does not receive now; null: it does. */
+  const channelProblem = async (house: string, chat: string) => ((await call("GET", `/api/houses/${house}`)).body as { channels: { chat: string; problem: string | null }[] }).channels.find((each) => each.chat === chat)?.problem;
   let warnings: string[] = [];
   /** A reload of `next` that fails on the way (reading the VMs, after the channels changed); or that goes through. */
   const reload = async (next: string, fail = false) => {
@@ -125,7 +129,7 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
   const reads = (bot: string) => api.calls.filter((each) => each.method === "getUpdates" && each.bot === bot).length;
   /** Where in the calls the channels' reads of `bot` are. */
   const channelReads = (bot: string) => api.calls.flatMap((each, at) => (each.method === "getUpdates" && each.bot === bot && each.params.allowed_updates?.includes("callback_query") ? [at] : []));
-  return { api, reservations, inboxError, inboxReads, inboxEnds, inboxReading, violations, feedReads, listToken, pollInbox, reload, reads, channelReads, warnings: () => warnings };
+  return { api, call, reservations, inboxStatus, channelProblem, inboxReads, inboxEnds, inboxReading, violations, feedReads, listToken, pollInbox, reload, reads, channelReads, warnings: () => warnings };
 }
 
 /** A read held up until released: `wait` for the read to take, `release` to let it end. */
@@ -189,75 +193,134 @@ test("a slow delivery in another workspace's inbox, stopped by the same reload, 
   expect(violations).toEqual([]);
 }, 15_000);
 
-test("an inbox read that never stops: the channel taking its bot does not start within the wait, the reload goes on and says so, and the next reload tries again", async () => {
+test("a channel whose bot's old reader is slow to stop waits for it in the background: after the wait it says so and is not running, then reads by itself, no reload, the problem gone", async () => {
   const read = held();
-  const { api, inboxReads, reload, channelReads, warnings, violations } = await daemon(yaml({ group: false, inbox: X }), { hang: read.take, waitMs: 300 });
+  const { api, inboxReads, reload, channelReads, channelProblem, warnings, violations } = await daemon(yaml({ group: false, inbox: X }), { hang: read.take, waitMs: 300 });
   stops.push(() => read.release()); // before the daemon stops: its inbox read ends then
   await waitFor(() => inboxReads.includes("222"), 5000);
   const at = Date.now();
   expect(await reload(yaml({ group: true }))).toBe("applied");
-  expect(Date.now() - at).toBeLessThan(2000);
-  const told = "workspace work's channel Telegram Bot Group: workspace work's inbox updates still reads its bot, so it does not start yet; the next reload tries again";
-  expect(warnings()).toEqual([told]);
-  await Bun.sleep(300);
-  expect(channelReads("222")).toEqual([]); // the group's channel did not read the bot
-  expect(channelReads("111").length).toBeGreaterThan(0); // the rest of the reload went on
-  // Tried again while the read is still under way: still not.
-  expect(await reload(yaml({ group: true }))).toBe("applied");
-  expect(warnings()).toEqual([told]);
-  expect(channelReads("222")).toEqual([]);
-  // The read ends at last: the next reload starts the channel.
-  read.release();
-  expect(await reload(yaml({ group: true }))).toBe("applied");
+  expect(Date.now() - at).toBeLessThan(2000); // the reload waits on no lock
   expect(warnings()).toEqual([]);
+  await Bun.sleep(500); // past the wait
+  const waiting = "waiting for workspace work's inbox updates to stop reading this bot";
+  expect(await channelProblem("work", "-42")).toBe(waiting);
+  expect(channelReads("222")).toEqual([]); // the group's channel does not read the bot
+  expect(channelReads("111").length).toBeGreaterThan(0); // the rest of the reload went on
+  // Another reload meanwhile says the same, truthfully, and changes nothing.
+  expect(await reload(yaml({ group: true }))).toBe("applied");
+  expect(warnings()).toEqual([`workspace work, channel Telegram Bot Group: ${waiting}`]);
+  // The old read settles: the channel reads by itself, no reload, and its problem is gone.
+  read.release();
   await waitFor(() => channelReads("222").length > 0, 5000);
+  expect(await channelProblem("work", "-42")).toBeNull();
   expect(api.conflicts).toEqual([]);
   expect(violations).toEqual([]);
 }, 15_000);
 
-test("a failed apply, then a reload, while the old inbox read of the bot is still pending: the channel never reads beside it", async () => {
+test("a failed apply, then a reload, while the old inbox read of the bot is still pending: the channel never reads beside it, and reads once it settles", async () => {
   const read = held();
   const { api, inboxReads, reload, channelReads, violations } = await daemon(yaml({ group: false, inbox: X }), { hang: read.take, waitMs: 300 });
   stops.push(() => read.release());
   await waitFor(() => inboxReads.includes("222"), 5000);
-  // The apply fails after the channels changed: the channel opened, asked for its bot, and waited in vain.
+  // The apply fails after the channels changed: the channel opened, and waits for its bot.
   expect(await reload(yaml({ group: true }), true)).toBe("failed");
   await Bun.sleep(400);
   expect(channelReads("222")).toEqual([]);
-  // A reload that goes through, the old read still pending: the channel is now the configured owner, and still waits.
+  // A reload that goes through, the old read still pending: the channel still waits.
   expect(await reload(yaml({ group: true }))).toBe("applied");
   await Bun.sleep(400);
   expect(channelReads("222")).toEqual([]);
   read.release();
-  expect(await reload(yaml({ group: true }))).toBe("applied");
   await waitFor(() => channelReads("222").length > 0, 5000);
   expect(api.conflicts).toEqual([]);
   expect(violations).toEqual([]);
 }, 15_000);
 
-test("an inbox's bot given to another inbox, the old read still pending: the new inbox's reads wait, refused in time, retried, never beside it", async () => {
+test("an inbox's bot given to another inbox, the old read still pending: the new inbox waits (no error counted, no backoff), is refused a check meanwhile, and reads once the old one settles", async () => {
   const read = held();
-  const { api, inboxReads, inboxReading, reload, pollInbox, inboxError, violations } = await daemon(yaml({ group: false, inbox: X }), { hang: read.take, waitMs: 300 });
+  const { api, inboxReads, inboxReading, reload, pollInbox, inboxStatus, violations } = await daemon(yaml({ group: false, inbox: X }), { hang: read.take, waitMs: 300 });
   stops.push(() => read.release());
   await waitFor(() => inboxReads.includes("222"), 5000);
   expect(await reload(yaml({ group: false, inbox: X, inboxName: "other" }))).toBe("applied");
-  await Bun.sleep(400); // the new inbox's first check: its bot's lock not to be had
-  // Checked again (retried) while the old read is still pending: refused again, in time.
+  await Bun.sleep(500); // past the wait
+  const waiting = "waiting for workspace work's inbox updates to stop reading this bot";
+  expect(await inboxStatus("other")).toMatchObject({ failures: 0, waiting });
+  expect((await inboxStatus("other"))!.error).toBeUndefined();
+  // Checked now (its Check button) while the old read is still pending: refused, at once, nothing counted.
   for (let retry = 0; retry < 2; retry++) {
     const at = Date.now();
-    expect(await pollInbox("other")).toBe("polled");
-    expect(await inboxError("other")).toContain("Its bot is still being read by another part of this Household");
-    expect(Date.now() - at).toBeLessThan(2000);
+    expect(await pollInbox("other")).toBe(`This inbox is ${waiting}`);
+    expect(Date.now() - at).toBeLessThan(1000);
     expect(inboxReading.get("222")).toBe(1); // only the old read, still
   }
-  expect(inboxReads.filter((bot) => bot === "222")).toHaveLength(1);
+  expect(await inboxStatus("other")).toMatchObject({ failures: 0 });
   read.release();
-  await waitFor(() => inboxReading.get("222") === 0);
-  expect(await pollInbox("other")).toBe("polled");
-  expect(await inboxError("other")).toBeUndefined();
-  expect(inboxReads.filter((bot) => bot === "222")).toHaveLength(2);
+  await waitFor(() => inboxReads.filter((bot) => bot === "222").length === 2, 5000); // by itself, at its next tick
+  expect((await inboxStatus("other"))!.waiting).toBeUndefined();
   expect(api.conflicts).toEqual([]);
   expect(violations).toEqual([]);
+}, 15_000);
+
+test("an inbox switched to the bot a channel's poller still holds: it waits (no error, no backoff), says so, then reads", async () => {
+  const { api, reservations, inboxReads, reload, inboxStatus, violations } = await daemon(yaml({ group: false, inbox: Y }), { waitMs: 300 });
+  await waitFor(() => inboxReads.includes("333"), 5000);
+  // A channel's poller of bot X, slow to let go of it (its last read not settled yet).
+  const poller = new AbortController();
+  const release = await reservations.hold("telegram:222", { kind: "channel", words: () => "workspace work's channel Telegram Bot Group" }, poller.signal);
+  expect(await reload(yaml({ group: false, inbox: X }))).toBe("applied");
+  await Bun.sleep(500);
+  expect(await inboxStatus("updates")).toMatchObject({ failures: 0, waiting: "waiting for workspace work's channel Telegram Bot Group to stop reading this bot" });
+  expect(inboxReads).not.toContain("222");
+  release!();
+  await waitFor(() => inboxReads.includes("222"), 5000);
+  expect(await inboxStatus("updates")).toMatchObject({ failures: 0 });
+  expect((await inboxStatus("updates"))!.waiting).toBeUndefined();
+  expect(api.conflicts).toEqual([]);
+  expect(violations).toEqual([]);
+}, 15_000);
+
+test("an inbox holds its bot between its checks too: no reader for a while takes it then", async () => {
+  const { reservations, inboxReads, inboxReading } = await daemon(yaml({ group: false, inbox: X }), { waitMs: 300 });
+  await waitFor(() => inboxReads.includes("222"), 5000);
+  await waitFor(() => inboxReading.get("222") === 0); // between its checks (every minute)
+  expect(reservations.holderOf("telegram:222")?.kind).toBe("inbox");
+  for (const kind of ["watch", "setup"] as const) {
+    await expect(reservations.take("telegram:222", { kind, stop: () => {} })).rejects.toThrow("workspace work's inbox updates reads this bot, and a bot has one reader");
+  }
+}, 15_000);
+
+test("a setup wait holding a bot, then a reload gives the bot to a channel: the reload returns at once, the setup's lookups are cut short, the channel reads once they settled", async () => {
+  const { api, call, inboxReads, reload, channelReads, violations } = await daemon(yaml({ group: false, inbox: Y }));
+  await waitFor(() => inboxReads.includes("333"), 5000);
+  // The setup watches bot X for its owner and its group; the group's lookup is slow (a slow Telegram).
+  api.slow("getChat", 3000, "222");
+  api.push({ my_chat_member: { chat: { id: -1001234567890, type: "supergroup", title: "Family" } as { id: number }, date: 100, new_chat_member: { status: "administrator" } } }, X);
+  const started = await call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-group", token: X });
+  expect(started.status).toBe(201);
+  const { id } = started.body as { id: string };
+  await waitFor(() => api.calls.some((each) => each.method === "getChat" && each.bot === "222"), 5000);
+  const at = Date.now();
+  expect(await reload(yaml({ group: true, inbox: Y }))).toBe("applied");
+  expect(Date.now() - at).toBeLessThan(1000); // never waits on the setup
+  await waitFor(() => channelReads("222").length > 0, 5000);
+  expect(Date.now() - at).toBeLessThan(2500); // its lookup cut short, not waited out (three seconds)
+  expect((await call("GET", `/api/onboarding/telegram/${id}`)).body).toMatchObject({ status: "failed", error: "Household stopped watching the bot: workspace work's channel Telegram Bot Group reads this bot now" });
+  await Bun.sleep(200);
+  expect(api.conflicts).toEqual([]);
+  expect(violations).toEqual([]);
+}, 15_000);
+
+test("a channel's bot moved to another workspace is named as it is now, by whoever waits for it", async () => {
+  const { reservations, reload, channelReads } = await daemon(yaml({ group: true }));
+  await waitFor(() => channelReads("222").length > 0, 5000);
+  expect(reservations.holderOf("telegram:222")).toMatchObject({ kind: "channel" });
+  const named = () => (reservations.holderOf("telegram:222") as { words: () => string } | undefined)?.words();
+  expect(named()).toBe("workspace work's channel Telegram Bot Group");
+  // The group moves to workspace home, its bot and token the same.
+  const moved = yaml({ group: false }) + `  home:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-plain-group, name: Kitchen, token: "${X}", chat: -42, pets: []}\n`;
+  expect(await reload(moved)).toBe("applied");
+  await waitFor(() => named() === "workspace home's channel Kitchen", 5000);
 }, 15_000);
 
 /** A small seeded random: the same sequence every run. */
@@ -269,20 +332,27 @@ function seeded(seed: number) {
   };
 }
 
-test("whatever sequence of reloads, failed applies, checks and slow reads comes, at most one read of a bot is under way at once", async () => {
+test("whatever sequence of reloads, failed applies, checks, lists, aborts and slow reads comes, at most one read of a bot is under way at once", async () => {
   const random = seeded(42);
   const configs = [yaml({ group: true }), yaml({ group: false, inbox: X }), yaml({ group: false, inbox: X, inboxName: "other" }), yaml({ group: false }), yaml({ group: true, inbox: Y })];
-  const { api, reload, pollInbox, violations, inboxReads } = await daemon(configs[1]!, { slow: () => (random() < 0.7 ? Math.floor(random() * 1000) : 0), waitMs: 300 });
+  const { api, call, reload, pollInbox, violations, inboxReads } = await daemon(configs[1]!, { slow: () => (random() < 0.7 ? Math.floor(random() * 1000) : 0), waitMs: 300 });
   await waitFor(() => inboxReads.length > 0, 5000);
-  const checks: Promise<unknown>[] = [];
-  for (let step = 0; step < 20; step++) {
-    // A check of an inbox under way (not waited for), then a reload, failing now and then, in between reads.
-    if (random() < 0.6) checks.push(pollInbox(random() < 0.5 ? "updates" : "other").catch(() => undefined));
+  const pending: Promise<unknown>[] = [];
+  const lists: string[] = [];
+  for (let step = 0; step < 24; step++) {
+    // A check of an inbox under way (not waited for), a list of X's groups started or closed (a reader for a while),
+    // then a reload, failing now and then, in between reads.
+    if (random() < 0.5) pending.push(pollInbox(random() < 0.5 ? "updates" : "other").catch(() => undefined));
+    if (random() < 0.4) {
+      const answer = await call("POST", "/api/houses/lab/chat-watches", { kind: "telegram-plain-group", token: X });
+      if (answer.status === 201) lists.push((answer.body as { id: string }).id);
+    }
+    if (lists.length && random() < 0.4) pending.push(call("DELETE", `/api/houses/lab/chat-watches/${lists.shift()}`));
     await Bun.sleep(Math.floor(random() * 80));
     await reload(configs[Math.floor(random() * configs.length)]!, random() < 0.3);
     await Bun.sleep(Math.floor(random() * 200));
   }
-  await Promise.all(checks);
+  await Promise.all(pending);
   await Bun.sleep(1200);
   expect(violations).toEqual([]);
   expect(api.conflicts).toEqual([]);

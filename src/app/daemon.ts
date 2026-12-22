@@ -102,7 +102,7 @@ import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placePets, ty
 import { openChannels } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
-import { BotReservations, botOwners } from "./bot-reservations";
+import { BotReservations } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
 import { assertOwners, channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
@@ -838,10 +838,10 @@ export async function startDaemon(deps: DaemonDeps) {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
     live: active.incarnation,
-  }, (source, inbox, signal) => {
-    // A source that reads a messenger's bot reads it under the bot's one lock (`BotReservations`).
+  }, (source, inbox, signal, waiting) => {
+    // A source that reads a messenger's bot holds the bot's one lock for the inbox's whole run (`BotReservations`).
     const bot = inboxBotKey(source);
-    return bot === undefined ? Promise.resolve(null) : reservations.acquire(bot, { kind: "inbox", house: inbox.house, name: inbox.name }, signal);
+    return bot === undefined ? null : reservations.hold(bot, { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting);
   });
   const crons = deps.crons ? new Crons(deps.crons, delivery,
     (house, pet) => placed.some((item) => item.house === house && item.pet === pet && profileOf(item).crons),
@@ -1728,11 +1728,9 @@ export async function startDaemon(deps: DaemonDeps) {
       // Inboxes first: an inbox left, paused or removed checks and queues nothing more while the rest of the reload
       // (VMs, channels) takes its time, and what it queued for a bot is withdrawn now (and once more at the end). Only
       // inboxes already running in the same channel: a new one waits for its channel and bots, at the end.
-      // The bots this config gives a channel or an inbox: a reader for a while (a list of a bot's groups, the setup's
-      // wait) of one of them stops now, and none takes one. Who actually reads a bot is its lock's (`BotReservations`):
-      // each channel's poller and each inbox read takes it before it reads, so two never read one bot, whatever order
-      // this reload starts and stops them in.
-      await reservations.own(botOwners(houses, knownChannelKinds(), channelBotKey, inboxBotKey));
+      // Who reads a bot is its lock's (`BotReservations`): each channel's poller and each inbox takes it as it starts,
+      // in the background, and holds it for its whole run, so two never read one bot, whatever order this reload stops
+      // and starts them in; the reload waits on no lock.
       houseInboxes.setHouses(houses.map((house) => {
         const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
         return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
@@ -1762,16 +1760,12 @@ export async function startDaemon(deps: DaemonDeps) {
       for (const pet of wanted) placedOnce.add(`${pet.house}/${pet.pet}`);
       // Back to back: a channel's first message must find its pet's mailbox, and the mailboxes' notices the channel.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses));
-      // A channel whose bot another reader still read when its poller asked (an inbox's read slow to end): it does not
-      // read yet, said here, and the next reload tries again.
-      const handoffWarnings = await reservations.settle();
-      for (const warning of handoffWarnings) events.error(warning);
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       delivery.setPets(wanted);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
       const homes = homeProblems(knownChannelKinds(), houses);
       for (const warning of homes) events.info(warning);
-      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...homes, ...handoffWarnings, ...houses.flatMap((house) =>
+      const warnings = [...clashes, ...deletionWarnings, ...guarded.warnings, ...homes, ...houses.flatMap((house) =>
         house.channels.flatMap((channel) => {
           const problem = chat.problem(house.name, channelKey(channel));
           return problem === undefined ? [] : [`workspace ${house.name}, channel ${channelName(knownChannelKinds(), channel)}: ${problem}`];
@@ -1818,7 +1812,7 @@ export async function startDaemon(deps: DaemonDeps) {
     checkGroup: messengers.checkGroup,
     reserve: async (kind, token, stop) => {
       const bot = channelBotKey(kind, token);
-      return bot === undefined ? () => {} : reservations.take(bot, { kind: "setup", stop });
+      return bot === undefined ? () => {} : reservations.take(bot, { kind: "setup", stop: (why) => void stop(why) });
     },
     apply: applyConfig,
   });
@@ -1859,7 +1853,6 @@ export async function startDaemon(deps: DaemonDeps) {
         ...(deps.host ? { host: deps.host } : {}),
         onboarding,
         chatWatches,
-        reservations,
         chatWatchers: messengers.chatWatchers,
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),

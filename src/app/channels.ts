@@ -21,7 +21,7 @@ export interface ChannelDeps {
   /** The daemon's own listening ports (its web UI, its agent API): an HTTP endpoint never takes one. */
   reservedPorts?: () => Iterable<number>;
   /** The one lock per bot (`BotReservations`): a bot's poller takes it before it reads. None: nothing else reads bots. */
-  reservations?: Pick<BotReservations, "acquire">;
+  reservations?: Pick<BotReservations, "hold">;
 }
 
 /** The built-in channels every house has (`ChannelKindSpec.builtin`), by kind and chat: the web chat. */
@@ -72,12 +72,15 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
   let slackBots = new Map<string, SlackBot>();
   const slackIdentities = new Map<string, SlackBot>();
   let listeners = new Map<string, HttpListener>();
+  /** What each bot's poller is called now, by token: its workspace's first channel on it. */
+  let names = new Map<string, string>();
   /** Problems already logged, by `house/key`: a reload logs only what is new. */
   let logged = new Map<string, string>();
   return (houses) => {
     const opened = new Map<string, Map<string, Opened>>();
     const [nextChannels, nextBots, nextHeld, nextLogged] = [new Map<string, { token: string; channel: Channel }>(), new Map<string, TelegramBot>(), new Map<string, string>(), new Map<string, string>()];
     const nextSlackBots = new Map<string, SlackBot>();
+    const nextNames = new Map<string, string>();
     const slackHeld = new Map<string, string>();
     const slackApps = new Map<string, string>();
     const reserved = new Set(reservedPorts?.() ?? []);
@@ -210,10 +213,12 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
           telegramChats.add(address);
           tokens.set(id, token);
           const lock = channelBotKey(config.kind, token);
-          const holder = { kind: "channel" as const, house: house.name, name: channelName(knownChannelKinds(), config) };
+          // Who the bot's poller is, as the lock names it: read live (the bot kept while its workspace or channel changes).
+          if (!nextNames.has(token)) nextNames.set(token, `workspace ${house.name}'s channel ${channelName(knownChannelKinds(), config)}`);
+          const reader = { kind: "channel" as const, words: () => names.get(token) ?? "a channel of this Household" };
           const bot = nextBots.get(token) ?? bots.get(token) ?? new TelegramBot({
             name: `workspace ${house.name}`, token, state, log: events, apiBase: telegramApi,
-            ...(reservations && lock ? { hold: (signal: AbortSignal) => reservations.acquire(lock, holder, signal) } : {}),
+            ...(reservations && lock ? { hold: (signal: AbortSignal, waiting: (holder: string) => void) => reservations.hold(lock, reader, signal, waiting) } : {}),
           });
           nextBots.set(token, bot);
           const before = channels.get(name);
@@ -228,8 +233,7 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
       }
     }
     for (const house of houses) if (!opened.has(house.name)) opened.set(house.name, new Map());
-    // A poller that could not take its bot's lock before (another reader still read it) tries again now.
-    for (const bot of nextBots.values()) bot.resume();
+    names = nextNames;
     slackBots = nextSlackBots;
     listeners = nextListeners;
     [channels, bots, held, logged] = [nextChannels, nextBots, nextHeld, nextLogged];

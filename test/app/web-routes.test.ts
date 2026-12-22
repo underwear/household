@@ -1497,17 +1497,18 @@ test("setup: a bot Household runs already is not listened to (its updates are th
 /** The chat lists over the routes: the bot `running` names (`telegram:<id>`) is one work's DM channel runs (its channels see `seen`). */
 function chatWatchesOf(running: string, seen: SeenChat[] = []) {
   const reservations = new BotReservations();
-  void reservations.own(new Map([[running, { kind: "channel" as const, house: "work", name: "DM" }]]));
+  /** The bots work's channels run, as applied. */
+  const applied = new Set([running]);
   const more = (telegramApi: string): Partial<WebRoutesDeps> => {
-    const watches = new ChatWatches({ reservations, live: (house, bot) => (house === "work" && bot === running ? { chats: seen, running: true } : undefined), taken: () => ["-77"], owners: () => ["100200300"] });
+    const watches = new ChatWatches({ reservations, live: (house, bot) => (house === "work" && applied.has(bot) ? { chats: seen, running: true } : undefined), taken: () => ["-77"], owners: () => ["100200300"] });
     servers.push({ stop: () => watches.stopAll() });
-    return { chatWatches: watches, reservations, chatWatchers: messengerSetup(telegramApi).chatWatchers };
+    return { chatWatches: watches, chatWatchers: messengerSetup(telegramApi).chatWatchers };
   };
-  return { more, reservations };
+  return { more, reservations, applied };
 }
 
 test("the groups a new bot sees: its token checked as a channel's and kept in the daemon, a short watch of its updates, ended by the form or by its channel", async () => {
-  const { more } = chatWatchesOf("telegram:4242");
+  const { more, reservations } = chatWatchesOf("telegram:4242");
   const { call, signIn, telegram, logged, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);
   await signIn();
   telegram.push({ message: { message_id: 1, date: 100, chat: { id: -42, type: "group", title: "<b>Family</b>\u202e" } as { id: number }, from: { id: 100200300, first_name: "Oleg" }, text: "hi" } }, OTHER_BOT);
@@ -1529,10 +1530,15 @@ test("the groups a new bot sees: its token checked as a channel's and kept in th
   ] });
   expect(telegram.sent("getUpdates").every((params) => !params.allowed_updates?.includes("callback_query"))).toBe(true); // the watch's reads, no channel's
   expect((await call("GET", `/api/houses/lab/chat-watches/${id}`)).status).toBe(404);
-  // The channel is saved: the watch stops reading the bot first (what it read confirmed), the channel's from now.
+  // The channel is saved, and its poller (as the reload starts it) takes the bot: the watch gives way, its reads
+  // confirmed before the poller has the bot.
   const added = await call("POST", "/api/houses/work/channels", { kind: "telegram-plain-group", chat: "-42", token: OTHER_BOT, pets: ["sibling"] });
   expect(added.status).toBe(201);
-  expect(await read()).toMatchObject({ status: "ended", note: "a channel of this bot was saved" });
+  const poller = new AbortController();
+  const holding = reservations.hold("telegram:4343", { kind: "channel", words: () => "workspace work's channel Telegram Bot Group" }, poller.signal);
+  expect(await read()).toMatchObject({ status: "ended", note: "workspace work's channel Telegram Bot Group reads this bot now" });
+  const release = await holding;
+  expect(reservations.holderOf("telegram:4343")?.kind).toBe("channel");
   const reads = telegram.sent("getUpdates");
   expect(reads.at(-1)).toMatchObject({ timeout: 0 });
   await Bun.sleep(50);
@@ -1543,6 +1549,7 @@ test("the groups a new bot sees: its token checked as a channel's and kept in th
   expect((await call("GET", `/api/houses/work/chat-watches/${id}`)).status).toBe(404);
   expect(logged.join("\n")).not.toContain(OTHER_BOT.split(":")[1]!);
   expect(telegram.conflicts).toEqual([]);
+  release?.();
 });
 
 test("the groups a running bot sees come from its channels: by a token of it or by its channel, never read a second time; other kinds and other workspaces' bots are refused", async () => {
@@ -1574,7 +1581,7 @@ test("the groups a running bot sees come from its channels: by a token of it or 
 
 test("a channel the config has but Household does not run yet is listed only once it runs; a bot an inbox reads is refused for a list and for a channel", async () => {
   const inbox = `    inboxes:\n      - {name: updates, title: Updates, enabled: true, intervalSeconds: 60, channel: "100200300", pets: [sibling], source: {kind: telegram-bot, token: "${OTHER_BOT}"}}\n`;
-  const { more, reservations } = chatWatchesOf("telegram:9999");
+  const { more, applied } = chatWatchesOf("telegram:9999");
   const { call, signIn, telegram, store } = setup(CONFIG + inbox, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);
   await signIn();
   expect((await store.load()).houses[0]!.inboxes).toHaveLength(1);
@@ -1585,7 +1592,7 @@ test("a channel the config has but Household does not run yet is listed only onc
   // work's DM is in the config, not (yet) run: its bot is never watched meanwhile.
   expect(await refused("/api/houses/work/chat-watches", { channel: "100200300" })).toEqual({ status: 400, error: "this bot's channel is not running yet (Household has not applied it): wait for it to run, then ask again" });
   expect(await refused("/api/houses/work/chat-watches", { kind: "telegram-group", token: BOT })).toMatchObject({ status: 400 });
-  await reservations.own(new Map([["telegram:4242", { kind: "channel", house: "work", name: "DM" }]]));
+  applied.add("telegram:4242"); // applied now
   expect((await call("POST", "/api/houses/work/chat-watches", { channel: "100200300" })).status).toBe(201);
   // The inbox's bot: no list, no channel.
   expect(await refused("/api/houses/work/chat-watches", { kind: "telegram-plain-group", token: OTHER_BOT })).toEqual({ status: 400, error: "@fake_bot is the bot workspace work's inbox updates reads, and an inbox's bot serves only it: use another bot" });
