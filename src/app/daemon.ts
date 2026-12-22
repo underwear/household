@@ -793,6 +793,15 @@ export async function startDaemon(deps: DaemonDeps) {
   const writtenBots = deps.writtenBots ?? new WrittenBots();
   const reservations = deps.reservations ?? new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
   await followWrittenConfig(config, writtenBots, reservations).catch(() => undefined); // a config that cannot be read: the first reload says so
+  /**
+   * What the config as written gives a channel or an inbox, read under its lock (never a stale read: writes made under
+   * it are told in order): `WrittenBots` set from it, and a reader for a while of such a bot stopped at once. For what
+   * the daemon's own store did not write (the CLI's in-process edits, a hand edit), at every reload request.
+   */
+  const refreshWritten = () => config.withCurrent((household) => {
+    writtenBots.set(household.houses);
+    for (const bot of writtenBots.bots()) reservations.stopShort(bot, "a channel or inbox of this bot is in the config now");
+  }).catch(() => undefined); // a config that cannot be read: the reload says so
   // The chats a bot sees, for the owner to pick a new channel's chat: what its open channels receive, else a short watch.
   const chatWatches = new ChatWatches({
     reservations,
@@ -1583,8 +1592,12 @@ export async function startDaemon(deps: DaemonDeps) {
     for (const intent of carriedOut) if (roleOfIntent(intent) !== "bot") held.add(`${intent.house}/${intent.pet}`);
     return held;
   };
-  // Whatever a reload held for a relaunch is let go at its end, whether it relaunched or failed.
-  const reload = () => enqueue(() => reloadJob().finally(releaseGateHolds));
+  // Whatever a reload held for a relaunch is let go at its end, whether it relaunched or failed. Before it is queued,
+  // and again as it starts: what the config as written gives away now, a write made outside the daemon included.
+  const reload = async () => {
+    await refreshWritten();
+    return enqueue(() => refreshWritten().then(() => reloadJob()).finally(releaseGateHolds));
+  };
   const reloadJob = async () => {
       // microsandbox's storage moved since the start (or had no baseline then): nothing of this reload runs, no deletion
       // and no VM step (each would run msb); the running VMs are left as they are until Household is restarted.
@@ -1735,10 +1748,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // inboxes already running in the same channel: a new one waits for its channel and bots, at the end.
       // Who reads a bot is its lock's (`BotReservations`): each channel's poller and each inbox takes it as it starts,
       // in the background, and holds it for its whole run, so two never read one bot, whatever order this reload stops
-      // and starts them in; the reload waits on no lock. A hand edit made outside the daemon is known from here on: a
-      // reader for a while of a bot it gives a channel or an inbox stops now, never waited for, and none starts again.
-      writtenBots.set(houses);
-      for (const bot of writtenBots.bots()) reservations.stopShort(bot, "a channel or inbox of this bot is in the config now");
+      // and starts them in; the reload waits on no lock. (What the written config gives away is followed by
+      // `refreshWritten` and every write, never set here from this read, which a later write may have passed.)
       houseInboxes.setHouses(houses.map((house) => {
         const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
         return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };

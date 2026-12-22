@@ -94,8 +94,18 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
       inboxReading.set(bot, inboxReading.get(bot)! - 1);
     }
   };
+  // The daemon's own config store; a reload can be held between its read of the config and its apply (`holdReloads`).
+  const config = new ConfigStore(paths.configFile);
+  let gate: Promise<void> | undefined;
+  let held = 0;
+  const digest = config.digest.bind(config);
+  config.digest = async () => {
+    held++;
+    if (gate) await gate;
+    return digest();
+  };
   const running = await startDaemon({
-    paths, config: new ConfigStore(paths.configFile), agents: knownAgents(), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), pets: services.pets, events,
+    paths, config, agents: knownAgents(), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), pets: services.pets, events,
     messages: store, records: store, history: { search: async () => ({ records: [], more: false }) },
     openChannels: openChannels({ state: store, events, telegramApi: api.url, reservations }), channelChecks: new Map(), telegramApi: api.url, sessions: store, inboxPoller, reservations, writtenBots,
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
@@ -130,7 +140,16 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
   const reads = (bot: string) => api.calls.filter((each) => each.method === "getUpdates" && each.bot === bot).length;
   /** Where in the calls the channels' reads of `bot` are. */
   const channelReads = (bot: string) => api.calls.flatMap((each, at) => (each.method === "getUpdates" && each.bot === bot && each.params.allowed_updates?.includes("callback_query") ? [at] : []));
-  return { api, call, reservations, inboxStatus, channelProblem, inboxReads, inboxEnds, inboxReading, violations, feedReads, listToken, pollInbox, reload, reads, channelReads, warnings: () => warnings };
+  /** Reloads from now wait, after reading the config, until the returned function lets them on; `reached`: how many got there. */
+  const holdReloads = () => {
+    let open!: () => void;
+    gate = new Promise<void>((resolve) => { open = resolve; });
+    const before = held;
+    return { reached: () => held > before, open: () => { gate = undefined; open(); } };
+  };
+  /** A reload asked for over the control socket, not waited for: its answer. */
+  const askReload = () => callControl(paths.socket, "/reload").then(() => "applied", () => "failed");
+  return { api, call, config, paths, holdReloads, askReload, reservations, inboxStatus, channelProblem, inboxReads, inboxEnds, inboxReading, violations, feedReads, listToken, pollInbox, reload, reads, channelReads, warnings: () => warnings };
 }
 
 /** A read held up until released: `wait` for the read to take, `release` to let it end. */
@@ -359,3 +378,60 @@ test("whatever sequence of reloads, failed applies, checks, lists, aborts and sl
   expect(violations).toEqual([]);
   expect(api.conflicts).toEqual([]);
 }, 60_000);
+
+test("a save landing while a reload is between its read of the config and its apply: the lock still refuses the bot it gives away", async () => {
+  const { config, holdReloads, askReload, reservations } = await daemon(yaml({ group: false }));
+  const hold = holdReloads();
+  const reloading = askReload();
+  await waitFor(hold.reached, 5000); // it has read the config (no group yet), and waits
+  await config.addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] }); // saved meanwhile
+  hold.open();
+  await reloading;
+  // The reload's older read never takes back what the save gave away.
+  await expect(reservations.take("telegram:222", { kind: "watch", stop: () => {} })).rejects.toThrow("workspace work's channel Telegram Bot Group uses this bot now");
+}, 15_000);
+
+test("a CLI-style write through its own config store, then a reload asked for while another runs: a running list of that bot stops at the request", async () => {
+  const { api, call, paths, holdReloads, askReload, violations } = await daemon(yaml({ group: false }));
+  const started = await call("POST", "/api/houses/lab/chat-watches", { kind: "telegram-plain-group", token: X });
+  expect(started.status).toBe(201);
+  const list = `/api/houses/lab/chat-watches/${(started.body as { id: string }).id}`;
+  await waitFor(() => api.calls.some((each) => each.method === "getUpdates" && each.bot === "222"));
+  const hold = holdReloads();
+  const first = askReload();
+  await waitFor(hold.reached, 5000); // a reload under way
+  // `house channel add` writes the config itself, then asks for a reload, which queues behind the one under way.
+  await new ConfigStore(paths.configFile).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
+  const second = askReload();
+  // Stopped at the request, not when the queued reload gets to run (the one under way still waits).
+  await waitFor(() => api.calls.length > 0 && hold.reached(), 2000);
+  await Bun.sleep(50);
+  expect((await call("GET", list)).body).toMatchObject({ status: "ended", note: "a channel or inbox of this bot is in the config now" });
+  const reads = api.calls.filter((each) => each.method === "getUpdates" && each.bot === "222").length;
+  await Bun.sleep(200);
+  expect(api.calls.filter((each) => each.method === "getUpdates" && each.bot === "222")).toHaveLength(reads); // it reads no more
+  hold.open();
+  expect(await first).toBe("applied");
+  expect(await second).toBe("applied");
+  expect(violations).toEqual([]);
+}, 15_000);
+
+test("a queued request for a bot a CLI-style write gives away, asked for while a reload runs: refused as the lock would grant it", async () => {
+  const { api, paths, holdReloads, askReload, listToken, reservations } = await daemon(yaml({ group: false }));
+  api.push({ message: { message_id: 1, date: 100, chat: { id: -42, type: "group", title: "Family" } as { id: number }, from: { id: 1, first_name: "Oleg" }, text: "hi" } }, X);
+  expect(await listToken(X)).toBe("listed");
+  // It has read (and has something to confirm), and its last confirmation is slow: a request after it waits (queued).
+  await waitFor(() => api.calls.some((each) => each.method === "getUpdates" && each.bot === "222" && (each.params.offset ?? 0) > 0));
+  api.slow("getUpdates", 500, "222");
+  const queued = reservations.take("telegram:222", { kind: "setup", stop: () => {} }).then(() => "granted", (error: Error) => error.message);
+  await Bun.sleep(50);
+  const hold = holdReloads();
+  const first = askReload();
+  await waitFor(hold.reached, 5000);
+  await new ConfigStore(paths.configFile).addChannel("work", { kind: "telegram-plain-group", token: X, chat: "-42", pets: [] });
+  const second = askReload();
+  expect(await queued).toBe("workspace work's channel Telegram Bot Group uses this bot now: the setup cannot watch it");
+  hold.open();
+  await first;
+  await second;
+}, 15_000);
