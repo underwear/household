@@ -7,7 +7,7 @@ import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { assertName } from "../core/names";
 import { CHANNELS, DEFAULT_BOT, KEY_METHODS, SETUP_FEATURES, PROVIDERS, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type Provider, type WatchBot } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
-import type { AlsoChannel, ConfigStore } from "../infra/config-store";
+import { StaleChannel, type AlsoChannel, type ConfigStore } from "../infra/config-store";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
 
 export interface OnboardDeps {
@@ -278,9 +278,14 @@ async function houseOf(deps: OnboardDeps, outcome: Outcome): Promise<{ house: st
 /** The house's channel: the one it has (or the same chat with a new bot), a new one, or none for now. */
 async function channelOf(deps: OnboardDeps, house: string, outcome: Outcome): Promise<Connected | undefined> {
   const { terminal: t, config } = deps;
-  // The first channel this build reads: one it cannot is shown as it is and never kept or changed here.
-  const present = findHouse(await config.load(), house)!.channels.find((channel) => !channel.unavailable);
-  if (present) {
+  // The first channel this build reads: one it cannot is shown as it is and never kept or changed here. Its id is bound
+  // as it is shown: replaced or changed meanwhile (another run, the admin), its new token is never saved to it, nor to
+  // what took its chat; the choice is shown again.
+  const shownFrom = await config.load();
+  const at = findHouse(shownFrom, house)!.channels.findIndex((channel) => !channel.unavailable);
+  const present = at < 0 ? undefined : findHouse(shownFrom, house)!.channels[at];
+  const id = at < 0 ? undefined : config.channelRef(shownFrom, house, at);
+  if (present && id) {
     const shown = await channelName(deps, present);
     const label = CHANNELS.find((each) => each.kind === present.kind)?.label ?? shownKind(present.kind);
     const telegram = present.kind.startsWith("telegram");
@@ -297,13 +302,22 @@ async function channelOf(deps: OnboardDeps, house: string, outcome: Outcome): Pr
       guide(t, CHANNELS.find((each) => each.kind === present.kind)?.steps.slice(0, -1) ?? []);
       // Its id as read before the token is checked, and saved under the config's lock by it: a token saved meanwhile
       // (another run, the admin) makes it stale, and this one is refused and asked again, never written over that one.
-      const bot = await until(t, () => t.secret("New bot token (hidden): "), async (token) => {
-        const read = await config.load();
-        const id = config.channelRef(read, house, config.findChannel(read, house, present.chat).index);
-        const { own, also, bot: name } = await deps.checkBot(token, read, house, present.kind, present.chat);
-        await config.updateChannel(house, id, own, also);
-        return name;
+      const bot = await until(t, () => t.secret("New bot token (hidden): "), async (token): Promise<string | StaleChannel> => {
+        try {
+          const read = await config.load();
+          config.findChannel(read, house, id); // still the one shown
+          const { own, also, bot: name } = await deps.checkBot(token, read, house, present.kind, present.chat);
+          await config.updateChannel(house, id, own, also);
+          return name;
+        } catch (error) {
+          if (error instanceof StaleChannel) return error;
+          throw error;
+        }
       });
+      if (bot instanceof StaleChannel) {
+        t.say(yellow(`  The channels of '${house}' changed meanwhile: choose again.`));
+        return channelOf(deps, house, outcome);
+      }
       t.say(`${green("✓")} ${bot}. ${dim("Send it a message once, so it can write to you.")}`);
       t.say();
       outcome.added.push(bot);
