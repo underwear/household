@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { WhatsAppSettings, WhatsAppSetup, WhatsAppSkipped, whatsappLinkWords } from "./components/whatsapp-connectors";
+import { WhatsAppPairing, WhatsAppSettings, WhatsAppSetup, WhatsAppSkipped, whatsappLinkWords } from "./components/whatsapp-connectors";
 import { CONNECTOR_TYPES } from "./components/workspace-connectors";
 import type { WhatsAppConnectionView } from "./api";
 
@@ -39,4 +39,12 @@ test("a pairing done that left bots out says which and why, instead of a plain C
   expect(html).toContain("<b>alice</b>: deleted");
   expect(html).toContain("<b>bob</b>: replaced by a new bot under its name");
   expect(renderToStaticMarkup(<WhatsAppSkipped skipped={[{ bot: "alice", why: "deleted" }]} />)).toContain("this bot was not given access");
+  // In the dialog once paired: the result, and no progress message beside it.
+  const done = renderToStaticMarkup(<WhatsAppPairing state={{ status: "connected", connection: "w1", skipped: [{ bot: "alice", why: "deleted" }] }} error="" />);
+  expect(done).toContain("<b>alice</b>: deleted");
+  expect(done).not.toContain("Connecting to WhatsApp");
+  expect(done).not.toContain("Waiting for the phone");
+  expect(renderToStaticMarkup(<WhatsAppPairing state={{ status: "connected", connection: "w1" }} error="" />)).not.toContain("Connecting to WhatsApp");
+  // Before, it still says it is connecting.
+  expect(renderToStaticMarkup(<WhatsAppPairing state={undefined} error="" />)).toContain("Connecting to WhatsApp");
 });
