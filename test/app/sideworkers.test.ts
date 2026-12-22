@@ -921,3 +921,23 @@ test("a worker whose bot becomes unavailable as it starts waits, kept, never rol
   expect(f.sent).toEqual([{ house: "home", pet: task.name, text: task.task }, UP(task.name)]);
   expect(discarded).toEqual([]);
 });
+
+test("a spawn whose bot loses its access while it is prepared makes no worktree, and publishes no worker", async () => {
+  for (const when of ["before its worktree", "while its worktree is made"] as const) {
+    const call = new AbortController();
+    const made: string[] = [];
+    const f = fixture({
+      resolveDirectory: async (_h, _p, cwd) => { if (when === "before its worktree") call.abort(); return cwd; },
+      makeWorktree: async (_house, _from, cwd, name) => { made.push(name); if (when === "while its worktree is made") call.abort(); return { cwd: `${cwd}/.worktrees/${name}`, branch: `sideworker/${name}`, base: "abcdef0" }; },
+    });
+    await expect(f.workers.spawn(parent, task, call.signal)).rejects.toThrow("lost its access");
+    expect([when, made, f.workers.list("home"), f.reloads()]).toEqual([when, when === "before its worktree" ? [] : [task.name], [], 0]);
+  }
+});
+
+test("sideworker_spawn passes its call's fenced signal on: a call whose bot lost its access spawns nothing", async () => {
+  const f = fixture();
+  const spawn = sideworkerTools(f.workers).find((tool) => tool.name === "sideworker_spawn")!;
+  await expect(spawn.call(parent, task, AbortSignal.abort())).rejects.toThrow("lost its access");
+  expect(f.workers.list("home")).toEqual([]);
+});
