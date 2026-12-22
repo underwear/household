@@ -3,7 +3,7 @@ import { houseInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
 import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
 import { houseFeatureSettingsSchema, type HouseFeatures, type PreviewSettings } from "../core/house-features";
-import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
+import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
 import { createHash, randomBytes } from "node:crypto";
@@ -860,7 +860,11 @@ export class ConfigStore {
     return ran;
   }
 
-  /** Why `after` takes a workspace further over its CPU/RAM budget than `before` was, with the helpers running now. */
+  /**
+   * Why `after` takes a workspace past its CPU/RAM budget, for one whose budget or bots' sizes the edit changes: by the
+   * daemon's rule (what it would pause), and by that rule with the sideworkers and scouts running now added (so what a
+   * save accepts never pauses, and never takes what running helpers hold).
+   */
   private overBudget(before: Household, after: Household): string | undefined {
     for (const house of after.houses) {
       // The daemon's rule (`budgetExcess`, from the config alone): what it would pause, this refuses. Only for a workspace
@@ -870,6 +874,8 @@ export class ConfigStore {
       if (previous && JSON.stringify(budgetInputs(previous)) === JSON.stringify(budgetInputs(house))) continue;
       const [problem] = budgetProblems(house);
       if (problem) return `Workspace '${house.name}': ${problem}.`;
+      const [live] = liveBudgetExcess(house, this.resourceAllocations?.(house.name) ?? []);
+      if (live) return `Workspace '${house.name}': its enabled bots and the sideworkers and scouts running now would take ${live.resource === "cpus" ? `${live.taken} vCPU, more than its budget of ${live.total} vCPU` : `${gib(live.taken)} of RAM, more than its budget of ${gib(live.total)}`}: close a sideworker or scout, or make the change smaller.`;
     }
     return undefined;
   }

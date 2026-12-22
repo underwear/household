@@ -111,6 +111,23 @@ export function budgetExcess(house: BudgetedHouse): BudgetExcess[] {
   return (["cpus", "memoryMiB"] as const).flatMap((resource) => (taken[resource] > total[resource] ? [{ resource, taken: taken[resource], total: total[resource] }] : []));
 }
 
+/**
+ * `budgetExcess` with the sideworkers and scouts running now (`helpers`: those not being closed or cleaned up, each
+ * counted once by name, at its largest) added to the enabled bots. Stricter than the pause rule, for saving only: an
+ * edit it accepts never pauses its workspace, and never takes what running helpers hold.
+ */
+export function liveBudgetExcess(house: BudgetedHouse, helpers: ResourceAllocation[]): BudgetExcess[] {
+  const total = workspaceBudget(house).total;
+  const items = new Map<string, PetResources>();
+  for (const pet of house.pets.filter((each) => roleOf(each) === "bot" && each.enabled !== false)) items.set(pet.name, petResources(pet));
+  for (const item of helpers.filter((each) => each.kind !== "pet" && each.state !== "closing" && each.state !== "cleanup")) {
+    const before = items.get(item.name);
+    items.set(item.name, before ? { cpus: Math.max(before.cpus, item.cpus), memoryMiB: Math.max(before.memoryMiB, item.memoryMiB) } : { cpus: item.cpus, memoryMiB: item.memoryMiB });
+  }
+  const taken = sumResources([...items.values()]);
+  return (["cpus", "memoryMiB"] as const).flatMap((resource) => (taken[resource] > total[resource] ? [{ resource, taken: taken[resource], total: total[resource] }] : []));
+}
+
 /** `budgetExcess` in the owner's words, one line per resource. */
 export const budgetProblems = (house: BudgetedHouse): string[] =>
   budgetExcess(house).map(({ resource, taken, total }) => {
