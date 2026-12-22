@@ -1118,8 +1118,12 @@ export async function startDaemon(deps: DaemonDeps) {
     if (appliedHousehold) followCallers(appliedHousehold.houses, gone);
     // Their VMs stopped, kept, in turn with the reloads (never under one's reconcile); then a reload, once, to apply
     // what may have changed since. One that fails again queues no other.
+    // Each as it was dropped: its incarnation then. A reload ahead of the stop may have placed it again since.
+    const dropped = gone.map(({ house, pet }) => ({ house, pet, incarnation: records.incarnations.current(house, pet)?.id }));
     void enqueue(async () => {
-      for (const { house, pet } of gone) {
+      for (const { house, pet, incarnation } of dropped) {
+        const still = !placed.some((each) => each.house === house && each.pet === pet) && delivery.isHeld(house, pet) && records.incarnations.current(house, pet)?.id === incarnation;
+        if (!still) continue;
         try { if (await pets.stopKept(house, pet)) { delivery.stopped(house, pet); events.info(`bot ${house}/${pet}: stopped, not started: it cannot run now`); } }
         catch (error) { logFailure(() => `bot ${house}/${pet}: its VM could not be stopped: ${loggable(error)}`); }
       }
