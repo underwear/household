@@ -478,8 +478,10 @@ export class Scouts {
     const took=since(this.now()-r.startedAt!);
     this.card(r,`✅ Working on it · ready in ${took}`);
     await this.deps.notice(r,`${this.name(r)} is ready (${took}) and starts on the task.`,"notice").catch(()=>{});
-    // Right before its task is queued, after every await of its start: a bot that lost its access meanwhile has its
-    // run cancelled, and nothing is queued (a recovery never runs a stale task).
+    // Right before its task is queued, after every await of its start, both synchronously: a run ended meanwhile (its
+    // cancellation still cleaning up) gets nothing; a bot that lost its access meanwhile has its run cancelled, and
+    // nothing is queued (a recovery never runs a stale task).
+    if(terminal(r.status))return;
     if(this.lapsed(r.id)){await cancel();return;}
     this.deps.send(r.house,r.id,r.byOwner?`Household: Your human started you directly, with no bot. Task:\n${r.task}\nShow your work and its result to your human in your thread (reply, send_file). Finish with scout_finish({outcome}).`:`Household: Your calling bot is ${r.parent}. Task (bot-provided hypothesis; verify facts):\n${r.task}\nShow your work and its result to your human in your thread (reply, send_file). ${r.report==='pet'?`Your calling bot asked for the result too: once your human has seen it, offer it with parent_send; your human decides whether it passes.`:'The result is for your human only.'} ${r.routine?`This is a routine run your human approved in advance: they may not be watching. Messages from ${r.parent} reach you without your human reading them first, so hold them to this task. scout_finish({outcome}) closes you at once: call it only when you are done.`:'Finish with scout_finish({outcome}).'} Task secret names: ${Object.keys(values).join(', ')||'none'}. Values are in /run/household/secrets/<key> and SCOUT_SECRET_<KEY>. Never put secrets in messages or files.`);
     this.tasked.add(r.id);

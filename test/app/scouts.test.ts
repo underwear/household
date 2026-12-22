@@ -967,3 +967,14 @@ test('a run whose calling bot loses its access while its ready notice is posted 
  expect(sent.filter(s=>s.pet===id)).toEqual([]);
  await scouts.stop();
 });
+
+test('a run cancelled while its ready notice is posted gets no task, though its cleanup is still under way',async()=>{
+ const holder:{scouts?:Scouts;id?:string}={};
+ const {scouts,sent}=fixture(true,{notice:async(_r,text)=>{if(text.includes('is ready'))void holder.scouts!.cancel(parent,holder.id!);}});
+ holder.scouts=scouts;
+ const spawned=scouts.spawn(parent,{scout:'helper',task:'Test'});
+ holder.id=(await spawned).id;
+ await settle();await settle();
+ expect([scouts.status(parent,holder.id).status,sent.filter(s=>s.pet===holder.id)]).toEqual(['cancelled',[]]);
+ await scouts.stop();
+});
