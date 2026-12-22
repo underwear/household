@@ -17,7 +17,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
-import { channelChecks, messengerSetup } from "../../src/app/channel-fields";
+import { channelChecks, fieldRefusal, messengerSetup } from "../../src/app/channel-fields";
+import { ConfigInvalid } from "../../src/infra/config-schema";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { http, httpEndpoint } from "../../src/channel-adapters/http";
 import { slack, slackPrivate } from "../../src/channel-adapters/slack";
@@ -1688,7 +1689,8 @@ test("a channel whose settings its kind refuses (B11's fixtures) shows what is w
     `      - {kind: http-endpoint, name: HomePod, token: "a-token-of-twenty-chars", chat: hp, port: 99999, bindAddress: 127.0.0.1, replyText: ok, pets: [sibling]}\n` +
     `      - {kind: telegram-dm, token: "${OTHER_BOT}", chat: -5, pets: [sibling]}\n` +
     `      - {kind: slack-private, token: "${SLACK_BOT}", appToken: "${PASTED} x", chat: "TTEST:DONE", pets: []}\n` +
-    `      - {kind: telegram-group, token: "${PASTED} y", chat: -1001234567890, pets: []}\n`;
+    `      - {kind: telegram-group, token: "${PASTED} y", chat: -1001234567890, pets: []}\n` +
+    `      - {kind: telegram-private, token: "${PASTED} z", chat: 555, forwardGeneral: true, pets: []}\n`;
   const { call, signIn, store, text } = setup(config);
   await signIn();
   const view = async () => ((await (await call("GET", "/api/houses/work")).json()) as HouseView).channels;
@@ -1720,8 +1722,25 @@ test("a channel whose settings its kind refuses (B11's fixtures) shows what is w
   // Telegram's refused token, likewise; its chat (refused in the DM) names the channel and is never changed by an edit.
   expect(await patch((await view())[4]!.id, { token: OTHER_BOT })).toEqual([200, null]);
   expect((await store.load()).houses[0]!.channels[4]).toMatchObject({ kind: "telegram-group", token: OTHER_BOT, chat: "-1001234567890" });
+  // A threaded DM's Forward General switch, taken though its token is refused: shown as it is, and kept by an edit that
+  // fixes the token without touching it.
+  expect((await view())[5]).toMatchObject({ unavailable: "fields", forwardGeneral: true, issues: [{ field: "token" }] });
+  expect(await patch((await view())[5]!.id, { token: OTHER_BOT, name: null, note: null, pets: [], default: null })).toEqual([200, null]);
+  expect((await store.load()).houses[0]!.channels[5]).toMatchObject({ kind: "telegram-private", token: OTHER_BOT, chat: "555", forwardGeneral: true });
+  expect(await text()).toContain("forwardGeneral: true");
   expect(await text()).not.toContain(PASTED);
   expect((await view())[2]).toMatchObject({ unavailable: "fields", chat: "" });
+});
+
+test("a refusal of a channel's settings by its kind: each field by its label; of the channel as a whole, 'remove it in household.yaml' only for a field its kind doesn't have", () => {
+  const at = (...rest: PropertyKey[]) => ["houses", "work", "channels", 1, ...rest];
+  const refused = (...list: { path: PropertyKey[]; message: string }[]) => (fieldRefusal(httpEndpoint, "work", new ConfigInvalid("household.yaml", "raw", list, "edit")) as Error).message;
+  expect(refused({ path: at("port"), message: "required" }, { path: at("waitSeconds"), message: "waiting is 0 to 120" })).toBe("Port is required\nWait for the bot, seconds: waiting is 0 to 120");
+  expect(refused({ path: at(), message: 'Unrecognized key: "secret-pasted-here"' })).toBe("The channel has a field its kind doesn't have: remove it in household.yaml");
+  expect(refused({ path: at(), message: "an HTTP endpoint answers for one bot" })).toBe("an HTTP endpoint answers for one bot");
+  // Not all of the channel's: left as it is.
+  const other = new ConfigInvalid("household.yaml", "raw", [{ path: [], message: "something else" }], "edit");
+  expect(fieldRefusal(httpEndpoint, "work", other)).toBe(other);
 });
 
 test("an HTTP endpoint's owner is explicit and goes with it: asked for when it is added, never given unasked, removed with the endpoint", async () => {

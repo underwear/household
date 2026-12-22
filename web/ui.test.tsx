@@ -9,7 +9,7 @@ import { buildWebBundle } from "../src/infra/web-bundle";
 import { api, ApiError, outOfDate, OUT_OF_DATE, type HarnessView, type WorkspaceView, type KeyView, type BotView } from "./api";
 import { written } from "./components/section";
 import { telegram, telegramGroup, telegramPrivate } from "../src/channel-adapters/telegram";
-import { ChannelDialog, ChannelsPage } from "./components/channels";
+import { ChannelDialog, ChannelsPage, forwardingSent } from "./components/channels";
 import { BotChannels } from "./components/bot-channels";
 import { Dialog, firstFocus } from "./components/dialog";
 import { SelectField, TextField } from "./components/fields";
@@ -757,6 +757,19 @@ test("a channel whose settings its kind refuses (B11's fixtures): its row says t
   const slackEdit = renderToStaticMarkup(<SlackSetup house={work} spec={slackPrivate} channel={slackDm} onClose={() => {}} back={() => {}} save={async () => {}} />);
   expect(slackEdit).toMatch(/>Socket Mode app token<\/label><input[^>]*\/><p[^>]*class="error">A Socket Mode app token is printable ASCII without spaces\.<\/p>/);
   expect(slackEdit.match(/Leave empty to keep the current one/g)).toHaveLength(1); // the bot token's only
+  // What no field of the form shows (its Forward General switch, its kind) is said above the form, as its kind says it;
+  // "remove it in household.yaml" only of a field its kind doesn't have.
+  const threaded = { ...dm, chat: "100200300", issues: [{ field: "forwardGeneral", message: "Invalid input: expected boolean, received string" }, { field: "kind", message: "Invalid discriminator value" }, { field: null, message: "a field its kind doesn't have" }] };
+  const threadedEdit = renderToStaticMarkup(<ChannelDialog house={work} kinds={refusedKinds} channel={threaded} onClose={() => {}} save={async () => {}} />);
+  expect(threadedEdit).toContain('<p class="error" role="alert">ForwardGeneral: Invalid input: expected boolean, received string.</p>');
+  expect(threadedEdit).toContain('<p class="error" role="alert">Kind: Invalid discriminator value.</p>');
+  expect(threadedEdit).toContain('<p class="error" role="alert">This channel has a field its kind doesn&#x27;t have: remove it in household.yaml.</p>');
+  expect(threadedEdit.match(/remove it in household\.yaml/g)).toHaveLength(1);
+  // Its Forward General switch goes with a save only when the owner changed it (a new channel's always).
+  expect(forwardingSent(telegramPrivate, { forwardGeneral: true }, true)).toEqual({});
+  expect(forwardingSent(telegramPrivate, { forwardGeneral: true }, false)).toEqual({ forwardGeneral: false });
+  expect(forwardingSent(telegramPrivate, undefined, false)).toEqual({ forwardGeneral: false });
+  expect(forwardingSent(telegramGroup, undefined, true)).toEqual({ forwardGeneral: true });
 });
 
 test("Add bot: with every channel of the workspace one this Household can't use, it says none can be joined, never an empty list", () => {

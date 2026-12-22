@@ -424,7 +424,9 @@ function readChannel(kinds: ChannelKinds, path: PropertyKey[], channel: { kind: 
       const value = own[key];
       return secret || refused.has(key) || (typeof value !== "string" && typeof value !== "number") ? [] : [[key, String(value)]];
     }));
-    return { ...common, ...identity, unavailable: { cause: "fields", issues, ...(Object.keys(readable).length ? { readable } : {}) } };
+    // Its switch to forward General, when its kind has one and took it: an edit that fixes the rest keeps it as it is.
+    const forwarding = spec.forwardsGeneral && typeof own.forwardGeneral === "boolean" && !refused.has("forwardGeneral") ? { forwardGeneral: own.forwardGeneral } : {};
+    return { ...common, ...identity, ...forwarding, unavailable: { cause: "fields", issues, ...(Object.keys(readable).length ? { readable } : {}) } };
   }
   // Its token and chat as its kind read them (trimmed, a chat id as text).
   return { ...read.data, ...common, token: asText(read.data.token), chat: asText(read.data.chat) };
