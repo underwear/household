@@ -26,7 +26,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, shownKind, type ChannelConfig, type WatchChats } from "../core/channels";
+import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, shownKind, type WatchChats } from "../core/channels";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
 import { PET_NAME_PATTERN } from "../core/names";
@@ -336,7 +336,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   }));
   // Its own fields' schema is the server's: a form renders the fields as they are.
   /** The store's channel ids (`ConfigStore.channelRef`): what `checkFields` names the other channels a token goes to by. */
-  const ref = (index: number, channels: readonly ChannelConfig[]) => config.channelRef(index, channels);
+  const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
   const channelKinds = [...deps.channelKinds.values()].map(({ schema: _, ...view }): ChannelKindView => view);
   // What a form needs of a platform (its checks are the server's: an id's, and which bot a token names).
   const platforms = [...deps.platforms.values()].map(({ valid: _, botOf: _bot, ...view }) => view);
@@ -356,7 +356,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     for (const field of [spec.chat, ...spec.fields]) if (!(field === spec.chat ? added.chat : own[field.key])?.trim()) throw new HouseholdError(`${field.label} is required`);
   };
 
-  const houseView = (house: House, states: PetStatus[], keys: Household["keys"]): HouseView => {
+  /** `idOf`: each channel's id, by its place (`ConfigStore.channelRef`, of the config `house` was read from). */
+  const houseView = (house: House, states: PetStatus[], keys: Household["keys"], idOf: (index: number) => string): HouseView => {
     const own = house.network.allow;
     const implied = agentHosts(deps.agents, house, keys).filter((host) => !own.some((entry) => sameEndpoint(entry, host)));
     return {
@@ -375,7 +376,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // One this build cannot read (its kind unknown, its fields refused) shows none of what its fields hold, its chat and
       // token included: only its kind, its own name, note and bots, and why. Every one is named by its id (`channelRef`).
       channels: house.channels.map((channel, index) => { const read = !channel.unavailable; return {
-          id: config.channelRef(index, house.channels),
+          id: idOf(index),
           kind: shownKind(channel.kind),
           platform: deps.channelKinds.get(channel.kind)?.platform ?? "",
           label: deps.channelKinds.get(channel.kind)?.label ?? shownKind(channel.kind),
@@ -435,7 +436,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const viewOf = async (household: Household, name: string) => {
     const effective = deps.sideworkers?.expanded(household) ?? household;
     const house = findHouse(effective, name);
-    return house && houseView(house, await deps.petStates(), household.keys);
+    return house && houseView(house, await deps.petStates(), household.keys, (index) => config.channelRef(household, name, index));
   };
 
   /**
@@ -710,7 +711,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // A bot Household runs already: its updates are the daemon's, so nobody is listened for here.
       const identity = check?.identityOf(value);
       const running = identity !== undefined && household.houses.some((each) => each.channels.some((channel) => {
-        const theirs = (channel as unknown as Record<string, unknown>).token;
+        // One this build cannot read runs no bot: what its fields hold is not weighed.
+        const theirs = channel.unavailable ? undefined : (channel as unknown as Record<string, unknown>).token;
         return typeof theirs === "string" && check?.identityOf(theirs) === identity;
       }));
       const id = onboarding().listen(value, house, kind, bot, !running);
@@ -874,8 +876,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json(await deps.modelCatalog.list(agent!, key));
     }],
     ["GET", /^\/api\/houses$/, async () => {
-      const [household, states] = await Promise.all([loadEffective(), deps.petStates()]);
-      return json(household.houses.map((house) => houseView(house, states, household.keys)));
+      const [read, states] = await Promise.all([config.load(), deps.petStates()]);
+      const household = deps.sideworkers?.expanded(read) ?? read;
+      return json(household.houses.map((house) => houseView(house, states, household.keys, (index) => config.channelRef(read, house.name, index))));
     }],
     ["GET", /^\/api\/keys$/, async () => json(keysOf(await config.load()))],
     // A new endpoint token, made here and given once to the form that asked (before it is saved): never again after.
@@ -988,7 +991,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const household = await config.load();
       const house = findHouse(household, name!);
       if (!house) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
-      const known = "channel" in body ? house.channels.find((channel) => channel.chat === body.channel.trim()) : undefined;
+      // Only a channel this build reads: one it cannot has as its token only what the file holds there, never sent anywhere.
+      const known = "channel" in body ? house.channels.find((channel) => !channel.unavailable && channel.chat === body.channel.trim()) : undefined;
       if ("channel" in body && !known) throw new NotFoundError(`workspace '${name}' has no channel of chat '${body.channel}'`);
       const kind = known?.kind ?? ("kind" in body ? body.kind : "");
       const spec = deps.channelKinds.get(kind);
@@ -1005,7 +1009,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (inbox) throw new HouseholdError(`${inbox} reads this bot, and a bot has one reader: its groups are not listed here`);
       // The config as written may be ahead of what runs (a reload failed, or is under way): a channel of this workspace
       // on the bot is listed once it runs, never by a watch that would take its messages meanwhile.
-      const ours = house.channels.some((channel) => channelBotKey(channel.kind, channel.token) === bot);
+      const ours = house.channels.some((channel) => !channel.unavailable && channelBotKey(channel.kind, channel.token) === bot);
       const id = await deps.chatWatches.start(name!, { token, bot, platform: spec.platform, watcher }, ours);
       return json({ id, bot: check?.describe(token) ?? spec.label } satisfies ChatWatchStartView, 201);
     }],
@@ -1046,8 +1050,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const household = await config.load();
       const house = findHouse(household, name!);
       if (!house) throw new NotFoundError(`unknown workspace '${name}'`); // before Telegram is asked
-      // By its id, or the chat of the one channel this build reads there: resolved again under the config's lock.
-      const { channel: known } = config.findChannel(household, name!, chat!);
+      // By its id, or the chat of the one channel this build reads there; then by its id as read now, taken before any
+      // check waits on a service: a write meanwhile (its token replaced while this one is checked) makes it stale, and
+      // the edit is refused under the config's lock, never written over that one.
+      const { index, channel: known } = config.findChannel(household, name!, chat!);
+      const id = config.channelRef(household, name!, index);
       // A secret field left empty (the form never had it) stays as it is.
       for (const field of deps.channelKinds.get(known.kind)?.fields ?? []) if (field.secret && !own[field.key]?.trim()) delete own[field.key];
       ownFields(known.kind, own);
@@ -1055,7 +1062,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // A new token of its bot goes to the house's other channels on that bot too (`also`): one token per bot.
       const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.unavailable ? undefined : known.chat, ref });
       const fields = { ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
-      const after = await config.updateChannel(name!, chat!.trim(), fields, also);
+      const after = await config.updateChannel(name!, id, fields, also);
       if (kept.token) deps.onboarding?.release(kept.token);
       if (also.length > 0) events.info(`web: workspace ${name}: its bot's new token also went to its channels of chat ${also.map((other) => other.chat).join(", ")}`);
       return written(after, name!, `changed its channel ${channelName(deps.channelKinds, known)}`);

@@ -238,12 +238,6 @@ export interface ChannelConfig {
    * text (empty when it holds none), and none of its other fields is read.
    */
   unavailable?: { cause: "kind" } | { cause: "fields"; issues: ConfigIssue[] };
-  /**
-   * A digest of its whole block as household.yaml has it, what this build does not read included: what tells it from a
-   * channel alike in all this build reads (two chatless channels of one unknown kind). Never shown: an id made of it
-   * is keyed (`ConfigStore.channelRef`).
-   */
-  block?: string;
 }
 
 /**

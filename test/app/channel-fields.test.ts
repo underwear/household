@@ -15,7 +15,7 @@ const channel = (chat: string, token: string): ChannelConfig => ({ kind: "telegr
 const house = (name: string, channels: ChannelConfig[]): House => ({ name, network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels });
 const household = (...houses: House[]): Household => ({ daemon: {}, keys: [], houses });
 /** A channel's id as a store would give it: here, only where it is. */
-const ref = (index: number) => `channel ${index}`;
+const ref = (_household: Household, house: string, index: number) => `${house} ${index}`;
 
 test("a token given is checked with Telegram and kept trimmed; one the channel has is not asked about again; empty is refused", async () => {
   const checks = channelChecks(telegram.url);
@@ -35,7 +35,7 @@ test("one bot, one house: another house's bot is refused; this house's other cha
   const both = household(house("work", [channel("1", TOKEN), channel("2", TOKEN)]), house("home", [channel("3", OTHER)]));
   await expect(checkFields(kinds, checks, "telegram-private", { token: OTHER }, { household: both, house: "work", ref })).rejects.toThrow("is workspace home's bot, and a bot serves one workspace");
   const rotated = await checkFields(kinds, checks, "telegram-private", { token: NEW }, { household: both, house: "work", chat: "1", ref });
-  expect(rotated).toEqual({ own: { token: NEW }, also: [{ id: "channel 1", chat: "2", fields: { token: NEW } }] });
+  expect(rotated).toEqual({ own: { token: NEW }, also: [{ id: "work 1", chat: "2", fields: { token: NEW } }] });
 });
 
 test("a token shows as its bot: its id at once, its @username once Telegram told", async () => {

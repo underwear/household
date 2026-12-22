@@ -147,6 +147,10 @@ export class ConfigStore {
    */
   /** Its channels' ids, under a key of its own (`channelIds`). */
   private readonly ids = channelIds(randomBytes(32));
+  /** How many writes this store has made: with the digest of the text read, a config's revision (`revisionOf`). */
+  private writes = 0;
+  /** The revision of each household this store read or wrote (`revisionOf`). */
+  private readonly revisions = new WeakMap<Household, string>();
 
   constructor(
     private readonly path: string,
@@ -154,9 +158,28 @@ export class ConfigStore {
     private readonly check: (household: Household) => string[] = () => [],
   ) {}
 
-  /** The id of the channel at `index` of a house's `channels` (as read from this store): what its edits name it by. */
-  channelRef(index: number, channels: readonly Pick<ChannelConfig, "kind" | "chat" | "block">[]): string {
-    return this.ids.ref(index, channels);
+  /**
+   * A config's revision: this store's writes so far and the digest of the text it was read from (or written as). Any
+   * write by this store, and any by hand, gives another; the same text written again too (the count moved).
+   */
+  private revisionOf(household: Household): string {
+    const revision = this.revisions.get(household);
+    if (revision === undefined) throw new Error("a channel's id is of a config this store read or wrote");
+    return revision;
+  }
+
+  /** Notes `household` as read from, or written as, `text` now. */
+  private noted(household: Household, text: string): Household {
+    this.revisions.set(household, `${this.writes}\0${configDigest(text)}`);
+    return household;
+  }
+
+  /**
+   * The id of the channel at `index` of house `house` in `household` (one this store read or wrote): what its edits
+   * name it by, good until the config is written again (`channelIds`).
+   */
+  channelRef(household: Household, house: string, index: number): string {
+    return this.ids.ref(this.revisionOf(household), house, index);
   }
 
   /**
@@ -167,13 +190,13 @@ export class ConfigStore {
     const { channels } = knownHouse(household, house);
     const index = Number(other.id.split(".")[0]);
     const channel = channels[index];
-    if (!channel || channel.unavailable || this.ids.ref(index, channels) !== other.id) throw new HouseholdError(`workspace '${house}': its channel of chat ${other.chat}, which the new token goes to as well, changed meanwhile: look again and retry`);
+    if (!channel || channel.unavailable || this.channelRef(household, house, index) !== other.id) throw new HouseholdError(`workspace '${house}': its channel of chat ${other.chat}, which the new token goes to as well, changed meanwhile: look again and retry`);
     return index;
   }
 
   /** The house's channel `address` names (its id, or the chat of the one channel this build reads there), in `household`. */
   findChannel(household: Household, house: string, address: string): { index: number; channel: ChannelConfig } {
-    return this.ids.find(household, house, address);
+    return this.ids.find(household, this.revisionOf(household), house, address);
   }
 
   /**
@@ -196,10 +219,11 @@ export class ConfigStore {
    * sees half of one. For a check that cannot await (right before a process starts).
    */
   loadSync(): Household {
-    const doc = parseDocument(existsSync(this.path) ? readFileSync(this.path, "utf8") : "");
+    const text = existsSync(this.path) ? readFileSync(this.path, "utf8") : "";
+    const doc = parseDocument(text);
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}`);
     if (configVersionOf(doc) > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household`);
-    return parseHousehold(plainOf(doc, this.path), this.path, this.kinds);
+    return this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text);
   }
 
   /** The config, read under the lock: never an edit half done. */
@@ -626,7 +650,7 @@ export class ConfigStore {
       setPetLifecycle(doc, ["houses", house, "pets", pet], lifecycle);
       setPetEnvironment(doc, ["houses", house, "pets", pet], environment);
       for (const chat of chats) {
-        const { index, channel } = this.ids.find(household, house, chat);
+        const { index, channel } = this.findChannel(household, house, chat);
         // One this build cannot read is shown as it is and never changed here, as an edit of it is refused.
         if (channel.unavailable) throw new HouseholdError(`channel ${index + 1} of workspace '${house}' is unavailable (its kind is none this Household has, or its settings are not ones its kind takes): a bot can't join it here`);
         setFields(doc, ["houses", house, "channels", index], joining(knownHouse(household, house).channels[index]!, pet));
@@ -738,7 +762,7 @@ export class ConfigStore {
    */
   async updateChannel(house: string, address: string, fields: ChannelFields, also: AlsoChannel[] = []): Promise<Household> {
     return this.edit((doc, household) => {
-      setFields(doc, ["houses", house, "channels", this.ids.find(household, house, address).index], fields);
+      setFields(doc, ["houses", house, "channels", this.findChannel(household, house, address).index], fields);
       for (const other of also) setFields(doc, ["houses", house, "channels", this.alsoIndex(household, house, other)], other.fields);
     });
   }
@@ -754,7 +778,7 @@ export class ConfigStore {
     let ownerRemoved: { platform: string; id: string } | undefined;
     let at = -1;
     const household = await this.edit((doc, read) => {
-      const index = (at = this.ids.find(read, house, address).index);
+      const index = (at = this.findChannel(read, house, address).index);
       removed = knownHouse(read, house).channels[index];
       doc.deleteIn(["houses", house, "channels", index]);
       const named = removed && owner?.(removed);
@@ -885,7 +909,7 @@ export class ConfigStore {
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}${wildcardHint(doc.errors[0]!.message)}`);
     const version = configVersionOf(doc);
     if (version > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION}): update Household, or restore the backup taken before it migrated (house migrate backups)`);
-    return { doc, household: parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text };
+    return { doc, household: this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text), text };
   }
 
   /** The config's version: the last config migration it has had (0: none yet, or no config at all). */
@@ -910,6 +934,7 @@ export class ConfigStore {
       setConfigVersion(doc, migration.id);
       parseHousehold(doc.toJS(), this.path, this.kinds);
       await writeWhole(this.path, doc.toString());
+      this.writes++;
       return changed ? "changed" : "unchanged";
     });
   }
@@ -983,6 +1008,8 @@ export class ConfigStore {
       const text = doc.toString();
       options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
       await writeWhole(this.path, text);
+      this.writes++;
+      this.noted(written, text);
       // Written for good (no rollback after this): the caller may record that it was.
       options.afterWrite?.();
       for (const listener of this.written) { try { listener(written); } catch { /* derived state; the next write or reload redoes it */ } }
@@ -1141,39 +1168,32 @@ function knownPet(household: Household, house: string, pet: string): House {
   return found;
 }
 
-/** How a store names its channels (`ConfigStore.channelRef`, `ConfigStore.findChannel`), under its own key. */
-interface ChannelIds {
-  ref(index: number, channels: readonly Pick<ChannelConfig, "kind" | "chat" | "block">[]): string;
-  find(household: Household, house: string, address: string): { index: number; channel: ChannelConfig };
-}
-
 /**
- * Channel ids keyed by `key` (a store's own, random: none outlives it): a channel's id is its place in its house's list
- * and an HMAC of that place and the whole list, each channel's block as written included (`ChannelConfig.block`).
- * So an id names one channel of the list as it is now: once any channel of the house is added, removed, moved or
- * changed, every id given before is stale and refused, and two channels alike in all this build reads (a chatless pair
- * of one unknown kind) never pass for each other. Keyed, it tells nothing of what a channel holds, a chat this build
- * does not read included; no chat of a kind it reads looks like one.
+ * Channel ids keyed by `key` (a store's own, random: none outlives it). A channel's id is its place in its house's list
+ * and an HMAC of the house, that place and the revision of the config it was read from (`ConfigStore.revisionOf`):
+ * never anything the channel holds. So an id names the channel at that place of that very config: after any write
+ * (this store's, or one by hand: the file then reads otherwise) every id given before is stale and refused, whatever
+ * is at its place now (the same fields removed and added again included). Keyed, it tells nothing of a channel; no
+ * chat of a kind this build reads looks like one.
  */
-function channelIds(key: Uint8Array): ChannelIds {
-  const ref = (index: number, channels: readonly Pick<ChannelConfig, "kind" | "chat" | "block">[]) => {
-    const list = JSON.stringify([index, channels.map(({ kind, chat, block }) => [kind, chat, block ?? ""])]);
-    return `${index}.${createHmac("sha256", key).update(list).digest("hex").slice(0, 16)}`;
-  };
+function channelIds(key: Uint8Array) {
+  const ref = (revision: string, house: string, index: number) =>
+    `${index}.${createHmac("sha256", key).update(JSON.stringify([house, index, revision])).digest("hex").slice(0, 16)}`;
   /**
-   * The house's channel `address` names, and where: by its id, any one of them (a stale id is refused); by its chat
-   * (what forms and the CLI have always given), only one this build reads (never one of a kind it does not know, or
-   * whose fields it refused: its chat is only what the file holds there), and only when exactly one has that chat.
+   * The house's channel `address` names in `household` (of `revision`), and where: by its id, any one of them (a stale
+   * id is refused); by its chat (what forms and the CLI have always given), only one this build reads (never one of a
+   * kind it does not know, or whose fields it refused: its chat is only what the file holds there), and only when
+   * exactly one has that chat.
    */
-  const find = (household: Household, house: string, address: string) => {
+  const find = (household: Household, revision: string, house: string, address: string) => {
     const { channels } = knownHouse(household, house);
     const given = address.trim();
     if (/^\d+\.[0-9a-f]{16}$/.test(given)) {
       const index = Number(given.split(".")[0]);
       const channel = channels[index];
-      if (channel && ref(index, channels) === given) return { index, channel };
-      // Ids are this run's (`channelIds`): one from before a restart is refused as one from before a change is.
-      throw new NotFoundError(`the page is out of date (Household restarted, or workspace '${house}''s channels changed): look again`);
+      if (channel && ref(revision, house, index) === given) return { index, channel };
+      // Ids are this run's and this revision's: one from before a restart is refused as one from before a write is.
+      throw new NotFoundError("the page is out of date (Household restarted, or its config changed since): look again");
     }
     const readable = channels.flatMap((channel, index) => (channel.unavailable ? [] : [{ index, channel }]));
     const found = readable.filter(({ channel }) => channel.chat === given);
@@ -1183,7 +1203,6 @@ function channelIds(key: Uint8Array): ChannelIds {
   };
   return { ref, find };
 }
-
 
 /**
  * Sets the given fields of the map at `path` (its other keys and comments kept); null or "" removes one. A list

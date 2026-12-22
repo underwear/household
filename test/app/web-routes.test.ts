@@ -1,4 +1,5 @@
 import { metricGap } from "../../src/core/metrics";
+import type { FieldCheck } from "../../src/core/channels";
 import { HomeAccess } from "../../src/app/homes";
 import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
 import { diskStatusTool } from "../../src/app/storage-tools";
@@ -1749,4 +1750,28 @@ test("a home is accepted exactly as it resolves: of two channels sharing a chat,
   const answer = await call("PATCH", "/api/houses/work/pets/sibling", { home: "100200300" });
   expect(answer.status).toBe(200);
   expect((await answer.json()).house.pets[0].home).toBe("100200300");
+});
+
+test("a channel's new token checked while the owner saves another one meanwhile is refused, never written over it (Sol's case)", async () => {
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let asked = () => {};
+  const waiting = new Promise<void>((resolve) => { asked = resolve; });
+  // The token's check waits on its service (Telegram, here held back) until the other save is in.
+  const slow: FieldCheck = {
+    async accept(value) { asked(); await gate; return { value: value.trim(), identity: value.split(":")[0]!, shown: "@bot" }; },
+    identityOf: (value) => value.split(":")[0],
+    describe: () => null,
+  };
+  const { call, signIn, store, text } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ checks: new Map([["telegram-private", new Map([["token", slow]])]]) }));
+  await signIn();
+  const pending = call("PATCH", "/api/houses/work/channels/100200300", { token: BOT_NEW });
+  await waiting;
+  await store.updateChannel("work", "100200300", { token: `4242:${"D".repeat(35)}` });
+  release();
+  const refused = await pending;
+  expect(refused.status).toBe(404);
+  expect(((await refused.json()) as { error: string }).error).toBe("the page is out of date (Household restarted, or its config changed since): look again");
+  expect(await text()).toContain(`4242:${"D".repeat(35)}`);
+  expect(await text()).not.toContain(BOT_NEW);
 });

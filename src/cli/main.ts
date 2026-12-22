@@ -161,12 +161,12 @@ async function startOnboarding(paths: Paths, config: ConfigStore, refresher: Log
   await onboard({
     terminal: consoleTerminal(), config, capacity: hostCapacity(),
     async checkBot(token, household, house, kind, chat) {
-      const checked = await checkFields(knownChannelKinds(), channelChecks(telegramApi), kind, { token }, { household, house, ...(chat ? { chat } : {}), ref: (index, channels) => config.channelRef(index, channels) });
+      const checked = await checkFields(knownChannelKinds(), channelChecks(telegramApi), kind, { token }, { household, house, ...(chat ? { chat } : {}), ref: (read, house, index) => config.channelRef(read, house, index) });
       return { ...checked, bot: await messengers.botName(checked.own.token ?? token) };
     },
     botName: (token) => messengers.botName(token, 3000),
     async checkSlack(tokens, member, household, house) {
-      const checked = await checkFields(knownChannelKinds(), channelChecks(telegramApi), "slack-private", tokens, { household, house, ref: (index, channels) => config.channelRef(index, channels) });
+      const checked = await checkFields(knownChannelKinds(), channelChecks(telegramApi), "slack-private", tokens, { household, house, ref: (read, house, index) => config.channelRef(read, house, index) });
       const found = await messengers.memberDm(checked.own.token!, member);
       return { ...checked, chat: found.chat, owner: found.owner };
     },
@@ -470,7 +470,7 @@ async function main(argv: string[]): Promise<void> {
     // The web's checks: the token's shape, then Telegram (the bot, Threaded Mode), one bot per house by its id.
     if (twoTokens && !values["app-token"]) throw new UsageError("this kind needs its app-level token too: give --app-token - and paste it when asked (hidden). You can also configure it through Channels in the admin.");
     const given = twoTokens ? await appTokens() : { token: await readStdin() };
-    const { own, also } = await checkFields(knownChannelKinds(), channelChecks(process.env.HOUSEHOLD_TELEGRAM_API), kind, given, { household, house: args[1]!, ref: (index, channels) => config.channelRef(index, channels) });
+    const { own, also } = await checkFields(knownChannelKinds(), channelChecks(process.env.HOUSEHOLD_TELEGRAM_API), kind, given, { household, house: args[1]!, ref: (read, house, index) => config.channelRef(read, house, index) });
     await config.addChannel(args[1]!, { kind, ...own, chat: chat.trim(), pets, default: first, name, note: values.note?.trim() || undefined }, also);
     console.log(`workspace '${args[1]}' is in chat ${chat} (bots: ${pets?.join(", ") || "none yet"})`);
     return notifyDaemon(paths);

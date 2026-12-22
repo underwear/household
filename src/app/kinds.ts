@@ -57,7 +57,8 @@ export function botAssignments(houses: readonly House[]): Map<string, string> {
   const used = new Map<string, string>();
   for (const house of houses) {
     for (const channel of house.channels) {
-      const bot = REGISTRY.kinds.get(channel.kind)?.builtin ? undefined : channelBotKey(channel.kind, channel.token);
+      // One this build cannot read runs no bot: its token is only what the file holds there.
+      const bot = REGISTRY.kinds.get(channel.kind)?.builtin || channel.unavailable ? undefined : channelBotKey(channel.kind, channel.token);
       if (bot !== undefined && !used.has(bot)) used.set(bot, `workspace ${house.name}'s channel ${channelName(REGISTRY.kinds, channel)}`);
     }
     for (const inbox of house.inboxes ?? []) {
@@ -81,7 +82,7 @@ export function botKeyProblems(houses: House[]): string[] {
   const problems: string[] = [];
   for (const house of houses) {
     for (const channel of house.channels) {
-      const key = channelBotKey(channel.kind, channel.token);
+      const key = channel.unavailable ? undefined : channelBotKey(channel.kind, channel.token);
       if (key === undefined) continue;
       const seen = first.get(key);
       if (!seen) first.set(key, { house: house.name, token: channel.token });

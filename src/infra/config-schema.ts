@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { Document } from "yaml";
 import { migrateHouseSecrets } from "./config-migrations";
 import { houseInboxesSchema } from "../core/house-inboxes";
@@ -388,25 +387,6 @@ export function unknownKindIssue(kinds: ChannelKinds, path: PropertyKey[]): Conf
   return { path: [...path, "kind"], message: `Invalid discriminator value. Expected ${known.join(" | ")}` };
 }
 
-/**
- * A digest of a channel's block, all of it: its values in a fixed order, keys sorted, what an alias names written out
- * wherever it is named. Only an alias that names a map or list it is inside (`&a [*a]`) is not: it is written as how
- * many levels up that one is, whose content is written already.
- */
-function blockDigest(block: unknown): string {
-  const above: object[] = [];
-  const text = (at: unknown): string => {
-    if (at === null || typeof at !== "object") return JSON.stringify(at) ?? "undefined";
-    const up = above.lastIndexOf(at);
-    if (up >= 0) return `*${above.length - up}`;
-    above.push(at);
-    const written = Array.isArray(at) ? `[${at.map(text).join(",")}]` : `{${Object.keys(at).sort().map((key) => `${JSON.stringify(key)}:${text((at as Record<string, unknown>)[key])}`).join(",")}}`;
-    above.pop();
-    return written;
-  };
-  return createHash("sha256").update(text(block)).digest("hex");
-}
-
 /** A field the file holds, as text when it is text or a number (a chat id YAML keeps as a number); else empty. */
 const asText = (value: unknown) => (typeof value === "string" ? value : typeof value === "number" ? String(value) : "");
 
@@ -416,7 +396,7 @@ const asText = (value: unknown) => (typeof value === "string" ? value : typeof v
  * `kinds` does not know (or one no config lists: built in), or with fields its kind refuses (`issues`, at `path`).
  */
 function readChannel(kinds: ChannelKinds, path: PropertyKey[], channel: { kind: string; name?: string; note?: string; pets: string[]; default?: string }, own: Record<string, unknown>): ChannelConfig {
-  const common = { kind: channel.kind, ...(channel.name === undefined ? {} : { name: channel.name }), ...(channel.note === undefined ? {} : { note: channel.note }), pets: channel.pets, ...(channel.default === undefined ? {} : { default: channel.default }), block: blockDigest({ ...channel, ...own }) };
+  const common = { kind: channel.kind, ...(channel.name === undefined ? {} : { name: channel.name }), ...(channel.note === undefined ? {} : { note: channel.note }), pets: channel.pets, ...(channel.default === undefined ? {} : { default: channel.default }) };
   // Its identity as the file has it, for a channel whose kind does not read it: its key (its places) and its bot.
   const identity = { token: asText(own.token), chat: asText(own.chat) };
   const spec = kinds.get(channel.kind);
