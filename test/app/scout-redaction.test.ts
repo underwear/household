@@ -33,13 +33,13 @@ test("permission and plan presentation preserve fingerprints and do not rewrite 
 });
 
 test("agent route redacts reply text but never channel IDs or native dialog payloads", async () => {
-  const { agentRoutes } = await import("../../src/app/agent-routes");
+  const { agentRoutes, chatTools } = await import("../../src/app/agent-routes");
   let native: unknown; let replyArgs: unknown;
-  const route = agentRoutes({ onPayload: async (_h, _p, payload) => { native = payload; return {}; } }, {
+  const route = agentRoutes({ delivery: { onPayload: async (_h, _p, payload) => { native = payload; return {}; } }, profileOfCaller: () => PROFILES.bot, providers: [{ id: "chat", tools: () => chatTools({
     reply: async (...args) => { replyArgs = args; return { id: "m1", channel: "c1" }; }, react: async () => ({ id: "m1", reaction: null }),
-  }, { find: async () => ({ messages: [], more: false }) } as never, () => PROFILES.bot, undefined, undefined, undefined, undefined, [], {
+  }, { find: async () => ({ messages: [], more: false }) } as never) }], guard: {
     redact: (_caller, payload) => JSON.parse(JSON.stringify(payload).replaceAll("c1", "[masked]")),
-  });
+  } });
   const caller = { house: "work", pet: "scout-1" };
   await route(caller, new Request("http://x/mcp", { method: "POST", body: JSON.stringify({ id: 1, method: "tools/call", params: { name: "reply", arguments: { text: "Value c1", channel: "c1" } } }) }));
   expect(replyArgs).toEqual(["work", "scout-1", "Value [masked]", undefined, "c1", undefined]);

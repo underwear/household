@@ -1,9 +1,22 @@
 import { expect, test } from "bun:test";
-import { houseFeatures, previewSettings, previewSettingsSchema } from "../../src/core/house-features";
+import { featureEnabled, houseFeatures, previewSettings, previewSettingsSchema } from "../../src/core/house-features";
 
 test("feature defaults keep previews off", () => {
   expect(houseFeatures({})).toEqual({ preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false });
   expect(previewSettings({})).toEqual({ bindAddress: "127.0.0.1", publicHost: "127.0.0.1" });
+});
+
+test("a workspace feature is on for a bot configured in a workspace that has it on, never for a helper or an unknown name", () => {
+  const houses = [
+    { name: "work", features: { scouts: true }, pets: [{ name: "sibling" }, { name: "sw-one", sideworker: { parent: "sibling" } }, { name: "run-1", scout: { parent: "sibling" } }] },
+    { name: "home", pets: [{ name: "cat" }] },
+  ];
+  const on = (house: string, pet: string, feature: "scouts" | "sideworkers" | "inboxes") => featureEnabled(houses, { house, pet }, feature);
+  expect([on("work", "sibling", "scouts"), on("work", "sibling", "sideworkers"), on("work", "sibling", "inboxes")]).toEqual([true, true, false]);
+  expect([on("work", "sw-one", "scouts"), on("work", "run-1", "scouts"), on("work", "ghost", "scouts"), on("other", "sibling", "scouts")]).toEqual([false, false, false, false]);
+  // Its own workspace's switches: the default where it has none, never another's.
+  expect([on("home", "cat", "scouts"), on("home", "cat", "sideworkers"), on("work", "cat", "sideworkers")]).toEqual([false, true, false]);
+  expect(featureEnabled(undefined, { house: "work", pet: "sibling" }, "scouts")).toBe(false);
 });
 
 test("preview owner addresses cannot contain URLs, ports, credentials or paths", () => {

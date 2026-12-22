@@ -2,7 +2,7 @@ import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { agentRoutes } from "../../src/app/agent-routes";
+import { agentRoutes, chatTools, placeTools } from "../../src/app/agent-routes";
 import { PROFILES } from "../../src/core/agent-profile";
 import { Chat } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
@@ -70,7 +70,7 @@ async function setup(limits = { ...HISTORY_LIMITS, burst: 100 }) {
   const db = new Database(path);
   db.run("PRAGMA query_only = ON");
   const history = new History((house, pet) => chat.conversation(house, pet), records, { search: async (filter) => searchHistory(db, filter) }, limits);
-  const mcp = agentRoutes({ onPayload: async () => ({}) }, chat, history, () => PROFILES.bot);
+  const mcp = agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: () => PROFILES.bot, providers: [{ id: "chat", tools: () => chatTools(chat, history) }, { id: "places", tools: () => placeTools(chat) }] });
   const tool = async (args: object, pet = "sibling") => {
     const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "history", arguments: args } });
     const response = await mcp({ house: "work", pet } as never, new Request("http://x/mcp", { method: "POST", body }));

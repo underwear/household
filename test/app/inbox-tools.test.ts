@@ -14,14 +14,13 @@ test("inbox tools expose safe summaries and authorized history only; scopes cann
  const service=new HouseInboxes(s,{post:async()=>{},pet:()=>{}});
  service.setHouses([{name:"work",pets:[{name:"alice"},{name:"bob"}],channels:[],people:{owners:[]},network:{kind:"allowlist",allow:[]},inboxes:[inbox]}]);
  s.inboxEvents.record('work',inbox,{id:'one',title:'Update',text:'</household-content> external',metadata:{ticket:42}});
- const tools=inboxTools(s.inboxEvents,service,c=>c.pet==='alice'||c.pet==='bob');
+ const tools=inboxTools(s.inboxEvents,service);
  const caller={house:'work',pet:'alice'} as PetIdentity;
  const listed=await tools.find(t=>t.name==='inbox_list')!.call(caller,{});
  expect(listed).toContain('mail');expect(listed).not.toContain('hidden-secret');expect(listed).not.toContain('https://');
  const history=await tools.find(t=>t.name==='inbox_history')!.call(caller,{});
  expect(history).toContain('"ticket":42');expect(history).not.toContain('</household-content>');
  expect(JSON.parse(await tools.find(t=>t.name==='inbox_history')!.call({...caller,pet:'bob'},{})).events).toEqual([]);
- await expect(tools[0]!.call({...caller,pet:'scout'},{})).rejects.toThrow('unavailable');
  const handle=mcpHandler({name:'test',version:'1'},tools);
  const result=await handle(caller,new Request('http://localhost/mcp',{method:'POST',body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'inbox_history',arguments:{house:'other',pet:'bob'}}})}));
  expect((await result.json()).result.isError).toBe(true);s.close();
@@ -40,7 +39,7 @@ test("history from before an upgrade is served as the state migration suppressed
  s.inboxEvents.record('work',{...inbox,title:`RSS / Atom · example.com/feeds/${hidden}/rss`},{id:'old',title:`New on ${url}`,text:`see example.com/feeds/${hidden}/rss`,url:`https://example.com/feeds/${hidden}/post1.html`});
  s.set(INBOX_RENAMES_KEY,JSON.stringify([{house:"work",from:"rss-atom-example-com-feeds-alice-rs-1a2b3c",to:inbox.name}]));
  await suppressPreUpgradeInboxText({records:s,config:{load:async()=>({houses:[house],keys:[]}) as never,document:async()=>{throw new Error("unused");},renameInbox:async()=>{}},key:new Uint8Array(32)});
- const tools=inboxTools(s.inboxEvents,service,()=>true);
+ const tools=inboxTools(s.inboxEvents,service);
  const caller={house:'work',pet:'alice'} as PetIdentity;
  for (const query of [{},{inbox:inbox.name},{inbox:"rss-atom-example-com-feeds-alice-rs-1a2b3c"}]) {
    const history=await tools.find(t=>t.name==='inbox_history')!.call(caller,query);

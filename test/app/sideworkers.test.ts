@@ -150,10 +150,10 @@ test("worker memory is the parent's versioned memory; other pet and house remain
 
 test("worker-only MCP visibility also prevents direct calls of hidden tools", async () => {
   const f = fixture(); await spawned(f, parent, task);
-  const { agentRoutes } = await import("../../src/app/agent-routes");
+  const { agentRoutes, chatTools } = await import("../../src/app/agent-routes");
   // As the daemon serves them: what a caller may use is its profile's, here a sideworker's for sw-review.
-  const handler = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) },
-    caller => caller.pet === "sw-review" ? PROFILES.sideworker : PROFILES.bot, undefined, undefined, undefined, undefined, sideworkerTools(f.workers));
+  const handler = agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: caller => caller.pet === "sw-review" ? PROFILES.sideworker : PROFILES.bot,
+    providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, { id: "sideworkers", tools: () => sideworkerTools(f.workers) }] });
   const rpc = async (pet: string, method: string, params?: unknown) => (await handler({ house: "home", pet }, new Request("http://test/mcp", { method: "POST", body: JSON.stringify({ id: 1, method, params }) }))).json() as any;
   const names = async (pet: string) => (await rpc(pet, "tools/list")).result.tools.map((tool: any) => tool.name).filter((name: string) => !["reply", "react", "history"].includes(name));
   expect(await names("sw-review")).toEqual(["workspace_resources", "sideworkers"]);
@@ -244,11 +244,13 @@ test("oversized task fails before creating a VM; failed cleanup remains tracked 
 });
 
 test("sideworker route hides and refuses all cron CRUD even when called by name", async () => {
-  const { agentRoutes } = await import("../../src/app/agent-routes");
+  const { agentRoutes, chatTools } = await import("../../src/app/agent-routes");
   const { Crons } = await import("../../src/app/crons");
+  const { cronTools } = await import("../../src/app/cron-tools");
   const store = new SqliteStore(":memory:");
   const crons = new Crons(store.crons, { acceptScheduled: () => {} }, () => true, () => {});
-  const routes = agentRoutes({ onPayload: async () => ({}) }, { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }, caller => caller.pet === "sw-test" ? PROFILES.sideworker : PROFILES.bot, undefined, undefined, crons);
+  const routes = agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: caller => caller.pet === "sw-test" ? PROFILES.sideworker : PROFILES.bot,
+    providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, { id: "crons", tools: () => cronTools(crons) }] });
   const rpc = async (pet: string, method: string, params?: unknown) => (await routes({ house: "home", pet }, new Request("http://test/mcp", { method: "POST", body: JSON.stringify({ id: 1, method, params }) }))).json() as any;
   const parentList = (await rpc("parent", "tools/list")).result.tools.map((tool: any) => tool.name);
   const workerList = (await rpc("sw-test", "tools/list")).result.tools.map((tool: any) => tool.name);

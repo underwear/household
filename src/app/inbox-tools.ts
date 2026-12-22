@@ -5,7 +5,8 @@ import type { HouseInboxes } from "./house-inboxes";
 import { HouseholdError } from "../core/errors";
 import { TokenBucket } from "./token-bucket";
 
-export function inboxTools(store: InboxEventStore | undefined, inboxes: HouseInboxes, available: (caller: PetIdentity) => boolean): McpTool<PetIdentity>[] {
+/** A bot's tools to read its inboxes' events. The workspace's inboxes feature switches them on (its provider's). */
+export function inboxTools(store: InboxEventStore | undefined, inboxes: HouseInboxes): McpTool<PetIdentity>[] {
   if (!store) return [];
   // An inbox named as a bot knew it before a rename is the one it is now. What is served is as kept: masked once, as it
   // came in; an inbox is named by its id, title and kind only, never its address.
@@ -20,9 +21,8 @@ export function inboxTools(store: InboxEventStore | undefined, inboxes: HouseInb
     limit: {type:"integer",minimum:1,maximum:50,description:"Default 10. Response size can shorten a page."},
   };
   const tool = (name: string, description: string, props: Record<string,unknown>, required: string[], call: (c:PetIdentity,a:Record<string,unknown>)=>unknown): McpTool<PetIdentity> => ({
-    name,description,available,inputSchema:{type:"object",properties:props,required,additionalProperties:false},
+    name,description,inputSchema:{type:"object",properties:props,required,additionalProperties:false},
     call: async (c,a) => {
-      if (!available(c)) throw new HouseholdError("Inbox history unavailable to this bot");
       const key = `${c.house}/${c.pet}`;
       if (!budgets.has(key)) budgets.set(key,new TokenBucket(20/60,10));
       if (!budgets.get(key)!.take()) throw new HouseholdError("Too many inbox history requests; try again shortly");

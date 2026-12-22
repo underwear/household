@@ -1,22 +1,20 @@
 import { expect, test } from "bun:test";
-import { agentRoutes } from "../../src/app/agent-routes";
+import { agentRoutes, chatTools, networkTools } from "../../src/app/agent-routes";
 import { PROFILES } from "../../src/core/agent-profile";
 
 test("network MCP tools list current allowances, require a reason, reject extra arguments and forward cancellation", async () => {
   const requests: unknown[][] = [];
-  const routes = agentRoutes(
-    { onPayload: async () => ({}) },
-    { reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) },
-    { find: async () => ({ messages: [], more: false }) },
-    () => PROFILES.bot,
-    {
+  const routes = agentRoutes({
+    delivery: { onPayload: async () => ({}) },
+    profileOfCaller: () => PROFILES.bot,
+    providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, { id: "network", tools: () => networkTools({
       list: (house, pet) => { requests.push([house, pet]); return { allowed: [{ host: "github.com", port: 443 }], temporary: [] }; },
       request: async (house, pet, domain, reason, port, signal) => {
         requests.push([house, pet, domain, reason, port, signal]);
         return { domain, port: port ?? 443, status: "denied" };
       },
-    },
-  );
+    }) }],
+  });
   const call = async (name: string, args: object, signal?: AbortSignal) => {
     const response = await routes({ house: "work", pet: "sibling" }, new Request("http://house/mcp", {
       method: "POST", signal, body: JSON.stringify({ id: 1, method: "tools/call", params: { name, arguments: args } }),

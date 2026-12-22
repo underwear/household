@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {Scouts,scoutTools,type ScoutDeps} from '../../src/app/scouts';
+import {Scouts,scoutRunTools,scoutTools,type ScoutDeps} from '../../src/app/scouts';
 import {scoutDefinitionSchema} from '../../src/infra/config-schema';
 import type {Household} from '../../src/core/household';
 import {copyAgents,failingAgents,memoryAgents,seedAgents,storedRuns} from '../agent-records-helpers';
@@ -30,8 +30,9 @@ test('a run\'s one-time secrets reach the failure log\'s redactor, which takes t
 });
 test('scout text is moderated and secrets masked before Pass',async()=>{const {scouts,cards,sent}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{token:'MASK_THIS_VALUE'}});await settle();await scouts.parentSend({house:'work',pet:id},'Result MASK_THIS_VALUE');await settle();expect(sent.filter(s=>s.pet==='parent')).toHaveLength(0);expect(cards[0]!.text).toContain('[masked]');cards[0]!.resolve('yes');await settle();expect(sent.find(s=>s.pet==='parent')?.text).toContain('Result [masked]');await scouts.stop();});
 test('Drop never delivers, other pets cannot send or answer secrets, can cancel',async()=>{const {scouts,cards,sent}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();await scouts.parentSend({house:'work',pet:id},'DROP ME');cards[0]!.resolve('no');await settle();expect(sent.some(s=>s.pet==='parent'&&s.text.includes('DROP ME'))).toBe(false);await expect(scouts.send({house:'work',pet:'other'},id,'hi')).rejects.toThrow();await expect(scouts.askSecret({house:'work',pet:id},'bad key')).rejects.toThrow();await scouts.cancel({house:'work',pet:'other'},id);expect(scouts.status(parent,id).status).toBe('cancelled');await expect(scouts.cancel({house:'another',pet:'parent'},id)).rejects.toThrow();});
-// Who may have a scout tool at all is the caller's profile's (`agentRoutes`); a tool's own condition is the feature's.
-test('scout tools have separate role and feature availability',()=>{const {scouts}=fixture();const tools=scoutTools(scouts,()=>false);expect(tools.find(t=>t.name==='scout_spawn')!.available!(parent)).toBe(false);expect(tools.find(t=>t.name==='parent_send')!.available).toBeUndefined();expect(mayUseTool(PROFILES.bot,'parent_send')).toBe(false);expect(mayUseTool(PROFILES.scout,'parent_send')).toBe(true);expect(mayUseTool(PROFILES.scout,'scout_spawn')).toBe(false);});
+// Who may have a scout tool at all is the caller's profile's (`agentRoutes`); the bot's are switched on by the workspace's
+// scouts feature (their provider's), a run's own are not.
+test('scout tools have separate role and feature availability',()=>{const {scouts}=fixture();const tools=scoutTools(scouts);expect(tools.map(t=>t.name)).toContain('scout_spawn');expect(scoutRunTools(scouts).map(t=>t.name)).toEqual(['parent_send','secret_ask','scout_finish']);expect([...tools,...scoutRunTools(scouts)].filter(t=>t.available)).toEqual([]);expect(mayUseTool(PROFILES.bot,'parent_send')).toBe(false);expect(mayUseTool(PROFILES.scout,'parent_send')).toBe(true);expect(mayUseTool(PROFILES.scout,'scout_spawn')).toBe(false);});
 
 test('finish only asks the human to close it: the outcome reaches the pet at once, the run ends on Close',async()=>{
  const {scouts,cards,sent}=fixture();
@@ -285,13 +286,12 @@ test('an ended scout thread is deleted only for its pet and on the owner\'s Dele
  await scouts.stop();
 });
 test('the thread tools: listed for pets only; the delete tool says it is irreversible and needs the human\'s yes',()=>{
- const {scouts}=fixture();const tools=scoutTools(scouts,()=>true);
+ const {scouts}=fixture();const tools=scoutTools(scouts);
  const del=tools.find(t=>t.name==='scout_thread_delete')!;
- expect(del.available!(parent)).toBe(true);
  expect(del.description).toContain('Irreversible');
  expect(del.description).toContain('No prior chat agreement is needed');
  expect(del.description).toContain('active or ended');
- expect(tools.find(t=>t.name==='scouts_ended')!.available!(parent)).toBe(true);
+ expect(tools.map(t=>t.name)).toContain('scouts_ended');
 });
 
 test('a Slack-launched scout stays in its origin channel, including owner cards and later parent activity', async()=>{
@@ -461,7 +461,7 @@ test('aborting a deletion request through the tool leaves the active scout and t
   return await new Promise<undefined>(resolve=>signal.addEventListener('abort',()=>resolve(undefined),{once:true}));
  }});
  const {id}=await scouts.spawn(parent,{scout:'helper',task:'Keep running'});await settle();
- const tool=scoutTools(scouts,()=>true).find(t=>t.name==='scout_thread_delete')!;
+ const tool=scoutTools(scouts).find(t=>t.name==='scout_thread_delete')!;
  const controller=new AbortController();
  const pending=tool.call(parent,{id},controller.signal);await settle();controller.abort();
  expect(JSON.parse(await pending as string)).toMatchObject({deleted:false});
@@ -887,7 +887,7 @@ test('a run from before runs were bound to their bot is bound at the start to it
 test('scout_cancel stays the workspace\'s: any bot of it may stop a run, one made again under its bot\'s name too',async()=>{
  const {scouts}=fixture(true,{parentIdentity:()=>'first',parentOf:(run)=>({valid:()=>true,home:{house:'work',pet:'parent',incarnation:run.parentIncarnation,run:()=>Promise.reject(new Error('unused'))}})});
  const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
- const tool=scoutTools(scouts,()=>true).find(t=>t.name==='scout_cancel')!;
+ const tool=scoutTools(scouts).find(t=>t.name==='scout_cancel')!;
  await tool.call({house:'work',pet:'parent',incarnation:'second'},{id});
  expect(scouts.status(parent,id).status).toBe('cancelled');
  await scouts.stop();

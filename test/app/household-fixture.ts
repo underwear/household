@@ -112,6 +112,10 @@ export async function householdFixture() {
     paths, config, runtime, agents, lines, channels, queued,
     /** The VMs' plane the daemons share (a new daemon process would have its own, with nothing listed yet). */
     pets: services.pets,
+    /** The bots' admissions the daemon's gateway and agent API ask (`Revocations`). */
+    revocations: services.revocations,
+    /** Reloads the running daemon's config, as `house reload` does. */
+    reload: () => callControl(paths.socket, "/reload"),
     /** The pets' capabilities (raw tokens), as the daemon's gateway has their digests. */
     get tokens() { return services.tokens; },
     /** Reads the token registry's file again before the next `start()`, as a new daemon process does. */

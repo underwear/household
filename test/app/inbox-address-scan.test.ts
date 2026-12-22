@@ -91,7 +91,7 @@ test("no inbox address reaches a bot: not its URL, its host and path, its path w
     // Everything a bot can ask: its inbox tools, its history.
     const caller = { house: "work", pet: "sibling" } as PetIdentity;
     // A fresh set of tools for each question: their rate limit is not what this asks about.
-    const tool = (name: string, args: Record<string, unknown>) => inboxTools(records.inboxEvents, inboxes, () => true).find((each) => each.name === name)!.call(caller, args) as Promise<string>;
+    const tool = (name: string, args: Record<string, unknown>) => inboxTools(records.inboxEvents, inboxes).find((each) => each.name === name)!.call(caller, args) as Promise<string>;
     const db = new Database(path);
     db.run("PRAGMA query_only = ON");
     const history = new History((h, p) => chat.conversation(h, p), records, { search: async (filter) => searchHistory(db, filter) }, { ...HISTORY_LIMITS, burst: 1000 });

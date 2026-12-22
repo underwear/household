@@ -484,10 +484,13 @@ A name with only retired incarnations reads nothing (it fails closed); a scout r
 Household serves one minimal MCP server (`infra/mcp-server.ts`: streamable HTTP, JSON answers, no sessions) on the
 agent API. A tool is an `McpTool<PetIdentity>`: name, description, JSON Schema with `additionalProperties: false`,
 `call(caller, args, signal)`, and optional `available(caller)` to hide it from some callers. Tools come from the
-`app/*-tools.ts` modules and `app/agent-routes.ts`, and are assembled in `daemon.ts`. Which tools each kind of agent
+`app/*-tools.ts` modules and `app/agent-routes.ts`, each through a `ToolProvider` (`id`, an optional workspace `feature`,
+`tools()`) in the daemon's list (`toolProviders` in `daemon.ts`), which `agentRoutes` lists in its order. Which tools each kind of agent
 gets is its profile's (`core/agent-profile.ts`): a bot all but `SCOUT_ONLY_TOOLS`, a sideworker all but those and
 `BOT_ONLY_TOOLS`, a scout only `SCOUT_TOOLS`, a sign-in VM none. A new tool only a bot should have goes into
-`BOT_ONLY_TOOLS`; a tool's own `available` says only what else it needs (a feature, a binding), never a role. The
+`BOT_ONLY_TOOLS`. A provider with a `feature` offers its tools only while that workspace feature is on for the caller
+(`featureEnabled` in `core/house-features.ts`: a bot configured in a workspace that has it on), checked after the
+profile; a tool's own `available` comes last and says only what else it needs (a binding), never a role or a feature. The
 caller's profile comes from one place, the `AgentDirectory` of the agents Household placed, built in `applyNetwork`
 from the same list the gateway's tokens are published from; `agentRoutes` asks it once per request, before any tool's
 `available`, and a caller it does not know gets no tool, listed or called by name. A relay token is issued for one
@@ -650,7 +653,7 @@ events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs t
 |---|---|---|
 | A harness | `AgentAdapter` in `agent-adapters/<name>/` with its Dockerfile | `knownAgents()` in `app/agents.ts`; release image in `.github/workflows/images.yml` |
 | A messenger or channel kind | `Channel`, `ChannelKindSpec` (its `schema` reads its channels' own fields), `PlatformSpec` in `channel-adapters/<name>/` | `CHANNEL_KINDS`, `PLATFORMS` in `core/channels.ts`; `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; `openChannels` in `app/channels.ts`; `app/channel-fields.ts` |
-| A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | the tool list passed to `agentRoutes` in `app/daemon.ts` |
+| A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | a `ToolProvider` in `toolProviders` in `app/daemon.ts` (its `feature` if a workspace feature switches it) |
 | A VM runtime | `ContainerRuntime` in `infra/runtime.ts` | `app/runtime-services.ts` |
 | An inbox source | a `Poller` handler | the source kind in `core/house-inboxes.ts`, the registry in `infra/inbox-pollers.ts` |
 | A connector | client and operations in `infra/<provider>/`, service, tools, routes, web screen | `app/daemon.ts`; writes through `ConnectorWrites` |
