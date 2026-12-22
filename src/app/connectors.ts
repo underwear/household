@@ -53,6 +53,8 @@ export interface Connector {
   boundBots(house: string): string[];
   /** A deleted bot: bound to none of its connections; its work and sign-ins under way for it cancelled. */
   forgetBot(house: string, pet: string, incarnation?: string): void;
+  /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
+  secretValues(): string[];
   stop(): void;
 }
 
@@ -79,8 +81,11 @@ export interface ConnectorOptions {
   log: (text: string) => void;
   /** Where a connector that fails is marked degraded, with why (a new one, seen by nobody, unless given). */
   health?: ProviderHealth;
-  /** Where a connector's failure is logged: its words and the error, redacted before they are written. */
-  failed?: (text: string, error: unknown) => void;
+  /**
+   * Where a connector's failure is logged: its words and the error, redacted before they are written of the secrets
+   * every log line is, and of `secrets` (the connector's own; when they cannot be read, the error's words are withheld).
+   */
+  failed?: (text: string, error: unknown, secrets: () => readonly string[]) => void;
 }
 
 /** What a kind's service is reached by: the `Connector` it is, but for its name. */
@@ -97,6 +102,7 @@ function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accoun
     routes: routes(service),
     boundBots: (house) => service.boundBots(house),
     forgetBot: (house, pet, incarnation) => service.forgetBot(house, pet, incarnation),
+    secretValues: () => service.secretValues(),
     stop: () => service.stop(),
   };
 }
@@ -135,8 +141,13 @@ const TROUBLE = {
   bound: "Household could not read which bots its accounts have, so none of its bots may use it",
   forget: "a deleted bot could not be taken off its accounts, so none of its bots may use it",
   stop: "it did not stop cleanly",
-  summary: "its accounts could not be listed",
 } as const;
+
+/**
+ * What a connector that could not be made answers what it is asked: its own mark already says why (a tool provider of
+ * it that fails with this is not marked a second time).
+ */
+export class ConnectorNotWorking extends HouseholdError {}
 
 /**
  * Every kind of connector, each on its own (`isolated`): one that fails is marked degraded in `health`, with why, and
@@ -149,14 +160,14 @@ export function buildConnectors(options: ConnectorOptions, kinds: readonly Conne
 }
 
 /**
- * A kind of connector whose failures stay its own. What it is asked is caught: logged (`failed`), and the connector
+ * A kind of connector whose failures stay its own. What it is asked is caught: logged (`report`), and the connector
  * marked degraded with why. A degraded one fails closed: it refuses every caller (its gate says each is revoked: what
  * its every caller check asks), lists no accounts for a bot, and answers its admin routes with why, until a reload
  * tells it of the workspaces again and it takes them: that clears its mark. One that could not be made is made again
  * at each reload. A failure to forget a deleted bot, or to say which bots its accounts have, is said to the one that
  * asked too (after every connector was asked: `everyConnector`), so nothing concludes from what it could not read.
  */
-function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth, failed: (text: string, error: unknown) => void): Connector {
+function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth, report: (text: string, error: unknown, secrets: () => readonly string[]) => void): Connector {
   const key = connectorKey(kind.provider);
   const what = `connector ${kind.label}`;
   const closed = () => health.degraded(key);
@@ -168,12 +179,17 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     fence: (caller, signal) => gate.fence(caller, signal),
     fenced: (admission, signal) => gate.fenced(admission, signal),
   };
+  let built: ConnectorService | undefined;
+  // Its own secrets, for the log line's redaction: none known while it could not be made (its error's words withheld).
+  const secrets = () => {
+    if (!built) throw new Error("its saved data could not be read");
+    return built.secretValues();
+  };
   const degrade = (reason: string, error: unknown) => {
     health.degrade(key, what, reason);
-    failed(`${what} is not working: ${reason}`, error);
+    report(`${what} is not working: ${reason}`, error, secrets);
   };
-  const notWorking = () => new HouseholdError(`${what} is not working now (house doctor says why): try again once it works`);
-  let built: ConnectorService | undefined;
+  const notWorking = () => new ConnectorNotWorking(`${what} is not working now (house doctor says why): try again once it works`);
   const made = (): ConnectorService | undefined => {
     if (built) return built;
     try { built = kind.build(closing); } catch (error) { degrade(TROUBLE.start, error); }
@@ -187,12 +203,15 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     if (!own.test(new URL(request.url).pathname)) return undefined;
     return Response.json({ error: `${kind.label} is not working now: ${health.reason(key) ?? TROUBLE.start}` }, { status: 503, headers: { "cache-control": "no-store" } });
   }, {
+    // Its own summary, with why it is not working when it is marked so. Marked, one it cannot make (it never took the
+    // workspaces, say), or one that could not be made, has its name and why alone; unmarked, what it throws fails the
+    // request, as before.
     summary: (house: string): ConnectorSummary => {
+      const trouble = health.reason(key) ?? health.reason(toolsKey(connectorToolsId(kind.provider)));
       let summary: ConnectorSummary | undefined;
-      try { summary = built?.routes.summary?.(house); } catch (error) { failed(`${what}: ${TROUBLE.summary}`, error); }
-      const trouble = health.reason(key) ?? health.reason(toolsKey(connectorToolsId(kind.provider))) ?? (summary ? undefined : TROUBLE.summary);
-      const base = summary ?? { kind: kind.provider, label: kind.label, ready: false, connect: "admin" as const, accounts: [] };
-      return trouble ? { ...base, trouble } : base;
+      try { summary = built?.routes.summary?.(house); } catch (error) { if (!trouble) throw error; }
+      const shown = summary ?? { kind: kind.provider, label: kind.label, ready: false, connect: "admin" as const, accounts: [] };
+      return trouble ? { ...shown, trouble } : shown;
     },
   });
   return {
@@ -224,6 +243,7 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
       if (!built) throw notWorking();
       try { built.forgetBot(house, pet, incarnation); } catch (error) { degrade(TROUBLE.forget, error); throw notWorking(); }
     },
+    secretValues: () => built?.secretValues() ?? [],
     stop: () => {
       try { built?.stop(); } catch (error) { degrade(TROUBLE.stop, error); }
     },

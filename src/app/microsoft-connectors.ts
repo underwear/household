@@ -73,10 +73,12 @@ export class MicrosoftConnectors {
    * whose bots can no longer be bound is dropped.
    */
   setHouses(houses: House[]) {
-    const before = this.houses;
-    this.houses = structuredClone(houses);
+    // All or nothing: what it reads first (which may fail, and then changes nothing); then the workspaces swapped and
+    // the work of callers lost cancelled, measured against the workspaces it had.
     const saved = this.read(), kept = saved.filter(c => houses.some(h => h.name === c.house));
-    for (const c of saved) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
+    const lost = saved.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), c.pets));
+    this.houses = structuredClone(houses);
+    for (const c of lost) this.abort(c.id);
     this.write(kept);
     for (const [id, p] of this.pending) {
       if (p.expires <= this.now()) { this.drop(id); continue; }
@@ -198,6 +200,8 @@ export class MicrosoftConnectors {
     this.write(items);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
+  secretValues(): string[] { return this.read().flatMap(c => [c.accessToken, c.refreshToken]); }
   boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
   disconnect(house: string, id: string) {
@@ -274,7 +278,7 @@ export class MicrosoftConnectors {
     };
     if (write && (connectorWritePolicy(c.writePolicy, c.writable) === "approval" || (clientRequestId !== undefined && this.writes))) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
-      return this.writes.run({ caller, provider: "microsoft", connection: id, account: c.account, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.writable) === "approval", params: review, label: "Microsoft To Do", preview: (reviewed) => microsoftApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
+      return this.writes.run({ caller, gate: this.gate, provider: "microsoft", connection: id, account: c.account, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.writable) === "approval", params: review, label: "Microsoft To Do", preview: (reviewed) => microsoftApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
     }
     return execute(signal);
   }

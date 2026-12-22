@@ -8,9 +8,11 @@ import type { ConnectorSummary } from "../../src/core/connectors";
 import { callControl } from "../../src/infra/control-socket";
 import { waitFor } from "../helpers";
 import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { runConnectors } from "../../src/cli/connectors";
+import { spyOn } from "bun:test";
 
 /** What the fake steps of the Google connector do now: fail, or go on as the real one. */
-interface Failing { setHouses?: boolean; stop?: boolean; tools?: boolean }
+interface Failing { build?: boolean; setHouses?: boolean; stop?: boolean; tools?: boolean }
 
 /**
  * The real kinds of connector, the Google one (the fixture's bot has a connection of it) wrapped to fail as `failing`
@@ -20,6 +22,7 @@ function kinds(failing: Failing, updated: string[]) {
   return (options: ConnectorOptions): ConnectorKind[] => connectorKinds(options).map((kind) => ({
     ...kind,
     build: (gate): ConnectorService => {
+      if (kind.provider === "google" && failing.build) throw new Error("the Google store could not be read");
       const service = kind.build(gate);
       return {
         ...service,
@@ -62,9 +65,10 @@ test("a connector whose update fails: the start and reloads succeed, the others 
     expect(report.degraded).toEqual([{ what: "connector Google", reason }]);
     expect(degradedFindings(report)).toEqual([{ ok: false, text: `connector Google: not working: ${reason} (the daemon's log says what failed; house reload tries again)` }]);
     expect(degradedLines(report)).toEqual([`connector Google: not working: ${reason} (the log says more; a reload tries again)`]);
-    // Never the error's words where the owner reads it; they go to the log (redacted there: `loggable`).
+    // Never the error's words where the owner reads it; they go to the log, redacted of the connector's own tokens.
     expect(JSON.stringify(report)).not.toContain("fake-refresh-token");
-    expect(f.lines.some((line) => line.includes("connector Google is not working"))).toBe(true);
+    expect(f.lines.some((line) => line.includes("connector Google is not working: its bots' access could not be updated") && line.includes("the Google store could not be read: refresh token"))).toBe(true);
+    expect(f.lines.filter((line) => line.includes("fake-refresh-token"))).toEqual([]);
     // The admin's Connectors page (and `house connector ls`) says why, for Google alone.
     const summaries = (await f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as ConnectorSummary[];
     expect(summaries.filter((each) => each.trouble).map((each) => [each.kind, each.trouble])).toEqual([["google", reason]]);
@@ -124,6 +128,44 @@ test("a connector whose tools cannot be made: the others' tools are listed, its 
     expect((await status(f))!.degraded).toBeUndefined();
     expect(ofKind(await toolNames(f), "google").length).toBeGreaterThan(0);
   } finally {
+    await daemon.stop();
+  }
+});
+
+test("a connector that cannot be made: the start succeeds, one line says so everywhere, removals wait for it; a reload that makes it offers its tools at once", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const failing: Failing = { build: true };
+  const daemon = await f.start({ connectorKinds: kinds(failing, []) });
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((line: string) => { said.push(line); });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    const reason = "it could not be started, so its bots can't use it";
+    // One line for it, not one more for its tools.
+    expect((await status(f))!.degraded).toEqual([{ what: "connector Google", reason }]);
+    expect(ofKind(await toolNames(f), "google")).toEqual([]);
+    expect(ofKind(await toolNames(f), "mail").length).toBeGreaterThan(0);
+    // Its error's words withheld from the log: its own secrets could not be read to redact them.
+    expect(f.lines.some((line) => line.includes(`connector Google is not working: ${reason}: [details withheld`))).toBe(true);
+    // `house connector ls`: why it is not working, alone.
+    await runConnectors(f.paths, "connector", ["ls", FIXTURE.house], {});
+    expect(said.filter((line) => line.startsWith("Google"))).toEqual([`Google (google)  not working: ${reason}`]);
+    expect(said[said.indexOf(`Google (google)  not working: ${reason}`) + 1]).not.toBe("  no accounts");
+    // Its admin paths say why.
+    const answer = await f.api("GET", `/api/houses/${FIXTURE.house}/connectors/google`);
+    expect(answer!.status).toBe(503);
+    // Removing the workspace waits for it: Household can't tell which bots its accounts have.
+    const removal = await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=keep`);
+    expect([removal!.status, (removal!.body as { error: string }).error]).toEqual([400, "connector Google is not working now (house doctor says why): try again once it works"]);
+    expect((await f.config.load()).houses.map((house) => house.name)).toEqual([FIXTURE.house]);
+
+    failing.build = false;
+    await f.reload();
+    expect((await status(f))!.degraded).toBeUndefined();
+    expect(ofKind(await toolNames(f), "google").length).toBeGreaterThan(0);
+  } finally {
+    log.mockRestore();
     await daemon.stop();
   }
 });

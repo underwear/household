@@ -96,12 +96,14 @@ export class SlackConnectors {
    * way through one are cancelled only when it lost a caller. Pending sign-ins survive unless their workspace is gone.
    */
   setHouses(houses: House[]) {
-    this.generation++;
-    const before = this.houses;
-    this.houses = structuredClone(houses);
+    // All or nothing: what it reads first (which may fail, and then changes nothing); then the workspaces swapped and
+    // the work of callers lost cancelled, measured against the workspaces it had.
     const saved = this.read();
     const kept = saved.filter(c => houses.some(h => h.name === c.house));
-    for (const c of saved) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
+    const lost = saved.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), c.pets));
+    this.generation++;
+    this.houses = structuredClone(houses);
+    for (const c of lost) this.abort(c.id);
     this.write(kept);
     for (const [state, pending] of this.pending) if (!houses.some(h => h.name === pending.house) || pending.expires <= this.now()) this.pending.delete(state);
   }
@@ -209,6 +211,8 @@ export class SlackConnectors {
     this.write(items);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
+  secretValues(): string[] { return this.read().flatMap(c => [c.token, ...(c.refreshToken ? [c.refreshToken] : [])]); }
   boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   /**
    * The bots an owner chose for a connection being made, checked: each one it may bind now, or bound to the connection
@@ -332,7 +336,7 @@ export class SlackConnectors {
         if (!uploadBytes.length || uploadBytes.length > SLACK_FILE_MAX_BYTES) throw new HouseholdError("Slack upload must be between 1 byte and 50 MiB");
         return { ...parsed.params, file: { size: uploadBytes.length, sha256: createHash("sha256").update(uploadBytes).digest("hex") } };
       } : undefined;
-      return this.writes.run({ caller, provider: "slack", connection: id, account: `${c.team} · ${c.user}`, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.allowWrite === true) === "approval", params: parsed.params, prepare, label: "Slack", preview: (reviewed) => slackApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => {
+      return this.writes.run({ caller, gate: this.gate, provider: "slack", connection: id, account: `${c.team} · ${c.user}`, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.allowWrite === true) === "approval", params: parsed.params, prepare, label: "Slack", preview: (reviewed) => slackApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => {
         const current = this.allowed(caller, id);
         if (!current.allowWrite || current.writePolicy === "disabled") throw new HouseholdError("Writing is disabled for this Slack connection");
       }, execute });

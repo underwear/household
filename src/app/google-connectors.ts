@@ -105,11 +105,13 @@ export class GoogleConnectors {
    * (`core/connector-bindings.ts`), and work under way through one stops only when it lost a caller.
    */
   setHouses(houses: House[]) {
-    const before = this.houses;
-    this.houses = structuredClone(houses);
+    // All or nothing: what it reads first (which may fail, and then changes nothing); then the workspaces swapped and
+    // the work of callers lost cancelled, measured against the workspaces it had.
     const saved = this.read();
     const kept = saved.filter(c => houses.some(h => h.name === c.house));
-    for (const c of saved) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
+    const lost = saved.filter(c => !kept.includes(c) || callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), c.pets));
+    this.houses = structuredClone(houses);
+    for (const c of lost) this.abort(c.id);
     this.write(kept);
     for (const [state, pending] of this.pending) if (!houses.some(h => h.name === pending.house) || pending.expires <= this.now()) this.pending.delete(state);
   }
@@ -127,6 +129,8 @@ export class GoogleConnectors {
     this.write(items);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
+  secretValues(): string[] { return this.read().flatMap(c => [c.accessToken, c.refreshToken]); }
   boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   /** The connection a sign-in reconnects, of this workspace. */
   private target(house: string, id: string | undefined) {
@@ -437,7 +441,7 @@ export class GoogleConnectors {
         if (revision !== draft.revision) throw new HouseholdError("The draft changed (or was removed) after you were asked to approve it, so Household didn't send it. Nothing was sent; ask again to send it as it is now.");
       };
       try {
-        return await this.writes.run({ caller, provider: "google", connection: id, account: c.email, operation, requireApproval, params: review, prepare, label: "Google", preview: (reviewed) => googleApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, spec.service, true); }, recheck, execute });
+        return await this.writes.run({ caller, gate: this.gate, provider: "google", connection: id, account: c.email, operation, requireApproval, params: review, prepare, label: "Google", preview: (reviewed) => googleApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, spec.service, true); }, recheck, execute });
       } finally {
         ended = true;
         if (awaiting) this.draftsAwaiting.delete(awaiting);

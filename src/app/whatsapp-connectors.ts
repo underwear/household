@@ -110,12 +110,14 @@ export class WhatsAppConnectors {
    * and work under way through one stops only when it lost a caller.
    */
   setHouses(houses: House[]) {
-    const before = this.houses;
-    this.houses = structuredClone(houses);
+    // All or nothing: what it reads first (which may fail, and then changes nothing); then the workspaces swapped and
+    // the work of callers lost cancelled, measured against the workspaces it had.
     const saved = this.read(), kept = saved.filter(c => houses.some(h => h.name === c.house));
+    const lost = kept.filter(c => callersLost(workspacePets(this.houses, c.house), workspacePets(houses, c.house), c.pets));
+    this.houses = structuredClone(houses);
     // A workspace removed takes its accounts along: unlinked from the phone, keys and kept chats deleted.
     for (const c of saved) if (!kept.includes(c)) { this.abort(c.id); void this.forget(c); }
-    for (const c of kept) if (callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
+    for (const c of lost) this.abort(c.id);
     this.write(kept);
     for (const [id, p] of this.pairings) if (!houses.some(h => h.name === p.house)) this.drop(id);
     if (!this.started && !this.stopped) {
@@ -333,6 +335,8 @@ export class WhatsAppConnectors {
     this.write(items);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  /** The secret values it keeps in its connections: none (a linked device's keys are in its store, never in a message). */
+  secretValues(): string[] { return []; }
   boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   private abort(id: string) { this.active.get(id)?.abort(); this.active.delete(id); }
   private seconds(value?: string) { return value ? Math.floor(Date.parse(value) / 1000) : undefined; }
@@ -426,7 +430,7 @@ export class WhatsAppConnectors {
     };
     if (c.writePolicy === "approval" || (clientRequestId !== undefined && this.writes)) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
-      return this.writes.run({ caller, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: c.writePolicy === "approval", params, review, label: "WhatsApp", preview: (reviewed) => whatsappApprovalPreview(operation, reviewed), ...(name === "files.send" ? { prepare: snapshot } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
+      return this.writes.run({ caller, gate: this.gate, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: c.writePolicy === "approval", params, review, label: "WhatsApp", preview: (reviewed) => whatsappApprovalPreview(operation, reviewed), ...(name === "files.send" ? { prepare: snapshot } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
     }
     return execute(signal);
   }
