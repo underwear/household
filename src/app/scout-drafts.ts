@@ -1,4 +1,3 @@
-import { roleOf } from "../core/agent-profile";
 import type { Admission } from "./chat";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -7,7 +6,7 @@ import { HouseholdError } from "../core/errors";
 import { ConfigInvalid } from "../infra/config-schema";
 import { assertPlain } from "../core/hidden-text";
 import type { House, Household } from "../core/household";
-import { houseFeatures } from "../core/house-features";
+import { featureEnabled, houseFeatures } from "../core/house-features";
 import { NAME_PATTERN } from "../core/names";
 import { blueprintCapabilities, blueprintInstallHosts, blueprintNetwork, routineBlocker, routineFor, scoutBase, scoutBaseChanges, scoutKeys, scoutNetworkWords, scoutProblems, staleDraftMessage, type CapabilityDefinition, type ScoutBase, type ScoutDefinition } from "../core/scouts";
 import { formatAllowEntry, isAllowed, type AllowEntry } from "../core/network-policy";
@@ -514,7 +513,7 @@ export class ScoutDrafts {
  * on a task with what it was given, and propose no standing access.
  */
 export function mayDraft(houses: () => readonly House[] | undefined): (caller: PetIdentity) => boolean {
-  return caller => !!houses()?.some(house => house.name === caller.house && houseFeatures(house).scouts && house.pets.some(pet => pet.name === caller.pet && roleOf(pet) === "bot"));
+  return caller => featureEnabled(houses(), caller, "scouts");
 }
 
 /** A bot's tool to propose a scout. Applying it is the owner's, in the admin. */
