@@ -10,7 +10,8 @@ import type { House, Pet } from "../core/household";
 import type { EventLog } from "../infra/event-log";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { OpenChannels, Opened } from "./chat";
-import { knownChannelKinds } from "./kinds";
+import { channelBotKey, knownChannelKinds } from "./kinds";
+import type { BotReservations } from "./bot-reservations";
 
 export interface ChannelDeps {
   state: KeyValueStore;
@@ -19,6 +20,8 @@ export interface ChannelDeps {
   telegramApi?: string;
   /** The daemon's own listening ports (its web UI, its agent API): an HTTP endpoint never takes one. */
   reservedPorts?: () => Iterable<number>;
+  /** The one lock per bot (`BotReservations`): a bot's poller takes it before it reads. None: nothing else reads bots. */
+  reservations?: Pick<BotReservations, "acquire">;
 }
 
 /** The built-in channels every house has (`ChannelKindSpec.builtin`), by kind and chat: the web chat. */
@@ -61,7 +64,7 @@ const httpAllowed = (house: House, config: ChannelConfig, reserved: Set<number>)
  * use refuses the channel; one that is no longer wanted closes first, so an endpoint moving to another address on
  * the same port gets it. A new kind of channel is one more branch.
  */
-export function openChannels({ state, events, telegramApi, reservedPorts }: ChannelDeps): OpenChannels {
+export function openChannels({ state, events, telegramApi, reservedPorts, reservations }: ChannelDeps): OpenChannels {
   /** The last call's channels by `house/key`, with the token they run on; bots by token; bot id → its house. */
   let channels = new Map<string, { token: string; channel: Channel }>();
   let bots = new Map<string, TelegramBot>();
@@ -206,7 +209,12 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
           }
           telegramChats.add(address);
           tokens.set(id, token);
-          const bot = nextBots.get(token) ?? bots.get(token) ?? new TelegramBot({ name: `workspace ${house.name}`, token, state, log: events, apiBase: telegramApi });
+          const lock = channelBotKey(config.kind, token);
+          const holder = { kind: "channel" as const, house: house.name, name: channelName(knownChannelKinds(), config) };
+          const bot = nextBots.get(token) ?? bots.get(token) ?? new TelegramBot({
+            name: `workspace ${house.name}`, token, state, log: events, apiBase: telegramApi,
+            ...(reservations && lock ? { hold: (signal: AbortSignal) => reservations.acquire(lock, holder, signal) } : {}),
+          });
           nextBots.set(token, bot);
           const before = channels.get(name);
           // One channel per kind and chat in a house (the config's rule), so a chat is one bot's once.
@@ -220,6 +228,8 @@ export function openChannels({ state, events, telegramApi, reservedPorts }: Chan
       }
     }
     for (const house of houses) if (!opened.has(house.name)) opened.set(house.name, new Map());
+    // A poller that could not take its bot's lock before (another reader still read it) tries again now.
+    for (const bot of nextBots.values()) bot.resume();
     slackBots = nextSlackBots;
     listeners = nextListeners;
     [channels, bots, held, logged] = [nextChannels, nextBots, nextHeld, nextLogged];

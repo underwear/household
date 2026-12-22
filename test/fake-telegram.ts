@@ -27,6 +27,8 @@ export function fakeTelegram(token: string, ...others: string[]) {
   /** Each bot's long poll under way, by `bot<token>`; the bots whose poll a second reader cut short (409), by id. */
   const polling = new Map<string, { cut: boolean; gone: AbortSignal }>();
   const conflicts: string[] = [];
+  /** What a test runs as each getUpdates arrives: the bot's id and the call's params. */
+  const hooks: { getUpdates?: (bot: string, params: Record<string, any>) => void } = {};
   /** How long a method answers after, by `method` or `method <bot id>`. */
   const slow = new Map<string, number>();
   let nextThread = 100;
@@ -63,6 +65,7 @@ export function fakeTelegram(token: string, ...others: string[]) {
         return Response.json({ ok: false, error_code: code, description, parameters: { retry_after } }, { status: code });
       }
       if (method === "getUpdates") {
+        hooks.getUpdates?.(bot.slice(3).split(":")[0]!, params);
         // A second reader of the bot cuts the first one's long poll short with a 409, as Telegram does.
         const before = polling.get(bot);
         if (before) before.cut = true;
@@ -120,7 +123,7 @@ export function fakeTelegram(token: string, ...others: string[]) {
     url: `http://127.0.0.1:${server.port}`,
     calls, chatInfo, botMember, botInfo,
     /** The bots (by id) whose long poll another reader cut short with a 409: two readers at once. */
-    conflicts,
+    conflicts, hooks,
     /** Messages sent, with the ids they got. */
     messages,
     /** Thread names as Telegram has them, by `chat/thread`. */

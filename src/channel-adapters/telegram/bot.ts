@@ -22,6 +22,12 @@ export interface TelegramBotOptions {
   retryMs?: number;
   /** How long one getUpdates waits for updates. */
   pollSeconds?: number;
+  /**
+   * Takes the bot's one lock before the poller's first read (`signal`: the poller stopped meanwhile), resolving to its
+   * letting go, called once the last read has settled; undefined: it could not be taken in time, and the poller does
+   * not start (`resume` tries again). None: nothing else reads bots here.
+   */
+  hold?: (signal: AbortSignal) => Promise<(() => void) | undefined>;
 }
 
 /** One chat's side of the bot (a channel): it takes the updates of its chat. */
@@ -90,7 +96,12 @@ export class TelegramBot {
   /** The channel takes its updates from now on; the first one starts polling. */
   listen(channel: BotChat): void {
     this.listening.add(channel);
-    if (this.run && !this.run.abort.signal.aborted) return;
+    this.resume();
+  }
+
+  /** Polls again if a channel listens and nothing polls (its lock was not to be had before): a reload's second try. */
+  resume(): void {
+    if (this.listening.size === 0 || (this.run && !this.run.abort.signal.aborted)) return;
     const abort = new AbortController();
     const run = { abort, polling: Promise.resolve() };
     run.polling = this.poll(abort.signal).finally(() => {
@@ -113,7 +124,18 @@ export class TelegramBot {
    * Long polling until stopped. Any failure (Telegram, the network, the state store, the log) waits 1 s … a
    * minute (429: what Telegram asks) and polls again from the saved offset; one log line per kind of failure.
    */
+  /** The bot's lock held (`hold`) for as long as it polls, let go once its last read has settled. */
   private async poll(signal: AbortSignal): Promise<void> {
+    const release = this.options.hold ? await this.options.hold(signal) : () => {};
+    if (!release) return; // another reader still reads the bot: what holds it is said, and a reload tries again
+    try {
+      await this.reading(signal);
+    } finally {
+      release();
+    }
+  }
+
+  private async reading(signal: AbortSignal): Promise<void> {
     const { state, log, name, retryMs = 1_000, pollSeconds = 25 } = this.options;
     const offset = `telegram.${this.id}.offset`;
     let wait = retryMs;

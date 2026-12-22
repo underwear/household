@@ -29,8 +29,7 @@ export class HouseInboxes {
   private active = new Map<string, AbortController>();
   /** The source each poll under way reads, by inbox: one whose source changed is stopped (`setHouses`). */
   private reading = new Map<string, string>();
-  /** The source reads under way (the poll of a run, not its deliveries), by inbox: what `readsEnded` waits for. */
-  private readonly sourceReads = new Map<string, { source: PollSource; done: Promise<unknown> }>();
+
   constructor(
     private readonly store: KeyValueStore,
     private readonly deliver: {
@@ -49,6 +48,12 @@ export class HouseInboxes {
      * until the next config names it. None: every subscriber.
      */
     private readonly incarnations?: { of(house: string, pet: string): string | undefined; live(id: string): boolean },
+    /**
+     * Takes the lock of the messenger bot a source reads (`BotReservations.acquire`) for one read, resolving to its
+     * letting go (called once the read has settled); undefined: another reader still holds it; null: the source reads
+     * no bot. None: nothing else reads bots here.
+     */
+    private readonly hold?: (source: PollSource, inbox: { house: string; name: string }, signal: AbortSignal) => Promise<(() => void) | undefined | null>,
   ) {}
   /** Each subscriber's incarnation as the config was last taken, by `house/pet`. */
   private subscribed = new Map<string, string | undefined>();
@@ -76,22 +81,6 @@ export class HouseInboxes {
     }
   }
 
-  /**
-   * Whether the reads under way of the sources `match` names (a bot's getUpdates) ended within `timeoutMs`: what a
-   * reload waits for before another reader takes their bot (`BotReservations`). Only the read: a run's deliveries before
-   * and after it, and their retries, are not waited for. A run stopped by `setHouses` reads nothing more.
-   */
-  async readsEnded(match: (source: PollSource) => boolean, timeoutMs: number): Promise<boolean> {
-    const pending = [...this.sourceReads.values()].filter((read) => match(read.source)).map((read) => read.done);
-    if (pending.length === 0) return true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); });
-    try {
-      return await Promise.race([Promise.allSettled(pending).then(() => true as const), late]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
   private config(house: string, name: string) {
     const inbox = this.houses.find(h => h.name === house)?.inboxes?.find(i => i.name === name);
     if (!inbox) throw new HouseholdError("Inbox not found");
@@ -224,11 +213,19 @@ export class HouseInboxes {
       // Drain first: a failed channel cannot consume unbounded source pages.
       await this.drain(house, inbox, state, save, current);
       current();
-      const reading = this.poll(inbox.source, state.cursor, inbox.initial, controller.signal, inbox.title, alertScope(this.key, house, inbox.name));
-      const read = { source: inbox.source, done: reading.then(() => undefined, () => undefined) };
-      this.sourceReads.set(key, read);
-      void read.done.then(() => { if (this.sourceReads.get(key) === read) this.sourceReads.delete(key); });
-      const result = pollResultSchema.parse(await reading);
+      // A source that reads a messenger's bot reads it under the bot's one lock, let go once the read has settled.
+      const release = this.hold ? await this.hold(inbox.source, { house, name }, controller.signal) : null;
+      if (release === undefined) {
+        current();
+        throw new InboxPollError("Its bot is still being read by another part of this Household (a channel, or another inbox): this inbox reads it once that stops.");
+      }
+      let read: unknown;
+      try {
+        read = await this.poll(inbox.source, state.cursor, inbox.initial, controller.signal, inbox.title, alertScope(this.key, house, inbox.name));
+      } finally {
+        release?.();
+      }
+      const result = pollResultSchema.parse(read);
       current();
       const baseline = !state.initialized && inbox.initial === "new" && !result.baselineHandled;
       const seen = new Set(state.seen);
