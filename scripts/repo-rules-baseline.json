@@ -15,7 +15,7 @@
       "src/app/codex-auth-backup.ts": 6,
       "src/app/codex-login.ts": 17,
       "src/app/connector-writes.ts": 8,
-      "src/app/daemon.ts": 70,
+      "src/app/daemon.ts": 68,
       "src/app/doctor.ts": 2,
       "src/app/export.ts": 2,
       "src/app/house-inboxes.ts": 1,

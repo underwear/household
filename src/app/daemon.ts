@@ -132,6 +132,7 @@ import { protectedFolderList, protectedFolders } from "../infra/volume-folders";
 import { DenyFolding } from "./deny-folding";
 import { activity, deletionView, Deletions, heldForDeletion, StaleRemovalError, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps, type Teardown } from "./deletions";
 import { homeGone, HomeAccess, homesRoot, homeVolume, scoutInbox } from "./homes"; // home-paths: the names it may use, each marked where used
+import { Revocations } from "./revocations";
 
 export interface DaemonDeps {
   paths: Paths;
@@ -139,7 +140,12 @@ export interface DaemonDeps {
   agents: Agents;
   /** Sign-in keepers of harnesses besides those Household keeps itself, by harness name (tests). */
   keepers?: ReadonlyMap<string, Keeper>;
-  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke">;
+  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut">;
+  /**
+   * Who has lost access now, shared with the gateway (`HostNetworkPlaneOptions.gate`): every point that admits an
+   * agent's request checks it. One of its own when not given (the gateway then checks only what it publishes).
+   */
+  revocations?: Revocations;
   pets: PetPlane;
   events: EventLog;
   messages: MessageStore;
@@ -316,6 +322,8 @@ const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentit
 
 export async function startDaemon(deps: DaemonDeps) {
   const { paths, config, agents, network, pets, events, messages, records, history, openChannels } = deps;
+  /** Who has lost access now (`Revocations`): every point that admits an agent's request checks it. */
+  const revocations = deps.revocations ?? new Revocations();
   // The database's schema migrated when it opened; the config's and the records' go here, in their order.
   // This install's own key: what is noted of a credential or a URL (times, provenance, a rename's plan) is keyed with it.
   const credentialKey = installKey(installKeyFile(paths.stateDir));
@@ -883,20 +891,20 @@ export async function startDaemon(deps: DaemonDeps) {
   const mailConnectors = new MailConnectors(records, {
     read: homeAccess.outboxReader(mailOutboxFiles),
     save: homeAccess.inboxSaver(mailInboxFiles),
-  }, approvals.mail, undefined, undefined, connectorWrites, incarnationOf);
+  }, approvals.mail, undefined, undefined, connectorWrites, incarnationOf, revocations);
   const mailRoutes = mailConnectorRoutes(mailConnectors);
-  const microsoftConnectors = new MicrosoftConnectors(records, undefined, undefined, undefined, connectorWrites, incarnationOf);
+  const microsoftConnectors = new MicrosoftConnectors(records, undefined, undefined, undefined, connectorWrites, incarnationOf, revocations);
   const microsoftRoutes = microsoftConnectorRoutes(microsoftConnectors);
   const googleConnectors = new GoogleConnectors(records, undefined, undefined, undefined, connectorWrites, {
     read: homeAccess.outboxReader(mailOutboxFiles),
     save: homeAccess.inboxSaver(mailInboxFiles),
-  }, incarnationOf);
+  }, incarnationOf, revocations);
   const slackInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const slackOutboxFiles = new PetOutboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   const slackConnectors = new SlackConnectors(records, undefined, undefined, undefined, {
     read: homeAccess.outboxReader(slackOutboxFiles),
     save: homeAccess.inboxSaver(slackInboxFiles),
-  }, connectorWrites, incarnationOf);
+  }, connectorWrites, incarnationOf, revocations);
   const googleRoutes = googleConnectorRoutes(googleConnectors);
   const slackRoutes = slackConnectorRoutes(slackConnectors);
   const whatsappInboxFiles = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
@@ -904,7 +912,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const whatsappConnectors = deps.whatsapp ? new WhatsAppConnectors(records, deps.whatsapp, {
     read: homeAccess.outboxReader(whatsappOutboxFiles),
     save: homeAccess.inboxSaver(whatsappInboxFiles),
-  }, connectorWrites, undefined, undefined, text => events.info(text), incarnationOf) : undefined;
+  }, connectorWrites, undefined, undefined, text => events.info(text), incarnationOf, revocations) : undefined;
   const whatsappRoutes = whatsappConnectors ? whatsappConnectorRoutes(whatsappConnectors) : async () => undefined;
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
   const connectorRouters: (((request: Request) => Promise<Response | undefined>) & { summary?: (house: string) => ConnectorSummary })[] = [googleRoutes, slackRoutes, microsoftRoutes, mailRoutes, whatsappRoutes];
@@ -1057,6 +1065,8 @@ export async function startDaemon(deps: DaemonDeps) {
       staged = await subscriptionKeys.prepare(offered, household.keys, household.houses);
       ({ ready: wanted, unready } = readiness(offered, household.keys, staged.tokens));
       for (const each of unready) pauseIn(pausing, each);
+      // Found unable to run: no access from this moment, before anything is published or written (P2).
+      revokeNow(unready.filter(was));
       const staging = staged.credentials(wanted);
       // Household's own throwaway VMs: their narrow allowlists, and a token each (no credentials to fill in).
       const own = [...utilities.values()];
@@ -1092,6 +1102,10 @@ export async function startDaemon(deps: DaemonDeps) {
       throw error;
     }
     pausing.settled = true;
+    // What the publication took away is revoked live too (whatever a connector's update does next); what a reload
+    // places is admitted again.
+    revokeNow(before.filter((pet) => !wanted.some((each) => each.house === pet.house && each.pet === pet.pet)));
+    if (options.grow) revocations.lift(wanted);
     const removed = (list: readonly UnplacedPet[]) => list.filter((each) => !wanted.some((pet) => pet.house === each.house && pet.pet === each.pet));
     unavailable = options.grow ? [...held, ...unready] : [...removed(unavailable), ...unready.filter((each) => !unavailable.some((known) => known.house === each.house && known.pet === each.pet))];
     placed = wanted;
@@ -1105,21 +1119,33 @@ export async function startDaemon(deps: DaemonDeps) {
     return wanted;
   };
   /**
-   * The one way an agent loses its access when placement shrinks (P2), whatever any publication does: its gateway token,
-   * credentials and open tunnels (unless the publication that dropped them succeeded: `published`), its caller directory
-   * entry, and its connectors' callers (their pending work for it cancelled), all at once; then its VM's stop is queued,
-   * and a reload after it. Fails closed: the live gateway table drops it before anything is written.
+   * Revokes `agents` in the live set every admission point checks (`revocations`), and closes their open tunnels: at
+   * once, synchronously, writing nothing, so it cannot fail (P2). What records access follows, best-effort.
+   */
+  const revokeNow = (agents: readonly { house: string; pet: string }[]) => {
+    if (!agents.length) return;
+    const incarnation = (house: string, pet: string) => { try { return records.incarnations.current(house, pet)?.id; } catch { return undefined; } };
+    revocations.revoke(agents.map(({ house, pet }) => ({ house, pet, ...(incarnation(house, pet) === undefined ? {} : { incarnation: incarnation(house, pet)! }) })));
+    try { network.cut(); } catch (error) { logFailure(() => `the open tunnels of agents with no access could not all be closed now: ${loggable(error)}`); }
+  };
+  /**
+   * The one way an agent loses its access when placement shrinks (P2): revoked live first (`revokeNow`), whatever any
+   * publication does; then, each on its own and best-effort (one failing holds up none of the others, nor lifts the
+   * revocation): its gateway token and credentials in the registry and policy (unless the publication that dropped them
+   * succeeded: `published`), its caller directory entry, its connectors' callers (their pending work for it cancelled);
+   * its VM's stop queued, and a reload after it.
    */
   const dropAccess = (gone: readonly { house: string; pet: string }[], published: boolean) => {
     if (!gone.length) return;
+    revokeNow(gone);
     const named = (each: { house: string; pet: string }) => gone.some((pet) => pet.house === each.house && pet.pet === each.pet);
+    placed = placed.filter((pet) => !named(pet));
     if (!published) {
       try { network.revoke(gone.map(({ house, pet }) => ({ house, pet }))); }
-      catch (error) { logFailure(() => `${gone.map(({ house, pet }) => `${house}/${pet}`).join(", ")}: access dropped from the gateway, but not recorded: ${loggable(error)}`); }
+      catch (error) { logFailure(() => `${gone.map(({ house, pet }) => `${house}/${pet}`).join(", ")}: access revoked, but not recorded in the gateway: ${loggable(error)}`); }
       directoryOf = { ...directoryOf, pets: directoryOf.pets.filter((pet) => !named(pet)), tokens: directoryOf.tokens.filter((token) => !named(token)) };
       directory = agentDirectory(directoryOf.pets, directoryOf.utilities, directoryOf.tokens);
     }
-    placed = placed.filter((pet) => !named(pet));
     if (appliedHousehold) followCallers(appliedHousehold.houses, gone);
     // Their VMs stopped, kept, in turn with the reloads (never under one's reconcile); then a reload, once, to apply
     // what may have changed since. One that fails again queues no other.
@@ -1148,11 +1174,12 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const followCallers = (houses: House[], dropped: readonly { house: string; pet: string }[] = []) => {
     const live = withoutUnplaced(houses, [...unavailable, ...dropped]);
-    googleConnectors.setHouses(live);
-    microsoftConnectors.setHouses(live);
-    mailConnectors.setHouses(live);
-    slackConnectors.setHouses(live);
-    whatsappConnectors?.setHouses(live);
+    // Each on its own: one that fails (its store) never keeps the others' callers as they were. Who has no access is
+    // refused by every connector meanwhile all the same (`revocations`).
+    for (const connectors of connectorServices) {
+      try { connectors?.setHouses(live); }
+      catch (error) { logFailure(() => `a connector's callers could not be updated: ${loggable(error)}`); }
+    }
   };
   // Its install scripts have run: its install hosts close (open tunnels to them too) before its agent starts. This
   // runs inside the reload that starts its VM, after it applied the network: the policy as applied, minus those hosts.
@@ -2244,7 +2271,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const loaded = await config.load();
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
       deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
-      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, caller => (active.name(caller.house, caller.pet) ? directory.profileOfCaller(caller) : undefined), {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesRoot(paths)), chat, events, (house,pet)=>{ // home-paths: the stores' folder: they write only through handles
+      agentApi = serveAgentApi({ port, secret, handle: agentRoutes(delivery, chat, histories, caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined), {list:(h,p)=>networkRequests.list(h,p),request:async(h,p,d,r,port,signal)=>{scouts.accessFact(h,p,d,"pending");const result=await networkRequests.request(h,p,d,r,port,signal);scouts.accessFact(h,p,d,result.status);return result;}}, environment, crons, memory, [...connectorWriteTools(connectorWrites, caller => [...googleConnectors.accounts(caller).map(c => ({ provider: "google" as const, id: c.id })), ...microsoftConnectors.accounts(caller).map(c => ({ provider: "microsoft" as const, id: c.id })), ...slackConnectors.accounts(caller).map(c => ({ provider: "slack" as const, id: c.id })), ...mailConnectors.accounts(caller).map(c => ({ provider: "mail" as const, id: c.id })), ...(whatsappConnectors?.accounts(caller) ?? []).map(c => ({ provider: "whatsapp" as const, id: c.id }))]), ...mailConnectorTools(mailConnectors), ...(whatsappConnectors ? whatsappConnectorTools(whatsappConnectors) : []), ...microsoftConnectorTools(microsoftConnectors), ...slackConnectorTools(slackConnectors), ...googleConnectorTools(googleConnectors), ...inboxTools(deps.inboxEvents, houseInboxes, c => !!appliedHousehold?.houses.some(h => h.name === c.house && houseFeatures(h).inboxes && h.pets.some(p => p.name === c.pet && roleOf(p) === "bot"))), scoutSecretRequests.tool(c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...capabilityTools(capabilities,(house,secret)=>appliedHousehold?.houses.find(item=>item.name===house)?.secrets?.find(item=>item.name===secret)?.env,drafting),...scoutDraftTools(scoutDrafts,drafting),...scoutTools(scouts,c=>!!appliedHousehold?.houses.some(h=>h.name===c.house&&houseFeatures(h).scouts&&h.pets.some(p=>p.name===c.pet&&roleOf(p)==="bot"))), ...previewTools(previews), secretRequestTool(secretRequests), volumeRequestTool(volumeRequests), ...sideworkerTools(sideworkers), ...houseMessageTools(houseMessages), outboxTool(new PetOutboxFiles(homesRoot(paths)), chat, events, (house,pet)=>{ // home-paths: the stores' folder: they write only through handles
         // A scout's home is in its run's storage, not among the pets' homes.
         const home=placed.find(p=>p.house===house&&p.pet===pet)?.scout?.homePath;
         return home?{files:new PetOutboxFiles(dirname(home)),volume:basename(home)}:undefined;
@@ -2397,12 +2424,13 @@ export interface DaemonServices {
   runtime: { cancel(): void };
   network: DaemonDeps["network"];
   pets: PetPlane;
+  revocations?: Revocations;
 }
 
 export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths)): Promise<void> {
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   const events = new EventLog(paths.eventLog, console.log);
-  const { runtime, network, pets } = services();
+  const { runtime, network, pets, revocations } = services();
   // Before the database opens (its schema migrates then): what is to be migrated is copied aside first.
   const { dir: backup, report } = backUpBeforeMigrating(paths);
   if (backup) events.info(`to migrate: ${report.pending.map((each) => each.name).join("; ")}; the config and the database are backed up to ${backup}`);
@@ -2432,6 +2460,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       config: new ConfigStore(paths.configFile, configCheck(knownAgents())),
       agents: knownAgents(),
       network,
+      ...(revocations ? { revocations } : {}),
       pets,
       events,
       messages: store,

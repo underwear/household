@@ -21,6 +21,7 @@ import { tlsFiles } from "../infra/certificates";
 import { gatewayPorts } from "../infra/gateway-ports";
 import { HostNetworkPlane } from "./host-network-plane";
 import { homesRoot } from "./homes";
+import { Revocations } from "./revocations";
 
 
 /**
@@ -190,10 +191,13 @@ export function runtimeServices(paths: Paths) {
   const runtime = microvmRuntime(paths);
   // The daemon's start: the pins no process uses any more go (a command's next run writes its own again).
   removeStalePins(paths.stateDir, runtime.msbEnv().MSB_CONFIG_PATH);
-  const network = new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, proxyPort: ports.proxy, relayPort: ports.relay });
+  // Who has lost access now: the gateway checks it on every request, and the daemon (with every other point that admits
+  // an agent's request) shares it.
+  const revocations = new Revocations();
+  const network = new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, proxyPort: ports.proxy, relayPort: ports.relay, gate: revocations });
   const transport = {
     host: runtime.host, proxyPort: ports.proxy, relayPort: ports.relay,
     tokenFor: (pet: { house: string; pet: string }) => tokens.tokenFor(pet),
   };
-  return { runtime, network, pets: new PetPlane(runtime, tlsFiles(paths.tlsDir).caCert, instanceId(paths.stateDir), 60_000, transport, new HouseSkills(houseSkillsRoot(paths.stateDir)), new PetInstructions(homesRoot(paths))) };
+  return { runtime, network, revocations, pets: new PetPlane(runtime, tlsFiles(paths.tlsDir).caCert, instanceId(paths.stateDir), 60_000, transport, new HouseSkills(houseSkillsRoot(paths.stateDir)), new PetInstructions(homesRoot(paths))) };
 }

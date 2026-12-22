@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { HostNetworkPlane } from "../../src/app/host-network-plane";
 import { PetPlane } from "../../src/app/pet-plane";
+import { Revocations } from "../../src/app/revocations";
 import type { Paths } from "../../src/infra/paths";
 import { PetTokenRegistry } from "../../src/infra/pet-token-registry";
 import type { FakeRuntime } from "./fake-runtime";
@@ -10,10 +11,12 @@ export function testServices(paths: Paths, runtime: FakeRuntime, readyTimeoutMs 
   const file = join(paths.stateDir, "pet-tokens.json");
   let tokens = new PetTokenRegistry(file);
   /** A fresh gateway on the same tokens (a second daemon's, say). */
-  const network = () => new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, guestHost: "127.0.0.1", proxyPort: 0, relayPort: 0 });
+  /** Who has lost access now, as `runtimeServices` shares it between the gateway and the daemon. */
+  const revocations = new Revocations();
+  const network = () => new HostNetworkPlane({ tlsDir: paths.tlsDir, gatewaySecretsDir: paths.gatewaySecretsDir, tokens, guestHost: "127.0.0.1", proxyPort: 0, relayPort: 0, gate: revocations });
   const transport = { host: "127.0.0.1", proxyPort: 3128, relayPort: 8080, tokenFor: (pet: { house: string; pet: string }) => tokens.tokenFor(pet) };
   return {
-    runtime, network, pets: new PetPlane(runtime, "/ca.crt", "test", readyTimeoutMs, transport),
+    runtime, network, revocations, pets: new PetPlane(runtime, "/ca.crt", "test", readyTimeoutMs, transport),
     get tokens() { return tokens; },
     /** Reads the registry's file again, as a new daemon process does (the next `network()` and VM launches use it). */
     reopenTokens: () => { tokens = new PetTokenRegistry(file); },

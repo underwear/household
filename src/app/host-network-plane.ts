@@ -12,6 +12,7 @@ import { ownAddresses, type Resolve } from "../infra/public-resolve";
 import { startRelay } from "../infra/relay-server";
 import { pruneSecrets, writeSecrets } from "../infra/secrets";
 import { AGENT_API_SECRET, petCredentials } from "./gateway";
+import type { CallerGate } from "./revocations";
 import type { AgentApiAccess, PetKeys, SubjectSpec } from "./gateway";
 
 export interface HostNetworkPlaneOptions {
@@ -33,6 +34,11 @@ export interface HostNetworkPlaneOptions {
   maxOpenPerPet?: number;
   /** Test upstream's CA only; the host normally uses the system trust store. */
   upstreamCa?: string;
+  /**
+   * Who has lost access now (`Revocations`): checked besides the published policy on every CONNECT, relay request and
+   * key lookup, so a revocation holds from the moment it is decided, whatever is published or written after.
+   */
+  gate?: CallerGate;
 }
 
 /** Host subjects have no Docker network or source CIDR: every request identifies its pet by a House token. */
@@ -103,7 +109,11 @@ export class HostNetworkPlane {
     this.meter = meter;
     await ensureCertificates(this.options.tlsDir, []);
     const plane = this;
-    const identify: Identify = (caller) => identifyPet(this.snapshot.policy, caller);
+    // A token the policy still lists, of an agent revoked meanwhile, identifies nobody.
+    const identify: Identify = (caller) => {
+      const pet = identifyPet(this.snapshot.policy, caller);
+      return pet && this.options.gate?.revoked(pet) ? undefined : pet;
+    };
     try {
       this.proxy = await startProxy({
         host: this.options.host ?? "127.0.0.1",
@@ -111,6 +121,7 @@ export class HostNetworkPlane {
         rules: () => this.snapshot.policy.rules,
         identify,
         identified: (socket, pet, target, opened) => {
+          if (this.options.gate?.revoked(pet)) return void socket.destroy();
           const hash = this.snapshot.policy.tokens?.find((entry) => entry.house === pet.house && entry.pet === pet.pet)?.sha256;
           if (!hash) return void socket.destroy();
           const tunnel: Tunnel = { hash, pet, target, opened };
@@ -163,7 +174,7 @@ export class HostNetworkPlane {
     else if (certificate !== before.certificate || !interceptor) {
       created = startInterceptor({
         cert: certificate!, key: readFileSync(files.leafKey, "utf8"),
-        credentials: (pet, target) => petCredentials(this.snapshot.policy, pet, target),
+        credentials: (pet, target) => this.options.gate?.revoked(pet) ? { refused: `bot ${pet.house}/${pet.pet} has no access now` } : petCredentials(this.snapshot.policy, pet, target),
         readSecret: (name) => this.readSecret(name),
         log: (entry) => this.log(entry),
         upstreamCa: this.options.upstreamCa,
@@ -220,6 +231,14 @@ export class HostNetworkPlane {
       for (const [socket, tunnel] of this.capabilities) if (!allowed.has(tunnel.hash)) socket.destroy();
     }
     this.options.tokens.revoke(identities);
+  }
+
+  /**
+   * Closes at once the open tunnels of every agent revoked now (`gate`): what was open before the revocation goes with
+   * it. Synchronous; it writes nothing.
+   */
+  cut(): void {
+    for (const [socket, tunnel] of this.capabilities) if (this.options.gate?.revoked(tunnel.pet)) socket.destroy();
   }
 
   /** Deny new work before closing listeners and tunnels. Credential files persist for the daemon's refresher. */
