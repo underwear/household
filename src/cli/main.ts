@@ -27,7 +27,7 @@ import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, removeChannelLine, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
-import { channelLines, dataLines, keptLines, placementLines, queuedLine, subjectLine, storageLines } from "./status";
+import { channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, subjectLine, storageLines } from "./status";
 import { connectCodex } from "../app/codex-login";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -321,6 +321,7 @@ async function status(paths: Paths): Promise<void> {
   for (const operation of report.operations ?? []) console.log(`waiting: ${operation.house && operation.pet ? `${operation.house}/${operation.pet}: ` : ""}${operation.phase} (${Math.floor(operation.elapsedMs / 1000)}s)`);
   for (const line of storageLines(report)) console.log(line);
   for (const line of dataLines(report)) console.log(line);
+  for (const line of degradedLines(report)) console.log(line);
   if (report.petStatusUnavailable) console.log("bot statuses: unavailable; could not read runtime status");
   if (report.petStatusAgeMs !== undefined) console.log(`bot statuses: cached (${Math.floor(report.petStatusAgeMs / 1000)}s old); could not refresh runtime status`);
   if (report.web) console.log("url" in report.web ? `web UI: ${report.web.url} (sign in: house dashboard)` : `web UI off: ${report.web.off}`);

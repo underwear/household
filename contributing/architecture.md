@@ -485,7 +485,9 @@ Household serves one minimal MCP server (`infra/mcp-server.ts`: streamable HTTP,
 agent API. A tool is an `McpTool<PetIdentity>`: name, description, JSON Schema with `additionalProperties: false`,
 `call(caller, args, signal)`, and optional `available(caller)` to hide it from some callers. Tools come from the
 `app/*-tools.ts` modules and `app/agent-routes.ts`, each through a `ToolProvider` (`id`, an optional workspace `feature`,
-`tools()`) in the daemon's list (`toolProviders` in `daemon.ts`), which `agentRoutes` lists in its order. Which tools each kind of agent
+`tools()`) in the daemon's list (`toolProviders` in `daemon.ts`), which `agentRoutes` lists in its order. A provider
+whose `tools()` throws (or a tool's `available`) offers nothing, is marked degraded (`ProviderHealth`) and is asked
+again at each reload (`AgentRoutes.retry`); the others are listed and callable as before. Which tools each kind of agent
 gets is its profile's (`core/agent-profile.ts`): a bot all but `SCOUT_ONLY_TOOLS`, a sideworker all but those and
 `BOT_ONLY_TOOLS`, a scout only `SCOUT_TOOLS`, a sign-in VM none. A new tool only a bot should have goes into
 `BOT_ONLY_TOOLS`. A provider with a `feature` offers its tools only while that workspace feature is on for the caller
@@ -528,6 +530,16 @@ tools. Each provider has a client and an operation registry with zod schemas in 
 each kind from the dependencies they share and gives the daemon a `Connector` (its provider, `setHouses`, the
 caller's accounts, tools, routes, `boundBots`, `forgetBot`, `stop`). The daemon wires the connectors through the
 registry; it still passes two kind-specific dependencies to it, the WhatsApp store and the mail approval cards.
+
+Each kind runs on its own (`isolated` in `app/connectors.ts`): a throw in its construction, `setHouses`, `accounts`,
+`boundBots`, `forgetBot` or `stop` is logged (redacted) and marks it degraded in `ProviderHealth`
+(`app/provider-health.ts`) with a fixed reason in the owner's words, never the error's; the others carry on, and a
+reload, the start and the stop never fail for it. A degraded connector fails closed: the gate it was built with says
+every caller is revoked, so its tools refuse them, until a reload's `setHouses` works again (one that could not be
+made is made again then). `forgetBot` and `boundBots` failures still reach the deletion that asked, after every
+connector was asked (`everyConnector`). Each kind's tools are a tool provider of their own (`connectorToolProviders`).
+Status (`degraded`), `house doctor`, `house connector ls` and the admin's Connectors page (`ConnectorSummary.trouble`)
+show the marks.
 
 A connection's bots (its bindings) are the owner's: they change on the owner's edit and on a bot's deletion (each
 service's `forgetBot`, which also drops the bot from sign-ins and pairings under way), never on a reload. One rule

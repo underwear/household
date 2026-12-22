@@ -46,6 +46,7 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
     for (const each of kinds) {
       const how = !each.ready ? "not set up on this computer" : each.connect === "admin" ? "connect in the admin" : `connect: house connector add ${house} ${each.kind}`;
       say(`${each.label} (${each.kind})  ${how}`);
+      if (each.trouble) say(`  ! not working: ${each.trouble}`);
       if (each.accounts.length === 0) say("  no accounts");
       for (const account of each.accounts) say(`  ${account.id}  ${account.account}  bots: ${account.bots.join(", ") || "-"}  ${connectorAccessWords(account.access)}${account.needsReconnect ? "  ! connect again" : ""}`);
     }

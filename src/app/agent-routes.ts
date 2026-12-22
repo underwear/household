@@ -18,7 +18,8 @@ import type { HouseFeature } from "../core/house-features";
 /**
  * One source of the tools Household's MCP server serves bots: the chat's, memory, crons, scouts, the connectors, and
  * so on. `tools()` is asked once, as the agent API is built; its tools are listed in the order given, provider after
- * provider. With a `feature`, its tools are a workspace feature's (`HouseFeatures`): offered to a caller only while
+ * provider. One whose `tools()` throws offers none, the others carry on (`AgentRoutesOptions.health`); it is asked again
+ * at the next `retry()`. With a `feature`, its tools are a workspace feature's (`HouseFeatures`): offered to a caller only while
  * that feature is on for it (`AgentRoutesOptions.featureEnabled`), after its profile allows the tool and before the
  * tool's own condition.
  *
@@ -27,8 +28,10 @@ import type { HouseFeature } from "../core/house-features";
  * (`featureEnabled` in `core/house-features.ts`).
  */
 export interface ToolProvider {
-  /** Names it, one per provider, e.g. "memory", "scouts": for logs and, once a provider can fail alone, its status. */
+  /** Names it, one per provider, e.g. "memory", "scouts": for logs and, when it fails, status. */
   id: string;
+  /** What it is, in the owner's words, as status says it when it is not working; its `id` unless given. */
+  label?: string;
   /** The workspace feature that switches its tools on, if any. */
   feature?: HouseFeature;
   tools(): McpTool<PetIdentity>[];
@@ -52,7 +55,15 @@ export interface AgentRoutesOptions {
   incarnationOf?: (caller: RelayedPet) => string | undefined;
   /** Each call's work fenced by its bot's admission (`Revocations.fence`). */
   fence?: (caller: PetIdentity, signal?: AbortSignal) => Fence;
+  /**
+   * Told of a provider that fails on its own (its `tools()` throws, or a tool's own condition does as it is asked):
+   * it offers nothing until it works again (`recovered`, at a `retry()` that finds its tools).
+   */
+  health?: { failed(provider: ToolProvider, error: unknown): void; recovered(provider: ToolProvider): void };
 }
+
+/** The agent API's handler, and `retry`: asks again the providers that failed for their tools (a reload does). */
+export type AgentRoutes = ((pet: RelayedPet, request: Request) => Promise<Response>) & { retry(): void };
 
 const isLabels = (value: unknown): value is string[] => Array.isArray(value) && value.every((label) => typeof label === "string");
 
@@ -203,8 +214,20 @@ export function toolFailureLog(failures: FailureLog) {
  * caller with no profile gets no tool, listed or called by name. A provider's workspace feature comes next, the tool's own
  * condition last. Tools get the caller's identity alone.
  */
-export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabled, guard, failed, incarnationOf, fence }: AgentRoutesOptions) {
-  const tools = providers.flatMap((provider) => provider.tools().map((tool) => ({ tool, feature: provider.feature })));
+export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabled, guard, failed, incarnationOf, fence, health }: AgentRoutesOptions): AgentRoutes {
+  // Each provider's tools, or none while it fails (`undefined`): one that throws spares the others.
+  const offered = new Map<ToolProvider, McpTool<PetIdentity>[] | undefined>();
+  const ask = (provider: ToolProvider) => {
+    try {
+      offered.set(provider, provider.tools());
+      return true;
+    } catch (error) {
+      offered.set(provider, undefined);
+      health?.failed(provider, error);
+      return false;
+    }
+  };
+  for (const provider of providers) ask(provider);
   // Each request's caller, as the relay vouched for it, and the profile it was given: asked once, at the first tool
   // check, which comes after the request's body has been read and parsed. A caller not in it has none.
   const relayed = new WeakMap<PetIdentity, RelayedPet>();
@@ -213,10 +236,25 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
     if (!profiles.has(caller)) { const vouched = relayed.get(caller); profiles.set(caller, (vouched && profileOfCaller(vouched)) ?? null); }
     return profiles.get(caller) ?? undefined;
   };
-  const mcp = mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, tools.map(({ tool, feature }) => ({ ...tool, available: caller => {
+  /** Set once a provider failed as its tools were asked about: the server's list is made afresh at the next request. */
+  let stale = false;
+  // A tool's own condition that throws counts as no, and the list still answers: its provider has failed, and offers
+  // nothing until a `retry()` finds its tools again.
+  const own = (provider: ToolProvider, tool: McpTool<PetIdentity>, caller: PetIdentity) => {
+    try { return !tool.available || tool.available(caller); } catch (error) {
+      if (offered.get(provider) !== undefined) {
+        offered.set(provider, undefined);
+        stale = true;
+        health?.failed(provider, error);
+      }
+      return false;
+    }
+  };
+  const served = () => mcpHandler<PetIdentity>({ name: MCP_SERVER, version: "1" }, providers.flatMap((provider) => (offered.get(provider) ?? []).map((tool) => ({ tool, provider }))).map(({ tool, provider }) => ({ ...tool, available: caller => {
     // Its profile first, then the workspace feature of its provider, then the tool's own condition: each only narrows.
     const profile = profileFor(caller);
-    return profile !== undefined && mayUseTool(profile, tool.name) && (feature === undefined || !!featureEnabled?.(caller, feature)) && (!tool.available || tool.available(caller));
+    const feature = provider.feature;
+    return profile !== undefined && mayUseTool(profile, tool.name) && (feature === undefined || !!featureEnabled?.(caller, feature)) && own(provider, tool, caller);
   }, call: async (caller,args,given)=>{
     // Fenced by its bot's admission as the call is taken (`revocations`): every tool's work, an approval pending in it
     // included, stops when its bot loses its access, and never goes on after, whatever recovers since.
@@ -228,12 +266,23 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
       return result;
     } finally { fenced?.release(); }
   } })), failed);
-  return async (pet: RelayedPet, request: Request): Promise<Response> => {
+  let mcp = served();
+  // The providers that failed asked again; the server's list made afresh if one offers its tools now.
+  const retry = () => {
+    let changed = false;
+    for (const provider of providers) {
+      if (offered.get(provider) !== undefined) continue;
+      if (ask(provider)) { health?.recovered(provider); changed = true; }
+    }
+    if (changed || stale) { mcp = served(); stale = false; }
+  };
+  return Object.assign(async (pet: RelayedPet, request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     if (pathname === "/mcp") {
       const incarnation = incarnationOf?.(pet);
       const caller: PetIdentity = { house: pet.house, pet: pet.pet, ...(incarnation ? { incarnation } : {}) };
       relayed.set(caller, pet);
+      if (stale) { mcp = served(); stale = false; }
       return mcp(caller, request);
     }
     // Hook events report what the caller's own session did, into the mailbox Delivery holds under its name; they reach
@@ -247,7 +296,7 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
       return Response.json(await delivery.onPayload(pet.house, pet.pet, payload, request.signal));
     }
     return new Response("not found\n", { status: 404 });
-  };
+  }, { retry });
 }
 
 /** The chat's tools: to reply to its human, react to a message, and search its own past messages. */

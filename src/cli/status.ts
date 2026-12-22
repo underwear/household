@@ -1,6 +1,7 @@
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine, type KeptVm } from "../app/deletions";
 import type { HeldWorkspace, PlacementProblem } from "../app/daemon";
 import { pausedWords } from "../core/resource-state";
+import { troubleLine, type ProviderTrouble } from "../app/provider-health";
 
 /** The roles of the subject kinds a daemon reported before agent subjects: a scout run's, a sign-in VM's. */
 const LEGACY_ROLES: Readonly<Record<string, string>> = { scout: "scout", household: "utility" };
@@ -61,6 +62,11 @@ export function channelLines(report: { channelsUnavailable?: { house: string; ch
 export function queuedLine(target: string, result: { activity: string; queued?: number; waiting?: true }, who: "bot" | "scout"): string {
   if (result.waiting) return `queued for ${target}: the ${who} can't run right now (\`house status\` says why); it gets this once it can`;
   return `queued for ${target} (${who === "bot" ? "bot is" : "it is"} ${result.activity}, ${result.queued ?? 0} waiting)`;
+}
+
+/** What `house status` says of the connectors and bots' tools not working now (`StatusReport.degraded`). */
+export function degradedLines(report: { degraded?: ProviderTrouble[] }): string[] {
+  return (report.degraded ?? []).map((trouble) => `${troubleLine(trouble)} (the log says more; a reload tries again)`);
 }
 
 /** What `house status` says of the data the database's migration left as it was (`StatusReport.dataProblems`). */

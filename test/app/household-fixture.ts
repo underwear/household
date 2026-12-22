@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
-import { startDaemon, type ApiAnswer } from "../../src/app/daemon";
+import { startDaemon, type ApiAnswer, type DaemonDeps } from "../../src/app/daemon";
 import type { HostNetworkPlane } from "../../src/app/host-network-plane";
 import type { AgentAdapter } from "../../src/core/agent";
 import { channelKey } from "../../src/core/channels";
@@ -124,11 +124,12 @@ export async function householdFixture() {
     get gateway() { return gateway!; },
     /** The fixture's Telegram chat, once the daemon has opened it. */
     get channel() { return channels.get(`${FIXTURE.house}/${FIXTURE_CHANNEL}`); },
-    start: async () => {
+    /** Starts the daemon; `extra` replaces what the fixture gives it (its connectors' kinds, say). */
+    start: async (extra: Pick<DaemonDeps, "connectorKinds"> = {}) => {
       gateway = services.network();
       const store = new SqliteStore(database);
       live = store;
-      const daemon = await startDaemon({ ...deps(store), network: gateway }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
+      const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
       return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes() };
     },
     /** What the database holds now, read on a connection of its own. */

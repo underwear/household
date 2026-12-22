@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SlackSetup, resultProblem, slackAccessWords } from "./components/slack-connectors";
-import { WorkspaceConnectors } from "./components/workspace-connectors";
+import { ConnectorTrouble, WorkspaceConnectors } from "./components/workspace-connectors";
 import type { WorkspaceView } from "./api";
 
 const options = [{ value: "sibling", label: "👽 Пупс" }];
@@ -35,4 +35,12 @@ test("a pasted connection result must be the whole callback address with its cod
   for (const wrong of ["abc", "https://evil.test/slack/callback/?code=a&state=b", "https://agents-household.dev/slack/callback/?state=b"]) expect(resultProblem(wrong)).toContain("Paste the whole result");
   expect(slackAccessWords({ allowWrite: true })).toBe("full access");
   expect(slackAccessWords({})).toBe("read only");
+});
+
+test("a kind of connector that isn't working is said with why; the others say nothing", () => {
+  const html = renderToStaticMarkup(<ConnectorTrouble kinds={[
+    { kind: "slack", label: "Slack", ready: true, connect: "admin", accounts: [], trouble: "its bots' access could not be updated, so none of its bots may use it" },
+    { kind: "mail", label: "Email", ready: true, connect: "form", accounts: [] },
+  ]} />);
+  expect(html).toBe(`<p class="error" role="alert">Slack isn&#x27;t working right now: its bots&#x27; access could not be updated, so none of its bots may use it. Household tries it again at its next reload; its log says what failed.</p>`);
 });

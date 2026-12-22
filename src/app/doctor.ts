@@ -15,6 +15,7 @@ import { pausedWords } from "../core/resource-state";
 import type { StatusReport } from "./daemon";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
 import { unreadableAgentsLine } from "./agent-records";
+import { troubleLine } from "./provider-health";
 import { IMAGE_REGISTRY } from "./agent-images";
 import { agentImage } from "./pet-plane";
 import { VERSION } from "./version";
@@ -164,7 +165,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         const at = findings.findIndex((finding) => finding.text.startsWith(unavailableBot(house, pet)));
         if (at >= 0) findings.splice(at, 1);
       }
-      findings.push(...vmFindings(status), ...placementFindings(status, findings), ...paused);
+      findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...paused);
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
@@ -206,6 +207,14 @@ export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords"
     // Sideworkers' and scout runs' records from before the agents' records that could not move (core's first migration).
     ...(status.unreadableAgents ? [{ ok: true, warning: true as const, text: unreadableAgentsLine(status.unreadableAgents) }] : []),
   ];
+}
+
+/**
+ * What the running daemon says of the connectors and sources of bots' tools not working now: each failed on its own,
+ * the others carry on; a reload that finds it working again clears it.
+ */
+export function degradedFindings(status: Pick<StatusReport, "degraded">): Finding[] {
+  return (status.degraded ?? []).map((trouble): Finding => ({ ok: false, text: `${troubleLine(trouble)} (the daemon's log says what failed; house reload tries again)` }));
 }
 
 /**

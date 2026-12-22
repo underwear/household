@@ -1,0 +1,129 @@
+import { expect, test } from "bun:test";
+import { connectorKinds, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
+import type { StatusReport } from "../../src/app/daemon";
+import { degradedFindings } from "../../src/app/doctor";
+import { degradedLines } from "../../src/cli/status";
+import type { House } from "../../src/core/household";
+import type { ConnectorSummary } from "../../src/core/connectors";
+import { callControl } from "../../src/infra/control-socket";
+import { waitFor } from "../helpers";
+import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
+
+/** What the fake steps of the Google connector do now: fail, or go on as the real one. */
+interface Failing { setHouses?: boolean; stop?: boolean; tools?: boolean }
+
+/**
+ * The real kinds of connector, the Google one (the fixture's bot has a connection of it) wrapped to fail as `failing`
+ * says, and every kind's updates recorded.
+ */
+function kinds(failing: Failing, updated: string[]) {
+  return (options: ConnectorOptions): ConnectorKind[] => connectorKinds(options).map((kind) => ({
+    ...kind,
+    build: (gate): ConnectorService => {
+      const service = kind.build(gate);
+      return {
+        ...service,
+        setHouses: (houses: House[]) => {
+          if (kind.provider === "google" && failing.setHouses) throw new Error("the Google store could not be read: refresh token fake-refresh-token");
+          service.setHouses(houses);
+          updated.push(kind.provider);
+        },
+        tools: () => {
+          if (kind.provider === "google" && failing.tools) throw new Error("the Google tools could not be made");
+          return service.tools();
+        },
+        stop: () => {
+          if (kind.provider === "google" && failing.stop) throw new Error("the Google connector could not stop");
+          service.stop();
+        },
+      };
+    },
+  }));
+}
+
+const status = (f: HouseholdFixture) => callControl<StatusReport>(f.paths.socket, "/status");
+const toolNames = async (f: HouseholdFixture) => ((await f.mcp(FIXTURE.bot, { method: "tools/list" })).result.tools as { name: string }[]).map((tool) => tool.name);
+const ofKind = (names: string[], kind: string) => names.filter((name) => name.startsWith(`household_connectors_${kind}_`));
+
+test("a connector whose update fails: the start and reloads succeed, the others are updated, it is degraded in status, doctor and the admin, and its callers are refused; a reload that works clears it", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const failing: Failing = { setHouses: true, stop: true };
+  const updated: string[] = [];
+  const daemon = await f.start({ connectorKinds: kinds(failing, updated) });
+  let stopped = false;
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    // Every other kind was told of the workspaces; Google failed alone.
+    expect(new Set(updated)).toEqual(new Set(["microsoft", "mail", "slack", "whatsapp"]));
+    const reason = "its bots' access could not be updated, so none of its bots may use it";
+    const report = (await status(f))!;
+    expect(report.state).toBe("running");
+    expect(report.degraded).toEqual([{ what: "connector Google", reason }]);
+    expect(degradedFindings(report)).toEqual([{ ok: false, text: `connector Google: not working: ${reason} (the daemon's log says what failed; house reload tries again)` }]);
+    expect(degradedLines(report)).toEqual([`connector Google: not working: ${reason} (the log says more; a reload tries again)`]);
+    // Never the error's words where the owner reads it; they go to the log (redacted there: `loggable`).
+    expect(JSON.stringify(report)).not.toContain("fake-refresh-token");
+    expect(f.lines.some((line) => line.includes("connector Google is not working"))).toBe(true);
+    // The admin's Connectors page (and `house connector ls`) says why, for Google alone.
+    const summaries = (await f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as ConnectorSummary[];
+    expect(summaries.filter((each) => each.trouble).map((each) => [each.kind, each.trouble])).toEqual([["google", reason]]);
+    // Fails closed: its tools refuse the bot bound to its connection; the others' are offered.
+    const names = await toolNames(f);
+    expect(ofKind(names, "google")).toEqual([]);
+    expect(ofKind(names, "mail").length).toBeGreaterThan(0);
+    expect((await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } })).error?.code).toBe(-32602);
+
+    // A reload while it still fails: it succeeds, the others updated again.
+    updated.length = 0;
+    await f.reload();
+    expect(new Set(updated)).toEqual(new Set(["microsoft", "mail", "slack", "whatsapp"]));
+    expect((await status(f))!.degraded).toEqual([{ what: "connector Google", reason }]);
+
+    // Working again: the next reload clears the mark, and its bot may use it.
+    failing.setHouses = false;
+    await f.reload();
+    expect((await status(f))!.degraded).toBeUndefined();
+    expect(ofKind(await toolNames(f), "google").length).toBeGreaterThan(0);
+    const again = (await f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as ConnectorSummary[];
+    expect(again.some((each) => each.trouble)).toBe(false);
+
+    // Failing again on a later reload, it still has the workspaces it took before: refused all the same (fails closed).
+    failing.setHouses = true;
+    await f.reload();
+    expect((await status(f))!.degraded).toEqual([{ what: "connector Google", reason }]);
+    expect(ofKind(await toolNames(f), "google")).toEqual([]);
+    expect((await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } })).error?.code).toBe(-32602);
+
+    // Its stop fails: the daemon stops all the same.
+    await daemon.stop();
+    stopped = true;
+    expect(f.lines.some((line) => line.includes("connector Google is not working: it did not stop cleanly"))).toBe(true);
+  } finally {
+    if (!stopped) await daemon.stop();
+  }
+});
+
+test("a connector whose tools cannot be made: the others' tools are listed, its own are not, status says so; a reload that finds them lists them", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const failing: Failing = { tools: true };
+  const daemon = await f.start({ connectorKinds: kinds(failing, []) });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    const names = await toolNames(f);
+    expect(ofKind(names, "google")).toEqual([]);
+    expect(ofKind(names, "slack").length).toBeGreaterThan(0);
+    expect(names).toContain("reply");
+    expect((await status(f))!.degraded).toEqual([{ what: "connector Google's tools", reason: "its tools could not be made, so bots don't get them" }]);
+    const summaries = (await f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as ConnectorSummary[];
+    expect(summaries.find((each) => each.kind === "google")!.trouble).toBe("its tools could not be made, so bots don't get them");
+
+    failing.tools = false;
+    await f.reload();
+    expect((await status(f))!.degraded).toBeUndefined();
+    expect(ofKind(await toolNames(f), "google").length).toBeGreaterThan(0);
+  } finally {
+    await daemon.stop();
+  }
+});

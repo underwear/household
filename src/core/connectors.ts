@@ -16,6 +16,11 @@ export interface ConnectorSummary {
    */
   connect: "form" | "device" | "admin";
   accounts: ConnectorAccount[];
+  /**
+   * Why it is not working now, in the owner's words, when it is not (it failed on its own; the others carry on): what
+   * failed, and what its bots may do meanwhile. A reload that finds it working again clears it.
+   */
+  trouble?: string;
 }
 
 export interface ConnectorAccount {
