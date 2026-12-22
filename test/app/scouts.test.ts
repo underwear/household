@@ -920,3 +920,13 @@ test("an owner's scout opens beside the first enabled bot in a configured channe
  await expect(scouts.ownerSpawn('work','helper',{task:'x'})).rejects.toThrow("this workspace has no enabled bot");
  await scouts.stop();
 });
+
+test('a run whose bot becomes unavailable as it starts ends, cancelled, not failed: only its own VM and storage go',async()=>{
+ const discarded:string[]=[],removed:string[]=[];let held=false;
+ const {scouts,sent}=fixture(true,{launch:async()=>{held=true;},ready:async()=>!held,held:()=>held,discard:r=>{discarded.push(r.id);},remove:async r=>{removed.push(r.id);}});
+ const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();await settle();
+ expect(scouts.status(parent,id).status).toBe('cancelled');
+ expect([discarded,removed]).toEqual([[id],[id]]);
+ expect(sent.some(s=>s.pet===id)).toBe(false); // never given its task
+ await scouts.stop();
+});

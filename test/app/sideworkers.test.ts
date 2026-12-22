@@ -894,3 +894,28 @@ test("a worker spawned from the web chat gets its own place there, even asked to
   expect(new Sideworkers(f.deps).expanded(f.config).houses[0]!.pets.find((pet) => pet.name === worker.name)?.chatPlace).toBeUndefined();
   f.store.close();
 });
+
+test("a worker whose bot becomes unavailable as it starts waits, kept, never rolled back nor deleted; it starts once a reload places them again, after a restart too", async () => {
+  let held = false;
+  const discarded: string[] = [];
+  // The reload its start runs makes its bot unavailable (a harness gone, a sign-in lost): it is not placed, so not ready.
+  const f = fixture({ held: () => held, reload: async () => { held = true; }, ready: async () => !held, discard: (house, name) => { discarded.push(`${house}/${name}`); } });
+  await spawned(f, parent, task);
+  expect(f.workers.list("home")).toMatchObject([{ name: task.name }]);
+  expect(f.store.get("sideworkers.v1")).toContain('"starting"');
+  expect([discarded, f.sent.filter(({ text }) => text.includes("did not start"))]).toEqual([[], []]);
+  expect(f.logs).toContain(`sideworker home/${task.name}: its start waits: its bot can't run right now (it goes on once it can)`);
+  // A restart meanwhile: its start resumes, and waits again.
+  const restarted = new Sideworkers(f.deps);
+  restarted.start();
+  await restarted.started("home", task.name);
+  restarted.stop();
+  expect([discarded, restarted.list("home").map(({ name }) => name)]).toEqual([[], [task.name]]);
+  // Placed again: the reload's end resumes it, and it gets its task.
+  f.deps.reload = async () => {};
+  held = false;
+  restarted.resumeStarts();
+  await restarted.started("home", task.name);
+  expect(f.sent).toEqual([{ house: "home", pet: task.name, text: task.task }, UP(task.name)]);
+  expect(discarded).toEqual([]);
+});
