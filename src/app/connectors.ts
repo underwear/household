@@ -207,11 +207,12 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     // workspaces, say), or one that could not be made, has its name and why alone; unmarked, what it throws fails the
     // request, as before.
     summary: (house: string): ConnectorSummary => {
-      const trouble = health.reason(key) ?? health.reason(toolsKey(connectorToolsId(kind.provider)));
+      const own = health.reason(key);
+      const trouble = own ?? health.reason(toolsKey(connectorToolsId(kind.provider)));
       let summary: ConnectorSummary | undefined;
       try { summary = built?.routes.summary?.(house); } catch (error) { if (!trouble) throw error; }
       const shown = summary ?? { kind: kind.provider, label: kind.label, ready: false, connect: "admin" as const, accounts: [] };
-      return trouble ? { ...shown, trouble } : shown;
+      return trouble ? { ...shown, trouble, ...(own ? { notWorking: true as const } : {}) } : shown;
     },
   });
   return {
@@ -278,4 +279,4 @@ const connectorToolsId = (provider: ConnectorProvider) => `connectors/${provider
  * be made fails alone.
  */
 export const connectorToolProviders = (connectors: readonly Connector[]): ToolProvider[] =>
-  inOrder(connectors, TOOLS).map((connector) => ({ id: connectorToolsId(connector.provider), label: `connector ${connector.label}'s tools`, tools: () => connector.tools() }));
+  inOrder(connectors, TOOLS).map((connector) => ({ id: connectorToolsId(connector.provider), label: `connector ${connector.label}'s tools`, tools: () => connector.tools(), secrets: () => connector.secretValues() }));

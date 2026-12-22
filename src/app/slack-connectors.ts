@@ -211,9 +211,9 @@ export class SlackConnectors {
     this.write(items);
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
   secretValues(): string[] { return this.read().flatMap(c => [c.token, ...(c.refreshToken ? [c.refreshToken] : [])]); }
-  boundBots(house: string) { return [...new Set(this.read().filter(c => c.house === house).flatMap(c => c.pets))]; }
   /**
    * The bots an owner chose for a connection being made, checked: each one it may bind now, or bound to the connection
    * it reconnects (`connection`, of this workspace); each as it is now.

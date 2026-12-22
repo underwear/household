@@ -152,9 +152,9 @@ export class MailConnectors {
     if (sends.some(s => own(s) && s.incarnation === undefined)) this.store.set(SENDS, JSON.stringify(sends.map(s => own(s) && s.incarnation === undefined ? { ...s, incarnation: incarnation ?? "retired" } : s)));
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
+  boundBots(house: string) { return [...new Set(this.connections().filter(c => c.house === house).flatMap(c => c.pets))]; }
   /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
   secretValues(): string[] { return this.connections().flatMap(c => [c.imap.password, ...(c.smtp?.password ? [c.smtp.password] : [])]); }
-  boundBots(house: string) { return [...new Set(this.connections().filter(c => c.house === house).flatMap(c => c.pets))]; }
   private abort(id: string) {
     this.active.get(id)?.abort(); this.active.delete(id);
     for (const s of this.sends()) if (s.connection === id && ["pending", "preparing"].includes(s.state)) this.cancel(s.id, "Connection access changed.");

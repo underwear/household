@@ -134,7 +134,7 @@ test("a connector that cannot be made is degraded, offers nothing and answers it
   expect(answer!.status).toBe(503);
   expect(((await answer!.json()) as { error: string }).error).toBe("Fake slack is not working now: it could not be started, so its bots can't use it");
   expect(await slack.routes(new Request("http://household/api/houses/home/connectors/mail"))).toBeUndefined();
-  expect(slack.routes.summary!("home")).toEqual({ kind: "slack", label: "Fake slack", ready: false, connect: "admin", accounts: [], trouble: "it could not be started, so its bots can't use it" });
+  expect(slack.routes.summary!("home")).toEqual({ kind: "slack", label: "Fake slack", ready: false, connect: "admin", accounts: [], trouble: "it could not be started, so its bots can't use it", notWorking: true });
   // Its stop has nothing to stop, and fails nothing.
   expect(() => slack.stop()).not.toThrow();
   bad.failing.build = false;
@@ -224,5 +224,5 @@ test("a summary that fails is the request's failure, as before, unless its conne
   expect(() => slack.routes.summary!("home")).toThrow("slack summary failed");
   bad.failing.setHouses = true;
   for (const connector of connectors) connector.setHouses([HOUSE]);
-  expect(slack.routes.summary!("home")).toEqual({ kind: "slack", label: "Fake slack", ready: false, connect: "admin", accounts: [], trouble: "its bots' access could not be updated, so none of its bots may use it" });
+  expect(slack.routes.summary!("home")).toEqual({ kind: "slack", label: "Fake slack", ready: false, connect: "admin", accounts: [], trouble: "its bots' access could not be updated, so none of its bots may use it", notWorking: true });
 });
