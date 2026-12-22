@@ -69,7 +69,8 @@ export function ChannelsPage({ house, ask, save, kinds, platforms, noteMax }: Ch
             </ListRow>
           ))}
           {house.channels.map((channel) => (
-            <ListRow key={channel.chat} actions={<RowActions onEdit={() => setEditing(channel)} onRemove={() => remove(channel)} />}>
+            // One of a kind this Household doesn't have is shown as the config has it: removed here, never edited.
+            <ListRow key={channel.chat} actions={<RowActions onEdit={channel.unavailable === "kind" ? undefined : () => setEditing(channel)} onRemove={() => remove(channel)} />}>
               <Cell>
                 <PlatformIcon platforms={platforms} platform={channel.platform} />
                 <span className="cell-lines">
