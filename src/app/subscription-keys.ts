@@ -30,7 +30,13 @@ export class SubscriptionKeys {
     private readonly keepers: ReadonlyMap<string, Keeper>,
   ) {}
 
-  async prepare(placed: PlacedPet[], keys: AgentKey[], houses: readonly Pick<House, "name" | "secrets">[] = []) {
+  /**
+   * Stages the sign-ins' keepers for the bots about to be published (`placed`) and takes one snapshot of their tokens
+   * (`tokens`, by key): what the caller decides readiness by (`readiness`), and what the credentials it publishes for
+   * the bots it found ready are made of (`credentials`), so the two never disagree. A keeper that fails leaves its keys
+   * without a token (their bots unready), never the others'.
+   */
+  async prepare(placed: readonly PlacedPet[], keys: AgentKey[], houses: readonly Pick<House, "name" | "secrets">[] = []) {
     // Each key a bot runs on that names a sign-in, by the harness whose marker it is (the bot's own).
     const byHarness = new Map<string, AgentKey[]>();
     for (const key of keys) {
@@ -48,27 +54,30 @@ export class SubscriptionKeys {
     };
     const started: { stop(): void }[] = [];
     const next = { stop() { for (const keeper of started) keeper.stop(); } };
-    try {
-      for (const [harness, keeper] of this.keepers) {
-        const own = byHarness.get(harness);
-        if (own?.length) started.push(await keeper({ keys: own, log: this.log, onToken }));
+    for (const [harness, keeper] of this.keepers) {
+      const own = byHarness.get(harness);
+      if (!own?.length) continue;
+      try { started.push(await keeper({ keys: own, log: this.log, onToken })); }
+      catch {
+        // Fixed words: what a keeper says may quote a store.
+        this.log(`the sign-ins of harness ${harness} could not be checked; their bots wait for the next reload`);
+        for (const { name } of own) tokens.delete(name);
       }
-      const credentials = petKeys(placed, keys, tokens, houses);
-      return {
-        credentials,
-        commit: () => {
-          this.current?.stop();
-          this.current = next;
-          this.live = tokens;
-          active = true;
-          if (managed.length) publish(); // includes any refresh completed while policy was being applied
-        },
-        cancel: () => next.stop(),
-      };
-    } catch (error) {
-      next.stop();
-      throw error;
     }
+    const snapshot: ReadonlyMap<string, string> = new Map(tokens);
+    return {
+      tokens: snapshot,
+      /** The gateway's credentials for the bots found ready, from the snapshot. */
+      credentials: (ready: PlacedPet[]) => petKeys(ready, keys, snapshot, houses),
+      commit: () => {
+        this.current?.stop();
+        this.current = next;
+        this.live = tokens;
+        active = true;
+        if (managed.length) publish(); // includes any refresh completed while policy was being applied
+      },
+      cancel: () => next.stop(),
+    };
   }
 
   stop(): void { this.current?.stop(); }

@@ -1,4 +1,3 @@
-import { HouseholdError } from "../core/errors";
 import type { House, Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
 import type { Allowance } from "../core/allowance";
@@ -31,11 +30,11 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
       // A sign-in between tokens (renewing, or ended) still places its bots: they get the provider's 401 until it has one.
       value = resolved.get(key) ?? "";
     } else if (marker) {
-      value = resolved.get(key);
-      if (!value) throw new HouseholdError(`key '${key}': ${marker.label} is not authenticated`);
+      // Never placed so (`readiness` holds its bots back); were one given, it gets no credential: never the marker.
+      value = resolved.get(key) || undefined;
     }
     if (value !== undefined) secrets[keySecret(key)] = value;
-    const credentials: CredentialRule[] = keyUse.wire.map((wire) => {
+    const credentials: CredentialRule[] = (marker && value === undefined ? [] : keyUse.wire).map((wire) => {
       const strip = agent.credentialHeaders.filter(({ target }) => sameEndpoint(target, wire.target)).flatMap(({ headers }) => headers);
       return { ...wire, secret: keySecret(key), strip: [...new Set([wire.header, ...strip])] };
     });

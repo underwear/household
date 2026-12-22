@@ -98,7 +98,7 @@ import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, toolFailureLog } from "./agent-routes";
-import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placedOrRefused, placePets, type Agents, type PlacedPet } from "./agents";
+import { hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placedOrRefused, placePets, readiness, type Agents, type PlacedPet } from "./agents";
 import { openChannels } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -934,6 +934,9 @@ export async function startDaemon(deps: DaemonDeps) {
   const applyNetwork = async (household: Household, wanted: PlacedPet[]) => {
     const staged = await subscriptionKeys.prepare(wanted, household.keys, household.houses);
     try {
+      const { unready } = readiness(wanted, household.keys, staged.tokens);
+      if (unready.length) throw new HouseholdError(unready.map(({ house, pet, state }) => `bot ${house}/${pet}: ${state.reason}`).join("\n"));
+      const staging = staged.credentials(wanted);
       // Household's own throwaway VMs: their narrow allowlists, and a token each (no credentials to fill in).
       const own = [...utilities.values()];
       // Each token is issued for its agent's placement (role and parent), as the directory below has it: a name placed
@@ -944,8 +947,8 @@ export async function startDaemon(deps: DaemonDeps) {
         const recorded = pets.recordedPlacement(house, pet);
         return { placement: found.length === 1 ? placementOf(profileOf(found[0]!)) : AMBIGUOUS_PLACEMENT, ...(recorded === undefined ? {} : { recorded }) };
       };
-      const credentials = { ...staged.credentials, pets: [
-        ...staged.credentials.pets.map(each => ({ ...each, ...placement(each.house, each.pet), ...(freshTokens.has(`${each.house}/${each.pet}`) ? { fresh: true as const } : {}) })),
+      const credentials = { ...staging, pets: [
+        ...staging.pets.map(each => ({ ...each, ...placement(each.house, each.pet), ...(freshTokens.has(`${each.house}/${each.pet}`) ? { fresh: true as const } : {}) })),
         ...own.map(({ subject }) => ({ house: subject.house, pet: subject.pet, credentials: [], placement: placementOf(PROFILES.utility) })),
       ] };
       const result = await network.reconcile([...specsOf(household, wanted), ...own], credentials, access);
