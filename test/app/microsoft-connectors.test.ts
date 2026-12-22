@@ -140,6 +140,40 @@ test("denied consent and provider errors are sanitized", async () => {
   await expect(s.service.poll("home", p.id, "session")).rejects.not.toThrow("private-");
 });
 
+test("a bot disabled, held back and enabled again keeps its binding through every reload; deleted, it loses it", async () => {
+  const s = setup(), id = await s.connect();
+  const off = (...names: string[]) => [{ ...s.house, pets: s.house.pets.map(p => names.includes(p.name) ? { ...p, enabled: false } : p) }, { ...s.house, name: "other" }];
+  const heldBack = [{ ...s.house, pets: s.house.pets.filter(p => p.name !== "alice" && p.name !== "worker") }, { ...s.house, name: "other" }];
+  const bound = () => s.service.list("home").connections.find(c => c.id === id)!.pets;
+  s.service.setHouses(off("alice"));
+  expect(s.service.accounts(caller)).toEqual([]);
+  expect(s.service.accounts({ ...caller, pet: "worker" })).toEqual([]);
+  s.service.setHouses(off("alice"));
+  expect(bound()).toEqual(["alice"]);
+  // Held back by a reload (not placed): still bound, still no access.
+  s.service.setHouses(heldBack);
+  expect(bound()).toEqual(["alice"]);
+  expect(s.service.accounts(caller)).toEqual([]);
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(bound()).toEqual(["alice"]);
+  expect(s.service.accounts(caller)).toHaveLength(1);
+  expect(s.service.accounts({ ...caller, pet: "worker" })).toHaveLength(1);
+  // The owner's edit while it is disabled keeps it, and adds another bot; a disabled bot is not newly bound.
+  s.service.setHouses(off("alice"));
+  expect(s.service.setPets("home", id, ["alice", "bob"]).pets).toEqual(["alice", "bob"]);
+  s.service.setHouses(off("alice", "bob"));
+  expect(() => s.service.setPets("home", id, ["alice", "bob", "carol"])).toThrow("Select enabled configured bots");
+  s.service.setPets("home", id, ["alice"]);
+  expect(() => s.service.setPets("home", id, ["alice", "bob"])).toThrow("Select enabled configured bots");
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(bound()).toEqual(["alice"]);
+  // Deleted: its binding goes, and a reload does not bring it back.
+  s.service.forgetBot("home", "alice");
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(bound()).toEqual([]);
+  expect(s.service.accounts(caller)).toEqual([]);
+});
+
 test("isolates houses/bots, inherits parent grants and revokes disabled bots", async () => {
   const s = setup(), id = await s.connect();
   expect(s.service.accounts(caller)).toHaveLength(1);

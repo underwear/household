@@ -485,6 +485,12 @@ tools. Each provider has a client and an operation registry with zod schemas in 
 `app/<provider>-connectors.ts`, tools in `app/<provider>-connector-tools.ts`, admin routes in
 `app/<provider>-connector-routes.ts` and a screen in `web/components/`.
 
+A connection's bots (its bindings) are the owner's: they change on the owner's edit and on a bot's deletion (each
+service's `forgetBot`), never on a reload. One rule (`core/connector-bindings.ts`) says who can use a connection now:
+a bound bot placed by this reload and enabled, and its sideworkers; a disabled or held-back bot keeps its binding
+unused. A reload cancels work under way through a connection only when it lost a caller, and drops a removed
+workspace's connections.
+
 Each connection has an owner-chosen write policy (`core/connector-write-policy.ts`): read only, ask first, or full
 access. Every write goes through `ConnectorWrites` (`app/connector-writes.ts`): durable, single-use requests keyed by
 the bot's `clientRequestId` and fingerprinted by their parameters, an owner card when the policy asks, and no retry

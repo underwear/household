@@ -1,5 +1,6 @@
-import { connectorOwner, profileOf } from "../core/agent-profile";
-import { connectorCallers, connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
+import { connectorOwner } from "../core/agent-profile";
+import { bindable, callersLost, ownerBindings, workspacePets } from "../core/connector-bindings";
+import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorWrites } from "./connector-writes";
 import { randomUUID } from "node:crypto";
 import { microsoftConnectSchema, type MicrosoftConnectionView, type MicrosoftAuthorizationView, type MicrosoftPollView } from "../core/microsoft-connectors";
@@ -29,28 +30,25 @@ export class MicrosoftConnectors {
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
   private view(c: Connection): MicrosoftConnectionView { return { writePolicy: connectorWritePolicy(c.writePolicy, c.writable), id: c.id, account: c.account, displayName: c.displayName, writable: c.writable, pets: [...c.pets], connectedAt: c.connectedAt, needsReconnect: c.needsReconnect || c.clientId !== this.client.id }; }
   private house(name: string) { const h = this.houses.find(h => h.name === name); if (!h) throw new HouseholdError("Workspace not found"); return h; }
-  private pets(house: string, names: string[]) {
-    const configured = this.house(house).pets;
-    if (names.some(name => !configured.some(p => p.name === name && profileOf(p).connectors === "own" && p.enabled !== false))) throw new HouseholdError("Select enabled configured bots from this workspace");
-    return [...new Set(names)];
+  /** The owner's choice of bots, checked: enabled bots it may bind now, or ones bound to it already (`bound`). */
+  private pets(house: string, names: string[], bound: readonly string[] = []) {
+    const chosen = ownerBindings(this.house(house).pets, names, bound, { enabled: true });
+    if (!chosen) throw new HouseholdError("Select enabled configured bots from this workspace");
+    return chosen;
   }
+  /**
+   * A reload: a removed workspace's connections go; the bindings of the rest stay as the owner left them
+   * (`core/connector-bindings.ts`), and work under way through one stops only when it lost a caller. A sign-in under way
+   * whose bots can no longer be bound is dropped.
+   */
   setHouses(houses: House[]) {
-    const beforeCallers = new Map(this.read().map(c => [c.id, connectorCallers(this.houses, c.house, c.pets)]));
+    const before = this.houses;
     this.houses = structuredClone(houses);
     const saved = this.read(), kept = saved.filter(c => houses.some(h => h.name === c.house));
-    for (const c of saved) if (!kept.includes(c)) this.abort(c.id);
-    for (const c of kept) {
-      const pets = c.pets.filter(name => houses.find(h => h.name === c.house)?.pets.some(p => p.name === name && profileOf(p).connectors === "own" && p.enabled !== false));
-      if (pets.length !== c.pets.length) this.abort(c.id);
-      c.pets = pets;
-    }
-    for (const c of kept) {
-      const after = connectorCallers(houses, c.house, c.pets);
-      if (beforeCallers.get(c.id)?.some(name => !after.includes(name))) this.abort(c.id);
-    }
+    for (const c of saved) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
     this.write(kept);
     for (const [id, p] of this.pending) {
-      if (p.expires <= this.now() || !houses.some(h => h.name === p.house && p.pets.every(name => h.pets.some(pet => pet.name === name && profileOf(pet).connectors === "own" && pet.enabled !== false)))) this.drop(id);
+      if (p.expires <= this.now() || !houses.some(h => h.name === p.house && p.pets.every(name => h.pets.some(pet => pet.name === name && bindable(pet, { enabled: true }))))) this.drop(id);
     }
   }
   list(house: string) { this.house(house); return { ready: !!this.client.id, connections: this.read().filter(c => c.house === house).map(c => this.view(c)) }; }
@@ -123,7 +121,7 @@ export class MicrosoftConnectors {
   }
   private expiry(seconds: unknown) { return this.now() + (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds : 3600) * 1000; }
   setPets(house: string, id: string, pets: string[], policy?: ConnectorWritePolicy) {
-    const allowed = this.pets(house, pets), items = this.read(), c = items.find(c => c.house === house && c.id === id);
+    const items = this.read(), c = items.find(c => c.house === house && c.id === id), allowed = this.pets(house, pets, c?.pets);
     if (!c) throw new HouseholdError("Connection not found");
     if (policy !== undefined) c.writePolicy = connectorWritePolicySchema.parse(policy);
     c.pets = allowed; this.write(items); this.abort(id); return this.view(c);

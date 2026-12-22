@@ -76,8 +76,46 @@ test.todo("without its harness, the bot's sideworker is unavailable too, and its
 test.todo("with its harness back, the bot runs again with all of the above");
 test.todo("`house bot attach` opens a sideworker's session: today it reads the config, which has no sideworkers, and says unknown bot");
 // Other ways to lose a dependency.
-test.todo("a disabled bot keeps its connector bindings of every connector across a reload");
 test.todo("a channel of an unknown kind keeps the bot's last place across a restart");
+
+test("a disabled bot keeps its connector bindings of every connector across reloads, and uses them again once enabled; a removed workspace takes its connections along", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const connectedAt = "2026-01-01T00:00:00.000Z", pets = [FIXTURE.bot];
+  // Beside the fixture's Google connection, one of every other connector, bound to the bot (fakes: nothing is called).
+  f.read((store) => {
+    store.set("house.connectors.microsoft.v1", JSON.stringify([{ id: "microsoft-fixture", house: FIXTURE.house, subject: "fixture-subject", clientId: "fixture-client", account: "owner@example.com", displayName: "Owner", writable: false, pets, accessToken: "fake-access-token", refreshToken: "fake-refresh-token", expiresAt: 0, connectedAt, needsReconnect: false }]));
+    store.set("house.connectors.mail.v1", JSON.stringify([{ id: "mail-fixture", house: FIXTURE.house, revision: "fixture-revision", title: "Mail", email: "owner@example.com", imap: { host: "127.0.0.1", port: 993, security: "tls", username: "owner", password: "fake-password" }, sendPolicy: "disabled", pets, connectedAt }]));
+    store.set("house.connectors.slack.v1", JSON.stringify([{ id: "slack-fixture", house: FIXTURE.house, token: "fake-token", teamId: "T1", team: "Team", userId: "U1", user: "owner", scopes: [], pets, allowWrite: false, connectedAt, needsReconnect: false }]));
+    store.set("house.connectors.whatsapp.v1", JSON.stringify([{ id: "whatsapp-fixture", house: FIXTURE.house, phone: "34600000000", jid: "34600000000@s.whatsapp.net", auth: "fixture-auth", writePolicy: "disabled", pets, connectedAt, needsReconnect: true }]));
+  });
+  const kinds = ["google", "microsoft", "mail", "slack", "whatsapp"];
+  /** Each connector's connections, by the bots bound to each, as the database holds them. */
+  const bindings = () => f.read((store) => Object.fromEntries(kinds.map((kind) => [kind, (JSON.parse(store.get(`house.connectors.${kind}.v1`) ?? "[]") as { pets: string[] }[]).map((c) => c.pets)])));
+  const every = (connections: string[][]) => Object.fromEntries(kinds.map((kind) => [kind, connections]));
+  const accounts = async () => JSON.parse((await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "household_connectors_google_accounts", arguments: {} } })).result.content[0].text);
+  const config = new ConfigStore(f.paths.configFile);
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.runtime.containers.get(VM)?.state === "running", 5000);
+    expect(bindings()).toEqual(every([[FIXTURE.bot]]));
+    await config.updatePet(FIXTURE.house, FIXTURE.bot, { enabled: false });
+    await callControl(f.paths.socket, "/reload");
+    expect(bindings()).toEqual(every([[FIXTURE.bot]]));
+    await callControl(f.paths.socket, "/reload");
+    expect(bindings()).toEqual(every([[FIXTURE.bot]]));
+    await config.updatePet(FIXTURE.house, FIXTURE.bot, { enabled: true });
+    await callControl(f.paths.socket, "/reload");
+    expect(bindings()).toEqual(every([[FIXTURE.bot]]));
+    await waitFor(() => f.runtime.containers.get(VM)?.state === "running", 5000);
+    expect(await accounts()).toMatchObject([{ id: FIXTURE_CONNECTION }]);
+    // The workspace deleted: its connections go, every one.
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}?files=delete`))!.status).toBe(200);
+    expect(bindings()).toEqual(every([]));
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
 
 test("an MCP caller the daemon has not placed gets no tools, even through the relay with a valid token", async () => {
   const f = await householdFixture();

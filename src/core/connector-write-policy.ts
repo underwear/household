@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { connectorOwner } from "./agent-profile";
 
 export const connectorWritePolicySchema = z.enum(["disabled", "approval", "auto"]);
 export type ConnectorWritePolicy = z.infer<typeof connectorWritePolicySchema>;
@@ -15,9 +14,3 @@ export const CONNECTOR_ACCESS_OPTIONS = [
   { value: "auto", label: "Full access", description: "Bots can read and make supported changes without asking." },
 ] as const;
 export const connectorAccessWords = (policy: ConnectorWritePolicy) => policy === "approval" ? "ask me first" : policy === "auto" ? "full access" : "read only";
-
-/** Names of currently eligible callers, including sideworkers inheriting a grant. */
-export function connectorCallers(houses: import("./household").House[], house: string, grants: string[]) {
-  const pets = houses.find(h => h.name === house)?.pets ?? [];
-  return pets.filter(p => { const owner = connectorOwner(p, pets); return owner !== undefined && grants.includes(owner); }).map(p => p.name);
-}

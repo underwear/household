@@ -149,6 +149,31 @@ test("pairing the same number again keeps the connection and its history", async
   expect(s.service.list("home").connections[0]).toMatchObject({ phone: "+34600111222", messages: 1 });
 });
 
+test("a bot disabled, held back and enabled again keeps its binding through every reload; deleted, it loses it", async () => {
+  const s = setup(), { id } = await s.connect();
+  const off = (...names: string[]) => [{ ...s.house, pets: s.house.pets.map(p => names.includes(p.name) ? { ...p, enabled: false } : p) }, { ...s.house, name: "other" }];
+  const heldBack = [{ ...s.house, pets: s.house.pets.filter(p => p.name !== "alice" && p.name !== "worker") }, { ...s.house, name: "other" }];
+  const bound = () => s.service.list("home").connections.find(c => c.id === id)!.pets;
+  s.service.setHouses(off("alice"));
+  expect(s.service.accounts(caller)).toEqual([]);
+  expect(s.service.accounts({ ...caller, pet: "worker" })).toEqual([]);
+  s.service.setHouses(off("alice"));
+  expect(bound()).toEqual(["alice"]);
+  // Held back by a reload (not placed): still bound, still no access.
+  s.service.setHouses(heldBack);
+  expect(bound()).toEqual(["alice"]);
+  expect(s.service.accounts(caller)).toEqual([]);
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(bound()).toEqual(["alice"]);
+  expect(s.service.accounts(caller)).toHaveLength(1);
+  expect(s.service.accounts({ ...caller, pet: "worker" })).toHaveLength(1);
+  // Deleted: its binding goes, and a reload does not bring it back.
+  s.service.forgetBot("home", "alice");
+  s.service.setHouses([s.house, { ...s.house, name: "other" }]);
+  expect(bound()).toEqual([]);
+  expect(s.service.accounts(caller)).toEqual([]);
+});
+
 test("WhatsApp unlinking the device marks it for pairing again and cuts bots off", async () => {
   const s = setup();
   const { id, client } = await s.connect({ writePolicy: "auto" });

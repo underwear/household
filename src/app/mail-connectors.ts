@@ -1,6 +1,6 @@
 import type { Admission } from "./chat";
-import { connectorOwner, profileOf } from "../core/agent-profile";
-import { connectorCallers } from "../core/connector-write-policy";
+import { connectorOwner } from "../core/agent-profile";
+import { callersLost, ownerBindings, workspacePets } from "../core/connector-bindings";
 import type { ConnectorWrites } from "./connector-writes";
 import { createHash, randomUUID } from "node:crypto";
 import { MAIL_NO_CHAT, mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
@@ -81,10 +81,11 @@ export class MailConnectors {
     return structuredClone({ ...view, writePolicy: mailWritePolicy(c), imap: inbound, ...(outbound ? { smtp: outbound } : {}) });
   }
   private house(name: string) { const h = this.houses.find(h => h.name === name); if (!h || this.stopped) throw new HouseholdError("Workspace unavailable"); return h; }
-  private pets(house: string, names: string[]) {
-    const configured = this.house(house).pets;
-    if (names.some(name => !configured.some(p => p.name === name && profileOf(p).connectors === "own" && p.enabled !== false))) throw new HouseholdError("Select enabled bots from this workspace");
-    return [...new Set(names)];
+  /** The owner's choice of bots, checked: enabled bots it may bind now, or ones bound to it already (`bound`). */
+  private pets(house: string, names: string[], bound: readonly string[] = []) {
+    const chosen = ownerBindings(this.house(house).pets, names, bound, { enabled: true });
+    if (!chosen) throw new HouseholdError("Select enabled bots from this workspace");
+    return chosen;
   }
   private parent(caller: PetIdentity) {
     const h = this.houses.find(h => h.name === caller.house), p = h?.pets.find(p => p.name === caller.pet);
@@ -134,19 +135,15 @@ export class MailConnectors {
     this.active.get(id)?.abort(); this.active.delete(id);
     for (const s of this.sends()) if (s.connection === id && ["pending", "preparing"].includes(s.state)) this.cancel(s.id, "Connection access changed.");
   }
+  /**
+   * A reload: a removed workspace's connections go; the bindings of the rest stay as the owner left them
+   * (`core/connector-bindings.ts`), and work under way through one stops only when it lost a caller.
+   */
   setHouses(houses: House[]) {
-    const beforeCallers = new Map(this.connections().map(c => [c.id, connectorCallers(this.houses, c.house, c.pets)]));
+    const before = this.houses;
     this.houses = structuredClone(houses);
     const all = this.connections(), kept = all.filter(c => houses.some(h => h.name === c.house));
-    for (const c of all) if (!kept.includes(c)) this.abort(c.id);
-    for (const c of kept) {
-      const pets = c.pets.filter(name => houses.find(h => h.name === c.house)?.pets.some(p => p.name === name && profileOf(p).connectors === "own" && p.enabled !== false));
-      if (pets.length !== c.pets.length) { this.abort(c.id); c.pets = pets; c.revision = randomUUID(); }
-    }
-    for (const c of kept) {
-      const after = connectorCallers(houses, c.house, c.pets);
-      if (beforeCallers.get(c.id)?.some(name => !after.includes(name))) this.abort(c.id);
-    }
+    for (const c of all) if (!kept.includes(c) || callersLost(workspacePets(before, c.house), workspacePets(houses, c.house), c.pets)) this.abort(c.id);
     this.store.set(KEY, JSON.stringify(kept));
     for (const s of this.sends()) if (["preparing", "pending"].includes(s.state) && !this.parent({ house: s.house, pet: s.pet })) this.cancel(s.id, "The requesting bot is no longer available.");
   }
@@ -159,7 +156,7 @@ export class MailConnectors {
       if (value.writePolicy === "disabled") { value.allowManage = false; value.sendPolicy = "disabled"; }
       else if (value.sendPolicy !== "disabled") value.sendPolicy = value.writePolicy;
     }
-    value.pets = this.pets(house, value.pets);
+    value.pets = this.pets(house, value.pets, old?.pets);
     for (const kind of ["imap", "smtp"] as const) {
       const endpoint = value[kind], prior = old?.[kind];
       if (!endpoint) continue;
@@ -184,7 +181,7 @@ export class MailConnectors {
     if (id && !old) throw new HouseholdError("Mail connection not found");
     const config = this.input(house, input, old);
     await this.driver(config, "probe", {});
-    this.house(house); this.pets(house, config.pets);
+    this.house(house); this.pets(house, config.pets, old?.pets);
     const all = this.connections();
     if (old && !all.some(c => c.id === old.id && c.revision === old.revision)) throw new HouseholdError("Connection changed while testing; reopen it");
     if (!old && all.filter(c => c.house === house).length >= 20) throw new HouseholdError("Maximum 20 mail connections per workspace");
