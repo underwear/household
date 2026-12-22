@@ -141,14 +141,14 @@ const budgetInputs = (house: House) => [house.resources ?? null, house.pets.map(
  * the web UI still shows the house and can fix it (the daemon's reload refuses it).
  */
 export class ConfigStore {
-  /** What runs in a workspace besides its configured pets (the daemon's helpers, with their names), for checks. */
-  resourceAllocations?: (house: string) => ResourceAllocation[];
   /** Told every config this store writes, under its lock, before the lock goes (`onWrite`). */
   private readonly written: ((household: Household) => void)[] = [];
 
   /**
    * `kinds`: the channel kinds whose adapters read their channels' own fields (the registry's, `knownChannelKinds`);
    * a channel of any other kind is kept as written, unavailable. `check`: what the schema cannot tell (the app's).
+   * `allocations`: what runs in a workspace besides its configured bots (the daemon's sideworkers and scout runs, with
+   * their names: core/agent-records.ts `workspaceAllocations`), for an edit's checks; none: nothing does.
    */
   /** Its channels' ids, under a key of its own (`channelIds`). */
   private readonly ids = channelIds(randomBytes(32));
@@ -161,6 +161,7 @@ export class ConfigStore {
     private readonly path: string,
     private readonly kinds: ChannelKinds,
     private readonly check: (household: Household) => string[] = () => [],
+    private readonly allocations?: (house: string) => ResourceAllocation[],
   ) {}
 
   /**
@@ -726,7 +727,7 @@ export class ConfigStore {
       assertCanAddPet(household, house, pet);
       // A sideworker's or scout's name while it runs or is being removed: a bot under it would take over its VM's
       // name, home and chat thread.
-      if (this.resourceAllocations?.(house).some((helper) => helper.name === pet && helper.kind !== "pet")) {
+      if (this.allocations?.(house).some((helper) => helper.name === pet && helper.kind !== "pet")) {
         throw new HouseholdError(`'${pet}' is the name of a sideworker or scout running in workspace '${house}': choose another name, or close it first`);
       }
       setIn(doc, ["houses", house, "pets", pet], doc.createNode({}));
@@ -1049,7 +1050,7 @@ export class ConfigStore {
       if (previous && JSON.stringify(budgetInputs(previous)) === JSON.stringify(budgetInputs(house))) continue;
       const [problem] = budgetProblems(house);
       if (problem) return `Workspace '${house.name}': ${problem}.`;
-      const [live] = liveBudgetExcess(house, this.resourceAllocations?.(house.name) ?? []);
+      const [live] = liveBudgetExcess(house, this.allocations?.(house.name) ?? []);
       if (live) return `Workspace '${house.name}': its enabled bots and the sideworkers and scouts running now would take ${live.resource === "cpus" ? `${live.taken} vCPU, more than its budget of ${live.total} vCPU` : `${gib(live.taken)} of RAM, more than its budget of ${gib(live.total)}`}: close a sideworker or scout, or make the change smaller.`;
     }
     return undefined;

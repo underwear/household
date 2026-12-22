@@ -95,6 +95,8 @@ import { HomeArchive } from "../infra/home-archive";
 import { MigrationRegistry } from "../infra/migration-registry";
 import { coreMigrations } from "../infra/sqlite-schema";
 import type { IncarnationStore } from "../infra/incarnation-store";
+import type { AgentRecordStore } from "../infra/agent-record-store";
+import { agentAllocations, unreadableAgents } from "./agent-records";
 import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
@@ -169,7 +171,7 @@ export interface DaemonDeps {
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
-  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore };
+  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore };
   /** Where deleted bots' homes are archived or deleted (the homes' folder's, `HomeArchive`, unless given: tests make it fail). */
   homeArchive?: HomeArchive;
   /** Where the pets' history searches run, off the daemon's connection. */
@@ -545,7 +547,7 @@ export async function startDaemon(deps: DaemonDeps) {
   let attributed = records.get(ATTRIBUTED_KEY) === "done";
   /** Whether the name was ever a sideworker's: a record, `used-by` or `used-names`, a `sideworker/…` placement. */
   const sideworkerHistory = (house: string, name: string): boolean => {
-    const workers = JSON.parse(records.get(SIDEWORKER_STATE_KEY) ?? "[]") as { house: string; name: string }[];
+    const workers = records.agentRecords.list("sideworker");
     const usedBy = JSON.parse(records.get(`${SIDEWORKER_STATE_KEY}.used-by`) ?? "{}") as Record<string, string>;
     const usedNames = JSON.parse(records.get(`${SIDEWORKER_STATE_KEY}.used-names`) ?? "[]") as string[];
     return workers.some((worker) => worker.house === house && worker.name === name) || usedBy[`${house}/${name}`] !== undefined || usedNames.includes(`${house}/${name}`)
@@ -580,7 +582,7 @@ export async function startDaemon(deps: DaemonDeps) {
         logFailure(() => `the bots' home folders from before this version are not looked at yet: the VMs could not be listed (${why}); Household tries again at the next reload, and nothing is archived or refused meanwhile`);
         return;
       }
-      const workers = JSON.parse(records.get(SIDEWORKER_STATE_KEY) ?? "[]") as { house: string; name: string; parent: string }[];
+      const workers = records.agentRecords.list("sideworker");
       const usedBy = JSON.parse(records.get(`${SIDEWORKER_STATE_KEY}.used-by`) ?? "{}") as Record<string, string>;
       const usedNames = new Set(JSON.parse(records.get(`${SIDEWORKER_STATE_KEY}.used-names`) ?? "[]") as string[]);
       const recorded = (house: string, name: string) => workers.some((worker) => worker.house === house && worker.name === name);
@@ -619,6 +621,11 @@ export async function startDaemon(deps: DaemonDeps) {
   if (unreadableDeletions.broken) events.error("the records of what to delete cannot be read: nothing is deleted, and no bot is removed, until they are looked at (house doctor)");
   else if (unreadableDeletions.entries) events.error(`${unreadableDeletions.entries} record(s) of what to delete cannot be read: kept as they are, and nothing is deleted for them`);
   /**
+   * What runs in each workspace besides its configured bots: its sideworkers and scout runs (the agents' records) and
+   * its bots' VMs as they run. The one function every budget reads (`ConfigStore`'s is given the same, as it is made).
+   */
+  const allocationsOf = agentAllocations(records.agentRecords, (house) => pets.resourceAllocations(house));
+  /**
    * A helper's own end asks to delete its VM: the one under its name now, if it was launched for this helper (or before
    * placements were recorded); another's (a bot that took the name) is never asked.
    */
@@ -643,8 +650,7 @@ export async function startDaemon(deps: DaemonDeps) {
     catch (error) { logFailure(() => `${reason} ${house}/${pet}: its VM's deletion could not be recorded, so it is kept: ${loggable(error)}`); }
   };
   const sideworkers = new Sideworkers({
-    otherAllocations: house => [...scouts.allocations(house), ...pets.resourceAllocations(house)],
-    store: records, agents, paused: (house, household) => pausedReason(house, household), frozen: (house, household) => pausedNow(house, household) !== undefined, place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
+    allocations: allocationsOf, registry: records.agentRecords, store: records, agents, paused: (house, household) => pausedReason(house, household), frozen: (house, household) => pausedNow(house, household) !== undefined, place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
     // In its parent's place: it is starting; then that it is up (with a button to its own thread), or why not; once closed, that it is finished.
     announce: (worker, text) => chat.announce(worker.house, worker.parent, text, undefined, worker.originPlace),
     threadLink: worker => chat.placeLink(worker.house, worker.name, worker.announcement?.place ?? worker.originPlace),
@@ -673,6 +679,7 @@ export async function startDaemon(deps: DaemonDeps) {
     incarnate: (house, name, parent) => {
       const own = records.incarnations.ensure(house, name, "sideworker", records.incarnations.current(house, parent)?.id);
       if (own) records.incarnations.claim(house, name, own.id); // its private home is its own, bound to its bot's
+      return own?.id;
     },
     // ...and a name with a live or dormant incarnation of any agent's, or any deletion recorded (one name, one owner at
     // a time), or a home under it not to be taken: one with no owner recorded, or a former agent's that was not this
@@ -814,8 +821,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const scoutSetup = new Set<string>();
   const settingUp = (house: string, pet: string) => scoutSetup.has(`${house}/${pet}`);
   const scouts = new Scouts({
-    otherAllocations: house => [...sideworkers.allocations(house), ...pets.resourceAllocations(house)],
-    store: records, configured: () => config.load(), paused: (house, household) => pausedReason(house, household),
+    allocations: allocationsOf, registry: records.agentRecords, configured: () => config.load(), paused: (house, household) => pausedReason(house, household),
     place: (house,pet,place,byOwner)=>chat.spawnPlace(house,pet,place,byOwner),
     choose: (caller,card,signal,channel,origin,privately)=>privately?chat.ownerCard(caller.house,caller.pet,card,signal,undefined,undefined,chat.privateAdmission(caller.house,caller.pet)):chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
     prepare: async (run,values,inVm)=>{
@@ -1625,7 +1631,6 @@ export async function startDaemon(deps: DaemonDeps) {
     }
     return results;
   };
-  config.resourceAllocations = house => [...sideworkers.allocations(house), ...scouts.allocations(house), ...pets.resourceAllocations(house)];
   /** `loaded`: the config at the start. Resolves to the channels that could not open, one line each. */
   /** What inboxes queued for a bot that has left them, or that are paused or gone, is not to come any more. */
   const withdrawInboxEvents = (houses: Household["houses"]) => {
@@ -2382,7 +2387,7 @@ export async function startDaemon(deps: DaemonDeps) {
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
-        resourceAllocations: house => [...sideworkers.allocations(house), ...scouts.allocations(house), ...pets.resourceAllocations(house)],
+        resourceAllocations: allocationsOf,
         connectorRoutes: async request => {
           for (const route of connectorRouters) {
             const answer = await route(request);
@@ -2690,6 +2695,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   if (backup) events.info(`to migrate: ${report.pending.map((each) => each.name).join("; ")}; the config and the database are backed up to ${backup}`);
   const store = new SqliteStore(paths.database, registry);
   for (const problem of store.dataProblems) events.error(problem.error.message);
+  const unreadable = unreadableAgents(store);
+  if (unreadable) events.error(unreadable);
   const history = new HistoryRunner(paths.database, HISTORY_LIMITS.timeoutMs);
   const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API; // a fake Bot API, for the e2e run
   const reservedPorts = new Set<number>();
@@ -2712,7 +2719,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   try {
     daemon = await startDaemon({
       paths,
-      config: householdConfig(paths.configFile, configCheck(knownAgents())),
+      config: householdConfig(paths.configFile, configCheck(knownAgents()), agentAllocations(store.agentRecords, (house) => pets.resourceAllocations(house))),
       agents: knownAgents(),
       network,
       revocations,

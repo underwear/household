@@ -2,6 +2,8 @@ import {test,expect} from 'bun:test';
 import {Scouts,scoutTools,type ScoutDeps} from '../../src/app/scouts';
 import {scoutDefinitionSchema} from '../../src/infra/config-schema';
 import type {Household} from '../../src/core/household';
+import {copyAgents,failingAgents,memoryAgents,seedAgents,storedRuns} from '../agent-records-helpers';
+import {workspaceAllocations} from '../../src/core/agent-records';
 import {fakeSpawnPlace} from '../helpers';
 import {HouseholdError} from '../../src/core/errors';
 import {mayUseTool,PROFILES} from '../../src/core/agent-profile';
@@ -10,13 +12,14 @@ const def=scoutDefinitionSchema.parse({name:'helper',description:'QA'});
 function fixture(run=true,extra:Partial<ScoutDeps>={}){
  const state=new Map<string,string>(),sent:{pet:string;text:string}[]=[],cards:{pet:string;text:string;resolve:(s:any)=>void}[]=[],launches:{pet:string;text:string;resolve:(s:any)=>void}[]=[];
  const config:Household={daemon:{},keys:[],houses:[{name:'work',network:{kind:'allowlist',allow:[]},features:{scouts:true},scoutAgent:{agent:'codex-app-server',key:'codex'},pets:[{name:'parent'},{name:'other'}],people:{owners:[]},channels:[{kind:'telegram',pets:['parent'],token:'x'} as any],scouts:[def]}]};
- const deps:ScoutDeps={place:fakeSpawnPlace(()=>config),store:{get:(k:string)=>state.get(k),delete:(k:string)=>{state.delete(k);},set:(k:string,v:string)=>{state.set(k,v);}} as any,configured:async()=>config,choose:async(c,card,signal)=>new Promise(resolve=>{const launch=card.text.includes(' wants to run ');if(launch&&run){launches.push({pet:c.pet,text:card.text,resolve});resolve('yes');return;}(launch?launches:cards).push({pet:c.pet,text:card.text,resolve});signal.addEventListener('abort',()=>resolve(undefined));}),prepare:async r=>({definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}}),launch:async()=>{},ready:async()=>true,remove:async()=>{},closedNotice:()=>async()=>{},notice:async()=>{},send:(_h,pet,text)=>{sent.push({pet,text});},secret:async()=>{},log:()=>{},...extra};
- const scouts=new Scouts(deps);return {scouts,config,sent,cards,launches,state};
+ let failing=false;const registry=failingAgents(memoryAgents(),role=>failing&&role==='scout');
+ const deps:ScoutDeps={place:fakeSpawnPlace(()=>config),registry,configured:async()=>config,choose:async(c,card,signal)=>new Promise(resolve=>{const launch=card.text.includes(' wants to run ');if(launch&&run){launches.push({pet:c.pet,text:card.text,resolve});resolve('yes');return;}(launch?launches:cards).push({pet:c.pet,text:card.text,resolve});signal.addEventListener('abort',()=>resolve(undefined));}),prepare:async r=>({definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}}),launch:async()=>{},ready:async()=>true,remove:async()=>{},closedNotice:()=>async()=>{},notice:async()=>{},send:(_h,pet,text)=>{sent.push({pet,text});},secret:async()=>{},log:()=>{},...extra};
+ const scouts=new Scouts(deps);return {scouts,config,sent,cards,launches,state,registry,fail:(on:boolean)=>{failing=on;}};
 }
 const parent={house:'work',pet:'parent'};
 const settle=()=>new Promise(r=>setTimeout(r,10));
 test('a launch the owner ran gives only catalog/facts and isolates runtime identity',async()=>{const {scouts,config,sent}=fixture();expect(await scouts.catalog(parent)).toEqual([{name:'helper',title:undefined,description:'QA',capabilities:[],network:'open internet'}]);const {id}=await scouts.spawn(parent,{scout:'helper',task:'Check this',report:'owner'});await settle();expect(scouts.status(parent,id).status).toBe('running');expect(scouts.expanded(config).houses[0]!.pets.at(-1)!.scout?.parent).toBe('parent');expect(JSON.stringify(scouts.status(parent,id))).not.toContain('Check this');expect(sent[0]?.pet).toBe(id);await scouts.stop();});
-test('every launch waits for the owner; secrets show by name only, never stored raw',async()=>{const {scouts,launches:cards,state}=fixture(false);const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{card_number:'QA_PRIVATE_123'}});await settle();expect(scouts.status(parent,id).status).toBe('waiting_approval');expect(cards[0]?.text).toContain('card_number');expect(cards[0]?.text).not.toContain('QA_PRIVATE_123');expect([...state.values()].join('')).not.toContain('QA_PRIVATE_123');cards[0]!.resolve('yes');await settle();expect(scouts.status(parent,id).status).toBe('running');await scouts.stop();});
+test('every launch waits for the owner; secrets show by name only, never stored raw',async()=>{const {scouts,launches:cards,state,registry}=fixture(false);const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{card_number:'QA_PRIVATE_123'}});await settle();expect(scouts.status(parent,id).status).toBe('waiting_approval');expect(cards[0]?.text).toContain('card_number');expect(cards[0]?.text).not.toContain('QA_PRIVATE_123');expect([...state.values(),...registry.list().map(r=>r.data)].join('')).not.toContain('QA_PRIVATE_123');cards[0]!.resolve('yes');await settle();expect(scouts.status(parent,id).status).toBe('running');await scouts.stop();});
 test('a run\'s one-time secrets reach the failure log\'s redactor, which takes them out in their encoded forms too',async()=>{
   const {scouts}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test',secrets:{token:'run/only value+9'}});await settle();
   expect(scouts.secretValues('work',id)).toContain('run/only value+9');
@@ -84,11 +87,10 @@ test('finished scout closes after Drop without delivering its report',async()=>{
 });
 
 test("runs saved before capabilities load into history without them", async () => {
-  const data = new Map<string, string>();
-  const store = { get: (key: string) => data.get(key), set: (key: string, value: string) => void data.set(key, value) };
-  store.set("scouts.runs.v1", JSON.stringify([{ id: "scout-old", house: "work", scout: "general", parent: "sibling", task: "old", status: "done", createdAt: 1, steps: 0, definition: { name: "general" } }]));
+  const registry = memoryAgents();
+  seedAgents(registry, { scouts: [{ id: "scout-old", house: "work", scout: "general", parent: "sibling", task: "old", status: "done", createdAt: 1, steps: 0, definition: { name: "general" } } as never] });
   const { Scouts } = await import("../../src/app/scouts");
-  const scouts = new Scouts({ store } as never);
+  const scouts = new Scouts({ registry } as never);
   expect(scouts.run("work", "scout-old")).toMatchObject({ capabilities: [], blueprint: "general" });
 });
 
@@ -295,7 +297,7 @@ test('the thread tools: listed for pets only; the delete tool says it is irrever
 test('a Slack-launched scout stays in its origin channel, including owner cards and later parent activity', async()=>{
  let current='slack-private:TTEST:DTEST';
  const chosen:string[]=[];
- const {scouts,config,state}=fixture(true,{
+ const {scouts,config,registry}=fixture(true,{
   place:()=>({channel:current,origin:`pet:parent@${current}`,publicOrigin:`pet:parent@${current.startsWith('slack')?'c2':'c1'}`}),
   choose:async(_caller,card,_signal,channel)=>{chosen.push(channel!);card.posted?.({place:`pet:parent@${channel}`,ref:'launch-card' as any});return 'yes';},
  });
@@ -310,7 +312,7 @@ test('a Slack-launched scout stays in its origin channel, including owner cards 
  expect(channels[1]!.pets).toEqual(['parent',id]);
  expect(channels[1]!.default).toBe('parent');
  expect(scouts.run('work',id)!.channel).toBe('slack-private:TTEST:DTEST');
- expect(JSON.parse(state.get('scouts.runs.v1')!)[0].channel).toBe('slack-private:TTEST:DTEST');
+ expect(storedRuns(registry)[0]!.channel).toBe('slack-private:TTEST:DTEST');
  await scouts.parentSend({house:'work',pet:id},'Result');await settle();
  expect(chosen.every(c=>c==='slack-private:TTEST:DTEST')).toBe(true);
  config.houses[0]!.channels.splice(1,1);
@@ -469,15 +471,17 @@ test('aborting a deletion request through the tool leaves the active scout and t
 });
 
 test("pending scouts and probes reserve the shared pool; chosen sizes override defaults and cleanup releases it", async () => {
- const {scouts,config}=fixture(false,{otherAllocations:()=>[{name:'sw-one',kind:'sideworker',cpus:1,memoryMiB:512}]});
+ const {scouts,config,registry}=fixture(false);
+ seedAgents(registry,{sideworkers:[{house:'work',name:'sw-one',parent:'parent',cpus:1,memoryMiB:512}]});
+ const scoutsOnly=()=>workspaceAllocations(registry.list(),'work').filter(a=>a.kind==='scout');
  config.houses[0]!.resources={cpus:7,memoryMiB:8192};
  config.houses[0]!.scoutLimits={maxScouts:0};
  const {id}=await scouts.spawn(parent,{scout:'helper',task:'Small task',cpus:1,memoryMiB:512});
- expect(scouts.allocations('work')).toEqual([expect.objectContaining({name:id,cpus:1,memoryMiB:512,state:'waiting_approval'})]);
+ expect(scoutsOnly()).toEqual([expect.objectContaining({name:id,cpus:1,memoryMiB:512,state:'waiting_approval'})]);
  await expect(scouts.spawn(parent,{scout:'helper',task:'Too big',cpus:2})).rejects.toThrow('available 1 vCPU');
  await expect(scouts.launchProbe('work',{name:'test',description:'',install:'',network:{any:true,allow:[]},keys:[]})).rejects.toThrow('budget exceeded');
  await scouts.cancel(parent,id);
- expect(scouts.allocations('work')).toEqual([]);
+ expect(scoutsOnly()).toEqual([]);
  await scouts.spawn(parent,{scout:'helper',task:'Fits now',cpus:2,memoryMiB:1024});
  await scouts.stop();
 });
@@ -784,35 +788,35 @@ test('a run holds its id until its cleanup and an approved thread deletion are d
 });
 
 test('a run change that cannot be written leaves memory as it was; the store decides what vmDeleted ends',async()=>{
-  const {scouts,state,config}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
+  const {scouts,config,registry,fail}=fixture();const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();
   expect(scouts.status(parent,id).status).toBe('running');
   // Its end cannot be written: memory keeps it running, as the store does, and it is still placed.
-  const set=state.set.bind(state);state.set=((k:string,v:string)=>{if(k==='scouts.runs.v1')throw new Error('disk full');return set(k,v);}) as typeof state.set;
+  fail(true);
   await expect(scouts.cancel(parent,id)).rejects.toThrow('disk full');
   expect(scouts.status(parent,id).status).toBe('running');
   expect(scouts.expanded(config).houses[0]!.pets.some(p=>p.name===id)).toBe(true);
   expect(()=>scouts.vmDeleted('work',id)).toThrow('disk full');
-  state.set=set as typeof state.set;
-  expect((JSON.parse(state.get('scouts.runs.v1')!) as {id:string;status:string}[]).find(r=>r.id===id)!.status).toBe('running');
+  fail(false);
+  expect(storedRuns(registry).find(r=>r.id===id)!.status).toBe('running');
   // Memory that lost it (another instance's, made before it): the store's live run is ended all the same.
-  const stored=JSON.parse(state.get('scouts.runs.v1')!) as {id:string;status:string}[];
-  state.set('scouts.runs.v1',JSON.stringify(stored.map(r=>r.id===id?{...r,status:'running'}:r)));
-  const other=Object.create(Scouts.prototype) as Scouts;Object.assign(other,{runs:[],deps:{store:{get:(k:string)=>state.get(k),set:(k:string,v:string)=>{state.set(k,v);}},log:()=>{}},now:()=>1,launches:new Map()});
+  const other=Object.create(Scouts.prototype) as Scouts;Object.assign(other,{runs:[],deps:{registry,log:()=>{}},now:()=>1,launches:new Map()});
   other.vmDeleted('work',id);
-  expect((JSON.parse(state.get('scouts.runs.v1')!) as {id:string;status:string}[]).find(r=>r.id===id)!.status).toBe('cancelled');
+  expect(storedRuns(registry).find(r=>r.id===id)).toMatchObject({status:'cancelled',cleanupPending:true});
+  // Its envelope says so too: it holds the budget only while it is cleaned up.
+  expect(workspaceAllocations(registry.list(),'work')).toEqual([expect.objectContaining({name:id,kind:'scout',state:'cleanup'})]);
   await scouts.stop();
 });
 
 test('a run whose running state cannot be written is never launched, even when its cleanup cannot be written either',async()=>{
   let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});
-  const {scouts,state,config}=fixture(true,{prepare:async r=>{await gate;return {definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}};}});
+  const {scouts,config,fail}=fixture(true,{prepare:async r=>{await gate;return {definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}};}});
   const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});
   // From here every write of the runs fails: the running state, then the cleanup of the failed start.
-  const set=state.set.bind(state);state.set=((k:string,v:string)=>{if(k==='scouts.runs.v1')throw new Error('disk full');return set(k,v);}) as typeof state.set;
+  fail(true);
   release();await settle();await settle();
   expect(scouts.expanded(config).houses[0]!.pets.some(p=>p.name===id)).toBe(false);
   expect(scouts.status(parent,id).status).not.toBe('running');
-  state.set=set as typeof state.set;
+  fail(false);
   // A later reload (another expansion) does not start it either.
   expect(scouts.expanded(config).houses[0]!.pets.some(p=>p.name===id)).toBe(false);
   await scouts.stop();
@@ -869,9 +873,9 @@ test('a run from before runs were bound to their bot is bound at the start to it
  expect(before.scouts.run('work',id)!.parentIncarnation).toBeUndefined();
  // The start after the upgrade: its bot is "first" then; "second" is one made later under the name.
  const after=fixture(true,{parentIdentity:()=>'first',parentOf:(run)=>({valid:()=>true,home:{house:'work',pet:'parent',incarnation:run.parentIncarnation,run:()=>Promise.reject(new Error('unused'))}})});
- for(const [key,value] of before.state)after.state.set(key,value);
+ const copied=copyAgents(before.registry);
  await before.scouts.stop();
- const restarted=new Scouts({...(after.scouts as unknown as {deps:ScoutDeps}).deps});
+ const restarted=new Scouts({...(after.scouts as unknown as {deps:ScoutDeps}).deps,registry:copied});
  restarted.stampParents(()=> 'first');
  expect(restarted.run('work',id)!.parentIncarnation).toBe('first');
  expect(()=>restarted.refuseSecret({house:'work',pet:'parent',incarnation:'second'},id,'token')).toThrow('Only the calling bot may do this');
@@ -996,4 +1000,19 @@ test('the scout timer never ends a run of a paused workspace for what its config
   await scouts.tick();
   expect(scouts.status(parent, id).status).toBe('cancelled');
   await scouts.stop();
+});
+
+test('a start ends every run a restart cut off in one write: one that cannot be written leaves them all as they were',async()=>{
+ const registry=memoryAgents();
+ const run=(id:string)=>({id,house:'work',scout:'helper',blueprint:'helper',parent:'parent',task:'t',report:'owner' as const,status:'running' as const,createdAt:1,steps:0,actions:[],secretRequests:[],files:[],capabilities:[],definition:{...def,agent:'codex-app-server',key:'codex',resources:{cpus:1,memoryMiB:512}}});
+ seedAgents(registry,{scouts:[run('scout-a'),run('scout-b')]});
+ let updates=0;
+ const flaky=failingAgents(registry,()=>++updates===2);
+ expect(()=>new Scouts({registry:flaky,log:()=>{}} as unknown as ScoutDeps)).toThrow('disk full');
+ expect(storedRuns(registry).map(r=>r.status)).toEqual(['running','running']);
+ expect(registry.list().map(r=>r.state)).toEqual(['active','active']);
+ const scouts=new Scouts({registry,log:()=>{},now:()=>5} as unknown as ScoutDeps);
+ expect(storedRuns(registry).map(r=>[r.status,r.cleanupPending])).toEqual([['cancelled',true],['cancelled',true]]);
+ expect(registry.list().map(r=>r.state)).toEqual(['cleanup','cleanup']);
+ await scouts.stop();
 });

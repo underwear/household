@@ -16,6 +16,8 @@ import { tempDir } from "../helpers";
 import { FakeChannel } from "./fake-channel";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
+import { agentAllocations } from "../../src/app/agent-records";
+import { setWorkers } from "../agent-records-helpers";
 
 /** The harness of the fixture's bot: a test's own, so a test can take it away (`Fixture.agents`). */
 export const FAKE_HARNESS = "fake-harness";
@@ -62,7 +64,9 @@ export const FIXTURE_CONNECTION = "google-fixture";
 export async function householdFixture() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
-  const config = new ConfigStore(paths.configFile, knownChannelKinds());
+  /** The running daemon's database: what the config's checks read of the sideworkers and scout runs (as `runDaemon` gives them). */
+  let live: SqliteStore | undefined;
+  const config = new ConfigStore(paths.configFile, knownChannelKinds(), undefined, (house) => (live ? agentAllocations(live.agentRecords, (name) => services.pets.resourceAllocations(name))(house) : []));
   await config.createHouse(FIXTURE.house);
   await config.addPet(FIXTURE.house, FIXTURE.bot, { title: "Sibling", agent: FAKE_HARNESS, key: "fake" });
   await config.addOwner(FIXTURE.house, "telegram", FIXTURE.chat);
@@ -79,7 +83,7 @@ export async function householdFixture() {
   seed.set(`chat.last-place.${FIXTURE.house}/${FIXTURE.bot}`, `pet:${FIXTURE.bot}@${FIXTURE_CHANNEL}`);
   const queued = seed.add(FIXTURE.house, FIXTURE.bot, { origin: "cli", text: "queued before the start" });
   seed.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Morning notes", body: "Read your notes.", cron: "0 9 * * *" }, Date.now());
-  seed.set("sideworkers.v1", JSON.stringify([{ house: FIXTURE.house, name: FIXTURE.worker, parent: FIXTURE.bot, cwd: "/home/agent/projects/one", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
+  setWorkers(seed.agentRecords, [{ house: FIXTURE.house, name: FIXTURE.worker, parent: FIXTURE.bot, cwd: "/home/agent/projects/one", createdAt: 1, cpus: 1, memoryMiB: 512 }]);
   // As a spawn records them: the name used, and by which bot (its home is handed back to that bot only).
   seed.set("sideworkers.v1.used-names", JSON.stringify([`${FIXTURE.house}/${FIXTURE.worker}`]));
   seed.set("sideworkers.v1.used-by", JSON.stringify({ [`${FIXTURE.house}/${FIXTURE.worker}`]: FIXTURE.bot }));
@@ -121,8 +125,9 @@ export async function householdFixture() {
     start: async () => {
       gateway = services.network();
       const store = new SqliteStore(database);
-      const daemon = await startDaemon({ ...deps(store), network: gateway }).catch((error: unknown) => { store.close(); throw error; });
-      return { stop: async () => { try { await daemon.stop(); } finally { store.close(); } }, botScopes: () => daemon.botScopes() };
+      live = store;
+      const daemon = await startDaemon({ ...deps(store), network: gateway }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
+      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes() };
     },
     /** What the database holds now, read on a connection of its own. */
     read: <T>(look: (store: SqliteStore) => T): T => {

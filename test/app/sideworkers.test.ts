@@ -11,6 +11,8 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { PetMemory } from "../../src/app/memory";
 import { HouseholdError } from "../../src/core/errors";
 import { memoryOwnerIn, PROFILES } from "../../src/core/agent-profile";
+import { workspaceAllocations } from "../../src/core/agent-records";
+import { failingAgents, seedAgents, setWorkers, storedWorkers } from "../agent-records-helpers";
 
 function fixture(overrides: Partial<SideworkerDeps> = {}) {
   const store = new SqliteStore(":memory:");
@@ -19,11 +21,13 @@ function fixture(overrides: Partial<SideworkerDeps> = {}) {
     channels: [{ kind: "telegram-private", token: "dummy", chat: "1", pets: ["parent"] }] }] };
   const sent: { house: string; pet: string; text: string }[] = [], logs: string[] = [];
   let reloads = 0, now = 100, idle = true;
-  const deps: SideworkerDeps = { store, agents: knownAgents(), place: fakeSpawnPlace(() => workers.expanded(config)), configured: async () => config, reload: async () => { reloads++; }, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async (_caller, pet, text) => { sent.push({ house: "home", pet, text }); },
+  let failing = false;
+  const registry = failingAgents(store.agentRecords, (role) => failing && role === "sideworker");
+  const deps: SideworkerDeps = { store, registry, agents: knownAgents(), place: fakeSpawnPlace(() => workers.expanded(config)), configured: async () => config, reload: async () => { reloads++; }, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async (_caller, pet, text) => { sent.push({ house: "home", pet, text }); },
     isIdle: async () => idle, send: (house, pet, text) => { sent.push({ house, pet, text }); }, log: text => logs.push(text), now: () => now, ...overrides };
   // Chat sees the houses with their workers in them (`expanded`), as the daemon gives it.
   const workers: Sideworkers = new Sideworkers(deps);
-  return { workers, config, store, sent, deps, logs, reloads: () => reloads, advance: (ms: number) => { now += ms; }, idle: (value: boolean) => { idle = value; } };
+  return { workers, config, store, sent, deps, logs, fail: (on: boolean) => { failing = on; }, reloads: () => reloads, advance: (ms: number) => { now += ms; }, idle: (value: boolean) => { idle = value; } };
 }
 const parent = { house: "home", pet: "parent" };
 /** Spawns a worker and waits for its background start to settle (up with its task, or rolled back). */
@@ -285,7 +289,7 @@ test("omitting profile snapshots inherited defaults while legacy worker records 
   f.config.houses[0]!.pets[0]!.model = "gpt-6.1-sol";
   expect(f.workers.expanded(f.config).houses[0]!.pets.at(-1)!.model).toBe("gpt-6.1-terra");
   delete record.launch; delete record.parentHome;
-  f.store.set("sideworkers.v1", JSON.stringify([record]));
+  setWorkers(f.store.agentRecords, [record]);
   expect(new Sideworkers(f.deps).expanded(f.config).houses[0]!.pets.at(-1)!.model).toBe("gpt-6.1-sol");
   f.store.close();
 });
@@ -531,7 +535,8 @@ test("Claude connectors are captured from the parent, including profile launches
 });
 
 test("bot-selected VM sizes share the pool with scouts; failed cleanup retains allocation", async () => {
-  const f = fixture({ otherAllocations: () => [{ name: "scout-one", kind: "scout", cpus: 2, memoryMiB: 2048 }] });
+  const f = fixture();
+  seedAgents(f.store.agentRecords, { scouts: [{ id: "scout-one", house: "home", parent: "other", status: "running", createdAt: 1, definition: { resources: { cpus: 2, memoryMiB: 2048 } } as never }] });
   f.config.houses[0]!.resources = { cpus: 8, memoryMiB: 8192 };
   const { cpus: _cpus, memoryMiB: _memory, ...unsized } = task;
   await expect(f.workers.spawn(parent, unsized)).rejects.toThrow("Choose cpus and memoryMiB");
@@ -558,11 +563,10 @@ test("simultaneous scout and sideworker spawns cannot spend the same remaining C
   house.scoutAgent = { agent: "codex-app-server", key: "openai" };
   house.scouts = [{ name: "helper", description: "QA", instructions: "", capabilities: [] }];
   const scouts = new Scouts({
-    store: f.store, place: f.deps.place, configured: f.deps.configured, otherAllocations: name => f.workers.allocations(name),
+    registry: f.store.agentRecords, place: f.deps.place, configured: f.deps.configured,
     choose: async () => "yes", prepare: async run => ({ definition: run.scout, parent: run.parent, homePath: "/tmp/test", instructions: "", network: { kind: "allowlist", allow: [] } }),
     launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {}, send: () => {}, secret: async () => {}, log: () => {},
   });
-  f.deps.otherAllocations = name => scouts.allocations(name);
   const results = await Promise.allSettled([
     f.workers.spawn(parent, { ...task, cpus: 2, memoryMiB: 1024 }),
     scouts.spawn(parent, { scout: "helper", task: "Check", cpus: 2, memoryMiB: 1024 }),
@@ -660,11 +664,10 @@ test("a scout spawned while a reused name's old session is reset cannot spend th
   await spawned(f, parent, { ...task, cpus: 2, memoryMiB: 1024 });
   await f.workers.close(parent, task.name);
   scouts = new Scouts({
-    store: f.store, place: f.deps.place, configured: f.deps.configured, otherAllocations: name => f.workers.allocations(name),
+    registry: f.store.agentRecords, place: f.deps.place, configured: f.deps.configured,
     choose: async () => "yes", prepare: async run => ({ definition: run.scout, parent: run.parent, homePath: "/tmp/test", instructions: "", network: { kind: "allowlist", allow: [] } }),
     launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {}, send: () => {}, secret: async () => {}, log: () => {},
   });
-  f.deps.otherAllocations = name => scouts!.allocations(name);
   const free = (await f.workers.resources(parent)).available.cpus;
   const worker = await Promise.allSettled([f.workers.spawn(parent, { ...task, cpus: free, memoryMiB: 1024 })]);
   const results = [worker[0]!, ...(await Promise.allSettled([scoutSpawn!]))];
@@ -743,7 +746,7 @@ test("a close asks to delete the worker's VM only while its record is the worker
   expect(f.workers.list("home")).toEqual([]);
   expect(f.logs).toContain("sideworker home/sw-review closed: its VM was deleted on a later reload");
   // A restart finds a record closing: it asks again.
-  f.store.set("sideworkers.v1", JSON.stringify([{ house: "home", name: "sw-old", parent: "parent", cwd: "/x", createdAt: 1, cpus: 1, memoryMiB: 512, closing: true }]));
+  setWorkers(f.store.agentRecords, [{ house: "home", name: "sw-old", parent: "parent", cwd: "/x", createdAt: 1, cpus: 1, memoryMiB: 512, closing: true }]);
   new Sideworkers(f.deps);
   expect(asked).toEqual(["home/sw-review of parent", "home/sw-old of parent"]);
 });
@@ -754,7 +757,7 @@ test("a name is checked again as the worker is published: one taken meanwhile (a
   await expect(f.workers.spawn(parent, task)).rejects.toThrow("taken by a VM or an agent");
   expect(checks).toBe(2);
   expect(f.workers.list("home")).toEqual([]);
-  expect(f.workers.allocations("home")).toEqual([]);
+  expect(workspaceAllocations(f.store.agentRecords.list(), "home")).toEqual([]);
   expect(f.reloads()).toBe(0);
 });
 
@@ -774,14 +777,13 @@ test("the store decides what to retire: a record there that memory does not hold
   const blind = new Sideworkers(f.deps); // made before the worker: its memory has none
   await spawned(f, parent, task);
   blind.vmDeleted("home", task.name);
-  expect(JSON.parse(f.store.get("sideworkers.v1")!)).toEqual([]);
+  expect(storedWorkers(f.store.agentRecords)).toEqual([]);
 });
 
 test("a record change that cannot be written leaves memory as it was", async () => {
   const f = fixture();
   await spawned(f, parent, task);
-  const set = f.store.set.bind(f.store);
-  f.store.set = (key: string, value: string) => { if (key === "sideworkers.v1") throw new Error("disk full"); set(key, value); };
+  f.fail(true);
   // A prune (its bot gone from the config) that cannot be written: the worker stays, in memory and on disk.
   const without = { ...f.config, houses: f.config.houses.map((house) => ({ ...house, pets: house.pets.filter((pet) => pet.name !== "parent") })) };
   expect(() => f.workers.expanded(without)).toThrow("disk full");
@@ -790,8 +792,8 @@ test("a record change that cannot be written leaves memory as it was", async () 
   await expect(f.workers.closeForOwner("home", task.name)).rejects.toThrow("disk full");
   expect(f.workers.list("home")).toMatchObject([{ name: task.name }]);
   expect(f.workers.list("home")[0]!.closing).toBeUndefined();
-  f.store.set = set;
-  expect(JSON.parse(f.store.get("sideworkers.v1")!).map(({ name }: { name: string }) => name)).toEqual([task.name]);
+  f.fail(false);
+  expect(storedWorkers(f.store.agentRecords).map(({ name }) => name)).toEqual([task.name]);
 });
 
 test("a deleted bot's sideworker names are never handed back to a bot made again under its name (nor to any other)", async () => {
@@ -904,7 +906,7 @@ test("a worker whose bot becomes unavailable as it starts waits, kept, never rol
   const f = fixture({ held: () => held, placed: () => !held, reload: async () => { reloads++; held = true; }, ready: async () => !held, discard: (house, name) => { discarded.push(`${house}/${name}`); } });
   await spawned(f, parent, task);
   expect(f.workers.list("home")).toMatchObject([{ name: task.name }]);
-  expect(f.store.get("sideworkers.v1")).toContain('"starting"');
+  expect(storedWorkers(f.store.agentRecords)).toMatchObject([{ name: task.name, starting: expect.anything() }]);
   expect([discarded, f.sent.filter(({ text }) => text.includes("did not start"))]).toEqual([[], []]);
   expect(f.logs).toContain(`sideworker home/${task.name}: its start waits: its bot can't run right now (it goes on once it can)`);
   // A restart meanwhile: its start resumes, and waits again.
@@ -959,4 +961,57 @@ test("a name reused: its bot losing its access while the former home's lock is w
   revokeWhileWaiting = true;
   await expect(f.workers.spawn(parent, task, call.signal)).rejects.toThrow("lost its access");
   expect([resets, f.workers.list("home")]).toEqual([[], []]);
+});
+
+test("a worker's record is registered with its incarnation and its bot's, in one transaction with its name; a restart reads the same records, the same expansion and budget", async () => {
+  const incarnated: string[] = [];
+  const f = fixture({ parentIdentity: () => "inc-parent", incarnate: (house, name, parent) => { incarnated.push(`${house}/${name} of ${parent}`); return "inc-worker"; } });
+  await spawned(f, parent, task);
+  expect(incarnated).toEqual(["home/sw-review of parent"]);
+  const [row] = f.store.agentRecords.list("sideworker");
+  expect(row).toMatchObject({ house: "home", name: "sw-review", role: "sideworker", parent: "parent", incarnation: "inc-worker", parentIncarnation: "inc-parent", state: "active", cpus: 3, memoryMiB: 2048 });
+  expect(row!.agentId).toMatch(/^agt-[0-9a-f]{24}$/);
+  // A change of its own (it idles) keeps its id, its identity and its place in the order.
+  f.idle(true); await f.workers.tick();
+  expect(f.store.agentRecords.list("sideworker")).toMatchObject([{ agentId: row!.agentId, incarnation: "inc-worker" }]);
+  const restarted = new Sideworkers(f.deps);
+  expect(restarted.list("home")).toEqual(f.workers.list("home"));
+  expect(restarted.expanded(f.config)).toEqual(f.workers.expanded(f.config));
+  expect(await restarted.resources(parent)).toEqual(await f.workers.resources(parent));
+  // Closed: its record goes, as before (a closed worker keeps no record; its name history stays).
+  await restarted.close(parent, task.name);
+  expect(f.store.agentRecords.list("sideworker")).toEqual([]);
+  expect(JSON.parse(f.store.get("sideworkers.v1.used-names")!)).toEqual(["home/sw-review"]);
+  f.store.close();
+});
+
+test("a worker's admission is one write: its record, its name history and its incarnation go together or not at all", async () => {
+  // Its incarnation cannot be made: nothing of it is written, nothing kept in memory.
+  const f = fixture({ incarnate: () => { throw new Error("database is locked"); } });
+  await expect(f.workers.spawn(parent, task)).rejects.toThrow("database is locked");
+  expect([f.workers.list("home"), f.store.agentRecords.list(), f.store.get("sideworkers.v1.used-names"), f.store.get("sideworkers.v1.used-by")]).toEqual([[], [], undefined, undefined]);
+  f.store.close();
+  // Its record cannot be written: no name marked used either.
+  const g = fixture();
+  g.fail(true);
+  await expect(g.workers.spawn(parent, task)).rejects.toThrow("disk full");
+  expect([g.workers.list("home"), g.store.get("sideworkers.v1.used-names")]).toEqual([[], undefined]);
+  g.fail(false);
+  await spawned(g, parent, task);
+  expect(g.workers.list("home").map(({ name }) => name)).toEqual([task.name]);
+  g.store.close();
+});
+
+test("a prune of several workers is one write: one that cannot be removed keeps them all, in memory and in the records", async () => {
+  const f = fixture();
+  await spawned(f, parent, task);
+  await spawned(f, parent, { ...task, name: "sw-second", cpus: 1, memoryMiB: 512 });
+  let deletes = 0;
+  const remove = f.store.agentRecords.delete.bind(f.store.agentRecords);
+  f.deps.registry.delete = (agentId) => { if (++deletes === 2) throw new Error("disk full"); remove(agentId); };
+  const without = { ...f.config, houses: f.config.houses.map((house) => ({ ...house, pets: house.pets.filter((pet) => pet.name !== "parent") })) };
+  expect(() => f.workers.expanded(without)).toThrow("disk full");
+  expect(f.workers.list("home").map(({ name }) => name)).toEqual([task.name, "sw-second"]);
+  expect(storedWorkers(f.store.agentRecords).map(({ name }) => name)).toEqual([task.name, "sw-second"]);
+  f.store.close();
 });

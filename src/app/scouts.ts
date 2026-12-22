@@ -3,11 +3,12 @@ import { scoutDomain } from "../core/scout-facts";
 import { randomBytes } from "node:crypto";
 import type { House, Household, Pet } from "../core/household";
 import { assertWorkspaceCapacity, requestedResources, type ResourceAllocation } from "../core/resources";
+import { scoutProjection, workspaceAllocations, type AgentIdentity } from "../core/agent-records";
+import type { AgentRecordStore } from "../infra/agent-record-store";
 import { scoutNetworkWords, scoutNetwork, scoutInstallHosts, scoutProblems, scoutRuntime, blueprintCapabilities, routineFor, routineBlocker, type CapabilityDefinition, type ScoutFile, type ScoutOutcome, type ScoutRun, type ScoutRunDefinition, type ScoutStatus } from "../core/scouts";
 import { formatAllowEntry, type AllowEntry } from "../core/network-policy";
 import { houseFeatures } from "../core/house-features";
 import type { PetIdentity } from "../infra/agent-api";
-import type { KeyValueStore } from "../infra/sqlite-store";
 import type { McpTool } from "../infra/mcp-server";
 import type { OwnerCard } from "./chat";
 import type { PostedNotice } from "../core/channel";
@@ -26,8 +27,14 @@ import { valuesRedactor } from "../core/redact";
 import type { HomeHandle } from "./homes";
 
 export interface ScoutDeps {
-  otherAllocations?(house: string): ResourceAllocation[];
-  store: KeyValueStore; configured(): Promise<Household>;
+  /**
+   * What runs in each workspace besides its configured bots (core/agent-records.ts `workspaceAllocations`: the
+   * daemon's, with its bots' VMs); without it, the agents' records alone.
+   */
+  allocations?(house: string): ResourceAllocation[];
+  /** The spawned agents' records, where each run is kept (its own data, `ScoutRun`, as the role's). */
+  registry: AgentRecordStore;
+  configured(): Promise<Household>;
   /**
    * Why the workspace (its config `house`, as just read) is paused: its config cannot apply, its agents wait. No run
    * is admitted, prepared or launched in it meanwhile. Undefined when it runs.
@@ -127,7 +134,8 @@ export { SCOUT_TOOLS } from "../core/agent-profile";
 /** How long a scout may idle before its pet is reminded, and again after each reminder. Nothing stops it on its own. */
 export const SCOUT_IDLE_MS = 30 * 60_000;
 type Decision = "pending" | "yes" | "no";
-const KEY = "scouts.runs.v1";
+/** A run's identity among the agents' records: its id is its own, never reused. */
+const scoutIdentity = (run: ScoutRun): AgentIdentity => ({ agentId: run.id, house: run.house, name: run.id, role: "scout", parent: run.parent, ...(run.parentIncarnation ? { parentIncarnation: run.parentIncarnation } : {}), created: run.createdAt });
 /** A time span in words: "40 s", "3 min", "1 h 5 min". */
 const since = (ms: number) => { const s = Math.max(0, Math.round(ms / 1000)); if (s < 60) return `${s} s`; const m = Math.round(s / 60); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`; };
 /** The statuses of a network request the owner approved. */
@@ -211,7 +219,7 @@ export class Scouts {
   private readonly now: () => number;
   constructor(private deps: ScoutDeps) {
     this.now = deps.now ?? Date.now;
-    const runs = JSON.parse(deps.store.get(KEY) ?? "[]") as ScoutRun[];
+    const runs = deps.registry.list("scout").map((row) => JSON.parse(row.data) as ScoutRun);
     // Runs saved before capabilities existed carry none, and were all called by a scout's name (now a blueprint's).
     for (const run of runs) {
       run.capabilities ??= [];
@@ -221,8 +229,8 @@ export class Scouts {
     }
     // Ephemeral jobs never resume with missing in-memory task credentials after a daemon restart.
     for (const run of runs) if (!terminal(run.status)) { run.status = "cancelled"; run.endedAt = this.now(); run.cleanupPending = true; }
-    // Written before they are taken (nothing else holds them yet).
-    this.deps.store.set(KEY, JSON.stringify(runs));
+    // Written before they are taken (nothing else holds them yet), in one transaction.
+    this.write(runs);
     this.runs = runs;
     for (const run of this.runs) if (run.cleanupPending) deps.discard?.(run);
   }
@@ -234,14 +242,24 @@ export class Scouts {
   private update(run: ScoutRun, change: (next: ScoutRun) => void): void {
     const next = structuredClone(run);
     change(next);
-    if (this.runs.includes(run)) this.deps.store.set(KEY, JSON.stringify(this.runs.map(each => each === run ? next : each)));
+    if (this.runs.includes(run)) this.deps.registry.transaction(() => {
+      this.deps.registry.update(next.id, scoutProjection(next), JSON.stringify(next));
+      if (next.parentIncarnation !== undefined) this.deps.registry.identify(next.id, { parentIncarnation: next.parentIncarnation });
+    });
     for (const key of Object.keys(run)) delete (run as unknown as Record<string, unknown>)[key];
     Object.assign(run, next);
   }
   /** A new run: written with the others, then listed. */
   private add(run: ScoutRun): void {
-    this.deps.store.set(KEY, JSON.stringify([...this.runs, run]));
+    this.deps.registry.insert(scoutIdentity(run), scoutProjection(run), JSON.stringify(run));
     this.runs = [...this.runs, run];
+  }
+  /** The runs as given, written in one transaction: each one's record updated, or registered if it has none. */
+  private write(runs: readonly ScoutRun[]): void {
+    const registry = this.deps.registry;
+    registry.transaction(() => {
+      for (const run of runs) if (!registry.update(run.id, scoutProjection(run), JSON.stringify(run))) registry.insert(scoutIdentity(run), scoutProjection(run), JSON.stringify(run));
+    });
   }
   /** The owner's log, never throwing (`quietly`): every log line here may run in a catch or in the background. */
   private log(line: string) { quietly(line => this.deps.log(line), line); }
@@ -270,7 +288,8 @@ export class Scouts {
   enabled(c: PetIdentity, houses: House[]) { return !!houses.find(h=>h.name===c.house && houseFeatures(h).scouts && h.pets.some(p=>p.name===c.pet)); }
   /** Blueprints a pet may call by name: what they are for, the shared capabilities they tick (their own stays unnamed), and whether it runs them as routine. */
   async catalog(c: PetIdentity) { const house=await this.house(c); return (house.scouts??[]).map(scout=>({name:scout.name,title:scout.title,description:scout.description,capabilities:scout.capabilities,network:scoutNetworkWords(scout,house.capabilities??[]),...(routineFor(scout,house.capabilities??[],c.pet)?{routine:true}:{})})); }
-  allocations(house: string): ResourceAllocation[] { return this.runs.filter(r => r.house === house && (!terminal(r.status) || r.cleanupPending)).map(r => ({ name: r.id, kind: "scout", ...r.definition.resources, state: r.cleanupPending ? "cleanup" : r.status })); }
+  /** What runs in the workspace besides its configured bots (`ScoutDeps.allocations`). */
+  private allocations(house: string): ResourceAllocation[] { return this.deps.allocations?.(house) ?? workspaceAllocations(this.deps.registry.list(), house); }
   list(house: string) { return this.runs.filter(r=>r.house===house && !r.probe).map(r=>structuredClone(r)); }
   /** Only Household's own facts: a fixed status, counts, tool names from a fixed list, neutral file handles. No domain names, no text. */
   status(c: PetIdentity,id:string) {
@@ -382,7 +401,7 @@ export class Scouts {
       const {agent:_agent,resources:_resources,routine:_routine,...base}=def;
       const names=blueprintCapabilities(def,all),runtime=scoutRuntime(house,def);
       runtime.resources = requestedResources({ cpus: input.cpus ?? runtime.resources.cpus, memoryMiB: input.memoryMiB ?? runtime.resources.memoryMiB });
-      assertWorkspaceCapacity(house, [...this.allocations(c.house), ...this.deps.otherAllocations?.(c.house) ?? []], runtime.resources);
+      assertWorkspaceCapacity(house, this.allocations(c.house), runtime.resources);
       const problems=scoutProblems({capabilities:names},all,()=>undefined);
       if(problems.length)throw new HouseholdError(problems.join("; "));
       if(!runtime.agent)throw new HouseholdError("Your human has not chosen a harness for this scout yet (Scouts → Settings in the admin)");
@@ -459,7 +478,7 @@ export class Scouts {
     if(!h||!houseFeatures(h).scouts){await this.end(r,"cancelled");return;}
     // Its workspace paused since it was asked: nothing of it is prepared (no secret is read for it) or launched.
     if(this.deps.paused?.(h,configured)!==undefined){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its workspace is paused. Run it again once it runs.");return;}
-    assertWorkspaceCapacity(h, [...this.allocations(r.house).filter(a => a.name !== r.id), ...this.deps.otherAllocations?.(r.house) ?? []], d.resources);
+    assertWorkspaceCapacity(h, this.allocations(r.house).filter(a => a.name !== r.id), d.resources);
     // Its bot lost its access since it called it: nothing of the run is prepared or launched.
     // Checked synchronously right before each step (`lapsed`), never awaited between the check and the step.
     const cancel=async()=>{await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot lost its access. Run it again once it can.");};
@@ -894,12 +913,13 @@ export class Scouts {
     }
     // What the store holds decides too: a run still live there (memory lost it, or holds it ended without that written)
     // is ended there now; only when neither has it live is there nothing to retire.
-    const stored=JSON.parse(this.deps.store.get(KEY)??"[]") as ScoutRun[];
-    const live=stored.find(run=>run.house===house&&run.id===id&&!terminal(run.status));
+    const row=this.deps.registry.get(id);
+    const stored=row?.role==="scout"?JSON.parse(row.data) as ScoutRun:undefined;
+    const live=stored&&stored.house===house&&!terminal(stored.status)?stored:undefined;
     if(!live)return;
-    if(r){this.deps.store.set(KEY,JSON.stringify(this.runs));return;}
-    const text=JSON.stringify(stored.map(run=>run===live?{...run,status:"cancelled",endedAt:this.now(),cleanupPending:true}:run));
-    this.deps.store.set(KEY,text);
+    if(r){this.write([r]);return;}
+    const ended:ScoutRun={...live,status:"cancelled",endedAt:this.now(),cleanupPending:true};
+    this.deps.registry.update(id,scoutProjection(ended),JSON.stringify(ended));
     this.log(`scout ${house}/${id}: ended in the records (its VM was deleted)`);
   }
   /** How a run is shown: its scout's emoji, title and the run's number ("🧭 General #3"). */
@@ -987,7 +1007,7 @@ export class Scouts {
       if(paused!==undefined)throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
       const owner=capability.owner?h.scouts?.find(s=>s.name===capability.owner):undefined,runtime=scoutRuntime(h,owner);
       if(!runtime.agent)throw new HouseholdError(owner?"Choose a harness first (Scouts → Settings, or this scout's own)":"Choose the scouts' harness first (Scouts → Settings)");
-      assertWorkspaceCapacity(h, [...this.allocations(house), ...this.deps.otherAllocations?.(house) ?? []], runtime.resources);
+      assertWorkspaceCapacity(h, this.allocations(house), runtime.resources);
       const definition:ScoutRunDefinition={name:capability.name,description:`Test of ${capability.name}`,instructions:"",capabilities:[capability.name],...structuredClone(runtime.agent),resources:runtime.resources};
       const run:ScoutRun={probe:true,id:`scout-${randomBytes(5).toString('hex')}`,house,scout:capability.name,parent:h.pets[0]?.name??"owner",task:"Test install",report:"owner",status:"running",createdAt:this.now(),startedAt:this.now(),steps:0,actions:[],secretRequests:[],files:[],definition,capabilities:[structuredClone(capability)]};
       this.add(run);return run;

@@ -83,12 +83,11 @@ test("saving and the reload weigh a budget by one rule: an edit is refused exact
 test("saving also counts the sideworkers and scouts running now: growing a bot, or turning one on, into what a sideworker holds is refused", async () => {
   const path = join(tempDir(), "household.yaml");
   await Bun.write(path, stringify({ houses: { work: { resources: { cpus: 8, memoryMiB: 8192 }, network: { allow: [] }, pets: { a: { cpus: 4, memoryMiB: 1024 } } } } }));
-  const store = new ConfigStore(path, knownChannelKinds());
-  store.resourceAllocations = () => [
+  const store = new ConfigStore(path, knownChannelKinds(), undefined, () => [
     { name: "sw-one", kind: "sideworker", cpus: 4, memoryMiB: 1024, state: "allocated" },
     { name: "sw-one", kind: "pet", cpus: 4, memoryMiB: 1024, state: "resident" }, // its VM, as the runtime lists it: counted once
     { name: "sw-gone", kind: "sideworker", cpus: 4, memoryMiB: 1024, state: "closing" }, // being closed: counts no more
-  ];
+  ]);
   await expect(store.updatePet("work", "a", { cpus: 8 })).rejects.toThrow("Workspace 'work': its enabled bots and the sideworkers and scouts running now would take 12 vCPU, more than its budget of 8 vCPU");
   await store.addPet("work", "b", { cpus: 4, memoryMiB: 1024, enabled: false });
   await expect(store.updatePet("work", "b", { enabled: true })).rejects.toThrow("would take 12 vCPU");

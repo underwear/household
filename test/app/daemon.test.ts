@@ -46,6 +46,7 @@ import { runConnectors } from "../../src/cli/connectors";
 import { runChat } from "../../src/cli/chat";
 import type { InboxView } from "../../src/core/house-inboxes";
 import type { ChatAgentsView, ChatPageView } from "../../src/core/chat-view";
+import { setWorkers, storedWorkers } from "../agent-records-helpers";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
@@ -1229,7 +1230,7 @@ test("a bot's sideworker taking more than half of what is free never pauses its 
   const list = runtime.listContainers.bind(runtime);
   runtime.listContainers = async (label) => (await list(label)).map((vm) => ({ ...vm, ...(vm.state === "running" ? { resources: { cpus: sizes[vm.labels["household.pet"] ?? ""] ?? 1, memoryMiB: 1024 } } : {}) }));
   await Bun.write(paths.configFile, houses(workspace("work", { more: "    resources: {cpus: 8, memoryMiB: 8192}\n", pets: ["sibling: {key: claude, cpus: 2}"] })));
-  deps.records.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 5, memoryMiB: 1024 }]));
+  setWorkers(deps.records.agentRecords, ([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 5, memoryMiB: 1024 }]));
   const daemon = await startDaemon(deps);
   try {
     // Reload after reload, with the VMs listed at their sizes: never paused, the sideworker running throughout.
@@ -1247,9 +1248,9 @@ test("at a cold start, a paused workspace whose edit left out a sideworker's bot
   const { paths, runtime, deps, network } = setup();
   runtime.output = () => READY;
   await Bun.write(paths.configFile, houses(workspace("work", { pets: ["sibling: {key: claude}", "chair: {key: claude}"] })));
-  deps.records.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
+  setWorkers(deps.records.agentRecords, ([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
   let daemon = await startDaemon(deps);
-  const workers = () => (JSON.parse(deps.records.get("sideworkers.v1") ?? "[]") as { name: string }[]).map(({ name }) => name);
+  const workers = () => storedWorkers(deps.records.agentRecords).map(({ name }) => name);
   try {
     expect(workers()).toEqual(["sw-one"]);
     await daemon.stop();
@@ -1295,9 +1296,9 @@ test("a paused workspace's config drives no cleanup: a bot the same edit removed
   const { paths, runtime, deps } = setup();
   runtime.output = () => READY;
   await Bun.write(paths.configFile, houses(workspace("work", { pets: ["sibling: {key: claude}", "chair: {key: claude}"] })));
-  deps.records.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
+  setWorkers(deps.records.agentRecords, ([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 1, memoryMiB: 512 }]));
   const daemon = await startDaemon(deps);
-  const workers = () => (JSON.parse(deps.records.get("sideworkers.v1") ?? "[]") as { name: string }[]).map(({ name }) => name);
+  const workers = () => storedWorkers(deps.records.agentRecords).map(({ name }) => name);
   try {
     expect(workers()).toEqual(["sw-one"]);
     // One hand edit: a wrong owner, and the sideworker's bot taken out.
@@ -3674,7 +3675,7 @@ test("startup keeps management available for legacy overcommit with disabled pet
   const { config, deps, paths } = setup();
   await config.createHouse("work");
   await config.addPet("work", "sibling", { agent: "claude-code-tmux", key: "claude", cpus: 6, memoryMiB: 1024, enabled: false });
-  deps.records.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 4, memoryMiB: 1024 }]));
+  setWorkers(deps.records.agentRecords, ([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 4, memoryMiB: 1024 }]));
   const daemon = await startDaemon(deps);
   try {
     const budget = await callControl<{status: number; body: {available: {cpus: number}}}>(paths.socket, "/api", {method: "GET", path: "/api/houses/work/resources"});
@@ -3726,13 +3727,13 @@ test("a resumed sideworker holds restored follow-ups until ready and dispatches 
       if (!canSubmit()) return { status: "refused", reason: "startup blocked" };
       if (text.includes("INITIAL_TASK_RACE") || text.includes("FOLLOWUP_RACE")) {
         sent.push(text);
-        sentWhileStarting.push(!!JSON.parse(deps.records.get("sideworkers.v1")!)[0]?.starting);
+        sentWhileStarting.push(!!storedWorkers(deps.records.agentRecords)[0]?.starting);
       }
       return { status: "sent" };
     },
   };
   deps.agents = new Map([...deps.agents, [adapter.name, replacement]]);
-  deps.records.set("sideworkers.v1", JSON.stringify([{
+  setWorkers(deps.records.agentRecords, ([{
     house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1,
     cpus: 1, memoryMiB: 1024, starting: { task: "INITIAL_TASK_RACE", reused: true },
   }]));
@@ -3743,8 +3744,8 @@ test("a resumed sideworker holds restored follow-ups until ready and dispatches 
     expect(sent[0]).toContain("INITIAL_TASK_RACE");
     expect(sent[1]).toContain("FOLLOWUP_RACE");
     expect(sentWhileStarting).toEqual([false, false]);
-    expect(JSON.parse(deps.records.get("sideworkers.v1")!)[0]).toMatchObject({ name: "sw-one" });
-    expect(JSON.parse(deps.records.get("sideworkers.v1")!)[0].starting).toBeUndefined();
+    expect(storedWorkers(deps.records.agentRecords)[0]).toMatchObject({ name: "sw-one" });
+    expect(storedWorkers(deps.records.agentRecords)[0]!.starting).toBeUndefined();
   } finally { await daemon.stop(); }
 });
 
@@ -3764,7 +3765,7 @@ test("a sideworker whose bot is unavailable mid-start waits, and starts from the
   await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await config.addPet("work", "sibling", { key: "sub", agent: "tester" });
   await connect(config, "work");
-  deps.records.set("sideworkers.v1", JSON.stringify([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 1, memoryMiB: 1024, starting: { task: "INITIAL_TASK", reused: true } }]));
+  setWorkers(deps.records.agentRecords, ([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 1, memoryMiB: 1024, starting: { task: "INITIAL_TASK", reused: true } }]));
   const daemon = await startDaemon({ ...deps, agents, keepers });
   try {
     await waitFor(() => lines.some((line) => line.includes("sideworker work/sw-one: its start waits")));
@@ -3777,8 +3778,8 @@ test("a sideworker whose bot is unavailable mid-start waits, and starts from the
     await Bun.sleep(200);
     expect(tasks).toHaveLength(1);
     expect(reloads() - before).toBe(1);
-    expect(JSON.parse(deps.records.get("sideworkers.v1")!)[0]).toMatchObject({ name: "sw-one" });
-    expect(JSON.parse(deps.records.get("sideworkers.v1")!)[0].starting).toBeUndefined();
+    expect(storedWorkers(deps.records.agentRecords)[0]).toMatchObject({ name: "sw-one" });
+    expect(storedWorkers(deps.records.agentRecords)[0]!.starting).toBeUndefined();
     expect(JSON.parse(deps.records.get("deletions.v1") ?? "[]")).toEqual([]);
     expect(runtime.calls.filter((call) => call.startsWith("rm"))).toEqual([]);
   } finally { await daemon.stop(); }
