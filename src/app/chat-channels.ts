@@ -9,7 +9,7 @@ import type { PostLook } from "../core/message";
 import type { EventLog } from "../infra/event-log";
 import type { ChatIds, ChatRecords, KeyValueStore } from "../infra/sqlite-store";
 import { withBuiltinChannels } from "./channels";
-import { implicitOwners, knownChannelKinds, knownPlatforms } from "./kinds";
+import { channelBotKey, implicitOwners, knownChannelKinds, knownPlatforms } from "./kinds";
 import { recorded } from "./recorded-channel";
 
 /** A channel of a house's config as opened: the channel, or why it cannot be (logged). */
@@ -257,17 +257,17 @@ export class ChatChannels {
   }
 
   /**
-   * What the house's channels on the bot `sameBot` names (by a channel's token) see, as its connection receives it:
-   * each chat once, newest first. Undefined when the house as applied has no channel on that bot, so nothing polls it
-   * here; one that has but none of them open (or able to tell) sees nothing, and is never polled by anyone else.
+   * What the house's channels on `bot` (`channelBotKey`) see, as its connection receives it: each chat once, newest
+   * first, and whether one of them is open. Undefined when the house as applied has no channel on that bot.
    */
-  seenChats(house: string, sameBot: (token: string) => boolean): SeenChat[] | undefined {
+  seenChats(house: string, bot: string): { chats: SeenChat[]; running: boolean } | undefined {
     const line = this.lines.get(house);
-    const on = line?.house.channels.filter((config) => !builtinKey(channelKey(config)) && sameBot(config.token)) ?? [];
+    const on = line?.house.channels.filter((config) => !builtinKey(channelKey(config)) && channelBotKey(config.kind, config.token) === bot) ?? [];
     if (!line || on.length === 0) return undefined;
     const chats = new Map<string, SeenChat>();
-    for (const config of on) for (const chat of line.channels.get(channelKey(config))?.seenChats?.() ?? []) if (!chats.has(chat.id)) chats.set(chat.id, chat);
-    return [...chats.values()].sort((a, b) => b.at - a.at);
+    const open = on.flatMap((config) => line.channels.get(channelKey(config)) ?? []);
+    for (const channel of open) for (const chat of channel.seenChats?.() ?? []) if (!chats.has(chat.id)) chats.set(chat.id, chat);
+    return { chats: [...chats.values()].sort((a, b) => b.at - a.at), running: open.length > 0 };
   }
 
   /** Household's ids of the house's channels, minted in config order the first time a channel is seen. */

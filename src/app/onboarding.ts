@@ -16,6 +16,12 @@ export interface OnboardingDeps {
   watch: WatchBot;
   /** What a group the bot is in still needs. */
   checkGroup: (token: string, chat: string) => Promise<FoundGroup>;
+  /**
+   * Takes the one reservation of the bot of `token` (a channel of `kind`'s) for the setup's wait, with `stop` to end the
+   * wait when something else is to read it (`BotReservations.take`); resolves to its end, called once the wait's reads
+   * have ended. Throws when something owns the bot. None: nothing else reads bots here.
+   */
+  reserve?: (kind: string, token: string, stop: (why: string) => Promise<void>) => Promise<() => void>;
   /** The config changed (a key was saved): the daemon's reload. */
   apply: () => Promise<unknown>;
   now?: () => number;
@@ -161,17 +167,42 @@ export class Onboarding {
     return entry;
   }
 
+  /**
+   * The wait's reads of the bot, under its one reservation: once whatever read it before (a list of its groups) has
+   * stopped, and until they end. Something else that is to read it (its channel, a list of its groups) stops them
+   * first, the wait then saying why; one that owns the bot already refuses the wait.
+   */
   private wait(entry: Listen): void {
-    const { signal } = entry.abort;
-    const state = entry.state;
-    this.deps.watch(entry.token, {
-      group: state.needsGroup, signal, timeoutMs: LISTEN_MS,
-      onContact: (contact) => { if (!signal.aborted) state.contact = contact; },
-      onGroup: (group) => { if (!signal.aborted) state.group = group; },
-    }).then(
-      (end) => { if (!signal.aborted) state.status = end === "done" ? "ready" : "timeout"; },
-      (error) => { if (!signal.aborted) Object.assign(state, { status: "failed", error: (error as Error).message }); },
-    );
+    const { abort, state } = entry;
+    const { signal } = abort;
+    let running: Promise<void> = Promise.resolve();
+    const stop = async (why: string) => {
+      abort.abort();
+      if (state.status === "waiting") Object.assign(state, { status: "failed", error: `Household stopped watching the bot: ${why}` });
+      await running;
+    };
+    running = (async () => {
+      let release: () => void;
+      try {
+        release = this.deps.reserve ? await this.deps.reserve(entry.kind, entry.token, stop) : () => {};
+      } catch (error) {
+        if (!signal.aborted) Object.assign(state, { status: "failed", error: (error as Error).message });
+        return;
+      }
+      try {
+        if (signal.aborted) return;
+        const end = await this.deps.watch(entry.token, {
+          group: state.needsGroup, signal, timeoutMs: LISTEN_MS,
+          onContact: (contact) => { if (!signal.aborted) state.contact = contact; },
+          onGroup: (group) => { if (!signal.aborted) state.group = group; },
+        });
+        if (!signal.aborted) state.status = end === "done" ? "ready" : "timeout";
+      } catch (error) {
+        if (!signal.aborted) Object.assign(state, { status: "failed", error: (error as Error).message });
+      } finally {
+        release();
+      }
+    })();
   }
 
   private stop(id: string): void {

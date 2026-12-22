@@ -355,9 +355,9 @@ export class Chat {
     return this.channels.problem(house, key);
   }
 
-  /** What the house's channels on a bot `sameBot` names see (`ChatChannels.seenChats`). */
-  seenChats(house: string, sameBot: (token: string) => boolean): SeenChat[] | undefined {
-    return this.channels.seenChats(house, sameBot);
+  /** What the house's channels on `bot` see, and whether one of them is open (`ChatChannels.seenChats`). */
+  seenChats(house: string, bot: string): { chats: SeenChat[]; running: boolean } | undefined {
+    return this.channels.seenChats(house, bot);
   }
 
   /**

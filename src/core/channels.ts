@@ -179,6 +179,11 @@ export interface PlatformSpec {
    * an owner only through a built-in channel of the platform, and never one a config may list.
    */
   implicitOwner?: string;
+  /**
+   * The bot a credential of this platform names, from the value alone (a bot token's id): what tells two channels or
+   * inboxes on one bot apart from two bots, so one bot has one reader (`BotReservations`). None: it cannot be told so.
+   */
+  botOf?: (credential: string) => string | undefined;
 }
 
 /** A kind's platform; undefined for a kind the build does not know. */

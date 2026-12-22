@@ -34,6 +34,7 @@ import { serveWeb, type WebAssets } from "../../src/infra/web-server";
 import { fakeTelegram } from "../fake-telegram";
 import { Onboarding } from "../../src/app/onboarding";
 import { ChatWatches, type ChatWatchView } from "../../src/app/chat-watches";
+import { BotReservations } from "../../src/app/bot-reservations";
 import type { SeenChat } from "../../src/core/channel";
 import { tempDir } from "../helpers";
 import { describeCredential, keyCredentialKind } from "../../src/app/credentials";
@@ -276,7 +277,7 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     agents: expect.arrayContaining([{ name: "claude-code-tmux", terminal: true, dynamicModels: false, modelOptions: expect.any(Array), models: ["opus", "sonnet", "haiku", "fable"], defaultModel: "opus", modes: [{ id: "auto", label: "Auto" }, { id: "manual", label: "Manual" }, { id: "acceptEdits", label: "Accept edits" }, { id: "plan", label: "Plan" }, { id: "bypassPermissions", label: "Bypass permissions" }, { id: "dontAsk", label: "Don't ask" }], defaultMode: "bypassPermissions", settings: [expect.objectContaining({ key: "claudeAiConnectors", checkbox: true, petOnly: true, defaultLabel: "disabled" }), { key: "subagentModel", label: "Subagent model", description: expect.any(String), options: [{ id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" }], defaultLabel: "the bot's own model" }], providers: ["anthropic"] }]),
     // The kinds, with their own fields, as their adapters describe them; the web chat's is built in (no form offers it).
     channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint, webChat],
-    platforms: [telegram, slack, http, web].map(({ valid: _valid, ...spec }) => spec), // its check stays on the server
+    platforms: [telegram, slack, http, web].map(({ valid: _valid, botOf: _bot, ...spec }) => spec), // its checks stay on the server
     providers: ["anthropic", "openai"],
     noteMax: 200,
     host: HOST, // the most one pet may be given
@@ -1493,24 +1494,25 @@ test("setup: a bot Household runs already is not listened to (its updates are th
   expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
 });
 
-/** The chat lists over the routes: a bot `running` names is one a channel of work runs (its channels see `seen`). */
+/** The chat lists over the routes: the bot `running` names (`telegram:<id>`) is one work's DM channel runs (its channels see `seen`). */
 function chatWatchesOf(running: string, seen: SeenChat[] = []) {
-  const made: ChatWatches[] = [];
+  const reservations = new BotReservations();
+  void reservations.own(new Map([[running, { kind: "channel" as const, house: "work", name: "DM" }]]));
   const more = (telegramApi: string): Partial<WebRoutesDeps> => {
-    const watches = new ChatWatches({ live: (house, sameBot) => (house === "work" && sameBot(running) ? seen : undefined), taken: () => ["-77"] });
-    made.push(watches);
+    const watches = new ChatWatches({ reservations, live: (house, bot) => (house === "work" && bot === running ? { chats: seen, running: true } : undefined), taken: () => ["-77"], owners: () => ["100200300"] });
     servers.push({ stop: () => watches.stopAll() });
-    return { chatWatches: watches, chatWatchers: messengerSetup(telegramApi).chatWatchers };
+    return { chatWatches: watches, reservations, chatWatchers: messengerSetup(telegramApi).chatWatchers };
   };
-  return { more, made };
+  return { more, reservations };
 }
 
 test("the groups a new bot sees: its token checked as a channel's and kept in the daemon, a short watch of its updates, ended by the form or by its channel", async () => {
-  const { more } = chatWatchesOf(BOT);
+  const { more } = chatWatchesOf("telegram:4242");
   const { call, signIn, telegram, logged, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);
   await signIn();
   telegram.push({ message: { message_id: 1, date: 100, chat: { id: -42, type: "group", title: "<b>Family</b>\u202e" } as { id: number }, from: { id: 100200300, first_name: "Oleg" }, text: "hi" } }, OTHER_BOT);
   telegram.push({ message: { message_id: 2, date: 101, chat: { id: -77, type: "group", title: "In use" } as { id: number }, from: { id: 100200300, first_name: "Oleg" }, text: "hi" } }, OTHER_BOT);
+  telegram.push({ message: { message_id: 3, date: 102, chat: { id: -666, type: "group", title: "Family" } as { id: number }, from: { id: 666, first_name: "Stranger" }, text: "hi" } }, OTHER_BOT);
   const started = await call("POST", "/api/houses/work/chat-watches", { kind: "telegram-plain-group", token: ` ${OTHER_BOT} ` });
   expect(started.status).toBe(201);
   const body = await started.text();
@@ -1518,15 +1520,19 @@ test("the groups a new bot sees: its token checked as a channel's and kept in th
   const { id, bot } = JSON.parse(body) as { id: string; bot: string };
   expect(bot).toBe("@fake_bot");
   const read = async () => await (await call("GET", `/api/houses/work/chat-watches/${id}`)).json() as ChatWatchView;
-  for (let tries = 0; (await read()).chats.length === 0 && tries < 100; tries++) await Bun.sleep(20);
-  // A title is its members' words: one line, hidden characters marked; the group the workspace is in already left out.
-  expect(await read()).toEqual({ status: "watching", chats: [{ id: "-42", title: "<b>Family</b>⟨U+202E⟩", type: "group", at: 100_000 }] });
+  for (let tries = 0; (await read()).chats.length < 2 && tries < 100; tries++) await Bun.sleep(20);
+  // A title is its members' words: one line, hidden characters marked; the owner's group first, a stranger's of the
+  // same name after and marked; the group the workspace is in already left out.
+  expect(await read()).toEqual({ status: "watching", chats: [
+    { id: "-42", title: "<b>Family</b>⟨U+202E⟩", type: "group", at: 100_000, byOwner: true },
+    { id: "-666", title: "Family", type: "group", at: 102_000, byOwner: false },
+  ] });
   expect(telegram.sent("getUpdates").every((params) => !params.allowed_updates?.includes("callback_query"))).toBe(true); // the watch's reads, no channel's
   expect((await call("GET", `/api/houses/lab/chat-watches/${id}`)).status).toBe(404);
   // The channel is saved: the watch stops reading the bot first (what it read confirmed), the channel's from now.
   const added = await call("POST", "/api/houses/work/channels", { kind: "telegram-plain-group", chat: "-42", token: OTHER_BOT, pets: ["sibling"] });
   expect(added.status).toBe(201);
-  expect((await read()).status).toBe("ended");
+  expect(await read()).toMatchObject({ status: "ended", note: "a channel of this bot was saved" });
   const reads = telegram.sent("getUpdates");
   expect(reads.at(-1)).toMatchObject({ timeout: 0 });
   await Bun.sleep(50);
@@ -1536,17 +1542,18 @@ test("the groups a new bot sees: its token checked as a channel's and kept in th
   expect((await call("DELETE", `/api/houses/work/chat-watches/${id}`)).status).toBe(200);
   expect((await call("GET", `/api/houses/work/chat-watches/${id}`)).status).toBe(404);
   expect(logged.join("\n")).not.toContain(OTHER_BOT.split(":")[1]!);
+  expect(telegram.conflicts).toEqual([]);
 });
 
 test("the groups a running bot sees come from its channels: by a token of it or by its channel, never read a second time; other kinds and other workspaces' bots are refused", async () => {
-  const { more } = chatWatchesOf(BOT, [{ id: "-1001", title: "Work", type: "group with topics", at: 5 }]);
+  const { more } = chatWatchesOf("telegram:4242", [{ id: "-1001", title: "Work", type: "group with topics", at: 5, by: "100200300" }]);
   const { call, signIn, telegram } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);
   await signIn();
-  for (const of of [{ kind: "telegram-group", token: BOT }, { channel: "100200300" }]) {
+  for (const of of [{ kind: "telegram-group", token: BOT }, { kind: "telegram-group", token: BOT_NEW }, { channel: "100200300" }]) {
     const started = await call("POST", "/api/houses/work/chat-watches", of);
     expect(started.status).toBe(201);
     const { id } = await started.json() as { id: string };
-    expect(await (await call("GET", `/api/houses/work/chat-watches/${id}`)).json()).toEqual({ status: "live", chats: [{ id: "-1001", title: "Work", type: "group with topics", at: 5 }] });
+    expect(await (await call("GET", `/api/houses/work/chat-watches/${id}`)).json()).toEqual({ status: "live", chats: [{ id: "-1001", title: "Work", type: "group with topics", at: 5, byOwner: true }] });
   }
   expect(telegram.sent("getUpdates")).toHaveLength(0);
   const refused = async (path: string, of: unknown) => {
@@ -1558,9 +1565,40 @@ test("the groups a running bot sees come from its channels: by a token of it or 
   expect((await refused("/api/houses/work/chat-watches", { kind: "telegram-group", token: "not a token" })).status).toBe(400);
   expect((await refused("/api/houses/work/chat-watches", { channel: "555" })).status).toBe(404);
   expect((await refused("/api/houses/nope/chat-watches", { channel: "555" })).status).toBe(404);
+  // Another workspace's bot, whatever kind of channel runs it, is refused by the one check every form shares.
   expect((await call("POST", "/api/houses", { name: "lab" })).status).toBe(201);
   expect(await refused("/api/houses/lab/chat-watches", { kind: "telegram-group", token: BOT })).toEqual({ status: 400, error: "@fake_bot is workspace work's bot, and a bot serves one workspace" });
+  expect(await refused("/api/houses/lab/channels", { kind: "telegram-group", chat: "-1001234567890", token: BOT_NEW })).toEqual({ status: 400, error: "@fake_bot is workspace work's bot, and a bot serves one workspace" });
   expect(telegram.sent("getUpdates")).toHaveLength(0);
+});
+
+test("a channel the config has but Household does not run yet is listed only once it runs; a bot an inbox reads is refused for a list and for a channel", async () => {
+  const inbox = `    inboxes:\n      - {name: updates, title: Updates, enabled: true, intervalSeconds: 60, channel: "100200300", pets: [sibling], source: {kind: telegram-bot, token: "${OTHER_BOT}"}}\n`;
+  const { more, reservations } = chatWatchesOf("telegram:9999");
+  const { call, signIn, telegram, store } = setup(CONFIG + inbox, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);
+  await signIn();
+  expect((await store.load()).houses[0]!.inboxes).toHaveLength(1);
+  const refused = async (path: string, of: unknown) => {
+    const answer = await call("POST", path, of);
+    return { status: answer.status, error: (await answer.json() as { error: string }).error };
+  };
+  // work's DM is in the config, not (yet) run: its bot is never watched meanwhile.
+  expect(await refused("/api/houses/work/chat-watches", { channel: "100200300" })).toEqual({ status: 400, error: "this bot's channel is not running yet (Household has not applied it): wait for it to run, then ask again" });
+  expect(await refused("/api/houses/work/chat-watches", { kind: "telegram-group", token: BOT })).toMatchObject({ status: 400 });
+  await reservations.own(new Map([["telegram:4242", { kind: "channel", house: "work", name: "DM" }]]));
+  expect((await call("POST", "/api/houses/work/chat-watches", { channel: "100200300" })).status).toBe(201);
+  // The inbox's bot: no list, no channel.
+  expect(await refused("/api/houses/work/chat-watches", { kind: "telegram-plain-group", token: OTHER_BOT })).toEqual({ status: 400, error: "@fake_bot is the bot workspace work's inbox updates reads, and an inbox's bot serves only it: use another bot" });
+  expect(await refused("/api/houses/work/channels", { kind: "telegram-plain-group", chat: "-42", token: OTHER_BOT, pets: [] })).toMatchObject({ status: 400, error: expect.stringContaining("inbox updates reads") });
+  expect(telegram.sent("getUpdates")).toHaveLength(0);
+});
+
+test("one bot, one token: a new channel on another token of a bot the workspace runs, of any kind, gives its other channels that token too", async () => {
+  const { call, signIn, store } = setup();
+  await signIn();
+  const added = await call("POST", "/api/houses/work/channels", { kind: "telegram-plain-group", chat: "-42", token: BOT_NEW, pets: [] });
+  expect(added.status).toBe(201);
+  expect((await store.load()).houses[0]!.channels.map((channel) => [channel.kind, channel.token])).toEqual([["telegram-private", BOT_NEW], ["telegram-plain-group", BOT_NEW]]);
 });
 
 test("a write answers once its reload is done, or after a short wait that it is still applying (a bot starting holds reloads)", async () => {

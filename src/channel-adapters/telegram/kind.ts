@@ -16,6 +16,8 @@ export const telegram: PlatformSpec = {
   },
   ownerId: { label: "Telegram user id", placeholder: "100200300", hint: "A number; @userinfobot tells yours." },
   valid: isTelegramId,
+  // A bot token is its bot's id, a colon, the secret part: every token of one bot names it.
+  botOf: (token) => /^([1-9]\d{0,19}):\S+$/.exec(token.trim())?.[1],
 };
 
 /** `telegram-private`: a private chat of the owner with the house's bot, in Threaded Mode. */

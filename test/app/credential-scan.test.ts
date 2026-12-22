@@ -12,6 +12,7 @@ import { HouseInboxes } from "../../src/app/house-inboxes";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { PetMemory } from "../../src/app/memory";
 import { ChatWatches } from "../../src/app/chat-watches";
+import { BotReservations } from "../../src/app/bot-reservations";
 import { Onboarding } from "../../src/app/onboarding";
 import { Sideworkers } from "../../src/app/sideworkers";
 import { WebAuth } from "../../src/app/web-auth";
@@ -101,7 +102,9 @@ function fixture() {
   });
   servers.push({ stop: () => onboarding.stopAll() });
   // The work DM's bot runs: its groups are its channel's; any other bot's are watched.
-  const chatWatches = new ChatWatches({ live: (house, sameBot) => (house === "work" && sameBot(BOT) ? [{ id: "-1001", title: "Work", type: "supergroup", at: 1 }] : undefined), taken: () => [] });
+  const reservations = new BotReservations();
+  void reservations.own(new Map([["telegram:4242", { kind: "channel" as const, house: "work", name: "DM" }]]));
+  const chatWatches = new ChatWatches({ reservations, live: (house, bot) => (house === "work" && bot === "telegram:4242" ? { chats: [{ id: "-1001", title: "Work", type: "supergroup", at: 1, by: "100200300" }], running: true } : undefined), taken: () => [], owners: () => ["100200300"] });
   servers.push({ stop: () => chatWatches.stopAll() });
   let grants = [{ house: "work", pet: "sibling", domain: "api.github.com", port: 443, addresses: ["140.82.112.6"], reason: "issues", expiresAt: Date.now() + 900_000 }];
   const previews = [{ id: "p1", house: "work", pet: "sibling", port: 3000, title: "App", status: "active" as const, requested_at: new Date().toISOString() }];
@@ -143,6 +146,7 @@ function fixture() {
     petLog: async (_house, _pet, source) => ({ source, text: "ran", cursor: "c", missing: false }),
     onboarding,
     chatWatches,
+    reservations,
     chatWatchers: messengerSetup(telegram.url).chatWatchers,
     claudeSignins: {
       start: async (key) => ({ id: "signin-1", key, url: "https://claude.example/oauth", startedAt: 1 }),
