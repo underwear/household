@@ -121,6 +121,7 @@ The admin shows them under **Logs** on a bot's page. A bot that keeps trying a h
 - Check that you are an owner and the bot is in that channel; see [Channels](../channels/).
 - Look at **Console**: the harness may be waiting for an answer on screen.
 - Use each Telegram bot token in one place only; `house doctor` flags Telegram settings that are off.
+- **Unavailable** on its card, or in `house status`: its settings don't work as they are, and it says what it needs (its harness, model, key or sign-in). It is stopped with everything of it kept; fix that and it starts again. See [when a bot can't run as configured](../bots/#when-a-bot-can-t-run-as-configured).
 
 ### The model stops answering
 
