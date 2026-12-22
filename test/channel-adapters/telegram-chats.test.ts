@@ -22,15 +22,16 @@ test("the groups a bot's updates show: groups and supergroups by type, newest fi
   seen.see(said({ id: OWNER, type: "private", first_name: "Oleg" }, 400), 0);
   seen.see({ channel_post: { chat: { id: -1003, type: "channel", title: "News" }, date: 500 } }, 0);
   for (const junk of [null, 7, "x", [], { message: "x" }, said({ id: "-5", type: "group" }), said({ id: 5, type: "group" }), said({ id: -6, type: "group", title: 7 }), said({ id: -7.5, type: "group" })]) seen.see(junk, 0);
+  const by = String(OWNER); // who wrote there first
   expect(seen.list()).toEqual([
-    { id: "-6", title: "", type: "group", at: 1_700_000_000_000 }, // a title that is no text: none
-    { id: "-1001", title: "Work", type: "group with topics", at: 300_000 },
-    { id: "-1002", title: "Club", type: "supergroup", at: 200_000 },
-    { id: "-42", title: "Family", type: "group", at: 100_000 },
+    { id: "-6", title: "", type: "group", at: 1_700_000_000_000, by }, // a title that is no text: none
+    { id: "-1001", title: "Work", type: "group with topics", at: 300_000, by },
+    { id: "-1002", title: "Club", type: "supergroup", at: 200_000, by },
+    { id: "-42", title: "Family", type: "group", at: 100_000, by },
   ]);
 });
 
-test("a group the bot left or was removed from goes; one that became a supergroup is seen under its new id only; a long title is cut; the newest fifty are kept", () => {
+test("a group the bot left or was removed from goes; one that became a supergroup is seen under its new id only; a long title is cut", () => {
   const seen = new SeenChats();
   seen.see(said({ id: -42, type: "group", title: "Family" }, 100), 0);
   seen.see(said({ id: -42, type: "group", title: "Family" }, 101, { migrate_to_chat_id: -100042 }), 0);
@@ -39,13 +40,32 @@ test("a group the bot left or was removed from goes; one that became a supergrou
   seen.see({ my_chat_member: { chat: { id: -7, type: "group", title: "Gone" }, date: 104, new_chat_member: { status: "member" } } }, 0);
   expect(seen.list().map((chat) => chat.id)).toEqual(["-7", "-100042"]);
   seen.see({ my_chat_member: { chat: { id: -7, type: "group", title: "Gone" }, date: 105, new_chat_member: { status: "kicked" } } }, 0);
-  expect(seen.list()).toEqual([{ id: "-100042", title: "Family", type: "supergroup", at: 102_000 }]);
+  expect(seen.list()).toEqual([{ id: "-100042", title: "Family", type: "supergroup", at: 102_000, by: String(OWNER) }]);
   seen.see(said({ id: -8, type: "group", title: "x".repeat(1000) }, 106), 0);
   expect(seen.list()[0]!.title).toHaveLength(256);
-  for (let i = 1; i <= 60; i++) seen.see(said({ id: -1000 - i, type: "group", title: `G${i}` }, 200 + i), 0);
-  expect(seen.list()).toHaveLength(50);
-  expect(seen.list()[0]!.title).toBe("G60");
-  expect(seen.list().at(-1)!.title).toBe("G11");
+});
+
+/** The bot added to group `chat` by user `from`, at `date`. */
+const added = (chat: object, from: number, date: number) => ({ my_chat_member: { chat, from: { id: from, first_name: "X" }, date, new_chat_member: { status: "member" } } });
+
+test("a group says who brought the bot there: whoever added it, else who wrote there first; a stranger's many groups never push out the owner's", () => {
+  const seen = new SeenChats();
+  seen.see(added({ id: -42, type: "group", title: "Family" }, OWNER, 100), 0);
+  seen.see(said({ id: -42, type: "group", title: "Family" }, 101, { from: { id: 777, first_name: "Guest" } }), 0); // a guest writing there
+  seen.see(said({ id: -43, type: "group", title: "Club" }, 102, { from: { id: 777, first_name: "Guest" } }), 0);
+  seen.see(said({ id: -43, type: "group", title: "Club" }, 103), 0);
+  seen.see(added({ id: -666, type: "group", title: "Family" }, 666, 104), 0); // a stranger's group of the same name
+  expect(seen.list().map((chat) => [chat.id, chat.by])).toEqual([["-666", "666"], ["-43", "777"], ["-42", String(OWNER)]]);
+  // The owner promotes the bot in the group the guest started: the owner brought it there now.
+  seen.see(added({ id: -43, type: "group", title: "Club" }, OWNER, 105), 0);
+  expect(seen.list().find((chat) => chat.id === "-43")!.by).toBe(String(OWNER));
+  // A stranger adds the bot to 500 groups, all newer: the owner's two stay, the stranger's oldest go.
+  for (let i = 1; i <= 500; i++) seen.see(added({ id: -10_000 - i, type: "group", title: `Spam ${i}` }, 666, 1000 + i), 0);
+  const kept = seen.list();
+  expect(kept).toHaveLength(200);
+  expect(kept.filter((chat) => chat.by === String(OWNER)).map((chat) => chat.id)).toEqual(["-43", "-42"]);
+  expect(kept[0]!.title).toBe("Spam 500");
+  expect(kept.some((chat) => chat.title === "Spam 1")).toBe(false);
 });
 
 test("a watch reads what Telegram kept and what comes, says the groups after each read, and confirms what it read at the end", async () => {
@@ -113,11 +133,38 @@ test("a running bot keeps the groups its poller sees, for a form to list, from w
   api.push({ message: { message_id: 5, date: 300, chat: { id: OWNER, type: "private" } as { id: number }, from: { id: OWNER, first_name: "Oleg" }, text: "hello" } });
   await waitFor(() => received.length === 1);
   expect(channel.seenChats()).toEqual([
-    { id: "-42", title: "Family", type: "group", at: 200_000 },
+    { id: "-42", title: "Family", type: "group", at: 200_000, by: String(OWNER) },
     { id: "-1001", title: "Work", type: "group with topics", at: 100_000 },
   ]);
   expect(api.sent("getUpdates")[0]!.allowed_updates).toContain("my_chat_member");
   // The group's message is a stranger's, as before; the bot's own membership is no update anyone is told of.
   expect(lines.filter((line) => line.includes("skipped"))).toEqual([]);
   expect(lines.some((line) => line.includes("chat -42 is no channel"))).toBe(true);
+});
+
+test("a watch that cannot reach Telegram waits before it asks again, and stops at once when cancelled, never waiting it out", async () => {
+  const closed = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const url = `http://127.0.0.1:${closed.port}`;
+  closed.stop(true); // nothing answers there now: every call fails as unreachable
+  const abort = new AbortController();
+  const watching = watchChats(url)(TOKEN, { signal: abort.signal, timeoutMs: 60_000, maxUpdates: 10, seen: () => {} });
+  await Bun.sleep(100); // in its wait after the first failure
+  const at = Date.now();
+  abort.abort();
+  expect(await watching).toBe("stopped");
+  expect(Date.now() - at).toBeLessThan(200);
+});
+
+test("the fake Bot API, as Telegram, cuts a reader's poll short with a 409 when a second one reads the bot", async () => {
+  const api = fakeTelegram(TOKEN);
+  stops.push(api.stop);
+  const abort = new AbortController();
+  const first = watchChats(api.url)(TOKEN, { signal: abort.signal, timeoutMs: 5000, maxUpdates: 10, seen: () => {} }).catch((error: Error) => error);
+  await Bun.sleep(30);
+  const second = watchChats(api.url)(TOKEN, { signal: abort.signal, timeoutMs: 5000, maxUpdates: 10, seen: () => {} }).catch((error: Error) => error);
+  await Bun.sleep(150);
+  abort.abort();
+  expect(String(await first)).toContain("(409)");
+  await second;
+  expect(api.conflicts).toEqual(["123456"]);
 });

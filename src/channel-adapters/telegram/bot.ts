@@ -1,6 +1,7 @@
 import type { SeenChat } from "../../core/channel";
 import { BotApi, type TelegramError } from "./bot-api";
 import { SeenChats } from "./chats";
+import { pause } from "./pause";
 import type { Update } from "./updates";
 
 /** What must survive restarts: the position in the update stream and each place's thread. */
@@ -30,12 +31,7 @@ export interface BotChat {
 
 const MAX_RETRY_MS = 60_000;
 
-/** Waits `ms`, or less if `signal` aborts. */
-export const pause = (ms: number, signal?: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
-  });
+export { pause } from "./pause";
 
 /** The chat an update is in; undefined for one that names none (a press on a message too old to be shown). */
 function chatOf(update: Update): number | undefined {
