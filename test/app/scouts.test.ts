@@ -930,3 +930,15 @@ test('a run whose bot becomes unavailable as it starts ends, cancelled, not fail
  expect(sent.some(s=>s.pet===id)).toBe(false); // never given its task
  await scouts.stop();
 });
+
+test('a run whose calling bot loses its access before it is prepared, or before it is launched, ends cancelled: nothing more of it is made',async()=>{
+ for(const when of ['before it is prepared','before it is launched'] as const){
+  let admitted=true;const prepared:string[]=[],launched:string[]=[];
+  const {scouts}=fixture(true,{admission:()=>()=>admitted,prepare:async r=>{prepared.push(r.id);if(when==='before it is launched')admitted=false;return {definition:r.scout,parent:r.parent,homePath:'/tmp/test',instructions:'scout',network:{kind:'allowlist',allow:[]}};},launch:async()=>{launched.push('launch');}});
+  if(when==='before it is prepared')admitted=false;
+  const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();await settle();
+  // (Its cleanup reloads once: the launch seen is that, never a start.)
+  expect([when,scouts.status(parent,id).status,prepared.length,launched.length]).toEqual([when,'cancelled',when==='before it is prepared'?0:1,1]);
+  await scouts.stop();
+ }
+});

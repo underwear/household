@@ -45,6 +45,11 @@ export interface ScoutDeps {
    */
   held?(run: ScoutRun): boolean;
   /**
+   * The calling bot's admission as a run is asked for (`revocations`): what tells, before the run's VM is prepared and
+   * before it is launched, whether that bot has lost its access since (even placed again meanwhile).
+   */
+  admission?(caller: PetIdentity): () => boolean;
+  /**
    * The run's VM and Docker disk are to go (a deletion intent, app/deletions.ts): said before each reload that cleans
    * it up, and for every run a restart left to clean up. Without it an ended run's VM is only stopped and kept.
    */
@@ -171,6 +176,8 @@ function secretValues(input: unknown): Record<string,string> {
 export class Scouts {
   private runs: ScoutRun[];
   private launches = new Map<string, NonNullable<Pet["scout"]>>();
+  /** By run: whether the bot that called it still holds the admission it called it under (`ScoutDeps.admission`). */
+  private readonly admissions = new Map<string, () => boolean>();
   private secrets = new Map<string, string[]>();
   /** Each run's redactor (`redact`), for the list of values it was made for. */
   private redactors = new Map<string, { values: string[]; redact: (text: string) => string }>();
@@ -334,6 +341,8 @@ export class Scouts {
     const destination = this.deps.place(c.house, c.pet, input.place as string | undefined, byOwner);
     const admittedUnder = this.deps.parentIdentity?.(c.house, c.pet);
     if (this.deps.parentIdentity && admittedUnder === undefined) throw new HouseholdError("The calling bot is being deleted: no scout is started");
+    // A bot's own call is fenced by its admission as it asks; the owner's own run is theirs.
+    const stillAdmitted = byOwner ? undefined : this.deps.admission?.(c);
     const values=secretValues(input.secrets);
     const blueprint=input.blueprint??input.template??input.scout;
     const run=await this.serial(async()=>{
@@ -379,7 +388,8 @@ export class Scouts {
       if(!this.stillThere(c,destination,house))throw new HouseholdError("The calling conversation is no longer available; start the scout again");
       this.secrets.set(r.id,Object.values(values));r.task=this.redact(r.house,r.id,r.task);this.add(r);return r;
     });
-    void this.begin(run,values).catch(()=>this.end(run,"failed")).catch(()=>this.log(`scout ${run.house}/${run.id}: cleanup failed`));
+    if(stillAdmitted)this.admissions.set(run.id,stillAdmitted);
+    void this.begin(run,values).finally(()=>this.admissions.delete(run.id)).catch(()=>this.end(run,"failed")).catch(()=>this.log(`scout ${run.house}/${run.id}: cleanup failed`));
     return {id:run.id,status:run.status,...(run.routine?{routine:true}:{}),...(run.place ? {place:run.place} : {})};
   }
   /**
@@ -430,6 +440,9 @@ export class Scouts {
     const h=(await this.deps.configured()).houses.find(h=>h.name===r.house);
     if(!h||!houseFeatures(h).scouts){await this.end(r,"cancelled");return;}
     assertWorkspaceCapacity(h, [...this.allocations(r.house).filter(a => a.name !== r.id), ...this.deps.otherAllocations?.(r.house) ?? []], d.resources);
+    // Its bot lost its access since it called it: nothing of the run is prepared or launched.
+    const revoked=async()=>{if(this.admissions.get(r.id)?.()!==false)return false;await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot lost its access. Run it again once it can.");return true;};
+    if(await revoked())return;
     const metadata=await this.deps.prepare(r,values,inVm=>{this.secrets.set(r.id,[...(this.secrets.get(r.id)??[]),...inVm]);});
     if(terminal(r.status)){await this.deps.remove(r);return;}
     // Running written first; only then is it launched (placed): a failed write leaves no launch to start it.
@@ -438,6 +451,7 @@ export class Scouts {
     // Its thread opens with the next reload (`opened`): the card shows the task, and its status line how the start goes.
     const installs=r.capabilities.map(capability=>capability.name);
     this.card(r,`⏳ Starting its VM${installs.length?` and installing ${installs.join(", ")}`:""}…`,true);
+    if(await revoked())return;
     await this.deps.launch();
     if(terminal(r.status))return;
     const ready=this.deps.held?.(r)?false:await this.deps.ready(r);

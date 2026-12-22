@@ -734,6 +734,8 @@ export async function startDaemon(deps: DaemonDeps) {
     ready: async run=>{const p=placed.find(p=>p.house===run.house&&p.pet===run.id);return !!p&&(await p.agent.isReady(pets.exec(run.house,run.id),p.mode)).ready;},
     // Its bot is unavailable (the run with it): it ends, cancelled, as it starts.
     held: run=>unavailable.some(item=>item.house===run.house&&item.pet===run.id),
+    // Its calling bot's admission as it called it: checked (no listener kept) before the run is prepared and launched.
+    admission: caller=>{const admitted=revocations.admit(caller);return ()=>revocations.admitted(admitted);},
     isIdle: async (house,id)=>{const p=placed.find(p=>p.house===house&&p.pet===id);return p?.agent.isIdle?p.agent.isIdle(pets.exec(house,id)):false;},
     remove: run=>{scoutSetup.delete(`${run.house}/${run.id}`);return scoutStorage.deleteRun(run.house,run.id);},
     closedNotice: run=>chat.prepareSideworkerCloseNotice(run.house,run.id,"Scout"),
