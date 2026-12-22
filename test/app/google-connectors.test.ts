@@ -262,7 +262,7 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   };
   const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, { name: "worker", sideworker: { parent: "alice", cwd: "/" } }, { name: "scout", scout: {} as any }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
   const store = new SqliteStore(":memory:");
-  const writes = new ConnectorWrites(store, approval);
+  const writes = new ConnectorWrites(store, approval, Date.now, undefined, undefined, gate);
   const outbox = new Map<string, Uint8Array>(), inbox = new Map<string, Uint8Array>();
   const files = {
     read: async (_caller: unknown, path: string, max: number) => { hooks.reading?.(); const bytes = outbox.get(path); if (!bytes) throw new Error("no such file"); if (bytes.length > max) throw new Error("file too large"); return bytes; },
@@ -706,5 +706,39 @@ test("a Drive upload whose bot loses its access before it starts, or between its
     await expect(s.service.request(caller, id, "drive.files.upload", { path: "scans/naturgy.pdf", name: "Naturgy.pdf" }, revocations.fence(caller).signal)).rejects.toThrow();
     const sent = s.calls.slice(count).filter((call) => call.url.includes("/upload/")).map((call) => call.init?.method);
     expect([when, sent]).toEqual([when, when === "before it starts" ? [] : ["POST"]]);
+  }
+});
+
+test("a draft send fenced by its bot's admission: its revision checks are fenced, and once the email went a cut-off cleanup keeps it sent", async () => {
+  // After the send: its bot loses its access as the draft is looked up again, before it would be deleted.
+  {
+    const revocations = new Revocations();
+    const s = setup({ ask: async () => "approved" }, revocations), id = await s.connect(true);
+    s.service.setPets("home", id, ["alice"], "approval");
+    const state = draftGmail(s, plainDraft());
+    let sentThen = 0;
+    const inner = state;
+    s.api(async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/messages/send")) { inner.sent.push("sent"); sentThen = inner.sent.length; return Response.json({ id: "sent-1" }); }
+      if (path.endsWith("/drafts/draft-1") && init?.method === "DELETE") { inner.deleted++; return new Response(null, { status: 204 }); }
+      if (path.endsWith("/drafts/draft-1")) { if (sentThen) revocations.revoke([caller]); return Response.json({ id: "draft-1", message: { id: inner.revision, threadId: "thread-1", payload: inner.payload } }); }
+      return new Response("unexpected", { status: 500 });
+    });
+    const result = await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, revocations.fence(caller).signal, "fenced-send") as { data: Record<string, unknown> };
+    expect([inner.sent.length, inner.deleted, result.data.draft]).toEqual([1, 0, "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again"]);
+  }
+  // Approved, then its bot loses its access as the draft is checked again: that check is never asked, nothing is sent.
+  {
+    const revocations = new Revocations();
+    let s!: ReturnType<typeof setup>;
+    const reads = () => s.calls.filter((call) => call.url.includes("/drafts/draft-1") && call.init?.method !== "DELETE").length;
+    let before = 0;
+    s = setup({ ask: async () => { before = reads(); s.advance(); s.token(async () => { revocations.revoke([caller]); return Response.json({ access_token: "private-access-2", expires_in: 3600, scope: allScopes }); }); return "approved"; } }, revocations);
+    const id = await s.connect(true);
+    s.service.setPets("home", id, ["alice"], "approval");
+    const state = draftGmail(s, plainDraft());
+    await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "fenced-recheck")).rejects.toThrow();
+    expect([state.sent.length, reads() - before]).toEqual([0, 0]);
   }
 });
