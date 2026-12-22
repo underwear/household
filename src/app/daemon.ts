@@ -2160,6 +2160,12 @@ export async function startDaemon(deps: DaemonDeps) {
       // A workspace held runs none of its agents: each unavailable, needing its workspace.
       const effective = withHeldWorkspaces(placeEffective(agents, household, knownChannelKinds(), lastOf), holding);
       const pausing = pauseFor(effective.unavailable);
+      /**
+       * The workspaces paused until now (by the last reload, or for the inbox service still: a recovery that has not
+       * completed) or paused by this one: nothing of their config judges what was queued for their bots until a reload
+       * completes (`withdrawInboxEvents` at its end, before anything is flushed to them).
+       */
+      const recovering = new Map([...houseInboxes.pausedReasons(), ...heldHouses, ...holding]);
       const wasPlaced = new Set(placed.map((pet) => `${pet.house}/${pet.pet}`));
       // Failed before its publication completed: what this paused is let go again (`rollBack`), as there.
       for (const { house, pet, state } of effective.unavailable) notStarted.set(`${house}/${pet}`, `unavailable: needs its ${state.needs}: ${state.reason}`);
@@ -2185,7 +2191,6 @@ export async function startDaemon(deps: DaemonDeps) {
         // completed, a reload failed past its publication) starts its inboxes only at the end of a reload that
         // completes: one that fails leaves them unread, shown paused, and whatever was queued for its bots is kept,
         // nothing withdrawn by its config, until then.
-        const recovering = new Map([...houseInboxes.pausedReasons(), ...heldHouses, ...holding]);
         const settled = (list: House[]) => list.filter((house) => !recovering.has(house.name));
         houseInboxes.setHouses(settled(running(houses)).map((house) => {
           const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
@@ -2227,7 +2232,12 @@ export async function startDaemon(deps: DaemonDeps) {
       delivery.setPets(wanted, unavailable.map(({ house, pet }) => {
         const agent = agentNamed(household, house, pet);
         return { house, pet, ...(agent ? { agent } : {}) };
-      }), { flush: false, frozen, eligible: (house, pet, message) => { const found = houses.find((each) => each.name === house); return !!found && inboxStillFor(found, pet, message.ref); } });
+      }), { flush: false, frozen, eligible: (house, pet, message) => {
+        // A recovering workspace's bots keep theirs, unchecked, until this reload completes (judged at its end).
+        if (recovering.has(house)) return true;
+        const found = houses.find((each) => each.name === house);
+        return !!found && inboxStillFor(found, pet, message.ref);
+      } });
       // A paused workspace keeps its channels as configured, but only its web chat opens (built in, on this host): its
       // owner reads its history and writes there, what they write kept for its bots, which wait as any that can't run.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));
@@ -2267,17 +2277,19 @@ export async function startDaemon(deps: DaemonDeps) {
       // a VM (its name taken, or its VM no longer the one read) is tried again on the next reload.
       for (const { house, pet, what, error } of failed) logFailure(() => `bot ${house}/${pet}: ${what === "stop" ? "not in the config, and its VM could not be stopped" : "not started"}: ${loggable(error)}`);
       await pets.progress.run("checking existing agent dialogs", () => delivery.adopt(wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && still(pet))));
-      const recovering = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && delivery.isSuspended(pet.house, pet.pet) && still(pet));
-      const ready = [...await announceStarted(started.filter(still)), ...await pets.awaitReady(recovering)];
+      const resuming = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && delivery.isSuspended(pet.house, pet.pet) && still(pet));
+      const ready = [...await announceStarted(started.filter(still)), ...await pets.awaitReady(resuming)];
+      // Complete: nothing of this reload is awaited from here. Its inboxes run as configured, a recovered workspace's
+      // too, and what its config no longer has for a bot is withdrawn, before anything is flushed to them (`resume`).
+      houseInboxes.setHouses(running(houses));
+      houseInboxes.setPaused(pausedInboxes(holding));
+      withdrawInboxEvents(running(houses));
       for (const pet of wanted) {
         if (pet.enabled === false || !still(pet)) continue;
         if (!delivery.isSuspended(pet.house, pet.pet) || ready.some((start) => start.house === pet.house && start.pet === pet.pet && start.ready)) delivery.resume(pet.house, pet.pet);
       }
       // Relaunched (or no longer to be): delivery goes on, into the new session once it is ready.
       awaitRelaunches(deferred);
-      houseInboxes.setHouses(running(houses));
-      houseInboxes.setPaused(pausedInboxes(holding));
-      withdrawInboxEvents(running(houses));
       failedOn = undefined;
       return warnings;
   };
