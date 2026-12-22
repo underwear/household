@@ -38,7 +38,7 @@ function fakeCalls(views: ChatWatchView[], refuse?: string) {
   return { daemon, calls };
 }
 
-const family = { id: "-42", title: "Family", type: "group", at: 1 };
+const family = { id: "-42", title: "Family", type: "group", at: 1, byOwner: true };
 
 test("the list of a bot's groups starts once the token rests, is read again while the daemon watches, and stops once it ended", async () => {
   const { clock, timers, tick } = fakeClock();
@@ -54,7 +54,7 @@ test("the list of a bot's groups starts once the token rests, is read again whil
   await tick(2000);
   expect(calls).toEqual(["start 4242:token", "read w1", "read w1", "read w1"]);
   expect(timers.size).toBe(0); // ended: no more reads
-  expect(shown.map((state) => state.phase)).toEqual(["starting", "shown", "shown", "shown"]);
+  expect(shown.map((state) => state.phase)).toEqual(["starting", "starting", "starting", "shown", "shown", "shown"]);
   expect(shown.at(-1)).toEqual({ phase: "shown", bot: "@family_bot", status: "ended", chats: [family] });
   // Look again: the same token's list once more.
   session.again();
@@ -73,8 +73,11 @@ test("another token ends the list of the one before (a late answer of it dropped
   await tick(700);
   expect(calls).toEqual(["start 4242:first", "read w1"]);
   expect(timers.size).toBe(1); // a channel runs the bot: its view is read again too
+  expect(shown.at(-1)).toMatchObject({ phase: "shown", chats: [family] });
   session.typed("4343:second");
   expect(calls.at(-1)).toBe("stop w1");
+  // The first token's groups go at once: nothing of another bot's to pick while the new one rests.
+  expect(shown.at(-1)).toEqual({ phase: "starting" });
   expect(timers.size).toBe(1); // only the new token's wait
   session.typed("");
   expect(shown.at(-1)).toEqual({ phase: "idle" });
@@ -93,16 +96,20 @@ test("another token ends the list of the one before (a late answer of it dropped
 });
 
 test("the groups are a choice that fills the chat field; a title shows as its text, never as markup", () => {
-  const state: ChatPickState = { phase: "shown", bot: "@family_bot", status: "watching", chats: [{ id: "-1001", title: "<img src=x onerror=alert(1)> Work⟨U+202E⟩", type: "group with topics", at: 2 }, family, { id: "-5", title: "", type: "group", at: 0 }] };
+  const state: ChatPickState = { phase: "shown", bot: "@family_bot", status: "watching", chats: [{ id: "-1001", title: "<img src=x onerror=alert(1)> Work⟨U+202E⟩", type: "group with topics", at: 2, byOwner: true }, family, { id: "-5", title: "", type: "group", at: 0, byOwner: false }] };
   const html = renderToStaticMarkup(<ChatPickList state={state} chat="-42" onPick={() => {}} again={() => {}} />);
-  expect(html).toContain("Add @family_bot to your group and write there");
+  expect(html).toContain("Add @family_bot to your group, or mention it there");
   expect(html).toContain("&lt;img src=x onerror=alert(1)&gt; Work⟨U+202E⟩");
   expect(html).not.toContain("<img");
   expect(html).toMatch(/checked=""[^>]*value="-42"|value="-42"[^>]*checked=""/);
-  expect(html).toContain("group with topics · -1001");
+  expect(html).toContain("group with topics · -1001 · added by an owner");
+  expect(html).toContain("group · -5 · added by someone else");
   expect(html).toContain("(no title)");
-  const ended = renderToStaticMarkup(<ChatPickList state={{ ...state, status: "ended", chats: [] }} chat="" onPick={() => {}} again={() => {}} />);
+  const ended = renderToStaticMarkup(<ChatPickList state={{ ...state, status: "ended", chats: [], note: "a channel of this bot was saved" }} chat="" onPick={() => {}} again={() => {}} />);
+  expect(ended).toContain("Stopped looking for @family_bot&#x27;s groups: a channel of this bot was saved.");
   expect(ended).toContain(">Look again<");
+  const down = renderToStaticMarkup(<ChatPickList state={{ ...state, status: "not-running", chats: [] }} chat="" onPick={() => {}} again={() => {}} />);
+  expect(down).toContain("@family_bot&#x27;s channel isn&#x27;t running, so nothing reads the bot now");
   const live = renderToStaticMarkup(<ChatPickList state={{ ...state, status: "live" }} chat="" onPick={() => {}} again={() => {}} />);
   expect(live).toContain("has seen while its channels run");
   const failed = renderToStaticMarkup(<ChatPickList state={{ ...state, status: "failed", error: "Telegram getUpdates failed (409)" }} chat="" onPick={() => {}} again={() => {}} />);
