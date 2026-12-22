@@ -20,7 +20,10 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
   };
   const run = (args: string[], stdin?: string) => docker(["exec", ...(stdin === undefined ? [] : ["-i"]), name, ...args], stdin);
   const screen = () => run(["tmux", "capture-pane", "-p", "-e", "-t", "=main:0.0"]);
-  const hooks = async () => (await run(["cat", "/tmp/qa/hooks.jsonl"])).trim().split(/\n/).filter(Boolean).map(line => JSON.parse(line));
+  // The fake provider appends these logs while the test reads them: only lines that end in a newline are whole. A
+  // line still being written is left for the next read.
+  const jsonLines = (text: string) => text.split("\n").slice(0, -1).filter(line => line.trim()).map(line => JSON.parse(line));
+  const hooks = async () => jsonLines(await run(["cat", "/tmp/qa/hooks.jsonl"]));
   async function until(check: () => Promise<boolean | undefined>, label: string, ms = 15_000) {
     const end = Date.now() + ms;
     while (Date.now() < end) { if (await check()) return; await Bun.sleep(100); }
@@ -274,8 +277,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
 
     // Check the actual model requests, not just Claude's process arguments, across
     // ordinary turns and both restarts above. The whole append must remain system text.
-    const requests = (await run(["cat", "/tmp/qa/requests.jsonl"])).trim().split(/\n/)
-      .map(line => JSON.parse(line)).filter(request => request.stream && request.tools?.length);
+    const requests = jsonLines(await run(["cat", "/tmp/qa/requests.jsonl"])).filter(request => request.stream && request.tools?.length);
     expect(requests.length).toBeGreaterThan(10);
     for (const request of requests) {
       const system = typeof request.system === "string" ? request.system
