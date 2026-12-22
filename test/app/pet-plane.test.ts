@@ -1413,3 +1413,38 @@ test("a disabled bot's VM lookup that fails is tried again on later ticks, ever 
   expect(state).toMatchObject({ disk: "household.work.sibling.docker", vm: "1:1:1" }); // found on the next try, kept since
   expect(reads).toBe(4);
 });
+
+test("what a bot runs on is told once a launch of it took effect (made, adopted as it runs); never for one put off, failed, or no longer to run", async () => {
+  const { runtime, plane } = setup();
+  const launched: string[] = [];
+  const watch = (each: PetPlane) => { each.onLaunched = (pet) => void launched.push(`${pet.pet} ${pet.model}`); };
+  watch(plane);
+  await plane.reconcile({ wanted: pets });
+  expect(launched).toEqual(["sibling small", "chair small"]);
+  // A daemon started again adopts them as they run: what they run on is known again.
+  launched.length = 0;
+  const fresh = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT);
+  watch(fresh);
+  await fresh.reconcile({ wanted: pets });
+  expect(launched).toEqual(["sibling small", "chair small"]);
+  // A relaunch put off (mid-turn) changes nothing yet.
+  launched.length = 0;
+  fresh.onRelaunchGate(() => false);
+  expect((await fresh.reconcile({ wanted: [pets[0]!, { ...pets[1]!, model: "big" }] })).deferred).toHaveLength(1);
+  expect(launched.filter((each) => each.startsWith("chair"))).toEqual([]);
+  // A launch that fails records nothing.
+  const cousin: PlacedPet = { ...pets[0]!, pet: "cousin", model: "big" };
+  const run = runtime.runContainer.bind(runtime);
+  runtime.runContainer = async () => { throw new Error("launch failed"); };
+  await expect(fresh.reconcile({ wanted: [...pets, cousin] })).rejects.toThrow("launch failed");
+  expect(launched.filter((each) => each.startsWith("cousin"))).toEqual([]);
+  // One no longer to run when its turn to launch comes (what is placed shrank meanwhile) is left as it is.
+  runtime.runContainer = run;
+  fresh.mayLaunch = (_house, pet) => pet !== "cousin";
+  runtime.calls = [];
+  await fresh.reconcile({ wanted: [...pets, cousin] });
+  expect([launched.filter((each) => each.startsWith("cousin")), runtime.calls.filter((call) => call.includes("cousin"))]).toEqual([[], []]);
+  fresh.mayLaunch = undefined;
+  await fresh.reconcile({ wanted: [...pets, cousin] });
+  expect(launched.filter((each) => each.startsWith("cousin"))).toEqual(["cousin big"]);
+});

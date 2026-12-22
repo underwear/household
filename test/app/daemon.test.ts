@@ -765,17 +765,21 @@ test("a route opened to a bot that cannot run finds its mailbox: its first messa
     const { promise: gate, resolve: letGo } = Promise.withResolvers<void>();
     let stopping = false;
     leaving.stop = async () => { stopping = true; await gate; };
-    await Bun.write(paths.configFile, `daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      chair: {key: claude}\n      sibling: {agent: tester, key: claude}\n    people:\n      owners:\n        telegram: [1, 2]\n    channels:\n      - {kind: telegram-private, token: "${BOT}", chat: 1, pets: [sibling]}\n`);
+    await Bun.write(paths.configFile, `daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      chair: {key: claude, agent: tester}\n      sibling: {agent: tester, key: claude}\n    people:\n      owners:\n        telegram: [1, 2]\n    channels:\n      - {kind: telegram-private, token: "${BOT}", chat: 1, pets: [sibling]}\n`);
     const reloading = callControl<ReloadReport>(paths.socket, "/reload");
     await waitFor(() => stopping);
     await byToken.get(BOT)!.say(text("are you there?"));
     expect(deps.messages.unfinished("work", "sibling").map(({ status, text }) => `${status} ${text}`)).toEqual(["received are you there?"]);
+    // A bot that ran and cannot now is held from the reload's first step: what reaches it is queued, never typed.
+    expect(await callControl(paths.socket, "/send", { house: "work", pet: "chair", text: "hold on" })).toMatchObject({ waiting: true });
     expect(lines.join("\n")).not.toContain("unknown bot");
     letGo();
     expect((await reloading)!.warnings).toContain("workspace work: bot sibling is unavailable: needs its harness: unknown harness 'tester' (known harnesses: claude-code-tmux, codex-app-server)");
     // Its sender is told it waits, once, never why.
     await byToken.get(BOT)!.say(text("hello?"));
     expect(deps.messages.unfinished("work", "sibling").map(({ text }) => text)).toEqual(["are you there?", "hello?"]);
+    expect(runtime.execs.some((exec) => exec.includes("< hold on"))).toBe(false);
+    expect(deps.messages.unfinished("work", "chair").map(({ status, text }) => `${status} ${text}`)).toEqual(["received hold on"]);
     expect(byToken.get(BOT)!.calls.filter((call) => call.includes("can't run"))).toEqual(["notice General: Sibling can't run right now. Your messages are kept, and reach it once it can."]);
   } finally {
     await daemon.stop();
@@ -1611,6 +1615,47 @@ test("network approvals apply only network policy: temporary grants are the pet'
   } finally { await daemon.stop(); }
 }, 15_000);
 
+test("a grant update that finds a bot's sign-in gone holds it and drops its token, and the reload it queues stops it; a sign-in back starts it on the next reload only", async () => {
+  const { paths, config, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester("refuse"));
+  let signedIn = true;
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
+  await config.createHouse("work");
+  await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await connect(config, "work");
+  const daemon = await startDaemon({ ...deps, agents, keepers, networkResolve: async () => ["140.82.112.6"] });
+  const grant = async (domain: string) => {
+    const channel = channels.get("work")!;
+    const before = channel.calls.length;
+    const pending = callMcp(paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain, reason: "GitHub API for the requested issue lookup" } } });
+    await waitFor(() => channel.calls.slice(before).some((line) => line.includes(`wants to reach ${domain}</b>`)));
+    await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
+    expect(JSON.parse((await pending).result.content[0].text).status).toBe("temporary");
+  };
+  const tokens = () => policyOf(paths).tokens.map(({ pet }) => pet);
+  try {
+    expect(tokens()).toEqual(["sibling", "chair"]);
+    signedIn = false;
+    runtime.calls = [];
+    await grant("api.github.com");
+    expect(tokens()).toEqual(["sibling"]);
+    await waitFor(() => runtime.calls.includes("stop household.work.chair"));
+    expect(await callControl(paths.socket, "/send", { house: "work", pet: "chair", text: "later" })).toMatchObject({ waiting: true });
+    // Signed in again: a grant update never starts it; the next reload does.
+    signedIn = true;
+    runtime.calls = [];
+    await grant("uploads.github.com");
+    expect([tokens(), runtime.calls.filter((call) => call.includes("chair"))]).toEqual([["sibling"], []]);
+    await callControl(paths.socket, "/reload");
+    expect(tokens()).toEqual(["sibling", "chair"]);
+    expect(runtime.calls).toContain("start household.work.chair");
+    await waitFor(() => runtime.execs.includes("household.work.chair: tmux load-buffer -b household - < later"));
+  } finally { await daemon.stop(); }
+}, 15_000);
+
 test("a pet removed from the config takes its temporary grants with it, out of the gateway, on the reload", async () => {
   const { paths, config, runtime, deps, channels } = setup();
   runtime.output = () => READY;
@@ -1750,6 +1795,30 @@ test("host scheduler MCP -> durable inbox -> pet session, with Household clock a
     expect(view.timezone).toBe("UTC");expect(view.runs).toHaveLength(1);
   }finally{await daemon.stop();}
 });
+
+test("a task due while its bot cannot run waits, and fires once when it runs again", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester());
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", agent: "tester" });
+  await config.setTimezone("UTC");
+  const daemon = await startDaemon({ ...deps, agents, crons: deps.messages.crons });
+  const fired = () => runtime.execs.filter((exec) => exec.includes("load-buffer") && exec.includes("Read your own notes silently.")).length;
+  try {
+    const created = await callMcp(paths, "sibling", { method: "tools/call", params: { name: "cron_create", arguments: { name: "Scheduled probe", body: "Read your own notes silently.", at: new Date(Date.now() + 1_000).toISOString().slice(0, -1) } } });
+    expect(created.result.isError).toBeUndefined();
+    agents.delete("tester");
+    await callControl(paths.socket, "/reload");
+    await Bun.sleep(2_000); // past its time
+    expect(fired()).toBe(0);
+    agents.set("tester", tester());
+    await callControl(paths.socket, "/reload");
+    await waitFor(() => fired() === 1, 4_000);
+    await Bun.sleep(500);
+    expect(fired()).toBe(1);
+  } finally { await daemon.stop(); }
+}, 15_000);
 
 test("disabled pets stay stopped across daemon restart and enable reuses the same VM", async () => {
   const { paths, config, runtime, deps, network, channels } = setup();
