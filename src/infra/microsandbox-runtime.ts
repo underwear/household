@@ -7,7 +7,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
-import type { ContainerInfo, ContainerSpec, ImageBuilder, PetRuntime } from "./runtime";
+import { Lapsed, type CommitGuard, type ContainerInfo, type ContainerSpec, type ImageBuilder, type PetRuntime } from "./runtime";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript, type EnvironmentSetupResult } from "./environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "./guest-services";
 import { containedFile, folderSize, freeAt, imageUse, type FolderSize, type MsbDirs } from "./host-storage";
@@ -523,9 +523,11 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     } catch { return null; }
   }
 
-  async resetSession(volume: HomeVolume, file: string): Promise<void> {
+  async resetSession(volume: HomeVolume, file: string, still?: CommitGuard): Promise<void> {
     if (!/^\.[a-zA-Z0-9_-]+$/.test(file)) throw new Error("invalid session pointer filename");
     const home = await this.homePath(volume);
+    // Right before the pointer moves, after every await: a reset no longer asked for moves nothing.
+    if (still && !still()) throw new Lapsed("session reset");
     try { await rename(join(home, file), join(home, `${file}.before-restart`)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
@@ -537,6 +539,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   private async create(spec: ContainerSpec): Promise<void> {
     this.configureEnvironmentSetup(spec.name, spec.environmentSetup, spec.environmentOnStart);
     if (spec.afterSetup) this.afterSetup.set(spec.name, spec.afterSetup); else this.afterSetup.delete(spec.name);
+    const still = spec.still;
     if (spec.noGuestServices) this.withoutServices.add(spec.name); else this.withoutServices.delete(spec.name);
     const args = ["create", spec.image, "--name", spec.name, "--pull", "never", "--cpus", String(spec.cpus ?? this.options.cpus ?? 2), "--memory", spec.limits?.memory ?? "1G", "--no-net"];
     for (const port of new Set([this.options.proxyPort, this.options.relayPort])) args.push("--net-rule", `allow@host:tcp:${port}`);
@@ -556,14 +559,14 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
       args.push(info.isDirectory() ? "--mount-dir" : "--mount-file", `${source}:${mount.target}:${mount.readOnly ? "ro," : ""}uid=1000,gid=1000`);
     }
     await this.checked(args);
-    try { await this.launchMain(spec.name); } catch (error) {
+    try { await this.launchMain(spec.name, still); } catch (error) {
       await this.checked(["stop", spec.name]).catch(() => {});
       throw error;
     }
   }
 
   /** msb create/start boots an idle VM; launch the effective image command as a durable managed job. */
-  private async launchMain(name: string): Promise<void> {
+  private async launchMain(name: string, still?: CommitGuard): Promise<void> {
     const item = this.json(msbVm, await this.checked(["inspect", name, "--format", "json"]));
     const entrypoint = item.config?.runtime?.entrypoint ?? [], cmd = item.config?.runtime?.cmd ?? [];
     if (!Array.isArray(entrypoint) || !Array.isArray(cmd)) throw new Error("invalid microsandbox image command");
@@ -579,6 +582,9 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     await this.runEnvironmentPhase(name, "setup", true);
     await this.afterSetup.get(name)?.();
     await this.runEnvironmentPhase(name, "onStart", true);
+    // Right before the agent starts, after every await of the launch (its setup, `afterSetup`): one no longer to be
+    // launched starts nothing (the caller stops its VM).
+    if (still && !still()) throw new Lapsed(`the agent of ${name}`);
     const job = (await this.checked(["exec", "--detach", "--no-stdin", "--no-tty", name, "--", ...command])).trim();
     if (!JOB_ID.test(job)) throw new Error("invalid microsandbox main job identifier");
     await this.checked(["modify", name, "--label", `${MAIN_JOB_LABEL}=${job}`]);
@@ -706,11 +712,11 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     });
   }
 
-  startContainer(name: string): Promise<void> {
-    return this.pass(name, "starting", () => this.start(name));
+  startContainer(name: string, still?: CommitGuard): Promise<void> {
+    return this.pass(name, "starting", () => this.start(name, still));
   }
 
-  private async start(name: string): Promise<void> {
+  private async start(name: string, still?: CommitGuard): Promise<void> {
     const item = this.json(msbVm, await this.checked(["inspect", name, "--format", "json"]));
     if (item.status === "Paused") return;
     if (item.status === "Running") {
@@ -724,7 +730,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
       if (resources) await this.checked(["modify", name, "--label", `${ACTIVE_RESOURCES_LABEL}=${JSON.stringify({ cpus: resources.cpus, memoryMiB: resources.memory_mib })}`]);
       await this.checked(["start", name]);
     }
-    try { await this.launchMain(name); } catch (error) {
+    try { await this.launchMain(name, still); } catch (error) {
       await this.checked(["stop", name]).catch(() => {});
       throw error;
     }

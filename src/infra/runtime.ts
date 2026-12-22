@@ -52,6 +52,26 @@ export interface ContainerSpec {
   noGuestServices?: boolean;
   /** Called once its setup script has run, before its agent starts: what was open for the setup only closes. */
   afterSetup?: () => Promise<void>;
+  /**
+   * The commit guard (`CommitGuard`): asked synchronously right before the agent starts, after every await of the
+   * launch (its setup, `afterSetup`). False, or a throw: the agent is not started, the VM is stopped, and the launch
+   * fails with `Lapsed` (or what the guard threw).
+   */
+  still?: CommitGuard;
+}
+
+/**
+ * Whether an irreversible step may still be taken: asked synchronously immediately before it, after its last await
+ * (a bot that lost its access meanwhile, say). False: the step is not taken.
+ */
+export type CommitGuard = () => boolean;
+
+/** A step its commit guard (`CommitGuard`) refused right before it was taken: nothing of it was done. */
+export class Lapsed extends Error {
+  constructor(what: string) {
+    super(`${what}: no longer to be done`);
+    this.name = "Lapsed";
+  }
 }
 
 /**
@@ -90,7 +110,8 @@ export type PetRuntime = Pick<ContainerRuntime,
   /** Physical VM state independent of the managed agent workload. */
   machine?(name: string): Promise<ContainerInfo | undefined>;
   /** Stop/start the existing VM, preserving its root filesystem and disks. */
-  startContainer?(name: string): Promise<void>;
+  /** `still`: its commit guard, asked right before its agent starts (`ContainerSpec.still`). */
+  startContainer?(name: string, still?: CommitGuard): Promise<void>;
   /**
    * Replaces the environment Household gave a stopped VM (every later exec's, its agent's included) and sets labels:
    * a running VM keeps its environment until it is restarted.
@@ -111,7 +132,8 @@ export type PetRuntime = Pick<ContainerRuntime,
   removeContainerIf?(name: string, expected: Readonly<Record<string, string>>): Promise<"removed" | "absent" | "mismatch" | "replaced">;
   /** Detach a native resume pointer in a persistent home, only while its VM is stopped. */
   /** `volume`: a bot's home as a handle hands it out (or the reload queue's placement), never a name built by hand. */
-  resetSession?(volume: HomeVolume, file: string): Promise<void>;
+  /** `still`: its commit guard, asked right before the pointer is moved, after every await (`CommitGuard`). */
+  resetSession?(volume: HomeVolume, file: string, still?: CommitGuard): Promise<void>;
   stopContainer?(name: string): Promise<void>;
   /** Reruns user setup in the existing VM without restarting its agent. */
   runEnvironmentSetup?(name: string, setup?: string, phase?: EnvironmentPhase): Promise<EnvironmentSetupResult>;

@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import type { ContainerInfo, ContainerRuntime, ContainerSpec } from "../../src/infra/runtime";
+import { Lapsed, type CommitGuard, type ContainerInfo, type ContainerRuntime, type ContainerSpec } from "../../src/infra/runtime";
 
 interface FakeContainer {
   state: string;
@@ -38,12 +38,16 @@ export class FakeRuntime implements ContainerRuntime {
 
   async runContainer(spec: ContainerSpec): Promise<void> {
     this.calls.push(`run ${spec.name}`);
-    this.specs.push(spec);
+    // What it is made of, as specs are compared (its commit guard is how it is launched, not what).
+    const { still: _still, ...made } = spec;
+    this.specs.push(made);
     this.containers.set(spec.name, { state: "running", labels: { ...spec.labels }, env: spec.env });
     for (const mount of spec.mounts ?? []) if (mount.type === "disk") this.disks.add(mount.source);
-    // Like the real one: its setup, then the step after it, before its agent would start.
+    // Like the real one: its setup, then the step after it, before its agent would start; its commit guard asked right
+    // before the agent starts (a lapsed launch stops the VM it made).
     await this.duringSetup?.(spec);
     await spec.afterSetup?.();
+    if (spec.still && !spec.still()) { this.containers.get(spec.name)!.state = "stopped"; throw new Lapsed(`the agent of ${spec.name}`); }
   }
 
   async stopContainer(name: string): Promise<void> {
@@ -51,8 +55,9 @@ export class FakeRuntime implements ContainerRuntime {
     this.containers.get(name)!.state = "stopped";
   }
 
-  async startContainer(name: string): Promise<void> {
+  async startContainer(name: string, still?: CommitGuard): Promise<void> {
     this.calls.push(`start ${name}`);
+    if (still && !still()) throw new Lapsed(`the agent of ${name}`);
     this.containers.get(name)!.state = "running";
   }
 

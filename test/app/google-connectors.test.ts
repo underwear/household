@@ -773,3 +773,18 @@ test("a send Google confirmed whose answer is cut off while it is read is done a
   const result = await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "cut-while-read") as { data: Record<string, unknown> };
   expect([state.sent.length, result.data.done, result.data.draft]).toEqual([1, true, "deleted"]);
 });
+
+test("a send Google confirmed with an answer that is not JSON is sent: its status says so, its details are best-effort", async () => {
+  const s = setup({ ask: async () => "approved" }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const state = draftGmail(s, plainDraft());
+  s.api(async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/messages/send")) { state.sent.push("sent"); return new Response("<html>not json", { status: 200 }); }
+    if (path.endsWith("/drafts/draft-1") && init?.method === "DELETE") { state.deleted++; return new Response(null, { status: 204 }); }
+    if (path.endsWith("/drafts/draft-1")) return Response.json({ id: "draft-1", message: { id: state.revision, threadId: "thread-1", payload: state.payload } });
+    return new Response("unexpected", { status: 500 });
+  });
+  const result = await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "garbage-answer") as { data: Record<string, unknown> };
+  expect([state.sent.length, result.data.done, result.data.draft]).toEqual([1, true, "deleted"]);
+});

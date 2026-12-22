@@ -553,9 +553,10 @@ export async function startDaemon(deps: DaemonDeps) {
     // Under that home's lock, while it is still the one the spawn was asked with (D-39): never one taken since.
     resetSession: (house, name, agent, owner, stillAsked) => homeAccess.ownedBy(house, name, owner).run(async (volume) => {
       const adapter = agents.get(agent);
-      // Under the home's lock, after its wait: the spawn still stands right before its session is reset.
+      // Under the home's lock, after its wait: the spawn still stands; and the runtime asks again right before the
+      // pointer moves, after its own awaits (its commit guard).
       stillAsked?.();
-      if (adapter) await pets.resetSession(volume, adapter);
+      if (adapter) await pets.resetSession(volume, adapter, () => { stillAsked?.(); return true; });
     }),
     homeOwner: (house, name) => records.incarnations.owner(house, name),
     configured: () => config.load(), reload: () => applyConfig(),
