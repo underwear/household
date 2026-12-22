@@ -62,7 +62,7 @@ const CHANNEL = { id: "c1", kind: "telegram-private", name: "Telegram Bot DM (th
 function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWaitMs = 1000, refused = new Set<string>() } = {}) {
   const calls: string[] = [];
   const headers: any[] = [];
-  const stops: { status: "stopped" | "idle" | "failed"; leftover?: string }[] = [];
+  const stops: ({ status: "stopped" | "idle" | "failed"; leftover?: string } | { status: "fenced"; reason: string })[] = [];
   const delivery = {
     /** Records what the pet would get: the header's JSON line, and its content after an empty line. */
     send: (house: string, pet: string, draft: MessageDraft) => {
@@ -1295,6 +1295,12 @@ test("stop: the live message's button (owner only, a toast; only its own turn) a
   chat.onDelivery({ kind: "turn-started", house: "work", pet: "sibling", turn: "t4", messages: [message({}, SIBLING)] });
   await channel.say(text("/stop", { ref: ref("s6"), place: SIBLING, external: {} }));
   await waitFor(() => channel.calls.some((call) => call.endsWith("Sibling stopped")));
+  // Held (its workspace paused): nothing pressed, and why, where `/stop` was typed; never "not doing anything".
+  stops.push({ status: "fenced", reason: PAUSED_FENCE });
+  const before = channel.calls.length;
+  await channel.say(text("/stop", { ref: ref("s7"), place: SIBLING, external: {} }));
+  await waitFor(() => channel.calls.slice(before).some((call) => call.includes(PAUSED_FENCE)));
+  expect(channel.calls.slice(before).some((call) => call.includes("not doing anything"))).toBe(false);
   expect(calls.filter((call) => call.startsWith("send"))).toEqual([]);
   await chat.stop();
 });

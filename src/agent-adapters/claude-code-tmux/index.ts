@@ -1,4 +1,4 @@
-import type { AgentAdapter, Exec, KeyUse, ScreenChoice, ScreenDialog, SendResult, SubmissionWait } from "../../core/agent";
+import type { AgentAdapter, CommitGuard, Exec, KeyUse, ScreenChoice, ScreenDialog, SendResult, SubmissionWait } from "../../core/agent";
 import type { Provider } from "../../core/keys";
 import { HOME } from "./actions";
 import { parseSigninMarker, SIGNIN_PREFIX, SIGNIN_SCOPES } from "./signin";
@@ -135,12 +135,17 @@ function idleBox(screen: string | undefined): string | undefined {
  * copy mode (a scrolled pane would take the key, and its screen is not claude's): then it should show it waits
  * for input.
  */
-async function interrupt(exec: Exec): Promise<{ status: "stopped" | "idle" | "failed"; leftover?: string }> {
+async function interrupt(exec: Exec, still: CommitGuard = () => true): Promise<{ status: "stopped" | "idle" | "failed" | "fenced"; leftover?: string }> {
   const mode = await exec(["tmux", "display-message", "-p", "-t", PANE, "#{pane_in_mode}"]);
-  if (mode.ok && mode.output.trim() === "1") await exec(["tmux", "send-keys", "-t", PANE, "-X", "cancel"]);
+  if (mode.ok && mode.output.trim() === "1") {
+    if (!still()) return { status: "fenced" };
+    await exec(["tmux", "send-keys", "-t", PANE, "-X", "cancel"]);
+  }
   const before = await screen(exec);
   if (before === undefined) return { status: "failed" };
   if (idleBox(before) !== undefined) return { status: "idle" };
+  // Asked right before the key, after every read: one held meanwhile gets none.
+  if (!still()) return { status: "fenced" };
   if (!(await exec(["tmux", "send-keys", "-t", PANE, "Escape"])).ok) return { status: "failed" };
   for (let look = 0; look < STOP_LOOKS; look++) {
     await Bun.sleep(STOP_LOOK_MS);
@@ -198,8 +203,9 @@ function goneWatch(dialog: ScreenDialog) {
  * apart, check copy mode, read, press; on the trust menu, send the arrow alone and Enter only once the highlight
  * sits on the owner's option. Taken only when the input box is back or another dialog holds; still drawn, or
  * nothing conclusive, is not taken. Gone before anything was pressed is `gone`. Nothing is ever pressed again.
+ * `still` is asked right before each key, after every read: refused, nothing more is pressed (`fenced`).
  */
-export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: string, timing: ChooseTiming = TIMING): Promise<ScreenChoice> {
+export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: string, timing: ChooseTiming = TIMING, still: CommitGuard = () => true): Promise<ScreenChoice> {
   if (!dialog.options.some(option => option.key === key)) return "not-pressed";
   // Settled: that dialog, its own lines drawn the same on two looks `settleMs` apart.
   const goneBefore = goneWatch(dialog);
@@ -223,6 +229,7 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
   const [arrow, enter] = unnumbered?.length === 2 ? unnumbered : [];
   if (arrow && enter) {
     // The trust menu: the arrow alone, then Enter only once `❯` sits on the owner's option of that very dialog.
+    if (!still()) return "fenced";
     if (!(await exec(["tmux", "send-keys", "-t", PANE, arrow])).ok) return "not-taken";
     confirm = [enter];
     const goneMoving = goneWatch(dialog);
@@ -237,6 +244,7 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
     }
   }
   // A failed exec may still have delivered the key: from here on, never "not pressed".
+  if (!still()) return "fenced";
   if (!(await exec(["tmux", "send-keys", "-t", PANE, ...confirm])).ok) return "not-taken";
   const goneAfter = goneWatch(dialog);
   for (let at = 0; at < OUTCOME_LOOKS; at++) {
@@ -480,7 +488,7 @@ export const claudeCodeTmux: AgentAdapter = {
       const shown = await screen(exec);
       return shown === undefined || inputBox(shown) !== undefined ? undefined : screenDialogOf(plainScreen(shown));
     },
-    choose: (exec, dialog, key) => chooseOnScreen(exec, dialog, key),
+    choose: (exec, dialog, key, still) => chooseOnScreen(exec, dialog, key, TIMING, still),
   },
   attach: ["tmux", "attach-session", "-t", "main"],
   terminalSnapshot: ["tmux", "capture-pane", "-p", "-t", "=main:0.0", "-S", "-200"],

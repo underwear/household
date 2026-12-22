@@ -1675,7 +1675,13 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
   await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
   await config.createHouse("home");
   await config.addPet("home", "cat", { key: "claude" });
-  const daemon = await startDaemon({ ...deps, inboxPoller, crons: deps.messages.crons, openChannels: withWebChat(deps) });
+  // Its channels, opened as Household does; one reload's opening fails when a test says.
+  const opener = withWebChat(deps);
+  let openFails = false;
+  const daemon = await startDaemon({ ...deps, inboxPoller, crons: deps.messages.crons, openChannels: (houses: House[]) => {
+    if (openFails) { openFails = false; throw new Error("a channel could not be opened"); }
+    return opener(houses);
+  } });
   const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
   try {
     const chatOf = async () => ((await api("GET", "/api/houses/work/chat"))!.body as ChatAgentsView);
@@ -1732,15 +1738,30 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
     expect(polls).toBe(0);
     expect(access(paths, "work", []).tokens).toEqual([]);
 
-    // Fixed, but its publication fails: still paused, its inbox still not read.
+    // Fixed, its inbox paused in the same edit, but its publication fails: still paused, its inbox not read.
     await budgetByHand(paths, 4);
+    const inboxEnabled = async (enabled: boolean) => {
+      const YAML = await import("yaml");
+      const yaml = YAML.parse(await Bun.file(paths.configFile).text());
+      yaml.houses.work.inboxes[0].enabled = enabled;
+      await Bun.write(paths.configFile, YAML.stringify(yaml));
+    };
+    await inboxEnabled(false);
     const plane = planes.get(paths.stateDir)!;
     const failing = spyOn(plane, "reconcile").mockImplementation(async () => { throw new Error("the certificates could not be made"); });
     await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
     failing.mockRestore();
+    expect(await pausedOf(paths)).toEqual(["work"]);
     await Bun.sleep(1_500); // past a check's tick
     expect(polls).toBe(0);
     expect(((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).map(({ status }) => status.paused)).toEqual([BUDGET]);
+    // Published, but its channels fail to open: what its inbox list says (paused) is what a connection test goes by.
+    await inboxEnabled(true);
+    openFails = true;
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
+    expect(((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).map(({ status }) => status.paused)).toEqual([BUDGET]);
+    expect((await api("POST", "/api/houses/work/inboxes/test", { ...inboxes[0]!.inbox }))!.status).toBe(400);
+    expect(polls).toBe(0);
     // Fixed, and published: it runs, its inbox is read, and what waited reaches its bot.
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(await pausedOf(paths)).toEqual([]);
@@ -1755,6 +1776,44 @@ test("a paused workspace's inboxes and web chat stay its owner's to see, in the 
     await daemon.stop();
   }
 }, 20_000);
+
+test("a recovery whose publication fails keeps what was queued for the paused workspace's bots: its config withdraws nothing until it runs", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  await budgetByHand(paths, 1);
+  // An inbox event queued for its bot from before; it starts paused, its mailbox taking it up.
+  const EVENT = "house-inbox:feed:e1:sibling";
+  deps.records.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"queued before\"}", origin: "inbox", ref: EVENT as never });
+  const queued = () => deps.messages.unfinished("work", "sibling").filter(({ ref }) => ref === EVENT).map(({ status }) => status);
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => ({ items: [] }) });
+  try {
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    expect(queued()).toEqual(["received"]);
+    // By hand: its budget fixed and its inbox paused in one edit; the publication fails.
+    await budgetByHand(paths, 4);
+    const YAML = await import("yaml");
+    const yaml = YAML.parse(await Bun.file(paths.configFile).text());
+    yaml.houses.work.inboxes[0].enabled = false;
+    await Bun.write(paths.configFile, YAML.stringify(yaml));
+    const failing = spyOn(planes.get(paths.stateDir)!, "reconcile").mockImplementation(async () => { throw new Error("the certificates could not be made"); });
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
+    failing.mockRestore();
+    // Still paused: the event its config would withdraw is kept.
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    expect(queued()).toEqual(["received"]);
+    // Published: it runs, and its config applies (the event, for an inbox paused now, is withdrawn).
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(await pausedOf(paths)).toEqual([]);
+    expect(queued()).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
 
 test("a save into a paused workspace that adds no problem is taken, and its answer says the workspace stays paused, and why: the API and the CLI", async () => {
   const { paths, config, runtime, deps } = setup();

@@ -89,14 +89,17 @@ export class HouseInboxes {
    * The paused workspaces' inboxes as their config is written, each workspace with why it is paused (`setPaused`): for
    * the owner to see and edit only. Never checked, polled, leased or delivered from: no bot of it has access.
    */
-  private paused = new Map<string, { reason: string; inboxes: readonly HouseInbox[] }>();
+  private pausedHouses = new Map<string, { reason: string; inboxes: readonly HouseInbox[] }>();
   /** The paused workspaces (by name: why, and their inboxes as written), as the reload that pauses them leaves them. */
   setPaused(paused: ReadonlyMap<string, { reason: string; inboxes: readonly HouseInbox[] }>) {
-    this.paused = new Map(paused);
+    this.pausedHouses = new Map(paused);
   }
-  /** Why the workspace is paused, if it is one `setPaused` holds and no running one of its name is set. */
-  private pausedReason(house: string): string | undefined {
-    return this.houses.some(h => h.name === house) ? undefined : this.paused.get(house)?.reason;
+  /**
+   * Why the workspace is paused, if it is one `setPaused` holds and no running one of its name is set: the one pause
+   * state its inboxes go by, for what they show (`list`) and what reads them (`run`, a connection test's admission).
+   */
+  pausedReason(house: string): string | undefined {
+    return this.houses.some(h => h.name === house) ? undefined : this.pausedHouses.get(house)?.reason;
   }
   setHouses(houses: House[]) {
     this.houses = houses;
@@ -166,7 +169,7 @@ export class HouseInboxes {
   /** The inbox as set to run; `orPaused`: or as written in a paused workspace (for an owner's edit, never a check). */
   private config(house: string, name: string, orPaused = false) {
     const inbox = this.houses.find(h => h.name === house)?.inboxes?.find(i => i.name === name)
-      ?? (orPaused && this.pausedReason(house) !== undefined ? this.paused.get(house)?.inboxes.find(i => i.name === name) : undefined);
+      ?? (orPaused && this.pausedReason(house) !== undefined ? this.pausedHouses.get(house)?.inboxes.find(i => i.name === name) : undefined);
     if (!inbox) throw new HouseholdError("Inbox not found");
     return inbox;
   }
@@ -187,7 +190,7 @@ export class HouseInboxes {
    */
   list(house: string): InboxView[] {
     const paused = this.pausedReason(house);
-    const inboxes = paused === undefined ? this.houses.find(h => h.name === house)?.inboxes ?? [] : this.paused.get(house)!.inboxes;
+    const inboxes = paused === undefined ? this.houses.find(h => h.name === house)?.inboxes ?? [] : this.pausedHouses.get(house)!.inboxes;
     return inboxes.map(inbox => {
       // Served as kept: masked once, as it came in (`redact`).
       const { cursor, seen, pending, fingerprint, notifications, ...status } = this.state(house, inbox);

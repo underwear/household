@@ -2187,7 +2187,8 @@ export async function startDaemon(deps: DaemonDeps) {
           const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
         }));
-        withdrawInboxEvents(running(houses));
+        // Nor is anything queued for its bots withdrawn by its config until then: a recovery that fails keeps it all.
+        withdrawInboxEvents(running(houses).filter((house) => !heldHouses.has(house.name)));
         // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile. One
         // this reload is to let go stays so until its end (`heldHouses` until then).
         houseInboxes.setPaused(pausedInboxes(new Map([...heldHouses, ...holding])));
