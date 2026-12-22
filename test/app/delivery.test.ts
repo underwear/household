@@ -2370,6 +2370,23 @@ test("a hold only stops new submissions, and its rollback restores exactly what 
   } finally { delivery.stop(); }
 });
 
+test("a hold still follows the running session: a turn that ends meanwhile has ended once the hold is rolled back", async () => {
+  const { delivery, sent, send, post, updates } = setup();
+  try {
+    send("first", "r1");
+    await waitFor(() => sent.length === 1);
+    await post({ kind: "prompt-accepted", text: "first", turn: "t1" });
+    expect(delivery.activity("work", "sibling")).toBe("busy");
+    await delivery.hold("work", "sibling");
+    await post({ kind: "turn-finished", text: "done", turn: "t1" });
+    expect(updates.at(-1)?.kind).toBe("turn-finished");
+    delivery.release("work", "sibling");
+    expect(delivery.activity("work", "sibling")).toBe("idle");
+    send("second", "r2");
+    await waitFor(() => sent.length === 2);
+  } finally { delivery.stop(); }
+});
+
 test("a late outcome never rewrites a row its bot's deletion failed: status changes are conditional", async () => {
   let finish!: (result: SendResult) => void;
   const { delivery, sent, send, store } = setup({ sends: [new Promise<SendResult>((done) => { finish = done; })] });

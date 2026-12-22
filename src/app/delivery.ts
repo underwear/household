@@ -273,7 +273,9 @@ export class Delivery {
    */
   async onPayload(house: string, pet: string, payload: unknown, signal?: AbortSignal): Promise<unknown> {
     const box = this.boxes.get(key(house, pet));
-    if (!box || this.paused(key(house, pet))) return {};
+    // A hold (`hold`) only stops new submissions: the session that still runs is followed to the end of its turn, so a
+    // hold rolled back leaves its turn as it really is. Only a bot suspended (stopped, restarting) is not listened to.
+    if (!box || this.suspended.has(key(house, pet))) return {};
     const { dialogs } = box.agent;
     const dialog = dialogs?.ask(payload);
     const events = box.agent.translate(payload);
