@@ -227,26 +227,46 @@ const TRANSACTION_STATEMENTS = new Set(["BEGIN", "COMMIT", "END", "ROLLBACK", "S
 /**
  * `sql`, when it neither opens nor ends a transaction: no BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT or RELEASE statement,
  * and no ROLLBACK anywhere (`INSERT OR ROLLBACK`, `ON CONFLICT ROLLBACK`, `RAISE(ROLLBACK, …)`), outside quoted text.
- * A trigger's own BEGIN … END is allowed.
+ * The one BEGIN … END allowed is the body of a `CREATE [TEMP|TEMPORARY] TRIGGER` statement: it ends at its matching
+ * END (a CASE … END inside it nests), and its own statements are held to the same rule.
  */
 export function controlFree(sql: string): string {
-  let start = true, trigger = false, body = false;
+  const refuse = (word: string) => {
+    throw new Error(`a step's SQL says ${word}: only the registry opens and ends its transaction`);
+  };
+  /** The statement's tokens so far (words in upper case), outside a trigger's body. */
+  let statement: string[] = [];
+  let body = false, bodyDone = false, depth = 0, innerStart = false, previous: string | undefined;
   for (const { kind, text } of sqlTokens(sql)) {
-    const word = kind === "word" ? text.toUpperCase() : undefined;
-    if (word === "ROLLBACK") throw new Error("a step's SQL says ROLLBACK: only the registry ends its transaction");
+    const after = previous;
+    previous = kind === "word" ? text.toUpperCase() : text;
+    // A word after a dot is a column (`new.end`), never a keyword.
+    const word = kind === "word" && after !== "." ? text.toUpperCase() : undefined;
+    if (kind === "word" && text.toUpperCase() === "ROLLBACK") throw new Error("a step's SQL says ROLLBACK: only the registry ends its transaction");
+    if (body) {
+      if (text === ";") innerStart = true;
+      else {
+        if (word === "CASE") depth++;
+        else if (word === "END" && depth > 0) depth--;
+        else if (word === "END") body = false; // the trigger's own END
+        else if (innerStart && word !== undefined && TRANSACTION_STATEMENTS.has(word)) refuse(word);
+        innerStart = false;
+      }
+      continue;
+    }
     if (text === ";") {
-      start = true;
-      if (!body) trigger = false;
+      statement = [];
+      bodyDone = false;
       continue;
     }
-    if (start && body && word === "END") body = trigger = false; // the trigger's own end
-    else if (start && !body && word !== undefined && TRANSACTION_STATEMENTS.has(word)) throw new Error(`a step's SQL says ${word}: only the registry opens and ends its transaction`);
-    else if (word === "TRIGGER") trigger = true;
-    else if (trigger && !body && word === "BEGIN") {
-      body = true; // its statements follow
-      continue;
+    if (statement.length === 0 && word !== undefined && TRANSACTION_STATEMENTS.has(word)) refuse(word);
+    const trigger = statement[0] === "CREATE" && (statement[1] === "TRIGGER" || ((statement[1] === "TEMP" || statement[1] === "TEMPORARY") && statement[2] === "TRIGGER"));
+    // Its body's BEGIN: not a column of `UPDATE OF a, begin`.
+    if (trigger && !bodyDone && word === "BEGIN" && after !== "OF" && after !== ",") {
+      body = bodyDone = innerStart = true;
+      depth = 0;
     }
-    start = false;
+    statement.push(previous);
   }
   return sql;
 }

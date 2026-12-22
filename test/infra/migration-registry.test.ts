@@ -385,6 +385,26 @@ test("a step's SQL neither opens nor ends a transaction (outside quotes); a trig
     "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO u VALUES (new.a); UPDATE u SET b = CASE WHEN b THEN 1 ELSE 0 END; END; CREATE INDEX i ON t (a)",
   ];
   for (const sql of fine) expect(controlFree(sql)).toBe(sql);
+  // Trigger-body mode is a CREATE TRIGGER statement's only: words named so elsewhere never open it.
+  for (const sql of [
+    "CREATE TABLE t (trigger TEXT, begin INT); COMMIT",
+    "CREATE TABLE t (begin INT, trigger TEXT); COMMIT",
+    "SELECT begin FROM t; COMMIT",
+    "CREATE TABLE t (begin INT); END",
+    "CREATE TABLE t (trigger TEXT, begin INT, end INT); END",
+    "SELECT trigger, begin FROM t; BEGIN",
+    "CREATE INDEX trigger ON t (begin); SAVEPOINT s",
+    "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT CASE WHEN 1 THEN 2 END; END; COMMIT",
+    "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; COMMIT; END",
+  ]) {
+    expect(() => controlFree(sql), sql).toThrow("only the registry opens and ends its transaction");
+  }
+  for (const sql of [
+    "CREATE TEMP TRIGGER IF NOT EXISTS g AFTER UPDATE OF begin ON t WHEN new.begin > 0 BEGIN UPDATE u SET a = CASE new.begin WHEN 1 THEN CASE WHEN new.end THEN 2 END ELSE 0 END; INSERT INTO u VALUES (CASE WHEN 1 THEN 1 END); END; CREATE TABLE v (trigger TEXT, begin INT)",
+    "CREATE TEMPORARY TRIGGER g BEFORE DELETE ON t BEGIN DELETE FROM u WHERE a = old.a; END",
+  ]) {
+    expect(controlFree(sql)).toBe(sql);
+  }
   for (const step of SCHEMA_HISTORY) if (typeof step === "string") expect(controlFree(step)).toBe(step); // every trigger of the history
   // Refused as a string step, and through a step's handle; the owner fails, nothing of it stays.
   const path = join(tempDir(), "household.db");
