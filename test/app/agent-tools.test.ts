@@ -205,6 +205,44 @@ test("a provider's workspace feature is asked after the profile and before the t
   expect((await called(routes, "sibling", "scouts")).result?.content[0]!.text).toBe("scouts");
 });
 
+test("a provider whose tools cannot be made offers none, the others are listed and callable; a retry that finds them clears it", async () => {
+  const tool = (name: string, available?: () => boolean) => ({ name, description: name, inputSchema: { type: "object" as const, properties: {}, additionalProperties: false }, ...(available ? { available } : {}), call: async () => name });
+  const directory = agentDirectory([{ house: "work", pet: "sibling" }], [], [{ house: "work", pet: "sibling", placement: "bot", sha256: "digest-sibling" }]);
+  let broken = true;
+  let picky = false;
+  const marks: string[] = [];
+  const providers = [
+    { id: "first", tools: () => [tool("memory_get")] },
+    { id: "broken", tools: () => { if (broken) throw new Error("its store could not be read"); return [tool("cron_list", () => { if (picky) throw new Error("its condition failed"); return true; })]; } },
+    { id: "last", tools: () => [tool("house_send")] },
+  ];
+  const routes = agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: (caller) => directory.profileOfCaller(caller), providers,
+    health: { failed: (provider, error) => marks.push(`failed ${provider.id}: ${(error as Error).message}`), recovered: (provider) => marks.push(`recovered ${provider.id}`) } });
+  const rpc = async (body: object) => (await (await routes({ house: "work", pet: "sibling", placement: "bot", generation: "digest-sibling" } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }) }))).json()) as { result?: { tools?: Tools; content?: { text: string }[] }; error?: { code: number } };
+  const listed = async () => (await rpc({ method: "tools/list" })).result!.tools!.map((each) => each.name);
+  const called = async (name: string) => rpc({ method: "tools/call", params: { name, arguments: {} } });
+  expect(marks).toEqual(["failed broken: its store could not be read"]);
+  expect(await listed()).toEqual(["memory_get", "house_send"]);
+  expect((await called("house_send")).result?.content?.[0]!.text).toBe("house_send");
+  expect((await called("cron_list")).error?.code).toBe(unknownTool);
+  // Asked again while it still fails: still none, nothing cleared.
+  routes.retry();
+  expect(marks).toEqual(["failed broken: its store could not be read", "failed broken: its store could not be read"]);
+  broken = false;
+  routes.retry();
+  expect(marks.at(-1)).toBe("recovered broken");
+  expect(await listed()).toEqual(["memory_get", "cron_list", "house_send"]);
+  expect((await called("cron_list")).result?.content?.[0]!.text).toBe("cron_list");
+  // A tool's own condition that throws: no, the list still answers, and its provider offers nothing until a retry.
+  picky = true;
+  expect(await listed()).toEqual(["memory_get", "house_send"]);
+  expect(marks.at(-1)).toBe("failed broken: its condition failed");
+  picky = false;
+  expect(await listed()).toEqual(["memory_get", "house_send"]);
+  routes.retry();
+  expect(await listed()).toEqual(["memory_get", "cron_list", "house_send"]);
+});
+
 test("every tool call's work is fenced by its bot's admission as the call is taken: a revocation stops it, a recovery never revives it", async () => {
   const revocations = new Revocations();
   const directory = agentDirectory([{ house: "work", pet: "sibling" }], [], [{ house: "work", pet: "sibling", placement: "bot", sha256: "digest-sibling" }]);

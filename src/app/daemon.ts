@@ -1,7 +1,8 @@
 import { ConnectorWrites } from "./connector-writes";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
-import { buildConnectors, connectorTools, listed } from "./connectors";
+import { buildConnectors, connectorKinds, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
+import { ProviderHealth, toolsKey, type ProviderTrouble } from "./provider-health";
 import { petContainer } from "../core/names";
 import { coreChatCommands } from "../core/chat-command";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
@@ -89,7 +90,7 @@ import { guardedHomes, HomeLocks } from "./home-locks";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
-import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type ToolProvider } from "./agent-routes";
+import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { memoryTools } from "./memory-tools";
 import { cronTools } from "./cron-tools";
 import type { AgentAdapter } from "../core/agent";
@@ -186,6 +187,8 @@ export interface DaemonDeps {
   reservedPorts?: Set<number>;
   /** The data the database's migration left as it was, why, in the owner's words (`SqliteStore.dataProblems`). */
   dataProblems?: readonly string[];
+  /** The kinds of connector it runs (`connectorKinds` unless given: tests make one fail). */
+  connectorKinds?: (options: ConnectorOptions) => ConnectorKind[];
 }
 
 /** The agent API's port when the config's `daemon.agentPort` is not set. */
@@ -287,6 +290,11 @@ export interface StatusReport {
   dataProblems?: string[];
   /** How many records from before the agents' records core's first migration set aside (`house doctor`). */
   unreadableAgents?: number;
+  /**
+   * The connectors and sources of bots' tools not working now, each with why (`ProviderHealth`): failed on their own,
+   * while the others carry on.
+   */
+  degraded?: ProviderTrouble[];
   /**
    * What pins the daemon's msb processes, with its essential folders' identities: a command that runs msb itself while
    * it runs uses the same storage, held to the same folders.
@@ -1000,8 +1008,11 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
   const incarnationOf = (caller: { house: string; pet: string }) => records.incarnations.current(caller.house, caller.pet)?.id;
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations);
-  /** Every kind of connector (`app/connectors.ts`), for what they all do alike: a reload, a bot's deletion, stop. */
-  const connectors = buildConnectors({
+  /** The connectors and sources of bots' tools that failed on their own, with why: status, doctor and the admin show them. */
+  const providerHealth = new ProviderHealth();
+  /** The agent API's handler: built at the start; what a reload asks to try again the tool providers that failed. */
+  let agentHandle: AgentRoutes | undefined;
+  const connectorOptions: ConnectorOptions = {
     store: records, writes: connectorWrites, incarnation: incarnationOf, gate: revocations, mailApproval: approvals.mail,
     files: () => {
       const inbox = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
@@ -1010,11 +1021,22 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     whatsapp: deps.whatsapp,
     log: (text) => events.info(text),
-  });
+    health: providerHealth,
+    failed: (text, error) => logFailure(() => `${text}: ${loggable(error)}`),
+  };
+  /**
+   * Every kind of connector (`app/connectors.ts`), for what they all do alike: a reload, a bot's deletion, stop. Each
+   * on its own: one that fails is degraded (and refuses its callers), the others carry on.
+   */
+  const connectors = buildConnectors(connectorOptions, (deps.connectorKinds ?? connectorKinds)(connectorOptions));
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
   const connectorRouters = listed(connectors).map((connector) => connector.routes);
-  /** The bots bound to any connection of the workspace, of every connector. */
-  const boundToConnections = (house: string) => connectors.flatMap((connector) => connector.boundBots(house));
+  /** The bots bound to any connection of the workspace, of every connector: a failure if one cannot say. */
+  const boundToConnections = (house: string) => {
+    const bound: string[] = [];
+    everyConnector(connectors, (connector) => { bound.push(...connector.boundBots(house)); });
+    return bound;
+  };
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
@@ -1091,6 +1113,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
       ...(deps.dataProblems?.length ? { dataProblems: [...deps.dataProblems] } : {}),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
+      ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -1304,12 +1327,10 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const followCallers = (houses: House[], dropped: readonly { house: string; pet: string }[] = []) => {
     const live = withoutUnplaced(houses, [...unavailable, ...dropped]);
-    // Each on its own: one that fails (its store) never keeps the others' callers as they were. Who has no access is
-    // refused by every connector meanwhile all the same (`revocations`).
-    for (const connector of connectors) {
-      try { connector.setHouses(live); }
-      catch (error) { logFailure(() => `a connector's callers could not be updated: ${loggable(error)}`); }
-    }
+    // Each on its own (`buildConnectors`): one that fails (its store) is degraded and refuses every caller until a
+    // reload updates it, and never keeps the others' callers as they were. Who has no access is refused by every
+    // connector meanwhile all the same (`revocations`).
+    for (const connector of connectors) connector.setHouses(live);
   };
   // Its install scripts have run: its install hosts close (open tunnels to them too) before its agent starts. This
   // runs inside the reload that starts its VM, after it applied the network: the policy as applied, minus those hosts.
@@ -1754,7 +1775,7 @@ export async function startDaemon(deps: DaemonDeps) {
     { scope: "inbox audiences", forgetBot: (house, pet) => houseInboxes.forgetBot(house, pet, records.keysWithPrefix(`house.inboxes.v1.${house}/`).map((key) => key.slice(`house.inboxes.v1.${house}/`.length))) },
     { scope: "sideworker names", forgetBot: (house, pet) => sideworkers.forgetBot(house, pet) },
     // Every connector's connections: a deleted bot bound to none (its sends and work under way cancelled).
-    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => { for (const connector of connectors) connector.forgetBot(house, pet, incarnation); } },
+    { scope: "connector bindings", forgetBot: (house, pet, incarnation) => everyConnector(connectors, (connector) => connector.forgetBot(house, pet, incarnation)) },
     { scope: "history allowance", forgetBot: (house, pet) => histories.forgetBot(house, pet) },
     { scope: "previews", forgetBot: (house, pet) => previews.closePet({ house, pet }, "its bot was deleted") },
     { scope: "metrics", forgetBot: (house, pet) => monitoring?.forgetBot(house, pet) },
@@ -2227,6 +2248,8 @@ export async function startDaemon(deps: DaemonDeps) {
         throw error;
       }
       const wanted = await applyPlacement(household, configuredWanted, effective.unavailable, { grow: true, pausing, paused: frozen });
+      // The tool providers that failed asked again, a connector made since (`followCallers`) included.
+      agentHandle?.retry();
       onLast = effective.onLast; // only once what it says is in force
       // What may act through a connection now (an unavailable bot keeps its saved bindings, but is no caller, and work
       // under way for it stops) was followed as the placement was published (`applyPlacement`).
@@ -2511,7 +2534,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const toolProviders: ToolProvider[] = [
         { id: "chat", tools: () => chatTools(chat, histories) },
         { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => connectors.flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
-        { id: "connectors", tools: () => connectorTools(connectors) },
+        ...connectorToolProviders(connectors),
         { id: "inboxes", feature: "inboxes", tools: () => inboxTools(deps.inboxEvents, houseInboxes) },
         { id: "scout-secrets", feature: "scouts", tools: () => [scoutSecretRequests.tool()] },
         { id: "capabilities", tools: () => capabilityTools(capabilities, (house, secret) => appliedHousehold?.houses.find(item => item.name === house)?.secrets?.find(item => item.name === secret)?.env, drafting) },
@@ -2541,7 +2564,7 @@ export async function startDaemon(deps: DaemonDeps) {
         { id: "network", tools: () => networkTools({ list: (h, p) => networkRequests.list(h, p), request: async (h, p, d, r, port, signal) => { scouts.accessFact(h, p, d, "pending"); const result = await networkRequests.request(h, p, d, r, port, signal); scouts.accessFact(h, p, d, result.status); return result; } }) },
         { id: "environment", tools: () => environmentTools(environment) },
       ];
-      agentApi = serveAgentApi({ port, secret, handle: agentRoutes({
+      agentHandle = agentRoutes({
         delivery,
         profileOfCaller: caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined),
         providers: toolProviders,
@@ -2552,7 +2575,17 @@ export async function startDaemon(deps: DaemonDeps) {
         incarnationOf: (caller) => records.incarnations.current(caller.house, caller.pet)?.id,
         // Every tool call's work fenced by its bot's admission (`revocations`).
         fence: (caller, signal) => revocations.fence(caller, signal),
-      }) });
+        // A provider that fails offers nothing, and is asked again at each reload (`retryTools`).
+        health: {
+          failed: (provider, error) => {
+            const what = provider.label ?? `bot tools (${provider.id})`;
+            providerHealth.degrade(toolsKey(provider.id), what, "its tools could not be made, so bots don't get them");
+            logFailure(() => `${what}: not offered: ${loggable(error)}`);
+          },
+          recovered: (provider) => { providerHealth.recover(toolsKey(provider.id)); },
+        },
+      });
+      agentApi = serveAgentApi({ port, secret, handle: agentHandle });
       access = { url: `http://127.0.0.1:${agentApi.port}`, secret };
       deps.reservedPorts?.add(agentApi.port);
       try {

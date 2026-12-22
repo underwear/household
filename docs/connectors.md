@@ -24,6 +24,8 @@ A connector gives chosen bots one of your outside accounts, as you: a mailbox, a
 
 Choose **Read only** unless changing things is the bot's job, and **Ask me first** for a bot that reads text from strangers. Household never repeats a change whose outcome is unclear: check the account before asking the bot again.
 
+**A connector that fails stays on its own.** If one kind of connector stops working (its saved data can't be read, say), its bots can't use it, and the other connectors and the rest of Household carry on. `house status`, `house doctor`, `house connector ls` and the admin's Connectors page say which one and why; the log has the details. Household tries it again at each reload, and once it works its bots use it again, with the access they had.
+
 **Household makes the calls, not the VM.** Sign-ins and passwords stay on your computer and in your [backups](../backup/), never in a VM. What a bot reads goes to its AI provider and may be quoted in its chat. See the [Privacy Policy](../../privacy/).
 
 ⚠️ **A connector that can change things is a way out the network allowlist doesn't cover.** A bot reading text from strangers can be tricked into sending what it knows to someone, as you. With **Ask me first** you see each change before it happens; with **Full access** you don't.

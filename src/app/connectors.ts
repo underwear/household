@@ -4,6 +4,7 @@
  * (`app/<kind>-connector…`), not in the daemon.
  */
 import type { ConnectorSummary } from "../core/connectors";
+import { HouseholdError } from "../core/errors";
 import type { House } from "../core/household";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
@@ -11,6 +12,8 @@ import type { KeyValueStore } from "../infra/sqlite-store";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorProvider, ConnectorWrites } from "./connector-writes";
 import type { CallerGate } from "./revocations";
+import type { ToolProvider } from "./agent-routes";
+import { ProviderHealth, connectorKey, toolsKey } from "./provider-health";
 import { GoogleConnectors } from "./google-connectors";
 import { googleConnectorRoutes } from "./google-connector-routes";
 import { googleConnectorTools } from "./google-connector-tools";
@@ -37,6 +40,8 @@ export type ConnectorRoutes = ((request: Request) => Promise<Response | undefine
  */
 export interface Connector {
   provider: ConnectorProvider;
+  /** Its name for the owner, as its summary has it: what status and the admin call it when it is not working. */
+  label: string;
   /** A reload: the workspaces whose agents may act through a connection now. */
   setHouses(houses: House[]): void;
   /** The connections `caller` may use now, by id: what its write tools may name. */
@@ -72,14 +77,20 @@ export interface ConnectorOptions {
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   log: (text: string) => void;
+  /** Where a connector that fails is marked degraded, with why (a new one, seen by nobody, unless given). */
+  health?: ProviderHealth;
+  /** Where a connector's failure is logged: its words and the error, redacted before they are written. */
+  failed?: (text: string, error: unknown) => void;
 }
 
-/** A service and what the daemon reaches it by, as a `Connector`. */
-function connector<S extends Omit<Connector, "provider" | "tools" | "routes" | "accounts"> & { accounts(caller: PetIdentity): { id: string }[] }>(
-  provider: ConnectorProvider, service: S, routes: (service: S) => ConnectorRoutes, tools: (service: S) => McpTool<PetIdentity>[],
-): Connector {
+/** What a kind's service is reached by: the `Connector` it is, but for its name. */
+export type ConnectorService = Omit<Connector, "provider" | "label">;
+
+/** A service and what the daemon reaches it by. */
+function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts"> & { accounts(caller: PetIdentity): { id: string }[] }>(
+  service: S, routes: (service: S) => ConnectorRoutes, tools: (service: S) => McpTool<PetIdentity>[],
+): ConnectorService {
   return {
-    provider,
     setHouses: (houses) => service.setHouses(houses),
     accounts: (caller) => service.accounts(caller),
     tools: () => tools(service),
@@ -91,25 +102,144 @@ function connector<S extends Omit<Connector, "provider" | "tools" | "routes" | "
 }
 
 /**
- * Every kind of connector, in the order they are told of a reload, forget a bot and stop (each on its own: see the
- * daemon's `followCallers`). WhatsApp only with its store.
+ * One kind of connector as the registry has it: its name for the owner, and how it is made, admitting its callers
+ * through `gate`. Making it may fail (its store cannot be read): then it is not working until a reload makes it.
  */
-export function buildConnectors(options: ConnectorOptions): Connector[] {
-  const { store, writes, incarnation, gate } = options;
+export interface ConnectorKind {
+  provider: ConnectorProvider;
+  label: string;
+  build(gate: CallerGate): ConnectorService;
+}
+
+/** Every kind of connector, in the order they are told of a reload, forget a bot and stop. WhatsApp only with its store. */
+export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
+  const { store, writes, incarnation } = options;
   // Mail and Google share one pair of file stores, Slack and WhatsApp have their own each.
-  const mailFiles = options.files();
-  const mail = new MailConnectors(store, { files: mailFiles, approval: options.mailApproval, writes, incarnation, gate });
-  const microsoft = new MicrosoftConnectors(store, { writes, incarnation, gate });
-  const google = new GoogleConnectors(store, { writes, files: mailFiles, incarnation, gate });
-  const slack = new SlackConnectors(store, { files: options.files(), writes, incarnation, gate });
-  const whatsapp = options.whatsapp ? new WhatsAppConnectors(store, { data: options.whatsapp, files: options.files(), writes, log: options.log, incarnation, gate }) : undefined;
+  let mailFiles: ConnectorFiles | undefined;
+  const shared = () => (mailFiles ??= options.files());
+  const whatsapp = options.whatsapp;
   return [
-    connector("google", google, googleConnectorRoutes, googleConnectorTools),
-    connector("microsoft", microsoft, microsoftConnectorRoutes, microsoftConnectorTools),
-    connector("mail", mail, mailConnectorRoutes, mailConnectorTools),
-    connector("slack", slack, slackConnectorRoutes, slackConnectorTools),
-    ...(whatsapp ? [connector("whatsapp", whatsapp, whatsappConnectorRoutes, whatsappConnectorTools)] : []),
+    { provider: "google", label: "Google", build: (gate) => connector(new GoogleConnectors(store, { writes, files: shared(), incarnation, gate }), googleConnectorRoutes, googleConnectorTools) },
+    { provider: "microsoft", label: "Microsoft To Do", build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate }), microsoftConnectorRoutes, microsoftConnectorTools) },
+    { provider: "mail", label: "Email", build: (gate) => connector(new MailConnectors(store, { files: shared(), approval: options.mailApproval, writes, incarnation, gate }), mailConnectorRoutes, mailConnectorTools) },
+    { provider: "slack", label: "Slack", build: (gate) => connector(new SlackConnectors(store, { files: options.files(), writes, incarnation, gate }), slackConnectorRoutes, slackConnectorTools) },
+    ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate }), whatsappConnectorRoutes, whatsappConnectorTools) } satisfies ConnectorKind] : []),
   ];
+}
+
+/** Why a connector is not working, in the owner's words: what failed, and what its bots may do meanwhile. */
+const TROUBLE = {
+  start: "it could not be started, so its bots can't use it",
+  callers: "its bots' access could not be updated, so none of its bots may use it",
+  accounts: "its accounts could not be read for a bot, so none of its bots may use it",
+  bound: "Household could not read which bots its accounts have, so none of its bots may use it",
+  forget: "a deleted bot could not be taken off its accounts, so none of its bots may use it",
+  stop: "it did not stop cleanly",
+  summary: "its accounts could not be listed",
+} as const;
+
+/**
+ * Every kind of connector, each on its own (`isolated`): one that fails is marked degraded in `health`, with why, and
+ * the others carry on. A reload, the daemon's start and its stop never fail because of one connector.
+ */
+export function buildConnectors(options: ConnectorOptions, kinds: readonly ConnectorKind[] = connectorKinds(options)): Connector[] {
+  const health = options.health ?? new ProviderHealth();
+  const failed = options.failed ?? (() => {});
+  return kinds.map((kind) => isolated(kind, options.gate, health, failed));
+}
+
+/**
+ * A kind of connector whose failures stay its own. What it is asked is caught: logged (`failed`), and the connector
+ * marked degraded with why. A degraded one fails closed: it refuses every caller (its gate says each is revoked: what
+ * its every caller check asks), lists no accounts for a bot, and answers its admin routes with why, until a reload
+ * tells it of the workspaces again and it takes them: that clears its mark. One that could not be made is made again
+ * at each reload. A failure to forget a deleted bot, or to say which bots its accounts have, is said to the one that
+ * asked too (after every connector was asked: `everyConnector`), so nothing concludes from what it could not read.
+ */
+function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth, failed: (text: string, error: unknown) => void): Connector {
+  const key = connectorKey(kind.provider);
+  const what = `connector ${kind.label}`;
+  const closed = () => health.degraded(key);
+  // Every caller check of the connector goes through this: none is admitted while it is degraded.
+  const closing: CallerGate = {
+    revoked: (caller) => closed() || gate.revoked(caller),
+    admit: (caller) => gate.admit(caller),
+    admitted: (admission) => !closed() && gate.admitted(admission),
+    fence: (caller, signal) => gate.fence(caller, signal),
+    fenced: (admission, signal) => gate.fenced(admission, signal),
+  };
+  const degrade = (reason: string, error: unknown) => {
+    health.degrade(key, what, reason);
+    failed(`${what} is not working: ${reason}`, error);
+  };
+  const notWorking = () => new HouseholdError(`${what} is not working now (house doctor says why): try again once it works`);
+  let built: ConnectorService | undefined;
+  const made = (): ConnectorService | undefined => {
+    if (built) return built;
+    try { built = kind.build(closing); } catch (error) { degrade(TROUBLE.start, error); }
+    return built;
+  };
+  made();
+  /** Its own admin paths, answered with why while it could not be made. */
+  const own = new RegExp(`^/api/houses/[^/]+/connectors/${kind.provider}(?:/|$)`);
+  const routes: ConnectorRoutes = Object.assign(async (request: Request) => {
+    if (built) return built.routes(request);
+    if (!own.test(new URL(request.url).pathname)) return undefined;
+    return Response.json({ error: `${kind.label} is not working now: ${health.reason(key) ?? TROUBLE.start}` }, { status: 503, headers: { "cache-control": "no-store" } });
+  }, {
+    summary: (house: string): ConnectorSummary => {
+      let summary: ConnectorSummary | undefined;
+      try { summary = built?.routes.summary?.(house); } catch (error) { failed(`${what}: ${TROUBLE.summary}`, error); }
+      const trouble = health.reason(key) ?? health.reason(toolsKey(connectorToolsId(kind.provider))) ?? (summary ? undefined : TROUBLE.summary);
+      const base = summary ?? { kind: kind.provider, label: kind.label, ready: false, connect: "admin" as const, accounts: [] };
+      return trouble ? { ...base, trouble } : base;
+    },
+  });
+  return {
+    provider: kind.provider,
+    label: kind.label,
+    setHouses: (houses) => {
+      const service = made();
+      if (!service) return;
+      try {
+        service.setHouses(houses);
+        health.recover(key);
+      } catch (error) { degrade(TROUBLE.callers, error); }
+    },
+    accounts: (caller) => {
+      if (!built || closed()) return [];
+      try { return built.accounts(caller); } catch (error) { degrade(TROUBLE.accounts, error); return []; }
+    },
+    // Not made: its tool provider fails, and is asked again at the next reload (`agentRoutes`).
+    tools: () => {
+      if (!built) throw notWorking();
+      return built.tools();
+    },
+    routes,
+    boundBots: (house) => {
+      if (!built) throw notWorking();
+      try { return built.boundBots(house); } catch (error) { degrade(TROUBLE.bound, error); throw notWorking(); }
+    },
+    forgetBot: (house, pet, incarnation) => {
+      if (!built) throw notWorking();
+      try { built.forgetBot(house, pet, incarnation); } catch (error) { degrade(TROUBLE.forget, error); throw notWorking(); }
+    },
+    stop: () => {
+      try { built?.stop(); } catch (error) { degrade(TROUBLE.stop, error); }
+    },
+  };
+}
+
+/**
+ * `ask` of every connector, each whatever the others did; then the first failure, if any, thrown: a deleted bot is
+ * forgotten by every connector that can, and what could not be read is never taken for nothing.
+ */
+export function everyConnector(connectors: readonly Connector[], ask: (connector: Connector) => void): void {
+  let first: { error: unknown } | undefined;
+  for (const connector of connectors) {
+    try { ask(connector); } catch (error) { first ??= { error }; }
+  }
+  if (first) throw first.error;
 }
 
 /** The order the admin and `house connector ls` list the kinds in, and their routes are asked in. */
@@ -121,5 +251,11 @@ const inOrder = (connectors: readonly Connector[], order: readonly ConnectorProv
   [...connectors].sort((a, b) => order.indexOf(a.provider) - order.indexOf(b.provider));
 /** `connectors` in the order they are listed. */
 export const listed = (connectors: readonly Connector[]): Connector[] => inOrder(connectors, LISTING);
-/** Every connector's tools for bots, in the order of a bot's tool list. */
-export const connectorTools = (connectors: readonly Connector[]) => inOrder(connectors, TOOLS).flatMap((connector) => connector.tools());
+/** A connector's tool provider's id. */
+const connectorToolsId = (provider: ConnectorProvider) => `connectors/${provider}`;
+/**
+ * Every connector's tools for bots as a tool provider each, in the order of a bot's tool list: one whose tools cannot
+ * be made fails alone.
+ */
+export const connectorToolProviders = (connectors: readonly Connector[]): ToolProvider[] =>
+  inOrder(connectors, TOOLS).map((connector) => ({ id: connectorToolsId(connector.provider), label: `connector ${connector.label}'s tools`, tools: () => connector.tools() }));

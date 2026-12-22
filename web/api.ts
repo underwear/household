@@ -9,6 +9,8 @@ import type { SlackConnectionView, SlackConnectorsView } from "../src/core/slack
 export type { SlackConnectionView, SlackConnectorsView };
 import type { GoogleConnectorsView, GoogleConnectionView, GoogleService } from "../src/core/google-connectors";
 export type { GoogleConnectorsView, GoogleConnectionView, GoogleService };
+import type { ConnectorSummary } from "../src/core/connectors";
+export type { ConnectorSummary };
 import type { HouseInbox as WorkspaceInbox, InboxView } from "../src/core/house-inboxes";
 export type { WorkspaceInbox, InboxView };
 export interface PreviewView { id: string; house: string; pet: string; port: number; title: string; status: "pending" | "opening" | "active"; url?: string; expires_at?: string; requested_at: string }
@@ -267,6 +269,8 @@ export const api = {
   disallowHost: (name: string, host: string) => call<WriteView>("DELETE", `${housePath(name)}/allow/${encodeURIComponent(host)}`),
   revokeTemporary: (name: string, pet: string, domain: string, port = 443) => call<WriteView>("DELETE", `${housePath(name)}/temporary/${encodeURIComponent(domain)}?port=${port}&pet=${encodeURIComponent(pet)}`),
   authorizeSlack: (house: string, pets: string[], allowWrite = false, writePolicy?: ConnectorWritePolicy, connection?: string) => call<{ url: string }>("POST", `${housePath(house)}/connectors/slack/authorize`, { pets, allowWrite, writePolicy, connection }),
+  /** Every kind of connector, each with its accounts, and why it is not working when it is not (`trouble`). */
+  connectorSummaries: (house: string) => call<ConnectorSummary[]>("GET", `${housePath(house)}/connectors`),
   slackConnections: (house: string) => call<SlackConnectorsView>("GET", `${housePath(house)}/connectors/slack`),
   completeSlack: (house: string, url: string) => call<{ ok: boolean }>("POST", `${housePath(house)}/connectors/slack/complete`, { url }),
   connectSlack: (house: string, token: string, pets: string[], allowWrite = false, writePolicy?: ConnectorWritePolicy, connection?: string) => call<SlackConnectionView>("POST", `${housePath(house)}/connectors/slack/connect`, { token, pets, allowWrite, writePolicy, connection }),

@@ -6,7 +6,7 @@ import { MicrosoftSetup, microsoftAccessWords, useMicrosoftConnections } from ".
 import type { MicrosoftConnectionView } from "../api";
 import { useEffect, useState, type ReactNode } from "react";
 import { CalendarDays, Files, Mail } from "lucide-react";
-import { api, type GoogleConnectionView, type GoogleConnectorsView, type GoogleService, type SlackConnectionView, type WorkspaceView } from "../api";
+import { api, type ConnectorSummary, type GoogleConnectionView, type GoogleConnectorsView, type GoogleService, type SlackConnectionView, type WorkspaceView } from "../api";
 import { SlackSetup, slackAccessWords, useSlackConnections } from "./slack-connectors";
 import { WhatsAppSettings, WhatsAppSetup, whatsappAccessWords, whatsappLinkWords, useWhatsAppConnections } from "./whatsapp-connectors";
 import type { WhatsAppConnectionView } from "../api";
@@ -49,6 +49,19 @@ function ConnectorMark({ type }: { type: ConnectorType }) {
   );
 }
 
+/** The kinds of connector not working now, one alert each with why (`ConnectorSummary.trouble`); nothing for the others. */
+export function ConnectorTrouble({ kinds }: { kinds: readonly ConnectorSummary[] }) {
+  return (
+    <>
+      {kinds.filter((kind) => kind.trouble).map((kind) => (
+        <p key={kind.kind} className="error" role="alert">
+          {kind.label} isn't working right now: {kind.trouble}. Household tries it again at its next reload; its log says what failed.
+        </p>
+      ))}
+    </>
+  );
+}
+
 /**
  * A workspace's Connectors page: the outside accounts its bots may read (Google accounts, Slack users), one list, each
  * with its own bot access. Adding one is a dialog: the type, then the provider's own steps.
@@ -56,6 +69,8 @@ function ConnectorMark({ type }: { type: ConnectorType }) {
 export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; notify: (text: string, warning?: boolean) => void }) {
   const [view, setView] = useState<GoogleConnectorsView>();
   const [error, setError] = useState("");
+  /** The kinds of connector not working now, each with why: failed on its own, the others carry on. */
+  const [troubled, setTroubled] = useState<ConnectorSummary[]>([]);
   const slack = useSlackConnections(house.name);
   const microsoft = useMicrosoftConnections(house.name);
   const mail = useMailConnections(house.name);
@@ -73,6 +88,8 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
   };
   useEffect(() => {
     void refresh();
+    // Only to say which kinds are not working: what each kind shows comes from its own view, as before.
+    void api.connectorSummaries(house.name).then((kinds) => setTroubled(kinds.filter((kind) => kind.trouble)), () => setTroubled([]));
     // Back from Google's sign-in: say so once, and drop the marker from the address.
     if (new URLSearchParams(location.search).get("google") === "connected") {
       notify("Google account connected");
@@ -151,6 +168,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
           </>
         }
       >
+        <ConnectorTrouble kinds={troubled} />
         {failed.map(({ what, message, retry }) => (
           <p key={what} className="error" role="alert">
             {what}: {message}{" "}

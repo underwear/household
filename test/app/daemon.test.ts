@@ -3229,7 +3229,7 @@ test("a connector whose update fails holds up no other, lifts no revocation, and
     await waitFor(() => connectors.updated.includes("microsoft"));
     expect(connectors.updated.slice(0, 3)).toEqual(["microsoft", "mail", "slack"]);
     expect(await env.chairAccess(token, relayed(env.paths, "chair"))).toEqual({ relay: "refused", tools: "none", connectors: { google: false, microsoft: false, slack: false, mail: false } });
-    expect(env.lines.some((line) => line.includes("a connector's callers could not be updated"))).toBe(true);
+    expect(env.lines.some((line) => line.includes("connector Google is not working: its bots' access could not be updated"))).toBe(true);
     await waitFor(() => env.runtime.calls.includes("stop household.work.chair"));
   } finally { connectors.restore(); await env.daemon.stop(); }
 }, 20_000);
