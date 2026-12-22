@@ -152,17 +152,21 @@ test("without its harness, at a reload and across a restart, the daemon runs; th
     await waitFor(() => sent("for the cousin meanwhile", COUSIN_VM) === 1, 5000);
     expect(queue(f)).toEqual([{ text: "when you are back", status: "received" }]);
 
-    // Across a restart without it: the daemon starts, adopts the stopped VMs as they are. A task falls due meanwhile.
+    // Across a restart without it: the daemon starts, adopts the stopped VMs as they are. A task of the bot's falls due
+    // meanwhile, and one of the cousin's at the same time.
     await daemon.stop();
-    const due = Date.now() + 1500;
-    f.read((store) => store.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Probe", body: "Read your notes silently.", at: new Date(due).toISOString().slice(0, -1) }, Date.now()));
+    const due = new Date(Date.now() + 1500).toISOString().slice(0, -1);
+    f.read((store) => store.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Probe", body: "Read your notes silently.", at: due }, Date.now()));
+    f.read((store) => store.crons.create(FIXTURE.house, COUSIN, { name: "Cousin's probe", body: "Count the meters.", at: due }, Date.now()));
     daemon = await f.start();
     await gone(before, [{ name: "Probe", state: "scheduled" }]);
     expect(f.runtime.calls.filter((call) => call === `run ${VM}`)).toHaveLength(1);
-    // Past its time, the task has not fired: it waits, scheduled, with the message.
-    await Bun.sleep(Math.max(0, due - Date.now()) + 1000);
+    // Unavailable since this start: what is sent to it now is kept too.
+    expect(await send(FIXTURE.bot, "while still gone")).toMatchObject({ waiting: true });
+    // The tick that fires the cousin's task, due with the bot's, leaves the bot's: it waits, scheduled, with the messages.
+    await waitFor(() => f.read((store) => store.crons.view(FIXTURE.house, COUSIN).jobs.some(({ state }) => state === "fired")), 5000);
     expect(sent("Read your notes silently.")).toBe(0);
-    expect(queue(f)).toEqual([{ text: "when you are back", status: "received" }]);
+    expect(queue(f)).toEqual([{ text: "when you are back", status: "received" }, { text: "while still gone", status: "received" }]);
     expect((await owned(f)).crons).toEqual([{ name: "Probe", state: "scheduled" }, ...before.crons]);
 
     // Put back: the same VMs start again; the queued message and the task due go to the bot once; its binding works.
@@ -171,12 +175,13 @@ test("without its harness, at a reload and across a restart, the daemon runs; th
     expect(back.warnings.filter((warning) => warning.includes("unavailable"))).toEqual([]);
     // The message that waited goes to it once; its answer goes to its last place, as before; then the task due fires, once.
     await waitFor(() => sent("when you are back") === 1, 5000);
+    await waitFor(() => sent("while still gone") === 1, 5000);
     const reply = (await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "reply", arguments: { text: "Back again." } } })).result;
     expect(JSON.parse(reply.content[0].text).place).toBe(`pet:${FIXTURE.bot}@c1`);
     expect(f.channel!.calls.filter((call) => call.startsWith("post "))).toEqual(["post 🤖 Sibling: Back again."]);
     await waitFor(() => sent("Read your notes silently.") === 1, 5000);
     await Bun.sleep(500);
-    expect([sent("when you are back"), sent("Read your notes silently.")]).toEqual([1, 1]);
+    expect([sent("when you are back"), sent("while still gone"), sent("Read your notes silently.")]).toEqual([1, 1, 1]);
     const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
     expect(status.pets.map(({ pet, state }) => `${pet} ${state}`)).toEqual([`${FIXTURE.bot} running`, `${COUSIN} running`, `${FIXTURE.worker} running`]);
     expect(status.unavailable ?? []).toEqual([]);
