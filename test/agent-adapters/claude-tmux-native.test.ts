@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { claudeCodeTmux, inputBox } from "../../src/agent-adapters/claude-code-tmux";
-import { sameScreenDialog } from "../../src/agent-adapters/claude-code-tmux/screen-dialog";
-import type { Exec, ScreenDialog } from "../../src/core/agent";
+import type { Exec } from "../../src/core/agent";
 
 // E2E_CLAUDE_TMUX=1 bun test test/agent-adapters/claude-tmux-native.test.ts
 // Build the current adapter as household-qa-claude:0.9.3 first. No real accounts or network.
@@ -37,19 +36,6 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
   const promptOf = (h: { prompt?: string }) => h.prompt?.trim().match(/^<pasted_content id=(["'])([^"']+)\1>\n?([\s\S]*?)\n?<\/pasted_content(?: id=\1\2\1)?>$/)?.[3] ?? h.prompt;
   const accepted = async (text: string) => (await hooks()).some(h => h.hook_event_name === "UserPromptSubmit" && promptOf(h) === text);
   const idle = () => until(() => claudeCodeTmux.isIdle!(exec), "idle input");
-  // Claude drops keys that reach a dialog in the moment it is first drawn (2.1.354: no sign of it on screen), and
-  // nothing on screen tells when it starts taking them; a loaded runner widens that moment. Answer, and answer
-  // again while the very same dialog is still drawn a second later (`choose` reads the selection anew each time).
-  async function answer(dialog: ScreenDialog, key: string, label: string) {
-    expect(await claudeCodeTmux.screenDialog!.choose(exec, dialog, key)).toBe(true);
-    let pressed = Date.now();
-    await until(async () => {
-      const shown = await claudeCodeTmux.screenDialog!.read(exec);
-      if (!shown || !sameScreenDialog(shown, dialog)) return true;
-      if (Date.now() - pressed >= 1_000) { await claudeCodeTmux.screenDialog!.choose(exec, shown, key); pressed = Date.now(); }
-      return false;
-    }, label);
-  }
   async function done(text: string) {
     await until(async () => {
       const all = await hooks();
@@ -266,7 +252,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     // No hook but a notification that claude waits for input, some seconds in: a hint to look at the screen.
     await until(async () => (await hooks()).some(h => h.hook_event_name === "Notification" && h.notification_type === "agent_needs_input"), "billing notification");
     expect(claudeCodeTmux.translate((await hooks()).find(h => h.notification_type === "agent_needs_input"))[0]).toMatchObject({ kind: "dialog-hint" });
-    expect(await claudeCodeTmux.screenDialog!.choose(exec, cancel, "cancel")).toBe(true);
+    expect(await claudeCodeTmux.screenDialog!.choose(exec, cancel, "cancel")).toBe("taken");
     await idle();
     expect(await acknowledged()).toBeUndefined();
     expect((await hooks()).some(h => h.tool_use_id === "toolu_billing_cancel" && (h.hook_event_name === "PostToolUse" || h.hook_event_name === "PermissionDenied"))).toBe(false);
@@ -274,7 +260,7 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
     await upload("toolu_billing_continue", "upload then continue");
     expect((await claudeCodeTmux.send(exec, "upload then continue", () => true)).status).toBe("sent");
     const proceed = await billingNotice();
-    await answer(proceed, "continue", "billing notice continued");
+    expect(await claudeCodeTmux.screenDialog!.choose(exec, proceed, "continue")).toBe("taken");
     await done("upload then continue");
     expect(await acknowledged()).toBeNumber();
     expect((await hooks()).some(h => h.hook_event_name === "PermissionDenied" && h.tool_use_id === "toolu_billing_continue")).toBe(true);
@@ -321,11 +307,12 @@ test.skipIf(process.env.E2E_CLAUDE_TMUX !== "1")("native Claude 2.1.354 + tmux: 
       return (await claudeCodeTmux.screenDialog!.read(exec))!;
     };
     const decline = await untrust();
-    await answer(decline, "decline", "decline taken");
+    // Claude may drop a key sent as its dialog is first drawn: the adapter looks that it took, and presses again.
+    expect(await claudeCodeTmux.screenDialog!.choose(exec, decline, "decline")).toBe("taken");
     await until(async () => (await claudeCodeTmux.isReady(exec)).ready, "decline project permissions");
     expect(JSON.parse(await run(["cat", "/home/worker/.claude.json"])).projects[repository]?.hasTrustDialogAccepted).not.toBe(true);
     const accept = await untrust();
-    await answer(accept, "trust", "trust taken");
+    expect(await claudeCodeTmux.screenDialog!.choose(exec, accept, "trust")).toBe("taken");
     await until(async () => (await claudeCodeTmux.isReady(exec)).ready, "accept project permissions");
     expect(JSON.parse(await run(["cat", "/home/worker/.claude.json"])).projects[repository].hasTrustDialogAccepted).toBe(true);
 

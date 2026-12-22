@@ -86,6 +86,13 @@ export interface ScreenDialog {
   drawn?: string;
 }
 
+/**
+ * What came of choosing an option of a dialog on screen: `taken`, pressed and that dialog is no longer drawn;
+ * `not-pressed`, nothing pressed (that dialog was no longer drawn, or the key is not one of its options);
+ * `not-taken`, pressed, but the same dialog is still drawn, or it could not be looked at again: the answer may be lost.
+ */
+export type ScreenChoice = "taken" | "not-pressed" | "not-taken";
+
 /** Recovery of a scheduled draft already pasted, but not submitted, while another native turn runs. */
 export interface SubmissionWait {
   canWait(): boolean;
@@ -191,11 +198,11 @@ export interface AgentAdapter {
   /**
    * A dialog no hook brought (one only seen on screen), read off the screen so its person can answer it from the
    * chat: its question and options. `read` is undefined when no such dialog is drawn or it cannot be
-   * read; `choose` selects the option only while that same dialog is still drawn (false otherwise).
+   * read; `choose` selects the option only while that same dialog is still drawn, and says what came of it.
    */
   readonly screenDialog?: {
     read(exec: Exec): Promise<ScreenDialog | undefined>;
-    choose(exec: Exec, dialog: ScreenDialog, key: string): Promise<boolean>;
+    choose(exec: Exec, dialog: ScreenDialog, key: string): Promise<ScreenChoice>;
   };
   /** Interactive command (with a TTY) that puts a person into the agent's session, if it has one. */
   readonly attach?: string[];

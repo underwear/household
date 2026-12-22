@@ -1,11 +1,11 @@
-import type { AgentAdapter, Exec, KeyUse, SendResult, SubmissionWait } from "../../core/agent";
+import type { AgentAdapter, Exec, KeyUse, ScreenChoice, ScreenDialog, SendResult, SubmissionWait } from "../../core/agent";
 import type { Provider } from "../../core/keys";
 import { HOME } from "./actions";
 import { parseSigninMarker, SIGNIN_PREFIX, SIGNIN_SCOPES } from "./signin";
 import { readAnthropicAllowance } from "./allowance";
 import { answerFor, askOf } from "./dialogs";
 import { translateHook } from "./translate";
-import { sameScreenDialog, screenDialogOf, unnumberedKeys } from "./screen-dialog";
+import { repeatable, sameScreenDialog, screenDialogOf, unnumberedKeys } from "./screen-dialog";
 
 /**
  * Placeholder in the shape of a `claude setup-token` OAuth token (a subscription's). Claude Code sends it as
@@ -148,6 +148,46 @@ async function interrupt(exec: Exec): Promise<{ status: "stopped" | "idle" | "fa
     if (box !== undefined) return { status: "stopped", ...(box ? { leftover: box } : {}) };
   }
   return { status: "failed" };
+}
+
+/** After a press, the dialog should be gone within this many looks, this far apart (about a second). */
+const TAKE_LOOKS = 5;
+const TAKE_LOOK_MS = 200;
+/** Presses of one answer at most: the first, and again while the very same dialog is still drawn. */
+const PRESSES = 3;
+
+/** That dialog as drawn now (its plain screen), or undefined when it is not (`gone`) or the screen cannot be read. */
+async function drawnNow(exec: Exec, dialog: ScreenDialog): Promise<{ plain: string } | "gone" | undefined> {
+  const shown = await screen(exec);
+  if (shown === undefined) return undefined;
+  const now = inputBox(shown) !== undefined ? undefined : screenDialogOf(plainScreen(shown));
+  return now && sameScreenDialog(now, dialog) ? { plain: plainScreen(shown) } : "gone";
+}
+
+/**
+ * Presses `key` on `dialog` only while that very dialog is drawn and the pane is not in copy mode, then looks
+ * that it went: Claude drops keys that reach a dialog in the moment it is first drawn, and tmux taking a key is
+ * no proof that Claude did. Where a second press can answer nothing else, it presses again (the selection read
+ * anew each time); otherwise, and when it is still there in the end, the answer did not take.
+ */
+export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: string, lookMs = TAKE_LOOK_MS): Promise<ScreenChoice> {
+  if (!dialog.options.some(option => option.key === key)) return "not-pressed";
+  let now = await drawnNow(exec, dialog);
+  for (let press = 0; press < PRESSES; press++) {
+    const mode = await exec(["tmux", "display-message", "-p", "-t", PANE, "#{pane_in_mode}"]);
+    if (typeof now !== "object" || !mode.ok || mode.output.trim() !== "0") return press ? "not-taken" : "not-pressed";
+    if (press && !repeatable(now.plain, key)) return "not-taken";
+    const keys = unnumberedKeys(now.plain, key) ?? (/^\d$/.test(key) ? ["-l", key] : undefined);
+    if (!keys) return press ? "not-taken" : "not-pressed";
+    if (!(await exec(["tmux", "send-keys", "-t", PANE, ...keys])).ok) return press ? "not-taken" : "not-pressed";
+    for (let look = 0; look < TAKE_LOOKS; look++) {
+      await Bun.sleep(lookMs);
+      now = await drawnNow(exec, dialog);
+      if (now === "gone") return "taken";
+    }
+    // Still drawn after a second, or the screen could not be read last (then it is not pressed blind again).
+  }
+  return "not-taken";
 }
 
 /** Ready: an empty input box (no first-run dialog in its place), whatever permission mode its footer shows. */
@@ -384,18 +424,7 @@ export const claudeCodeTmux: AgentAdapter = {
       const shown = await screen(exec);
       return shown === undefined || inputBox(shown) !== undefined ? undefined : screenDialogOf(plainScreen(shown));
     },
-    async choose(exec, dialog, key) {
-      if (!dialog.options.some(option => option.key === key)) return false;
-      const mode = await exec(["tmux", "display-message", "-p", "-t", PANE, "#{pane_in_mode}"]);
-      if (!mode.ok || mode.output.trim() !== "0") return false;
-      const shown = await screen(exec);
-      const now = shown === undefined || inputBox(shown) !== undefined ? undefined : screenDialogOf(plainScreen(shown));
-      if (!now || !sameScreenDialog(now, dialog)) return false;
-      const keys = unnumberedKeys(plainScreen(shown!), key);
-      if (keys) return (await exec(["tmux", "send-keys", "-t", PANE, ...keys])).ok;
-      if (!/^\d$/.test(key)) return false;
-      return (await exec(["tmux", "send-keys", "-t", PANE, "-l", key])).ok;
-    },
+    choose: (exec, dialog, key) => chooseOnScreen(exec, dialog, key),
   },
   attach: ["tmux", "attach-session", "-t", "main"],
   terminalSnapshot: ["tmux", "capture-pane", "-p", "-t", "=main:0.0", "-S", "-200"],
