@@ -7,7 +7,7 @@ import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, wor
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isMap, isNode, isScalar, isSeq, Pair, parseDocument, Scalar, type Document } from "yaml";
@@ -29,6 +29,11 @@ import { configVersionOf, setConfigVersion, setIn } from "./yaml-doc";
 
 /** An edit named something the config does not have: a house, a pet, a channel. */
 export class NotFoundError extends HouseholdError {}
+/**
+ * A channel an edit named by its id is of a config written since (`ConfigStore.revisionOf`): what the caller showed is
+ * out of date, and it shows it again (the admin's page, onboarding's choice of channel), never another channel taken.
+ */
+export class StaleChannel extends NotFoundError {}
 
 /**
  * What an edit writes, as digests (sha256, hex) of the whole config text: `before` it, and `after` (what it writes).
@@ -166,7 +171,7 @@ export class ConfigStore {
    */
   private revisionOf(household: Household): string {
     const revision = this.revisions.get(household);
-    if (revision === undefined) throw new HouseholdError("the page is out of date (Household restarted, or its config changed since): look again");
+    if (revision === undefined) throw new StaleChannel("the page is out of date (Household restarted, or its config changed since): look again");
     return revision;
   }
 
@@ -178,10 +183,21 @@ export class ConfigStore {
 
   /**
    * Where every store keeps how many writes the file has had: beside it, as its lock is, so every writer of this file
-   * shares one count, whatever state dir (or none: an export, an import) it was made with.
+   * shares one count, whatever state dir (or none: an export, an import) it was made with. Beside the file itself:
+   * a store given a link to it and one given the file count (and lock) as one (`canonicalPath`).
    */
   private get countFile(): string {
-    return `${this.path}.writes`;
+    return `${this.canonicalPath()}.writes`;
+  }
+
+  /**
+   * The file itself, a link to it followed (and a link to its folder): what its lock and its write count are named by,
+   * so stores given different paths to one file (`~/.config/household/household.yaml` a link to a file elsewhere) take
+   * one lock and count one revision. Writing still goes through the path given (`writeWhole` follows it).
+   */
+  private canonicalPath(): string {
+    try { return realpathSync(this.path); } catch { /* not there yet: its folder, followed */ }
+    try { return join(realpathSync(dirname(this.path)), basename(this.path)); } catch { return this.path; }
   }
 
   /** How many writes the file has had (`countFile`); 0 before any. */
@@ -214,7 +230,7 @@ export class ConfigStore {
     const { channels } = knownHouse(household, house);
     const index = Number(other.id.split(".")[0]);
     const channel = channels[index];
-    if (!channel || channel.unavailable || this.channelRef(household, house, index) !== other.id) throw new HouseholdError(`workspace '${house}': its channel of chat ${other.chat}, which the new token goes to as well, changed meanwhile: look again and retry`);
+    if (!channel || channel.unavailable || this.channelRef(household, house, index) !== other.id) throw new StaleChannel(`workspace '${house}': its channel of chat ${other.chat}, which the new token goes to as well, changed meanwhile: look again and retry`);
     return index;
   }
 
@@ -235,7 +251,7 @@ export class ConfigStore {
   /** `work` with the config as it is now, under its lock: for what must derive from the current config, never a snapshot. */
   async withCurrent<T>(work: (household: Household) => T): Promise<T> {
     await mkdir(dirname(this.path), { recursive: true });
-    return withFileLock(this.path, async () => work((await this.read()).household));
+    return withFileLock(this.canonicalPath(), async () => work((await this.read()).household));
   }
 
   /**
@@ -254,7 +270,7 @@ export class ConfigStore {
   /** The config, read under the lock: never an edit half done. */
   async load(): Promise<Household> {
     if (!existsSync(dirname(this.path))) return (await this.read()).household;
-    return withFileLock(this.path, async () => (await this.read()).household);
+    return withFileLock(this.canonicalPath(), async () => (await this.read()).household);
   }
 
   /**
@@ -558,13 +574,13 @@ export class ConfigStore {
   async loadWithDigest(): Promise<{ household: Household; digest: string }> {
     const take = async () => { const { household, text } = await this.read(); return { household, digest: configDigest(text) }; };
     if (!existsSync(dirname(this.path))) return take();
-    return withFileLock(this.path, take);
+    return withFileLock(this.canonicalPath(), take);
   }
 
   async digest(): Promise<string> {
     const read = async () => configDigest(existsSync(this.path) ? await Bun.file(this.path).text() : "");
     if (!existsSync(dirname(this.path))) return read();
-    return withFileLock(this.path, read);
+    return withFileLock(this.canonicalPath(), read);
   }
 
   /** Adds a key the pets may run on (`keys.<name>`, before the houses); its value is written as given (trimmed). */
@@ -940,7 +956,7 @@ export class ConfigStore {
   /** The config's version: the last config migration it has had (0: none yet, or no config at all). */
   async version(): Promise<number> {
     if (!existsSync(this.path)) return CONFIG_VERSION; // nothing to migrate: a new one is written at the latest
-    return configVersionOf((await withFileLock(this.path, () => this.read())).doc);
+    return configVersionOf((await withFileLock(this.canonicalPath(), () => this.read())).doc);
   }
 
   /**
@@ -950,7 +966,7 @@ export class ConfigStore {
    */
   async applyMigration(migration: ConfigMigration): Promise<false | "changed" | "unchanged"> {
     if (!existsSync(this.path)) return false;
-    return withFileLock(this.path, async () => {
+    return withFileLock(this.canonicalPath(), async () => {
       const { doc } = await this.read();
       if (configVersionOf(doc) >= migration.id) return false;
       const before = doc.toString();
@@ -999,7 +1015,7 @@ export class ConfigStore {
   private async edit(change: (doc: Document, household: Household) => void | PropertyKey[][], dryRun = false, options: EditOptions = {}): Promise<Household> {
     await mkdir(dirname(this.path), { recursive: true });
     const fresh = !existsSync(this.path);
-    return withFileLock(this.path, async () => {
+    return withFileLock(this.canonicalPath(), async () => {
       const { doc, household } = await this.read();
       if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
       if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
@@ -1218,7 +1234,7 @@ function channelIds(key: Uint8Array) {
       const channel = channels[index];
       if (channel && ref(revision, house, index) === given) return { index, channel };
       // Ids are this run's and this revision's: one from before a restart is refused as one from before a write is.
-      throw new NotFoundError("the page is out of date (Household restarted, or its config changed since): look again");
+      throw new StaleChannel("the page is out of date (Household restarted, or its config changed since): look again");
     }
     const readable = channels.flatMap((channel, index) => (channel.unavailable ? [] : [{ index, channel }]));
     const found = readable.filter(({ channel }) => channel.chat === given);

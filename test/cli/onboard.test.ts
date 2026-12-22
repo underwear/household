@@ -72,9 +72,9 @@ function setup(overrides: Partial<OnboardDeps> = {}) {
     ...overrides,
   };
   /** Runs onboarding with these answers; fails if any is left over. */
-  const run = async (answers: string[], more: Partial<OnboardDeps> = {}) => {
+  const run = async (answers: string[], more: Partial<OnboardDeps> = {}, wrap: (terminal: Terminal) => Terminal = (terminal) => terminal) => {
     const io = scripted(answers);
-    await onboard({ ...deps, ...more, terminal: io.terminal });
+    await onboard({ ...deps, ...more, terminal: wrap(io.terminal) });
     expect(io.left()).toBe(0);
     return io;
   };
@@ -322,9 +322,28 @@ test("another bot in the same chat while a token is saved meanwhile: that one is
     },
   });
   await run(FIRST);
-  const io = await run(["", "", "2", OTHER, OTHER, "n"]);
-  expect(io.said()).toContain("the page is out of date");
+  // Refused: the channel changed since it was shown; shown again, replaced again.
+  const io = await run(["", "", "2", OTHER, "2", OTHER, "n"]);
+  expect(io.said()).toContain("The channels of 'home' changed meanwhile: choose again.");
   // The one saved meanwhile was there when it was asked again: never written over by the earlier answer.
   expect(saved.at(-1)).toBe(meanwhile);
   expect((await house()).channels).toMatchObject([{ chat: GROUP, token: OTHER }]);
+});
+
+test("the channel shown is the one a new token goes to: replaced meanwhile by another kind on its chat, the choice is shown again, nothing written over (Sol's case)", async () => {
+  const { run, house, config } = setup();
+  await run(FIRST);
+  let replaced = false;
+  // While the token is asked for, the admin replaces the group with a plain group on the same chat, its own token.
+  const wrap = (terminal: Terminal): Terminal => ({ ...terminal, secret: async (question) => {
+    if (!replaced && question.startsWith("New bot token")) {
+      replaced = true;
+      await config.removeChannel("home", GROUP);
+      await config.addChannel("home", { kind: "telegram-plain-group", token: OTHER, chat: GROUP, pets: ["assistant"] });
+    }
+    return terminal.secret(question);
+  } });
+  const io = await run(["", "", "2", TOKEN, "", "n"], {}, wrap); // replace: a token; then, shown again: keep it
+  expect(io.said()).toContain("The channels of 'home' changed meanwhile: choose again.");
+  expect((await house()).channels).toMatchObject([{ kind: "telegram-plain-group", chat: GROUP, token: OTHER }]);
 });
