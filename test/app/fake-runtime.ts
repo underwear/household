@@ -89,10 +89,11 @@ export class FakeRuntime implements ContainerRuntime {
   }
 
   /** Like the real one: removes it only if it is there with the labels expected. */
-  async removeContainerIf(name: string, expected: Readonly<Record<string, string>>): Promise<"removed" | "absent" | "mismatch" | "replaced"> {
+  async removeContainerIf(name: string, expected: Readonly<Record<string, string>>, still?: CommitGuard): Promise<"removed" | "absent" | "mismatch" | "replaced"> {
     const found = this.containers.get(name);
     if (!found) return "absent";
     if (Object.entries(expected).some(([key, value]) => found.labels[key] !== value)) return "mismatch";
+    if (still && !still()) throw new Lapsed(`the removal of ${name}`);
     await this.removeContainer(name);
     return this.containers.has(name) ? Promise.reject(new Error("bot VM still there after its removal")) : "removed";
   }

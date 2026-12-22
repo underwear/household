@@ -322,13 +322,18 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return this.version;
   }
 
-  private async msb(args: string[], options: RunOptions = {}): Promise<RunResult> {
+  /**
+   * `still`: the step's commit guard (`CommitGuard`), asked at the dispatch boundary: after every await (msb's
+   * readiness), synchronously right before the process is spawned. False: nothing is spawned, `Lapsed`.
+   */
+  private async msb(args: string[], options: RunOptions = {}, still?: CommitGuard): Promise<RunResult> {
     await this.ready();
+    if (still && !still()) throw new Lapsed(`microsandbox ${args[0]}`);
     return this.launch(args, { timeoutMs: 60_000, ...options });
   }
 
-  private async checked(args: string[], options: RunOptions = {}): Promise<string> {
-    const result = await this.msb(args, options);
+  private async checked(args: string[], options: RunOptions = {}, still?: CommitGuard): Promise<string> {
+    const result = await this.msb(args, options, still);
     // Create args contain per-pet authentication env. Never include command lines or raw stderr in failures.
     if (!result.ok) throw new Error(`microsandbox ${args[0]} failed`);
     return result.stdout;
@@ -582,10 +587,9 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     await this.runEnvironmentPhase(name, "setup", true);
     await this.afterSetup.get(name)?.();
     await this.runEnvironmentPhase(name, "onStart", true);
-    // Right before the agent starts, after every await of the launch (its setup, `afterSetup`): one no longer to be
-    // launched starts nothing (the caller stops its VM).
-    if (still && !still()) throw new Lapsed(`the agent of ${name}`);
-    const job = (await this.checked(["exec", "--detach", "--no-stdin", "--no-tty", name, "--", ...command])).trim();
+    // Asked at the dispatch of the agent's start, after every await of the launch (its setup, `afterSetup`, msb's
+    // readiness): one no longer to be launched starts nothing (the caller stops its VM).
+    const job = (await this.checked(["exec", "--detach", "--no-stdin", "--no-tty", name, "--", ...command], {}, still)).trim();
     if (!JOB_ID.test(job)) throw new Error("invalid microsandbox main job identifier");
     await this.checked(["modify", name, "--label", `${MAIN_JOB_LABEL}=${job}`]);
   }
@@ -695,14 +699,14 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    * window is kept to those two back-to-back calls (nothing else in between), and a VM found under the name afterwards
    * with other labels is reported (`replaced`), never taken for ours.
    */
-  removeContainerIf(name: string, expected: Readonly<Record<string, string>>): Promise<"removed" | "absent" | "mismatch" | "replaced"> {
+  removeContainerIf(name: string, expected: Readonly<Record<string, string>>, still?: CommitGuard): Promise<"removed" | "absent" | "mismatch" | "replaced"> {
     return this.pass(name, "stopping", async () => {
       if (!(await this.machine(name))) return "absent";
       // Inspected right before the remove, with nothing between the check and it.
       const item = this.json(msbVm, await this.checked(["inspect", name, "--format", "json"]));
       const labels = item.config?.labels ?? {};
       if (Object.entries(expected).some(([key, value]) => labels[key] !== value)) return "mismatch";
-      await this.checked(["remove", "--force", name]);
+      await this.checked(["remove", "--force", name], {}, still);
       this.setupResults.delete(`${name}/setup`);
       this.setupResults.delete(`${name}/onStart`);
       const after = await this.machine(name);

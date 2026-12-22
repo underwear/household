@@ -128,6 +128,25 @@ test("a launch whose commit guard lapses during its setup's last step starts no 
   }
 });
 
+test("the agent's start is asked at its dispatch, after msb's readiness: a lapse while msb gets ready starts nothing", async () => {
+  const env = setup();
+  let starting = false, lapsed = false;
+  // msb's readiness is awaited before every command: the one before the agent's start is when its bot loses its access.
+  const internals = env.runtime as unknown as { ready(): Promise<void>; msb(args: string[], ...rest: unknown[]): Promise<unknown> };
+  const ready = internals.ready.bind(env.runtime), msb = internals.msb.bind(env.runtime);
+  spyOn(internals, "msb").mockImplementation(async (args: string[], ...rest: unknown[]) => { starting = args.includes("--detach"); return msb(args, ...rest); });
+  spyOn(internals, "ready").mockImplementation(async () => { await ready(); if (starting) lapsed = true; });
+  await expect(env.runtime.runContainer({ name: "pet", image: "image", still: () => !lapsed })).rejects.toBeInstanceOf(Lapsed);
+  expect([lapsed, env.calls.some(({ command }) => command.includes("--detach"))]).toEqual([true, false]);
+});
+
+test("a removal on a condition asks its commit guard at the remove's dispatch: false, nothing is removed", async () => {
+  const env = setup();
+  env.states.set("pet", "Running");
+  await expect(env.runtime.removeContainerIf("pet", { "household.owner": "test-owner" }, () => false)).rejects.toBeInstanceOf(Lapsed);
+  expect([env.calls.some(({ command }) => command[1] === "inspect"), env.calls.some(({ command }) => command[1] === "remove"), env.states.get("pet")]).toEqual([true, false, "Running"]);
+});
+
 test("ordinary setup failures still launch the agent on creation and start; transport failure stays fatal and private", async () => {
   for (const start of [false, true]) {
     const env = setup();

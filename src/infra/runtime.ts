@@ -127,9 +127,10 @@ export type PetRuntime = Pick<ContainerRuntime,
   /**
    * Removes the VM `name` only if it is there with every label `expected` has: "removed" once it is gone (checked),
    * "absent" when there was none, "mismatch" when the one there is another (nothing is touched), "replaced" when it
-   * was removed but a VM without those labels has the name right after (another's, made in between).
+   * was removed but a VM without those labels has the name right after (another's, made in between). `still`: its commit
+   * guard, asked at the removal's dispatch, after its inspection (`CommitGuard`): false, nothing is removed (`Lapsed`).
    */
-  removeContainerIf?(name: string, expected: Readonly<Record<string, string>>): Promise<"removed" | "absent" | "mismatch" | "replaced">;
+  removeContainerIf?(name: string, expected: Readonly<Record<string, string>>, still?: CommitGuard): Promise<"removed" | "absent" | "mismatch" | "replaced">;
   /** Detach a native resume pointer in a persistent home, only while its VM is stopped. */
   /** `volume`: a bot's home as a handle hands it out (or the reload queue's placement), never a name built by hand. */
   /** `still`: its commit guard, asked right before the pointer is moved, after every await (`CommitGuard`). */

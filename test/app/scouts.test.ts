@@ -955,3 +955,15 @@ test('a run whose calling bot lost its access while the reload that launches it 
  expect([placedThen,scouts.status(parent,id).status]).toEqual([false,'cancelled']);
  await scouts.stop();
 });
+
+test('a run whose calling bot loses its access while its ready notice is posted gets no task: it is cancelled, and nothing runs after a recovery',async()=>{
+ let admitted=true;
+ const notices:string[]=[];
+ const {scouts,sent}=fixture(true,{admission:()=>()=>admitted,notice:async(_r,text)=>{notices.push(text);if(text.includes('is ready'))admitted=false;}});
+ const {id}=await scouts.spawn(parent,{scout:'helper',task:'Test'});await settle();await settle();
+ expect([notices.some(text=>text.includes('is ready')),scouts.status(parent,id).status,sent.filter(s=>s.pet===id)]).toEqual([true,'cancelled',[]]);
+ // Its bot admitted again: still nothing for the run.
+ admitted=true;await settle();
+ expect(sent.filter(s=>s.pet===id)).toEqual([]);
+ await scouts.stop();
+});
