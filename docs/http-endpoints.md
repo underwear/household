@@ -17,7 +17,7 @@ How long a request waits is up to you:
 - **0 seconds**: the request gets your reply text at once, and the bot works on the message in the background. What it says then reaches nobody, and it is told so.
 - **Up to 120 seconds**: the request waits for the bot to finish its turn and gets everything it said, or what it has said so far when time runs out, or your reply text when that is nothing. If the bot sends nothing at all during the turn that answers the request but ends that turn with words, those words are the reply.
 
-One request waits at a time; another meanwhile gets the reply text at once, and its message still reaches the bot. With no bot on the endpoint, a request is answered with an error at once (503), so the caller knows nobody got it.
+One request waits at a time; another meanwhile gets the reply text at once, and its message still reaches the bot. With no bot on the endpoint, a request is answered with an error at once (503), so the caller knows nobody got it. When its bot [can't run as configured](../bots/#when-a-bot-can-t-run-as-configured), a request that waits is answered at once with 202: its message is kept and reaches the bot once it can (in JSON, `queued` and `unavailable` are `true`).
 
 ## The token, and who the caller is
 

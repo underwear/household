@@ -68,6 +68,17 @@ Its **Setup** script runs once per new VM, **On start** on every boot; failures 
 
 A feature you toggle while a bot works restarts it between its turns. A new model, permission mode or key restarts it at once, with notice: the restart starts immediately, and the notice to save its work comes when its current turn ends, waited for up to 3 minutes, so a tool call that runs longer is restarted without it.
 
+### When a bot can't run as configured
+
+One bot whose settings don't work holds up no other: the rest of the workspace, and every other workspace, apply as usual.
+
+- **A wrong model or reasoning effort** (a typo, a model the harness no longer has): a bot that ran before keeps running on the last model and effort that worked for it, on the same harness. Status, the admin and `house status` say it runs on its last working settings, and what is wrong. A change of harness, permission mode, settings or key is never undone this way: those your bot gets as you set them, or not at all.
+- **Anything else** (a harness this Household doesn't have, a key that is missing or not the harness's kind, a sign-in with no token, or a new bot with a wrong model): the bot is **unavailable**. Its VM is stopped and kept, never removed, and its conversation is not reset. Its home, memory, scheduled tasks, network grants, pending requests and connected-account bindings stay; its sideworkers and scout runs wait with it. Its scheduled tasks don't fire meanwhile.
+- **Messages for it** are kept in its queue, in order. Whoever writes is told once that it can't run right now (not why: that is for you); a bot using `house_send` and an [HTTP endpoint](../http-endpoints/) are told so at once.
+- **Fix it** and reload (saving in the admin does): the bot starts again on its own VM and gets what waited for it.
+
+Status, the bot's card and page in the admin, `house status` and `house doctor` say which bots are unavailable and what each needs: its harness, model, key, or its bot (for a sideworker or a scout run).
+
 ### Removing, disabling, taking out by hand
 
 - **Disable** (or turning off a harness, a plugin or a channel) never deletes anything: the bot comes back as it was.
