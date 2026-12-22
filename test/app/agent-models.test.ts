@@ -116,3 +116,13 @@ test("older cached catalogs gain exact-model fallback efforts while explicit emp
   explicit.offline();
   expect((await new AgentModels(explicit.options).list(codexAppServer.name, "one")).models[0]!.supportedReasoningEfforts).toEqual([]);
 });
+
+test("a key of a provider the harness doesn't take: its models aren't listed, said without the provider's name", async () => {
+  const dir = tempDir();
+  const path = join(dir, "household.yaml");
+  await Bun.write(path, "keys:\n  gem:\n    provider: \"gemini\\nx\"\n    value: g-not-a-real-key\n");
+  const config = new ConfigStore(path, knownChannelKinds());
+  const service = new AgentModels({ agents: knownAgents(), configured: () => config.load(), applied: () => ({ keys: [], pets: [] }), exec: () => async () => ({ ok: true, output: "" }), cacheFile: join(dir, "catalog.json") });
+  await expect(service.list("claude-code-tmux", "gem")).rejects.toThrow("key 'gem' is not of a provider harness claude-code-tmux takes");
+  await expect(service.list("claude-code-tmux", "gem").catch((error: Error) => error.message)).resolves.not.toContain("gemini");
+});

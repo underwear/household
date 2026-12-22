@@ -361,7 +361,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
 
   /** `idOf`: each channel's id, by its place (`ConfigStore.channelRef`, of the config `house` was read from). */
-  const houseView = (house: House, states: PetStatus[], keys: Household["keys"], idOf: (index: number) => string): HouseView => {
+  const houseView = (house: House, states: PetStatus[], keys: Household["keys"], idOf: (index: number) => string, ownerRefOf: (index: number) => string): HouseView => {
     const own = house.network.allow;
     const implied = agentHosts(deps.agents, house, keys).filter((host) => !own.some((entry) => sameEndpoint(entry, host)));
     return {
@@ -378,9 +378,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ...((paused) => (paused === undefined ? {} : { paused }))(deps.heldWorkspace?.(house.name)),
       // One on a platform this build does not have is shown as kept and of no use (by its name only when that is a plain
       // name): it can be removed, never edited.
-      owners: house.people.owners.map((owner) => deps.platforms.has(owner.platform)
-        ? { platform: owner.platform, id: owner.id, note: owner.note ?? null, problem: ownerProblem(deps.platforms, owner) ?? null }
-        : { platform: shownName(owner.platform, "platform"), id: owner.id, note: owner.note ?? null, problem: UNKNOWN_PLATFORM_OWNER, unknownPlatform: true as const }),
+      owners: house.people.owners.map((owner, index) => deps.platforms.has(owner.platform)
+        ? { platform: owner.platform, id: owner.id, note: owner.note ?? null, problem: ownerProblem(deps.platforms, owner) ?? null, ref: ownerRefOf(index) }
+        : { platform: shownName(owner.platform, "platform"), id: owner.id, note: owner.note ?? null, problem: UNKNOWN_PLATFORM_OWNER, unknownPlatform: true as const, ref: ownerRefOf(index) }),
       // One this build cannot read (its kind unknown, its fields refused) shows none of what its fields hold, its chat and
       // token included: only its kind, its own name, note and bots, and why. Every one is named by its id (`channelRef`).
       channels: house.channels.map((channel, index) => { const read = !channel.unavailable; return {
@@ -444,7 +444,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const viewOf = async (household: Household, name: string) => {
     const effective = deps.sideworkers?.expanded(household) ?? household;
     const house = findHouse(effective, name);
-    return house && houseView(house, await deps.petStates(), household.keys, (index) => config.channelRef(household, name, index));
+    return house && houseView(house, await deps.petStates(), household.keys, (index) => config.channelRef(household, name, index), (index) => config.ownerRef(household, name, index));
   };
 
   /**
@@ -610,7 +610,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (!newKey && !provider) throw new NotFoundError(`no key '${keyName}'`);
     if (newKey && household.keys.some((key) => key.name === keyName)) throw new HouseholdError(`key '${keyName}' exists already`);
     const agent = SETUP_PROVIDERS.find((each) => each.id === provider)?.harness;
-    if (!agent) throw new HouseholdError(`setup runs Claude or OpenAI keys, not ${provider}`);
+    if (!agent) throw new HouseholdError(`setup runs Claude or OpenAI keys, not ${shownName(provider ?? "", "provider")}`);
     // The channel, checked with its service before anything is written.
     let channel: { fields: { kind: string; chat: string } & Record<string, string>; also: AlsoChannel[]; owner: { platform: string; id: string }; listen?: string } | undefined;
     if (body.channel && "telegram" in body.channel) {
@@ -886,7 +886,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["GET", /^\/api\/houses$/, async () => {
       const [read, states] = await Promise.all([config.load(), deps.petStates()]);
       const household = deps.sideworkers?.expanded(read) ?? read;
-      return json(household.houses.map((house) => houseView(house, states, household.keys, (index) => config.channelRef(read, house.name, index))));
+      return json(household.houses.map((house) => houseView(house, states, household.keys, (index) => config.channelRef(read, house.name, index), (index) => config.ownerRef(read, house.name, index))));
     }],
     ["GET", /^\/api\/keys$/, async () => json(keysOf(await config.load()))],
     // A new endpoint token, made here and given once to the form that asked (before it is saved): never again after.
@@ -1089,6 +1089,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["PATCH", at("/owners/([^/]+)/([^/]+)"), async ({ request, params: [name, platform, id] }) => {
       const { note } = await bodyOf(request, ownerNoteBody);
       return written(await config.updateOwner(name!, platform!, id!, note), name!, `changed the note of owner ${platform} ${id}`);
+    }],
+    // By its id (`ownerRef`): the admin's way, whatever its platform's name is; said by its place and plain names only.
+    ["DELETE", at("/owners/(\\d+\\.[0-9a-f]{16})"), async ({ params: [name, ref] }) => {
+      const { household, removed, index } = await config.removeOwnerByRef(name!, ref!);
+      return written(household, name!, `no longer has owner ${index + 1} (${shownName(removed.platform, "platform")} ${removed.id})`);
     }],
     ["DELETE", at("/owners/([^/]+)/([^/]+)"), async ({ params: [name, platform, id] }) =>
       written(await config.removeOwner(name!, platform!, id!), name!, `no longer has owner ${platform} ${id}`)],

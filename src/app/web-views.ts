@@ -22,7 +22,13 @@ export type PlatformView = Omit<PlatformSpec, "valid" | "botOf">;
  * An owner as the admin shows it. `unknownPlatform`: on a platform this build does not have (shown by its name only when
  * that is a plain name): kept as written, of no use, removed and never edited.
  */
-export type OwnerView = Omit<Owner, "note"> & { note: string | null; problem: string | null; unknownPlatform?: true };
+export type OwnerView = Omit<Owner, "note"> & {
+  note: string | null;
+  problem: string | null;
+  unknownPlatform?: true;
+  /** What removing it names it by (`ConfigStore.ownerRef`): good until the config is written again. */
+  ref: string;
+};
 
 export interface MeView {
   version: string;

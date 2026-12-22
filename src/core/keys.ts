@@ -45,7 +45,9 @@ export function keyFor(keys: AgentKey[], named: string | undefined, providers: r
   if (named === undefined) return { problem: `no key: name the key it runs on (key:; ${which})` };
   const key = keys.find((candidate) => candidate.name === named);
   if (!key) return { problem: `unknown key '${named}' (${which})` };
-  if (!taken.includes(key.provider) && !providers.includes(key.provider)) return { problem: `key '${named}' is of a provider no harness of this Household takes (${which})` };
+  // Nothing else said: what it holds stays the same while other keys come and go, so saving them is never taken for a
+  // new problem (`ConfigStore` refuses only the problems an edit adds, by their words).
+  if (!taken.includes(key.provider) && !providers.includes(key.provider)) return { problem: `key '${named}' is of a provider no harness of this Household takes` };
   if (!providers.includes(key.provider)) return { problem: `key '${named}' is an ${key.provider} key, and ${takes}` };
   if (!fitting.includes(key)) return { problem: `key '${named}' is not for workspace '${house}' (its workspaces: ${key.houses!.join(", ")})` };
   return key;

@@ -49,6 +49,7 @@ export const MORE_USAGE = `  house workspace show <workspace>             a work
                                  bot, its token pasted when asked (hidden) or piped in, watched up to two minutes while
                                  you add it to a group or mention it there
   house owner set <workspace> <platform> <id> --note <text>
+  house owner rm <workspace> <id>    remove an owner by its id (house workspace show), one on a platform Household doesn't have too
   house bot show <workspace> <bot>   a bot: what runs it, its allocation, its state and what it uses now
   house bot enable <workspace> <bot>
   house bot disable <workspace> <bot> [--now]
@@ -243,7 +244,7 @@ async function showHouse(paths: Paths, house: string): Promise<void> {
   }
   // Its id names it to `house channel set`; one this Household cannot read shows no chat.
   for (const channel of view.channels) console.log(`  channel ${channel.name}  ${channel.kind}  ${channel.unavailable ? "" : `chat ${channel.chat}  `}id ${channel.id}  bots: ${channel.pets.join(", ") || "-"}${channel.problem ? `  ! ${channel.problem}` : ""}`);
-  for (const owner of view.owners) console.log(`  owner ${owner.platform} ${owner.id}${owner.note ? `  (${owner.note})` : ""}${owner.problem ? `  ! ${owner.problem}` : ""}`);
+  for (const owner of view.owners) console.log(`  owner ${owner.platform} ${owner.id}${owner.unknownPlatform ? `  id ${owner.ref}` : ""}${owner.note ? `  (${owner.note})` : ""}${owner.problem ? `  ! ${owner.problem}` : ""}`);
   console.log(`  allow: ${view.allow.map((entry) => entry.host + (entry.byAgent ? " (harness)" : "")).join(", ") || "-"}`);
   for (const grant of view.temporary ?? []) console.log(`  temporary: ${JSON.stringify(grant)}`);
 }
@@ -482,6 +483,12 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     const fields = { pets, default: values.default, name: values.name, note: values.note, token, appToken, forwardGeneral: forward === undefined ? undefined : forward === "on" };
     await api(paths, "PATCH", `${housePath(b!)}/channels/${enc(c!)}`, Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)));
     say(`workspace '${b}': channel of chat ${c} changed`);
+    return true;
+  }
+  // By its id (`house workspace show`), through the running Household: one on a platform it doesn't have included.
+  if (command === "owner" && a === "rm" && args.length === 3 && values.note === undefined) {
+    await api(paths, "DELETE", `${housePath(b!)}/owners/${enc(c!.trim())}`);
+    say(`workspace '${b}': its owner ${c!.trim()} removed`);
     return true;
   }
   if (command === "owner" && a === "set" && args.length === 4 && values.note !== undefined) {

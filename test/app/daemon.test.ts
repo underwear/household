@@ -946,7 +946,7 @@ test("a key provider, owner platform and feature this Household doesn't have, an
     // A reload says them again in its warnings, and logs them no more.
     const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
     for (const line of said) expect(warnings).toContain(line);
-    expect(warnings).toContain("workspace work: bot chair is unavailable: needs its key: key 'gem' is of a provider no harness of this Household takes (one of: claude)");
+    expect(warnings).toContain("workspace work: bot chair is unavailable: needs its key: key 'gem' is of a provider no harness of this Household takes");
     for (const line of said) expect(lines.filter((each) => each.includes(line))).toHaveLength(1);
     // The key's value reaches no gateway, no log, no view: only the bots on the other key have one.
     expect(access(paths, "work", []).keys).toEqual(["sibling"]);
@@ -957,10 +957,18 @@ test("a key provider, owner platform and feature this Household doesn't have, an
     expect([...lines, ...warnings, JSON.stringify(policyOf(paths)), JSON.stringify(view), JSON.stringify(keyViews), ...stateFiles].filter((text) => text.includes(GEM))).toEqual([]);
     // The owner on a platform this build lacks is shown, kept, of no use; the features this build has keep their meaning.
     expect(view.paused).toBeUndefined();
-    expect(view.owners).toEqual([{ platform: "telegram", id: "1", note: null, problem: null }, { platform: "whatsapp", id: "+34600000000", note: null, problem: expect.stringContaining("makes nobody an owner"), unknownPlatform: true }]);
+    const ref = expect.stringMatching(/^\d+\.[0-9a-f]{16}$/);
+    expect(view.owners).toEqual([{ platform: "telegram", id: "1", note: null, problem: null, ref }, { platform: "whatsapp", id: "+34600000000", note: null, problem: expect.stringContaining("makes nobody an owner"), unknownPlatform: true, ref }]);
     expect(view.features?.sideworkers).toBe(false);
     // Each part stays in the file as written.
     for (const part of [`gem: {provider: gemini, value: ${GEM}} # a newer Household's`, plugins, "features: {teleport: true, sideworkers: false}", "whatsapp: ['+34600000000']", "plugins: {weather: {alerts: true}}"]) expect(await Bun.file(paths.configFile).text()).toContain(part);
+    // The admin removes it by its id; one from before a write is refused, never another owner taken for it.
+    const stale = view.owners[1]!.ref;
+    expect((await api("DELETE", `/api/houses/work/owners/${view.owners[0]!.ref}`))!.status).toBe(200);
+    expect((await api("DELETE", `/api/houses/work/owners/${stale}`))!.status).toBe(404);
+    const now = (await api("GET", "/api/houses/work"))!.body as HouseView;
+    expect((await api("DELETE", `/api/houses/work/owners/${now.owners[0]!.ref}`))!.status).toBe(200);
+    expect(((await api("GET", "/api/houses/work"))!.body as HouseView).owners).toEqual([]);
   } finally {
     await daemon.stop();
   }

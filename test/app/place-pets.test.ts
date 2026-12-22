@@ -52,7 +52,7 @@ test("a bot that cannot run is unavailable, with what it needs and why, for each
     [{ name: "b", agent: "fake" }, "key", "no key: name the key it runs on (key:; one of: claude, garbled)"],
     [{ name: "b", agent: "fake", key: "nope" }, "key", "unknown key 'nope' (one of: claude, garbled)"],
     // No harness here takes openai keys: said as of a provider none takes (never by the name the file holds).
-    [{ name: "b", agent: "fake", key: "openai" }, "key", "key 'openai' is of a provider no harness of this Household takes (one of: claude, garbled)"],
+    [{ name: "b", agent: "fake", key: "openai" }, "key", "key 'openai' is of a provider no harness of this Household takes"],
     [{ name: "b", agent: "fake", key: "home-only" }, "key", "key 'home-only' is not for workspace 'work' (its workspaces: home)"],
     [{ name: "b", agent: "fake", key: "garbled" }, "key", "key 'garbled': not an Anthropic key: a Household sign-in (`house key claude`), a subscription token (sk-ant-oat01-…, from `claude setup-token`) or an API key (sk-ant-api03-…)"],
   ];
@@ -193,7 +193,7 @@ test("a key of a provider no harness takes: its bots are unavailable, needing a 
   const { placed, unavailable } = placeEffective(agents, config);
   expect(placed.map(({ pet }) => pet)).toEqual(["good"]);
   // Said without the name its file holds; never among the keys a bot could run on.
-  expect(unavailable).toEqual([{ house: "work", pet: "on-gem", state: { kind: "unavailable", needs: "key", reason: "key 'gem' is of a provider no harness of this Household takes (one of: claude, garbled)" } }]);
+  expect(unavailable).toEqual([{ house: "work", pet: "on-gem", state: { kind: "unavailable", needs: "key", reason: "key 'gem' is of a provider no harness of this Household takes" } }]);
   const gateway = petKeys(placed, config.keys);
   expect(JSON.stringify(gateway)).not.toContain(gem.value);
   expect(Object.values(gateway.secrets)).toEqual(["sk-ant-oat01-fixture"]);
@@ -201,6 +201,6 @@ test("a key of a provider no harness takes: its bots are unavailable, needing a 
   expect(subscriptionOf(knownAgents(), { provider: "gemini", value: "claude-signin:acct" })).toBeUndefined();
   expect(subscriptionOf(knownAgents(), { provider: "anthropic", value: "claude-signin:acct" })?.agent.name).toBe("claude-code-tmux");
   // A key of a provider a harness takes, but not this bot's, is said as before.
-  expect(placeEffective(agents, household({ ...good, key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is of a provider no harness of this Household takes (one of: claude, garbled)");
+  expect(placeEffective(agents, household({ ...good, key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is of a provider no harness of this Household takes");
   expect(placeEffective(knownAgents(), household({ name: "x", key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is an openai key, and claude-code-tmux takes anthropic keys");
 });

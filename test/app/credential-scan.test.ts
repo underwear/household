@@ -278,6 +278,9 @@ test("write-only credentials: every route of the web API, every method, answers 
   // Owners, the allowlist, temporary grants, resources, sideworker profiles, the timezone.
   await scan("POST", `${W}/owners`, { platform: "telegram", id: "777", note: "Ann" }, 201);
   await scan("PATCH", `${W}/owners/telegram/777`, { note: "Ann B" }, 200);
+  await scan("POST", `${W}/owners`, { platform: "telegram", id: "778" }, 201);
+  const byRef = ((await (await f.call("GET", W)).json()) as { owners: { id: string; ref: string }[] }).owners.find(({ id }) => id === "778")!.ref;
+  await scan("DELETE", `${W}/owners/${byRef}`, undefined, 200);
   await scan("POST", `${W}/allow`, { host: "pypi.org" }, 200);
   await scan("POST", `${W}/allow/bulk`, { hosts: ["files.pythonhosted.org"] }, 200);
   await scan("GET", `${W}/resources`, undefined, 200);

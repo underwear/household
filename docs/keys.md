@@ -44,8 +44,8 @@ Two things do hold the values, on purpose:
 
 A key's provider belongs to the harnesses that take it. When `household.yaml` has a key of a provider no harness of this Household takes (its harness was removed, or the file comes from a newer Household), the rest still works:
 
-- **The key is kept and unused.** It stays in the file as you wrote it, and its value goes nowhere: no bot runs on it, and the admin shows nothing of the value. **Settings → Keys**, `house doctor` and the reload's warnings say why.
-- **Its bots are unavailable,** needing a key: stopped with everything of them kept, until the harness is back or you give them another key. Every other bot runs.
+- **The key is kept and unused.** Its values and comments stay in the file, and its value goes nowhere: no bot runs on it, and the admin shows nothing of the value. **Settings → Keys**, `house doctor` and the reload's warnings say why.
+- **Its bots are unavailable,** needing a key: stopped with everything of them kept, until the harness is back or you pick another key on each bot's **Harness** tab. Every other bot runs, and you can add, change and remove other keys meanwhile; the key itself can be removed once no bot names it.
 - **Saving refuses such a provider.** Household adds or changes a key only to a provider it has; editing the key's note or workspaces keeps its provider as it is.
 
 ## Set it up

@@ -68,6 +68,8 @@ export class AgentModels {
     const configured = await this.options.configured();
     const key = configured.keys.find(({ name }) => name === keyName);
     if (!key) throw new NotFoundError(`unknown key '${keyName}'`);
+    // Said without the provider's name: one this harness doesn't take may be anything the file holds.
+    if (!agent.providers.includes(key.provider)) throw new HouseholdError(`key '${keyName}' is not of a provider harness ${name} takes`);
     const use = agent.useKey(key.provider, key.value);
     if ("problem" in use) throw new HouseholdError(use.problem);
     const id = fingerprint(name, key);

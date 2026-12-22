@@ -299,7 +299,7 @@ async function list(paths: Paths): Promise<void> {
   for (const house of houses) {
     const allow = house.network.allow.map((entry) => `${formatEndpoint(entry)}${entry.reach ? " (granted in chat)" : ""}`).join(", ");
     const pets = house.pets.map((pet) => `${pet.name} (${pet.agent ?? DEFAULT_AGENT}${pet.model ? ` ${pet.model}` : ""}${pet.key ? `, key ${pet.key}` : ""}, "${petDisplay(pet)}")`).join(", ");
-    console.log(`${house.name}  allow: ${allow || "-"}  bots: ${pets || "-"}  owners: ${house.people.owners.map(({ platform, id }) => `${platform} ${id}`).join(", ") || "-"}`);
+    console.log(`${house.name}  allow: ${allow || "-"}  bots: ${pets || "-"}  owners: ${house.people.owners.map(({ platform, id }) => `${shownName(platform, "platform")} ${id}`).join(", ") || "-"}`);
     house.channels.forEach((channel, index) => {
       const first = defaultPet(channel);
       const placed = channel.pets.map((pet) => (pet === first && channel.pets.length > 1 ? `${pet} (default)` : pet)).join(", ");
