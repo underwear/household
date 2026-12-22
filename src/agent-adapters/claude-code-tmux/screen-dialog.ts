@@ -118,6 +118,17 @@ const askedText = (dialog: ScreenDialog) => (dialog.drawn ?? `${dialog.question}
 export const sameAsked = (a: ScreenDialog, b: ScreenDialog) => askedText(a) === askedText(b);
 
 /**
+ * Whether `next` shows something `original` did not: a line of its question or options (whitespace aside) that is
+ * nowhere in the original. Only that makes it another dialog: the same one partly redrawn (options blank, the
+ * footer still there), wrapped otherwise or cut short shows nothing new, and tells nothing.
+ */
+export function showsMore(next: ScreenDialog, original: ScreenDialog): boolean {
+  const known = askedText(original);
+  const lines = (next.drawn ?? `${next.question}\n${next.options.map(option => option.description ?? option.label).join("\n")}`).split("\n");
+  return lines.some(line => !RULE.test(line) && !known.includes(line.replace(/\s+/g, "")));
+}
+
+/**
  * Whether the dialog on a plain screen is drawn whole: its footer is there, so every option above it is too. A
  * partly drawn one tells nothing of what it will be.
  */
