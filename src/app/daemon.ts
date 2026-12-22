@@ -588,6 +588,7 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     // It, or its bot, cannot run now: its start waits for the reload that places it again, never rolled back.
     held: (house, pet) => unavailable.some((item) => item.house === house && item.pet === pet),
+    placed: (house, pet) => placed.some((item) => item.house === house && item.pet === pet),
     dispatch: (caller, to, task, ref) => houseMessages.send(caller, to, task, ref),
     releaseDelivery: (house, pet) => delivery.retry(house, pet),
     pendingMessages: (house, pet) => messages.unfinished(house, pet).filter(message => message.status === "received").length,

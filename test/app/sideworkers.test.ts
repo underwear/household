@@ -899,7 +899,8 @@ test("a worker whose bot becomes unavailable as it starts waits, kept, never rol
   let held = false;
   const discarded: string[] = [];
   // The reload its start runs makes its bot unavailable (a harness gone, a sign-in lost): it is not placed, so not ready.
-  const f = fixture({ held: () => held, reload: async () => { held = true; }, ready: async () => !held, discard: (house, name) => { discarded.push(`${house}/${name}`); } });
+  let reloads = 0;
+  const f = fixture({ held: () => held, placed: () => !held, reload: async () => { reloads++; held = true; }, ready: async () => !held, discard: (house, name) => { discarded.push(`${house}/${name}`); } });
   await spawned(f, parent, task);
   expect(f.workers.list("home")).toMatchObject([{ name: task.name }]);
   expect(f.store.get("sideworkers.v1")).toContain('"starting"');
@@ -911,11 +912,12 @@ test("a worker whose bot becomes unavailable as it starts waits, kept, never rol
   await restarted.started("home", task.name);
   restarted.stop();
   expect([discarded, restarted.list("home").map(({ name }) => name)]).toEqual([[], [task.name]]);
-  // Placed again: the reload's end resumes it, and it gets its task.
-  f.deps.reload = async () => {};
+  // Placed again: the reload's end resumes it from that placement (no reload of its own), and it gets its task.
   held = false;
+  const before = reloads;
   restarted.resumeStarts();
   await restarted.started("home", task.name);
+  expect(reloads).toBe(before);
   expect(f.sent).toEqual([{ house: "home", pet: task.name, text: task.task }, UP(task.name)]);
   expect(discarded).toEqual([]);
 });
