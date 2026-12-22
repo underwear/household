@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { Capabilities } from "../../src/app/capabilities";
@@ -20,7 +21,7 @@ const IN_VM = "hrku-scout-scan-in-vm-0123456789";
 test("write-only credentials: every route of the scout router answers 2xx somewhere in the scan, and no answer carries a stored value", async () => {
   const root = tempDir(), path = join(root, "config.yaml");
   await Bun.write(path, `version: ${CONFIG_VERSION}\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: { allow: [] }\n    features: { scouts: true }\n    pets:\n      sibling: {key: claude}\n    secrets:\n      github: {value: ${SECRET}, hosts: [api.github.com], env: GITHUB_TOKEN}\n`);
-  const config = new ConfigStore(path), store = new SqliteStore(join(root, "state.db"));
+  const config = new ConfigStore(path, knownChannelKinds()), store = new SqliteStore(join(root, "state.db"));
   const capabilities = new Capabilities(config, store, async () => {});
   const drafts = new ScoutDrafts({ config, store, capabilities, applied: async () => {}, announce: async () => ({ place: "p", ref: { id: 1 } as never }), rewrite: async () => {}, send: () => {}, title: (_h, pet) => pet });
   // What went into a run's VM comes back out of its install log, its logs and its screen: the router masks it.

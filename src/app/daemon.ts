@@ -108,7 +108,8 @@ import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fie
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys, type Keeper } from "./subscription-keys";
-import { channelBotKey, configCheck, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
+import { workspaceProblemReasons } from "../core/workspace-problems";
+import { channelBotKey, configCheck, householdConfig, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
 import type { ConnectorSummary } from "../core/connectors";
@@ -404,27 +405,31 @@ export async function startDaemon(deps: DaemonDeps) {
     return own ? lastGood.get(own.id) : undefined;
   };
   /**
-   * Why the workspace's config `house` (as written) cannot apply, from that config alone: an owner its platform cannot
-   * have, its enabled bots past its budget (`budgetProblems`, the rule saving refuses by too). Nothing of the runtime
-   * counts, so nothing a bot does (a sideworker it spawns) pauses its workspace. Undefined when it can apply.
+   * Why the workspace's config `house` (as written, read with the rest of `household`) cannot apply, from that config
+   * alone: an owner its platform cannot have, its enabled bots past its budget (`budgetProblems`, the rule saving
+   * refuses by too), what else keeps it from applying though the config reads (`workspaceProblems`: a channel's fields
+   * its kind refuses, a channel's bots, a volume, a capability or scout blueprint, two secrets on one variable; each by
+   * its place, never a value). Nothing of the runtime counts, so nothing a bot does (a sideworker it spawns) pauses its
+   * workspace. Undefined when it can apply.
    */
-  const workspaceVerdict = (house: House): string | undefined => {
-    const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house)];
+  const workspaceVerdict = (house: House, household: Pick<Household, "houses">): string | undefined => {
+    const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house), ...workspaceProblemReasons(household.houses, house.name)];
     return problems.length ? problems.join("; ") : undefined;
   };
   /**
-   * Why the workspace is paused, or would be by its config `house` as just read; changes nothing (what prunes asks it,
-   * a reload's own work included).
+   * Why the workspace is paused, or would be by its config `house` as just read (in `household`); changes nothing
+   * (what prunes asks it, a reload's own work included).
    */
-  const pausedNow = (house: string | House): string | undefined =>
-    typeof house === "string" ? heldHouses.get(house) : heldHouses.get(house.name) ?? workspaceVerdict(house);
+  const pausedNow = (...asked: [string] | [House, Pick<Household, "houses">]): string | undefined =>
+    asked.length === 1 ? heldHouses.get(asked[0]) : heldHouses.get(asked[0].name) ?? workspaceVerdict(asked[0], asked[1]);
   /**
    * `pausedNow`, for a reader outside the reload (an approval, a grant or secret update, an admission, the scout timer):
    * one that finds a config that would pause the workspace refuses its own action (fails closed) and queues a reload,
    * which alone pauses it. Only the reload changes what is paused: on its queue, nothing races it.
    */
-  const pausedReason = (house: string | House): string | undefined => {
-    const reason = pausedNow(house);
+  const pausedReason = (...asked: [string] | [House, Pick<Household, "houses">]): string | undefined => {
+    const [house] = asked;
+    const reason = pausedNow(...asked);
     if (reason !== undefined && typeof house !== "string" && !heldHouses.has(house.name)) askReload();
     return reason;
   };
@@ -626,7 +631,7 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   const sideworkers = new Sideworkers({
     otherAllocations: house => [...scouts.allocations(house), ...pets.resourceAllocations(house)],
-    store: records, agents, paused: (house) => pausedReason(house), frozen: (house) => pausedNow(house) !== undefined, place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
+    store: records, agents, paused: (house, household) => pausedReason(house, household), frozen: (house, household) => pausedNow(house, household) !== undefined, place: (house, pet, place) => chat.spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat.prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
     // In its parent's place: it is starting; then that it is up (with a button to its own thread), or why not; once closed, that it is finished.
     announce: (worker, text) => chat.announce(worker.house, worker.parent, text, undefined, worker.originPlace),
     threadLink: worker => chat.placeLink(worker.house, worker.name, worker.announcement?.place ?? worker.originPlace),
@@ -797,7 +802,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const settingUp = (house: string, pet: string) => scoutSetup.has(`${house}/${pet}`);
   const scouts = new Scouts({
     otherAllocations: house => [...sideworkers.allocations(house), ...pets.resourceAllocations(house)],
-    store: records, configured: () => config.load(), paused: (house) => pausedReason(house),
+    store: records, configured: () => config.load(), paused: (house, household) => pausedReason(house, household),
     place: (house,pet,place,byOwner)=>chat.spawnPlace(house,pet,place,byOwner),
     choose: (caller,card,signal,channel,origin,privately)=>privately?chat.ownerCard(caller.house,caller.pet,card,signal,undefined,undefined,chat.privateAdmission(caller.house,caller.pet)):chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
     prepare: async (run,values,inVm)=>{
@@ -805,7 +810,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const current=await config.load();
       const written=current.houses.find(house => house.name === run.house);
       // The same read its secrets come from: a workspace paused, or one this config would pause, gives none to a VM.
-      if(!written||pausedReason(written)!==undefined)throw new HouseholdError("its workspace is paused: nothing of the run is prepared");
+      if(!written||pausedReason(written,current)!==undefined)throw new HouseholdError("its workspace is paused: nothing of the run is prepared");
       const owned=written.secrets ?? [];
       inVm?.(scoutStorage.vmValues(run.house,run.definition,run.capabilities,owned));
       const material=await scoutStorage.prepare(run.house,run.id,run.definition,{capabilities:run.capabilities,values,ownedSecrets:owned,sharedSkills:await new HouseSkills(houseSkillsRoot(paths.stateDir)).ensure(run.house)});
@@ -1357,8 +1362,9 @@ export async function startDaemon(deps: DaemonDeps) {
     },
     // Its workspace's config as read now: one that would be paused is paused here, and grants nothing.
     paused: async (house) => {
-      const written = (await config.load()).houses.find(({ name }) => name === house);
-      return written !== undefined && pausedReason(written) !== undefined;
+      const household = await config.load();
+      const written = household.houses.find(({ name }) => name === house);
+      return written !== undefined && pausedReason(written, household) !== undefined;
     },
     // A scout's grants last for its run only: its card has no "forever" (its network is its capabilities').
     permanent: async (house, domain, pet, lan) => { if (pet && scouts.run(house, pet)) throw new Error("A scout's network comes from its capabilities"); await (lan ? config.allowHost(house, domain) : config.grantHost(house, domain)); },
@@ -1372,7 +1378,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const paused = new Set(heldHouses.keys());
       const household = { ...appliedHousehold, houses: appliedHousehold.houses.map((house) => {
         const now = latest.houses.find(({ name }) => name === house.name);
-        if (now && pausedReason(now) === undefined) return { ...house, network: now.network };
+        if (now && pausedReason(now, latest) === undefined) return { ...house, network: now.network };
         paused.add(house.name);
         return house;
       }) };
@@ -1399,7 +1405,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // goes at once.
     const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     const applied = (house: House) => (appliedHousehold?.houses.find(each => each.name === house.name)?.secrets ?? []).filter(secret => (house.secrets ?? []).some(each => same(each, secret)));
-    const latest = { ...written, houses: written.houses.map(house => pausedReason(house) === undefined ? house : { ...house, secrets: applied(house) }) };
+    const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
     const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), knownChannelKinds(), lastOf).placed;
@@ -2027,7 +2033,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // such a config already (`ConfigStore`): this is a hand edit's.
       const holding = new Map<string, string>();
       for (const house of written.houses) {
-        const reason = workspaceVerdict(house);
+        const reason = workspaceVerdict(house, written);
         if (reason !== undefined) holding.set(house.name, reason);
       }
       // Paused from this moment: its agents lose their access before anything else of this reload, a failure included.
@@ -2686,7 +2692,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   try {
     daemon = await startDaemon({
       paths,
-      config: new ConfigStore(paths.configFile, configCheck(knownAgents())),
+      config: householdConfig(paths.configFile, configCheck(knownAgents())),
       agents: knownAgents(),
       network,
       revocations,

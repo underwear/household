@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import type { ReloadReport, StatusReport } from "../../src/app/daemon";
@@ -85,7 +86,7 @@ test("a bot withheld for an overlapping share keeps its network grants: the hold
   seed.set("network.temporary-grants.v1", JSON.stringify([grant]));
   seed.close();
   // Its share now lies inside Household's own state: the reload withholds it.
-  await new ConfigStore(f.paths.configFile).putVolume(FIXTURE.house, "nas", { path: join(f.paths.stateDir, "inside"), access: "write", bots: [FIXTURE.bot] }, { create: true });
+  await new ConfigStore(f.paths.configFile, knownChannelKinds()).putVolume(FIXTURE.house, "nas", { path: join(f.paths.stateDir, "inside"), access: "write", bots: [FIXTURE.bot] }, { create: true });
   f.runtime.output = () => "READY";
   const daemon = await f.start();
   try {

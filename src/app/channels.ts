@@ -47,6 +47,15 @@ export function withBuiltinChannels(house: House): House {
   return { ...house, channels: [...house.channels.filter(({ kind }) => !builtinKinds.has(kind)), ...BUILTIN.map(({ kind, chat }): ChannelConfig => ({ kind, chat, token: "", pets }))] };
 }
 
+/**
+ * Why a channel this build cannot read is closed, in the owner's words (its kind as the config names it; never its
+ * fields): it stays in the config as it is, its places and history kept.
+ */
+export function unavailableWords(config: Pick<ChannelConfig, "kind" | "unavailable">): string {
+  if (config.unavailable?.cause === "fields") return "its settings are not ones its kind takes (saving it in Household says which); its workspace is paused until they are fixed";
+  return `this Household has no messenger for its kind '${config.kind}' (one removed, or the config is from a newer Household): it is unavailable and stays in the config as it is, its history kept`;
+}
+
 /** Where an HTTP endpoint listens, as its server is known: one per address and port. */
 const listenerKey = (config: ChannelConfig) => `${config.bindAddress ?? "127.0.0.1"}|${config.port}`;
 /** An HTTP endpoint the house may open: the beta is on there, and the port is not the daemon's own. */
@@ -87,9 +96,10 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
     const nextListeners = new Map<string, HttpListener>();
     /** The paths taken on each listener by this call's endpoints: `listener key/path`. */
     const routes = new Set<string>();
-    // What is not a bot token (a key pasted by mistake, an endpoint's token, …) is never sent to Telegram.
+    // What is not a bot token (a key pasted by mistake, an endpoint's token, …) is never sent to Telegram. A channel this
+    // build cannot read (`ChannelConfig.unavailable`: its kind unknown, its fields refused) holds no bot: it opens nothing.
     const wanted = houses.flatMap((house) =>
-      house.channels.map((config) => ({ house, config, token: config.kind !== "http-endpoint" && isBotToken(config.token) ? config.token : undefined })),
+      house.channels.map((config) => ({ house, config, token: !config.unavailable && config.kind !== "http-endpoint" && isBotToken(config.token) ? config.token : undefined })),
     );
     const listening = new Set(wanted.filter(({ house, config }) => config.kind === "http-endpoint" && httpAllowed(house, config, reserved)).map(({ config }) => listenerKey(config)));
     for (const [at, listener] of listeners) if (!listening.has(at)) void listener.close();
@@ -113,6 +123,10 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
         nextLogged.set(name, problem);
         if (logged.get(name) !== problem) events.error(`workspace ${house.name}, channel ${channelName(knownChannelKinds(), config)}: ${problem}; no chat there until a reload finds it fixed`);
       };
+      if (config.unavailable) {
+        refuse(unavailableWords(config));
+        continue;
+      }
       switch (config.kind) {
         case "web": {
           // Household's own: nothing to connect to, so the same channel for as long as the house is there.
@@ -229,7 +243,10 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
           (channel as TelegramChannel).setForwardGeneral(config.forwardGeneral === true);
           nextChannels.set(name, { token, channel });
           results.set(key, { channel });
+          break;
         }
+        // A kind this build lists but opens no channel of here: nothing to open.
+        default: refuse(unavailableWords({ ...config, unavailable: { cause: "kind" } }));
       }
     }
     for (const house of houses) if (!opened.has(house.name)) opened.set(house.name, new Map());

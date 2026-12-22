@@ -97,7 +97,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   let applyError: Error | undefined;
   let applyHold: Promise<void> | undefined;
   let statesError: Error | undefined;
-  const store = new ConfigStore(configFile, configCheck(knownAgents(), HOST));
+  const store = new ConfigStore(configFile, knownChannelKinds(), configCheck(knownAgents(), HOST));
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
@@ -276,7 +276,8 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     // Its permission modes as claude calls them, bypass by default.
     agents: expect.arrayContaining([{ name: "claude-code-tmux", terminal: true, dynamicModels: false, modelOptions: expect.any(Array), models: ["opus", "sonnet", "haiku", "fable"], defaultModel: "opus", modes: [{ id: "auto", label: "Auto" }, { id: "manual", label: "Manual" }, { id: "acceptEdits", label: "Accept edits" }, { id: "plan", label: "Plan" }, { id: "bypassPermissions", label: "Bypass permissions" }, { id: "dontAsk", label: "Don't ask" }], defaultMode: "bypassPermissions", settings: [expect.objectContaining({ key: "claudeAiConnectors", checkbox: true, petOnly: true, defaultLabel: "disabled" }), { key: "subagentModel", label: "Subagent model", description: expect.any(String), options: [{ id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" }], defaultLabel: "the bot's own model" }], providers: ["anthropic"] }]),
     // The kinds, with their own fields, as their adapters describe them; the web chat's is built in (no form offers it).
-    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint, webChat],
+    // Their own fields' schemas stay on the server: a form renders the fields as they are.
+    channelKinds: [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint, webChat].map(({ schema: _schema, ...spec }) => spec),
     platforms: [telegram, slack, http, web].map(({ valid: _valid, botOf: _bot, ...spec }) => spec), // its checks stay on the server
     providers: ["anthropic", "openai"],
     noteMax: 200,

@@ -1,6 +1,6 @@
 import { HouseholdError } from "../core/errors";
 import { findHouse } from "../core/household";
-import { ConfigStore } from "../infra/config-store";
+import { householdConfig } from "./kinds";
 import { askDaemonMicrosandbox, microvmRuntime } from "./runtime-services";
 import type { Paths } from "../infra/paths";
 import { DEFAULT_AGENT, knownAgents } from "./agents";
@@ -10,7 +10,7 @@ import { petContainer } from "../core/names";
 export async function attachPet(paths: Paths, houseName: string, petName: string): Promise<number> {
   // A fenced daemon, or one that cannot say: refused. A running one: its validated storage. None: a snapshot of its own.
   const daemon = await askDaemonMicrosandbox(paths);
-  const house = findHouse(await new ConfigStore(paths.configFile).load(), houseName);
+  const house = findHouse(await householdConfig(paths.configFile).load(), houseName);
   if (!house) throw new HouseholdError(`unknown workspace '${houseName}'`);
   const pet = house.pets.find((candidate) => candidate.name === petName);
   if (!pet) throw new HouseholdError(`unknown bot '${petName}' in workspace '${houseName}'`);

@@ -1,3 +1,4 @@
+import { knownChannelKinds } from "../../src/app/kinds";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -29,7 +30,7 @@ function setEnv(name: string, value: string | undefined) {
 async function household(status?: () => Promise<unknown>) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "keys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
-  const config = new ConfigStore(paths.configFile);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds());
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "fake" });
   writeFileSync(paths.database, "");

@@ -9,7 +9,7 @@ import type { Paths } from "../infra/paths";
 import { probeControl } from "../infra/control-socket";
 import { MicrosandboxStorageWatch, removeStalePins, resolveMsbExecutable, type BorrowedPin, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
 import { effectiveMsbFiles, msbIsolation, msbShareRefusal, physicalPath, reachOf, type MsbFile, type MsbReach } from "../infra/microsandbox-isolation";
-import { ConfigStore } from "../infra/config-store";
+import { householdConfig } from "./kinds";
 import { scoutRunsRoot } from "../infra/scout-storage";
 import type { Volume } from "../core/volumes";
 import type { Household } from "../core/household";
@@ -32,7 +32,7 @@ import { Revocations } from "./revocations";
  */
 export function botWritableHostPathsSync(paths: Paths, { shares = true }: { shares?: boolean } = {}): string[] {
   let household: Pick<Household, "houses"> = { houses: [] };
-  if (shares) try { household = new ConfigStore(paths.configFile).loadSync(); } catch (error) {
+  if (shares) try { household = householdConfig(paths.configFile).loadSync(); } catch (error) {
     throw new HouseholdError(`can't tell which folders bots can write to: ${(error as Error).message}`);
   }
   const areas = { homes: homesRoot(paths), houseSkills: houseSkillsRoot(paths.stateDir), scoutRuns: scoutRunsRoot(paths.stateDir) };

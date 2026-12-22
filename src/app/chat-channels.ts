@@ -8,7 +8,7 @@ import { expectId } from "../core/ids";
 import type { PostLook } from "../core/message";
 import type { EventLog } from "../infra/event-log";
 import type { ChatIds, ChatRecords, KeyValueStore } from "../infra/sqlite-store";
-import { withBuiltinChannels } from "./channels";
+import { unavailableWords, withBuiltinChannels } from "./channels";
 import { channelBotKey, implicitOwners, knownChannelKinds, knownPlatforms } from "./kinds";
 import { recorded } from "./recorded-channel";
 
@@ -181,7 +181,10 @@ export class ChatChannels {
     // Every house has the built-in channels (the web chat) besides what its config lists: added here only, so all of
     // Chat sees them and nothing else does.
     houses = houses.map(withBuiltinChannels);
-    const opened = this.open(houses.map((house) => (held.has(house.name) ? { ...house, channels: house.channels.filter((channel) => builtinKey(channelKey(channel))) } : house)));
+    // A paused workspace opens only its built-in web chat (`held`). A channel this build cannot read as the config has it
+    // (`ChannelConfig.unavailable`: its kind unknown, its fields refused) opens nothing, whoever opens channels: it stays
+    // in the house (its places, its last place kept), closed.
+    const opened = this.open(houses.map((house) => ({ ...house, channels: house.channels.filter((channel) => (held.has(house.name) ? builtinKey(channelKey(channel)) : !channel.unavailable)) })));
     const wanted = new Set(houses.map((house) => house.name));
     const stopping: Channel[] = [];
     const starting: { house: string; key: string; channel: Channel }[] = [];
@@ -193,7 +196,15 @@ export class ChatChannels {
     for (const house of houses) {
       this.mintChannels(house);
       const before = this.lines.get(house.name)?.channels ?? new Map<string, Channel>();
+      const said = this.lines.get(house.name)?.problems;
       const line: Line = { house, channels: new Map(), problems: new Map() };
+      for (const config of house.channels) {
+        if (!config.unavailable) continue;
+        const key = channelKey(config), problem = unavailableWords(config);
+        line.problems.set(key, problem);
+        // Said once, as it becomes so: a reload that finds it the same says nothing new.
+        if (said?.get(key) !== problem) this.events.error(`workspace ${house.name}, channel ${channelName(knownChannelKinds(), config)}: ${problem}`);
+      }
       for (const [key, opening] of opened.get(house.name) ?? []) {
         if (opening.problem !== undefined) {
           line.problems.set(key, opening.problem);
@@ -204,7 +215,8 @@ export class ChatChannels {
         line.channels.set(key, channel);
         if (before.get(key) !== channel) starting.push({ house: house.name, key, channel });
       }
-      if (held.has(house.name)) for (const channel of house.channels) if (!builtinKey(channelKey(channel))) line.problems.set(channelKey(channel), HELD_CHANNEL);
+      // One this build cannot read says that (its own words, set above), paused or not.
+      if (held.has(house.name)) for (const channel of house.channels) if (!builtinKey(channelKey(channel)) && !channel.unavailable) line.problems.set(channelKey(channel), HELD_CHANNEL);
       const gone = [...before].filter(([key, channel]) => line.channels.get(key) !== channel).map(([, channel]) => channel);
       stopping.push(...gone);
       this.lines.set(house.name, line);

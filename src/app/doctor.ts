@@ -7,8 +7,10 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { placePets, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
+import { unavailableWords } from "./channels";
 import { knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { budgetProblems } from "../core/resources";
+import { workspaceProblemReasons } from "../core/workspace-problems";
 import { pausedWords } from "../core/resource-state";
 import type { StatusReport } from "./daemon";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
@@ -93,7 +95,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     // A workspace whose config cannot apply holds up no other: said on its own (what the daemon did with it, below,
     // replaces this when it runs).
     for (const house of household.houses) {
-      const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house)];
+      const problems = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house), ...workspaceProblemReasons(household.houses, house.name)];
       if (problems.length) findings.push({ ok: false, text: `${configCannotApply(house.name)}${problems.join("; ")} (Household pauses it until this is fixed: its bots wait)` });
     }
     // Each bot that cannot run as configured holds up nothing else: said on its own, with what it needs.
@@ -102,6 +104,9 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     }
     for (const house of household.houses) {
       for (const channel of house.channels) {
+        // One this build cannot read: said as the daemon says it (its fields' problem is the workspace's, above).
+        if (channel.unavailable?.cause === "kind") findings.push({ ok: true, warning: true, text: `channel ${channelName(knownChannelKinds(), channel)} of workspace ${house.name}: ${unavailableWords(channel)}` });
+        if (channel.unavailable) continue;
         const platform = platformOf(knownChannelKinds(), channel.kind);
         if ((channel.kind !== "telegram-private" && channel.kind !== "telegram-dm") || !platform || house.people.owners.some((owner) => sameOwner(owner, { platform, id: channel.chat }))) continue;
         const text = `channel ${channelName(knownChannelKinds(), channel)} of workspace ${house.name}: its chat ${channel.chat} is not among the owners, so its person is a guest there (\`house owner add ${house.name} ${platform} ${channel.chat}\` if they are yours)`;

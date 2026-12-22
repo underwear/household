@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { installKeyFile, installKeyProblem } from "../infra/secrets";
-import { ConfigStore } from "../infra/config-store";
+import { householdConfig } from "./kinds";
 import { schemaVersion } from "../infra/db-snapshot";
 import { copyPlainTree } from "../infra/plain-tree";
 import { SCHEMA_VERSION } from "../infra/sqlite-store";
@@ -90,7 +90,7 @@ export async function importHousehold(
     // Checked as a start would check it, before anything here moves: a key the daemon would refuse is no restore.
     const keyProblem = key ? installKeyProblem(readFileSync(key)) : undefined;
     if (keyProblem) throw new HouseholdError(`the backup's ${BACKUP.installKey} ${keyProblem}: nothing was restored (remove it from the archive to restore without it: a new one is made on start)`);
-    const household = await new ConfigStore(config).load();
+    const household = await householdConfig(config).load();
     const schema = schemaVersion(database);
     if (schema > SCHEMA_VERSION) {
       throw new HouseholdError(`the backup's database has schema ${schema}, newer than this Household knows (${SCHEMA_VERSION}): update Household first`);

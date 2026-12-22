@@ -1,6 +1,7 @@
 // Deletion by intent (B5): only what the owner (or a helper's own end) asked to delete goes, only the VM and disk it
 // identified, and it goes for good, across failures and restarts; anything else of this Household's no longer placed
 // is stopped and kept.
+import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, spyOn, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import type { StatusReport } from "../../src/app/daemon";
@@ -362,7 +363,7 @@ test("deleting a workspace deletes every VM of it: its bot's, its sideworker's, 
   const f = await householdFixture();
   const { daemon, scout } = await started(f);
   try {
-    const config = new ConfigStore(f.paths.configFile);
+    const config = new ConfigStore(f.paths.configFile, knownChannelKinds());
     await config.addPet(FIXTURE.house, "desk", { agent: "fake-harness", key: "fake" });
     await callControl(f.paths.socket, "/reload");
     await waitFor(() => f.runtime.containers.has(vmOf("desk")), 5000);
@@ -396,7 +397,7 @@ test("a bot put back under the name of one whose deletion is still asked gets a 
     expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("stopped");
     // Put back (by hand), the runtime working again: the deletion is carried out first, then the bot starts afresh.
     f.runtime.removeContainer = remove;
-    await new ConfigStore(f.paths.configFile).addPet(FIXTURE.house, FIXTURE.bot, { title: "Sibling", agent: "fake-harness", key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, FIXTURE.bot, { title: "Sibling", agent: "fake-harness", key: "fake" });
     f.runtime.calls = [];
     await callControl(f.paths.socket, "/reload");
     expect(f.runtime.calls.filter((call) => call.endsWith(vmOf(FIXTURE.bot)) || call.endsWith(diskOf(FIXTURE.bot)))).toEqual([`rm ${vmOf(FIXTURE.bot)}`, `rm disk ${diskOf(FIXTURE.bot)}`, `run ${vmOf(FIXTURE.bot)}`]);
@@ -419,7 +420,7 @@ async function removedWhileBusy(f: HouseholdFixture) {
   expect(await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`)).toMatchObject({ status: 200, body: { deleting: [FIXTURE.bot] } });
   return { daemon, restore: () => { f.runtime.removeContainer = remove; } };
 }
-const putBack = (f: HouseholdFixture, pet: string = FIXTURE.bot) => new ConfigStore(f.paths.configFile).addPet(FIXTURE.house, pet, { title: "Sibling", agent: "fake-harness", key: "fake" });
+const putBack = (f: HouseholdFixture, pet: string = FIXTURE.bot) => new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, pet, { title: "Sibling", agent: "fake-harness", key: "fake" });
 
 test("a deletion is done the moment its VM and disk are gone: a placement failing after it, or a crash before the placement, never deletes the replacement", async () => {
   const f = await householdFixture();
@@ -456,7 +457,7 @@ test("a deletion that keeps failing holds back only its name: put back, the bot 
   const { daemon, restore } = await removedWhileBusy(f);
   try {
     await putBack(f);
-    await new ConfigStore(f.paths.configFile).addPet(FIXTURE.house, "desk", { title: "Desk", agent: "fake-harness", key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, "desk", { title: "Desk", agent: "fake-harness", key: "fake" });
     const reloaded = await callControl<{ warnings: string[] }>(f.paths.socket, "/reload");
     expect(reloaded!.warnings).toContain(`workspace ${FIXTURE.house}: bot ${FIXTURE.bot} is not started until its old VM is deleted (house doctor says how that goes)`);
     expect(f.runtime.containers.get(vmOf("desk"))?.state).toBe("running");
@@ -488,7 +489,7 @@ async function cutOff(f: HouseholdFixture, crash: "before" | "unmarked" | "writt
   const vm = identityOf(f.runtime.containers.get(vmOf(FIXTURE.bot))!);
   await daemon.stop();
   let ids: string[] = [];
-  await new ConfigStore(f.paths.configFile).removePet(FIXTURE.house, FIXTURE.bot, {
+  await new ConfigStore(f.paths.configFile, knownChannelKinds()).removePet(FIXTURE.house, FIXTURE.bot, {
     beforeWrite: (evidence) => {
       ids = f.read((store) => new Deletions(store).propose([{ house: FIXTURE.house, pet: FIXTURE.bot, reason: "bot", role: "bot", vm }], evidence));
       if (crash === "before") throw new Error("crashed before the write");
@@ -515,7 +516,7 @@ test("a removal cut off, then the config edited by hand (the bot put back, or re
   for (const [crash, edit] of [["written", "put back"], ["before", "removed by hand"], ["unmarked", "none"]] as const) {
     const f = await householdFixture();
     const vm = await cutOff(f, crash);
-    const config = new ConfigStore(f.paths.configFile);
+    const config = new ConfigStore(f.paths.configFile, knownChannelKinds());
     if (edit === "put back") await putBack(f);
     if (edit === "removed by hand") await config.removePet(FIXTURE.house, FIXTURE.bot); // the very text the edit would have written
     const daemon = await f.start();
@@ -577,7 +578,7 @@ test("a removal that arrives while a reload is creating the VM waits for it, and
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let creating = false;
     f.runtime.runContainer = async (spec) => { if (spec.name === vmOf("desk")) { creating = true; await gate; } return run(spec); };
-    await new ConfigStore(f.paths.configFile).addPet(FIXTURE.house, "desk", { title: "Desk", agent: "fake-harness", key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, "desk", { title: "Desk", agent: "fake-harness", key: "fake" });
     const reloading = callControl(f.paths.socket, "/reload");
     await waitFor(() => creating, 5000);
     const removing = f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/desk?files=keep`);
@@ -648,7 +649,7 @@ test("with records of what to delete it cannot read, the daemon starts and delet
     expect(f.runtime.disks.has(diskOf(FIXTURE.worker))).toBe(true);
     const refused = await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=keep`);
     expect(refused!.status).toBe(400);
-    expect((await new ConfigStore(f.paths.configFile).load()).houses[0]!.pets.map(({ name }) => name)).toEqual([FIXTURE.bot]);
+    expect((await new ConfigStore(f.paths.configFile, knownChannelKinds()).load()).houses[0]!.pets.map(({ name }) => name)).toEqual([FIXTURE.bot]);
     expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("running");
     const status = await callControl<StatusReport>(f.paths.socket, "/status");
     expect(status!.deletionRecords).toEqual({ entries: 0, broken: true });
@@ -676,11 +677,11 @@ test("a sideworker cannot take the name of a VM of this Household in the live in
     expect(refused.isError).toBe(true);
     expect(refused.content[0].text).toContain("taken by a VM or an agent");
     // The bot itself, gone from the YAML but still placed until the next reload.
-    await new ConfigStore(f.paths.configFile).addPet(FIXTURE.house, "sw-desk", { title: "Desk", agent: "fake-harness", key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, "sw-desk", { title: "Desk", agent: "fake-harness", key: "fake" });
     await callControl(f.paths.socket, "/reload");
     await waitFor(() => f.runtime.containers.has(vmOf("sw-desk")), 5000);
     f.runtime.containers.delete(vmOf("sw-desk")); // not even a VM any more: placed is enough
-    await new ConfigStore(f.paths.configFile).removePet(FIXTURE.house, "sw-desk");
+    await new ConfigStore(f.paths.configFile, knownChannelKinds()).removePet(FIXTURE.house, "sw-desk");
     const placed = await spawn("sw-desk");
     expect(placed.isError).toBe(true);
     expect(placed.content[0].text).toContain("taken by a VM or an agent");
@@ -812,7 +813,7 @@ test("a sideworker is admitted on the reload queue: a bot a running reload place
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let holding = false;
     f.gateway.reconcile = async (...args: Parameters<typeof reconcile>) => { if (!holding) { holding = true; await gate; } return reconcile(...args); };
-    const config = new ConfigStore(f.paths.configFile);
+    const config = new ConfigStore(f.paths.configFile, knownChannelKinds());
     await config.addPet(FIXTURE.house, "sw-x", { title: "X", agent: "fake-harness", key: "fake" });
     const reloading = callControl(f.paths.socket, "/reload");
     await waitFor(() => holding, 5000);

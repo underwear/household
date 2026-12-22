@@ -2,10 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { knownAgents } from "../app/agents";
-import { configCheck } from "../app/kinds";
+import { configCheck, householdConfig } from "../app/kinds";
 import { backUpBeforeMigrating, inspectMigrations, listBackups, migrateHousehold, restoreBackup, type MigrationReport } from "../app/migrations";
 import { HouseholdError } from "../core/errors";
-import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { SqliteStore } from "../infra/sqlite-store";
@@ -51,7 +50,7 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     if (!values.json) console.log(`config and database copied to ${dir}`);
     const store = new SqliteStore(paths.database); // its schema migrates as it opens
     try {
-      const ran = await migrateHousehold({ config: new ConfigStore(paths.configFile, configCheck(knownAgents())), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : console.log });
+      const ran = await migrateHousehold({ config: householdConfig(paths.configFile, configCheck(knownAgents())), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : console.log });
       const dataProblems = store.dataProblems.map((problem) => problem.error.message);
       if (values.json) console.log(JSON.stringify({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database, ...(dataProblems.length ? { dataProblems } : {}) }, null, 2));
       else {

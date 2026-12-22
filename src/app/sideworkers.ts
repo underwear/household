@@ -119,12 +119,13 @@ export interface SideworkerDeps {
    * Why the workspace (its config `house`, as just read) is paused: its config cannot apply, its agents wait. No worker
    * is admitted in it meanwhile. Undefined when it runs.
    */
-  paused?(house: House): string | undefined;
+  paused?(house: House, household: Pick<Household, "houses">): string | undefined;
   /**
-   * Whether the workspace (its config `house`, as given) is paused or would be: its config drives no cleanup then, so
-   * a worker whose bot it no longer lists is kept (not placed) until the config is fixed. Asks nothing of the runtime.
+   * Whether the workspace (its config `house`, as given, in `household`) is paused or would be: its config drives no
+   * cleanup then, so a worker whose bot it no longer lists is kept (not placed) until the config is fixed. Asks nothing
+   * of the runtime.
    */
-  frozen?(house: House): boolean;
+  frozen?(house: House, household: Pick<Household, "houses">): boolean;
   reload(): Promise<unknown>;
   /**
    * The worker's VM and Docker disk are to go (a deletion intent, app/deletions.ts): said before the reload that
@@ -287,7 +288,7 @@ export class Sideworkers {
    * `frozen`: the workspaces paused, as the caller decided it (a reload, by its own verdict); none given, as `frozen`
    * (the dependency) says of each.
    */
-  expanded(configured: Household, frozen: ReadonlySet<string> = new Set(configured.houses.filter(house => this.deps.frozen?.(house)).map(house => house.name))): Household {
+  expanded(configured: Household, frozen: ReadonlySet<string> = new Set(configured.houses.filter(house => this.deps.frozen?.(house, configured)).map(house => house.name))): Household {
     // A paused workspace's workers all stay, whatever its config lists; those whose bot it lacks are not placed.
     const valid = this.records.filter(worker => frozen.has(worker.house) || configured.houses.some(house => house.name === worker.house && house.pets.some(pet => pet.name === worker.parent)));
     if (valid.length !== this.records.length) {
@@ -376,7 +377,7 @@ export class Sideworkers {
       const house = config.houses.find(item => item.name === caller.house);
       const parent = house?.pets.find(item => item.name === caller.pet);
       if (!house || !parent || parent.enabled === false) throw new HouseholdError("Only an enabled bot may spawn sideworkers");
-      if (this.deps.paused?.(house) !== undefined) throw new HouseholdError(PAUSED);
+      if (this.deps.paused?.(house, config) !== undefined) throw new HouseholdError(PAUSED);
       if (!houseFeatures(house).sideworkers) throw new HouseholdError("Sideworkers are disabled in this workspace. Ask your human to enable them in Workspace Settings.");
       if (input.profile !== undefined && (typeof input.profile !== "string" || !input.profile)) throw new HouseholdError("profile must name a configured workspace sideworker profile");
       const selected = input.profile === undefined ? parent : house.sideworkerProfiles?.find(profile => profile.name === input.profile);
@@ -448,9 +449,10 @@ export class Sideworkers {
       await (this.deps.admit ?? (job => job()))(async () => {
         if (await this.deps.reserved?.(caller.house, name, caller.pet)) throw new HouseholdError(taken);
         // The saved config as it is after that wait: from here to the record taking the name there is no await.
-        const latest = (await this.deps.configured()).houses.find(h => h.name === caller.house);
+        const now = await this.deps.configured();
+        const latest = now.houses.find(h => h.name === caller.house);
         if (!latest) throw new HouseholdError("Workspace was removed");
-        if (this.deps.paused?.(latest) !== undefined) throw new HouseholdError(PAUSED);
+        if (this.deps.paused?.(latest, now) !== undefined) throw new HouseholdError(PAUSED);
         if (latest.pets.some(pet => pet.name === name) || this.worker(caller.house, name)) throw new HouseholdError("This worker name is in use by a running sideworker or a bot; close it first or choose another name");
         // Still the bot that asked, and active: one deleted (or put in another's place) meanwhile spawns nothing.
         stillAsked();
