@@ -74,7 +74,7 @@ test("each problem is said in plain words: no docker or openssl, a config others
 
   // Its only key gone, by hand: the config check says so.
   writeFileSync(paths.configFile, (await Bun.file(paths.configFile).text()).replace(/keys:\n(  .*\n)+/, ""));
-  expect((await check()).some((finding) => !finding.ok && finding.text.includes("bot work/sibling: unknown key 'claude' (the Household has none: add one under keys:)"))).toBe(true);
+  expect((await check()).some((finding) => !finding.ok && finding.text.includes("bot work/sibling: unavailable, needs its key: unknown key 'claude' (the Household has none: add one under keys:)"))).toBe(true);
 });
 
 test("a private chat without owners is a warning, not a config or reload failure", async () => {
@@ -88,20 +88,25 @@ test("a private chat without owners is a warning, not a config or reload failure
   expect(findings.every((finding) => finding.ok)).toBe(true);
 });
 
-test("an invalid config fails its check and skips the bots it would name", async () => {
+test("a bot that cannot run fails its own finding; the config is valid and the other bots are checked", async () => {
   const { paths, check } = await setup(healthy);
   writeFileSync(paths.configFile, "houses:\n  work:\n    pets:\n      sibling: { agent: codex }\n    network: { allow: [] }\n", { mode: 0o600 });
   const findings = await check();
-  expect(findings.map((finding) => finding.ok)).toEqual([true, true, true, true, false, true]);
-  expect(findings[4]!.text).toContain("bot work/sibling: unknown harness 'codex'");
+  const config = findings.find((finding) => finding.text.startsWith("config:"))!;
+  expect([config.ok, config.text.includes("config: valid, workspaces: work, bots: 0 (and 1 that cannot run)")]).toEqual([true, true]);
+  const bot = findings.find((finding) => finding.text.startsWith("bot work/sibling"))!;
+  expect([bot.ok, bot.text.includes("bot work/sibling: unavailable, needs its harness: unknown harness 'codex'")]).toEqual([false, true]);
 });
 
-test("every bot that cannot run is named in the config failure, one line each, in the words of before", async () => {
+test("every bot that cannot run is named, one finding each, with what it needs", async () => {
   const { paths, check } = await setup(healthy);
   mkdirSync(dirname(paths.configFile), { recursive: true });
   writeFileSync(paths.configFile, "houses:\n  work:\n    pets:\n      sibling: { agent: codex }\n      cousin: {}\n    network: { allow: [] }\n", { mode: 0o600 });
-  const config = (await check()).find((finding) => finding.text.startsWith("config:"));
-  expect(config).toEqual({ ok: false, text: "config: bot work/sibling: unknown harness 'codex' (known harnesses: claude-code-tmux, codex-app-server)\nbot work/cousin: no key: name the key it runs on (key:; the Household has none: add one under keys:)" });
+  const bots = (await check()).filter((finding) => finding.text.startsWith("bot work/")).map((finding) => finding.text.split(" (one that ran")[0]);
+  expect(bots).toEqual([
+    "bot work/sibling: unavailable, needs its harness: unknown harness 'codex' (known harnesses: claude-code-tmux, codex-app-server)",
+    "bot work/cousin: unavailable, needs its key: no key: name the key it runs on (key:; the Household has none: add one under keys:)",
+  ]);
 });
 
 test("a Telegram that does not answer is unreachable, not a refusal", async () => {

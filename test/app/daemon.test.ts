@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from "node:path";
 import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
+import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import type { AgentAdapter } from "../../src/core/agent";
 import { openChannels } from "../../src/app/channels";
 import type { Opened } from "../../src/app/chat";
 import { WebChannel } from "../../src/channel-adapters/web";
@@ -629,32 +631,104 @@ test("pets come up; the house gets the hosts its pets' keys go to; each pet's ke
   expect(runtime.containers.has("household.work.sibling")).toBe(true); // pets outlive the daemon
 });
 
-test("a pet without a key, or with one that is not its agent's, fails the reload before any container changes", async () => {
+/** A harness like Claude Code's under another name, its session in a file of its own (one a reset would clear). */
+const tester = (withoutToken: "empty" | "refuse" = "empty"): AgentAdapter => ({ ...claudeCodeTmux, name: "tester", sessionFile: ".tester-session", subscription: { ...claudeCodeTmux.subscription!, withoutToken } });
+
+/** What the daemon's status says each bot that cannot run as configured needs, and which run on their last working settings. */
+const placement = async (paths: ReturnType<typeof resolvePaths>) => {
+  const report = (await status(paths.socket))!;
+  return { unavailable: (report.unavailable ?? []).map(({ pet, needs }) => `${pet}: ${needs}`), onLast: (report.onLast ?? []).map(({ pet, needs }) => `${pet}: ${needs}`), states: Object.fromEntries(report.pets.map(({ pet, state }) => [pet, state])) };
+};
+
+test("one bot's wrong model or key holds up no other: it keeps its last working model, or is stopped and kept; once fixed it runs again", async () => {
   const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
+  await config.addPet("work", "chair", { key: "claude" });
   const daemon = await startDaemon(deps);
   try {
     runtime.calls = [];
-    await Bun.write(paths.configFile, "keys:\n  a: {provider: anthropic, value: sk-ant-oat01-a}\n  b: {provider: anthropic, value: sk-ant-oat01-b}\n  gpt: {provider: openai, value: sk-x}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling:\n      chair: {key: gpt}\n");
-    const failed = callControl(paths.socket, "/reload");
-    await expect(failed).rejects.toThrow("bot work/sibling: no key: name the key it runs on (key:; one of: a, b)");
-    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("bot work/chair: key 'gpt' is an openai key, and claude-code-tmux takes anthropic keys");
-    expect(runtime.calls).toEqual([]);
+    const keys = `keys:\n  claude: {provider: anthropic, value: ${KEY}}\n  gpt: {provider: openai, value: sk-x}\n`;
+    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude, model: opus-typo}\n      chair: {key: gpt}\n      cousin: {key: claude}\n`);
+    const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
+    expect(warnings).toContain("workspace work: bot sibling runs on its last working model: unknown model 'opus-typo' for harness claude-code-tmux (its models: opus, sonnet, haiku, fable)");
+    expect(warnings).toContain("workspace work: bot chair is unavailable: needs its key: key 'gpt' is an openai key, and claude-code-tmux takes anthropic keys");
+    // The new bot starts; the one with a typo runs on as it was; the one that cannot run is stopped, its VM kept.
+    expect(runtime.calls).toContain("run household.work.cousin");
+    expect(runtime.calls.filter((call) => call.endsWith("household.work.sibling"))).toEqual([]);
+    expect(runtime.calls).toContain("stop household.work.chair");
+    expect(runtime.calls.filter((call) => call.startsWith("rm"))).toEqual([]);
+    expect(runtime.containers.get("household.work.chair")!.state).toBe("stopped");
+    expect(await placement(paths)).toEqual({ unavailable: ["chair: key"], onLast: ["sibling: model"], states: { sibling: "running", cousin: "running", chair: "unavailable" } });
+    expect(policyOf(paths).keys!.map(({ pet }) => pet)).toEqual(["sibling", "cousin"]);
+
+    // Fixed: the next reload starts it again, and the typo's bot moves to the model it names now.
+    runtime.calls = [];
+    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude, model: sonnet}\n      chair: {key: claude}\n      cousin: {key: claude}\n`);
+    expect((await callControl<ReloadReport>(paths.socket, "/reload"))!.warnings.filter((warning) => warning.includes("unavailable") || warning.includes("last working"))).toEqual([]);
+    expect(runtime.calls).toContain("start household.work.chair");
+    expect(await placement(paths)).toEqual({ unavailable: [], onLast: [], states: { sibling: "running", chair: "running", cousin: "running" } });
   } finally {
     await daemon.stop();
   }
 });
 
-test("an unknown agent fails the reload before any container changes", async () => {
-  const { paths, config, runtime, deps } = setup();
+test("a bot whose harness is gone is stopped, never removed nor its session reset; its grants and queue stay, and it runs again with its harness", async () => {
+  const { paths, config, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  Object.assign(runtime, { resetSession: async (_volume: unknown, file: string) => { runtime.calls.push(`reset ${file}`); } });
+  const agents = new Map(knownAgents()).set("tester", tester());
   await config.createHouse("work");
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude", agent: "tester" });
+  await config.addPet("work", "chair", { title: "Chair", key: "claude" });
+  await connect(config, "work");
+  const daemon = await startDaemon({ ...deps, agents, networkResolve: async () => ["140.82.112.6"] });
+  try {
+    const channel = channels.get("work")!;
+    const before = channel.calls.length;
+    const pending = callMcp(paths, "sibling", { method: "tools/call", params: { name: "network_request", arguments: { domain: "api.github.com", reason: "GitHub API for the requested issue lookup" } } });
+    await waitFor(() => channel.calls.slice(before).some((line) => line.includes("wants to reach api.github.com</b>")));
+    await channel.press(`post-${channel.calls.length}`, 0, "Allow 15 min");
+    expect(JSON.parse((await pending).result.content[0].text).status).toBe("temporary");
+    const grants = async () => (await status(paths.socket))!.subjects[0]!.grants!.map(({ pet, entry }) => `${pet} ${entry.host}`);
+
+    agents.delete("tester");
+    runtime.calls = [];
+    const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
+    expect(warnings).toContain("workspace work: bot sibling is unavailable: needs its harness: unknown harness 'tester' (known harnesses: claude-code-tmux, codex-app-server)");
+    expect(runtime.calls).toEqual(["stop household.work.sibling"]); // stopped: not removed, its session not reset
+    expect(runtime.containers.get("household.work.sibling")!.state).toBe("stopped");
+    expect(await placement(paths)).toEqual({ unavailable: ["sibling: harness"], onLast: [], states: { chair: "running", sibling: "unavailable" } });
+    expect(await grants()).toEqual(["sibling api.github.com"]);
+    expect(policyOf(paths).tokens.map(({ pet }) => pet)).toEqual(["chair"]);
+    // What reaches it meanwhile is kept in its queue, and its sender is told it waits.
+    expect(await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "when you are back" })).toMatchObject({ queued: 1, waiting: true });
+    expect(deps.messages.unfinished("work", "sibling").map(({ text, status }) => `${status} ${text}`)).toEqual(["received when you are back"]);
+
+    agents.set("tester", tester());
+    runtime.calls = [];
+    expect((await callControl<ReloadReport>(paths.socket, "/reload"))!.warnings.filter((warning) => warning.includes("unavailable"))).toEqual([]);
+    expect(runtime.calls.filter((call) => call.endsWith("household.work.sibling") && !call.startsWith("launch"))).toEqual(["start household.work.sibling"]); // its own VM, started again
+    await waitFor(() => runtime.execs.includes("household.work.sibling: tmux load-buffer -b household - < when you are back"));
+    expect(await placement(paths)).toEqual({ unavailable: [], onLast: [], states: { sibling: "running", chair: "running" } });
+    expect(await grants()).toEqual(["sibling api.github.com"]);
+    expect(runtime.calls.filter((call) => call.startsWith("reset") || call.startsWith("rm"))).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 15_000);
+
+test("the daemon starts with a bot that cannot run: the others run, and its messages are kept until it can", async () => {
+  const { paths, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await Bun.write(paths.configFile, `daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {agent: tester, key: claude}\n      chair: {key: claude}\n`);
   const daemon = await startDaemon(deps);
   try {
-    await Bun.write(paths.configFile, "houses:\n  work:\n    network: {allow: []}\n    pets:\n      x: {agent: codex}\n");
-    runtime.calls = [];
-    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("bot work/x: unknown harness 'codex'");
-    expect(runtime.calls).toEqual([]);
+    expect(await placement(paths)).toEqual({ unavailable: ["sibling: harness"], onLast: [], states: { chair: "running", sibling: "unavailable" } });
+    expect(runtime.containers.has("household.work.sibling")).toBe(false);
+    expect(await callControl(paths.socket, "/send", { house: "work", pet: "sibling", text: "hello" })).toMatchObject({ queued: 1, waiting: true });
+    expect(deps.messages.unfinished("work", "sibling").map(({ text }) => text)).toEqual(["hello"]);
   } finally {
     await daemon.stop();
   }
