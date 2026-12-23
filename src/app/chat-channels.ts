@@ -47,8 +47,10 @@ export type Target = { spot: Spot; problem?: undefined } | { spot?: undefined; p
 /** How many posts' first looks are kept for Chat to record (`initialLook`): the newest; one nobody records expires. */
 const INITIAL_LOOKS = 1000;
 
-/** Whether a channel key (`channelKey`: its kind, then its chat) is a built-in channel's (the web chat's). */
-const builtinKey = (key: string) => knownChannelKinds().get(key.slice(0, key.indexOf(":")))?.builtin === true;
+/** The kind a channel key (`channelKey`: its kind, then its chat) names; empty for what is no key. */
+const kindOfKey = (key: string) => (key.includes(":") ? key.slice(0, key.indexOf(":")) : "");
+/** Whether a channel key is a built-in channel's (the web chat's). */
+const builtinKey = (key: string) => knownChannelKinds().get(kindOfKey(key))?.builtin === true;
 
 /** Why a paused workspace's channel is not open (`setHouses`' `held`). */
 const HELD_CHANNEL = "not open while its workspace is paused";
@@ -443,22 +445,26 @@ export class ChatChannels {
 
   /**
    * How far Household trusts a sender who wrote through channel `via` (its key): one of the house's owners, as one of
-   * its open channels knows them, or a guest. An owner every house has without config (`implicitOwners`: the web
-   * chat's admin) counts only when `via` is a built-in channel of their platform: another channel's sender who goes by
-   * the same handle is a guest.
+   * its open channels knows them, or a guest. Only the channels on `via`'s platform are asked, and only of the owners
+   * on that platform: a messenger's word on who someone is never reaches another messenger's senders, however loosely
+   * it tells its own apart. An owner every house has without config (`implicitOwners`: the web chat's admin) counts
+   * only when `via` is a built-in channel of their platform: another channel's sender who goes by the same handle is a
+   * guest.
    */
   trust(house: string, ref: SenderRef, via: string): Trust {
     const line = this.lines.get(house);
     if (!line) return "guest";
+    // The platform of the channel the message came through, by its key (a channel since removed keeps its kind there);
+    // none for a kind this build does not know: then no one is an owner (it fails closed).
+    const platform = platformOf(knownChannelKinds(), kindOfKey(via));
     // An owner is told apart by the open channels of their platform, each in its own terms; built-in channels know only their implicit owner.
     // One on a platform this build does not have is no one's: never matched (it fails closed).
-    if (trustOf(line.house.people, (owner) => knownPlatforms().has(owner.platform) &&
-      line.house.channels.some((config) => !builtinKey(channelKey(config)) && platformOf(knownChannelKinds(), config.kind) === owner.platform && line.channels.get(channelKey(config))?.isSender(ref, owner.id) === true),
+    if (platform !== undefined && trustOf(line.house.people, (owner) => owner.platform === platform && knownPlatforms().has(owner.platform) &&
+      line.house.channels.some((config) => !builtinKey(channelKey(config)) && platformOf(knownChannelKinds(), config.kind) === platform && line.channels.get(channelKey(config))?.isSender(ref, owner.id) === true),
     ) === "owner") return "owner";
     const through = builtinKey(via) ? line.house.channels.find((config) => channelKey(config) === via) : undefined;
     const channel = through && line.channels.get(via);
     if (!through || !channel) return "guest";
-    const platform = platformOf(knownChannelKinds(), through.kind);
     return implicitOwners(knownPlatforms()).some((owner) => owner.platform === platform && channel.isSender(ref, owner.id)) ? "owner" : "guest";
   }
 }

@@ -421,6 +421,36 @@ test("trust comes from the channel's ref of the sender and the house's owners, n
   await chat.stop();
 });
 
+test("a messenger that takes everyone for anyone makes no owner of another platform's sender: only channels on the platform of the one a message came through are asked", async () => {
+  const { chat, calls, opened } = setup();
+  // A DM (Telegram's) and a channel of another messenger whose `isSender` says yes to everything; an owner on each.
+  const SLOPPY: ChannelConfig = { kind: "slack-private", token: "xoxb-sloppy", appToken: "xapp-sloppy", chat: "T1:D1", pets: ["sibling"] };
+  const house = { ...work([DM, SLOPPY]), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "slack", id: "U1" }] } };
+  await chat.setHouses([house]);
+  const [dm, sloppy] = [opened[0]!, opened[1]!];
+  sloppy.isSender = () => true;
+  const guest = { ref: "fake.user.9" as SenderRef, name: "G" };
+  await dm.say(text("am I an owner?", { from: guest, place: SIBLING }));
+  expect(calls.at(-1)).toContain('"from":{"id":"p1","name":"G","trust":"guest"}');
+  const conversation = chat.conversation("work", "sibling")!;
+  expect(conversation.trust(guest.ref, "c1")).toBe("guest");
+  // The DM's own owner still is one; through the sloppy channel, its platform's owner is its word (its own senders only).
+  await dm.say(text("me", { place: SIBLING }));
+  expect(calls.at(-1)).toContain('"trust":"owner"');
+  expect(conversation.trust(guest.ref, "c2")).toBe("owner");
+  // With no owner on the DM's platform, nobody there is one, whatever the other channel says.
+  await chat.setHouses([{ ...house, people: { owners: [{ platform: "slack", id: "U1" }] } }]);
+  await dm.say(text("me again", { place: SIBLING }));
+  expect(calls.at(-1)).toContain('"trust":"guest"');
+  // An owner of another platform whose id this channel's sender happens to have is not this channel's owner.
+  await chat.setHouses([{ ...house, people: { owners: [{ platform: "slack", id: "9" }] } }]);
+  await dm.say(text("same id", { from: guest, place: SIBLING }));
+  expect(calls.at(-1)).toContain('"trust":"guest"');
+  // A key of no channel this build knows (a kind it lacks, or none at all) trusts nobody.
+  expect([conversation.trust(guest.ref, "matrix-room:x"), conversation.trust(guest.ref, "")]).toEqual(["guest", "guest"]);
+  await chat.stop();
+});
+
 test("chat-facing agent notifications are shown as Household notices in the pet's conversation", async () => {
   const { chat, opened } = setup();
   await chat.setHouses([work()]);
@@ -3163,9 +3193,10 @@ test("the web chat's owner is built in and counts only through it: another chann
   await chat.setHouses([work()]);
   await opened[0]!.say(text("still not", { from: { ref: "web.owner" as SenderRef, name: "Owner" }, place: SIBLING }));
   expect(headers.at(-1)).toMatchObject({ from: { trust: "guest" }, channel: { id: "c1" } });
-  // History reads trust the same way: by the channel a record came through.
+  // History reads trust the same way: by the channel a record came through. The messenger's owner is one through its
+  // own channels only: the web chat asks no other platform's channel who someone is.
   const conversation = chat.conversation("work", "sibling")!;
-  expect([conversation.trust("web.owner" as SenderRef, "c2"), conversation.trust("web.owner" as SenderRef, "c1"), conversation.trust(OWNER, "c1"), conversation.trust(OWNER, "c2")]).toEqual(["owner", "guest", "owner", "owner"]);
+  expect([conversation.trust("web.owner" as SenderRef, "c2"), conversation.trust("web.owner" as SenderRef, "c1"), conversation.trust(OWNER, "c1"), conversation.trust(OWNER, "c2")]).toEqual(["owner", "guest", "owner", "guest"]);
   // A web chat message goes to its place's own bot only, whatever it says.
   expect(await chat.hostWrite("work", "chair", "Sibling, are you there?")).toEqual({ outcome: "delivered", id: "m2" });
   expect(calls.at(-1)).toStartWith("send work/chair web.");
