@@ -11,6 +11,8 @@ export function snapshotDatabase(source: string, target: string): number {
   const db = new Database(source, { readwrite: true, create: false });
   try {
     db.run("PRAGMA busy_timeout = 5000");
+    // Closing it may checkpoint the daemon's log into the file: with a full barrier, as the daemon's own connection does.
+    db.run("PRAGMA checkpoint_fullfsync = ON");
     db.run("VACUUM INTO ?", [target]);
   } finally {
     db.close();
