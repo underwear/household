@@ -320,7 +320,7 @@ export class GoogleConnectors {
           controller.signal.throwIfAborted(); signal?.throwIfAborted();
           return this.fetcher(target, { ...request, headers: { ...request.headers as Record<string, string>, authorization: `Bearer ${access}` }, redirect: "error", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]) });
         };
-        let data: any, download: Awaited<ReturnType<GoogleConnectors["download"]>> | undefined;
+        let data: unknown, download: Awaited<ReturnType<GoogleConnectors["download"]>> | undefined;
         if (spec.file === "upload") data = await this.upload(call, url, String(init.body), file!);
         else if (spec.file === "download") download = await this.download(call, url, review as { id: string; exportMimeType?: keyof typeof DRIVE_EXPORTS });
         else {
@@ -353,7 +353,7 @@ export class GoogleConnectors {
               if (await call(new URL(`/gmail/v1/users/me/drafts/${encodeURIComponent(draft.id)}`, "https://www.googleapis.com"), { method: "DELETE" }).then(async (response) => { await response.body?.cancel(); return response.ok; }, () => false)) cleanup = "deleted";
             }
           } catch { /* unchecked */ }
-          data = { ...data, draft: cleanup === "deleted" ? "deleted" : cleanup === "kept" ? "kept: Household could not delete it; delete it in Gmail so it is not sent again" : cleanup === "edited" ? "kept: it was edited after it was sent; the newer version stays in your drafts" : "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again" };
+          data = { ...(data as Record<string, unknown>), draft: cleanup === "deleted" ? "deleted" : cleanup === "kept" ? "kept: Household could not delete it; delete it in Gmail so it is not sent again" : cleanup === "edited" ? "kept: it was edited after it was sent; the newer version stays in your drafts" : "kept: Household could not check it; delete it in Gmail if it is the version that was sent, so it is not sent again" };
         }
         // A change went through even if access was revoked meanwhile: say what happened rather than hide it.
         if (!write) this.allowed(caller, id, spec.service);

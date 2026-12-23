@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir } from "../helpers";
 import { runCommand } from "../../src/infra/process";
-import { mailDriver } from "../../src/infra/mail/client";
+import { mailDriver, type MailResults } from "../../src/infra/mail/client";
 import { mailConnectionSchema } from "../../src/core/mail-connectors";
 
 let cert: string, key: string, wrongCert: string, wrongKey: string;
@@ -99,6 +99,8 @@ async function fixture(protocol: "imap" | "smtp", security: "tls" | "starttls", 
   return { endpoint, messages, commands, delivered, appended, reset: () => { validity = "43"; }, close: async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>(resolve => server.close(() => resolve())); } };
 }
 const config = (imap: object, smtp?: object) => mailConnectionSchema.parse({ title: "Test", email: "sender@example.test", displayName: "Sender", imap, ...(smtp ? { smtp } : {}), pets: [] });
+/** The driver's answer, as the operation's own (`MailResults`). */
+const drive = <K extends keyof MailResults>(c: Parameters<typeof mailDriver>[0], operation: K, params: Record<string, unknown>) => mailDriver(c, operation, params) as Promise<MailResults[K]>;
 const ref = (uid = 1) => ({ account: "a".repeat(64), mailbox: "INBOX", uidValidity: "42", uid });
 const message = { to: ["to@example.test"], cc: ["cc@example.test"], bcc: ["hidden@example.test"], subject: "Тест ✓", text: "Hello\n.leading dot\nBye", messageId: "<stable@example.test>", date: "Sat, 14 Nov 2026 10:00:00 GMT" };
 
@@ -107,27 +109,27 @@ for (const security of ["tls", "starttls"] as const) {
     const server = await fixture("imap", security);
     const c = config(server.endpoint);
     try {
-      const folders = await mailDriver(c, "mailboxes.list", {});
+      const folders = await drive(c, "mailboxes.list", {});
       expect(folders.mailboxes.map((f: any) => f.name)).toContain("Привет");
-      const one = await mailDriver(c, "messages.search", { mailbox: "INBOX", limit: 1 });
-      expect(one.items[0].ref.uid).toBe(2); expect(one.complete).toBe(false);
+      const one = await drive(c, "messages.search", { mailbox: "INBOX", limit: 1 });
+      expect(one.items[0]!.ref.uid).toBe(2); expect(one.complete).toBe(false);
       server.messages.push("Subject: Arrived later\r\n\r\nnew");
-      const two = await mailDriver(c, "messages.search", { mailbox: "INBOX", limit: 1, cursor: one.next });
-      expect(two.items[0].ref.uid).toBe(1); expect(two.complete).toBe(true);
-      const wire = await mailDriver(c, "compose", { ...message, replyHeaders: { messageId: "<parent@example.test>", references: "<ancestor@example.test>" }, attachments: [{ filename: "report.txt", contentType: "text/plain", data: Buffer.from("attachment bytes").toString("base64") }] });
+      const two = await drive(c, "messages.search", { mailbox: "INBOX", limit: 1, cursor: one.next });
+      expect(two.items[0]!.ref.uid).toBe(1); expect(two.complete).toBe(true);
+      const wire = await drive(c, "compose", { ...message, replyHeaders: { messageId: "<parent@example.test>", references: "<ancestor@example.test>" }, attachments: [{ filename: "report.txt", contentType: "text/plain", data: Buffer.from("attachment bytes").toString("base64") }] });
       server.messages[0] = Buffer.from(wire.raw, "base64").toString();
-      const read = await mailDriver(c, "messages.read", { ref: ref() });
+      const read = await drive(c, "messages.read", { ref: ref() });
       expect(read.subject).toBe("Тест ✓"); expect(read.inReplyTo).toBe("<parent@example.test>");
       expect(read.references).toBe("<ancestor@example.test> <parent@example.test>");
       expect(read.text).toContain("Hello"); expect(read.attachments).toHaveLength(1);
-      const file = await mailDriver(c, "attachments.download", { ref: ref(), attachment: read.attachments[0].id });
+      const file = await drive(c, "attachments.download", { ref: ref(), attachment: read.attachments[0]!.id });
       expect(Buffer.from(file.data, "base64").toString()).toBe("attachment bytes");
       expect(server.commands.some(c => c.line.includes("EXAMINE"))).toBe(true);
       expect(server.commands.some(c => /\b(STORE|SELECT|EXPUNGE)\b/.test(c.line))).toBe(false);
       expect(server.commands.filter(c => c.line.includes("LOGIN")).every(c => c.encrypted)).toBe(true);
       server.reset();
-      await expect(mailDriver(c, "messages.read", { ref: ref() })).rejects.toThrow("UIDVALIDITY changed");
-      await expect(mailDriver(c, "messages.move", { ref: ref(), destination: "Archive" })).rejects.toThrow("UIDVALIDITY changed");
+      await expect(drive(c, "messages.read", { ref: ref() })).rejects.toThrow("UIDVALIDITY changed");
+      await expect(drive(c, "messages.move", { ref: ref(), destination: "Archive" })).rejects.toThrow("UIDVALIDITY changed");
       expect(server.commands.some(c => /\bMOVE\b/.test(c.line))).toBe(false);
     } finally { await server.close(); }
   }, 15000);
@@ -136,8 +138,8 @@ for (const security of ["tls", "starttls"] as const) {
     const server = await fixture("smtp", security);
     const c = config(server.endpoint, server.endpoint);
     try {
-      const wire = await mailDriver(c, "compose", message);
-      const result = await mailDriver(c, "send", { raw: wire.raw, recipients: [...message.to, ...message.cc, ...message.bcc] });
+      const wire = await drive(c, "compose", message);
+      const result = await drive(c, "send", { raw: wire.raw, recipients: [...message.to, ...message.cc, ...message.bcc] });
       expect(result.delivery).toBe("sent"); expect(server.delivered).toHaveLength(1);
       expect(server.delivered[0]).toContain("Date:"); expect(server.delivered[0]).toContain("Message-ID: <stable@example.test>");
       expect(server.delivered[0]).not.toMatch(/^Bcc:/im); expect(server.delivered[0]).not.toContain("hidden@example.test");
@@ -152,10 +154,10 @@ for (const security of ["tls", "starttls"] as const) {
     const endpoint = { ...server.endpoint, ...(trust === "untrusted" ? { tlsCertificate: undefined } : {}) };
     const c = config(endpoint, endpoint);
     try {
-      if (protocol === "imap") await expect(mailDriver(c, "mailboxes.list", {})).rejects.toThrow("certificate");
+      if (protocol === "imap") await expect(drive(c, "mailboxes.list", {})).rejects.toThrow("certificate");
       else {
-        const wire = await mailDriver(c, "compose", message);
-        expect(await mailDriver(c, "send", { raw: wire.raw, recipients: message.to })).toEqual({ delivery: "not-sent", error: "certificate" });
+        const wire = await drive(c, "compose", message);
+        expect(await drive(c, "send", { raw: wire.raw, recipients: message.to })).toEqual({ delivery: "not-sent", error: "certificate" });
       }
       expect(server.commands.some(c => /\b(LOGIN|AUTH)\b/i.test(c.line))).toBe(false);
     } finally { await server.close(); }
@@ -165,8 +167,8 @@ for (const security of ["tls", "starttls"] as const) {
 for (const protocol of ["imap", "smtp"] as const) for (const failure of ["noStarttls", "rejectStarttls"] as const) test(`${protocol}: ${failure} never downgrades`, async () => {
   const server = await fixture(protocol, "starttls", { [failure]: true }), c = config(server.endpoint, server.endpoint);
   try {
-    if (protocol === "imap") await expect(mailDriver(c, "mailboxes.list", {})).rejects.toThrow("STARTTLS");
-    else { const wire = await mailDriver(c, "compose", message); expect((await mailDriver(c, "send", { raw: wire.raw, recipients: message.to })).error).toBe("starttls"); }
+    if (protocol === "imap") await expect(drive(c, "mailboxes.list", {})).rejects.toThrow("STARTTLS");
+    else { const wire = await drive(c, "compose", message); expect((await drive(c, "send", { raw: wire.raw, recipients: message.to })).error).toBe("starttls"); }
     expect(server.commands.some(c => /\b(LOGIN|AUTH)\b/i.test(c.line))).toBe(false);
   } finally { await server.close(); }
 });
@@ -174,8 +176,8 @@ for (const protocol of ["imap", "smtp"] as const) for (const failure of ["noStar
 for (const failure of ["rejectRecipient", "rejectData", "dropDataAck"] as const) test(`SMTP ${failure}: rejected recipients send no DATA; uncertain acceptance never means safe retry`, async () => {
   const server = await fixture("smtp", "starttls", { [failure]: true }), c = config(server.endpoint, server.endpoint);
   try {
-    const wire = await mailDriver(c, "compose", message);
-    const result = await mailDriver(c, "send", { raw: wire.raw, recipients: ["accepted@example.test", "refused@example.test"] });
+    const wire = await drive(c, "compose", message);
+    const result = await drive(c, "send", { raw: wire.raw, recipients: ["accepted@example.test", "refused@example.test"] });
     expect(result.delivery).toBe(failure === "dropDataAck" ? "unknown" : "not-sent");
     if (failure === "rejectRecipient") { expect(server.delivered).toHaveLength(0); expect(server.commands.some(c => c.line.toUpperCase() === "DATA")).toBe(false); expect(server.commands.some(c => c.line.toUpperCase() === "RSET")).toBe(true); }
     else expect(server.delivered).toHaveLength(1);
@@ -187,10 +189,10 @@ test("header fallback paginates all older candidates, reports empty intermediate
   try {
     server.messages.length = 0;
     for (let i = 1; i <= 205; i++) server.messages.push(`Subject: ${i === 1 ? "Find me" : "noise"}\r\n\r\nbody`);
-    const one = await mailDriver(c, "messages.search", { mailbox: "INBOX", limit: 20, searchMode: "headers", query: { subject: "find me" } });
+    const one = await drive(c, "messages.search", { mailbox: "INBOX", limit: 20, searchMode: "headers", query: { subject: "find me" } });
     expect(one.items).toHaveLength(0); expect(one.scanned).toBe(200); expect(one.complete).toBe(false);
-    const two = await mailDriver(c, "messages.search", { mailbox: "INBOX", limit: 20, searchMode: "headers", query: { subject: "find me" }, cursor: one.next });
-    expect(two.items[0].ref.uid).toBe(1); expect(two.complete).toBe(true);
+    const two = await drive(c, "messages.search", { mailbox: "INBOX", limit: 20, searchMode: "headers", query: { subject: "find me" }, cursor: one.next });
+    expect(two.items[0]!.ref.uid).toBe(1); expect(two.complete).toBe(true);
   } finally { await server.close(); }
 }, 15000);
 
@@ -199,13 +201,13 @@ test("IMAP message size bound, explicit flags/MOVE, and independent Sent APPEND"
   try { await expect(mailDriver(config(large.endpoint), "messages.read", { ref: ref() })).rejects.toThrow("size limit"); expect(large.commands.some(c => c.line.includes("BODY.PEEK[]"))).toBe(false); } finally { await large.close(); }
   const server = await fixture("imap", "starttls"), c = config(server.endpoint);
   try {
-    await mailDriver(c, "flags.update", { ref: ref(), add: ["Seen"], remove: ["Flagged"] });
-    await mailDriver(c, "messages.move", { ref: ref(), destination: "Archive" });
+    await drive(c, "flags.update", { ref: ref(), add: ["Seen"], remove: ["Flagged"] });
+    await drive(c, "messages.move", { ref: ref(), destination: "Archive" });
     expect(server.commands.some(c => c.line.includes('+FLAGS.SILENT (\\Seen)'))).toBe(true);
     expect(server.commands.some(c => c.line.includes('UID MOVE 1 "Archive"'))).toBe(true);
     expect(server.commands.some(c => c.line.includes("EXPUNGE"))).toBe(false);
-    const wire = await mailDriver(c, "compose", message);
-    await mailDriver(c, "append", { mailbox: "Sent", raw: wire.raw });
+    const wire = await drive(c, "compose", message);
+    await drive(c, "append", { mailbox: "Sent", raw: wire.raw });
     expect(server.appended[0]).toBe(Buffer.from(wire.raw, "base64").toString());
   } finally { await server.close(); }
 });
@@ -218,10 +220,10 @@ test("unsupported MOVE does not copy/delete/expunge as a fallback", async () => 
 test("ASCII-only servers support default and local Unicode header search", async () => {
   const server = await fixture("imap", "tls", { asciiOnly: true }), c = config(server.endpoint);
   try {
-    expect((await mailDriver(c, "messages.search", { mailbox: "INBOX", limit: 10 })).items).toHaveLength(2);
-    expect((await mailDriver(c, "messages.search", { mailbox: "INBOX", limit: 10, searchMode: "headers", query: { subject: "Тест" } })).complete).toBe(true);
+    expect((await drive(c, "messages.search", { mailbox: "INBOX", limit: 10 })).items).toHaveLength(2);
+    expect((await drive(c, "messages.search", { mailbox: "INBOX", limit: 10, searchMode: "headers", query: { subject: "Тест" } })).complete).toBe(true);
     expect(server.commands.filter(c => c.line.includes("SEARCH")).every(c => !c.line.includes("CHARSET"))).toBe(true);
-    await expect(mailDriver(c, "messages.search", { mailbox: "INBOX", limit: 10, query: { subject: "Тест" } })).rejects.toThrow("rejected Unicode search");
+    await expect(drive(c, "messages.search", { mailbox: "INBOX", limit: 10, query: { subject: "Тест" } })).rejects.toThrow("rejected Unicode search");
   } finally { await server.close(); }
 });
 
@@ -229,10 +231,10 @@ test("oversized headers and excessive MIME parts fail explicitly", async () => {
   const server = await fixture("imap", "tls"), c = config(server.endpoint);
   try {
     server.messages[0] = "X-Large: " + "a".repeat(65536) + "\r\nSubject: hidden match\r\n\r\nbody";
-    await expect(mailDriver(c, "reply.headers", { ref: ref() })).rejects.toThrow("size limit");
+    await expect(drive(c, "reply.headers", { ref: ref() })).rejects.toThrow("size limit");
     expect(server.commands.some(c => c.line.includes("[HEADER]<0.65537>"))).toBe(true);
     server.messages[0] = 'Content-Type: multipart/mixed; boundary="many"\r\n\r\n' + '--many\r\nContent-Type: text/plain\r\n\r\nx\r\n'.repeat(201) + '--many--\r\n';
-    await expect(mailDriver(c, "messages.read", { ref: ref() })).rejects.toThrow("size limit");
+    await expect(drive(c, "messages.read", { ref: ref() })).rejects.toThrow("size limit");
   } finally { await server.close(); }
 });
 
@@ -240,20 +242,20 @@ test("Unicode body uses seven-bit wire and opaque .eml snapshots retain exact by
   const server = await fixture("smtp", "tls"), inbound = await fixture("imap", "tls"), c = config(inbound.endpoint, server.endpoint);
   const eml = 'From: enclosed@example.test\r\nContent-Type: multipart/mixed; boundary="inner"\r\n\r\n--inner\r\nContent-Type: text/plain\r\n\r\nEnclosed\r\n--inner\r\nContent-Disposition: attachment; filename="nested.txt"\r\n\r\nnested\r\n--inner--\r\n';
   try {
-    const wire = await mailDriver(c, "compose", { ...message, text: "Привет, мир! 👋", attachments: [{ filename: "forward.eml", contentType: "message/rfc822", data: Buffer.from(eml).toString("base64") }] });
+    const wire = await drive(c, "compose", { ...message, text: "Привет, мир! 👋", attachments: [{ filename: "forward.eml", contentType: "message/rfc822", data: Buffer.from(eml).toString("base64") }] });
     const raw = Buffer.from(wire.raw, "base64");
     expect([...raw].every(byte => byte < 128)).toBe(true);
-    expect((await mailDriver(c, "send", { raw: wire.raw, recipients: message.to })).delivery).toBe("sent");
+    expect((await drive(c, "send", { raw: wire.raw, recipients: message.to })).delivery).toBe("sent");
     inbound.messages[0] = raw.toString();
-    const outgoing = await mailDriver(c, "messages.read", { ref: ref() });
+    const outgoing = await drive(c, "messages.read", { ref: ref() });
     expect(outgoing.text.trim()).toBe("Привет, мир! 👋");
-    const opaque = await mailDriver(c, "attachments.download", { ref: ref(), attachment: outgoing.attachments[0].id });
+    const opaque = await drive(c, "attachments.download", { ref: ref(), attachment: outgoing.attachments[0]!.id });
     expect(Buffer.from(opaque.data, "base64").toString()).toBe(eml);
     inbound.messages[0] = 'Content-Type: multipart/mixed; boundary="outer"\r\n\r\n--outer\r\nContent-Type: text/plain\r\n\r\nBody\r\n--outer\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment; filename="forward.eml"\r\n\r\n' + eml + '\r\n--outer--\r\n';
-    const read = await mailDriver(c, "messages.read", { ref: ref() });
+    const read = await drive(c, "messages.read", { ref: ref() });
     expect(read.attachments).toHaveLength(1);
-    expect(read.attachments[0].filename).toBe("forward.eml");
-    const downloaded = await mailDriver(c, "attachments.download", { ref: ref(), attachment: read.attachments[0].id });
+    expect(read.attachments[0]!.filename).toBe("forward.eml");
+    const downloaded = await drive(c, "attachments.download", { ref: ref(), attachment: read.attachments[0]!.id });
     expect(Buffer.from(downloaded.data, "base64").toString()).toContain("nested.txt");
   } finally { await server.close(); await inbound.close(); }
 });
@@ -261,8 +263,8 @@ test("Unicode body uses seven-bit wire and opaque .eml snapshots retain exact by
 for (const security of ["tls", "starttls"] as const) test(`SMTP ${security}: bounds multiline responses before credentials`, async () => {
   const server = await fixture("smtp", security, { largeReply: true }), c = config(server.endpoint, server.endpoint);
   try {
-    const wire = await mailDriver(c, "compose", message);
-    const result = await mailDriver(c, "send", { raw: wire.raw, recipients: message.to });
+    const wire = await drive(c, "compose", message);
+    const result = await drive(c, "send", { raw: wire.raw, recipients: message.to });
     expect(result.delivery).toBe("not-sent"); expect(result.error).toBe("reply-too-large");
     expect(server.commands.some(c => c.line.startsWith("AUTH"))).toBe(false);
     expect(server.delivered).toHaveLength(0);
@@ -272,7 +274,7 @@ for (const security of ["tls", "starttls"] as const) test(`SMTP ${security}: bou
 for (const security of ["tls", "starttls"] as const) test(`SMTP ${security}: EHLO never resolves this machine's hostname`, async () => {
   const server = await fixture("smtp", security), c = config(server.endpoint, server.endpoint);
   try {
-    const wire = await mailDriver(c, "compose", message);
+    const wire = await drive(c, "compose", message);
     // A broken local resolver must not stall a connection to an already-known mail endpoint.
     const source = readFileSync(new URL("../../src/infra/mail/driver.py", import.meta.url), "utf8").replace('if __name__ == "__main__":', 'def forbidden_local_dns(*args): raise RuntimeError("local hostname lookup forbidden")\nsocket.getfqdn = forbidden_local_dns\nsocket.gethostbyname = forbidden_local_dns\nif __name__ == "__main__":');
     const proc = Bun.spawn(["python3", "-c", source], { stdin: new Blob([JSON.stringify({ config: c, operation: "send", params: { raw: wire.raw, recipients: message.to } })]), stdout: "pipe", stderr: "pipe", timeout: 4000 });
@@ -288,9 +290,9 @@ test("a message with an ordinary large attachment (a 20 MiB scan) is read and it
   try {
     const scan = Buffer.alloc(20 * 1024 * 1024, 7);
     server.messages[0] = 'Subject: scan\r\nContent-Type: multipart/mixed; boundary="b"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename="scan.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\n' + (scan.toString("base64").match(/.{1,76}/g) ?? []).join("\r\n") + "\r\n--b--\r\n";
-    const read = await mailDriver(c, "messages.read", { ref: ref() });
+    const read = await drive(c, "messages.read", { ref: ref() });
     expect(read.attachments).toHaveLength(1);
-    const file = await mailDriver(c, "attachments.download", { ref: ref(), attachment: read.attachments[0].id });
+    const file = await drive(c, "attachments.download", { ref: ref(), attachment: read.attachments[0]!.id });
     expect(Buffer.from(file.data, "base64").equals(scan)).toBe(true);
   } finally { await server.close(); }
 }, 30000);

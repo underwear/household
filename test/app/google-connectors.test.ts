@@ -605,7 +605,7 @@ test("Drive download saves stored files as is and exports Google Docs, into the 
   });
   const stored = await s.service.request(caller, id, "drive.files.download", { id: "scan1" });
   expect(stored.data).toEqual({ id: "scan1", name: "Счёт_газ.pdf", mimeType: "application/pdf", size: 6, path: ".household/inbox/2026-11-24/Счёт_газ.pdf" });
-  expect([...s.inbox.get(stored.data.path)!]).toEqual([...bytes]);
+  expect([...s.inbox.get((stored.data as { path: string }).path)!]).toEqual([...bytes]);
   expect(new URL(s.calls.at(-1)!.url).searchParams.get("alt")).toBe("media");
   const doc = await s.service.request(caller, id, "drive.files.download", { id: "doc1" });
   expect(doc.data).toMatchObject({ name: "Реестр.pdf", mimeType: "application/pdf", size: 2 });
