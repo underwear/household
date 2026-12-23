@@ -1,5 +1,7 @@
-import { googleRequest, GOOGLE_OPERATIONS } from "../../src/infra/google/operations";
-import { microsoftRequest, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
+import { createHash } from "node:crypto";
+import type { ApprovalBlob } from "../../src/core/approval-records";
+import { googleRequest, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS, GOOGLE_PROVIDER } from "../../src/infra/google/operations";
+import { microsoftRequest, MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
 
 /** Arguments for every Google operation: the bare minimum, and one with every field its request is built from. */
 export const GOOGLE_SAMPLES: Record<keyof typeof GOOGLE_OPERATIONS, Record<string, unknown>[]> = {
@@ -76,21 +78,55 @@ export const MICROSOFT_SAMPLES: Record<keyof typeof MICROSOFT_OPERATIONS, Record
 /** One request as sent: its method, URL, headers and body, and the parameters it was built from. */
 export interface CapturedRequest { method: string; url: string; headers?: unknown; body?: unknown; params: unknown }
 
+/** The seed a sample's request is built with: what its multipart boundaries are drawn from. */
+export const sampleSeed = (operation: string, index: number) => `seed:${operation}#${index}`;
+
 /**
- * Every sample's request, by `provider/operation#index`. Multipart boundaries take `crypto.randomUUID`: a counter
- * stands in for it meanwhile, so the bodies come out the same on every run.
+ * Every sample's request, by `provider/operation@version#index`, each built with its own seed (`sampleSeed`): the
+ * bodies come out the same on every run, and an operation's request is pinned per version.
  */
 export function captureRequests(): Record<string, CapturedRequest> {
-  const original = crypto.randomUUID;
-  let n = 0;
-  crypto.randomUUID = () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}` as ReturnType<typeof crypto.randomUUID>;
-  try {
-    const result: Record<string, CapturedRequest> = {};
-    const take = (key: string, request: { url: URL; params: unknown; init: { method: string; headers?: unknown; body?: unknown } }) => {
-      result[key] = { method: request.init.method, url: request.url.toString(), headers: request.init.headers, body: request.init.body, params: request.params };
-    };
-    for (const [operation, samples] of Object.entries(GOOGLE_SAMPLES)) samples.forEach((sample, i) => take(`google/${operation}#${i}`, googleRequest(operation, sample)));
-    for (const [operation, samples] of Object.entries(MICROSOFT_SAMPLES)) samples.forEach((sample, i) => take(`microsoft/${operation}#${i}`, microsoftRequest(operation, sample)));
-    return JSON.parse(JSON.stringify(result));
-  } finally { crypto.randomUUID = original; }
+  const result: Record<string, CapturedRequest> = {};
+  const take = (key: string, request: { url: URL; params: unknown; init: { method: string; headers?: unknown; body?: unknown } }) => {
+    result[key] = { method: request.init.method, url: request.url.toString(), headers: request.init.headers, body: request.init.body, params: request.params };
+  };
+  for (const [operation, samples] of Object.entries(GOOGLE_SAMPLES)) samples.forEach((sample, i) => take(`google/${operation}@${GOOGLE_OPERATIONS[operation as keyof typeof GOOGLE_OPERATIONS].version}#${i}`, googleRequest(operation, sample, sampleSeed(operation, i))));
+  for (const [operation, samples] of Object.entries(MICROSOFT_SAMPLES)) samples.forEach((sample, i) => take(`microsoft/${operation}@${MICROSOFT_OPERATIONS[operation as keyof typeof MICROSOFT_OPERATIONS].version}#${i}`, microsoftRequest(operation, sample)));
+  return JSON.parse(JSON.stringify(result));
+}
+
+/** A blob as an approval carries it, from text. */
+const blob = (name: string, type: string, text: string): ApprovalBlob => {
+  const bytes = new TextEncoder().encode(text);
+  return { name, type, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), bytes };
+};
+/**
+ * What the approvals of the operations whose content is not their parameters carry: a draft read (its fields at a
+ * revision, its attachments as blobs), a file read for Drive (its blob).
+ */
+export const APPROVAL_SAMPLES: Record<string, { content: unknown; blobs: ApprovalBlob[] }[]> = {
+  "connector:google/gmail.drafts.send": [
+    { content: { draftId: "d-1", revision: "r-1", fields: { to: ["Ann <ann@example.test>"], subject: "Plan", text: "Hi" } }, blobs: [] },
+    { content: { draftId: "d-2", revision: "r-2", fields: { from: "\"Me\" <me@example.test>", to: ["ann@example.test"], cc: ["cc@example.test"], subject: "Report", text: "See attached", html: "<p>See attached</p>", threadId: "th-9", inReplyTo: "<p@example.test>", references: "<o@example.test> <p@example.test>" } }, blobs: [blob("report.txt", "text/plain", "numbers"), blob("Отчёт.csv", "text/csv", "a,b\n1,2")] },
+  ],
+  "connector:google/drive.files.upload": [
+    { content: { path: "docs/report.pdf", name: "report.pdf", contentType: "application/pdf" }, blobs: [blob("report.pdf", "application/pdf", "%PDF-1.7")] },
+    { content: { path: "scan.png", name: "Scan", contentType: "image/png", parents: ["p-5"], description: "A scan" }, blobs: [blob("Scan", "image/png", "PNG")] },
+  ],
+};
+
+/**
+ * Every approval descriptor's request, by `provider/operation@version#index`, from its content and a seed: the samples
+ * above, else each sample of its operation parsed by its content schema (no blobs).
+ */
+export function captureApprovalRequests(): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const descriptor of [...GOOGLE_APPROVAL_OPERATIONS, ...MICROSOFT_APPROVAL_OPERATIONS]) {
+    const own = APPROVAL_SAMPLES[`${descriptor.provider}/${descriptor.id}`];
+    const samples = own ?? ((descriptor.provider === GOOGLE_PROVIDER ? GOOGLE_SAMPLES : MICROSOFT_SAMPLES) as Record<string, unknown[]>)[descriptor.id]!.map((params) => ({ content: params, blobs: [] }));
+    samples.forEach(({ content, blobs }, i) => {
+      result[`${descriptor.provider}/${descriptor.id}@${descriptor.version}#${i}`] = descriptor.request(descriptor.content.parse(content), sampleSeed(descriptor.id, i), blobs);
+    });
+  }
+  return JSON.parse(JSON.stringify(result));
 }

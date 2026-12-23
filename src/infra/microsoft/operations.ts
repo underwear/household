@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { HouseholdError } from "../../core/errors";
 import type { ApprovalFact, ApprovalPreview } from "../../core/approvals";
+import type { ApprovalOperationDescriptor } from "../../core/approval-records";
 
 const id = z.string().min(1).max(2048).refine(v => v !== "." && v !== ".." && !/[\/\\\x00-\x1f]/.test(v), "invalid Microsoft resource id");
 const text = z.string().max(2000);
@@ -30,16 +31,21 @@ const nonempty = (a: Record<string, unknown>) => Object.keys(a).length > 0;
 /** What every operation's arguments may carry: a page (`page`) and a version to match (`version`). */
 type Args = { [field: string]: unknown; pageToken?: string; top?: number; ifMatch?: string };
 /** What an operation is, apart from the request it builds. */
-interface OperationInfo<S extends z.ZodType<Args> = z.ZodType<Args>> { description: string; schema: S; method?: "POST" | "PATCH" | "DELETE"; write?: true; paged?: true }
+interface OperationInfo<S extends z.ZodType<Args> = z.ZodType<Args>> {
+  description: string; schema: S; method?: "POST" | "PATCH" | "DELETE"; write?: true; paged?: true;
+  /** Its request's version: a change to the request a change's approval rebuilds bumps it (and its pin). */
+  version: number;
+}
 /** An operation as declared: its request built from its arguments, typed as its schema parses them. */
-interface OperationSpec<S extends z.ZodType<Args>> extends OperationInfo<S> { path: (a: z.output<S>) => string; body?: (a: z.output<S>) => unknown; query?: (a: z.output<S>) => Record<string, string> }
+interface OperationSpec<S extends z.ZodType<Args>> extends Omit<OperationInfo<S>, "version"> { version?: number; path: (a: z.output<S>) => string; body?: (a: z.output<S>) => unknown; query?: (a: z.output<S>) => Record<string, string> }
 /** An operation as the registry holds it: its request built from arguments, checked against its own schema first. */
 interface Operation extends OperationInfo {
   /** `body` holds what is sent as JSON, when the operation sends one. */
   request: (input: unknown) => { params: Args; path: string; query?: Record<string, string>; body?: { json: unknown } };
 }
-const defineOperation = <S extends z.ZodType<Args>>({ path, query, body, ...info }: OperationSpec<S>): Operation => ({
+const defineOperation = <S extends z.ZodType<Args>>({ path, query, body, version = 1, ...info }: OperationSpec<S>): Operation => ({
   ...info,
+  version,
   request: (input) => {
     const parsed = info.schema.safeParse(input);
     if (!parsed.success) throw new HouseholdError(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
@@ -135,3 +141,21 @@ export function microsoftApprovalPreview(operation: string, reviewed: unknown): 
   if (action === undefined) return undefined;
   return { kind: "change", where: "Microsoft To Do", action, facts: [...ids("listId", "taskId", "checklistItemId"), ...taskFacts(fields), ...taskFacts(changed), ...ids("ifMatch")], shown: Object.keys(r) };
 }
+
+/** A change's request as it goes out: rebuilt from its approval's content, never stored. */
+export interface MicrosoftWire { method: string; url: string; headers: Record<string, string>; body?: string }
+/** Every approval of Microsoft To Do's: its provider as stored. */
+export const MICROSOFT_PROVIDER = "connector:microsoft";
+/**
+ * The approvals of To Do's changes, declared without a connection (p2-design.md §2.2): each write operation's content
+ * (its parameters, as its schema parses them), what the owner is shown of it, and its request rebuilt from it (no
+ * multipart: the seed changes nothing).
+ */
+export const MICROSOFT_APPROVAL_OPERATIONS: readonly ApprovalOperationDescriptor[] = Object.entries(MICROSOFT_OPERATIONS).flatMap(([name, op]: [string, Operation]): ApprovalOperationDescriptor[] => op.write ? [{
+  provider: MICROSOFT_PROVIDER, id: name, version: op.version, keys: "writes", content: op.schema,
+  preview: (c) => microsoftApprovalPreview(name, c),
+  request: (c): MicrosoftWire => {
+    const { url, init } = microsoftRequest(name, c);
+    return { method: init.method, url: url.toString(), headers: { ...init.headers }, ...(init.body !== undefined ? { body: init.body } : {}) };
+  },
+}] : []);

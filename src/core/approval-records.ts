@@ -315,7 +315,8 @@ export interface ApprovalOperationDescriptor<C = unknown> {
   keys: ApprovalKeyNamespace;
   /** Strict: what was stored is parsed again with it before anything is executed. */
   content: ZodType<C>;
-  preview(content: C, blobs: readonly ApprovalBlobInfo[]): ApprovalPreview;
+  /** Its own words for the owner's card; none (or a throw) when it has none for this content: the generic card then. */
+  preview(content: C, blobs: readonly ApprovalBlobInfo[]): ApprovalPreview | undefined;
   request(content: C, seed: string, blobs: readonly ApprovalBlob[]): unknown;
 }
 
@@ -342,6 +343,8 @@ export interface ApprovalContext {
  */
 export interface ApprovalExecutor<P = unknown, C = unknown> {
   prepare(context: ApprovalContext, params: P, signal: AbortSignal): Promise<{ content: C; blobs: ApprovalBlob[] }>;
+  /** Why it cannot be decided now (its provider not working), in the owner's words; nothing while it can. */
+  unavailable?(context: ApprovalContext): string | undefined;
   authorize(context: ApprovalContext): void;
   recheck?(context: ApprovalContext, content: C, signal: AbortSignal): Promise<void>;
   execute(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown>;

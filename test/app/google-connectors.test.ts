@@ -675,7 +675,7 @@ test("Gmail refuses to ask about an email whose recipients it cannot read as add
 });
 
 test("text that only looks like an encoded word is sent encoded, so a mail program shows it as the card did, not decoded into something else", () => {
-  const raw = Buffer.from(mimeMessage({ to: ['"=?UTF-8?B?Q0VP?=" <a@example.org>'], subject: "=?UTF-8?B?SGk=?=", text: "" }), "base64url").toString();
+  const raw = Buffer.from(mimeMessage({ to: ['"=?UTF-8?B?Q0VP?=" <a@example.org>'], subject: "=?UTF-8?B?SGk=?=", text: "" }, "seed"), "base64url").toString();
   const encoded = (text: string) => `=?UTF-8?B?${Buffer.from(text).toString("base64")}?=`;
   expect(/^Subject: (.*)$/m.exec(raw)?.[1]).toBe(encoded("=?UTF-8?B?SGk=?="));
   expect(/^To: (.*)$/m.exec(raw)?.[1]).toBe(`${encoded("=?UTF-8?B?Q0VP?=")} <a@example.org>`);
@@ -683,7 +683,7 @@ test("text that only looks like an encoded word is sent encoded, so a mail progr
 
 test("a long thread's References header is folded between its ids, never cut: a draft deep in a thread keeps its threading", () => {
   const ids = Array.from({ length: 60 }, (_, at) => `<message-${at}-${"x".repeat(30)}@example.org>`).join(" ");
-  const raw = Buffer.from(mimeMessage({ to: ["a@example.org"], subject: "Re: plan", text: "", inReplyTo: "<message-59@example.org>", references: ids }), "base64url").toString();
+  const raw = Buffer.from(mimeMessage({ to: ["a@example.org"], subject: "Re: plan", text: "", inReplyTo: "<message-59@example.org>", references: ids }, "seed"), "base64url").toString();
   expect(raw.split("\r\n").every((line) => line.length <= 998)).toBe(true);
   expect(/^References:((?:.*)(?:\r\n .*)*)$/m.exec(raw)![1]!.replace(/\r\n /g, " ").trim()).toBe(ids);
 });
