@@ -759,15 +759,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
 
   /**
    * A fresh card for what was asked before a restart, at exactly the place its first card was (`place`, as kept with
-   * it): only while that is still a place of the pet in its workspace, for the same life of it (`life`), and not a
-   * one-way channel. Never anywhere else: not its home, nor its private chat (`admittedTarget`'s fallback): a fresh card
+   * it): only while that is still a place of the pet in its workspace, in the same channel (`channel`, its key), for
+   * the same life of it (`life`), and not a one-way channel. Never anywhere else: not its home, nor its private chat (`admittedTarget`'s fallback): a fresh card
    * never lands where the first one was not. Undefined at once when it can't go there.
    */
-  freshCard<S>(house: string, pet: string, life: string | undefined, place: string, card: OwnerCard<S>, signal: AbortSignal): Promise<S | undefined> {
+  freshCard<S>(house: string, pet: string, life: string | undefined, place: string, card: OwnerCard<S>, signal: AbortSignal, channel?: string): Promise<S | undefined> {
     if (signal.aborted || (life !== undefined && life !== this.bind(house, pet).life)) return Promise.resolve(undefined);
     let spot: Spot;
     try { spot = this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: place, kind: "pet-thread", title: pet }).id); } catch { return Promise.resolve(undefined); }
-    if (!spot.channel || spot.channel.oneWay || spot.place.id !== place) return Promise.resolve(undefined);
+    // The same channel as the first card's (its key, as kept with it), when it was kept.
+    if (!spot.channel || spot.channel.oneWay || spot.place.id !== place || (channel !== undefined && channel !== "" && channel !== spot.key)) return Promise.resolve(undefined);
     return this.ownerCardAt(house, pet, spot, card, signal);
   }
 

@@ -11,6 +11,7 @@ import { BACKUP, parseManifest, sizeOf, stamp, type BackupDeps } from "../../src
 import { backupRuntime } from "../../src/app/backup-runtime";
 import { exportHousehold } from "../../src/app/export";
 import { importHousehold } from "../../src/app/import";
+import { approvalRunFile, runLineageFile } from "../../src/infra/approval-store";
 import { instanceId } from "../../src/app/pet-plane";
 import { homesRoot } from "../../src/app/homes";
 import { REPO_ROOT, VERSION } from "../../src/app/version";
@@ -1949,7 +1950,7 @@ test("export: no change waiting for approval leaves with it: in the archive's da
   const record = (id: string, state: "preparing" | "pending" | "executing" | "done") => ({
     id, provider: "connector:google", operation: "gmail.drafts.send", operationVersion: 1, house: "work", agent: "sibling", incarnation: "life-1", connection: "c1",
     accountId: "subject-1", account: "me@example.org", policy: "approval" as const, durable: true, keyNamespace: "writes" as const, idempotencyKey: `key-${id}`, requestHash: "h",
-    params: {}, basis: '{"v":1,"blobs":[{"type":"text/plain","size":1,"sha256":"x"}]}', fingerprint: "fp", state, cards: [], run: store.approvals.run,
+    params: {}, basis: `{"v":1,"marker":"basis-of-${id}","pad":"${"x".repeat(6000)}","tail":"end-of-${id}","blobs":[{"type":"text/plain","size":1,"sha256":"x"}]}`, fingerprint: "fp", state, cards: [], run: store.approvals.run,
     createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: {},
   });
   for (const [id, state] of [["a-preparing", "preparing"], ["a-pending", "pending"], ["a-executing", "executing"], ["a-done", "done"]] as const) store.approvals.insert(record(id, state));
@@ -1963,10 +1964,39 @@ test("export: no change waiting for approval leaves with it: in the archive's da
   db.close();
   expect(rows.map(({ id, state, basis }) => [id, state, basis === null])).toEqual([["a-done", "done", false], ["a-executing", "unknown", true], ["a-pending", "cancelled", true], ["a-preparing", "cancelled", true]]);
   expect(rows.find(({ id }) => id === "a-pending")!.detail).toContain("Exported while it waited");
+  // Nothing of a scrubbed basis is left in the copy's bytes (free pages included); an ended one keeps its own.
+  const bytes = readFileSync(join(dir, "household.db")).toString("latin1");
+  expect(bytes).toContain("basis-of-a-done");
+  for (const id of ["a-preparing", "a-pending", "a-executing"]) for (const piece of [`basis-of-${id}`, `end-of-${id}`]) expect(bytes).not.toContain(piece);
   // Blobs are never in an export: their store is not in the archive.
   expect(readdirSync(dir)).not.toContain("approval-blobs.db");
   // The household it was exported from keeps its own as they are.
   const own = new SqliteStore(setup.deps.paths.database);
   expect(own.approvals.get("a-pending")!.state).toBe("pending");
   own.close();
+});
+
+test("import: what an archive left waiting for approval is never decided after it: the run lineage goes, so the next start cancels it, even restoring this install's own backup", async () => {
+  const { file } = await exported();
+  const target = await household();
+  // This install's lineage, as its daemon wrote it; and an archive (not an export: unscrubbed) with a change waiting on it.
+  const lineage = runLineageFile(approvalRunFile(target.paths.stateDir));
+  lineage.write("run-00000000-0000-4000-8000-000000000001");
+  const archive = await altered(file, (dir) => {
+    const store = new SqliteStore(join(dir, "household.db"));
+    const now = Date.now(), basis = '{"v":1}';
+    store.approvals.insert({
+      id: "a-waiting", provider: "connector:google", operation: "calendar.events.insert", operationVersion: 1, house: "work", agent: "sibling", incarnation: "life-1",
+      accountId: "s", account: "me@example.org", policy: "approval", durable: true, keyNamespace: "writes", idempotencyKey: "k", requestHash: "h", params: {},
+      basis, fingerprint: "f", state: "pending", cards: [], run: "run-00000000-0000-4000-8000-000000000001", createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: {},
+    });
+    store.close();
+  });
+  target.runtime.containers.get(SIBLING)!.state = "exited";
+  await importHousehold(target.deps, archive, { force: true });
+  expect(existsSync(approvalRunFile(target.paths.stateDir))).toBe(false);
+  const store = new SqliteStore(target.paths.database);
+  const claimed = store.approvals.claimStart({ lineage, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
+  expect(claimed.ended).toEqual([{ id: "a-waiting", state: "cancelled", reason: "lineage" }]);
+  store.close();
 });

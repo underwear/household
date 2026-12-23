@@ -377,11 +377,14 @@ export function scrubExportedApprovals(path: string, now: number): number {
   const db = new Database(path);
   try {
     if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'approvals'").get()) return 0;
-    return db.transaction(() => {
+    const scrubbed = db.transaction(() => {
       const waiting = db.run("UPDATE approvals SET state = 'cancelled', detail = ?, basis = NULL, updated_at = ?, ended_at = ? WHERE state IN ('preparing', 'pending')", [EXPORTED_DETAIL, now, now]).changes;
       const underWay = db.run("UPDATE approvals SET state = 'unknown', detail = ?, basis = NULL, updated_at = ?, ended_at = ? WHERE state = 'executing'", [EXPORTED_UNKNOWN, now, now]).changes;
       return waiting + underWay;
     })();
+    // Rewritten whole: what the scrubbed bases held never survives in the copy's free pages.
+    if (scrubbed) db.run("VACUUM");
+    return scrubbed;
   } finally {
     db.close();
   }

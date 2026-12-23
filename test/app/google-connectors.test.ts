@@ -1,6 +1,7 @@
 import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { createHash } from "node:crypto";
-import { waitFor } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { HouseholdError } from "../../src/core/errors";
 import { GoogleConnectors, inboxName } from "../../src/app/google-connectors";
@@ -8,6 +9,9 @@ import { googleConnectorTools } from "../../src/app/google-connector-tools";
 import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
 import { GOOGLE_SCOPES, GOOGLE_WRITE_SCOPES } from "../../src/core/google-connectors";
 import { GOOGLE_APPROVAL_OPERATIONS, googleRequest, mimeMessage } from "../../src/infra/google/operations";
+import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
+import { ApprovalService } from "../../src/app/approvals";
+import { Database } from "bun:sqlite";
 import { parseAddressList } from "../../src/core/mime";
 import { boundedText, googleClient, type GoogleFetch } from "../../src/infra/google/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -258,8 +262,10 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
     return api(url, init);
   };
   const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, { name: "worker", sideworker: { parent: "alice", cwd: "/" } }, { name: "scout", scout: {} as any }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
-  const store = new SqliteStore(":memory:");
-  const writes = new ConnectorWrites(store, approval, Date.now, undefined, undefined, gate);
+  // In files: what the secret scan reads, raw, row by row.
+  const dir = tempDir(), database = join(dir, "household.db"), blobsFile = join(dir, "approval-blobs.db");
+  const store = new SqliteStore(database), blobs = new ApprovalBlobStore(blobsFile);
+  const writes = new ConnectorWrites(store, approval, Date.now, undefined, undefined, gate, new ApprovalService({ store: store.approvals, blobs: () => blobs }));
   const outbox = new Map<string, Uint8Array>(), inbox = new Map<string, Uint8Array>();
   const files = {
     read: async (_caller: unknown, path: string, max: number) => { hooks.reading?.(); const bytes = outbox.get(path); if (!bytes) throw new Error("no such file"); if (bytes.length > max) throw new Error("file too large"); return bytes; },
@@ -274,7 +280,7 @@ function setup(approval?: ConnectorWriteApproval, gate?: CallerGate) {
   const connect = async (write = false) => { await service.finish(callback(begin(write)), "session"); return service.list("home").connections.at(-1)!.id; };
   /** A second service over the same accounts and approvals: another way in, past what one service keeps in memory. */
   const twin = () => { const other = new GoogleConnectors(store, { client: { id: "client-id", secret: "client-secret" }, fetcher, now: () => now, writes, files }); other.setHouses([house, { ...house, name: "other" }]); return other; };
-  return { hooks, lives, outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
+  return { hooks, lives, outbox, inbox, writes, service, twin, house, calls, begin, callback, connect, store, database, blobsFile, identity: (id: string, address: string) => { subject = id; email = address; }, advance: () => { now += 3600_000; }, refreshes: () => refreshCount, api: (f: GoogleFetch) => { api = f; }, token: (f: GoogleFetch) => { token = f; } };
 }
 
 test("OAuth uses PKCE, state, exact loopback callback and selected scopes; rejects wrong session and replay", async () => {
@@ -822,12 +828,41 @@ test("the secret scan: no token, refresh token or upload session is kept in any 
   for (const call of calls) void call.catch(() => {});
   await waitFor(() => s.store.approvals.list().filter((record) => record.state === "pending").length === 4);
   const secrets = [...s.service.secretValues(), "private-access", "private-refresh", "upload-session"];
-  const rows = JSON.stringify(s.store.approvals.list());
-  for (const secret of secrets) expect(rows).not.toContain(secret);
+  /** Every column of every row of the approvals, their keys, and every blob (its bytes as text too), raw. */
+  const raw = () => {
+    const main = new Database(s.database, { readonly: true }), files = new Database(s.blobsFile, { readonly: true });
+    try {
+      const rows = [...main.query("SELECT * FROM approvals").all(), ...main.query("SELECT * FROM approval_keys").all()];
+      const blobs = files.query<Record<string, unknown> & { bytes: Uint8Array }, []>("SELECT * FROM blobs").all();
+      return { count: blobs.length, text: JSON.stringify(rows) + JSON.stringify(blobs.map(({ bytes, ...rest }) => rest)) + blobs.map(({ bytes }) => Buffer.from(bytes).toString("latin1")).join("") };
+    } finally { main.close(); files.close(); }
+  };
+  const waiting = raw();
+  // The upload's file is a blob: scanned too.
+  expect(waiting.count).toBe(1);
+  for (const secret of secrets) expect(waiting.text).not.toContain(secret);
   // Ended: each withdrawn by its bot (a stop leaves a durable change waiting for the next start).
   for (const record of s.store.approvals.list()) s.writes.cancel(caller, record.id, () => true);
   await Promise.allSettled(calls);
   expect(s.store.approvals.list().every((record) => record.state === "cancelled")).toBe(true);
-  const ended = JSON.stringify(s.store.approvals.list());
-  for (const secret of secrets) expect(ended).not.toContain(secret);
+  for (const secret of secrets) expect(raw().text).not.toContain(secret);
+});
+
+test("approved, a change is sent only to the account the owner approved for: a connection signed in to another account by the time its token is fetched sends nothing (failed)", async () => {
+  let answer!: (value: "approved") => void;
+  const s = setup({ ask: async () => new Promise((resolve) => { answer = resolve; }) }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const call = s.service.request(caller, id, "gmail.messages.send", { to: ["ann@example.org"], text: "Hi" }, undefined, "acct");
+  await waitFor(() => s.store.approvals.list().some((record) => record.state === "pending"));
+  // Its token expired: fetched again as it runs, and meanwhile the connection was signed in to another account.
+  s.advance();
+  s.token(async () => {
+    const items = JSON.parse(s.store.get("house.connectors.google.v1")!) as { subject: string }[];
+    s.store.set("house.connectors.google.v1", JSON.stringify(items.map((item) => ({ ...item, subject: "999" }))));
+    return Response.json({ access_token: "new-access", expires_in: 3600, scope: allScopes });
+  });
+  answer("approved");
+  await expect(call).rejects.toThrow();
+  expect(s.store.approvals.list()[0]).toMatchObject({ state: "failed", detail: expect.stringContaining("signed in to another account") });
+  expect(s.calls.some((each) => each.url.endsWith("/messages/send"))).toBe(false);
 });

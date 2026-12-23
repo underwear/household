@@ -465,7 +465,8 @@ export class GoogleConnectors {
     let access: string;
     try {
       access = await this.access(this.allowed(caller, id, service, true));
-      this.allowed(caller, id, service, true);
+      // Still the account the owner approved for, after the token fetch (a reconnect meanwhile): else nothing is sent.
+      if (this.allowed(caller, id, service, true).subject !== context.accountId) throw new HouseholdError("This Google connection is signed in to another account now, so the change was not made.");
     } catch (error) {
       throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "Household could not get Google's authorization."} Nothing was done.`);
     }

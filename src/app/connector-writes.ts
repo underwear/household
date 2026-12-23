@@ -60,7 +60,7 @@ export interface ConnectorWriteApproval {
    * A fresh card for a change asked before a restart, at exactly the place its first card was (`place`), for the same
    * life of its bot; never anywhere else (undefined at once when it can't go there).
    */
-  askAgain?(caller: PetIdentity, write: ConnectorWriteView, place: { place: string; life?: string }, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
+  askAgain?(caller: PetIdentity, write: ConnectorWriteView, place: { place: string; life?: string; channel?: string }, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
   /** Where its card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while the change is prepared. */
   admit?(caller: PetIdentity): Admission;
   /**
@@ -501,7 +501,7 @@ export class ConnectorWrites {
         posted: (card) => { this.service.cardPosted(id, card, last.reposts + 1); resolve(); },
       };
       const signal = AbortSignal.any([this.service.signal(id), this.service.askingSignal(id)]);
-      void this.approval.askAgain(caller, view(w), { place: last.place, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, signal, hooks)
+      void this.approval.askAgain(caller, view(w), { place: last.place, channel: last.channel, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, signal, hooks)
         .then(async (answer) => {
           if ((answer === "approved" || answer === "denied") && !pressed) await this.service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint: record.fingerprint });
           else if (answer === undefined) this.service.expireIfDue(id);

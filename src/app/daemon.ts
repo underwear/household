@@ -1,5 +1,5 @@
 import { ConnectorWrites } from "./connector-writes";
-import { ApprovalService } from "./approvals";
+import { ApprovalService, restoredCheck } from "./approvals";
 import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { approvalRunFile, basisBlobs, runLineageFile, type ApprovalStore } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
@@ -2195,12 +2195,12 @@ export async function startDaemon(deps: DaemonDeps) {
       let reposting: Promise<void> = Promise.resolve();
       if (!approvalsAdopted) {
         approvalsAdopted = true;
-        const adopted = approvalService.adopt((record) => {
-          if (record.incarnation === undefined || records.incarnations.current(record.house, record.agent)?.id !== record.incarnation) return "Its bot was deleted or made again since it asked; nothing was done.";
-          if (!placed.some((each) => each.house === record.house && each.pet === record.agent && each.enabled !== false) || !active.name(record.house, record.agent)) return "Its bot is not running now (its workspace paused, the bot turned off or unavailable); nothing was done.";
-          if (revocations.revoked({ house: record.house, pet: record.agent })) return "Its bot lost its access while Household restarted; nothing was done.";
-          return undefined;
-        });
+        const adopted = approvalService.adopt(restoredCheck({
+          incarnation: (house, agent) => records.incarnations.current(house, agent)?.id,
+          placed: (house, agent) => placed.some((each) => each.house === house && each.pet === agent && each.enabled !== false),
+          active: (house, agent) => active.name(house, agent),
+          revoked: (caller) => revocations.revoked(caller),
+        }));
         // Each gets a fresh card where its last one was, when it still can (its old card then points to it).
         reposting = connectorWrites.repost(adopted);
       }
