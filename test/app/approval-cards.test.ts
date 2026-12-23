@@ -207,7 +207,11 @@ test("a value given empty is a change too, on every connector's card: a title em
   expect(text(mailApprovalPreview("drafts.save", { to: [], subject: "s", text: "t", mailbox: "Drafts" }))).toContain("To: none");
   expect(text(microsoftApprovalPreview("todo.tasks.update", { listId: "L1", taskId: "T1", changes: { body: { content: "", contentType: "text" } } }))).toContain("Notes: cleared");
   expect(text({ kind: "message", what: "a file on Slack", to: "C1", text: "", shown: [] })).toContain("Message: no text");
-  expect(oneLine("a\u0085b\u009bc\u2028d")).toBe("a b c d");
+  expect(oneLine("a\u0085b\u009bc\u2028d")).toBe("a⟨U+0085⟩b⟨U+009B⟩c⟨U+2028⟩d");
+  // A draft's subject on its card: an ESC the bot put in it shown as its code, never a space.
+  const subject = text(mailApprovalPreview("drafts.save", { to: [], subject: "QA \x1b[31mRED\x1b[0m subj", text: "t", mailbox: "Drafts" }));
+  expect(subject).toContain("Subject: QA ⟨U+001B⟩[31mRED⟨U+001B⟩[0m subj");
+  expect(subject).not.toMatch(/\x1b/);
   // A field given empty that a preview does not show: not covered, so the generic card.
   expect(showsAll({ kind: "change", where: "x", action: "y", shown: ["id"] }, { id: "e1", attendees: [] })).toBe(false);
 });

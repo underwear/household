@@ -14,7 +14,7 @@ const view = (over: Partial<ApprovalView>): ApprovalView => ({
   preview: { kind: "message", what: "an email", to: "Ann", text: "Hi", shown: [] }, ...over,
 });
 
-test("no control a terminal acts on reaches `house approvals show` or its list: a message's text, a quoted fact, a file's name and type each show it as its code or a space", () => {
+test("no control a terminal acts on reaches `house approvals show` or its list: a message's text, a quoted fact, a file's name and type each show it as its code, never a space", () => {
   const message = view({
     preview: { kind: "message", what: `an email${STEERING}`, to: `Ann${STEERING}`, address: `ann@example.org${STEERING}`, text: `Hello${STEERING}\nAnn`, shown: [] },
     blobs: [{ name: `report${STEERING}.pdf`, type: `application/pdf${STEERING}`, size: 3, sha256: "ab".repeat(32) }],
@@ -30,6 +30,10 @@ test("no control a terminal acts on reaches `house approvals show` or its list: 
   const lines = approvalText(message, at);
   expect(lines).toContain("> Hello⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m");
   expect(lines).toContain("> ⟨U+007F⟩");
-  expect(lines).toContain("file: report [2A [2K ]52;c;cm0gLXJm 31m .pdf (application/pdf [2A [2K ]52;c;cm0gLXJm 31m, 3 bytes, sha256 abababababababab…)");
+  const steered = "⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m⟨U+000D⟩⟨U+007F⟩";
+  expect(lines).toContain(`file: report${steered}.pdf (application/pdf${steered}, 3 bytes, sha256 abababababababab…)`);
+  // A draft's subject (a fact on one line): its ESC shown as its code, in the list and in full.
+  const draft = view({ operation: "drafts.save", preview: { kind: "change", where: "the mailbox", action: "Save a draft (not sent)", facts: [{ label: "Subject", value: "QA \x1b[31mRED\x1b[0m subj" }], shown: [] } });
+  expect(approvalText(draft, at)).toContain("Subject: QA ⟨U+001B⟩[31mRED⟨U+001B⟩[0m subj");
   expect(approvalText(change, at)).toContain("> bring⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m");
 });

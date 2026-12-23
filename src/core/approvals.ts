@@ -88,12 +88,18 @@ export function visible(value: string): string {
       while (back >= 0 && ((points[back] === "\uFE0F" && kept[back]) || MODIFIER.test(points[back]!))) back--;
       kept[at] = back >= 0 && PICTOGRAPHIC.test(points[back]!) && kept[back]!;
     }
-    return kept[at] ? point : `⟨U+${point.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`;
+    return kept[at] ? point : codeOf(point);
   }).join("");
 }
 
-/** A value on one line: its line breaks (and any other control characters) as spaces, its invisible ones visible. */
-export const oneLine = (value: string): string => visible(value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")).trim();
+/** A code point as its code (`⟨U+001B⟩`). */
+const codeOf = (point: string) => `⟨U+${point.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`;
+
+/**
+ * A value on one line, every character of it shown: its invisible ones visible (`visible`), and what would break or
+ * space its line (a line break, a tab) as its code too, never a space: what the owner approves is what they saw.
+ */
+export const oneLine = (value: string): string => visible(value).replace(/[\t\n\u2028\u2029]/g, codeOf).trim();
 
 /** A value quoted: a block of its own, escaped, its line breaks kept inside, its invisible characters visible. */
 export const quoted = (value: string): string => `<blockquote>${html(visible(value.replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "")) || " ")}</blockquote>`;

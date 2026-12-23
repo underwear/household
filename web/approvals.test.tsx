@@ -40,14 +40,18 @@ test("a waiting approval shows what its card shows, as text, in full: a bot's ma
   expect(change).toContain(">Approve change</button>");
 });
 
-test("what steers a terminal shows as its code in a quote, as a space on one line: a message's text, a quoted fact, a file's name and type", () => {
+test("what steers a terminal shows as its code, in a quote and on one line alike: a message's text, a quoted fact, a file's name and type, a draft's subject", () => {
   const steering = "\x1b[2A\x1b]52;c;cm0gLXJm\x07\x9b31m";
   const html = renderToStaticMarkup(<WaitingApproval view={view({
     preview: { kind: "message", what: "an email", to: "Ann", address: "ann@example.org", text: `Hi${steering}`, shown: [] },
     blobs: [{ name: `report${steering}.pdf`, type: `application/pdf${steering}`, size: 3, sha256: "ab".repeat(32) }],
   })} onDecided={noop} notify={noop} />);
   expect(html).toContain("Hi⟨U+001B⟩[2A⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m");
-  expect(html).toContain("File: report [2A ]52;c;cm0gLXJm 31m.pdf (application/pdf [2A ]52;c;cm0gLXJm 31m, 3 bytes, sha256 abababababababab…)");
+  const steered = "⟨U+001B⟩[2A⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m";
+  expect(html).toContain(`File: report${steered}.pdf (application/pdf${steered}, 3 bytes, sha256 abababababababab…)`);
+  const draft = renderToStaticMarkup(<WaitingApproval view={view({ operation: "drafts.save", preview: { kind: "change", where: "the mailbox", action: "Save a draft (not sent)", facts: [{ label: "Subject", value: "QA \x1b[31mRED\x1b[0m subj" }], shown: [] } })} onDecided={noop} notify={noop} />);
+  expect(draft).toContain("Subject: QA ⟨U+001B⟩[31mRED⟨U+001B⟩[0m subj");
+  expect(draft).not.toMatch(/[\x1b]/);
   const change = renderToStaticMarkup(<WaitingApproval view={view({ preview: { kind: "change", where: "the calendar", action: "Create an event", facts: [{ label: "Notes", value: `bring${steering}`, quote: true }], shown: [] } })} onDecided={noop} notify={noop} />);
   expect(change).toContain("bring⟨U+001B⟩[2A⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m");
   for (const shown of [html, change]) expect(shown).not.toMatch(/[\x1b\x07\x9b]/);

@@ -22,6 +22,8 @@ with the bot, or on the **Approvals** page of the web admin. Whichever you use f
 - **You decide on what you see.** Each change has a fingerprint of everything it would do and everything it shows
   you. A decision carries the fingerprint of what you saw. If anything changed since, the decision is refused, and
   you look again. That's why the terminal asks for the fingerprint.
+- **Nothing is hidden from you.** A character you couldn't see (a control character, an invisible one, a line break
+  in a subject) is shown as its code, such as `⟨U+001B⟩`, on the card, the Approvals page and in the terminal alike.
 - **Everything is checked again before it runs.** The bot must still have access to the connection, the connection's
   access must still allow changes, and the workspace must be running. If any of that changed, nothing is done, and
   you're told why. If the connector isn't working at that moment, your decision is refused and the change keeps
