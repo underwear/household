@@ -1,7 +1,7 @@
 import { httpTokenCheck } from "../channel-adapters/http";
 import { checkSlackTokens, resolveSlackDm, slackTokenCheck, slackAppTokenCheck, SlackWebApi } from "../channel-adapters/slack";
 import { checkBotToken, checkGroup, getMe, telegramBotToken, watchChats, watchSetup } from "../channel-adapters/telegram";
-import { channelName, issueField, type ChannelConfig, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
+import { channelField, channelName, issueField, type ChannelConfig, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import type { House, Household } from "../core/household";
 import type { FoundGroup, WatchBot } from "../core/onboarding";
@@ -100,7 +100,6 @@ async function slackApps(houses: House[], slackApi: string | undefined): Promise
 /** What an owner is told who adds (or edits) a channel of a built-in kind: every workspace has its one already. */
 export const builtinRefusal = (label: string) => `${label} is built in: every workspace has it, and it is not added or changed as a channel`;
 
-const fieldOf = (channel: ChannelConfig, key: string) => (channel as unknown as Record<string, unknown>)[key];
 
 /**
  * A channel's own fields as a form gives them (`chat`: the channel's, when it is edited), checked: a value of a
@@ -131,7 +130,7 @@ export async function checkFields(
     if (!check) continue;
     const value = raw.trim();
     if (!value) throw new HouseholdError(`${spec?.fields.find((field) => field.key === key)?.label ?? key} is required`);
-    if (current && fieldOf(current, key) === value) {
+    if (current && channelField(current, key) === value) {
       own[key] = value;
       continue;
     }
@@ -146,7 +145,7 @@ export async function checkFields(
       for (const [index, channel] of other.channels.entries()) {
         // One this build cannot read runs no bot: what its fields hold is not weighed.
         if (channel.unavailable) continue;
-        const theirs = fieldOf(channel, key);
+        const theirs = channelField(channel, key);
         if (typeof theirs !== "string") continue;
         // Of its own kind by the kind's check; of another kind of the same messenger by the bot both name (a DM's bot in a group).
         const same = channel.kind === kind ? (check.identityOf(theirs) ?? await check.identify?.(theirs)) === accepted.identity : bot !== undefined && channelBotKey(channel.kind, theirs) === bot;
@@ -182,7 +181,7 @@ export function fieldRefusal(spec: Pick<ChannelKindSpec, "chat" | "fields"> | un
 export function fieldsShown(checks: ChannelChecks, channel: ChannelConfig): Record<string, string | null> {
   return Object.fromEntries(
     [...(checks.get(channel.kind) ?? new Map<string, FieldCheck>())].map(([key, check]) => {
-      const value = fieldOf(channel, key);
+      const value = channelField(channel, key);
       return [key, typeof value === "string" ? check.describe(value) : null];
     }),
   );

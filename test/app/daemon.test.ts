@@ -2683,7 +2683,7 @@ test("the CLI's budget, HTTP endpoint, inbox and connector commands go through t
     said.length = 0;
     expect(await runEndpoints(paths, "endpoint", ["add", "work", "homepod"], { pet: "sibling", port: String(port), owner: true })).toBe(true);
     const endpoint = (await house()).channels.find((channel) => channel.chat === "homepod")!;
-    expect(endpoint).toMatchObject({ kind: "http-endpoint", port, bindAddress: "127.0.0.1", authHeader: "Authorization", waitSeconds: 20, replyText: "Got it.", pets: ["sibling"] });
+    expect(endpoint).toMatchObject({ kind: "http-endpoint", fields: { port, bindAddress: "127.0.0.1", authHeader: "Authorization", waitSeconds: 20, replyText: "Got it." }, pets: ["sibling"] });
     expect(said).toEqual([`endpoint homepod of workspace 'work' added: POST http://127.0.0.1:${port}/homepod, bot sibling; callers speak as an owner (owner http homepod)`, `token (shown once: copy it now): ${(endpoint as { token: string }).token}`]);
     expect((await house()).people.owners).toContainEqual({ platform: "http", id: "homepod" });
     await runEndpoints(paths, "endpoint", ["ls", "work"], {});

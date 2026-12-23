@@ -505,7 +505,7 @@ function freePort(): number {
 }
 
 const ENDPOINT_TOKEN = "endpoint-token-0123456789";
-const endpoint = (port: number, fields: Partial<ChannelConfig> = {}): ChannelConfig => ({ kind: "http-endpoint", name: "HomePod", token: ENDPOINT_TOKEN, chat: "homepod", pets: ["sibling"], port, bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: 5, ...fields });
+const endpoint = (port: number, more: Partial<ChannelConfig> = {}, own: Record<string, unknown> = {}): ChannelConfig => ({ kind: "http-endpoint", name: "HomePod", token: ENDPOINT_TOKEN, chat: "homepod", pets: ["sibling"], fields: { port, bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: 5, ...own }, ...more });
 const endpointHouse = (channels: ChannelConfig[], name = "work", httpChannels = true): House => ({ name, features: { httpChannels }, network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling", title: "Sibling" }], people: { owners: [{ platform: "http", id: "homepod" }] }, channels });
 
 test("an HTTP endpoint: a request is its owner's message to the bot, under the channel's name, and the bot's turn is the answer; cards go elsewhere", async () => {
@@ -529,7 +529,7 @@ test("an HTTP endpoint: a request is its owner's message to the bot, under the c
   chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "t1" });
   expect(await (await answer).text()).toBe("The lights are on.");
   // The owner taken off the list, the caller is a guest.
-  await chat.setHouses([{ ...endpointHouse([endpoint(port, { waitSeconds: 0 })]), people: { owners: [] } }]);
+  await chat.setHouses([{ ...endpointHouse([endpoint(port, {}, { waitSeconds: 0 })]), people: { owners: [] } }]);
   expect(await (await fetch(`http://127.0.0.1:${port}/homepod`, { method: "POST", headers: { authorization: `Bearer ${ENDPOINT_TOKEN}` }, body: "hi" })).text()).toBe("Got it.");
   await waitFor(() => drafts.length === 2);
   expect(drafts[1]!.header?.from.trust).toBe("guest");
@@ -555,7 +555,7 @@ test("HTTP endpoints open only with the beta on, never on Household's ports or a
   expect(both.get("home")!.get("http-endpoint:kitchen")!.channel).toBeDefined();
   expect(both.get("lab")!.get(key)).toEqual({ problem: `another endpoint already answers at /homepod on port ${port}` });
   // What it answers changes in place; another token is another endpoint.
-  expect(open([endpointHouse([endpoint(port, { replyText: "On it." })])]).get("work")!.get(key)!.channel).toBe(first);
+  expect(open([endpointHouse([endpoint(port, {}, { replyText: "On it." })])]).get("work")!.get(key)!.channel).toBe(first);
   const rotated = open([endpointHouse([endpoint(port, { token: "rotated-token-0123456789" })])]).get("work")!.get(key)!.channel!;
   expect(rotated).not.toBe(first);
   // An endpoint no house wants closes its port.

@@ -63,7 +63,7 @@ test("config checks: the default is required with two pets, pets must be the hou
 });
 
 test("an HTTP endpoint answers for one bot at most; none is fine (it waits for one)", () => {
-  const endpoint: ChannelConfig = { kind: "http-endpoint", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const endpoint: ChannelConfig = { kind: "http-endpoint", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   expect(channelProblems(house([dm, endpoint, { ...endpoint, chat: "kitchen", pets: [] }]), knownChannelKinds())).toEqual([]);
   expect(channelProblems(house([{ ...endpoint, pets: ["sibling", "diet"], default: "sibling" }]), knownChannelKinds())).toEqual(["houses.work.channels[0]: HTTP endpoint answers for one bot (it has sibling, diet)"]);
 });

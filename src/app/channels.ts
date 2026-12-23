@@ -1,5 +1,5 @@
 import { profileOf, roleOf } from "../core/agent-profile";
-import { HttpChannel, HttpListener, httpTokenDigest } from "../channel-adapters/http";
+import { endpointSettings, HttpChannel, HttpListener, httpTokenDigest } from "../channel-adapters/http";
 import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken } from "../channel-adapters/slack";
 import { isBotToken, TelegramBot, TelegramChannel } from "../channel-adapters/telegram";
 import { WEB_CHAT, WebChannel } from "../channel-adapters/web";
@@ -58,9 +58,9 @@ export function unavailableWords(config: Pick<ChannelConfig, "kind" | "unavailab
 }
 
 /** Where an HTTP endpoint listens, as its server is known: one per address and port. */
-const listenerKey = (config: ChannelConfig) => `${config.bindAddress ?? "127.0.0.1"}|${config.port}`;
+const listenerKey = (config: ChannelConfig) => { const { bindAddress, port } = endpointSettings(config.fields); return `${bindAddress}|${port}`; };
 /** An HTTP endpoint the house may open: the beta is on there, and the port is not the daemon's own. */
-const httpAllowed = (house: House, config: ChannelConfig, reserved: Set<number>) => houseFeatures(house).httpChannels && !reserved.has(config.port ?? 0);
+const httpAllowed = (house: House, config: ChannelConfig, reserved: Set<number>) => houseFeatures(house).httpChannels && !reserved.has(endpointSettings(config.fields).port);
 
 /**
  * Opens the channels the houses' configs list, by house and channel key, on every reload: a channel whose
@@ -176,8 +176,8 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
           break;
         }
         case "http-endpoint": {
-          const port = config.port ?? 0;
-          const bind = config.bindAddress ?? "127.0.0.1";
+          const settings = endpointSettings(config.fields);
+          const { port, bindAddress: bind } = settings;
           if (!houseFeatures(house).httpChannels) { refuse("HTTP channels are off: turn on the beta under Features"); continue; }
           if (reserved.has(port)) { refuse(`port ${port} is Household's own (its web UI or agent API): choose another`); continue; }
           const at = listenerKey(config);
@@ -191,11 +191,11 @@ export function openChannels({ state, events, telegramApi, reservedPorts, reserv
           routes.add(`${at}/${config.chat}`);
           // Its path, address, header and token are what it is (the token by its digest: no copy of it kept here);
           // what it answers changes in place.
-          const connection = JSON.stringify([at, config.chat, config.authHeader, httpTokenDigest(config.token)]);
+          const connection = JSON.stringify([at, config.chat, settings.authHeader, httpTokenDigest(config.token)]);
           const before = channels.get(name);
-          const options = { replyText: config.replyText ?? "", waitSeconds: config.waitSeconds ?? 0 };
+          const options = { replyText: settings.replyText, waitSeconds: settings.waitSeconds };
           const channel = before?.token === connection && before.channel instanceof HttpChannel && before.channel.listener === listener ? before.channel
-            : new HttpChannel(listener, { slug: config.chat, authHeader: config.authHeader ?? "Authorization", token: config.token, ...options, log: events });
+            : new HttpChannel(listener, { slug: config.chat, authHeader: settings.authHeader, token: config.token, ...options, log: events });
           channel.configure(options);
           const main = defaultPet(config);
           channel.setMainPlace(main ? petPlaceKey(main, key) : undefined);

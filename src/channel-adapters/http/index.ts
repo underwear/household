@@ -5,7 +5,7 @@ import { HTTP_WAIT_MAX_S, isHttpSlug } from "./kind";
 import { HouseholdError } from "../../core/errors";
 import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "./refusals";
 
-export { http, httpEndpoint, httpTokenCheck, isHttpSlug, isHttpToken, HTTP_TOKEN_MIN, HTTP_WAIT_MAX_S } from "./kind";
+export { endpointSettings, http, httpEndpoint, httpTokenCheck, isHttpSlug, isHttpToken, HTTP_TOKEN_MIN, HTTP_WAIT_MAX_S } from "./kind";
 
 /** The most a request may carry: dictated text, not files. */
 const BODY_MAX = 16 * 1024;

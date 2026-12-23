@@ -77,6 +77,22 @@ export const httpEndpoint: ChannelKindSpec = {
   ],
 };
 
+/** What an endpoint is set to, from its own fields as its schema read them (`ChannelConfig.fields`). */
+export interface EndpointSettings {
+  port: number;
+  bindAddress: string;
+  authHeader: string;
+  replyText: string;
+  waitSeconds: number;
+}
+
+/** An endpoint's settings from its fields: each as its schema read it, or what one missing means. */
+export function endpointSettings(fields: Readonly<Record<string, unknown>> | undefined): EndpointSettings {
+  const text = (key: string, missing: string) => { const value = fields?.[key]; return typeof value === "string" ? value : missing; };
+  const whole = (key: string, missing: number) => { const value = fields?.[key]; return typeof value === "number" ? value : missing; };
+  return { port: whole("port", 0), bindAddress: text("bindAddress", "127.0.0.1"), authHeader: text("authHeader", "Authorization"), replyText: text("replyText", ""), waitSeconds: whole("waitSeconds", 0) };
+}
+
 /** An endpoint's token: its shape only (no service to ask), never shown back, whose it is known to nobody. */
 export const httpTokenCheck: FieldCheck = {
   async accept(raw) {

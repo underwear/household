@@ -5,7 +5,7 @@ import { featureSwitchesSchema, previewSettingsSchema } from "../core/house-feat
 import { workspaceResourcesSchema, petCpuSchema, petMemorySchema } from "../core/resources";
 import { validTimezone } from "../core/timezone";
 import { z } from "zod";
-import { issueField, type ChannelConfig, type ChannelKinds } from "../core/channels";
+import { issueField, splitFields, type ChannelConfig, type ChannelKinds } from "../core/channels";
 import { CREDENTIAL_MAX, credentialSchema, TOO_LARGE } from "../core/config-fields";
 import { emojiOf } from "../core/emoji";
 import { environmentSetupProblem } from "../core/environment";
@@ -427,8 +427,8 @@ function readChannel(kinds: ChannelKinds, path: PropertyKey[], channel: { kind: 
     const forwarding = spec.forwardsGeneral && typeof own.forwardGeneral === "boolean" && !refused.has("forwardGeneral") ? { forwardGeneral: own.forwardGeneral } : {};
     return { ...common, ...identity, ...forwarding, unavailable: { cause: "fields", issues, ...(Object.keys(readable).length ? { readable } : {}) } };
   }
-  // Its token and chat as its kind read them (trimmed, a chat id as text).
-  return { ...read.data, ...common, token: asText(read.data.token), chat: asText(read.data.chat) };
+  // Its token and chat as its kind read them (trimmed, a chat id as text); what core does not name, as its `fields`.
+  return { ...common, ...splitFields(read.data) };
 }
 
 /** The names of a `plugins` map's sections, when it has any: nothing of what they hold. */

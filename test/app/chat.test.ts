@@ -2439,7 +2439,7 @@ test("secret update and deletion cards accept only the owner and apply once", as
 });
 
 test("a one-way channel gets the pet's words of a turn it started; its cards, questions and notices go where the owner can answer, and it never becomes the pet's last place", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const ASKED = petPlaceKey("sibling", channelKey(HTTP));
   const { chat, byKey, calls } = setup();
   await chat.setHouses([work([HTTP, DM])]); // the endpoint first: still never where cards go
@@ -2482,7 +2482,7 @@ test("a one-way channel gets the pet's words of a turn it started; its cards, qu
  * its turn and its end, and returns what the channel got meanwhile (seen marks left out).
  */
 async function closingWordsSetup() {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const ASKED = petPlaceKey("sibling", channelKey(HTTP));
   const { chat, byKey, records, lines, calls } = setup();
   await chat.setHouses([work([HTTP, DM])]);
@@ -2556,7 +2556,7 @@ test("Household's own notice or card during the turn is not the pet's answer: it
 });
 
 test("closing words come only from the turn going on: a queued turn that ends first answers nothing", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const ASKED = petPlaceKey("sibling", channelKey(HTTP));
   const { chat, byKey } = setup();
   await chat.setHouses([work([HTTP, DM])]);
@@ -2574,7 +2574,7 @@ test("closing words come only from the turn going on: a queued turn that ends fi
 });
 
 test("a bot whose only channel is one-way gets its secret prompt in the web chat", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const { chat, byKey, records } = setup();
   await chat.setHouses([work([HTTP])]);
   const endpoint = byKey.get(`work/${channelKey(HTTP)}`)!;
@@ -2587,7 +2587,7 @@ test("a bot whose only channel is one-way gets its secret prompt in the web chat
 });
 
 test("Household's notice about a message goes to a one-way channel with that message named, so only its own request shows it", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const ASKED = petPlaceKey("sibling", channelKey(HTTP));
   const { chat, byKey } = setup();
   await chat.setHouses([work([HTTP, DM])]);
@@ -3222,7 +3222,7 @@ test("a /secret in the web chat is withheld: no record, no delete notice, never 
 });
 
 test("replies with no place: the bot's one messenger chat, the web chat when it has none that can talk back; two need a place; a turn's place is kept", async () => {
-  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], port: 8790, replyText: "Got it." };
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const { chat, byKey, opened } = setup();
   // Only an HTTP endpoint (a cron's reply: no request waits): the web chat.
   await chat.setHouses([work([HTTP])]);

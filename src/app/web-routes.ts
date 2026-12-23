@@ -27,7 +27,7 @@ import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSk
 import type { PetEnvironment } from "./environment";
 import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
-import { callerOwner, channelKey, channelName, defaultPet, homeChannel, homeKind, issueField, shownKind, type WatchChats } from "../core/channels";
+import { callerOwner, channelField, channelKey, channelName, defaultPet, homeChannel, homeKind, issueField, shownKind, type WatchChats } from "../core/channels";
 import { fieldIssueMessage } from "../core/workspace-problems";
 import { DEFAULT_PET_EMOJI } from "../core/emoji";
 import { findHouse, petDisplay, petTitle, type House, type Household } from "../core/household";
@@ -411,9 +411,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           ownName: channel.name ?? null,
           note: channel.note ?? null,
           // A secret field (a bot's or an endpoint's token) never goes back: what it is shows in `shown` and `secrets`.
-          fields: refused ? Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : refused.readable?.[key] ?? ""])) : !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String((channel as unknown as Record<string, unknown>)[key] ?? "")])),
+          fields: refused ? Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : refused.readable?.[key] ?? ""])) : !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).map(({ key, secret }) => [key, secret ? "" : String(channelField(channel, key) ?? "")])),
           secrets: !read ? {} : Object.fromEntries((deps.channelKinds.get(channel.kind)?.fields ?? []).flatMap(({ key, secret, issued }) => {
-            const value = (channel as unknown as Record<string, unknown>)[key];
+            const value = channelField(channel, key);
             if (!secret || typeof value !== "string" || !value) return [];
             // A typed token (an endpoint's, not one Household generated) may be guessable from any of it: that it is
             // set, and when, only; not even its length.
