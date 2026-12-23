@@ -123,7 +123,7 @@ import { HostNetworkPlane } from "./host-network-plane";
 import { KeyAllowances } from "./key-allowances";
 import { runtimeServices } from "./runtime-services";
 import { wireRequests } from "./wiring/requests";
-import { instanceId, KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
+import { KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
 import { REPO_ROOT, VERSION } from "./version";
 import { COMPILED, releaseShare } from "../infra/release";
 import { WebAuth } from "./web-auth";
@@ -776,7 +776,7 @@ export async function startDaemon(deps: DaemonDeps) {
   if (deps.backup) {
     const backup = deps.backup;
     holds = new BackupHolds({
-      instance: instanceId(paths.stateDir),
+      instance: pets.instance,
       folder: (target) => (target.kind === "home" ? homeFolderToRead(paths, target.house, target.name) : join(houseSkillsRoot(paths.stateDir), target.house)), // home-paths: read whole by a backup's copy
       agents: () => placed.map((each) => ({ house: each.house, pet: each.pet, ...(each.sideworker ? { parent: each.sideworker.parent } : {}), ...(each.scout ? { scout: true } : {}) })),
       parentOf: (house, pet) => sideworkers.worker(house, pet)?.parent,
@@ -787,7 +787,9 @@ export async function startDaemon(deps: DaemonDeps) {
       runtime: backup.runtime,
       mounts: () => backup.mounts(),
       freezer: new Freezer(paths.stateDir, backup.runtime, { freezer: "daemon" }),
-      askReload: () => askReload(),
+      // The reload after a hold: what lapsed meanwhile is placed now, whatever the last reload came to (a lapse is no
+      // failure, and a failure of the config's own is tried once more).
+      askReload: () => void reload().catch((error) => logFailure(() => `reload failed: ${loggable(error)}`)),
       log: (line) => events.info(line),
     });
   }
@@ -2106,7 +2108,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // A held bot's VM stopped: its hold commits, and what it had been given is lost with its session.
       for (const { house, pet } of stopped) delivery.stopped(house, pet);
       for (const { house, pet } of stopped) {
-        const why = notStarted.get(`${house}/${pet}`) ?? (written.houses.some((each) => each.name === house && each.pets.some((item) => item.name === pet)) ? "held back (house doctor says why)" : undefined);
+        const why = notStarted.get(`${house}/${pet}`) ?? (holds?.blocksAgent(house, pet) ? "its home is being backed up; it starts again right after the copy" : undefined) ?? (written.houses.some((each) => each.name === house && each.pets.some((item) => item.name === pet)) ? "held back (house doctor says why)" : undefined);
         events.info(why !== undefined ? `bot ${house}/${pet}: stopped, not started: ${why}` : `bot ${house}/${pet}: stopped, not in the config; its VM and Docker disk are kept: delete it with \`house bot remove ${house} ${pet}\` or add it back`);
       }
       // Not the reload's failure: a kept VM has no gateway token, so it reaches nothing meanwhile; a pet not placed on

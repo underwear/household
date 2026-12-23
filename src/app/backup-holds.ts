@@ -138,14 +138,14 @@ export class BackupHolds {
       if (this.deps.lock) unlock = await this.deps.lock(target, waits.lockMs ?? 60_000, signal);
       const planned = this.deps.agents().filter((agent) => writes(agent, target));
       const plannedVms = planned.map((agent) => petContainer(agent.house, agent.pet));
-      // 3. Drained: no lifecycle call in flight for its writers' VMs, no command running in them.
-      await this.drain(plannedVms, waits.drainMs ?? 60_000, signal);
-      const epochs = new Map(plannedVms.map((vm) => [vm, this.deps.lifecycle?.epoch(vm)]));
-      // 4. What is typed to them settled, nothing more typed meanwhile.
+      // 3. Delivery paused first (nothing more is typed to its writers), what is being typed settled.
       if (this.deps.delivery) {
         for (const agent of planned) hold.pauses.set(`${agent.house}/${agent.pet}`, this.deps.delivery.pauseForBackup(agent.house, agent.pet, waits.settleMs ?? 30_000));
         await Promise.all([...hold.pauses.values()].map((pause) => pause.settled));
       }
+      // 4. Drained: no lifecycle call in flight for its writers' VMs, no command running in them.
+      await this.drain(plannedVms, waits.drainMs ?? 60_000, signal);
+      const epochs = new Map(plannedVms.map((vm) => [vm, this.deps.lifecycle?.epoch(vm)]));
       signal?.throwIfAborted();
       // 5. Its writers, by what is mounted.
       const folder = resolved(this.deps.folder(target));

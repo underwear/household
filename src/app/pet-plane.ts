@@ -437,6 +437,9 @@ export class PetPlane {
   private heldVm: (name: string) => boolean = () => false;
   onBackupHeld(held: (name: string) => boolean) { this.heldVm = held; }
 
+  /** The Household instance whose VMs these are (their owner label). */
+  get instance(): string { return this.owner; }
+
   /** Whether nothing of VM `name`'s lifecycle is in flight now (a reconcile's preparation of it included). */
   lifecycleIdle(name: string): boolean { return this.settled(name) !== undefined; }
   /** The epoch of VM `name`'s lifecycle calls (`VmChanges`); undefined while one is in flight. */
@@ -640,6 +643,9 @@ export class PetPlane {
     }
     const started: PlacedPet[] = [];
     for (const placed of pets) {
+      /** Its moved instructions (`prepareInstructions`): still said when it lapses after they were prepared. */
+      let said: (() => void) | undefined;
+      try {
       const name = petContainer(placed.house, placed.pet);
       const current = existing.get(name);
       if (placed.enabled === false) {
@@ -663,6 +669,7 @@ export class PetPlane {
       const still = () => this.mayLaunch(placed.house, placed.pet);
       // Counted as its VM's lifecycle: a backup's hold waits for it before it freezes, and sees it if it moved.
       const moved = await this.progress.run("preparing instructions", () => tracked(this.vmChanges, name, () => this.prepareInstructions(placed)), placed);
+      said = moved ?? undefined;
       /** Not launched after all (it lapsed while it was prepared): its moved instructions are still said. */
       const skipped = () => { moved?.(); };
       let vm: PetVm;
@@ -679,6 +686,8 @@ export class PetPlane {
       const change = remount && current?.labels[LABEL.identity] === vm.identity ? "recreate" : petChange(current, vm);
       const before = this.launched.get(name);
       const changed = before ? launchChanges(before, launchOf(vm)) : undefined;
+      // Held for a backup meanwhile (its gate passed before): not relaunched or remade now; the reload after the hold is.
+      if ((change === "relaunch" || change === "recreate") && current && current.state !== "stopped" && this.heldVm(name)) { skipped(); continue; }
       if (change === "relaunch" && current && current.state !== "stopped" && !this.mayRelaunch(placed.house, placed.pet, changed)) {
         // Not now: it runs on with its launch as it is (what it was launched with still recorded as such).
         deferred.push({ house: placed.house, pet: placed.pet, ...(changed ? { changed } : {}) });
@@ -758,6 +767,13 @@ export class PetPlane {
       }
       moved?.();
       started.push(placed);
+      } catch (error) {
+        // A lifecycle call refused for a VM a backup holds now (`counted`): this pet lapses, never the whole reconcile;
+        // the reload after the hold takes it up.
+        if (!(error instanceof Lapsed)) throw error;
+        said?.();
+        continue;
+      }
     }
     return { started, stopped, failed, deferred };
   }

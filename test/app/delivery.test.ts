@@ -2635,3 +2635,40 @@ test("a backup's pause waits for what is being typed to settle, bounded: one tha
     delivery.stop();
   }
 });
+
+test("a dialog's answer that comes while the bot is frozen for a backup is pressed once it is resumed, never dropped (M-b)", async () => {
+  let visible = true;
+  const drawn: ScreenDialog = { question: "Bash command\ndate > now.txt\nDo you want to proceed?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
+  const pressed: string[] = [];
+  const answer = Promise.withResolvers<DialogAnswer>();
+  const s = setup({ visible: async () => visible, answer: () => answer.promise, screenDialog: {
+    read: async () => (visible ? drawn : undefined),
+    choose: async (_exec, dialog, key) => { pressed.push(key); visible = false; return dialog === drawn ? "taken" : "not-pressed"; },
+  } });
+  try {
+    await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "Claude needs your permission" });
+    await waitFor(() => s.asked.length === 1);
+    const pause = s.delivery.pauseForBackup("work", "sibling");
+    await pause.settled;
+    answer.resolve({ kind: "answers", answers: [{ chosen: ["1. Yes"] }] });
+    await Bun.sleep(50);
+    expect(pressed).toEqual([]); // nothing pressed into a frozen VM
+    pause.end();
+    await waitFor(() => pressed.length === 1);
+    expect(pressed).toEqual(["1"]);
+  } finally { s.delivery.stop(); }
+});
+
+test("a stop waits for a backup's pause a bounded while: one that does not end says so, nothing pressed", async () => {
+  const { delivery, post, interrupts } = setup();
+  try {
+    (delivery as unknown as { timing: { backupStopWaitMs: number } }).timing.backupStopWaitMs = 30;
+    await post({ kind: "prompt-accepted", text: "go", turn: "t1" });
+    const pause = delivery.pauseForBackup("work", "sibling");
+    expect(await delivery.interrupt("work", "sibling", async () => false)).toEqual({ status: "fenced", reason: "its home is being backed up and is not resumed yet: try the stop again in a moment" });
+    expect(interrupts).toEqual([]);
+    pause.end();
+  } finally {
+    delivery.stop();
+  }
+});

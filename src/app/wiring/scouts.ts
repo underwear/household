@@ -1,3 +1,4 @@
+import { frozenAsError, unlessFrozen } from "./sideworkers";
 import type { Chat, LiveNotice } from "../chat";
 import type { DaemonDeps } from "../daemon";
 import type { Deletions, activity } from "../deletions";
@@ -86,12 +87,12 @@ export function wireScouts(wiring: ScoutWiring): { scouts: Scouts; scoutStorage:
     launch: ()=>wiring.launch(),
     discard: run=>discardVm(run.house,run.id,"scout",placementOf({role:"scout",parent:run.parent}),run.parent),
     discarding: run=>deletions.has(run.house,run.id),
-    ready: async run=>{const p=placed().find(p=>p.house===run.house&&p.pet===run.id);return !!p&&(await p.agent.isReady(pets.exec(run.house,run.id),p.mode)).ready;},
+    ready: async run=>{const p=placed().find(p=>p.house===run.house&&p.pet===run.id);return !!p&&(await p.agent.isReady(frozenAsError(pets.exec(run.house,run.id)),p.mode).catch(unlessFrozen({ready:false}))).ready;},
     // Its bot is unavailable (the run with it): it ends, cancelled, as it starts.
     held: run=>unavailable().some(item=>item.house===run.house&&item.pet===run.id),
     // Its calling bot's admission as it called it: checked (no listener kept) before the run is prepared and launched.
     admission: caller=>{const admitted=revocations.admit(caller);return ()=>revocations.admitted(admitted);},
-    isIdle: async (house,id)=>{const p=placed().find(p=>p.house===house&&p.pet===id);return p?.agent.isIdle?p.agent.isIdle(pets.exec(house,id)):false;},
+    isIdle: async (house,id)=>{const p=placed().find(p=>p.house===house&&p.pet===id);return p?.agent.isIdle?p.agent.isIdle(frozenAsError(pets.exec(house,id))).catch(unlessFrozen(false)):false;},
     remove: run=>{scoutSetup.delete(`${run.house}/${run.id}`);return scoutStorage.deleteRun(run.house,run.id);},
     closedNotice: run=>chat.prepareSideworkerCloseNotice(run.house,run.id,"Scout"),
     notice: (run,text,kind)=>chat.notice(run.house,run.id,scouts.redact(run.house,run.id,text),kind,"home"), // a run's lifecycle: its home (its origin)
