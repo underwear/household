@@ -70,11 +70,13 @@ const previousWords = (stage: RestoreStage) => stage.target
 
 /**
  * Settles what a restore cut off left beside the homes (`settleRestoreStages`): its half-made copy removed, the old home
- * it moved aside put back where that home is missing, else kept for the owner. Only where no restore runs (under the
- * backup lock: an export, an import, `--abandon`; or a daemon's start, which no import runs beside).
+ * it moved aside kept for the owner, but put back by that restore's own `--abandon` (`mayPutBack`: the homes its record
+ * names), where the home is still missing. Only where no restore runs (under the backup lock: an export, an import,
+ * `--abandon`; or a daemon's start, which no import runs beside). Nothing else puts one back: by then the name may be
+ * another bot's.
  */
-function sweepRestores(stateDir: string, log: (line: string) => void): void {
-  for (const { stage, removedCopy, putBack, kept } of [...settleHomeRestores(stateDir), ...settleRestoreStages(houseSkillsRoot(stateDir))]) {
+function sweepRestores(stateDir: string, log: (line: string) => void, mayPutBack?: (volume: string) => boolean): void {
+  for (const { stage, removedCopy, putBack, kept } of [...settleHomeRestores(stateDir, mayPutBack), ...settleRestoreStages(houseSkillsRoot(stateDir))]) {
     if (removedCopy) log(`removed what a cut-off restore left of a home: ${stage.path}`);
     if (putBack) log(`put back the home a cut-off restore had moved aside: ${stage.previous} → ${stage.target}`);
     if (kept) log(`kept: ${previousWords(stage)}`);
@@ -261,9 +263,11 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
     for (const stage of restoresLeft(stateDir)) {
       if (stage.copyBytes > 0) findings.push({ ok: false, text: `backup: a restore that stopped left part of a home at ${stage.path} (${Math.ceil(stage.copyBytes / 1024 ** 2)} MB): the next export, import, start or \`house import --abandon\` removes it` });
       if (!stage.previous) continue;
-      const missing = stage.target !== undefined && !existsSync(stage.target);
-      findings.push({ ok: false, text: missing
-        ? `backup: your previous home of ${stage.volume} is at ${stage.previous}, moved aside by a restore that stopped: the next start, export, import or \`house import --abandon\` puts it back`
+      // Its restore's record still names it, its home missing: that restore's `--abandon` puts it back; else the owner.
+      const missing = stage.target !== undefined && !lstatSync(stage.target, { throwIfNoEntry: false });
+      const recovers = there && "state" in there && there.state.phase?.name === "committing" && there.state.phase.homes.some(({ path }) => path === `volume ${stage.volume}`);
+      findings.push({ ok: false, text: missing && recovers
+        ? `backup: your previous home of ${stage.volume} is at ${stage.previous}, moved aside by a restore that stopped: \`house import --abandon\` puts it back`
         : `backup: ${previousWords(stage)}` });
     }
   }
@@ -311,8 +315,10 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
     throw new HouseholdError("the restore's record changed while it was read: run `house import --abandon` again");
   }
   let phase = previous.phase;
-  // What the restore left half-extracted beside the homes: of no use, removed (no restore runs: this holds the lock).
-  sweepRestores(stateDir, log);
+  // What the restore left half-extracted beside the homes: of no use, removed (no restore runs: this holds the lock); an
+  // old home it had moved aside, of a home its record names and still missing, put back.
+  const named = new Set(phase.homes.map(({ path }) => path));
+  sweepRestores(stateDir, log, (volume) => named.has(`volume ${volume}`));
   // The record carried at once: an abandon cut off itself leaves it, as far as it got.
   lock.update({ phase });
   const save = (next: typeof phase) => { phase = next; lock.update({ phase }); };
