@@ -1,5 +1,5 @@
 import { CONNECTOR_ACCESS_OPTIONS, connectorAccessWords, type ConnectorWritePolicy } from "../../src/core/connector-write-policy";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type WhatsAppConnectionView, type WhatsAppConnectorsView, type WhatsAppPollView } from "../api";
 import { Dialog } from "./dialog";
 import { ChoiceList, FormGroup, SwitchList, TextField, type SwitchOption } from "./fields";
@@ -13,13 +13,13 @@ export function useWhatsAppConnections(house: string) {
   const [error, setError] = useState("");
   const shown = useRef(house); shown.current = house;
   // A late answer for a workspace no longer shown is dropped.
-  const refresh = async () => { const asked = house; try { const v = await api.whatsappConnections(asked); if (shown.current === asked) { setView(v); setError(""); } } catch (e) { if (shown.current === asked) setError((e as Error).message); } };
-  useEffect(() => { setView(undefined); void refresh(); }, [house]);
+  const refresh = useCallback(async () => { const asked = house; try { const v = await api.whatsappConnections(asked); if (shown.current === asked) { setView(v); setError(""); } } catch (e) { if (shown.current === asked) setError((e as Error).message); } }, [house]);
+  useEffect(() => { setView(undefined); void refresh(); }, [refresh]);
   // A device connecting, or history still syncing after a pairing, changes the list on its own.
   useEffect(() => {
     const timer = setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 15_000);
     return () => clearInterval(timer);
-  }, [house]);
+  }, [refresh]);
   return { ...view, error, refresh };
 }
 

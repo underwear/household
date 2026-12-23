@@ -1,5 +1,5 @@
 import { CONNECTOR_ACCESS_OPTIONS, connectorAccessWords, connectorWritePolicy, type ConnectorWritePolicy } from "../../src/core/connector-write-policy";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type MicrosoftAuthorizationView, type MicrosoftConnectionView, type MicrosoftConnectorsView } from "../api";
 import { Dialog } from "./dialog";
 import { ChoiceList, FormGroup, SwitchList, type SwitchOption } from "./fields";
@@ -8,8 +8,8 @@ export const microsoftAccessWords = (c: Pick<MicrosoftConnectionView, "writable"
 export function useMicrosoftConnections(house: string) {
   const [view, setView] = useState<MicrosoftConnectorsView>();
   const [error, setError] = useState("");
-  const refresh = async () => { try { setView(await api.microsoftConnections(house)); setError(""); } catch (e) { setError((e as Error).message); } };
-  useEffect(() => { setView(undefined); void refresh(); }, [house]);
+  const refresh = useCallback(async () => { try { setView(await api.microsoftConnections(house)); setError(""); } catch (e) { setError((e as Error).message); } }, [house]);
+  useEffect(() => { setView(undefined); void refresh(); }, [refresh]);
   return { ...view, error, refresh };
 }
 
