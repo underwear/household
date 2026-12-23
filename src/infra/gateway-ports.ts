@@ -19,6 +19,15 @@ const valid = (port: unknown): port is number => Number.isInteger(port) && (port
 /** Where an instance keeps its gateway ports, in its state dir. */
 export const gatewayPortsFile = (stateDir: string) => join(stateDir, "gateway-ports.json");
 
+/** The instance's gateway ports as kept, without choosing any: undefined when none are kept yet (or they are not valid). */
+export function savedGatewayPorts(stateDir: string): GatewayPorts | undefined {
+  try {
+    const saved = JSON.parse(readFileSync(gatewayPortsFile(stateDir), "utf8"));
+    if (saved?.version === 1 && valid(saved.proxy) && valid(saved.relay) && saved.proxy !== saved.relay) return { proxy: saved.proxy, relay: saved.relay };
+  } catch { /* none yet, or unreadable */ }
+  return undefined;
+}
+
 /**
  * The instance's gateway ports: chosen once, at random among the free loopback ports of the range, then kept (pets'
  * VMs carry them). A file that does not hold two valid ports is chosen anew: the pets are recreated on them.

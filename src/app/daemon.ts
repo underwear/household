@@ -54,7 +54,7 @@ import type { CronStore } from "../infra/cron-store";
 import { PetSkills, HouseSkills, houseSkillsRoot, PERSONAL_SKILLS } from "../infra/house-skills";
 import { petEnvironment } from "./environment";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { z } from "zod";
 import { BackupHolds } from "./backup-holds";
 import { FreezeState } from "../infra/freezes";
@@ -140,6 +140,14 @@ import { DenyFolding } from "./deny-folding";
 import { activity, deletionView, Deletions, heldForDeletion, StaleRemovalError, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps, type Teardown } from "./deletions";
 import { homeFolderToRead, homeGone, HomeAccess, homesRoot, homeVolume, scoutInbox } from "./homes"; // home-paths: the names it may use, each marked where used
 import { Revocations } from "./revocations";
+import { PluginHost, PortBook } from "./plugin-host";
+import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
+import { guardPluginErrors, markerPath, pluginOfStack, StartMarker } from "./plugin-breaker";
+import { pluginsDir } from "./plugin-host";
+import type { PluginRecords } from "../infra/plugin-store";
+import { savedGatewayPorts } from "../infra/gateway-ports";
+import { HOUSE_FEATURES } from "../core/house-features";
 
 export interface DaemonDeps {
   paths: Paths;
@@ -227,7 +235,21 @@ export interface DaemonDeps {
   connectorKinds?: (options: ConnectorOptions) => ConnectorKind[];
   /** The approvals' timers (their expiries, the daily sweep): real ones unless given (tests see what is scheduled). */
   approvalTimers?: (ms: number, run: () => void) => () => void;
+  /**
+   * The plugins (app/plugin-host.ts): the bundled ones (the registry's unless given: tests inject fixtures), the local
+   * ones' records (none unless given), the start marker of the crash-loop breaker, how a local one is loaded, and the
+   * ports (the core's reserved before any plugin runs, `reservedPorts` among them).
+   */
+  plugins?: { bundled?: readonly BundledPlugin[]; records?: PluginRecords; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number } };
 }
+
+/** No local plugin records (a daemon given none: tests): nothing installed, and nothing can be. */
+const NO_PLUGIN_RECORDS: PluginRecords = {
+  list: () => [],
+  get: () => undefined,
+  put: () => { throw new HouseholdError("this Household keeps no plugin records"); },
+  markRemoved: () => { throw new HouseholdError("this Household keeps no plugin records"); },
+};
 
 /** A workspace's skills lock's key in `HomeLocks` (no bot can be called so). */
 const SKILLS_LOCK = "\0skills";
@@ -289,6 +311,9 @@ interface Pausing {
  * A workspace whose config as written cannot apply (an owner its platform cannot have, more than its budget), and why:
  * paused, its agents unavailable (`needs: "workspace"`) and nothing of it opened, until its config is fixed.
  */
+/** A plugin as status and doctor name it: not working, with why; or one holding ports. */
+export interface PluginStatus { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true }
+
 export interface HeldWorkspace {
   house: string;
   reason: string;
@@ -353,6 +378,8 @@ export interface StatusReport {
   strayErrors?: number;
   /** Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out). */
   approvals?: { waiting: number; unreadable: number };
+  /** The plugins that are not working (failed, degraded, kept off by the breaker), each with why, and those listening on ports. */
+  plugins?: PluginStatus[];
   /**
    * The connectors and sources of bots' tools not working now, each with why (`ProviderHealth`): failed on their own,
    * while the others carry on.
@@ -1088,6 +1115,12 @@ export async function startDaemon(deps: DaemonDeps) {
         return waiting || unreadable ? { approvals: { waiting, unreadable } } : {};
       })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
+      ...(() => {
+        const shown = plugins.list().filter((each) => each.state === "failed" || each.state === "degraded" || each.ports.length)
+          .map((each): PluginStatus => ({ id: each.id, label: each.label, state: each.state, ...(each.reason ? { reason: each.reason } : {}), ...(each.ports.length ? { ports: each.ports } : {}), ...(each.breaker ? { breaker: true as const } : {}) }));
+        const unknown = plugins.unknownLocal();
+        return shown.length || unknown ? { plugins: [...shown, ...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : [])] } : {};
+      })(),
       ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
@@ -1104,6 +1137,29 @@ export async function startDaemon(deps: DaemonDeps) {
     queue = run.catch(() => {});
     return run;
   };
+  // The plugins (app/plugin-host.ts): which there are, which are on, and their lives, all on the reload queue. The core's
+  // ports are reserved before any plugin runs (`ports.reserve`), and plugins listen only once its servers are bound.
+  const ports = deps.plugins?.ports ?? new PortBook(deps.reservedPorts ?? new Set());
+  const pluginMarker = deps.plugins?.marker ?? new StartMarker(markerPath(paths.stateDir));
+  /** The config as the start read it, before the first reload applies it: what the plugins' start sees of it. */
+  let startRead: Household | undefined;
+  /** The prefixes of core's own tools' names (`memory` of `memory_set`): no plugin may take one as its id. */
+  let coreToolPrefixes: string[] = [];
+  const plugins = new PluginHost({
+    stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: LEGACY_GRANTS,
+    records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,
+    log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line) },
+    redact: (text) => redactSecrets(text, loggedSecrets()),
+    reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
+    coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }),
+    houses: () => (appliedHousehold ?? lastRead ?? startRead)?.houses ?? [],
+    ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
+    callerOf: (caller) => {
+      const agent = placed.find((each) => each.house === caller.house && each.pet === caller.pet);
+      return agent ? { bot: memoryOwnerIn(placed, caller.house, caller.pet), role: roleOf(agent) } : undefined;
+    },
+    ...(deps.plugins?.timeouts ? { timeouts: deps.plugins.timeouts } : {}),
+  });
   // Pets reach the agent API only through the gateway relay, which presents this run's secret.
   const secret = randomBytes(32).toString("hex");
   let access: AgentApiAccess;
@@ -2007,7 +2063,9 @@ export async function startDaemon(deps: DaemonDeps) {
       seeConfig(written);
       // What this build keeps as written and does not use (an owner on a platform it does not have, a key of a provider
       // no harness takes, a feature it does not have): it pauses nothing; said in the log once, and in each reload's warnings.
-      const unused = configWarnings(knownPlatforms(), agents, written);
+      // The plugins as the config wants them now: turned off, turned on, their settings (p3-design.md §3.3).
+      for (const line of await plugins.reconcile(written.plugins)) events.info(line);
+      const unused = [...configWarnings(knownPlatforms(), agents, written), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
       for (const warning of unused) if (!keptUnused.has(warning)) events.warn(warning);
       keptUnused = new Set(unused);
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
@@ -2639,8 +2697,12 @@ export async function startDaemon(deps: DaemonDeps) {
       // read or made (a refusal stops the start here, and the socket with it).
       await deps.afterBind?.();
       const loaded = await config.load();
+      startRead = loaded;
+      seeConfig(loaded); // its secrets redacted from what plugins log, from their start on
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
-      deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
+      // Every core port before any plugin runs: the web UI's and the agent API's, the gateway's proxy and relay.
+      const gateway = savedGatewayPorts(paths.stateDir);
+      ports.reserve(port, loaded.daemon.webPort ?? DEFAULT_WEB_PORT, gateway?.proxy, gateway?.relay);
       // Every tool bots are served, provider by provider, in the order they are listed.
       const toolProviders: ToolProvider[] = [
         { id: "chat", tools: () => chatTools(chat, histories) },
@@ -2674,7 +2736,17 @@ export async function startDaemon(deps: DaemonDeps) {
         { id: "crons", tools: () => (crons ? cronTools(crons) : []) },
         { id: "network", tools: () => networkTools({ list: (h, p) => networkRequests.list(h, p), request: async (h, p, d, r, port, signal) => { scouts.accessFact(h, p, d, "pending"); const result = await networkRequests.request(h, p, d, r, port, signal); scouts.accessFact(h, p, d, result.status); return result; } }) },
         { id: "environment", tools: () => environmentTools(environment) },
+        // The plugins' own (`<id>_*`), each bound to its activation: gone the moment it is turned off.
+        { id: "plugins", label: "plugins' tools", tools: () => plugins.mcpTools() },
       ];
+      coreToolPrefixes = [...new Set(toolProviders.filter((provider) => provider.id !== "plugins").flatMap((provider) => {
+        try { return provider.tools().map((tool) => tool.name.split("_")[0]!.toLowerCase()); } catch { return []; }
+      }))];
+      // The plugins' start (p3-design.md §3.2): found and checked, then loaded and described, then activated in id
+      // order, each within its time; one that fails is that plugin's alone.
+      plugins.discover();
+      await plugins.prepare(loaded.plugins);
+      await plugins.activateAll();
       agentHandle = agentRoutes({
         delivery,
         profileOfCaller: caller => (active.name(caller.house, caller.pet) && !revocations.revoked(caller) ? directory.profileOfCaller(caller) : undefined),
@@ -2716,10 +2788,13 @@ export async function startDaemon(deps: DaemonDeps) {
         guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),
         tokenComing: (secret, signal) => { const key = keyOfSecret(secret); return key === undefined ? {} : subscriptionKeys.outlook(key, signal); },
       });
+      // The core's servers are bound: from here plugins may listen (never on a core port).
+      ports.coreBound();
     });
     await networkRequests.start();
     await reload();
   } catch (error) {
+    await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
     await secretRequests.stop();scoutSecretRequests.stop();
@@ -2828,6 +2903,13 @@ export async function startDaemon(deps: DaemonDeps) {
      */
     redact: (text: string) => redactSecrets(text, loggedSecrets()),
     /** Stops the daemon and the gateway. Pets keep running, without network until the next start. */
+    /** The plugin host: what the start's error guard attributes to and fails (runDaemon). */
+    plugins: {
+      knows: (id: string) => plugins.knowsFrame(id),
+      activeLocal: () => plugins.activeLocal(),
+      /** An error nothing handled that `id`'s code threw: that plugin failed and turned off, on the reload queue. */
+      strayError: (id: string, error: unknown) => { void enqueue(() => plugins.strayError(id, error)).catch(() => {}); },
+    },
     async stop() {
       harnessWatch?.stop();
       sideworkers.stop();
@@ -2853,6 +2935,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops.
       await Promise.race([Promise.all(sources.map(({ live }) => live.idle?.())), Bun.sleep(120_000)]);
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
+      await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
       stopLapses();
       await stopSignins();
@@ -2934,6 +3017,30 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const history = new HistoryRunner(paths.database, HISTORY_LIMITS.timeoutMs);
   const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API; // a fake Bot API, for the e2e run
   const reservedPorts = new Set<number>();
+  // The plugins' ports (the core's reserved before any plugin runs) and the crash-loop breaker's marker.
+  const ports = new PortBook(reservedPorts);
+  const marker = new StartMarker(markerPath(paths.stateDir));
+  const bundled = bundledPlugins();
+  /** The start has finished (p3-design.md §3.2 step 12): before, an error nothing handled ends the process, as ever. */
+  let started = false;
+  let running: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  const bundledIds = new Set(bundled.flatMap((plugin) => {
+    const household = plugin.manifest && typeof plugin.manifest === "object" ? (plugin.manifest as { household?: { id?: unknown } }).household : undefined;
+    return typeof household?.id === "string" ? [household.id] : [];
+  }));
+  // Errors nothing handled, for what plugins do (app/plugin-breaker.ts): during the start every one ends the process
+  // (with 1, as Bun's own default), recorded first as the death of the plugin whose frame it names; after it, one a
+  // plugin's frame names fails that plugin alone and Household runs on.
+  const pluginErrors = guardPluginErrors({
+    events: process,
+    attribute: (error) => pluginOfStack(error instanceof Error ? error.stack : undefined, { stateDir: paths.stateDir, known: (id) => running?.plugins.knows(id) ?? (bundledIds.has(id) || existsSync(join(pluginsDir(paths.stateDir), id))) }),
+    started: () => started,
+    died: (id) => marker.died(id),
+    failPlugin: (id, error) => running?.plugins.strayError(id, error),
+    exiting: () => marker.exited([], running?.plugins.activeLocal() ?? []),
+    log: (line) => events.error(line),
+    exit: (code) => process.exit(code),
+  });
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
   const onSignal = (name: string) => {
@@ -2955,7 +3062,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   try {
     daemon = await startDaemon({
       paths,
-      config: daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), configCheck(knownAgents())),
+      // An edit that moves the web or agent port onto one a plugin holds now is refused (p3-design.md §4).
+      config: daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(knownAgents())(household), ...ports.problems(household.daemon, (id) => id)]),
       agents: knownAgents(),
       network,
       revocations,
@@ -2977,6 +3085,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       sessions: store,
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
       reservedPorts,
+      plugins: { bundled, records: store.plugins, marker, ports },
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
       parked: parkedLines(paths.stateDir),
       strayErrors: () => strays?.handled() ?? 0,
@@ -2988,6 +3097,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });
   } catch (error) {
+    // A start that failed for its own reasons: no plugin it had begun is blamed for it.
+    try { marker.startFailed(); } catch { /* the marker cannot be written: the next start may count one death too many */ }
+    pluginErrors.remove();
     history.stop();
     store.close();
     instance.release();
@@ -2995,22 +3107,27 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     events.info(`stopped while starting (${(error as Error).message})`);
     process.exit(0);
   }
+  running = daemon;
+  started = true;
+  // The start's own guard gives way to the running daemon's (P3.4's attribution is folded into it next).
+  pluginErrors.remove();
   // From here an error nothing else handled no longer ends the process (Bun's default, still in force while it starts,
   // so there is never a half-started daemon): it is logged, redacted, and the daemon runs on, unless uncaught
   // exceptions come in a loop, which stop it as a signal does, then exit with 1.
-  const running = daemon;
+  const live = daemon;
   const stopped = Promise.withResolvers<void>();
   let exitCode = 0; // 1 once it stops for unexpected errors: its service manager starts it again
   strays = guardStrayErrors({
     events: process,
     log: (line) => events.error(line),
-    redact: (text) => running.redact(text),
+    redact: (text) => live.redact(text),
     stop: () => { exitCode = 1; onSignal("unexpected errors"); return stopped.promise; },
     exit: (code) => process.exit(code),
   });
   await signalled.promise;
   try {
-    await running.stop();
+    await live.stop();
+    try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
   } finally {
     strays.remove();
     history.stop();

@@ -148,6 +148,13 @@ export class PortBook {
   }
 }
 
+/** What `house status` and `house doctor` say of a plugin not working, or listening on ports (`StatusReport.plugins`). */
+export function pluginLine(plugin: { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true }): string {
+  const ports = plugin.ports?.length ? `; listens on port${plugin.ports.length === 1 ? "" : "s"} ${plugin.ports.join(", ")}` : "";
+  if (plugin.state === "failed" || plugin.state === "degraded") return `plugin ${plugin.label}: ${plugin.state}: ${plugin.reason ?? "see the log"}${plugin.breaker ? " (`house plugin enable " + plugin.id + "` tries it again)" : ""}${ports}`;
+  return `plugin ${plugin.label}${ports}`;
+}
+
 /** Who the caller of a plugin's tool is, as core placed it (the relay's identity). */
 export interface CallerOf {
   (caller: { house: string; pet: string }): { bot: string; role: ToolCaller["role"] } | undefined;

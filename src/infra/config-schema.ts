@@ -454,6 +454,7 @@ export function parseHousehold(raw: unknown, source: string, kinds: ChannelKinds
     daemon: result.data?.daemon ?? {},
     ...(result.data?.timezone ? {timezone: result.data.timezone} : {}),
     ...sectionsOf(result.data?.plugins),
+    ...(result.data?.plugins ? { plugins: result.data.plugins } : {}),
     keys: Object.entries(result.data?.keys ?? {}).map(([keyName, { provider, value, note: said, houses, allowOverage }]) => ({ name: keyName, provider, value, ...(said === undefined ? {} : { note: said }), ...(houses === undefined ? {} : { houses }), ...(allowOverage ? { allowOverage } : {}) })),
     houses: Object.entries(result.data?.houses ?? {}).map(([houseName, value]) => ({
       name: houseName,

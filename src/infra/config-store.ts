@@ -380,6 +380,23 @@ export class ConfigStore {
     });
   }
 
+  /**
+   * Sets what core reads of a plugin's section (`plugins.<id>.enabled`, `.settings`), in place: the rest of the section,
+   * other plugins' and comments stay as written. Settings replace the ones there (checked by the caller against the
+   * plugin's manifest).
+   */
+  async setPlugin(id: string, { enabled, settings }: { enabled?: boolean; settings?: Record<string, unknown> }): Promise<Household> {
+    if (!/^[a-z][a-z0-9-]{1,38}[a-z0-9]$/.test(id)) throw new HouseholdError(`${JSON.stringify(id.slice(0, 40))} is not a plugin's id`);
+    return this.edit((doc) => {
+      if (!isMap(doc.getIn(["plugins"], true))) setIn(doc, ["plugins"], doc.createNode({}));
+      unshared(doc, ["plugins", id]);
+      if (!isMap(doc.getIn(["plugins", id], true))) setIn(doc, ["plugins", id], doc.createNode({}));
+      if (enabled !== undefined) setIn(doc, ["plugins", id, "enabled"], doc.createNode(enabled));
+      if (settings !== undefined) setIn(doc, ["plugins", id, "settings"], doc.createNode(settings));
+      return [["plugins", id]];
+    });
+  }
+
   async setTimezone(timezone: string): Promise<Household> {
     return this.edit((doc) => { setIn(doc, ["timezone"], doc.createNode(timezone)); });
   }

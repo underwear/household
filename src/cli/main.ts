@@ -30,7 +30,7 @@ import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, removeChannelLine, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
-import { approvalLines, channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
+import { approvalLines, pluginLines, channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { configKeys, deviceSignin, forgetSignin, startCredentialSources, type StartedSource } from "../app/credential-sources";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
@@ -362,6 +362,7 @@ async function status(paths: Paths): Promise<void> {
   for (const line of dataLines(report)) say(line);
   for (const line of approvalLines(report)) say(line);
   for (const line of degradedLines(report)) say(line);
+  for (const line of pluginLines(report)) say(line);
   for (const line of signedOutLines(report)) say(line);
   if (report.petStatusUnavailable) say("bot statuses: unavailable; could not read runtime status");
   if (report.petStatusAgeMs !== undefined) say(`bot statuses: cached (${Math.floor(report.petStatusAgeMs / 1000)}s old); could not refresh runtime status`);
