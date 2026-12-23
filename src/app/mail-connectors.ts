@@ -1,6 +1,7 @@
 import type { Admission } from "./chat";
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
-import type { ConnectorWrites } from "./connector-writes";
+import type { ConnectorWrites, DurableWrite } from "./connector-writes";
+import { NotDone, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomUUID } from "node:crypto";
 import { MAIL_NO_CHAT, mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
 import type { House } from "../core/household";
@@ -8,7 +9,7 @@ import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { mailDriver, mailErrorText, MailTransportError, type MailDelivery, type MailDriver, type MailDriverResult } from "../infra/mail/client";
-import { mailCatalog, mailOperation, mailApprovalPreview } from "../infra/mail/operations";
+import { mailCatalog, mailOperation, mailApprovalPreview, MAIL_APPROVAL_OPERATIONS, type MailChangeWire } from "../infra/mail/operations";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 
@@ -41,6 +42,8 @@ export interface MailConnectorsOptions {
   incarnation?: (caller: PetIdentity) => string | undefined;
   gate?: CallerGate;
 }
+/** Driver failures before anything reached the mailbox (no connection, no login): a change that failed so did nothing. */
+const UNREACHED = new Set(["certificate", "certificate-config", "authentication", "starttls", "tls", "connection", "host-not-found", "refused", "refused-local", "unreachable"]);
 const terminal = (s: Send) => !["preparing", "pending", "sending"].includes(s.state);
 /** A composed message's wire form, from the driver's answer to `compose`. */
 const composedRaw = (result: MailDriverResult) => ("raw" in result ? result.raw : undefined);
@@ -70,6 +73,8 @@ export class MailConnectors {
     this.writes = options.writes;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
+    // Its mailbox changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
+    if (this.writes) for (const descriptor of MAIL_APPROVAL_OPERATIONS) if (descriptor.keys === "writes") this.writes.bind(descriptor, this.changeExecutor(descriptor), this.gate);
   }
   /**
    * The start's claim on what an earlier run left (`Connector.claimStart`): called once this daemon is the only one (the
@@ -277,9 +282,54 @@ export class MailConnectors {
     if (manage && (mailWritePolicy(c) === "approval" || (clientRequestId !== undefined && this.writes))) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
       const review = { ...params, ...(operation === "messages.trash" ? { destination: c.trashFolder } : {}), ...(operation === "drafts.save" ? { mailbox: c.draftsFolder } : {}) };
-      return this.writes.run({ caller, gate: this.gate, provider: "mail", connection: id, account: c.email, operation, requireApproval: mailWritePolicy(c) === "approval", params, review, label: "the mailbox", preview: (reviewed) => mailApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => { this.allowed(caller, id, true); }, execute });
+      // Asked for approval: carried out by name from what is approved (its parameters, the folder as named now).
+      const descriptor = MAIL_APPROVAL_OPERATIONS.find((each) => each.id === operation)!;
+      const content = { params, ...(operation === "messages.trash" ? { destination: c.trashFolder } : {}), ...(operation === "drafts.save" ? { mailbox: c.draftsFolder, messageId: `<${randomUUID()}@household.local>`, date: new Date(this.now()).toUTCString() } : {}) };
+      const durable: DurableWrite = { descriptor, accountId: this.accountOf(c), prepare: async () => ({ content, blobs: [], review }) };
+      return this.writes.run({ caller, gate: this.gate, provider: "mail", connection: id, account: c.email, operation, requireApproval: mailWritePolicy(c) === "approval", params, review, label: "the mailbox", preview: (reviewed) => mailApprovalPreview(operation, reviewed), clientRequestId, signal: combined, validate: () => { this.allowed(caller, id, true); }, execute, durable });
     }
     return execute(combined);
+  }
+  /**
+   * The account an approval is bound to: the mailbox's identity and the connection's revision (a saved change of its
+   * server, user, folders or sender makes another): an approval of one is never carried out on another.
+   */
+  private accountOf(c: Connection) { return `${this.accountIdentity(c)}:${c.revision}`; }
+  /**
+   * How an approved mailbox change is carried out, from its record alone: only through the connection it was asked on,
+   * unchanged since (`accountOf`), for a bot still bound to it with changes allowed; the driver asked what its request
+   * rebuilds. Nothing reached the server (stopped, the server not reachable, its login refused): `NotDone`; any other
+   * failure may have changed the mailbox.
+   */
+  private changeExecutor(descriptor: ApprovalOperationDescriptor): ApprovalExecutor {
+    const connection = (context: ApprovalContext) => {
+      const c = this.allowed({ house: context.house, pet: context.agent }, context.connection ?? "", true);
+      if (this.accountOf(c) !== context.accountId) throw new HouseholdError("This mail connection changed since it was asked (its server, account or folders), so the change was not made. Nothing was done.");
+      return c;
+    };
+    return {
+      authorize: (context) => { connection(context); },
+      execute: async (context, content, _blobs, signal) => {
+        const c = connection(context);
+        const combined = this.signal(c.id, signal);
+        if (combined.aborted) throw new NotDone("Nothing was sent to the mail server: its bot lost its access, or the change was stopped. Nothing was done.");
+        const wire = descriptor.request(content, context.id, []) as MailChangeWire;
+        let reached = false;
+        try {
+          let params = wire.params;
+          if (wire.compose) {
+            const composed = await this.driver(c, "compose", wire.compose, combined);
+            connection(context); combined.throwIfAborted();
+            params = { ...params, raw: composedRaw(composed) };
+          }
+          reached = true;
+          return { trust: "external", data: await this.driver(c, wire.operation, params, combined) };
+        } catch (error) {
+          if (!reached || (error instanceof MailTransportError && UNREACHED.has(error.code))) throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "The change was stopped."} Nothing was done.`);
+          throw new HouseholdError(`${error instanceof MailTransportError ? error.message : "Mail operation failed or was cancelled."} The mailbox may have changed; inspect it before retrying.`);
+        }
+      },
+    };
   }
   private cancel(id: string, detail = "Withdrawn before submission.") {
     const s = this.send(id);
