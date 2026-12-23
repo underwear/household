@@ -35,6 +35,8 @@ export interface WhatsAppClient {
   end(): void;
 }
 export type WhatsAppClientFactory = (options: WhatsAppClientOptions) => WhatsAppClient;
+/** The linked device is not connected (still connecting, or closed): asked to send, it sent nothing. */
+export class WhatsAppNotConnected extends Error {}
 
 /** Baileys' key store over the Household database: the keys never touch a file. */
 function authState(store: WhatsAppStore, auth: string): { state: AuthenticationState; saveCreds: () => void } {
@@ -400,8 +402,8 @@ const baileysClient = ({ auth, connection, store, events, log }: WhatsAppClientO
   };
   void connect();
   const ready = (): WASocket => {
-    if (ended) throw new Error("This WhatsApp connection is closed");
-    if (!sock) throw new Error("WhatsApp is still connecting; try again in a moment");
+    if (ended) throw new WhatsAppNotConnected("This WhatsApp connection is closed");
+    if (!sock) throw new WhatsAppNotConnected("WhatsApp is still connecting; try again in a moment");
     return sock;
   };
   const quotedMessage = (q: WhatsAppMessageRef): WAMessage => ({ key: { remoteJid: q.chat, id: q.id, fromMe: q.fromMe, ...(q.sender && isJidGroup(q.chat) ? { participant: q.sender } : {}) }, message: { conversation: q.text ?? "" } });

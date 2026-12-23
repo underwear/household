@@ -19,6 +19,7 @@ import { connectorKinds } from "../../src/app/connectors";
 import { basisOf } from "../../src/core/approval-records";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { mailSendPreview } from "../../src/infra/mail/operations";
+import { WHATSAPP_APPROVAL_OPERATIONS } from "../../src/infra/whatsapp/operations";
 import { ApprovalBlobStore, approvalBlobsFile } from "../../src/infra/approval-blob-store";
 import { SLACK_APPROVAL_OPERATIONS } from "../../src/infra/slack/operations";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
@@ -509,4 +510,40 @@ test("a waiting Slack upload survives a restart with its file, decidable once ch
     expect(f.read((store) => store.approvals.get(id))).toMatchObject({ state: "cancelled", endReason: "no-provider" });
   } finally { await daemon.stop(); }
   expect(held()).toBe(0);
+}, 30_000);
+
+// Step 2 for WhatsApp: a message waiting for approval is declared by its kind, so a restart keeps it; a build whose
+// WhatsApp no longer sends it as it was asked (its operation's version not declared) cancels it, and the daemon runs.
+test("a waiting WhatsApp message survives a restart, decidable once checked; a start that no longer declares its operation cancels it and the daemon runs", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  let daemon = await f.start();
+  await daemon.stop();
+  const run = readFileSync(approvalRunFile(f.paths.stateDir), "utf8").trim();
+  const id = "0b9b0e0c-6b8e-4d7a-9a51-000000000006", now = Date.now();
+  const send = WHATSAPP_APPROVAL_OPERATIONS.find((each) => each.id === "messages.send")!;
+  const content = { to: "+34 611 222 333", text: "Noon?", name: "Ann", address: "+34611222333" };
+  f.read((store) => {
+    const incarnation = store.incarnations.current(FIXTURE.house, FIXTURE.bot)!.id;
+    const basis = basisOf({ provider: "connector:whatsapp", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "whatsapp-1", accountId: "34600111222@s.whatsapp.net", account: "Igor", preview: send.preview(content, [])!, content, blobs: [] });
+    store.approvals.insert({
+      id, provider: "connector:whatsapp", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "whatsapp-1",
+      accountId: "34600111222@s.whatsapp.net", account: "Igor", policy: "approval", durable: true, keyNamespace: "writes", idempotencyKey: "seed-whatsapp-key", requestHash: "seed-whatsapp-hash",
+      params: { to: "Ann", address: "+34611222333", text: "Noon?" }, basis, fingerprint: createHash("sha256").update(basis).digest("hex"), state: "pending", cards: [], run, createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: { label: "WhatsApp" },
+    });
+  });
+  const view = async () => (await f.api("GET", `/api/approvals/${id}`))!.body as { state: string; checking?: true; preview: { kind: string; to: string; address?: string } };
+  daemon = await f.start();
+  try {
+    const deadline = Date.now() + 5000;
+    while ((await view()).checking && Date.now() < deadline) await Bun.sleep(20);
+    expect(await view()).toMatchObject({ state: "pending", preview: { kind: "message", to: "Ann", address: "+34611222333" } });
+    expect((await view()).checking).toBeUndefined();
+  } finally { await daemon.stop(); }
+  expect(f.read((store) => store.approvals.get(id)!.state)).toBe("pending");
+  daemon = await f.start({ connectorKinds: (options) => connectorKinds(options).map((kind) => (kind.provider === "whatsapp" ? { ...kind, approvals: [] } : kind)) });
+  try {
+    expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.state).toBe("running");
+    expect(f.read((store) => store.approvals.get(id))).toMatchObject({ state: "cancelled", endReason: "no-operation" });
+  } finally { await daemon.stop(); }
 }, 30_000);
