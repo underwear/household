@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { connectorKinds } from "../../src/app/connectors";
 import { basisOf } from "../../src/core/approval-records";
 import { approvalRunFile } from "../../src/infra/approval-store";
+import { mailSendPreview } from "../../src/infra/mail/operations";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 const VM = `household.${FIXTURE.house}.${FIXTURE.bot}`;
@@ -400,5 +401,41 @@ test("a waiting Google change survives a restart, decidable once checked; with G
     const decided = await f.api("POST", `/api/approvals/${id}/decision`, { decision: "approve", fingerprint: (await view()).fingerprint });
     expect(decided!.status).toBe(409);
     expect(f.read((store) => store.approvals.get(id)!.state)).toBe("cancelled");
+  } finally { await daemon.stop(); }
+}, 30_000);
+
+// Step 2 for Email: an email waiting for approval is declared by its kind, so a restart keeps it; a build whose Email no
+// longer sends it as it was asked (its operation's version not declared) cancels it, saying so, and the daemon runs.
+test("a waiting email survives a restart, decidable once checked; a start that no longer declares its operation cancels it and the daemon runs", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  let daemon = await f.start();
+  await daemon.stop();
+  const run = readFileSync(approvalRunFile(f.paths.stateDir), "utf8").trim();
+  const id = "0b9b0e0c-6b8e-4d7a-9a51-000000000002", now = Date.now();
+  const content = { to: ["ann@example.org"], cc: [], bcc: [], subject: "Lunch", text: "Noon?", from: "owner@example.com", displayName: "", messageId: `<${id}@household.local>`, date: new Date(now).toUTCString() };
+  f.read((store) => {
+    const incarnation = store.incarnations.current(FIXTURE.house, FIXTURE.bot)!.id;
+    const basis = basisOf({ provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "mail-1", accountId: "mail-identity:rev-1", account: "owner@example.com", preview: mailSendPreview(content, []), content, blobs: [] });
+    store.approvals.insert({
+      id, provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "mail-1",
+      accountId: "mail-identity:rev-1", account: "owner@example.com", policy: "approval", durable: true, keyNamespace: "smtp", idempotencyKey: "seed-mail-key", requestHash: "seed-mail-hash",
+      params: {}, basis, fingerprint: createHash("sha256").update(basis).digest("hex"), state: "pending", cards: [], run, createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: {},
+    });
+  });
+  const view = async () => (await f.api("GET", `/api/approvals/${id}`))!.body as { state: string; checking?: true; preview: { kind: string; to: string } };
+  daemon = await f.start();
+  try {
+    const deadline = Date.now() + 5000;
+    while ((await view()).checking && Date.now() < deadline) await Bun.sleep(20);
+    // Kept, checked, and shown in the admin as its record's basis shows it.
+    expect(await view()).toMatchObject({ state: "pending", preview: { kind: "message", to: "ann@example.org" } });
+    expect((await view()).checking).toBeUndefined();
+  } finally { await daemon.stop(); }
+  expect(f.read((store) => store.approvals.get(id)!.state)).toBe("pending");
+  daemon = await f.start({ connectorKinds: (options) => connectorKinds(options).map((kind) => (kind.provider === "mail" ? { ...kind, approvals: [] } : kind)) });
+  try {
+    expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.state).toBe("running");
+    expect(f.read((store) => store.approvals.get(id))).toMatchObject({ state: "cancelled", endReason: "no-operation" });
   } finally { await daemon.stop(); }
 }, 30_000);
