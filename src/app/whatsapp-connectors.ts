@@ -9,10 +9,10 @@ import { whatsappAccessSchema, whatsappConnectSchema, type WhatsAppConnectionVie
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { baileysClients, WhatsAppNotConnected, type WhatsAppClient, type WhatsAppClientFactory, type WhatsAppIdentity, type WhatsAppMessageRef } from "../infra/whatsapp/client";
-import { phoneDigits, whatsappCatalog, whatsappOperation, whatsappApprovalPreview, WHATSAPP_APPROVAL_OPERATIONS, type WhatsAppFileContent, type WhatsAppReactContent, type WhatsAppSendContent, type WhatsAppWire } from "../infra/whatsapp/operations";
+import { boundedText, NAME_MAX, phoneDigits, QUOTE_MAX, whatsappCatalog, whatsappOperation, whatsappApprovalPreview, WHATSAPP_APPROVAL_OPERATIONS, type WhatsAppFileContent, type WhatsAppReactContent, type WhatsAppSendContent, type WhatsAppWire } from "../infra/whatsapp/operations";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorWrites, DurableWrite } from "./connector-writes";
-import { MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
+import { DoneThen, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 
@@ -26,6 +26,8 @@ const FILE_MAX = 64 * 1024 * 1024;
 const PAIRING_MS = 300_000;
 /** How long an approved change waits for WhatsApp to take it: a text or reaction, a file (its upload first). */
 const SEND_MS = 120_000, FILE_SEND_MS = 600_000;
+/** What a change carried out says of itself: sent by Household's linked device, its delivery not confirmed by WhatsApp. */
+export const SENT_FROM_DEVICE = "Sent from this device, its delivery not confirmed by WhatsApp.";
 interface Connection {
   id: string; house: string; name?: string; phone: string; jid: string; account?: string;
   /** The pairing whose keys this connection runs on. */
@@ -396,12 +398,13 @@ export class WhatsAppConnectors {
     const to = name === "messages.react" ? params.chat : params.to;
     const digits = phoneDigits(to), lookup = digits ? `${digits}@s.whatsapp.net` : to;
     const addressOf = (jid: string) => (jid.endsWith("@s.whatsapp.net") ? `+${jid.split("@")[0]}` : jid.endsWith("@g.us") ? `group ${jid}` : jid);
-    const label = (jid: string) => this.data.name(c.id, jid) ?? addressOf(jid);
+    // A name as Household knows it (a saved one, or one the other side chose): none or blank is its number; a long one cut.
+    const label = (jid: string) => { const known = this.data.name(c.id, jid)?.trim(); return known ? boundedText(known, NAME_MAX) : addressOf(jid); };
     if (name === "messages.send" && params.replyTo && !this.data.message(c.id, lookup, params.replyTo)) throw new HouseholdError("The message to reply to is not in this chat; read the chat first. Nothing was sent.");
     const review: Record<string, unknown> = {
       to: label(lookup),
       address: addressOf(lookup),
-      ...(name === "messages.send" ? { text: params.text, ...(params.replyTo ? { replyTo: this.data.message(c.id, lookup, params.replyTo)!.text.slice(0, 200) } : {}) } : {}),
+      ...(name === "messages.send" ? { text: params.text, ...(params.replyTo ? { replyTo: boundedText(this.data.message(c.id, lookup, params.replyTo)!.text, QUOTE_MAX) } : {}) } : {}),
       ...(name === "files.send" ? { file: params.path, ...(params.caption ? { caption: params.caption } : {}) } : {}),
       ...(name === "messages.react" ? { emoji: params.emoji || "(remove reaction)", message: this.data.message(c.id, lookup, params.messageId)?.text.slice(0, 200) ?? params.messageId } : {}),
     };
@@ -448,7 +451,7 @@ export class WhatsAppConnectors {
         prepare: async () => {
           if ("text" in params) {
             const quoted = params.replyTo ? pointed(params.replyTo) : undefined;
-            const content: WhatsAppSendContent = { to: params.to, text: params.text, ...(quoted && params.replyTo ? { replyTo: { id: params.replyTo, ...quoted.at, text: quoted.m.text } } : {}), ...shown };
+            const content: WhatsAppSendContent = { to: params.to, text: params.text, ...(quoted && params.replyTo ? { replyTo: { id: params.replyTo, ...quoted.at, text: boundedText(quoted.m.text, QUOTE_MAX) } } : {}), ...shown };
             return { content, blobs: [], review };
           }
           if ("path" in params) {
@@ -484,13 +487,20 @@ export class WhatsAppConnectors {
    */
   private executorOf(descriptor: ApprovalOperationDescriptor): ApprovalExecutor {
     return {
+      // Its linked device not online (still connecting after a restart, or to be paired again): not decided now, it
+      // waits, as for a connector not working. A connection gone is refused by `authorize` (cancelled).
+      unavailable: (context) => {
+        const c = this.read().find((item) => item.id === context.connection && item.house === context.house);
+        const link = c && this.links.get(c.id);
+        return !c || (!c.needsReconnect && link?.status === "online") ? undefined : "WhatsApp is not connected right now: try again in a minute. Nothing was done.";
+      },
       authorize: (context) => { this.approvedConnection(context); },
       execute: (context, content, blobs, signal) => this.executeApproved(descriptor, context, content, blobs, signal),
     };
   }
   private approvedConnection(context: ApprovalContext): Connection {
     const c = this.allowed({ house: context.house, pet: context.agent }, context.connection ?? "", true);
-    if (c.jid !== context.accountId) throw new HouseholdError("This WhatsApp connection is paired with another account now, so nothing was sent. Nothing was done.");
+    if (c.jid !== context.accountId) throw new HouseholdError("This WhatsApp connection is paired with another account now. Nothing was sent.");
     return c;
   }
   /**
@@ -515,7 +525,8 @@ export class WhatsAppConnectors {
       client = this.live(current);
       if (stopped.aborted) throw new HouseholdError("Its bot lost its access, or the change was stopped.");
     } catch (error) {
-      throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "WhatsApp could not be reached."} Nothing was sent.`);
+      const words = error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "WhatsApp could not be reached.";
+      throw new NotDone(/Nothing was (sent|done)\.$/.test(words) ? words : `${words} Nothing was sent.`);
     }
     const blob = blobs[0];
     if (request.call === "sendFile" && !blob) throw new NotDone("The file to send is missing. Nothing was sent.");
@@ -528,9 +539,11 @@ export class WhatsAppConnectors {
     let abandon!: () => void;
     const abandoned = new Promise<never>((_, reject) => { abandon = () => reject(new Error("not confirmed in time")); timeout.addEventListener("abort", abandon, { once: true }); });
     try {
-      return { trust: "external", data: await Promise.race([send, abandoned]) };
+      const data = await Promise.race([send, abandoned]);
+      // Done once this device sent it (Baileys gave it its id); WhatsApp's own receipt is not awaited, and the card says so.
+      return new DoneThen({ trust: "external", data }, async () => ({ detail: SENT_FROM_DEVICE }));
     } catch (error) {
-      if (error instanceof WhatsAppNotConnected) throw new NotDone("WhatsApp is not connected right now, so nothing was sent. Nothing was done.");
+      if (error instanceof WhatsAppNotConnected) throw new NotDone("WhatsApp is not connected right now. Nothing was sent.");
       throw new MayHaveHappened("WhatsApp did not confirm it, so it may have been sent: read the chat before sending again. It will not be sent again.");
     } finally {
       timeout.removeEventListener("abort", abandon);

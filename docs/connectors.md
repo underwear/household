@@ -42,6 +42,7 @@ WhatsApp has no sign-in for apps, so Household joins your account as a **linked 
 - **Edits and deletions keep everything.** An edited message keeps every earlier text; one deleted for everyone stays, marked deleted (and by whom, if a group admin did it), with its text. Household saves a deleted message's file when WhatsApp still gives it out; other files are fetched from WhatsApp when a bot asks, and old ones may have expired there.
 - **Keys and history stay on this computer**, in Household's database and its [backups](../backup/). Don't run a restored copy while the original still runs: WhatsApp may unlink the device, and you pair it again.
 - **The phone must come online now and then.** WhatsApp unlinks devices of a phone that stays offline for about two weeks, or when you remove the device on the phone. The connector then says **Pair again**; pairing the same number keeps its history.
+- **Sent means sent from this device.** A message you approve counts as sent once Household's linked device has sent it; WhatsApp's delivery isn't awaited, and the card says so.
 - ⚠️ **This is not an official WhatsApp app.** WhatsApp may block numbers that send like robots. Keep bots to **Read only** or **Ask me first** unless sending is their job.
 
 ## Disconnect

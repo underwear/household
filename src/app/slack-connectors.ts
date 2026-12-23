@@ -383,8 +383,8 @@ export class SlackConnectors {
   }
   private approvedConnection(context: ApprovalContext): Connection {
     const c = this.allowed({ house: context.house, pet: context.agent }, context.connection ?? "");
-    if (!c.allowWrite || c.writePolicy === "disabled") throw new HouseholdError("Writing is disabled for this Slack connection now, so the change was not made. Nothing was done.");
-    if (accountOf(c) !== context.accountId) throw new HouseholdError("This Slack connection is signed in to another account now, so the change was not made. Nothing was done.");
+    if (!c.allowWrite || c.writePolicy === "disabled") throw new HouseholdError("Writing is disabled for this Slack connection now. Nothing was done.");
+    if (accountOf(c) !== context.accountId) throw new HouseholdError("This Slack connection is signed in to another account now. Nothing was done.");
     return c;
   }
   /**
@@ -405,7 +405,8 @@ export class SlackConnectors {
       this.approvedConnection(context);
     } catch (error) {
       if (error instanceof SlackReadError && RECONNECT.includes(error.reason)) this.reconnect(id, context.house);
-      throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "Household could not get Slack's authorization; reconnect Slack if it persists."} Nothing was done.`);
+      const words = error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "Household could not get Slack's authorization; reconnect Slack if it persists.";
+      throw new NotDone(/Nothing was done\.$/.test(words) ? words : `${words} Nothing was done.`);
     }
     /** Whether a request went out; for an upload, whether its completion did (before it, nothing is shared). */
     let sent = false, completing = false;

@@ -50,8 +50,9 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
   answers "Household is still starting". Its old card in the chat then says to answer
   the new card below, and a fresh card follows in the same place (when at least two minutes remain, at most three
   times); otherwise decide on the Approvals page. A change that was being carried out when Household stopped is marked
-  **May have happened** and never runs again. A WhatsApp message approved right after a restart, before Household's
-  linked device is back online, isn't sent: it's marked **Failed** (nothing was sent), and the bot has to ask again.
+  **May have happened** and never runs again. Until Household's WhatsApp linked device is back online after a
+  restart, deciding on a WhatsApp change answers that WhatsApp is not connected, and the change keeps waiting: decide
+  again a minute later.
 - **A connector that's gone.** If a connector isn't available at all after a restart, its waiting changes are
   cancelled and their cards say why; turning it back on doesn't bring them back. A connector that is only not working
   keeps them waiting.

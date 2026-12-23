@@ -11,7 +11,7 @@ import pinnedApprovals from "./fixtures/approval-requests.json";
 // The fixtures pin each operation's request per version, built with a fixed seed (its multipart boundaries are drawn
 // from it): the same arguments and seed must keep building the same request, byte for byte. A deliberate change of a
 // request bumps its operation's version and pins it anew:
-// bun -e 'import { captureRequests, captureApprovalRequests } from "./test/infra/connector-operation-samples"; await Bun.write("test/infra/fixtures/connector-requests.json", JSON.stringify(captureRequests(), null, 2) + "\n"); await Bun.write("test/infra/fixtures/approval-requests.json", JSON.stringify(captureApprovalRequests(), null, 2) + "\n")'
+// bun -e 'import { captureRequests, captureApprovalRequests } from "./test/infra/connector-operation-samples"; await Bun.write("test/infra/fixtures/connector-requests.json", JSON.stringify(captureRequests(), null, 2) + "\n"); await Bun.write("test/infra/fixtures/approval-requests.json", JSON.stringify(await captureApprovalRequests(), null, 2) + "\n")'
 test("every Google and Microsoft operation builds the request it was pinned to, at its version, from its seed", () => {
   expect(Object.keys(GOOGLE_SAMPLES).sort()).toEqual(Object.keys(GOOGLE_OPERATIONS).sort());
   expect(Object.keys(MICROSOFT_SAMPLES).sort()).toEqual(Object.keys(MICROSOFT_OPERATIONS).sort());
@@ -20,7 +20,7 @@ test("every Google and Microsoft operation builds the request it was pinned to, 
   for (const [key, request] of Object.entries(captured)) expect({ key, ...request }).toEqual({ key, ...pinned[key as keyof typeof pinned] });
 });
 
-test("every change an approval rebuilds is pinned at its declared version: a request changed without a version bumped, or a version bumped without its pin, fails here", () => {
+test("every change an approval rebuilds is pinned at its declared version: a request changed without a version bumped, or a version bumped without its pin, fails here", async () => {
   const descriptors = [...GOOGLE_APPROVAL_OPERATIONS, ...MICROSOFT_APPROVAL_OPERATIONS, ...MAIL_APPROVAL_OPERATIONS, ...SLACK_APPROVAL_OPERATIONS, ...WHATSAPP_APPROVAL_OPERATIONS];
   // Every write operation is declared, and only those: a mailbox's changes and an email sent (SMTP, its own key space).
   expect(descriptors.map(({ provider, id }) => `${provider}/${id}`).sort()).toEqual([
@@ -35,7 +35,7 @@ test("every change an approval rebuilds is pinned at its declared version: a req
   expect(MAIL_APPROVAL_OPERATIONS.map(({ id, keys }) => `${id}:${keys}`).filter((each) => each.endsWith(":smtp"))).toEqual(["messages.send:smtp"]);
   const keys = Object.keys(pinnedApprovals);
   for (const { provider, id, version } of descriptors) expect({ id, pins: keys.filter((key) => key.startsWith(`${provider}/${id}@${version}#`)).length > 0 }).toEqual({ id, pins: true });
-  const captured = captureApprovalRequests();
+  const captured = await captureApprovalRequests();
   expect(Object.keys(captured)).toEqual(keys);
   for (const [key, request] of Object.entries(captured)) expect({ key, request }).toEqual({ key, request: pinnedApprovals[key as keyof typeof pinnedApprovals] });
   // A version bumped with no pin of its own has none.
@@ -70,4 +70,13 @@ test("Slack and WhatsApp approvals keep typed content only (never a token or a s
   const file = WHATSAPP_APPROVAL_OPERATIONS.find(({ id }) => id === "files.send")!;
   const sample = APPROVAL_SAMPLES["connector:whatsapp/files.send"]![1]!;
   expect(file.preview(file.content.parse(sample.content), sample.blobs)).toEqual({ kind: "message", what: "a file on WhatsApp", to: "Семья", address: "group 123-456@g.us", text: "Вот", facts: [{ label: "File", value: `photo.jpg (image/jpeg, 4 bytes, sha256 ${sample.blobs[0]!.sha256.slice(0, 16)}…)` }], shown: ["to", "address", "file", "caption"] });
+});
+
+test("a WhatsApp reply carries at most 1024 characters of the message it quotes: what its card shows in full is what goes", () => {
+  const send = WHATSAPP_APPROVAL_OPERATIONS.find(({ id }) => id === "messages.send")!;
+  const reply = (text: string) => ({ to: "+34611222333", text: "Hi", replyTo: { id: "m1", fromMe: false, text }, name: "Ann", address: "+34611222333" });
+  expect(send.content.safeParse(reply("q".repeat(1025))).success).toBe(false);
+  const content = send.content.parse(reply("q".repeat(1024)));
+  expect(send.preview(content, [])!.facts).toEqual([{ label: "In reply to", value: "q".repeat(1024), quote: true }]);
+  expect((send.request(content, "s", []) as { quoted: { text: string } }).quoted.text).toBe("q".repeat(1024));
 });

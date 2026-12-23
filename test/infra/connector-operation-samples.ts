@@ -5,6 +5,8 @@ import { microsoftRequest, MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS }
 import { MAIL_APPROVAL_OPERATIONS } from "../../src/infra/mail/operations";
 import { SLACK_APPROVAL_OPERATIONS, SLACK_PROVIDER } from "../../src/infra/slack/operations";
 import { WHATSAPP_APPROVAL_OPERATIONS } from "../../src/infra/whatsapp/operations";
+import { slackUpload, type SlackUploadWire } from "../../src/infra/slack/files";
+import type { SlackFetch } from "../../src/infra/slack/client";
 
 /** Arguments for every Google operation: the bare minimum, and one with every field its request is built from. */
 export const GOOGLE_SAMPLES: Record<keyof typeof GOOGLE_OPERATIONS, Record<string, unknown>[]> = {
@@ -159,17 +161,34 @@ export const APPROVAL_SAMPLES: Record<string, { content: unknown; blobs: Approva
 };
 
 /**
- * Every approval descriptor's request, by `provider/operation@version#index`, from its content and a seed: the samples
- * above, else each sample of its operation parsed by its content schema (no blobs).
+ * What `slackUpload` sends for an upload's request and bytes, all three requests (the URL asked for, the bytes, the
+ * completion), against a Slack that answers each: what pins the completion's bytes too, though its file id is Slack's.
  */
-export function captureApprovalRequests(): Record<string, unknown> {
+async function sentUpload(request: SlackUploadWire, bytes: Uint8Array): Promise<unknown[]> {
+  const sent: unknown[] = [];
+  const fetcher: SlackFetch = async (url, init = {}) => {
+    const body = init.body instanceof Blob ? await init.body.text() : init.body;
+    sent.push({ url: String(url), method: init.method, headers: init.headers, body });
+    return String(url).endsWith("files.getUploadURLExternal") ? Response.json({ ok: true, file_id: "F123", upload_url: "https://files.slack.com/upload/v1/sample" }) : String(url).startsWith("https://files.slack.com/") ? new Response("OK") : Response.json({ ok: true });
+  };
+  await slackUpload(fetcher, "sample-token", request, bytes, new AbortController().signal);
+  return sent;
+}
+
+/**
+ * Every approval descriptor's request, by `provider/operation@version#index`, from its content and a seed: the samples
+ * above, else each sample of its operation parsed by its content schema (no blobs). A Slack upload's adds what is sent.
+ */
+export async function captureApprovalRequests(): Promise<Record<string, unknown>> {
   const result: Record<string, unknown> = {};
   for (const descriptor of [...GOOGLE_APPROVAL_OPERATIONS, ...MICROSOFT_APPROVAL_OPERATIONS, ...MAIL_APPROVAL_OPERATIONS, ...SLACK_APPROVAL_OPERATIONS, ...WHATSAPP_APPROVAL_OPERATIONS]) {
     const own = APPROVAL_SAMPLES[`${descriptor.provider}/${descriptor.id}`];
     const samples = own ?? ((descriptor.provider === GOOGLE_PROVIDER ? GOOGLE_SAMPLES : descriptor.provider === SLACK_PROVIDER ? SLACK_WRITE_SAMPLES : MICROSOFT_SAMPLES) as Record<string, unknown[]>)[descriptor.id]!.map((params) => ({ content: params, blobs: [] }));
-    samples.forEach(({ content, blobs }, i) => {
-      result[`${descriptor.provider}/${descriptor.id}@${descriptor.version}#${i}`] = descriptor.request(descriptor.content.parse(content), sampleSeed(descriptor.id, i), blobs);
-    });
+    for (const [i, { content, blobs }] of samples.entries()) {
+      const request = descriptor.request(descriptor.content.parse(content), sampleSeed(descriptor.id, i), blobs);
+      result[`${descriptor.provider}/${descriptor.id}@${descriptor.version}#${i}`] = descriptor.provider === SLACK_PROVIDER && descriptor.id === "files.upload"
+        ? { ...(request as object), sent: await sentUpload(request as SlackUploadWire, blobs[0]!.bytes) } : request;
+    }
   }
   return JSON.parse(JSON.stringify(result));
 }

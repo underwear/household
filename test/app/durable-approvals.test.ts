@@ -365,3 +365,14 @@ test("a durable change's files count against the caps before they are kept: past
   expect(s.blobs.get(refused.id)).toEqual([]);
   s.close();
 });
+
+test("a durable change whose content would not read back as its operation's is refused as it is prepared, saying which part: never put to the owner, nothing kept", async () => {
+  let asked = 0;
+  const s = durable(undefined, { ask: async () => { asked++; return "approved"; } });
+  const call = s.ask("hello", "c1", [], { prepare: async () => ({ content: { text: 42 }, blobs: [], review: { text: "hello" } }) });
+  expect(await Promise.race([call.then(() => "done", (error: Error) => error.message), Bun.sleep(1000).then(() => "still waiting")])).toBe("Household can't put this change to the owner as it is (text can't be kept as given), so it wasn't asked. Nothing was done.");
+  expect(asked).toBe(0);
+  const [record] = s.store.approvals.list();
+  expect([record!.state, record!.basis, s.sent]).toEqual(["cancelled", undefined, []]);
+  s.close();
+});
