@@ -77,7 +77,8 @@ export interface ApprovalStore {
   update(id: string, from: readonly ApprovalState[], change: ApprovalChange, at: number): StoredApproval | undefined;
   /**
    * The owner's approval claimed: `pending → executing`, only while it waits, is the record whose fingerprint the owner
-   * saw, and had not expired when the decision was taken (`lockedAt`). Whether this call claimed it: one call wins.
+   * saw, and had not expired when the decision was taken (`lockedAt`); a durable one only with its basis and
+   * fingerprint. Whether this call claimed it: one call wins. The only way an asked-for record is executed.
    */
   claim(id: string, claim: { fingerprint: string; lockedAt: number; decidedBy: ApprovalDecider; at: number }): boolean;
   /** Ended records past their time or past the newest of their workspace dropped (`APPROVAL_RETENTION`); their ids. */
@@ -198,6 +199,10 @@ export class SqliteApprovalStore implements ApprovalStore {
     const work = () => this.transaction(() => {
       const before = this.get(id);
       if (!before || !from.includes(before.state)) return undefined;
+      // One path to an execution of what the owner was asked: `claim`. Only a change made without asking starts here.
+      if (change.state === "executing" && before.state !== "executing" && !(before.state === "preparing" && before.policy === "auto")) throw new Error(`approval ${id}: an execution of what the owner is asked is claimed (claim), never set`);
+      // What is fingerprinted is made while it is prepared, and never changes after (the owner decides on it).
+      if ((change.basis !== undefined || change.fingerprint !== undefined) && before.state !== "preparing") throw new Error(`approval ${id}: its basis and fingerprint change only while it is prepared`);
       const moved: StoredApproval = change.state === undefined || change.state === before.state ? { ...before, updatedAt: at } : { ...move(before, change.state, at), data: before.data };
       if (change.incarnation !== undefined && before.incarnation !== undefined && before.incarnation !== change.incarnation) throw new Error(`approval ${id}: its incarnation is recorded already`);
       const next: StoredApproval = {
@@ -226,7 +231,8 @@ export class SqliteApprovalStore implements ApprovalStore {
 
   claim(id: string, { fingerprint, lockedAt, decidedBy, at }: { fingerprint: string; lockedAt: number; decidedBy: ApprovalDecider; at: number }): boolean {
     return this.durably(() => this.db.run(
-      "UPDATE approvals SET state = 'executing', decided_by = ?, decided_at = ?, updated_at = ? WHERE id = ? AND state = 'pending' AND fingerprint = ? AND expires_at > ?",
+      // A durable one is executed by name from its basis: never one without (an in-run one has none until P2.6).
+      "UPDATE approvals SET state = 'executing', decided_by = ?, decided_at = ?, updated_at = ? WHERE id = ? AND state = 'pending' AND fingerprint = ? AND expires_at > ? AND (durable = 0 OR (basis IS NOT NULL AND fingerprint <> ''))",
       [JSON.stringify(decidedBy), at, at, id, fingerprint, lockedAt],
     ).changes === 1);
   }

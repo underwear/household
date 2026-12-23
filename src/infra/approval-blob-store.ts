@@ -48,13 +48,16 @@ export class ApprovalBlobStore {
     }).immediate();
   }
 
-  /** The record's blobs, in order, each checked against its size and hash first: none is kept that is not what it says. */
+  /**
+   * The record's blobs, in order, each checked against its size and hash first: none is kept that is not what it says.
+   * Once only: a record's blobs never change (what the owner approved is what is sent); one that has some is refused.
+   */
   put(approval: string, blobs: readonly ApprovalBlob[]): void {
     for (const [seq, blob] of blobs.entries()) {
       if (blob.bytes.length !== blob.size || sha256(blob.bytes) !== blob.sha256) throw new Error(`blob ${seq} of approval ${approval} is not what it says (size or sha256)`);
     }
     this.db.transaction(() => {
-      this.db.run("DELETE FROM blobs WHERE approval = ?", [approval]);
+      if (this.db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM blobs WHERE approval = ?").get(approval)!.n > 0) throw new Error(`approval ${approval} has its blobs already: they never change`);
       for (const [seq, blob] of blobs.entries()) {
         this.db.run("INSERT INTO blobs (approval, seq, name, type, size, sha256, bytes) VALUES (?, ?, ?, ?, ?, ?, ?)", [approval, seq, blob.name ?? null, blob.type, blob.size, blob.sha256, blob.bytes]);
       }

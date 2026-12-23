@@ -95,6 +95,62 @@ test("an execution is claimed once: by the record the owner saw, decided before 
   store.close();
 });
 
+test("one path to executing what the owner was asked: claim; update sets it only for a change made without asking, being prepared", () => {
+  const store = new SqliteStore(":memory:");
+  const asked = approval(store), preparing = approval(store, { state: "preparing" }), auto = approval(store, { state: "preparing", policy: "auto" });
+  for (const each of [asked, preparing, auto]) store.approvals.insert(each);
+  expect(() => store.approvals.update(asked.id, ["pending"], { state: "executing" }, NOW)).toThrow("claimed (claim), never set");
+  expect(() => store.approvals.update(preparing.id, ["preparing"], { state: "executing" }, NOW)).toThrow("claimed (claim), never set");
+  expect(store.approvals.update(auto.id, ["preparing"], { state: "executing", decidedBy: { via: "policy" } }, NOW)!.state).toBe("executing");
+  expect(store.approvals.get(asked.id)!.state).toBe("pending");
+});
+
+test("what is fingerprinted changes only while it is prepared; a durable record is claimed only with its basis and fingerprint", () => {
+  const store = new SqliteStore(":memory:");
+  const preparing = approval(store, { state: "preparing", basis: undefined, fingerprint: "" });
+  store.approvals.insert(preparing);
+  expect(store.approvals.update(preparing.id, ["preparing"], { basis: '{"v":1,"x":1}', fingerprint: "fp2" }, NOW)).toMatchObject({ basis: '{"v":1,"x":1}', fingerprint: "fp2" });
+  store.approvals.update(preparing.id, ["preparing"], { state: "pending" }, NOW);
+  expect(() => store.approvals.update(preparing.id, ["pending"], { basis: '{"v":1,"x":2}' }, NOW)).toThrow("change only while it is prepared");
+  expect(() => store.approvals.update(preparing.id, ["pending"], { fingerprint: "fp3" }, NOW)).toThrow("change only while it is prepared");
+  const claim = { lockedAt: NOW, decidedBy: { via: "admin" as const }, at: NOW };
+  // Durable without a basis, or with an empty fingerprint: never claimed.
+  const bare = approval(store, { basis: undefined }), blank = approval(store, { fingerprint: "" });
+  store.approvals.insert(bare);
+  store.approvals.insert(blank);
+  expect(store.approvals.claim(bare.id, { ...claim, fingerprint: "fp" })).toBe(false);
+  expect(store.approvals.claim(blank.id, { ...claim, fingerprint: "" })).toBe(false);
+  // One this run carries out (not durable) has none until its provider runs it by name: claimed so.
+  const inRun = approval(store, { durable: false, basis: undefined, fingerprint: "" });
+  store.approvals.insert(inRun);
+  expect(store.approvals.claim(inRun.id, { ...claim, fingerprint: "" })).toBe(true);
+});
+
+test("a claim's commit is forced to the disk: fullfsync on before its update and off after, also when the update throws", () => {
+  const store = new SqliteStore(":memory:");
+  const record = approval(store), failing = approval(store);
+  store.approvals.insert(record);
+  store.approvals.insert(failing);
+  const original = Database.prototype.run;
+  const calls: string[] = [];
+  let throwing = false;
+  const run = spyOn(Database.prototype, "run").mockImplementation(function (this: Database, sql: string, ...rest: unknown[]) {
+    const text = String(sql).replace(/\s+/g, " ").trim();
+    if (text.startsWith("PRAGMA fullfsync") || text.startsWith("UPDATE approvals")) calls.push(text.startsWith("UPDATE") ? "UPDATE" : text);
+    if (throwing && text.startsWith("UPDATE approvals")) throw new Error("disk I/O error");
+    return (original as (...args: unknown[]) => ReturnType<Database["run"]>).call(this, sql, ...rest);
+  } as Database["run"]);
+  try {
+    expect(store.approvals.claim(record.id, { fingerprint: "fp", lockedAt: NOW, decidedBy: { via: "admin" }, at: NOW })).toBe(true);
+    expect(calls).toEqual(["PRAGMA fullfsync = ON", "UPDATE", "PRAGMA fullfsync = OFF"]);
+    calls.length = 0;
+    throwing = true;
+    expect(() => store.approvals.claim(failing.id, { fingerprint: "fp", lockedAt: NOW, decidedBy: { via: "admin" }, at: NOW })).toThrow("disk I/O error");
+    expect(calls).toEqual(["PRAGMA fullfsync = ON", "UPDATE", "PRAGMA fullfsync = OFF"]);
+  } finally { run.mockRestore(); }
+  expect(store.approvals.get(failing.id)!.state).toBe("pending");
+});
+
 test("every commit is synced, every checkpoint with a full barrier: set as the database opens, and read back", () => {
   const path = join(tempDir(), "household.db");
   const store = new SqliteStore(path);

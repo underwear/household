@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval } from "../../src/app/connector-writes";
+import { ApprovalService } from "../../src/app/approvals";
 import { connectorWriteTools } from "../../src/app/connector-write-tools";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
@@ -211,18 +212,31 @@ test("an approval is executed only if its admission still holds as it executes, 
   expect(s.executions()).toBe(0);
 });
 
-test("an approval is executed only if its connector's own gate still admits it as it executes: one that stopped working refuses", async () => {
+test("an approval is not decided while its connector is not working: refused, it waits, and is approved once the connector works again", async () => {
   const revocations = new Revocations();
   let working = true;
   // The connector's gate, as `buildConnectors` makes it: the shared one, and none admitted while it is not working.
   const own: CallerGate = { revoked: (who) => !working || revocations.revoked(who), admit: (who) => revocations.admit(who), admitted: (admission) => working && revocations.admitted(admission), fence: (who, signal) => revocations.fence(who, signal), fenced: (admission, signal) => revocations.fenced(admission, signal) };
-  const s = setup(undefined, 600_000, revocations);
-  const pending = s.writes.run({ ...s.input, gate: own });
+  const store = new SqliteStore(":memory:");
+  const service = new ApprovalService({ store: store.approvals });
+  let answer!: (value: "approved") => void, executions = 0, rechecks = 0;
+  const writes = new ConnectorWrites(store, { ask: async () => new Promise(r => { answer = r; }) }, Date.now, 600_000, undefined, revocations, service);
+  const pending = writes.run({ caller, provider: "slack", connection: "account", account: "Team", operation: "chat.postMessage", params: { text: "hi" }, clientRequestId: "c1", signal: new AbortController().signal, validate: () => {}, gate: own,
+    recheck: async () => { rechecks++; if (rechecks === 1) working = false; }, execute: async () => { executions++; return { sent: 1 }; } });
   await Bun.sleep(5);
-  working = false;
-  s.answer("approved");
-  await expect(pending).rejects.toThrow("lost its access");
-  expect(s.executions()).toBe(0);
+  const [record] = store.approvals.list();
+  // It stops working while the owner's approval is checked again: no claim, it waits (Q11).
+  expect(await service.decide(record!.id, "approve", { via: "admin" })).toEqual({ refused: "unavailable", words: "Its connector is not working now: try again once it works. Nothing was done.", closed: false });
+  expect(store.approvals.get(record!.id)!.state).toBe("pending");
+  // The chat's answer meanwhile: refused the same, at once.
+  answer("approved");
+  await Bun.sleep(5);
+  expect([store.approvals.get(record!.id)!.state, rechecks, executions]).toEqual(["pending", 1, 0]);
+  // Working again: approved, executed once.
+  working = true;
+  expect(await service.decide(record!.id, "approve", { via: "admin" })).toEqual({ taken: "approved" });
+  expect(await pending).toEqual({ sent: 1 });
+  expect([executions, store.approvals.get(record!.id)!.decidedBy]).toEqual([1, { via: "admin" }]);
 });
 
 test("a change that is over leaves nothing on its bot's admission signal", async () => {

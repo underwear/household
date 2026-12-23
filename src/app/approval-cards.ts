@@ -1,6 +1,6 @@
 import type { PostedNotice } from "../core/channel";
-import type { Admission, Chat } from "./chat";
-import { connectorWriteCard, connectorWriteResult, type ConnectorWriteApproval } from "./connector-writes";
+import type { Admission, Chat, PostedCard } from "./chat";
+import { connectorWriteCard, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteApproval } from "./connector-writes";
 import { mailApprovalCard, mailApprovalResult } from "./mail-approval";
 import type { MailApproval } from "./mail-connectors";
 
@@ -19,7 +19,10 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
    * `cards`. A card never posted leaves its end here: the oldest go beyond MAX_EARLY.
    */
   const early = new Map<string, { house: string; result: () => { text: string; line: string } }>();
-  const posted = (house: string, id: string) => (notice: PostedNotice) => {
+  const posted = (house: string, id: string, hooks?: Pick<ApprovalCardHooks, "posted">) => (notice: PostedCard) => {
+    // Kept with its record: what ends it later needs nothing kept here (a restart in between).
+    try { hooks?.posted({ channel: notice.channel ?? "", place: notice.place, ref: notice.ref, ...(notice.start !== undefined ? { start: notice.start } : {}), split: notice.split ?? false, format: notice.format ?? "html", headline: notice.headline ?? "" }); }
+    catch { /* the card goes on without its record knowing it */ }
     const ended = early.get(id);
     early.delete(id);
     if (!ended) { cards.set(id, { house, notice }); return; }
@@ -27,11 +30,11 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
     const { text, line } = ended.result();
     void chat.endCard(house, notice, text, line);
   };
-  const ask = async (house: string, pet: string, id: string, card: (posted: (notice: PostedNotice) => void) => Parameters<Chat["ownerCard"]>[2], signal: AbortSignal, at?: Admission) => {
+  const ask = async (house: string, pet: string, id: string, card: (posted: (notice: PostedCard) => void) => Parameters<Chat["ownerCard"]>[2], signal: AbortSignal, at?: Admission, hooks?: Pick<ApprovalCardHooks, "posted">) => {
     try {
       // Its end is written once, by `end`, whichever way it ends: never «the request closed» before «Expired». Where it
       // goes was taken as the bot asked (`at`): never the conversation of a turn that started while it was prepared.
-      const answer = await chat.ownerCard(house, pet, { ...card(posted(house, id)), endedElsewhere: true }, signal, undefined, undefined, at);
+      const answer = await chat.ownerCard(house, pet, { ...card(posted(house, id, hooks)), endedElsewhere: true }, signal, undefined, undefined, at);
       return answer === "approved" || answer === "denied" ? answer : undefined;
     } catch (error) {
       cards.delete(id);
@@ -57,7 +60,8 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
     open: () => cards.size,
     connector: {
       admit: (caller) => chat.admission?.(caller.house, caller.pet) ?? {},
-      ask: (caller, write, signal, at) => ask(caller.house, caller.pet, write.id, (posted) => connectorWriteCard(write, now(), posted), signal, at),
+      // Its presses go through the approvals' service (`hooks.decide`): what is claimed, denied or refused, and why.
+      ask: (caller, write, signal, at, hooks) => ask(caller.house, caller.pet, write.id, (posted) => connectorWriteCard(write, now(), posted, hooks?.decide), signal, at, hooks),
       settled: (caller, write) => end(caller.house, write.id, () => connectorWriteResult(write, new Date(now()), timezone())),
     },
     mail: {

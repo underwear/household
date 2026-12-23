@@ -1,0 +1,391 @@
+import { createHash } from "node:crypto";
+import { HouseholdError } from "../core/errors";
+import { NotDone, OPEN_STATES, type ApprovalDecider, type ApprovalState, type StoredCard } from "../core/approval-records";
+import type { ApprovalChange, ApprovalStore, StoredApproval } from "../infra/approval-store";
+
+/*
+ * The approvals' service (p2-design.md §2.5): every record's state goes through it once it is made. A decision, from
+ * a chat card or the admin, is taken here only: refused at once when it cannot be (not waiting any more, expired, not
+ * what the owner saw, being decided, Household stopping, its provider not working: the record stays as it was), else
+ * held in memory (the deciding lock) while what may have changed outside is checked again, then claimed in one step
+ * with no wait in between. Whoever claims it, the execution happens once; an approval is never retried.
+ *
+ * Its records are carried out by continuations of this run (`InRunExecutor`) until their providers run them by name
+ * (P2.6): a record a continuation no longer holds cannot be decided (nothing here could carry it out).
+ */
+
+/** How a record of this run is carried out: its provider's code, bound to the request as the bot made it. */
+export interface InRunExecutor {
+  /** Why it cannot be decided now (its provider not working), in the owner's words; nothing while it can. */
+  unavailable?(): string | undefined;
+  /** What may have changed outside since the owner saw it (a draft edited): throws a `HouseholdError` saying what. */
+  recheck?(signal: AbortSignal): Promise<void>;
+  /** Synchronous, right before the claim: throws a `HouseholdError` when it may not happen now (its bot lost access). */
+  authorize(): void;
+  /** The change itself. `NotDone`: definitely nothing happened (failed); anything else thrown: it may have (unknown). */
+  execute(signal: AbortSignal): Promise<unknown>;
+}
+
+/** A record's end as its caller in this run sees it: the record, the result as executed, the error that ended it. */
+export interface ApprovalEnd {
+  record: StoredApproval;
+  result?: unknown;
+  error?: unknown;
+}
+
+export type Decision = "approve" | "deny";
+
+/** Why a decision was not taken; the record is as it was. `closed`: it no longer waits (a card shows it is over). */
+export type DecisionRefusal = { refused: "not-waiting" | "expired" | "changed" | "deciding" | "stopped" | "unavailable"; words: string; closed: boolean };
+
+/**
+ * What became of a decision: taken (approved: claimed, being executed; denied), refused (`DecisionRefusal`), or taken
+ * and then ended by a check after it (`ended`: cancelled, nothing done, with why).
+ */
+export type DecisionResult = { taken: "approved" | "denied" } | DecisionRefusal | { ended: ApprovalState; detail: string };
+
+/** What a decision says of who took it: never a session. */
+export type DecisionBy = ApprovalDecider & { fingerprint?: string };
+
+/** What the service keeps of a record of this run besides its row. */
+interface Live {
+  executor: InRunExecutor;
+  /** Aborted when the record is withdrawn (its call, its bot's admission, its expiry while prepared, a stop). */
+  controller: AbortController;
+  /** Aborted when it is decided or ends: the chat's card asking for it closes (its end is written by its caller). */
+  asking: AbortController;
+  /** When the decision holding it was taken (the deciding lock); none while it is not being decided. */
+  lockedAt?: number;
+  /** The expiry came while it was being decided: looked at again as the lock is released. */
+  expiredLocked?: boolean;
+  cancelExpiry?: () => void;
+  ended: PromiseWithResolvers<ApprovalEnd>;
+  result?: unknown;
+  error?: unknown;
+  release(): void;
+}
+
+export interface ApprovalServiceOptions {
+  store: ApprovalStore;
+  now?: () => number;
+  /** Runs `run` after `ms` (a timer); returns how to cancel it. */
+  after?: (ms: number, run: () => void) => () => void;
+  /** Redacted already: what states a record moved through, never what it carries. */
+  log?: (line: string) => void;
+  /** The blobs' store, for the daily sweep (none: nothing to sweep). */
+  blobs?: () => { sweep(open: readonly string[]): string[] } | undefined;
+}
+
+/** The daily sweep's period. */
+export const SWEEP_MS = 24 * 60 * 60_000;
+/** The longest a timer waits in one go (a later expiry is looked at again then). */
+const TIMER_MAX = 2 ** 31 - 1;
+
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+const ENDED: readonly ApprovalState[] = ["done", "failed", "unknown", "denied", "cancelled", "expired"];
+/** What a withdrawal says (its call ended, its bot's access was revoked, it expired while prepared, Household stopped). */
+export const WITHDRAWN = "Approval expired, access was revoked or the call was cancelled.";
+
+export class ApprovalService {
+  private readonly store: ApprovalStore;
+  private readonly now: () => number;
+  private readonly after: (ms: number, run: () => void) => () => void;
+  private readonly log: (line: string) => void;
+  private readonly live = new Map<string, Live>();
+  private stopped = false;
+  private stopSweep?: () => void;
+
+  constructor(private readonly options: ApprovalServiceOptions) {
+    this.store = options.store;
+    this.now = options.now ?? Date.now;
+    // A waiting approval's timer never keeps the process alive: it is the record's, not the process'.
+    this.after = options.after ?? ((ms, run) => { const timer = setTimeout(run, ms); timer.unref?.(); return () => clearTimeout(timer); });
+    this.log = options.log ?? (() => {});
+  }
+
+  /** This run's id: what every record made now carries. */
+  get run(): string { return this.store.run; }
+
+  /**
+   * A new record of this run (`preparing`), carried out by `executor`. Withdrawn (cancelled, nothing done) when
+   * `signals` abort while it is prepared or waits: its call, its bot's admission; and at its expiry.
+   */
+  create(record: StoredApproval, executor: InRunExecutor, signals: readonly AbortSignal[] = []): void {
+    if (this.stopped) throw new HouseholdError("Approvals are stopped: Household is stopping");
+    this.store.insert(record);
+    const controller = new AbortController(), asking = new AbortController();
+    const withdraw = () => controller.abort();
+    const live: Live = {
+      executor, controller, asking, ended: Promise.withResolvers<ApprovalEnd>(),
+      release: () => { for (const signal of signals) signal.removeEventListener("abort", withdraw); },
+    };
+    this.live.set(record.id, live);
+    this.logMove(record, undefined, record.state);
+    controller.signal.addEventListener("abort", () => this.withdrawn(record.id), { once: true });
+    this.expireAt(record.id, record.expiresAt);
+    for (const signal of signals) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener("abort", withdraw, { once: true });
+    }
+  }
+
+  get(id: string): StoredApproval | undefined { return this.store.get(id); }
+
+  /** What its record of this run is withdrawn with (aborted when it is). */
+  signal(id: string): AbortSignal {
+    return this.live.get(id)?.controller.signal ?? AbortSignal.abort();
+  }
+
+  /** What its chat card asks with: aborted once it is decided anywhere (or ends), so the card closes. */
+  askingSignal(id: string): AbortSignal {
+    return this.live.get(id)?.asking.signal ?? AbortSignal.abort();
+  }
+
+  /** A change while it is prepared (its parameters as reviewed, what its card shows); never a state's. */
+  prepared(id: string, change: Pick<ApprovalChange, "params" | "data" | "basis" | "fingerprint">): StoredApproval | undefined {
+    return this.store.update(id, ["preparing"], change, this.now());
+  }
+
+  /** A card the record was asked on, posted: kept with it (to close it later, whatever happened meanwhile). */
+  cardPosted(id: string, card: Omit<StoredCard, "run" | "reposts">): void {
+    const record = this.store.get(id);
+    if (record) this.store.update(id, [record.state], { cards: [...record.cards, { ...card, run: this.run, reposts: 0 }] }, this.now());
+  }
+
+  /** Prepared, now waiting for the owner (policy `approval`). False when it no longer is being prepared. */
+  ask(id: string): boolean {
+    return this.moveLogged(id, ["preparing"], { state: "pending" }) !== undefined;
+  }
+
+  /**
+   * A change its connection makes without asking (policy `auto`): claimed and executed now. Its end, as `ended` gives.
+   */
+  async runAuto(id: string): Promise<ApprovalEnd> {
+    const live = this.live.get(id);
+    if (!live) throw new HouseholdError("Nothing here can carry this change out now; nothing was done");
+    try {
+      live.controller.signal.throwIfAborted();
+      live.executor.authorize();
+    } catch (error) {
+      this.end(id, ["preparing"], "cancelled", error instanceof HouseholdError ? error.message : WITHDRAWN, undefined, error);
+      return live.ended.promise;
+    }
+    if (!this.moveLogged(id, ["preparing"], { state: "executing", decidedBy: { via: "policy" }, decidedAt: this.now() }, "policy")) return live.ended.promise;
+    void this.execute(id);
+    return live.ended.promise;
+  }
+
+  /**
+   * The owner's decision on a waiting record (p2-design.md §2.5): refused at once when it cannot be taken; a denial
+   * ends it; an approval holds it (the deciding lock) while it is checked again, then claims it, with no wait between
+   * the last check and the claim, and executes it once. From a chat card (`via: chat`) the card shows the outcome
+   * itself; from anywhere else, the card asking for it closes.
+   */
+  async decide(id: string, decision: Decision, by: DecisionBy): Promise<DecisionResult> {
+    const refusal = this.refusal(id, by.fingerprint);
+    if (refusal) return refusal;
+    const live = this.live.get(id)!;
+    const decidedBy: ApprovalDecider = { via: by.via, ...(by.channel !== undefined ? { channel: by.channel } : {}), ...(by.person !== undefined ? { person: by.person } : {}) };
+    if (decision === "deny") {
+      const denied = this.end(id, ["pending"], "denied", "No owner approval was granted. Nothing changed.", { decidedBy, decidedAt: this.now() });
+      if (!denied) return this.refusal(id, by.fingerprint) ?? { refused: "not-waiting", words: "No longer waiting", closed: true };
+      if (by.via !== "chat") live.asking.abort();
+      return { taken: "denied" };
+    }
+    // The deciding lock: its expiry, as the decision was taken, is what it is measured at from here on.
+    const lockedAt = this.now();
+    live.lockedAt = lockedAt;
+    try {
+      try { await live.executor.recheck?.(live.controller.signal); }
+      catch (error) {
+        if (this.stopped) return this.stoppedRefusal(id, live);
+        const detail = error instanceof HouseholdError ? error.message : live.controller.signal.aborted ? `access was revoked or the call was cancelled. Nothing changed.` : "Approval could not be completed. Nothing changed.";
+        this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now() }, error);
+        return { ended: "cancelled", detail };
+      }
+      // From here to the claim, no wait: nothing can come between the last check and the claim.
+      if (this.stopped) return this.stoppedRefusal(id, live);
+      const record = this.store.get(id);
+      if (!record || record.state !== "pending") return this.refusal(id, undefined) ?? { refused: "not-waiting", words: "No longer waiting", closed: true };
+      if (live.controller.signal.aborted) {
+        const detail = "access was revoked or the call was cancelled. Nothing changed.";
+        this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now() });
+        return { ended: "cancelled", detail };
+      }
+      const unavailable = live.executor.unavailable?.();
+      if (unavailable !== undefined) return { refused: "unavailable", words: unavailable, closed: false };
+      try { live.executor.authorize(); }
+      catch (error) {
+        const detail = error instanceof HouseholdError ? error.message : "Approval could not be completed. Nothing changed.";
+        this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now() }, error);
+        return { ended: "cancelled", detail };
+      }
+      if (record.basis !== undefined && sha256(record.basis) !== record.fingerprint) {
+        const detail = "What would be done is no longer what you approved; nothing was done.";
+        this.end(id, ["pending"], "cancelled", detail, { decidedBy, decidedAt: this.now() });
+        return { ended: "cancelled", detail };
+      }
+      if (!this.store.claim(id, { fingerprint: record.fingerprint, lockedAt, decidedBy, at: this.now() })) return this.refusal(id, undefined) ?? { refused: "not-waiting", words: "No longer waiting", closed: true };
+    } finally {
+      live.lockedAt = undefined;
+      this.unlocked(id, live);
+    }
+    this.logMove(this.store.get(id)!, "pending", "executing", by.via);
+    if (by.via !== "chat") live.asking.abort();
+    void this.execute(id);
+    return { taken: "approved" };
+  }
+
+  /**
+   * Withdrawn by its caller (its bot's cancel, a chat that could not ask, a preparation that failed): cancelled with
+   * `detail` while it is prepared or waits and nobody is deciding it. Whether it was.
+   */
+  cancel(id: string, detail: string, error?: unknown): boolean {
+    const live = this.live.get(id);
+    if (live?.lockedAt !== undefined) return false;
+    return this.end(id, ["preparing", "pending"], "cancelled", detail, undefined, error) !== undefined;
+  }
+
+  /** Withdraws it as its call ending would: cancelled now, or by its decision's own check when it is being decided. */
+  withdraw(id: string): void {
+    this.live.get(id)?.controller.abort();
+  }
+
+  /** Its end, once it ends (at once for one ended already); undefined for a record this run does not carry. */
+  ended(id: string): Promise<ApprovalEnd> | undefined {
+    return this.live.get(id)?.ended.promise;
+  }
+
+  /** Every record of this run withdrawn and nothing new taken: Household is stopping. Timers stop. */
+  stop(): void {
+    this.stopped = true;
+    this.stopSweep?.();
+    for (const live of this.live.values()) live.controller.abort();
+  }
+
+  /** The daily sweep, from now on: ended records past retention dropped, blobs no open record holds dropped. */
+  start(): void {
+    const tick = () => { this.sweep(); this.stopSweep = this.after(SWEEP_MS, tick); };
+    this.stopSweep = this.after(SWEEP_MS, tick);
+  }
+
+  /** One sweep (the daily one): what retention drops, and blobs no open record holds. */
+  sweep(): { pruned: string[]; blobs: string[] } {
+    const pruned = this.store.prune(this.now());
+    const blobs = this.options.blobs?.()?.sweep(this.store.openIds()) ?? [];
+    if (pruned.length || blobs.length) this.log(`approvals swept: ${pruned.length} ended record(s) past retention, blobs of ${blobs.length} record(s) no longer waiting`);
+    return { pruned, blobs };
+  }
+
+  /** Why a decision cannot be taken now, or nothing. Never changes anything. */
+  private refusal(id: string, fingerprint: string | undefined): DecisionRefusal | undefined {
+    if (this.stopped) return { refused: "stopped", words: "Household is stopping: decide once it runs again", closed: false };
+    const record = this.store.get(id);
+    if (!record || record.state !== "pending") {
+      const by = record?.decidedBy?.via;
+      const words = by === "admin" || by === "cli" ? "Already decided in the admin" : by === "chat" ? "Already answered" : record?.state === "expired" ? "Expired: nothing was done" : "No longer waiting";
+      return { refused: "not-waiting", words, closed: true };
+    }
+    if (this.now() >= record.expiresAt) return { refused: "expired", words: "Expired: nothing was done", closed: true };
+    if (fingerprint !== undefined && fingerprint !== record.fingerprint) return { refused: "changed", words: "It changed since you saw it: look at it again", closed: false };
+    const live = this.live.get(id);
+    if (!live) return { refused: "unavailable", words: "Nothing here can carry it out now", closed: false };
+    if (live.lockedAt !== undefined) return { refused: "deciding", words: "It is being decided already", closed: false };
+    const unavailable = live.executor.unavailable?.();
+    if (unavailable !== undefined) return { refused: "unavailable", words: unavailable, closed: false };
+    return undefined;
+  }
+
+  /**
+   * Household stopped while it was decided: nothing claimed, the record waits as it did (durable: the next start keeps
+   * it). One this run carries out (not durable) ends with its run, as a stop ends it.
+   */
+  private stoppedRefusal(id: string, live: Live): DecisionRefusal {
+    live.lockedAt = undefined;
+    if (this.store.get(id)?.durable === false) this.end(id, ["preparing", "pending"], "cancelled", WITHDRAWN);
+    return { refused: "stopped", words: "Household is stopping: decide once it runs again", closed: false };
+  }
+
+  /** The change, claimed: done, failed (`NotDone`), or unknown. Once. */
+  private async execute(id: string): Promise<void> {
+    const live = this.live.get(id)!;
+    try {
+      const result = await live.executor.execute(live.controller.signal);
+      live.result = result;
+      this.end(id, ["executing"], "done", undefined, { result });
+    } catch (error) {
+      if (error instanceof NotDone) this.end(id, ["executing"], "failed", error.message, undefined, error);
+      else this.end(id, ["executing"], "unknown", "The change may have happened. Inspect the account; this request will never execute again.", undefined, error);
+    }
+  }
+
+  /** Withdrawn (its signal aborted): cancelled while it is prepared or waits; one being decided ends by its own check. */
+  private withdrawn(id: string): void {
+    const live = this.live.get(id);
+    if (!live || live.lockedAt !== undefined) return;
+    // A stop leaves a durable one waiting (the next start keeps it); anything else withdrawn is cancelled.
+    if (this.stopped && this.store.get(id)?.durable === true && this.store.get(id)?.state === "pending") return;
+    this.end(id, ["preparing", "pending"], "cancelled", WITHDRAWN);
+  }
+
+  /** Its expiry, scheduled: one waiting expires, one prepared is withdrawn; one being decided is looked at once released. */
+  private expireAt(id: string, at: number): void {
+    const live = this.live.get(id);
+    if (!live) return;
+    const wait = Math.max(0, at - this.now());
+    live.cancelExpiry = this.after(Math.min(wait, TIMER_MAX), () => {
+      if (this.now() < at) return this.expireAt(id, at);
+      if (live.lockedAt !== undefined) { live.expiredLocked = true; return; }
+      this.expire(id);
+    });
+  }
+
+  private expire(id: string): void {
+    const record = this.store.get(id);
+    if (record?.state === "pending") this.end(id, ["pending"], "expired", "Nobody decided in time; nothing was done.");
+    else if (record?.state === "preparing") this.live.get(id)?.controller.abort();
+  }
+
+  /** Its lock released: an expiry that came meanwhile applies now, unless it was claimed. */
+  private unlocked(id: string, live: Live): void {
+    if (!live.expiredLocked) return;
+    live.expiredLocked = false;
+    this.expire(id);
+  }
+
+  /** It ends (from one of `from`): moved, logged, its card asked no more, its caller told. The record, or undefined when it was not in `from`. */
+  private end(id: string, from: readonly ApprovalState[], to: ApprovalState, detail?: string, change: ApprovalChange = {}, error?: unknown): StoredApproval | undefined {
+    const before = this.store.get(id)?.state;
+    const record = this.store.update(id, from, { ...change, state: to, ...(detail !== undefined ? { detail } : {}) }, this.now());
+    if (!record) return undefined;
+    this.logMove(record, before, to, change.decidedBy?.via);
+    const live = this.live.get(id);
+    if (live && ENDED.includes(to)) {
+      if (error !== undefined) live.error = error;
+      live.cancelExpiry?.();
+      live.release();
+      live.asking.abort();
+      this.live.delete(id);
+      live.ended.resolve({ record, ...(live.result !== undefined ? { result: live.result } : {}), ...(live.error !== undefined ? { error: live.error } : {}) });
+      // Its call's continuation stops too (a preparation under way, an execution's late work).
+      live.controller.abort();
+    }
+    this.store.prune(this.now());
+    return record;
+  }
+
+  private moveLogged(id: string, from: readonly ApprovalState[], change: ApprovalChange, via?: ApprovalDecider["via"]): StoredApproval | undefined {
+    const before = this.store.get(id)?.state;
+    const record = this.store.update(id, from, change, this.now());
+    if (record && change.state !== undefined) this.logMove(record, before, change.state, via);
+    return record;
+  }
+
+  /** One line per move: which record, of whom, from what to what, and through what; never what it carries. */
+  private logMove(record: StoredApproval, from: ApprovalState | undefined, to: ApprovalState, via?: ApprovalDecider["via"]): void {
+    this.log(`approval ${record.id.slice(0, 8)} ${record.provider} ${record.operation} ${record.house}/${record.agent}: ${from ?? "new"} → ${to}${via ? ` (${via})` : ""}`);
+  }
+}
+
+/** The states a record of this run is still under way in. */
+export const isOpen = (state: ApprovalState) => OPEN_STATES.includes(state);

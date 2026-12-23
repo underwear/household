@@ -28,9 +28,9 @@ test("a record's blobs are kept in order, read back byte for byte, and held only
   expect(store.holds("a-2", [])).toBe(true);
   expect(store.bytes()).toBe(11);
   expect(store.bytes(["a-1", "a-2"])).toBe(11);
-  // Put again: replaced whole, never added to.
-  store.put("a-1", [blob("third")]);
-  expect(store.get("a-1").map(({ bytes }) => new TextDecoder().decode(bytes))).toEqual(["third"]);
+  // Put again: refused, the blobs as they were (what the owner approved is what is sent).
+  expect(() => store.put("a-1", [blob("third")])).toThrow("has its blobs already: they never change");
+  expect(store.get("a-1")).toEqual(blobs);
   store.delete("a-1");
   expect(store.get("a-1")).toEqual([]);
   store.close();
