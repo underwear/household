@@ -360,17 +360,17 @@ export class ConnectorWrites {
   }
   /**
    * What a card of `record` posted before a restart says once it is closed (`ApprovalService.closeOldCards`): what it
-   * asked, and its line: still waiting, decide in the admin; ended by the restart (`restarted`: this start's claim
-   * ended it, as `ApprovalStore.claimStart` said), «Not sent: Household restarted»; else how it ended. Undefined for a
-   * record not of this service.
+   * asked, and its line: still waiting, decide in the admin; ended by a start (its stored `endReason`, as
+   * `ApprovalStore.claimStart` kept it), «Not sent: Household restarted»; else how it ended. Undefined for a record not
+   * of this service.
    */
-  closing(record: StoredApproval, timezone?: string, restarted = false): { text: string; line: string } | undefined {
+  closing(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined {
     const w = writeOf(record);
     if (!w) return undefined;
     const at = new Date(record.endedAt ?? this.now());
     const card = cardOf(view(w), at.getTime());
     const line = record.state === "preparing" || record.state === "pending" ? "Household restarted: decide in the admin (Approvals)"
-      : card.outcome(restarted && record.state === "cancelled" ? "restarted" : writeResult(view(w), at), at, timezone, w.detail);
+      : card.outcome(record.endReason !== undefined && record.state === "cancelled" ? "restarted" : writeResult(view(w), at), at, timezone, w.detail);
     return { text: `${card.body}\n\n${html(line)}`, line };
   }
   /**

@@ -3989,15 +3989,13 @@ async function cardOfEarlierRun(path: string, channelKeyOf?: (chat: Chat) => str
 /** The next run: its records claimed (what waited, not durable, cancelled), its chat up, its service and writes. */
 async function nextRun(path: string, lastRun: string, house = work()) {
   const records = new SqliteStore(path);
-  const claimed = records.approvals.claimStart({ lineage: { read: () => lastRun, write: () => {} }, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
-  // What this start's claim ended: their cards say Household restarted (as the daemon keeps them).
-  const endedByRestart = new Set(claimed.ended.map(({ id }) => id));
+  records.approvals.claimStart({ lineage: { read: () => lastRun, write: () => {} }, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
   const after = setup({ records });
   await after.chat.setHouses([house]);
   const service = new ApprovalService({ store: records.approvals });
   const writes = new ConnectorWrites(records, undefined, Date.now, 600_000, undefined, undefined, service);
   const close = () => service.closeOldCards((record, card) => {
-    const closing = writes.closing(record, "UTC", endedByRestart.has(record.id))!;
+    const closing = writes.closing(record, "UTC")!;
     return after.chat.closeCard(record.house, card, { name: record.agent }, closing.text, closing.line);
   });
   return { records, after, close };

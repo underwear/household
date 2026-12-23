@@ -55,9 +55,11 @@ export const clockTime = (at: Date, timezone?: string): string =>
 /**
  * Every code point that shows nothing or reorders text: all default-ignorable ones (zero-width characters, joiners,
  * variation selectors, tag characters a text could smuggle data in, the BOM, …), every format character (interlinear
- * annotation marks, …), the bidirectional controls and the blank braille pattern (U+2800).
+ * annotation marks, …), the bidirectional controls and the blank braille pattern (U+2800); and every C0 and C1 control
+ * but a line break and a tab: ESC, CSI (U+009B), BEL, a carriage return… would steer a terminal that shows it (move the
+ * cursor over a line, hide text, write the clipboard), never what the owner reads as written.
  */
-const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2800]/u;
+const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2800\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u;
 const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
 /** An emoji shown as text by default: VS16 after it asks for its emoji presentation (❤ → ❤️). */
 const TEXT_EMOJI = /(?=\p{Emoji})\P{Emoji_Presentation}/u;

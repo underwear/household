@@ -237,8 +237,9 @@ test("a row that does not parse is never handed out, and a start ends it as one 
   const claimed = store.approvals.claimStart({ lineage: memoryLineage(before.approvals.run), now: NOW, ...declared });
   expect(claimed.ended).toEqual([{ id: waiting.id, state: "cancelled", reason: "unreadable" }, { id: executing.id, state: "unknown", reason: "unreadable" }]);
   expect(claimed.kept).toEqual([fine.id]);
-  const states = new Database(path).query<{ id: string; state: string }, []>("SELECT id, state FROM approvals ORDER BY rowid").all();
-  expect(states).toEqual([{ id: waiting.id, state: "cancelled" }, { id: executing.id, state: "unknown" }, { id: fine.id, state: "pending" }]);
+  // Why each ended is kept with it, so a card closed later still says Household restarted.
+  const states = new Database(path).query<{ id: string; state: string; end_reason: string | null }, []>("SELECT id, state, end_reason FROM approvals ORDER BY rowid").all();
+  expect(states).toEqual([{ id: waiting.id, state: "cancelled", end_reason: "unreadable" }, { id: executing.id, state: "unknown", end_reason: "unreadable" }, { id: fine.id, state: "pending", end_reason: null }]);
   store.close();
 });
 

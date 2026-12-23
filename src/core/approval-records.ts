@@ -148,6 +148,8 @@ export interface ApprovalRecord {
   expiresAt: number;
   decidedAt?: number;
   endedAt?: number;
+  /** Why a start ended it (a restart's reason, or `unreadable`): its old card then says Household restarted. */
+  endReason?: RestartReason | "unreadable";
 }
 
 /**

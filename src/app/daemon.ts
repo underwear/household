@@ -2111,7 +2111,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
       // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
       void approvalService.closeOldCards((record, card) => {
-        const closing = connectorWrites.closing(record, timezone, endedByRestart.has(record.id));
+        const closing = connectorWrites.closing(record, timezone);
         return closing ? chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line) : Promise.resolve(false);
       });
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
@@ -2428,8 +2428,6 @@ export async function startDaemon(deps: DaemonDeps) {
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
   }, { log: (line) => events.error(line), secrets: () => savedSecrets() });
-  /** The approvals this start's claim ended: their old cards say Household restarted. */
-  const endedByRestart = new Set<string>();
   /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim (none if it fails). */
   let approvalBlobs: ApprovalBlobStore | undefined;
   /**
@@ -2452,7 +2450,6 @@ export async function startDaemon(deps: DaemonDeps) {
     });
     blobs?.sweep(records.approvals.openIds());
     for (const { id, state, reason } of claimed.ended) events.info(`approval ${id.slice(0, 8)}: ${state} as Household started (${reason})`);
-    for (const { id, reason } of claimed.ended) if (reason !== "unreadable") endedByRestart.add(id);
     for (const connector of connectors) connector.claimStart?.();
   };
   // This is the one daemon now: no start while a backup or restore needs Household not to run, read only, before the

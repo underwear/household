@@ -762,7 +762,13 @@ function approvalsFromRecords(db: StepDatabase): undefined {
 }
 
 /** Household's own schema changes after the frozen history, in order (owner `core`). Append only. */
-export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords];
+/**
+ * Core's step 4 (P2.5 review): why a start ended an approval (`restartFate`'s reason, or `unreadable`), kept with it,
+ * so its old card says Household restarted after any later restart too. NULL for every other end.
+ */
+const approvalEndReason = "ALTER TABLE approvals ADD COLUMN end_reason TEXT;";
+
+export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason];
 
 /** Household's own owner: required (no database opens without it). */
 export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migrations: CORE_MIGRATIONS, required: true });

@@ -220,7 +220,7 @@ test("house approvals over the control socket: listed with its workspace and bot
   const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
   try {
     const at = Date.now();
-    const basis = JSON.stringify({ v: 1, preview: { kind: "message", what: "an email", to: "Ann <ann@example.org>", address: "ann@example.org", text: "Hello\nAnn", shown: ["to", "text"] } });
+    const basis = JSON.stringify({ v: 1, preview: { kind: "message", what: "an email", to: "Ann <ann@example.org>", address: "ann@example.org", text: "Hello\nAnn\n\x1b]52;c;cm0gLXJm\x07\x9b2A\x1b[2K", shown: ["to", "text"] } });
     const fingerprint = createHash("sha256").update(basis).digest("hex");
     deps.records.approvals.insert({
       id: "a1b2c3d4-0000-4000-8000-000000000001", provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: "work", agent: "sibling",
@@ -233,10 +233,17 @@ test("house approvals over the control socket: listed with its workspace and bot
     await runApprovals(paths, "approvals", ["show", "a1b2c3d4"], {});
     expect(said).toContain("> Hello");
     expect(said).toContain("> Ann");
+    // What steers a terminal (an OSC 52 writing the clipboard, a CSI moving the cursor) reaches it as codes only.
+    expect(said).toContain("> ⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩2A⟨U+001B⟩[2K");
+    for (const line of said) expect(line).not.toMatch(/[\x1b\x07\x9b]/);
     expect(said).toContain(`fingerprint: ${fingerprint.slice(0, 16)}`);
     expect(said).toContain(`Send: house approvals approve a1b2c3d4 --fingerprint ${fingerprint.slice(0, 16)}`);
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], {})).rejects.toThrow("approving takes the fingerprint of what you were shown");
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: "0123456789abcdef" })).rejects.toThrow("it changed since you saw it");
+    // The 16 characters shown, exactly: fewer (a prefix of it) or more are not what was shown.
+    for (const given of [fingerprint.slice(0, 8), fingerprint.slice(0, 15), fingerprint.slice(0, 17), fingerprint]) {
+      await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("the 16 characters");
+    }
     // Nothing of this run carries it out (it was not asked for through a connector here): refused, saying so.
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: fingerprint.slice(0, 16) })).rejects.toThrow("Nothing here can carry it out now");
     expect(deps.records.approvals.get("a1b2c3d4-0000-4000-8000-000000000001")!.state).toBe("pending");
