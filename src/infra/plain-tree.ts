@@ -8,7 +8,7 @@ import { shownName } from "../core/backup-data";
  * out (each told to `dotfile`, relative to `from`). For what an archive brings: a link or anything else is refused, before or midway, so nothing outside
  * `from` is ever read. Resolves to the copied files, relative to `from`.
  */
-export function copyPlainTree(from: string, to: string, under = "", dotfile: (path: string) => void = () => {}): string[] {
+export function copyPlainTree(from: string, to: string, under = "", dotfile: (path: string) => void = () => {}, tick: () => void = () => {}): string[] {
   mkdirSync(to, { mode: 0o700 });
   const copied: string[] = [];
   for (const name of readable(from, () => readdirSync(from)).sort()) {
@@ -18,7 +18,7 @@ export function copyPlainTree(from: string, to: string, under = "", dotfile: (pa
     }
     const source = join(from, name);
     if (readable(source, () => lstatSync(source)).isDirectory()) {
-      copied.push(...copyPlainTree(source, join(to, name), join(under, name), dotfile));
+      copied.push(...copyPlainTree(source, join(to, name), join(under, name), dotfile, tick));
       continue;
     }
     // Opened without following a link (nor waiting on a fifo), then checked on the open file: what is checked is
@@ -32,7 +32,7 @@ export function copyPlainTree(from: string, to: string, under = "", dotfile: (pa
     }
     try {
       if (!fstatSync(fd).isFile()) throw notPlain(source);
-      copyOpen(fd, join(to, name));
+      copyOpen(fd, join(to, name), writeSync, tick);
     } finally {
       closeSync(fd);
     }
@@ -48,7 +48,7 @@ const CHUNK = 1024 * 1024;
  * Copies open file `fd` into new file `target` (600, never over one there), a chunk at a time; a chunk of zeros is
  * skipped and the size set at the end, so a sparse file stays sparse.
  */
-export function copyOpen(fd: number, target: string, write: typeof writeSync = writeSync): void {
+export function copyOpen(fd: number, target: string, write: typeof writeSync = writeSync, tick: () => void = () => {}): void {
   const out = openSync(target, "wx", 0o600);
   try {
     const chunk = Buffer.allocUnsafe(CHUNK);
@@ -57,6 +57,7 @@ export function copyOpen(fd: number, target: string, write: typeof writeSync = w
     for (;;) {
       const read = readSync(fd, chunk, 0, CHUNK, position);
       if (read === 0) break;
+      tick();
       // A write may take less than it is given: the rest is written after it, never a hole left.
       if (chunk.compare(zeros, 0, read, 0, read) !== 0) {
         for (let done = 0; done < read;) {

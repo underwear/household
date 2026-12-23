@@ -16,7 +16,7 @@ import { coreMigrations } from "../infra/sqlite-schema";
 import { CORE_OWNER, MigrationRegistry } from "../infra/migration-registry";
 import { Database } from "bun:sqlite";
 import { unpackFile } from "../infra/tarball";
-import { BACKUP, parseManifest, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
+import { BACKUP, parseManifest, sizeOf, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
 import { instanceId, ownedLabel, ownerOf } from "./pet-plane";
 import { NAME_PATTERN, PET_NAME_PATTERN, petContainer } from "../core/names";
 import { LEGACY_AGENT_KEYS } from "../infra/sqlite-schema";
@@ -26,7 +26,7 @@ import { assertDataDestination, backupContributors, contributorFiles, dataTarget
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
 import type { BackupLock, ImportPhase } from "../infra/backup-lock";
-import { withFileLock } from "../infra/file-lock";
+import { holdFileLock } from "../infra/file-lock";
 import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
@@ -425,11 +425,14 @@ async function importHeld(
     const parkedAt = now();
     const parkIndex = parking.length ? planParked({ created, household: from.version }, parkedAt.toISOString(), parking) : undefined;
 
-    // Room for the homes and skills where they are restored too (as much again as they take in the backup).
-    const homesTotal = [...restore.map(({ tar }) => tar), ...skillArchives.map(({ tar }) => tar)].reduce((sum, tar) => sum + lstatSync(tar).size, 0);
+    // Room for the homes and skills where they are restored too (as much again as they take in the backup), and for
+    // what is parked in the state dir (a parked home's tar is as big as a home).
+    const parkedTotal = [...parking.map(({ from }) => ("dir" in from ? sizeOf(from.dir) : Object.values(from.files).reduce((sum, path) => sum + lstatSync(path).size, 0))),
+      ...carried.filter(({ already }) => !already).map(({ dir }) => sizeOf(dir))].reduce((sum, size) => sum + size, 0);
+    const homesTotal = [...restore.map(({ tar }) => tar), ...skillArchives.map(({ tar }) => tar)].reduce((sum, tar) => sum + lstatSync(tar).size, parkedTotal);
     const homesFree = freeBytes(existingAncestor(paths.stateDir));
     if (homesTotal > 0 && homesFree < homesTotal + 1024 ** 3) {
-      throw new HouseholdError(`not enough free space to restore the bots' homes: they take ${Math.ceil(homesTotal / 1024 ** 3)} GiB and a margin, and ${Math.floor(homesFree / 1024 ** 3)} GiB are free where they go (${paths.stateDir}): nothing was restored (a restore needs about twice the backup's size)`);
+      throw new HouseholdError(`not enough free space to restore the bots' homes and parked data: they take ${Math.ceil(homesTotal / 1024 ** 3)} GiB and a margin, and ${Math.floor(homesFree / 1024 ** 3)} GiB are free where they go (${paths.stateDir}): nothing was restored (a restore needs about twice the backup's size)`);
     }
     const mine = instanceId(paths.stateDir);
     const blocked: string[] = [];
@@ -465,6 +468,8 @@ async function importHeld(
     }
 
     signal?.throwIfAborted();
+    // The parked store's lock, taken before the commit (a wait or a refusal here changes nothing), held through it.
+    const parkedHold = parkIndex || carried.length ? await holdFileLock(parkedLock(paths.stateDir), 30_000) : undefined;
     const restored: string[] = [];
     try {
       const skillsRoot = houseSkillsRoot(paths.stateDir);
@@ -528,12 +533,12 @@ async function importHeld(
       }
       // Parked: in the state dir, where nothing of it is used; said, until the owner takes it back or removes it.
       if (parkIndex) {
-        const dir = await withFileLock(parkedLock(paths.stateDir), async () => writeParked(paths.stateDir, `${backupStamp(parkedAt)}-${randomBytes(2).toString("hex")}`, parkIndex, parking));
+        const dir = writeParked(paths.stateDir, `${backupStamp(parkedAt)}-${randomBytes(2).toString("hex")}`, parkIndex, parking, parkedHold?.refresh);
         restored.push("parked data");
         for (const each of parkIndex.entries) log(parkedLine(dir, parkIndex, each));
       }
       for (const { restore, dir, already } of carried) {
-        const placed = await withFileLock(parkedLock(paths.stateDir), async () => carryIn(paths.stateDir, restore, dir, already));
+        const placed = carryIn(paths.stateDir, restore, dir, already, parkedHold?.refresh);
         restored.push(`parked data ${restore}`);
         log(already ? `parked data carried on: ${placed} (there already, the same)` : `parked data carried on: ${placed}`);
       }
@@ -559,6 +564,8 @@ async function importHeld(
     } catch (error) {
       log(`restored before the failure: ${restored.join(", ") || "nothing"}`);
       throw error;
+    } finally {
+      parkedHold?.release();
     }
     for (const worker of restarting) notes.push(`sideworker ${worker} was starting when the backup was made: its task is sent again once Household starts (its bot's place says so)`);
     for (const note of notes) log(note);

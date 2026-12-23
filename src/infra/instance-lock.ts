@@ -102,7 +102,8 @@ const nonceIn = (path: string): string | undefined => {
 };
 
 /** Who holds it, and what to do, for a refusal: a daemon is stopped; a command is waited for. */
-const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first` : `\`house ${state.holder}\` is running (pid ${state.pid}): wait for it to finish`);
+const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first`
+  : `\`house ${state.holder}\` is running (pid ${state.pid}): wait for it to finish${state.holder === "export" ? " (Household can start once it has)" : ""}`);
 
 /** The lock is held (by `holder`, pid `pid`): a refusal a caller can tell apart (a daemon's, or a command's). */
 export class InstanceLockHeld extends HouseholdError {

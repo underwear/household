@@ -11,7 +11,7 @@ import { householdConfig } from "./kinds";
 import { snapshotDatabase } from "../infra/db-snapshot";
 import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
-import { BACKUP, contributorProblem, parseManifest, stamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded } from "./backup";
+import { BACKUP, contributorProblem, parseManifest, sizeOf, stamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded } from "./backup";
 import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
@@ -169,7 +169,7 @@ async function exportHeld(
     }
     // Parked data goes on as it is: never dropped by a backup.
     // Under the parked store's lock: a restore or removal of parked data waits for the carry.
-    const parked = await withFileLock(parkedLock(paths.stateDir), async () => carryParked(paths.stateDir, join(staging, BACKUP.parked), log), 30_000);
+    const parked = await withFileLock(parkedLock(paths.stateDir), async (refresh) => carryParked(paths.stateDir, join(staging, BACKUP.parked), log, refresh), 30_000);
     if (parked.length) log(`${BACKUP.parked}: ${parked.length} folder(s) of parked data carried on`);
     mkdirSync(join(staging, BACKUP.volumes));
     // Whose each home is, as the snapshot says: the daemon copies one only while it is still that one's.
@@ -236,16 +236,6 @@ async function saveHome(runtime: BackupDeps["runtime"], copier: Copier, house: s
     : others.length ? `paused while saved: ${others.join(", ")}`
     : info?.state === "paused" ? "it was paused, left so" : "bot not running";
   log(`${what} ${house}/${pet}: home ${volume} (${how})`);
-}
-
-/** What a tar of everything under `dir` takes (what a restore counts): each entry's 512-byte header, each file rounded up to 512. */
-export function sizeOf(dir: string): number {
-  let total = 0;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name);
-    total += 512 + (entry.isDirectory() ? sizeOf(path) : Math.ceil(lstatSync(path).size / 512) * 512);
-  }
-  return total;
 }
 
 /** Whose each home is (`home_owners`, by `house/name`), as the database snapshot at `path` says; none for one from before. */
