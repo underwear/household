@@ -327,10 +327,11 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         later(Math.max(0, within(wait, credentials)), () => keep(name, org, false));
         return;
       }
-      // A token that ran out goes before its renewal starts: meanwhile requests wait for it, never take the dead one.
-      if (lapsed) await publish(name, undefined);
       if (due) options.renewing?.(name, true);
       try {
+        // A token that ran out goes once its renewal is under way: meanwhile requests wait for the new one (held, not
+        // refused at once), never take the dead one.
+        if (due && lapsed) await publish(name, undefined);
         if (due) {
           await renewKey(name, org);
           state.retryAt.delete(name);
