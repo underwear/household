@@ -4497,6 +4497,29 @@ test("a harness that stopped inside its running VM is started again, that bot al
   } finally { await daemon.stop(); }
 });
 
+test("restarting or stopping a bot whose harness is known gone (its VM's main job exited) skips the wait for it to save its work", async () => {
+  for (const how of ["restart", "disable"] as const) {
+    const { paths, config, runtime, lines, deps } = setup();
+    runtime.output = () => READY;
+    await config.createHouse("work");
+    await config.addPet("work", "sibling", { key: "claude" });
+    const daemon = await startDaemon({ ...deps, harnessClock: fakeClock() });
+    try {
+      // Its harness's process is over (the watch gave up on it, or has not looked yet); its VM runs on.
+      runtime.containers.get("household.work.sibling")!.state = "exited";
+      const api = (method: string, path: string, body?: unknown) => callControl<{ status: number }>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) });
+      const started = Date.now();
+      const answer = how === "restart"
+        ? await api("POST", "/api/houses/work/pets/sibling/environment/restart", { mode: "notify" })
+        : await api("POST", "/api/houses/work/pets/sibling/disable", { mode: "notify" });
+      expect({ how, status: answer!.status }).toEqual({ how, status: 200 });
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(lines.some((line) => line.includes(`bot work/sibling: its harness is not running, so it is ${how === "restart" ? "restarted" : "stopped"} without waiting for it to save its work`))).toBe(true);
+      expect(lines.some((line) => line.includes("restart grace period expired"))).toBe(false);
+    } finally { await daemon.stop(); }
+  }
+}, 20_000);
+
 test("a disabled bot whose harness is gone is never started by the watch", async () => {
   const { config, runtime, deps, lines } = setup();
   runtime.output = () => READY;

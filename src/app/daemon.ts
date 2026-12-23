@@ -2319,7 +2319,16 @@ export async function startDaemon(deps: DaemonDeps) {
       logFailure(() => `bot ${house}/${pet} VM restart failed: ${loggable(error)}`);
       throw error;
     }
-  }, (house, pet, action, notice) => { forgetRelaunch(house, pet); return delivery.prepareRestart(house, pet, notice?.timeoutMs, action, notice?.text); }, async (house, pet) => {
+  }, async (house, pet, action, notice) => {
+    forgetRelaunch(house, pet);
+    // Its harness known gone (its VM's main job is over: it stopped, and the watch gave up on it or has yet to look):
+    // nothing would read the notice, so the restart or stop goes on at once, as with Restart now.
+    if (await pets.agentState(house, pet).catch(() => undefined) === "exited") {
+      events.info(`bot ${house}/${pet}: its harness is not running, so it is ${action === "disable" ? "stopped" : "restarted"} without waiting for it to save its work`);
+      return () => {};
+    }
+    return delivery.prepareRestart(house, pet, notice?.timeoutMs, action, notice?.text);
+  }, async (house, pet) => {
     forgetRelaunch(house, pet); // stopped: it starts with its new launch
     await config.updatePet(house, pet, { enabled: false });
     await applyConfig();
