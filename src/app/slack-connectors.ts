@@ -1,6 +1,7 @@
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
-import type { ConnectorWrites } from "./connector-writes";
+import type { ConnectorWrites, DurableWrite } from "./connector-writes";
+import { MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { slackConnectSchema, SLACK_READ_SCOPES, SLACK_WRITE_SCOPES, type SlackConnectionView } from "../core/slack-connectors";
@@ -8,9 +9,9 @@ import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
-import { slackRead, slackWrite, slackOAuth, SlackReadError, type SlackFetch } from "../infra/slack/client";
-import { slackCatalog, slackOperation, slackHasScope, slackApprovalPreview, slackUploadParams } from "../infra/slack/operations";
-import { slackDownload, slackUpload, slackUploadRequest, SLACK_FILE_MAX_BYTES } from "../infra/slack/files";
+import { slackRead, slackSend, slackWrite, slackOAuth, SlackReadError, SLACK_REFUSALS, type SlackFetch, type SlackWire } from "../infra/slack/client";
+import { slackCatalog, slackOperation, slackHasScope, slackApprovalPreview, slackUploadParams, SLACK_APPROVAL_OPERATIONS } from "../infra/slack/operations";
+import { slackDownload, slackUpload, slackUploadRequest, SLACK_FILE_MAX_BYTES, type SlackUploadWire } from "../infra/slack/files";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 
@@ -26,6 +27,15 @@ interface Connection extends SlackConnectionView { house: string; token: string;
 interface Grant { house: string; pets: string[]; chosen: ReadonlyMap<string, string | undefined>; connection?: string }
 interface Pending extends Grant { writePolicy: ConnectorWritePolicy; allowWrite: boolean; binding: string; redirect: string; verifier: string; expires: number; consumed?: boolean }
 const nonce = () => randomBytes(32).toString("base64url");
+/** What Slack answers when a connection's token no longer works: it needs connecting again. */
+const RECONNECT = ["invalid_grant", "invalid_refresh_token", "invalid_auth", "token_revoked", "token_expired", "account_inactive", "not_authed"];
+/** An approved change's account: the Slack workspace and user its token is (`accountId`), checked again before it runs. */
+const accountOf = (c: Pick<SlackConnectionView, "teamId" | "userId">) => `${c.teamId}:${c.userId}`;
+/**
+ * Whether Slack refused a request without carrying it out: an error it names (`SLACK_REFUSALS`), its rate limit, or an
+ * HTTP 4xx. Anything else (a 5xx, an answer cut off or unreadable, an error it does not name) may have happened.
+ */
+const refused = (error: unknown) => error instanceof SlackReadError && (SLACK_REFUSALS.includes(error.reason) || /^http_4\d\d$/.test(error.reason));
 /**
  * What Household reads of Slack's answers when a connection is made: auth.test's (whose token it is) and the OAuth
  * sign-in's (oauth.v2.access: the user's token). Each field Slack may leave out is checked where it is used.
@@ -84,6 +94,8 @@ export class SlackConnectors {
     this.writes = options.writes;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
+    // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
+    if (this.writes) for (const descriptor of SLACK_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate);
   }
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
@@ -317,10 +329,7 @@ export class SlackConnectors {
         this.allowed(caller, id);
         return { trust: "external", data };
       } catch (error) {
-        if (error instanceof SlackReadError && ["invalid_grant", "invalid_refresh_token", "invalid_auth", "token_revoked", "token_expired", "account_inactive", "not_authed"].includes(error.reason)) {
-          const items = this.read(), current = items.find(i => i.id === id && i.house === caller.house);
-          if (current) { current.needsReconnect = true; this.write(items); }
-        }
+        if (error instanceof SlackReadError && RECONNECT.includes(error.reason)) this.reconnect(id, caller.house);
         if (error instanceof HouseholdError) throw error;
         throw new HouseholdError(error instanceof SlackReadError ? error.message : parsed.spec.write ? "Slack write outcome is unknown; inspect the message, reactions, files or read state before retrying" : "Slack request failed or was cancelled; retry shortly");
       }
@@ -335,12 +344,97 @@ export class SlackConnectors {
         if (!uploadBytes.length || uploadBytes.length > SLACK_FILE_MAX_BYTES) throw new HouseholdError("Slack upload must be between 1 byte and 50 MiB");
         return { ...parsed.params, file: { size: uploadBytes.length, sha256: createHash("sha256").update(uploadBytes).digest("hex") } };
       } : undefined;
+      // Asked for approval: carried out by name from what is approved (its content, an upload's file its blob),
+      // whatever run decides it.
+      const durable: DurableWrite = {
+        descriptor: SLACK_APPROVAL_OPERATIONS.find((each) => each.id === operation)!, accountId: accountOf(c),
+        ...(prepare ? {
+          prepare: async (preparing: AbortSignal) => {
+            const review = await prepare();
+            preparing.throwIfAborted();
+            const bytes = uploadBytes!;
+            const blob: ApprovalBlob = { name: slackUploadParams(parsed.params).filename, type: "application/octet-stream", size: bytes.length, sha256: review.file.sha256, bytes };
+            return { content: parsed.params, blobs: [blob], review };
+          },
+        } : {}),
+      };
       return this.writes.run({ caller, gate: this.gate, provider: "slack", connection: id, account: `${c.team} · ${c.user}`, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.allowWrite === true) === "approval", params: parsed.params, prepare, label: "Slack", preview: (reviewed) => slackApprovalPreview(operation, reviewed), clientRequestId, signal: combined, held: () => uploadBytes?.length ?? 0, validate: () => {
         const current = this.allowed(caller, id);
         if (!current.allowWrite || current.writePolicy === "disabled") throw new HouseholdError("Writing is disabled for this Slack connection");
-      }, execute });
+      }, execute, durable });
     }
     return execute(signal);
+  }
+  /** A connection whose token Slack no longer takes: marked so (the owner connects it again). */
+  private reconnect(id: string, house: string) {
+    const items = this.read(), current = items.find(i => i.id === id && i.house === house);
+    if (current) { current.needsReconnect = true; this.write(items); }
+  }
+  /**
+   * How an approved change of `descriptor`'s operation is carried out, from its record alone (`ApprovalContext`): only
+   * through the connection it was asked on, still the same Slack workspace and user (`accountId`), for a bot still bound
+   * to it with writing allowed.
+   */
+  private executorOf(descriptor: ApprovalOperationDescriptor): ApprovalExecutor {
+    return {
+      authorize: (context) => { this.approvedConnection(context); },
+      execute: (context, content, blobs, signal) => this.executeApproved(descriptor, context, content, blobs, signal),
+    };
+  }
+  private approvedConnection(context: ApprovalContext): Connection {
+    const c = this.allowed({ house: context.house, pet: context.agent }, context.connection ?? "");
+    if (!c.allowWrite || c.writePolicy === "disabled") throw new HouseholdError("Writing is disabled for this Slack connection now, so the change was not made. Nothing was done.");
+    if (accountOf(c) !== context.accountId) throw new HouseholdError("This Slack connection is signed in to another account now, so the change was not made. Nothing was done.");
+    return c;
+  }
+  /**
+   * An approved change carried out: its request rebuilt from its content (`descriptor.request`), the token fetched now.
+   * Nothing sent yet (the token, the bot's access, the connection), or a refusal Slack makes without carrying it out:
+   * `NotDone`. An upload not yet completed has shared nothing: `NotDone` too. Anything else once a request went out may
+   * have happened: Household says so and never retries.
+   */
+  private async executeApproved(descriptor: ApprovalOperationDescriptor, context: ApprovalContext, content: unknown, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown> {
+    const id = context.connection ?? "";
+    const request = descriptor.request(content, context.id, blobs) as SlackWire | SlackUploadWire;
+    if (!this.active.has(id)) this.active.set(id, new AbortController());
+    const controller = this.active.get(id)!;
+    let token: string;
+    try {
+      token = await this.access(this.approvedConnection(context));
+      // Still the account the owner approved for, after the token fetch (a reconnect meanwhile): else nothing is sent.
+      this.approvedConnection(context);
+    } catch (error) {
+      if (error instanceof SlackReadError && RECONNECT.includes(error.reason)) this.reconnect(id, context.house);
+      throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "Household could not get Slack's authorization; reconnect Slack if it persists."} Nothing was done.`);
+    }
+    /** Whether a request went out; for an upload, whether its completion did (before it, nothing is shared). */
+    let sent = false, completing = false;
+    // Every request is checked first, synchronously: one whose bot lost its access meanwhile sends nothing.
+    const fetcher: SlackFetch = (url, init) => {
+      controller.signal.throwIfAborted(); signal.throwIfAborted();
+      sent = true;
+      if (String(url) === "https://slack.com/api/files.completeUploadExternal") completing = true;
+      return this.fetcher(url, init);
+    };
+    const upload = "start" in request;
+    try {
+      let data: unknown;
+      if (upload) {
+        const blob = blobs[0];
+        if (!blob) throw new NotDone("The file to upload is missing. Nothing was uploaded.");
+        ({ data } = await slackUpload(fetcher, token, request, blob.bytes, AbortSignal.any([controller.signal, signal])));
+      } else ({ data } = await slackSend(fetcher, token, request, AbortSignal.any([controller.signal, signal])));
+      return { trust: "external", data };
+    } catch (error) {
+      if (error instanceof NotDone) throw error;
+      if (error instanceof SlackReadError && RECONNECT.includes(error.reason)) this.reconnect(id, context.house);
+      const why = error instanceof SlackReadError ? ` (${error.reason})` : "";
+      if (!sent) throw new NotDone("Nothing was sent to Slack: its bot lost its access, or the change was stopped. Nothing was done.");
+      if (upload && !completing) throw new NotDone(`Slack did not take the file${why}, so it was not shared. Nothing was done.`);
+      // A completed upload refused for its sharing may have left the file in Slack: only its rate limit says nothing happened.
+      if (upload ? error instanceof SlackReadError && (error.reason === "ratelimited" || /^http_4\d\d$/.test(error.reason)) : refused(error)) throw new NotDone(`Slack refused the change${why}. Nothing was done.`);
+      throw new MayHaveHappened("Slack did not confirm it, so it may have happened: check the conversation before asking again. It will not run again.");
+    }
   }
   stop() { this.generation++; this.pending.clear(); for (const id of this.active.keys()) this.abort(id); }
 }

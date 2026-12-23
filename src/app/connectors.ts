@@ -34,6 +34,7 @@ import { whatsappConnectorTools } from "./whatsapp-connector-tools";
 import { GOOGLE_APPROVAL_OPERATIONS } from "../infra/google/operations";
 import { MICROSOFT_APPROVAL_OPERATIONS } from "../infra/microsoft/operations";
 import { MAIL_APPROVAL_OPERATIONS } from "../infra/mail/operations";
+import { SLACK_APPROVAL_OPERATIONS } from "../infra/slack/operations";
 
 /** A kind's admin routes: an answer for its own paths, else undefined; with its summary for `/connectors`. */
 export type ConnectorRoutes = ((request: Request) => Promise<Response | undefined>) & { summary?: (house: string) => ConnectorSummary };
@@ -160,7 +161,7 @@ export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
     { provider: "google", label: "Google", approvals: GOOGLE_APPROVAL_OPERATIONS, build: (gate) => connector(new GoogleConnectors(store, { writes, files: shared(), incarnation, gate }), googleConnectorRoutes, googleConnectorTools) },
     { provider: "microsoft", label: "Microsoft To Do", approvals: MICROSOFT_APPROVAL_OPERATIONS, build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate }), microsoftConnectorRoutes, microsoftConnectorTools) },
     { provider: "mail", label: "Email", approvals: MAIL_APPROVAL_OPERATIONS, build: (gate) => connector(new MailConnectors(store, { files: shared(), approval: options.mailApproval, writes, incarnation, gate }), mailConnectorRoutes, mailConnectorTools) },
-    { provider: "slack", label: "Slack", build: (gate) => connector(new SlackConnectors(store, { files: options.files(), writes, incarnation, gate }), slackConnectorRoutes, slackConnectorTools) },
+    { provider: "slack", label: "Slack", approvals: SLACK_APPROVAL_OPERATIONS, build: (gate) => connector(new SlackConnectors(store, { files: options.files(), writes, incarnation, gate }), slackConnectorRoutes, slackConnectorTools) },
     ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate }), whatsappConnectorRoutes, whatsappConnectorTools) } satisfies ConnectorKind] : []),
   ];
 }

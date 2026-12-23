@@ -19,6 +19,8 @@ import { connectorKinds } from "../../src/app/connectors";
 import { basisOf } from "../../src/core/approval-records";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { mailSendPreview } from "../../src/infra/mail/operations";
+import { ApprovalBlobStore, approvalBlobsFile } from "../../src/infra/approval-blob-store";
+import { SLACK_APPROVAL_OPERATIONS } from "../../src/infra/slack/operations";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 const VM = `household.${FIXTURE.house}.${FIXTURE.bot}`;
@@ -464,4 +466,47 @@ test("an email sent whose copy in Sent is not confirmed says so in the admin's A
   try {
     expect((await f.api("GET", `/api/approvals/${id}`))!.body).toMatchObject({ state: "done", detail: "Sent; its copy in Sent is not confirmed" });
   } finally { await daemon.stop(); }
+}, 30_000);
+
+// Step 2 for Slack: an upload waiting for approval (its file a blob, kept apart from the database) is declared by its
+// kind, so a restart keeps it with its file; Slack removed at a start cancels it (its file goes) and the daemon runs.
+test("a waiting Slack upload survives a restart with its file, decidable once checked; with Slack removed at a start it is cancelled, its file swept, and the daemon runs", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  let daemon = await f.start();
+  await daemon.stop();
+  const run = readFileSync(approvalRunFile(f.paths.stateDir), "utf8").trim();
+  const id = "0b9b0e0c-6b8e-4d7a-9a51-000000000005", now = Date.now();
+  const upload = SLACK_APPROVAL_OPERATIONS.find((each) => each.id === "files.upload")!;
+  const bytes = new TextEncoder().encode("a report"), file = { name: "report.pdf", type: "application/octet-stream", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  const content = { path: "report.pdf", channel_id: "C123" };
+  f.read((store) => {
+    const incarnation = store.incarnations.current(FIXTURE.house, FIXTURE.bot)!.id;
+    const basis = basisOf({ provider: "connector:slack", operation: "files.upload", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "slack-1", accountId: "T123:U123", account: "Personal · igor", preview: upload.preview(content, [file])!, content, blobs: [file] });
+    store.approvals.insert({
+      id, provider: "connector:slack", operation: "files.upload", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "slack-1",
+      accountId: "T123:U123", account: "Personal · igor", policy: "approval", durable: true, keyNamespace: "writes", idempotencyKey: "seed-slack-key", requestHash: "seed-slack-hash",
+      params: content, basis, fingerprint: createHash("sha256").update(basis).digest("hex"), state: "pending", cards: [], run, createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: { label: "Slack" },
+    });
+  });
+  const blobs = new ApprovalBlobStore(approvalBlobsFile(f.paths.stateDir));
+  blobs.put(id, [{ ...file, bytes }]);
+  blobs.close();
+  const held = () => { const store = new ApprovalBlobStore(approvalBlobsFile(f.paths.stateDir)); try { return store.get(id).length; } finally { store.close(); } };
+  const view = async () => (await f.api("GET", `/api/approvals/${id}`))!.body as { state: string; checking?: true; preview: { kind: string; to: string }; blobs: { size: number }[] };
+  daemon = await f.start();
+  try {
+    const deadline = Date.now() + 5000;
+    while ((await view()).checking && Date.now() < deadline) await Bun.sleep(20);
+    // Kept with its file, checked, and shown in the admin as its record's basis shows it.
+    expect(await view()).toMatchObject({ state: "pending", preview: { kind: "message", to: "conversation C123" }, blobs: [{ size: bytes.length }] });
+    expect((await view()).checking).toBeUndefined();
+  } finally { await daemon.stop(); }
+  expect([f.read((store) => store.approvals.get(id)!.state), held()]).toEqual(["pending", 1]);
+  daemon = await f.start({ connectorKinds: (options) => connectorKinds(options).filter((kind) => kind.provider !== "slack") });
+  try {
+    expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.state).toBe("running");
+    expect(f.read((store) => store.approvals.get(id))).toMatchObject({ state: "cancelled", endReason: "no-provider" });
+  } finally { await daemon.stop(); }
+  expect(held()).toBe(0);
 }, 30_000);
