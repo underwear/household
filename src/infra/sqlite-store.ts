@@ -6,6 +6,7 @@ import type { AgentEvent } from "../core/agent-events";
 import { CronStore } from "./cron-store";
 import { WhatsAppStore } from "./whatsapp/store";
 import { Database } from "bun:sqlite";
+import { chmodSync, closeSync, existsSync, openSync } from "node:fs";
 import type { Attachment } from "../core/attachment";
 import type { External, MessageRef, SenderRef } from "../core/channel";
 import { parsePlaceKey } from "../core/channels";
@@ -263,6 +264,16 @@ export const toRecord = ({ seq, ref, place, pet, sender, excerpt, text, relayed,
   };
 };
 
+/** The mode of the database's files: its owner's alone. */
+const PRIVATE_FILE = 0o600;
+
+/** The database's files (`path`, its WAL and shared-memory files, those there) made its owner's alone. */
+function privateFiles(path: string): void {
+  for (const each of [path, `${path}-wal`, `${path}-shm`]) {
+    try { chmodSync(each, PRIVATE_FILE); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+}
+
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
 export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
   private readonly db: Database;
@@ -280,6 +291,10 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
 
   /** `registry`: whose schema it migrates as it opens, after the frozen history; Household's own core unless given. */
   constructor(path: string, registry = new MigrationRegistry([coreMigrations()])) {
+    const file = path !== ":memory:" && !path.startsWith("file:");
+    // Its owner's alone, as household.yaml: it holds connector passwords and tokens. Made so before SQLite opens it (its
+    // WAL and shared-memory files take the database's mode), whatever the umask.
+    if (file && !existsSync(path)) closeSync(openSync(path, "a", PRIVATE_FILE));
     this.db = new Database(path, { create: true, strict: true });
     // Another connection migrating it as it opens (`migrate`) holds the write lock a while: wait for it, while this one
     // migrates only. Then as before: the daemon's writes never block its event loop waiting for a lock.
@@ -287,6 +302,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.db.run("PRAGMA busy_timeout = 5000");
     try {
       this.walMode();
+      // One an older Household made with the umask is tightened, its WAL and shared-memory files too.
+      if (file) privateFiles(path);
       this.dataProblems = migrate(this.db, registry);
     } finally {
       this.db.run(`PRAGMA busy_timeout = ${timeout}`);
