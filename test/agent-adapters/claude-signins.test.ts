@@ -102,17 +102,21 @@ test("a token that runs out while a failed renewal backs off is withdrawn as it 
   state.retryAt.set("claude", Date.now() + 5 * 60_000); // a renewal failed a moment ago
   const vm = renewingVm(credentials("new", Date.now() + 8 * HOUR));
   const published: (string | undefined)[] = [];
-  const renewals: boolean[] = [];
+  /** Renewals and publications, in order. */
+  const order: string[] = [];
   const keeper = await startClaudeRefresh({
-    keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: (_, token) => void published.push(token), renewing: (_, underway) => void renewals.push(underway),
+    keys: [{ name: "claude", value: "claude-signin:org-1" }],
+    onToken: (_, token) => { published.push(token); order.push(`token ${token ?? "none"}`); },
+    renewing: (_, underway) => void order.push(underway ? "renewing" : "renewed"),
   }, { store, state, launch: vm.launch });
   try {
     expect([vm.used.launched, published]).toEqual([0, ["sk-ant-oat01-old"]]);
     await Bun.sleep(2600);
     expect(vm.used.launched).toBe(1);
-    // Withdrawn before its renewal starts: meanwhile requests wait for the new one, never carry the dead one.
+    // Withdrawn once its renewal is under way (a request in between is held, not refused): meanwhile requests wait for
+    // the new one, never carry the dead one.
     expect(published).toEqual(["sk-ant-oat01-old", undefined, "sk-ant-oat01-new"]);
-    expect(renewals).toEqual([true, false]);
+    expect(order).toEqual(["token sk-ant-oat01-old", "renewing", "token none", "token sk-ant-oat01-new", "renewed"]);
   } finally {
     keeper.stop();
   }

@@ -184,13 +184,17 @@ test("a request may wait for a renewal under way: until its outcome, a token or 
   expect((manager as unknown as { renewals: Map<string, { waiting: Set<unknown> }> }).renewals.get("codex")!.waiting.size).toBe(0);
   options.renewing!("codex", false);
   expect(manager.outlook("codex")).toEqual({});
-  // Ended, with no token: no wait at all, until a renewal starts or a token comes.
+  // Said ended while it still has a token: not ended (it is withdrawn first, if ever).
+  options.ended!("codex");
   await options.onToken("codex", undefined);
+  expect(manager.outlook("codex")).toEqual({});
+  // Ended, with no token: no wait at all, until a renewal starts (which lifts it, whatever its outcome) or a token comes.
   options.ended!("codex");
   expect(manager.outlook("codex")).toEqual({ ended: true });
   options.renewing!("codex", true);
   expect("renewal" in manager.outlook("codex")).toBe(true);
   options.renewing!("codex", false);
+  expect(manager.outlook("codex")).toEqual({});
   options.ended!("codex");
   await options.onToken("codex", "eyJ-signed-in-again");
   expect(manager.outlook("codex")).toEqual({});
@@ -203,15 +207,23 @@ test("a keeper replaced by a later commit publishes nothing more: neither the ga
   const keeper = async (given: KeeperOptions) => { kept.push(given); await given.onToken("codex", `eyJ-token-${kept.length}`); return { stop() {} }; };
   const manager = new SubscriptionKeys(dir, () => {}, new Map([[codexAppServer.name, keeper]]), (name, has) => changes.push([name, has]));
   (await manager.prepare([pet], [key])).commit();
+  await kept[0]!.onToken("codex", undefined); // while in force: withdrawn
   (await manager.prepare([pet], [key])).commit();
+  expect(changes).toEqual([["codex", true], ["codex", false], ["codex", true]]);
+  // Replaced: what it publishes now goes nowhere.
   await kept[0]!.onToken("codex", undefined);
+  expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("eyJ-token-2");
   await kept[0]!.onToken("codex", "eyJ-stale");
-  kept[0]!.ended!("codex");
   expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("eyJ-token-2");
   expect([manager.hasToken("codex"), manager.tokens()]).toEqual([true, ["eyJ-token-2"]]);
-  expect(changes).toEqual([["codex", true]]);
+  expect(changes).toHaveLength(3);
   // Its successor still publishes.
   await kept[1]!.onToken("codex", undefined);
   expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("");
-  expect(changes).toEqual([["codex", true], ["codex", false]]);
+  expect(changes.at(-1)).toEqual(["codex", false]);
+  // Nor may it say the key ended: only the keeper in force does.
+  kept[0]!.ended!("codex");
+  expect(manager.outlook("codex")).toEqual({});
+  kept[1]!.ended!("codex");
+  expect(manager.outlook("codex")).toEqual({ ended: true });
 });

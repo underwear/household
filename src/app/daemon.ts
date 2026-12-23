@@ -106,12 +106,13 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { memoryTools } from "./memory-tools";
 import { cronTools } from "./cron-tools";
 import { subscriptionMarker, type AgentAdapter } from "../core/agent";
-import { DEFAULT_AGENT, knownAgents, knownCredentialSources, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, knownAgents, knownCredentialSources, lapseNoticeTargets, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
+import { coalesced } from "./coalesced";
 import { codeSignin, configKeys, deviceSignin, forgetSignin, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
@@ -1266,18 +1267,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * The reload that places again the agents waiting for a sign-in whose token is back. Never lost: asked while one runs,
    * one more follows it, which goes only if some agent still waits on a key with a token then (so it never loops).
    */
-  let placing = false;
-  let placeMore = false;
-  const placeAgain = () => {
-    if (placing) { placeMore = true; return; }
-    placing = true;
-    void applyConfig().catch(() => {}).finally(() => {
-      placing = false;
-      if (!placeMore) return;
-      placeMore = false;
-      if (keylessNow().some((pet) => subscriptionKeys.hasToken(pet.key))) placeAgain();
-    });
-  };
+  const placeAgain = coalesced(() => applyConfig(), () => keylessNow().some((pet) => subscriptionKeys.hasToken(pet.key)));
   /**
    * A key's live token came back or went (the gateway already has it so). Lost: once the grace period is over with
    * none back, the placement step grants use runs, finding its bots that never run without one unready (unavailable,
@@ -1305,7 +1295,7 @@ export async function startDaemon(deps: DaemonDeps) {
         if (refusingOn(key).length) await applyPlacement(household, placed);
         // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, never holding up
         // the queue (a messenger slow or failing). A bot of a paused workspace is said to be paused instead, not this.
-        const gone = waiting().filter((pet) => roleOf(pet) === "bot" && !heldHouses.has(pet.house));
+        const gone = lapseNoticeTargets(waiting(), heldHouses);
         const label = (pet: PlacedPet) => subscriptionMarker(pet.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.label ?? "sign-in";
         for (const pet of gone) {
           events.info(`bot ${pet.house}/${pet.pet}: unavailable: key '${key}' (${label(pet)}) has no token; its chat is told`);

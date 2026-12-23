@@ -1,4 +1,4 @@
-import { profileOf } from "../core/agent-profile";
+import { profileOf, roleOf } from "../core/agent-profile";
 import type { ChannelKinds } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
 import { systemPrompt, type PromptRole } from "../core/prompts";
@@ -259,6 +259,13 @@ export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly Agent
   }
   return [...out.values()];
 }
+
+/**
+ * Of the agents waiting for a sign-in's token, the chats told so: bots (a sideworker or scout run waits with its bot,
+ * told there), never one of a paused workspace (`paused`, by name), whose chat says it is paused instead.
+ */
+export const lapseNoticeTargets = <T extends { house: string; scout?: unknown; sideworker?: unknown }>(waiting: readonly T[], paused: { has(house: string): boolean }): T[] =>
+  waiting.filter((pet) => roleOf(pet) === "bot" && !paused.has(pet.house));
 
 /** What a bot's chat says, once, when it is held for want of its sign-in's token (`title`: the bot's name as shown). */
 export const signinLapsedNotice = (title: string, key: string, label: string) =>
