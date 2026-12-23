@@ -231,3 +231,41 @@ test("an abandon cut off itself keeps the record as far as it got; run again, it
   expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
   expect(readBackupLock(stateDir)).toBeUndefined();
 });
+
+test("abandon decides by the disk (A): a move done but never recorded is put back; a write done but never recorded is set aside", () => {
+  const stateDir = tempDir();
+  const folder = tempDir();
+  const config = join(folder, "household.yaml");
+  const auth = join(folder, "codex-auth", "codex");
+  writeFileSync(`${config}.bak-S`, "my config"); // moved aside, its record's write failed: not marked done
+  mkdirSync(auth, { recursive: true });
+  writeFileSync(join(auth, "auth.json"), "restored auth"); // written, not marked done
+  const cut = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive }).lock;
+  cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [{ path: config, aside: `${config}.bak-S` }], written: [{ path: config }, { path: auth }], homes: [] } });
+  cut.fail();
+  const lines: string[] = [];
+  abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
+  expect(readFileSync(config, "utf8")).toBe("my config");
+  expect(readFileSync(join(`${auth}.abandoned-S`, "auth.json"), "utf8")).toBe("restored auth");
+  expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
+});
+
+test("an abandon that stops says what to do; a stale lock's record kept aside is said by doctor", () => {
+  const stateDir = tempDir();
+  const locked = join(tempDir(), "locked");
+  mkdirSync(locked);
+  const database = join(locked, "household.db");
+  writeFileSync(`${database}.bak-S`, "my db");
+  writeFileSync(database, "restored db");
+  const cut = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive }).lock;
+  cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [{ path: database, aside: `${database}.bak-S`, done: true }], written: [], homes: [] } });
+  cut.fail();
+  chmodSync(locked, 0o500);
+  try {
+    expect(() => abandonImport(stateDir, () => {}, { now: T0, alive })).toThrow("Fix that, then run `house import --abandon` again (it goes on from where it stopped)");
+  } finally {
+    chmodSync(locked, 0o700);
+  }
+  writeFileSync(join(stateDir, "backup.lock.stale-ab12"), "{}");
+  expect(backupFindings(stateDir, T0, dead)).toContainEqual({ ok: false, text: `backup: a stale lock's record was kept at ${join(stateDir, "backup.lock.stale-ab12")}: if a restore was cut off, it says what it moved aside (*.bak-*); remove it once you have looked` });
+});

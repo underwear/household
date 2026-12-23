@@ -36,3 +36,14 @@ test("a folder of an archive's that cannot be read is said with its name shown e
 test("what the CLI prints keeps its lines and escapes every control in them", () => {
   expect(printableLines("would replace:\n  a\u001b[2Jb\n  c\u202e")).toBe("would replace:\n  a\\x1b[2Jb\n  c\\u{202e}");
 });
+
+test("a write that takes nothing at all is an error, never a loop without end", () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "in"), "data");
+  const fd = openSync(join(dir, "in"), "r");
+  try {
+    expect(() => copyOpen(fd, join(dir, "out"), (() => 0) as unknown as typeof writeSync)).toThrow("nothing could be written");
+  } finally {
+    closeSync(fd);
+  }
+});

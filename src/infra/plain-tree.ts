@@ -58,7 +58,13 @@ export function copyOpen(fd: number, target: string, write: typeof writeSync = w
       const read = readSync(fd, chunk, 0, CHUNK, position);
       if (read === 0) break;
       // A write may take less than it is given: the rest is written after it, never a hole left.
-      if (chunk.compare(zeros, 0, read, 0, read) !== 0) for (let done = 0; done < read;) done += write(out, chunk, done, read - done, position + done);
+      if (chunk.compare(zeros, 0, read, 0, read) !== 0) {
+        for (let done = 0; done < read;) {
+          const wrote = write(out, chunk, done, read - done, position + done);
+          if (wrote <= 0) throw new Error(`${target}: nothing could be written`);
+          done += wrote;
+        }
+      }
       position += read;
     }
     ftruncateSync(out, position);
