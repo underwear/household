@@ -1,7 +1,7 @@
 import { CONNECTOR_ACCESS_OPTIONS, connectorAccessWords } from "../../src/core/connector-write-policy";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
-import { MAIL_NO_CHAT, mailWritePolicy } from "../../src/core/mail-connectors";
+import { mailWritePolicy } from "../../src/core/mail-connectors";
 import { api, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailEndpoint, type MailSendPolicy, type MailSendView } from "../api";
 import { Dialog } from "./dialog";
 import { ChoiceList, Field, Fold, FormGroup, SwitchList, TextField, type SwitchOption } from "./fields";
@@ -49,7 +49,7 @@ export const mailInput = (c: MailConnectionView, pets = c.pets): MailConnectionI
   writePolicy: c.writePolicy, sendPolicy: c.sendPolicy, allowManage: c.allowManage, ...(c.sentFolder ? { sentFolder: c.sentFolder } : {}), draftsFolder: c.draftsFolder, trashFolder: c.trashFolder, pets,
 });
 
-/** What the owner should know about a connection's outgoing mail: waiting in a chat, or recently gone wrong. */
+/** What the owner should know about a connection's outgoing mail: waiting for their OK, or recently gone wrong. */
 export interface MailNotice { key: string; tone: "busy" | "danger" | "wait"; text: string; detail?: string }
 const RECENT = 7 * 86400_000;
 export function mailNotices(sends: MailSendView[], connection: string, botTitle: (name: string) => string, now = Date.now()): MailNotice[] {
@@ -57,12 +57,12 @@ export function mailNotices(sends: MailSendView[], connection: string, botTitle:
   const subject = (s: MailSendView) => `«${s.subject || "No subject"}»`;
   const waiting = new Map<string, MailSendView[]>();
   for (const s of own) if (s.state === "pending") waiting.set(s.pet, [...(waiting.get(s.pet) ?? []), s]);
-  const notices: MailNotice[] = [...waiting].map(([pet, items]) => ({ key: `waiting-${pet}`, tone: "busy", text: `${items.length === 1 ? `${subject(items[0]!)} is` : `${items.length} emails are`} waiting for your OK in ${botTitle(pet)}'s chat` }));
+  // Decided on its card in the bot's chat, or under Approvals (where it waits when no chat could show it).
+  const notices: MailNotice[] = [...waiting].map(([pet, items]) => ({ key: `waiting-${pet}`, tone: "busy", text: `${items.length === 1 ? `${subject(items[0]!)} from ${botTitle(pet)} is` : `${items.length} emails from ${botTitle(pet)} are`} waiting for your OK under Approvals` }));
   for (const s of own) {
     if (now - Date.parse(s.createdAt) > RECENT) continue;
     if (s.state === "unknown") notices.push({ key: s.id, tone: "danger", text: `${subject(s)} may not have gone out: check Sent before asking ${botTitle(s.pet)} to send it again` });
     else if (s.state === "failed") notices.push({ key: s.id, tone: "danger", text: `${subject(s)} wasn't sent`, detail: s.detail });
-    else if (s.state === "cancelled" && s.detail === MAIL_NO_CHAT) notices.push({ key: s.id, tone: "danger", text: `${subject(s)} wasn't sent: ${botTitle(s.pet)} is in no chat where you could approve it. Add it to a channel.` });
     else if (s.state === "sent-copy-failed") notices.push({ key: s.id, tone: "wait", text: `${subject(s)} was sent, but its copy wasn't saved to your Sent folder` });
   }
   return notices.slice(0, 3);

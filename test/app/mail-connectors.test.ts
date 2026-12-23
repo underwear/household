@@ -5,6 +5,7 @@ import { mailConnectorTools } from "../../src/app/mail-connector-tools";
 import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
 import { mailApprovalCard, mailApprovalResult, mailCardOf } from "../../src/app/mail-approval";
 import { mailConnectionSchema } from "../../src/core/mail-connectors";
+import { HouseholdError } from "../../src/core/errors";
 import { MailTransportError, type MailDriver, type MailDriverResult, type MailSearchPage } from "../../src/infra/mail/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
@@ -186,13 +187,25 @@ test("send tool blocks before SMTP until approval, preserving exact attachment s
   expect(s.service.list("home").sends[0]).not.toHaveProperty("raw");
 });
 
-test("an approval no chat can show ends at once with why, and sends nothing", async () => {
-  const s = setup(undefined, undefined, { ask: async () => undefined });
+test("an email no chat can show waits for the owner in the admin: approved there, it is sent once; one too long to show in a chat ends at once with why", async () => {
+  let asks = 0;
+  const s = setup(undefined, undefined, { ask: async () => { asks++; return undefined; } });
   const id = await s.connect();
-  const result = await s.service.sendMessage(caller, id, message());
-  expect(result.state).toBe("cancelled");
-  expect(result.detail).toContain("No chat could show the owner this approval");
+  const call = s.service.sendMessage(caller, id, message());
+  const p = await s.pending();
+  await waitFor(() => asks === 1);
+  // The card could not go up: still waiting, nothing sent.
+  await Bun.sleep(10);
+  expect(s.store.approvals.get(p.id)!.state).toBe("pending");
   expect(s.calls.some(c => c.op === "send")).toBe(false);
+  expect(await s.decide(p.id, "approve")).toEqual({ taken: "approved" });
+  expect(await Promise.race([call, Bun.sleep(2000).then(() => "still waiting")])).toMatchObject({ state: "sent" });
+  expect(s.calls.filter(c => c.op === "send")).toHaveLength(1);
+  // Refused by every chat (too long to review there, D-50): it ends now, saying why.
+  const long = setup(undefined, undefined, { ask: async () => { throw new HouseholdError("This approval is too long to show in a chat."); } });
+  const other = await long.connect();
+  expect(await Promise.race([long.service.sendMessage(caller, other, message("long")), Bun.sleep(2000).then(() => "still waiting")])).toMatchObject({ state: "cancelled", detail: "This approval is too long to show in a chat." });
+  expect(long.calls.some(c => c.op === "send")).toBe(false);
 });
 
 test("an answer from the chat card decides the approval", async () => {

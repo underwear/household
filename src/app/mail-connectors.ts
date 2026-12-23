@@ -3,7 +3,7 @@ import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBinding
 import type { ApprovalCardHooks, ConnectorWrites, DurableWrite } from "./connector-writes";
 import { APPROVAL_STATES, basisOf, DoneWithDetail, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomUUID } from "node:crypto";
-import { MAIL_NO_CHAT, mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
+import { mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
@@ -486,8 +486,9 @@ export class MailConnectors {
   }
   /**
    * Its card, put to the owner: what its record's basis shows; a press goes through the approvals' service on that
-   * fingerprint (`hooks.decide`), and a card that answers without it has its answer taken the same way. A card that could
-   * not be put to the owner (too long to review in a chat, D-50) ends it now, saying why.
+   * fingerprint (`hooks.decide`), and a card that answers without it has its answer taken the same way. No card (the bot
+   * in no chat, the messenger down): it waits in the admin's Approvals until it expires. A card that could not be put to
+   * the owner at all (too long to review in a chat, D-50) ends it now, saying why.
    */
   private async askOwner(caller: PetIdentity, id: string, signal: AbortSignal, at?: Admission): Promise<void> {
     const { store, service } = this.approvals();
@@ -504,13 +505,8 @@ export class MailConnectors {
     catch (error) { failure = error; }
     if ((answer === "approved" || answer === "denied") && !pressed) await service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint });
     else if (answer === undefined && failure !== undefined) service.cancel(id, failure instanceof HouseholdError ? failure.message : "Approval could not be completed. Nothing was sent.", failure);
-    else if (answer === undefined) {
-      // A card that closed unanswered as its time ran out: expired now, not when its timer comes round.
-      service.expireIfDue(id);
-      // No chat could show it (the bot in no channel, a chat gone): nothing could approve this, so it ends now with
-      // why. Not when it was decided or withdrawn meanwhile, nor when Household stops (it waits for the next start).
-      if (this.approval && !signal.aborted && !service.askingSignal(id).aborted) service.cancel(id, MAIL_NO_CHAT);
-    }
+    // A card that closed unanswered as its time ran out: expired now, not when its timer comes round.
+    else if (answer === undefined) service.expireIfDue(id);
   }
   /** How the bot's call ends: what its record says; still waiting as Household stops, its call is told so. */
   private finish(caller: PetIdentity, end: ApprovalEnd, asked: boolean): MailSendView {
