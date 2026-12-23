@@ -1,4 +1,5 @@
 import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { codexAuthEnvironment, CodexRefresher, readLocalCodexAuth, startCodexRefresh, type LocalCodexAuth, type RefreshFailures, type RefreshReservations } from "./host-auth";
 import { hostCodex } from "./host-codex";
@@ -192,6 +193,17 @@ export function codexKeeper(root: string, refresher: LoginRefresher): Keeper {
   );
 }
 
+/**
+ * Subscription `name`'s store goes with its key (its refresh token too), once any renewal of it has its outcome: a
+ * link in its place goes, never what it points to.
+ */
+async function forgetSubscription(root: string, name: string, refresher: LoginRefresher): Promise<void> {
+  assertName("key", name); // before a name can become a path
+  const home = join(root, name);
+  for (let held = refresher.reservations?.get(home); held; held = refresher.reservations?.get(home)) await held.catch(() => {});
+  await rm(home, { recursive: true, force: true });
+}
+
 /** Household's ChatGPT subscriptions, as their harness declares them. */
 export const codexSubscription: CredentialSource = {
   id: "codex-chatgpt",
@@ -212,6 +224,7 @@ export function startCodexSubscriptions(deps: CredentialSourceDeps, refresher: L
   return {
     refresh: codexKeeper(deps.root, refresher),
     info: (key) => codexSigninInfo(deps.root, key),
+    forget: (key) => forgetSubscription(deps.root, key, refresher),
     mint: { kind: "device", flow: {
       start: (name, note) => startDeviceLogin(deps.root, deps.keys, name, note),
       inTerminal: (name, say, note) => connectCodex(deps.root, deps.keys, name, say, refresher, note),

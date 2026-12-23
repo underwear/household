@@ -137,7 +137,10 @@ export interface LiveCredentialSource {
   /** Whose key `key`'s sign-in is; undefined when it holds none for it. */
   info(key: string): SigninInfo | undefined;
   mint?: SigninMint;
-  /** Forgets what it holds for a key that was removed (after any renewal of it). */
+  /**
+   * Forgets what it holds for a key that was removed (after any renewal of it): its folder in the source's, tokens
+   * and all. Refuses a name that is no key's, never a path outside its folder.
+   */
   forget?(key: string): Promise<void>;
   /** Today's reminder in its bots' chats that key `key`'s sign-in ends (`last`: the day of the one before). */
   reminder?(key: string, info: SigninInfo, now: number, last: string | undefined): { day: string; text: string } | undefined;
