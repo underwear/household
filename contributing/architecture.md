@@ -52,8 +52,8 @@ web (own package) ──► /api of the daemon; types from src/
   `app/plugin-loader.ts` holds the one computed `import()`, for a local plugin's checked entry. Core never names a
   plugin: a plugin's id and the names it provides are counted elsewhere by `plugin-ids` (where code names a kind,
   platform, feature or plugin; its context tag and tools anywhere), so what differs is asked of its contribution.
-  `bun run lint` adds `house/plugin-ctx-only` there (no `fetch`, sockets, workers or raw timers, and of `Bun` only its
-  pure helpers: no servers, processes, files or shell).
+  `bun run lint` adds `house/plugin-ctx-only` there (no `fetch`, sockets, workers, raw timers or `process`, and of
+  `Bun` only its pure helpers: no servers, processes, files or shell).
 - **app**: services and the daemon that wires them; the web API routes (`web-routes.ts`, typed by `web-views.ts`);
   MCP tools for bots (`*-tools.ts`).
 - **cli**: `cli/main.ts` and friends. Arguments in, app or infra calls out.

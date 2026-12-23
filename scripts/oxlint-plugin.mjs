@@ -303,7 +303,13 @@ const PLUGIN_BUN_PURE = new Set([
 ]);
 /** The global objects: a member read of one is the global of that name; one used as a value reaches them all. */
 const GLOBAL_OBJECTS = new Set(["globalThis", "self", "window"]);
-const PLUGIN_WATCHED = new Set([...PLUGIN_GLOBALS, ...GLOBAL_OBJECTS, "Bun"]);
+/**
+ * Host objects of which a plugin may use nothing, no member allowed: `process` (exit, kill, on("uncaughtException"),
+ * binding, dlopen, chdir, env: the daemon's own process) and CommonJS's `exports`. `require` and a free `module` are
+ * no-commonjs-loaders' in scripts/check-repo-rules.ts, which counts every reference to them in a plugin too.
+ */
+const PLUGIN_HOST_OBJECTS = new Set(["process", "exports"]);
+const PLUGIN_WATCHED = new Set([...PLUGIN_GLOBALS, ...GLOBAL_OBJECTS, ...PLUGIN_HOST_OBJECTS, "Bun"]);
 
 /**
  * Every reference to a global, not shadowed by a binding of the file, whose name `names` has: its identifier. Type
@@ -330,7 +336,7 @@ const pluginCtxOnly = {
   create(context) {
     const report = (node, name) => context.report({
       node,
-      message: `${name} in a plugin goes around what Household tracks for it: what it opens is not closed when the plugin is turned off, and its traffic and files are nobody's to account for. Use ctx: ctx.timers for timers, ctx.net.listen for a listening port. A plugin has no outbound network, files or processes of its own (there is no ctx.http: where traffic may go is the gateway's call). Of Bun, only its pure helpers (Bun.hash, Bun.CryptoHasher, Bun.escapeHTML, Bun.deepEquals, …) are a plugin's (AGENTS.md, Layers).`,
+      message: `${name} in a plugin goes around what Household tracks for it: what it opens is not closed when the plugin is turned off, and its traffic and files are nobody's to account for. Use ctx: ctx.timers for timers, ctx.net.listen for a listening port. A plugin has no outbound network, files or processes of its own (there is no ctx.http: where traffic may go is the gateway's call). Of Bun, only its pure helpers (Bun.hash, Bun.CryptoHasher, Bun.escapeHTML, Bun.deepEquals, …) are a plugin's; nothing of process is: the daemon's process is not a plugin's to exit, signal or hook (AGENTS.md, Layers).`,
     });
     /**
      * What `name`, the global that `node` evaluates to, is used for; reports it when that reaches the host. A member
@@ -345,7 +351,7 @@ const pluginCtxOnly = {
           else check(parent, member, `${shown}.${member}`);
         } else if (parent?.type === "VariableDeclarator" && parent.init === node && parent.id.type === "ObjectPattern") {
           destructured(parent.id, shown, (key, property) => {
-            if (PLUGIN_GLOBALS.has(key)) report(property, `${shown}.${key}`);
+            if (PLUGIN_GLOBALS.has(key) || PLUGIN_HOST_OBJECTS.has(key)) report(property, `${shown}.${key}`);
             else if (key === "Bun" || GLOBAL_OBJECTS.has(key)) report(property, `${shown}.${key} used as a value`);
           });
         } else report(node, `${shown} used as a value`);
@@ -353,6 +359,13 @@ const pluginCtxOnly = {
       }
       if (PLUGIN_GLOBALS.has(name)) {
         report(node, shown);
+        return;
+      }
+      if (PLUGIN_HOST_OBJECTS.has(name)) {
+        // No member allowed: name the one used (`process.exit`), else the object itself.
+        const member = isObjectOf(parent, node) ? propertyName(parent) : undefined;
+        if (isObjectOf(parent, node)) report(parent, `${shown}${member === undefined ? "[…]" : `.${member}`}`);
+        else report(node, `${shown} used as a value`);
         return;
       }
       if (name !== "Bun") return; // any other global, `globalThis.structuredClone` say

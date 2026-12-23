@@ -561,6 +561,11 @@ describe("module loaders", () => {
     expect(loaderHits(src)).toEqual(["1 uses import.meta.require", "2 uses import.meta.require", "3 uses import.meta.require", "4 uses import.meta.require", "5 uses import.meta.require"]);
   });
 
+  test("in a plugin too: require and a free module as values (house/plugin-ctx-only leaves them to this rule)", () => {
+    const src = "const load = require;\nmodule.exports = { load };\nexport const m = module;\n";
+    expect(only("no-commonjs-loaders", checkFile("src/plugins/memory/daemon.ts", src)).map((h) => `${h.line} ${h.detail}`)).toEqual(["1 uses require", "2 uses module", "3 uses module"]);
+  });
+
   test("a free module identifier counts; a declared one doesn't", () => {
     expect(loaderHits("const { require: load } = module;\nconst r = module.require;\nexport const x = typeof module;\n")).toEqual(["1 uses module", "2 uses module", "3 uses module"]);
     expect(loaderHits("export function f(module: { require(id: string): string }) { return module.require(\"x\"); }\n")).toEqual([]);

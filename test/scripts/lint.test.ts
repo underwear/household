@@ -267,7 +267,19 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
       "export const env = Bun.env;",
       "export const any = globalThis[name];",
       "export const opt = Bun?.spawn;",
-      "export { f, B, me, fx, structuredClone, hash, rest };",
+      "process.exit(1);",
+      'process.kill(process.pid, "SIGTERM");',
+      'process.on("uncaughtException", () => {});',
+      'export const bind = process.binding("fs");',
+      'process.dlopen({ exports: {} }, "/tmp/x.node");',
+      'process.chdir("/");',
+      "export const p = process;",
+      "globalThis.process.exit(1);",
+      "self.process.abort();",
+      'export const pe = process["exit"];',
+      "const { argv, process: gp } = globalThis;",
+      "exports.x = 1;",
+      "export { f, B, me, fx, structuredClone, hash, rest, argv, gp };",
       "",
     ].join("\n"),
     "src/plugins/demo/pure.ts": [
@@ -285,6 +297,8 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
       "export const o = { fetch: 1, Bun: 2, globalThis: 3 };",
       "export const m = new Client().fetch() + o.Bun + o.globalThis;",
       "export function inner(self: { fetch(): void }, Worker: string, fetch: () => void) { self.fetch(); fetch(); return Worker; }",
+      "export function stop(process: { exit(code: number): void }, exports: Record<string, number>) { process.exit(0); return exports.x; }",
+      "export const shown = { process: 1, exports: 2 };",
       "export type { Fetch, Serve };",
       "export { hash, escapeHTML };",
       "",
@@ -369,15 +383,16 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
   });
 
   test("plugin-ctx-only: a plugin's network, timers, servers, processes, files and shell, as globals or on Bun", () => {
-    expect(at("src/plugins/demo/daemon.ts", "house/plugin-ctx-only")).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 10, 13].map((line) => `house/plugin-ctx-only ${line}`));
+    expect(at("src/plugins/demo/daemon.ts", "house/plugin-ctx-only")).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 10, 11, 13].map((line) => `house/plugin-ctx-only ${line}`));
     const message = hits.find((h) => h.file === "src/plugins/demo/daemon.ts" && h.rule === "house/plugin-ctx-only")!.detail;
     expect(message).toStartWith("fetch in a plugin goes around what Household tracks for it");
     expect(message).toContain("ctx.timers for timers, ctx.net.listen for a listening port");
   });
 
-  test("plugin-ctx-only: any reference to them, copied, passed, through a global object, and every member of Bun but its pure helpers", () => {
+  test("plugin-ctx-only: any reference to them, copied, passed, through a global object; every member of Bun but its pure helpers; process and exports whole", () => {
     expect(at("src/plugins/demo/reached.ts", "house/plugin-ctx-only")).toEqual(
-      [1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29].map((line) => `house/plugin-ctx-only ${line}`),
+      [1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41]
+        .map((line) => `house/plugin-ctx-only ${line}`),
     );
     const detail = (line: number) => hits.find((h) => h.file === "src/plugins/demo/reached.ts" && h.rule === "house/plugin-ctx-only" && h.line === line)!.detail;
     expect(detail(3)).toStartWith("globalThis used as a value in a plugin");
@@ -387,6 +402,14 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
     expect(detail(24)).toStartWith("globalThis.fetch in a plugin");
     expect(detail(25)).toStartWith("Bun destructured with a computed key or a rest in a plugin");
     expect(detail(1)).toContain("Of Bun, only its pure helpers (Bun.hash, Bun.CryptoHasher");
+    expect(detail(30)).toStartWith("process.exit in a plugin");
+    expect(detail(36)).toStartWith("process used as a value in a plugin");
+    expect(detail(37)).toStartWith("globalThis.process.exit in a plugin");
+    expect(detail(38)).toStartWith("self.process.abort in a plugin");
+    expect(detail(39)).toStartWith("process.exit in a plugin");
+    expect(detail(40)).toStartWith("globalThis.process in a plugin");
+    expect(detail(41)).toStartWith("exports.x in a plugin");
+    expect(detail(1)).toContain("nothing of process is");
   });
 
   test("plugin-ctx-only: Bun's pure helpers, a global object's other members, types, shadowing names and property names don't count", () => {
