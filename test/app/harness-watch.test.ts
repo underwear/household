@@ -211,3 +211,46 @@ test("a look that fails concludes nothing", async () => {
   await watch.tick();
   expect(recovered()).toBe(1);
 });
+
+test("its owner's restart while a start is in flight gives a whole budget back: that start counts from it", async () => {
+  const clock = fakeClock();
+  let state = "running";
+  let hold: PromiseWithResolvers<void> | undefined;
+  const starts: string[] = [], gave: string[] = [];
+  const watch = new HarnessWatch({
+    watched: () => [{ house: "work", pet: "sibling" }],
+    mayRecover: () => true,
+    state: async () => state,
+    recover: async (): Promise<Recovery> => {
+      await hold?.promise;
+      starts.push("start");
+      state = "running";
+      return { started: true };
+    },
+    gaveUp: () => gave.push("gave up"),
+    log: { info: () => {}, error: () => {} },
+    clock,
+  });
+  const crash = async () => { state = "exited"; await watch.tick(); await watch.tick(); };
+  await crash();
+  await crash();
+  expect(starts).toHaveLength(2);
+  // The third start waits on the queue; its owner restarts it meanwhile.
+  hold = Promise.withResolvers<void>();
+  state = "exited";
+  await watch.tick();
+  const third = watch.tick();
+  await Bun.sleep(1);
+  watch.forget("work", "sibling");
+  hold.resolve();
+  await third;
+  expect(starts).toHaveLength(3);
+  // Its budget counts from that start only: two more come before Household gives up.
+  await crash();
+  await crash();
+  expect(starts).toHaveLength(5);
+  expect(gave).toEqual([]);
+  await crash();
+  expect(starts).toHaveLength(5);
+  expect(gave).toEqual(["gave up"]);
+});

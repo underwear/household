@@ -1555,3 +1555,22 @@ test("a readiness check that ran across a whole freeze and thaw is asked again, 
   };
   expect(await plane.awaitReady([pets[0]!])).toEqual([{ house: "work", pet: "sibling", ready: true }]);
 });
+
+test("startExited starts the harness of that VM alone, and only while it runs with its harness gone", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile({ wanted: pets });
+  runtime.calls = [];
+  // Running, stopped, paused, missing: nothing to start, nothing touched.
+  for (const state of ["running", "stopped", "paused"]) {
+    runtime.containers.get("household.work.sibling")!.state = state;
+    expect(await plane.startExited(pets[0]!)).toBe(false);
+  }
+  expect(await plane.startExited({ ...pets[0]!, pet: "nobody" })).toBe(false);
+  expect(runtime.calls.filter((call) => !call.startsWith("build"))).toEqual([]);
+  // Exited: that one started in its VM (no stop, no new VM), the other left as it is.
+  runtime.containers.get("household.work.sibling")!.state = "exited";
+  runtime.containers.get("household.work.chair")!.state = "exited";
+  expect(await plane.startExited(pets[0]!)).toBe(true);
+  expect(runtime.calls.filter((call) => !call.startsWith("build") && !call.startsWith("label"))).toEqual(["start household.work.sibling"]);
+  expect(runtime.containers.get("household.work.chair")!.state).toBe("exited");
+});
