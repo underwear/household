@@ -76,6 +76,6 @@ export function signedOutLines(report: { signedOut?: SignedOutKey[] }): string[]
 }
 
 /** What `house status` says of the data the database's migration left as it was (`StatusReport.dataProblems`). */
-export function dataLines(report: { dataProblems?: string[] }): string[] {
-  return (report.dataProblems ?? []).map((problem) => `data: ${problem} (house doctor)`);
+export function dataLines(report: { dataProblems?: string[]; parked?: string[] }): string[] {
+  return [...(report.dataProblems ?? []).map((problem) => `data: ${problem} (house doctor)`), ...(report.parked ?? [])];
 }

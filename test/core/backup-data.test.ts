@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { declaredFile, expandPaths, validRelative } from "../../src/core/backup-data";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { knownCredentialSources } from "../../src/app/agents";
 
 const keys = [{ name: "work", account: "acct-1" }, { name: "home", account: "acct-2" }];
 
@@ -38,4 +39,13 @@ test("the declarations: the ChatGPT stores per key, accepted only as their key's
   expect(data.accept!("work/auth.json", store("acct-1", ""), keys[0])).toBe(false);
   expect(data.accept!("work/auth.json", store("acct-1"))).toBe(false);
   expect(claudeSignin.backup).toMatchObject({ kind: "excluded", label: "Claude sign-in" });
+});
+
+test("every registered contributor's id names folders safely, and its paths expand to paths a backup may name", () => {
+  for (const source of knownCredentialSources()) {
+    expect(source.id).toMatch(/^[a-z0-9][a-z0-9-]{0,63}$/);
+    if (source.backup.kind !== "files") continue;
+    expect(source.backup.version).toBeGreaterThanOrEqual(1);
+    for (const file of expandPaths(source.backup, [{ name: "a-key", account: "x" }])) expect(validRelative(file.path)).toBe(true);
+  }
 });

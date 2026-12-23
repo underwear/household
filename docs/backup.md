@@ -32,4 +32,8 @@ Household can keep running; each bot pauses for a moment while its files are cop
 
 Import refuses to overwrite an existing Household. `--force` replaces it: your current settings, database and certificate are moved aside as `*.bak-…` files, and the bots' home folders are replaced. A backup from a newer Household is refused: run `house update` first.
 
+### Data Household can't use
+
+A backup can hold something the restoring Household has no use for: sign-in data of a harness this version doesn't have, data newer than it reads, or a home or shared skills of a bot or workspace the restored settings don't have. Household never drops that and never puts it where it would be used. It parks it in its own state folder, out of reach of every bot, and `house status` and `house doctor` list it until you decide. A later backup carries parked data along. To use it, update Household, or sign in again where you're told to.
+
 ⚠️ When you move, stop Household on the old machine before you start it on the new one. Otherwise both would answer the same bots.
