@@ -9,6 +9,7 @@ import { CHANNELS, DEFAULT_BOT, KEY_METHODS, SETUP_FEATURES, PROVIDERS, SLACK_ME
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
 import { StaleChannel, type AlsoChannel, type ConfigStore } from "../infra/config-store";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
+import { inline } from "./print";
 
 export interface OnboardDeps {
   terminal: Terminal;
@@ -204,7 +205,7 @@ async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): P
         await deps.claudeSignin(name, t);
         return t.say();
       } catch (error) {
-        t.say(yellow(`  ${(error as Error).message}`));
+        t.say(yellow(`  ${inline((error as Error).message)}`));
         if (!(await confirm(t, "Try again?"))) throw new HouseholdError("no key, so no bot: run `house onboard` again, or paste a `claude setup-token` token instead");
       }
     }
@@ -216,7 +217,7 @@ async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): P
         await deps.codexLogin(name);
         return t.say();
       } catch (error) {
-        t.say(yellow(`  ${(error as Error).message}`));
+        t.say(yellow(`  ${inline((error as Error).message)}`));
         if (!(await confirm(t, "Try again?"))) throw new HouseholdError("no key, so no bot: run `house onboard` again when Codex can sign in");
       }
     }
@@ -360,19 +361,20 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
     const watching = deps.watch(token, {
       group: needsGroup, house, kind: chosen.kind,
       signal: stop.signal,
-      onContact: (found) => { contact = found; t.say(`${green("✓")} message from ${found.name}${found.username ? ` (@${found.username})` : ""}`); },
+      // Whoever writes to the bot first, under any name they like: shown with its controls as their codes.
+      onContact: (found) => { contact = found; t.say(`${green("✓")} message from ${inline(found.name)}${found.username ? ` (@${inline(found.username)})` : ""}`); },
       onGroup: (found) => {
         group = found;
-        const text = found.problems.length ? `${yellow("!")} group ${found.title} still needs: ${found.problems.join("; ")}` : `${green("✓")} group ${found.title}`;
+        const text = found.problems.length ? `${yellow("!")} group ${inline(found.title)} still needs: ${inline(found.problems.join("; "))}` : `${green("✓")} group ${inline(found.title)}`;
         if (!said.has(text)) { said.add(text); t.say(text); }
       },
-    }).catch((error) => { t.say(yellow(`  could not watch the bot (${(error as Error).message})`)); return "timeout" as const; })
+    }).catch((error) => { t.say(yellow(`  could not watch the bot (${inline((error as Error).message)})`)); return "timeout" as const; })
       .finally(() => stop.abort());
     // While it waits (up to 3 minutes), Enter says again what it is waiting for; the watch's end takes the question back.
     const left = () => [
       ...(contact ? [] : [`your private message to ${bot}: open ${bold(`https://t.me/${bot.slice(1)}`)} and send it anything (Start works)`]),
       ...(!needsGroup || (group && group.problems.length === 0) ? [] : group
-        ? [`the group ${group.title}, which still needs: ${group.problems.join("; ")}`]
+        ? [`the group ${inline(group.title)}, which still needs: ${inline(group.problems.join("; "))}`]
         : [`the group: ${groupHow}`]),
     ];
     while (!stop.signal.aborted) {
@@ -382,7 +384,7 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
     }
     await watching;
   }
-  if (contact && !(await confirm(t, `Is ${contact.name} you?`))) contact = undefined;
+  if (contact && !(await confirm(t, `Is ${inline(contact.name)} you?`))) contact = undefined;
   const id = contact?.id ?? await until(t, () => t.ask(`Your numeric Telegram id ${dim("(@userinfobot tells it)")}: `), (value) => {
     if (!TELEGRAM_USER_ID.test(value)) throw new Error("a number, like 123456789");
     return value;
@@ -398,19 +400,19 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
     }
     // Asked again until the group has what it needs, or another group's id is typed; Ctrl-C leaves, with what is saved so far.
     while (group.problems.length) {
-      t.say(`${yellow("!")} group ${group.title} still needs: ${group.problems.join("; ")}`);
+      t.say(`${yellow("!")} group ${inline(group.title)} still needs: ${inline(group.problems.join("; "))}`);
       const other = await until(t, () => t.ask(dim("Press Enter to check again, or type the group's id (-100…) ")), (value) => {
         if (value && !TELEGRAM_GROUP_ID.test(value)) throw new Error("a negative number starting with -100, like -1001234567890");
         return value;
       });
       group = await deps.checkGroup(token, other || group.id);
     }
-    t.say(`${green("✓")} group ${group.title} is ready.`);
+    t.say(`${green("✓")} group ${inline(group.title)} is ready.`);
     t.say();
     chat = group.id;
   }
   await config.addChannel(house, { kind: chosen.kind, ...own, chat }, also, { platform: "telegram", id });
-  outcome.added.push(`${bot} with owner ${contact?.name ?? id}`);
+  outcome.added.push(`${bot} with owner ${contact ? inline(contact.name) : id}`);
   return { label: chosen.label, kind: chosen.kind, chat, bot };
 }
 

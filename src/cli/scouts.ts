@@ -5,6 +5,7 @@ import type { PetLogView } from "../app/pet-logs";
 import { api, follow, lineCount, textFrom } from "./commands";
 import { noSuchForm, UsageError } from "./usage";
 import { queuedLine } from "./status";
+import { inline, say, sayJson, write } from "./print";
 
 /*
  * Features, capabilities and scouts: what the admin's Scouts pages do, through the daemon's own API (the control
@@ -226,7 +227,7 @@ function resourcesOf(values: ScoutValues, current: { cpus?: number; memoryMiB?: 
 
 /** Prints `data` as JSON with --json, else the human form. */
 function out(values: ScoutValues, data: unknown, human: () => void): true {
-  if (values.json) console.log(JSON.stringify(data, null, 2));
+  if (values.json) sayJson(data);
   else human();
   return true;
 }
@@ -243,7 +244,7 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
   const [name, ...changes] = args;
   if (!name) return false;
   const view = await api<{ features: Record<string, boolean>; preview: unknown; pets?: { state: string }[] }>(paths, "GET", house(name));
-  if (changes.length === 0) return out(values, view.features, () => Object.entries(view.features).forEach(([feature, on]) => console.log(`${feature.padEnd(12)} ${on ? "on" : "off"}`)));
+  if (changes.length === 0) return out(values, view.features, () => Object.entries(view.features).forEach(([feature, on]) => say(`${feature.padEnd(12)} ${on ? "on" : "off"}`)));
   const wanted = { ...view.features };
   for (const change of changes) {
     const [feature, state] = change.split("=");
@@ -255,8 +256,8 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
   const running = (view.pets ?? []).filter((pet) => pet.state === "running" || pet.state === "restarting").length;
   const restarts = running > 0 && Object.keys(wanted).some((feature) => wanted[feature] !== view.features[feature]);
   return out(values, wanted, () => {
-    console.log(`workspace '${name}': ${Object.entries(wanted).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`);
-    if (restarts) console.log(`its running bots (${running}) restart to be told, each once it is next idle (within 10 minutes)`);
+    say(`workspace '${name}': ${Object.entries(wanted).map(([feature, on]) => `${feature} ${on ? "on" : "off"}`).join(", ")}`);
+    if (restarts) say(`its running bots (${running}) restart to be told, each once it is next idle (within 10 minutes)`);
   });
 }
 
@@ -265,7 +266,6 @@ async function capability(paths: Paths, args: string[], values: ScoutValues): Pr
   if (!verb) return false;
   if (!h) throw noSuchForm("capability", args, CAPABILITY_USAGE);
   const at = (capability: string) => `${house(h)}/capabilities/${enc(capability)}`;
-  const say = (text: string) => console.log(text);
 
   if (verb === "ls" && !name) {
     const view = await api<{ capabilities: CapabilityView[]; drafts: DraftView[] }>(paths, "GET", `${house(h)}/capabilities`);
@@ -338,7 +338,7 @@ async function capability(paths: Paths, args: string[], values: ScoutValues): Pr
     });
     if (action === "cat") {
       if (values.json) return out(values, current, () => {});
-      process.stdout.write(current!.content);
+      write(current!.content);
       return true;
     }
     if (action === "put") await api(paths, "PUT", at, { path, content: await textFrom(file), revision: current?.revision ?? null });
@@ -420,7 +420,6 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
   if (!h) throw noSuchForm("scout", args, SCOUT_USAGE);
   const at = (scoutName: string) => `${house(h)}/scouts/${enc(scoutName)}`;
   const run = (id: string) => `${house(h)}/scout-runs/${enc(id)}`;
-  const say = (text: string) => console.log(text);
 
   if (verb === "ls" && !name) {
     const view = await api<{ scouts: ScoutView[]; runs: RunView[]; limits: Limits; agent: ScoutAgent | null; drafts?: { id: string }[] }>(paths, "GET", `${house(h)}/scouts`);
@@ -615,7 +614,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
   if (verb === "instructions" && rest.length === 0) {
     const document = await api<{ content: string; revision: string }>(paths, "GET", `${at(name)}/instructions`);
     if (values.json) return out(values, document, () => {});
-    process.stdout.write(document.content.endsWith("\n") || !document.content ? document.content : `${document.content}\n`);
+    write(document.content.endsWith("\n") || !document.content ? document.content : `${document.content}\n`);
     return true;
   }
   if (verb === "run" && rest.length === 0) {
@@ -657,7 +656,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     const read = async (query: string) => {
       const view = await api<PetLogView>(paths, "GET", `${run(name)}/logs?source=${enc(source)}&${query}`);
       if (view.restarted) console.error("… the log started over");
-      process.stdout.write(view.text);
+      write(view.text);
       return view;
     };
     const lines = lineCount(values.lines, 100); // a wrong -n is said before anything is asked
@@ -668,7 +667,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       // Its VM is gone: what the daemon kept of a failed setup is all there is.
       const r = await api<RunDetail>(paths, "GET", run(name)).catch(() => undefined);
       if (r?.setupFailure) {
-        console.error(`${(error as Error).message}; what was kept of its setup:`);
+        console.error(`${inline((error as Error).message)}; what was kept of its setup:`);
         say(r.setupFailure);
         return true;
       }
@@ -676,14 +675,14 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     }
     if (!values.follow) {
       if (first.missing) console.error(`no ${values.source ?? "setup"} log yet`);
-      else if (first.text && !first.text.endsWith("\n")) process.stdout.write("\n");
+      else if (first.text && !first.text.endsWith("\n")) write("\n");
       return true;
     }
     await follow(first.cursor, async (after) => (await read(`after=${enc(after)}`)).cursor, 2000);
   }
   if (verb === "screen" && rest.length === 0) {
     const screen = await api<{ text: string }>(paths, "GET", `${run(name)}/screen`);
-    return out(values, screen, () => process.stdout.write(`${screen.text}\n`));
+    return out(values, screen, () => write(`${screen.text}\n`));
   }
   if (verb === "send" && rest.length >= 1) {
     const r = await api<RunDetail>(paths, "GET", run(name));

@@ -53,6 +53,7 @@ import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { HISTORY_PROCESS_COMMAND, runHistoryProcess } from "../infra/history-process";
 import { commandUsage, commandWord, noSuchForm, optionError, spokenCommand, UsageError } from "./usage";
 import { escapeControls, printableLines } from "../infra/event-log";
+import { say, warn } from "./print";
 
 /** Every command's entries: a line "  house <command> …" and the indented lines under it (`commandUsage`). */
 const COMMANDS = `  house --version                Household's version (and the commit, from a git checkout)
@@ -148,9 +149,9 @@ ${COMMANDS}
 
 async function notifyDaemon(paths: Paths): Promise<void> {
   const report = await callControl<ReloadReport>(paths.socket, "/reload");
-  if (!report) return console.log("daemon not running; changes apply on next `house start`");
-  console.log("daemon reloaded");
-  for (const warning of report.warnings) console.log(warning);
+  if (!report) return say("daemon not running; changes apply on next `house start`");
+  say("daemon reloaded");
+  for (const warning of report.warnings) say(warning);
 }
 
 /** The link is the running daemon's: a sign-in token only it knows. */
@@ -158,15 +159,15 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
   const link = await callControl<DashboardLink>(paths.socket, "/dashboard");
   if (!link) throw new HouseholdError("daemon not running; start it with `house start`");
   if ("off" in link) throw new HouseholdError(`web UI off: ${link.off}`);
-  console.log(`sign-in link (works once, for 60 s):\n${link.url}`);
-  if (open && !(await openInBrowser(link.url))) console.log("could not open a browser: open the link yourself");
+  say(`sign-in link (works once, for 60 s):\n${link.url}`);
+  if (open && !(await openInBrowser(link.url))) say("could not open a browser: open the link yourself");
 }
 
 /** Key `name` signed in by a device code at this terminal, by the source that signs in so. */
 async function signInByDevice(sources: readonly StartedSource[], name: string, note?: string): Promise<void> {
   const device = deviceSignin(sources);
   if (!device) throw new HouseholdError("this Household cannot sign in to ChatGPT");
-  await device.flow.inTerminal(name, console.log, note);
+  await device.flow.inTerminal(name, say, note);
 }
 
 async function startOnboarding(paths: Paths, config: ConfigStore, sources: readonly StartedSource[]): Promise<void> {
@@ -216,7 +217,7 @@ async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
     paths, config, agents: knownAgents(), run: runCommand, messengers: messengerSetup(process.env.HOUSEHOLD_TELEGRAM_API),
     released: (tag, contextDir) => releasedImageFor(tag, contextDir),
   });
-  for (const { ok, text, warning } of findings) console.log(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
+  for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
   process.exitCode = findings.every((finding) => finding.ok) ? 0 : 1;
 }
 
@@ -286,8 +287,8 @@ async function backUp(paths: Paths, file: string | undefined): Promise<void> {
   // Its locks, before anything asks whether a daemon runs: the daemon's (with Household stopped: no start meanwhile),
   // then the backup lock (`withBackupLocks`); a daemon holding its lock is gone through.
   const { file: archive, bytes } = await withBackupLocks(paths.stateDir, "export", (lock) =>
-    interruptible(paths, (runtime, signal) => exportHousehold({ paths, runtime, log: (line) => console.log(printableLines(line)), lock }, file, signal)), { throughDaemon: true });
-  console.log(`exported to ${archive} (${(bytes / 1024 / 1024).toFixed(1)} MB, mode 600; CONTAINS SECRETS — keep it private)`);
+    interruptible(paths, (runtime, signal) => exportHousehold({ paths, runtime, log: say, lock }, file, signal)), { throughDaemon: true });
+  say(`exported to ${archive} (${(bytes / 1024 / 1024).toFixed(1)} MB, mode 600; CONTAINS SECRETS — keep it private)`);
 }
 
 async function restore(paths: Paths, file: string, force: boolean): Promise<void> {
@@ -299,7 +300,7 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
       throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then import");
     }
     // Nothing else goes in the state dir before the import has checked everything (a refusal leaves it as it was).
-    await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: (line) => console.log(printableLines(line)), lock }, file, { force, signal }), { outside: true });
+    await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: say, lock }, file, { force, signal }), { outside: true });
   });
 }
 
@@ -311,7 +312,7 @@ async function abandon(paths: Paths, yes: boolean): Promise<void> {
   // The daemon's lock first (no start while it puts things back), then the backup lock, which `abandonImport` takes.
   const instance = await holdInstanceLock(paths.stateDir, { holder: "import", makeDir: true });
   try {
-    abandonImport(paths.stateDir, console.log, { yes });
+    abandonImport(paths.stateDir, say, { yes });
   } finally {
     instance.release();
   }
@@ -328,49 +329,49 @@ async function list(paths: Paths): Promise<void> {
   const taken = new Set([...knownAgents().values()].flatMap((agent) => agent.providers));
   for (const key of household.keys) {
     const usable = taken.has(key.provider);
-    console.log(`key ${key.name}  ${usable ? key.provider : shownName(key.provider, "provider")}  ${keyKind(knownAgents(), key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, usable ? keyCredentialKind(key.value) : "opaque"))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}${usable ? "" : "  ! no harness of this Household takes its provider: no bot runs on it"}`);
+    say(`key ${key.name}  ${usable ? key.provider : shownName(key.provider, "provider")}  ${keyKind(knownAgents(), key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, usable ? keyCredentialKind(key.value) : "opaque"))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}${usable ? "" : "  ! no harness of this Household takes its provider: no bot runs on it"}`);
   }
-  for (const house of household.houses) for (const secret of house.secrets ?? []) console.log(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${credentialWords(describeCredential(secret.value, "opaque"))}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
-  if (houses.length === 0) console.log("no workspaces");
+  for (const house of household.houses) for (const secret of house.secrets ?? []) say(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${credentialWords(describeCredential(secret.value, "opaque"))}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
+  if (houses.length === 0) say("no workspaces");
   for (const house of houses) {
     const allow = house.network.allow.map((entry) => `${formatEndpoint(entry)}${entry.reach ? " (granted in chat)" : ""}`).join(", ");
     const pets = house.pets.map((pet) => `${pet.name} (${pet.agent ?? DEFAULT_AGENT}${pet.model ? ` ${pet.model}` : ""}${pet.key ? `, key ${pet.key}` : ""}, "${petDisplay(pet)}")`).join(", ");
-    console.log(`${house.name}  allow: ${allow || "-"}  bots: ${pets || "-"}  owners: ${house.people.owners.map(({ platform, id }) => `${shownName(platform, "platform")} ${id}`).join(", ") || "-"}`);
+    say(`${house.name}  allow: ${allow || "-"}  bots: ${pets || "-"}  owners: ${house.people.owners.map(({ platform, id }) => `${shownName(platform, "platform")} ${id}`).join(", ") || "-"}`);
     house.channels.forEach((channel, index) => {
       const first = defaultPet(channel);
       const placed = channel.pets.map((pet) => (pet === first && channel.pets.length > 1 ? `${pet} (default)` : pet)).join(", ");
       // One this build cannot read: nothing of what its fields hold (its chat included), only its kind and why.
       const what = channel.unavailable ? `${shownKind(channel.kind)}  bots: ${placed || "-"}  ! ${unavailableWords(channel)}` : `${channel.kind}  chat ${channel.chat}  bots: ${placed || "-"}`;
-      console.log(`  ${index + 1}. ${channelName(knownChannelKinds(), channel)}  ${what}`);
+      say(`  ${index + 1}. ${channelName(knownChannelKinds(), channel)}  ${what}`);
     });
-    for (const volume of house.volumes ?? []) console.log(`  volume ${volume.name}  ${volume.path} → /volumes/${volume.name}  ${volume.access === "write" ? "read-write" : "read-only"}  bots: ${volume.bots.join(", ") || "-"}`);
+    for (const volume of house.volumes ?? []) say(`  volume ${volume.name}  ${volume.path} → /volumes/${volume.name}  ${volume.access === "write" ? "read-write" : "read-only"}  bots: ${volume.bots.join(", ") || "-"}`);
   }
 }
 
 async function status(paths: Paths): Promise<void> {
   const report = await callControl<StatusReport>(paths.socket, "/status");
   if (!report) {
-    console.log("daemon: down");
+    say("daemon: down");
     return;
   }
-  console.log(`daemon: ${report.state}`);
-  for (const operation of report.operations ?? []) console.log(`waiting: ${operation.house && operation.pet ? `${operation.house}/${operation.pet}: ` : ""}${operation.phase} (${Math.floor(operation.elapsedMs / 1000)}s)`);
-  for (const line of storageLines(report)) console.log(line);
-  for (const line of dataLines(report)) console.log(line);
-  for (const line of approvalLines(report)) console.log(line);
-  for (const line of degradedLines(report)) console.log(line);
-  for (const line of signedOutLines(report)) console.log(line);
-  if (report.petStatusUnavailable) console.log("bot statuses: unavailable; could not read runtime status");
-  if (report.petStatusAgeMs !== undefined) console.log(`bot statuses: cached (${Math.floor(report.petStatusAgeMs / 1000)}s old); could not refresh runtime status`);
-  if (report.web) console.log("url" in report.web ? `web UI: ${report.web.url} (sign in: house dashboard)` : `web UI off: ${report.web.off}`);
+  say(`daemon: ${report.state}`);
+  for (const operation of report.operations ?? []) say(`waiting: ${operation.house && operation.pet ? `${operation.house}/${operation.pet}: ` : ""}${operation.phase} (${Math.floor(operation.elapsedMs / 1000)}s)`);
+  for (const line of storageLines(report)) say(line);
+  for (const line of dataLines(report)) say(line);
+  for (const line of approvalLines(report)) say(line);
+  for (const line of degradedLines(report)) say(line);
+  for (const line of signedOutLines(report)) say(line);
+  if (report.petStatusUnavailable) say("bot statuses: unavailable; could not read runtime status");
+  if (report.petStatusAgeMs !== undefined) say(`bot statuses: cached (${Math.floor(report.petStatusAgeMs / 1000)}s old); could not refresh runtime status`);
+  if (report.web) say("url" in report.web ? `web UI: ${report.web.url} (sign in: house dashboard)` : `web UI off: ${report.web.off}`);
   for (const { subject, policy } of report.subjects) {
     const allow = policy.allow.map(formatEndpoint).join(", ") || "-";
-    console.log(`${subjectLine(subject)}  allow: ${allow}`);
+    say(`${subjectLine(subject)}  allow: ${allow}`);
   }
-  for (const pet of report.pets) console.log(`bot ${pet.house}/${pet.pet}  ${pet.agent}  ${pet.container}  ${pet.state}`);
-  for (const line of placementLines(report)) console.log(line);
-  for (const line of channelLines(report)) console.log(line);
-  for (const line of keptLines(report)) console.log(line);
+  for (const pet of report.pets) say(`bot ${pet.house}/${pet.pet}  ${pet.agent}  ${pet.container}  ${pet.state}`);
+  for (const line of placementLines(report)) say(line);
+  for (const line of channelLines(report)) say(line);
+  for (const line of keptLines(report)) say(line);
 }
 
 async function main(argv: string[]): Promise<void> {
@@ -394,11 +395,11 @@ async function main(argv: string[]): Promise<void> {
   const helpAfter = positionals.length === 2 && helpWord(1) && Object.keys(values).length === 0 && commandUsage(COMMANDS, positionals[0]) !== undefined;
   if (values.help || helpAfter || helpFirst || (positionals.length === 0 && !values.version)) {
     const asked = helpFirst ? positionals[1] : positionals[0];
-    if (asked === undefined) return console.log(USAGE);
+    if (asked === undefined) return say(USAGE);
     const own = commandUsage(COMMANDS, asked);
-    return own ? console.log(own) : unknownCommand(asked);
+    return own ? say(own) : unknownCommand(asked);
   }
-  if (values.version) return console.log(`household ${formatVersion(await householdVersion())}`);
+  if (values.version) return say(`household ${formatVersion(await householdVersion())}`);
   const paths = resolvePaths();
   const config = householdConfig(paths.configFile, configCheck(knownAgents()));
   // The credential sources, started once for this process: its one refresher of the logins Household keeps on the host
@@ -421,7 +422,7 @@ async function main(argv: string[]): Promise<void> {
     const houses = keyWorkspaces(values.houses);
     const after = await config.addKey(args[1]!, { provider: values.provider, value: await keyValue(values.value), note: values.note, houses });
     // Said every time: a key for every workspace is easy to put a bot of the wrong account on.
-    console.log(`key '${args[1]}' added: ${houses ? `only bots in ${houses.join(", ")} may run on it` : after.houses.length > 1 ? `every workspace's bots may run on it (${after.houses.map(({ name }) => name).join(", ")}); limit it with --workspaces a,b` : "every workspace's bots may run on it"}`);
+    say(`key '${args[1]}' added: ${houses ? `only bots in ${houses.join(", ")} may run on it` : after.houses.length > 1 ? `every workspace's bots may run on it (${after.houses.map(({ name }) => name).join(", ")}); limit it with --workspaces a,b` : "every workspace's bots may run on it"}`);
     return notifyDaemon(paths);
   }
   if (command === "key" && args[0] === "codex" && args.length === 2) {
@@ -439,19 +440,19 @@ async function main(argv: string[]): Promise<void> {
     const allowOverage = { on: true, off: false }[values["allow-overage"]];
     if (allowOverage === undefined) throw new UsageError("--allow-overage on|off");
     await config.updateKey(args[1]!, { allowOverage });
-    console.log(`key '${args[1]}': ${allowOverage ? "its bots go on past its allowance, billed apart" : "its bots stop at its allowance until it resets"}`);
+    say(`key '${args[1]}': ${allowOverage ? "its bots go on past its allowance, billed apart" : "its bots stop at its allowance until it resets"}`);
     return notifyDaemon(paths);
   }
   if (command === "key" && args[0] === "set" && args.length === 2 && values.houses !== undefined && values.note === undefined && values.value === undefined) {
     const houses = keyWorkspaces(values.houses) ?? null;
     await config.updateKey(args[1]!, { houses });
-    console.log(`key '${args[1]}' ${houses ? `is for ${houses.join(", ")} only` : "is for every workspace"}`);
+    say(`key '${args[1]}' ${houses ? `is for ${houses.join(", ")} only` : "is for every workspace"}`);
     return notifyDaemon(paths);
   }
   if (command === "secret" && values.houses !== undefined) throw new UsageError("Secrets belong to one workspace: use house secret add|set|rm <workspace> <name>, without --workspaces");
   if (command === "secret" && args[0] === "add" && args.length === 3 && values.host && values.env) {
     await config.addSecret(args[1]!, args[2]!, { value: await keyValue(values.value), hosts: listOf(values.host)!, env: values.env, header: values.header, note: values.note });
-    console.log(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);
+    say(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);
     return notifyDaemon(paths);
   }
   if (command === "secret" && args[0] === "set" && args.length === 3) {
@@ -468,12 +469,12 @@ async function main(argv: string[]): Promise<void> {
     }
     // A host added takes the value again (--value), or the owner's word that the saved one goes there too (--keep-value).
     await config.updateSecret(args[1]!, args[2]!, { value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) }, values["keep-value"] ? { keptFor: "command line" } : {});
-    console.log(`secret '${args[1]}/${args[2]}' changed`);
+    say(`secret '${args[1]}/${args[2]}' changed`);
     return notifyDaemon(paths);
   }
   if (command === "secret" && args[0] === "rm" && args.length === 3) {
     await config.removeSecret(args[1]!, args[2]!);
-    console.log(`secret '${args[1]}/${args[2]}' removed`);
+    say(`secret '${args[1]}/${args[2]}' removed`);
     return notifyDaemon(paths);
   }
   if (command === "key" && args[0] === "rm" && args.length === 2) {
@@ -481,12 +482,12 @@ async function main(argv: string[]): Promise<void> {
     const result = await callControl<{ status: number; body: { error?: string } }>(paths.socket, "/api", { method: "DELETE", path: `/api/keys/${encodeURIComponent(args[1]!)}` });
     if (result) {
       if (result.status >= 400) throw new HouseholdError(result.body.error ?? "key could not be removed");
-      console.log(`key '${args[1]}' removed`);
+      say(`key '${args[1]}' removed`);
       return;
     }
     await config.removeKey(args[1]!);
     await forgetSignin(sources, args[1]!); // a sign-in's tokens go with its key, the daemon running or not
-    console.log(`key '${args[1]}' removed`);
+    say(`key '${args[1]}' removed`);
     return notifyDaemon(paths);
   }
   if (command === "ls" && args.length === 0) return list(paths);
@@ -495,14 +496,14 @@ async function main(argv: string[]): Promise<void> {
   if (command === "import" && args.length === 1 && !values.abandon) return restore(paths, args[0]!, values.force ?? false);
   if (command === "create" && args.length === 1) {
     await config.createHouse(args[0]!);
-    console.log(`workspace '${args[0]}' created`);
+    say(`workspace '${args[0]}' created`);
     return notifyDaemon(paths);
   }
   if ((command === "allow" || command === "disallow") && args.length === 2) {
     const [house, host] = args as [string, string];
     const { entry, changed } = await (command === "allow" ? config.allowHost(house, host) : config.disallowHost(house, host));
-    if (command === "allow") console.log(changed ? `workspace '${house}' allows ${entry}` : `workspace '${house}' already allows ${entry}`);
-    else console.log(changed ? `workspace '${house}' no longer allows ${entry}` : `workspace '${house}' has no allowlist entry ${entry}`);
+    if (command === "allow") say(changed ? `workspace '${house}' allows ${entry}` : `workspace '${house}' already allows ${entry}`);
+    else say(changed ? `workspace '${house}' no longer allows ${entry}` : `workspace '${house}' has no allowlist entry ${entry}`);
     return changed ? notifyDaemon(paths) : undefined;
   }
   if (command === "channel" && args[0] === "add" && args.length === 2 && values.kind && values.chat) {
@@ -521,11 +522,11 @@ async function main(argv: string[]): Promise<void> {
     const given = twoTokens ? await appTokens() : { token: await readStdin() };
     const { own, also } = await checkFields(knownChannelKinds(), channelChecks(process.env.HOUSEHOLD_TELEGRAM_API), kind, given, { household, house: args[1]!, ref: (read, house, index) => config.channelRef(read, house, index) });
     await config.addChannel(args[1]!, { kind, ...own, chat: chat.trim(), pets, default: first, name, note: values.note?.trim() || undefined }, also);
-    console.log(`workspace '${args[1]}' is in chat ${chat} (bots: ${pets?.join(", ") || "none yet"})`);
+    say(`workspace '${args[1]}' is in chat ${chat} (bots: ${pets?.join(", ") || "none yet"})`);
     return notifyDaemon(paths);
   }
   if (command === "channel" && args[0] === "rm" && args.length === 3) {
-    console.log(await removeChannelLine(paths, async () => {
+    say(await removeChannelLine(paths, async () => {
       const { removed, index, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, callerOwner);
       // By its kind and place: a channel this build cannot read has as its chat only what the file holds there.
       return `channel ${index + 1} (${channelName(knownChannelKinds(), removed)}) removed from workspace '${args[1]}'${ownerRemoved ? `, and its caller's owner ${ownerRemoved.platform} ${ownerRemoved.id} with it` : ""}`;
@@ -536,7 +537,7 @@ async function main(argv: string[]): Promise<void> {
   if (command === "owner" && (args[0] === "add" || args[0] === "rm") && args.length === 4) {
     const [change, house, platform, id] = args as [string, string, string, string];
     await (change === "add" ? config.addOwner(house, platform, id, values.note) : config.removeOwner(house, platform, id));
-    console.log(change === "add" ? `${platform} ${id} is an owner of workspace '${house}'` : `${platform} ${id} is no owner of workspace '${house}'`);
+    say(change === "add" ? `${platform} ${id} is an owner of workspace '${house}'` : `${platform} ${id} is no owner of workspace '${house}'`);
     return notifyDaemon(paths);
   }
   if (command === "pet" && (args[0] === "add" || args[0] === "set") && args.length === 3) {
@@ -553,18 +554,18 @@ async function main(argv: string[]): Promise<void> {
     });
     if (result) {
       if (result.status >= 400) throw new HouseholdError(result.body.error ?? "bot could not be changed");
-      console.log(`bot '${pet}' of workspace '${house}' ${change === "add" ? "added" : "changed"}`);
-      if (result.body.warning) console.warn(result.body.warning);
-      for (const line of pausedLines(result.body)) console.warn(line);
+      say(`bot '${pet}' of workspace '${house}' ${change === "add" ? "added" : "changed"}`);
+      if (result.body.warning) warn(result.body.warning);
+      for (const line of pausedLines(result.body)) warn(line);
       return;
     }
     if (values.home !== undefined) throw new HouseholdError("daemon not running; start it with `house start` (a home is checked against the bot's channels there)");
     if (change === "add") {
       await config.addPet(house, pet, { lifecycle: DEFAULT_LIFECYCLE, ...fields });
-      console.log(`bot '${pet}' added to workspace '${house}'; it is in no channel yet: list it in a channel's bots`);
+      say(`bot '${pet}' added to workspace '${house}'; it is in no channel yet: list it in a channel's bots`);
     } else {
       await config.updatePet(house, pet, fields);
-      console.log(`bot '${pet}' of workspace '${house}' changed`);
+      say(`bot '${pet}' of workspace '${house}' changed`);
     }
     return notifyDaemon(paths);
   }
@@ -572,7 +573,7 @@ async function main(argv: string[]): Promise<void> {
   if (command === "pet" && (args[0] === "rm" || args[0] === "remove") && args.length === 3) {
     const files = await filesChoice(values, "its");
     const answer = await api<WriteView>(paths, "DELETE", `/api/houses/${encodeURIComponent(args[1]!)}/pets/${encodeURIComponent(args[2]!)}?files=${files}`);
-    for (const line of removalLines(`bot '${args[2]}' removed from workspace '${args[1]}'`, args[1]!, answer)) console.log(line);
+    for (const line of removalLines(`bot '${args[2]}' removed from workspace '${args[1]}'`, args[1]!, answer)) say(line);
     return;
   }
   if (command === "pet" && args[0] === "send" && args.length >= 4) {
@@ -583,7 +584,7 @@ async function main(argv: string[]): Promise<void> {
       text: words.join(" "),
     });
     if (!result) throw new HouseholdError("daemon not running; start it with `house start`");
-    console.log(queuedLine(`${house}/${pet}`, result, "bot"));
+    say(queuedLine(`${house}/${pet}`, result, "bot"));
     return;
   }
   if (command === "pet" && args[0] === "attach" && args.length === 3) {
@@ -604,7 +605,7 @@ async function main(argv: string[]): Promise<void> {
   const own = commandUsage(COMMANDS, givenCommand);
   if (!own) return unknownCommand(givenCommand!);
   // Alone means no options either: `house import --force` is an import without its archive.
-  if (givenArgs.length === 0 && Object.keys(values).length === 0) return console.log(own);
+  if (givenArgs.length === 0 && Object.keys(values).length === 0) return say(own);
   throw noSuchForm(commandWord(givenCommand!), givenArgs, COMMANDS);
 }
 

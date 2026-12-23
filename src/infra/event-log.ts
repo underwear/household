@@ -123,11 +123,23 @@ export function describeAgent(event: AgentEvent): string {
 }
 
 /** `escapeControls` of each line of `text`, its line breaks kept: what a terminal is given of a message or a log line. */
-export const printableLines = (text: string): string => text.split("\n").map(escapeControls).join("\n");
+export const printableLines = (text: string): string => escapeControls(text, "\n");
 
-/** Replaces C0/C1 controls (newline, ESC, …) and format characters (bidi overrides, zero-width) with escapes. */
-export function escapeControls(text: string): string {
+/**
+ * `printableLines` with its tabs kept too, and a CRLF line break as a line break: what a terminal is given of a file or
+ * a log a bot, its VM or a third party wrote (a script, a skill file, a harness's screen, a VM's log). A lone CR, ESC
+ * and every other control still shows as its code, so nothing in it moves the cursor, recolours, hides or forges text,
+ * or reaches the terminal's clipboard.
+ */
+export const printableText = (text: string): string => escapeControls(text.replace(/\r\n/g, "\n"), "\n\t");
+
+/**
+ * Replaces C0/C1 controls (newline, ESC, …) and format characters (bidi overrides, zero-width) with escapes; those in
+ * `keep` (`"\n"`, `"\n\t"`) stay as they are.
+ */
+export function escapeControls(text: string, keep = ""): string {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]/gu, (c) => {
+    if (keep.includes(c)) return c;
     const code = c.codePointAt(0)!;
     return code < 0x100 ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u{${code.toString(16)}}`;
   });

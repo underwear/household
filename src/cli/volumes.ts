@@ -7,6 +7,7 @@ import type { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { UsageError } from "./usage";
+import { say } from "./print";
 import { ensureFolder, inspectFolder, protectedFolders, type FolderInfo } from "../infra/volume-folders";
 import type { ApiAnswer, ApiCall } from "../app/daemon";
 import { standaloneMsbIsolation } from "../app/runtime-services";
@@ -46,8 +47,8 @@ const botsOf = (text: string | undefined) => text === undefined ? undefined : te
 
 /** Says what is in the folder; a folder with files is shared only once the person says yes (or gave --yes). */
 async function confirmFolder(folder: FolderInfo, yes: boolean | undefined): Promise<void> {
-  console.log(`${folder.path}: ${describeFiles(folder)}`);
-  if (folder.warning) console.log(`warning: ${folder.warning}`);
+  say(`${folder.path}: ${describeFiles(folder)}`);
+  if (folder.warning) say(`warning: ${folder.warning}`);
   if (yes || (!folder.warning && (!folder.exists || folder.files === 0))) return;
   if (!process.stdin.isTTY) throw new HouseholdError("the folder is not empty: run again with --yes to share it");
   const prompt = createInterface({ input: process.stdin, output: process.stdout });
@@ -59,7 +60,6 @@ async function confirmFolder(folder: FolderInfo, yes: boolean | undefined): Prom
 
 export async function runVolumes(paths: Paths, config: ConfigStore, notify: () => Promise<void>, args: string[], values: VolumeValues): Promise<boolean> {
   const [verb, house, name] = args;
-  const say = (text: string) => console.log(text);
   if (verb === "ls" && args.length === 2) {
     const view = await call<VolumesView>(paths, "GET", `/api/houses/${enc(house!)}/volumes`);
     const volumes = view?.volumes ?? (findHouse(await config.load(), house!) ?? (() => { throw new HouseholdError(`unknown workspace '${house}'`); })()).volumes?.map((v) => ({ ...v, target: `/volumes/${v.name}`, present: true, note: v.note ?? null })) ?? [];

@@ -6,6 +6,7 @@ import { backupContributors } from "../app/backup-data";
 import { householdConfig } from "../app/kinds";
 import { listParked, removeParked, restoreParked, type ParkedView } from "../app/parked";
 import { api } from "./commands";
+import { say, sayJson } from "./print";
 import { holdUnlessDaemon, releaseHeld, takeBackupLock } from "../app/backup-guard";
 
 /**
@@ -65,24 +66,24 @@ export async function runParked(paths: Paths, command: string | undefined, args:
   if (!verb) {
     const running = (await callControl(paths.socket, "/status")) !== undefined;
     const list = running ? await api<ReturnType<typeof listParked>>(paths, "GET", "/api/parked") : listParked(paths.stateDir, contributors());
-    if (values.json) return (console.log(JSON.stringify(list, null, 2)), true);
-    if (!list.entries.length && !list.unreadable.length) console.log("nothing parked");
-    for (const view of list.entries) console.log(parkedViewLine(view));
-    for (const line of list.unreadable) console.log(`cannot be read: ${line}`);
+    if (values.json) return (sayJson(list), true);
+    if (!list.entries.length && !list.unreadable.length) say("nothing parked");
+    for (const view of list.entries) say(parkedViewLine(view));
+    for (const line of list.unreadable) say(`cannot be read: ${line}`);
     return true;
   }
   if (verb === "remove") {
     // For good: asked first (or `--yes`).
     if (!values.yes && !(await confirm(`Remove parked ${id} for good? Its files are deleted. [y/N] `))) throw new HouseholdError("not removed (add --yes to remove without being asked)");
     await changeParked(paths, () => api(paths, "DELETE", path(id!)), async () => removeParked(paths.stateDir, id!));
-    console.log(`removed: ${id}`);
+    say(`removed: ${id}`);
     return true;
   }
   const { result: written, running } = await changeParked(paths,
     async () => (await api<{ written: string[] }>(paths, "POST", `${path(id!)}/restore`, {})).written,
     async () => restoreParked(paths.stateDir, paths.configFile, id!, (await householdConfig(paths.configFile).load()).keys, contributors(), { force: values.force ?? false }),
     values.force ? "replacing what is in the way needs Household stopped: stop it, then run this again" : undefined);
-  for (const file of written) console.log(`restored: ${file}`);
-  if (!running) console.log("next: `house start`");
+  for (const file of written) say(`restored: ${file}`);
+  if (!running) say("next: `house start`");
   return true;
 }

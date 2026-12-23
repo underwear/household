@@ -4,6 +4,7 @@ import type { InboxView } from "../core/house-inboxes";
 import type { Paths } from "../infra/paths";
 import { api, textFrom } from "./commands";
 import { UsageError } from "./usage";
+import { say, sayJson } from "./print";
 
 /*
  * Inboxes from the CLI: the admin's routes (`/api/houses/<workspace>/inboxes…`), with the same fields (the admin's form
@@ -49,7 +50,6 @@ function health(status: InboxView["status"]): string {
 export async function runInboxes(paths: Paths, command: string | undefined, args: string[]): Promise<boolean> {
   if (command !== "inbox") return false;
   const [verb, house, id, file] = args;
-  const say = (text: string) => console.log(text);
   if (verb === "ls" && house && args.length === 2) {
     const views = await api<InboxView[]>(paths, "GET", inboxes(house));
     if (views.length === 0) say("no inboxes");
@@ -61,7 +61,7 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
   if (verb === "show" && house && id && args.length === 3) {
     const found = (await api<InboxView[]>(paths, "GET", inboxes(house))).find((view) => view.inbox.name === id);
     if (!found) throw new HouseholdError(`workspace '${house}' has no inbox '${id}': house inbox ls ${house}`);
-    say(JSON.stringify(shown(found.inbox), null, 2));
+    sayJson(shown(found.inbox));
     return true;
   }
   if (verb === "add" && house && args.length <= 3) {

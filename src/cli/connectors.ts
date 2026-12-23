@@ -4,6 +4,7 @@ import { HouseholdError } from "../core/errors";
 import type { Paths } from "../infra/paths";
 import { api, textFrom } from "./commands";
 import { UsageError } from "./usage";
+import { say } from "./print";
 
 /*
  * Connectors from the CLI: the admin's routes (`/api/houses/<workspace>/connectors…`). Which kinds there are, and how
@@ -40,7 +41,6 @@ async function kindOf(paths: Paths, house: string, kind: string): Promise<Connec
 export async function runConnectors(paths: Paths, command: string | undefined, args: string[], values: ConnectorValues, wait: (ms: number) => Promise<unknown> = sleep): Promise<boolean> {
   if (command !== "connector") return false;
   const [verb, house, kind, rest] = args;
-  const say = (text: string) => console.log(text);
   if (verb === "ls" && house && args.length === 2) {
     const kinds = await api<ConnectorSummary[]>(paths, "GET", `/api/houses/${enc(house)}/connectors`);
     for (const each of kinds) {
