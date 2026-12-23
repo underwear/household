@@ -489,17 +489,17 @@ export function ScoutDetailPage({ house, name, tab = "overview", agents, keys, r
   const own = !!(scout.agent || scout.resources);
   const effective = { ...view.defaults.limits, ...scout.resources };
   const last = view.runs.find(run => run.startedAt);
-  const details: [string, React.ReactNode][] = [
-    ["Bots call it", <span className="mono">{scout.name}</span>],
-    ["Capabilities", scout.own || scout.capabilities.length ? [...(scout.own ? ["own setup"] : []), ...scout.capabilities].join(", ") : <span className="faint">None</span>],
-    ["Network", scout.network.open
+  const details: { label: string; value: React.ReactNode }[] = [
+    { label: "Bots call it", value: <span className="mono">{scout.name}</span> },
+    { label: "Capabilities", value: scout.own || scout.capabilities.length ? [...(scout.own ? ["own setup"] : []), ...scout.capabilities].join(", ") : <span className="faint">None</span> },
+    { label: "Network", value: scout.network.open
       ? <>Open internet <span className="faint">· {scout.network.limitedBy.length ? `${scout.network.limitedBy.join(" and ")} ${scout.network.limitedBy.length === 1 ? "allows" : "allow"} any host` : "no capability limits it"}</span></>
-      : <>Only {scout.network.allow.join(", ")} <span className="faint">· {scout.network.limitedBy.join(" and ")}</span></>],
-    ["Without asking", scout.routine?.length ? <span className="busy">Routine for {scout.routine.map(bot => botTitle(house.pets, bot)).join(", ")}</span> : <span className="faint">No bot: every run waits for your Run</span>],
-    ["Keys in its VM", scout.keysInVm.length ? <span className="busy">{scout.keysInVm.map(key => `$${key.env}`).join(", ")}</span> : <span className="faint">None</span>],
-    ["Workspace", scout.workspace ? <span className="mono">{scout.workspace.repo}{scout.workspace.branch ? ` · ${scout.workspace.branch}` : ""}</span> : <span className="faint">An empty folder</span>],
-    ["Runs on", <>{runtimeWords(scout.agent ?? view.defaults.agent, effective)} <span className="faint">· {own ? "its own" : "the workspace's"}</span> <button type="button" className="text-btn" onClick={() => setRuntime(true)}>Change…</button></>],
-    ["Last run", last ? <>{ago(last.startedAt)} · {runState(last).label}</> : <span className="faint">Never</span>],
+      : <>Only {scout.network.allow.join(", ")} <span className="faint">· {scout.network.limitedBy.join(" and ")}</span></> },
+    { label: "Without asking", value: scout.routine?.length ? <span className="busy">Routine for {scout.routine.map(bot => botTitle(house.pets, bot)).join(", ")}</span> : <span className="faint">No bot: every run waits for your Run</span> },
+    { label: "Keys in its VM", value: scout.keysInVm.length ? <span className="busy">{scout.keysInVm.map(key => `$${key.env}`).join(", ")}</span> : <span className="faint">None</span> },
+    { label: "Workspace", value: scout.workspace ? <span className="mono">{scout.workspace.repo}{scout.workspace.branch ? ` · ${scout.workspace.branch}` : ""}</span> : <span className="faint">An empty folder</span> },
+    { label: "Runs on", value: <>{runtimeWords(scout.agent ?? view.defaults.agent, effective)} <span className="faint">· {own ? "its own" : "the workspace's"}</span> <button type="button" className="text-btn" onClick={() => setRuntime(true)}>Change…</button></> },
+    { label: "Last run", value: last ? <>{ago(last.startedAt)} · {runState(last).label}</> : <span className="faint">Never</span> },
   ];
   return (
     <Page title={<><span className="title-emoji" aria-hidden>{scout.emoji ?? "🧭"}</span>{scout.title ?? scout.name}</>} back={back} actions={<button className="btn" onClick={() => setEditing(true)}>Edit scout…</button>}>
@@ -517,7 +517,7 @@ export function ScoutDetailPage({ house, name, tab = "overview", agents, keys, r
           <Section width="narrow">
             <p className="hint">{scout.description}</p>
             <List columns="minmax(120px, 180px) minmax(0, 1fr)">
-              {details.map(([label, value]) => (
+              {details.map(({ label, value }) => (
                 <ListRow key={label}>
                   <Cell><span className="muted">{label}</span></Cell>
                   <Cell>{value}</Cell>

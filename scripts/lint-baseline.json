@@ -1,24 +1,4 @@
 {
   "//": "Per-file counts of known debt, written by `bun scripts/lint.ts --write`. They may only go down; see CONTRIBUTING.md.",
-  "rules": {
-    "lint/inline-disable": {
-      "web/app.tsx": 1,
-      "web/components/key-connect.tsx": 1,
-      "web/components/logs.tsx": 1
-    },
-    "react-hooks/exhaustive-deps": {
-      "web/components/bot-memory.tsx": 4,
-      "web/components/bot-previews.tsx": 1,
-      "web/components/emoji-field.tsx": 2,
-      "web/components/markdown-editor.tsx": 1,
-      "web/components/microsoft-connectors.tsx": 1,
-      "web/components/skills.tsx": 2,
-      "web/components/slack-connectors.tsx": 1,
-      "web/components/whatsapp-connectors.tsx": 2,
-      "web/components/workspace-connectors.tsx": 1
-    },
-    "react/jsx-key": {
-      "web/components/scouts.tsx": 1
-    }
-  }
+  "rules": {}
 }
