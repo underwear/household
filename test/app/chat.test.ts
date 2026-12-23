@@ -22,12 +22,12 @@ import { tempDir, waitFor } from "../helpers";
 import { FakeChannel, OWNER, ref, text } from "./fake-channel";
 import { WebChannel, webChat } from "../../src/channel-adapters/web";
 import { approvalCards } from "../../src/app/approval-cards";
-import { ConnectorWrites } from "../../src/app/connector-writes";
+import { ConnectorWrites, oldCardClosing } from "../../src/app/connector-writes";
 import { MailConnectors } from "../../src/app/mail-connectors";
 import type { MailDriver } from "../../src/infra/mail/client";
 import { ApprovalService } from "../../src/app/approvals";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
-import type { RunLineage } from "../../src/infra/approval-store";
+import { scrubExportedApprovals, type RunLineage } from "../../src/infra/approval-store";
 import type { ApprovalOperationDescriptor } from "../../src/core/approval-records";
 import { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -4230,8 +4230,9 @@ async function mailRun(dir: string, lineage: RunLineage) {
   const connection = () => mail.list("work").connections[0]?.id;
   if (!connection()) await mail.save("work", { title: "Mail", email: "me@example.org", imap: endpoint, smtp: { ...endpoint, port: 1025 }, sendPolicy: "approval", pets: ["sibling"] });
   const ask = () => mail.sendMessage({ house: "work", pet: "sibling" }, connection()!, { clientRequestId: "fresh", to: ["ann@example.org"], subject: "Hello", text: "Hi Ann" });
+  // As the daemon closes them: the first provider that knows the record, else its record alone.
   const close = () => service.closeOldCards((record, card) => {
-    const closing = mail.closing(record, "UTC")!;
+    const closing = oldCardClosing(record, card, [(each) => writes.closing(each, "UTC"), (each) => mail.closing(each, "UTC")], service.run, Date.now(), "UTC");
     return run.chat.closeCard(record.house, card, { name: record.agent }, closing.text, closing.line);
   });
   return { records, blobs, run, service, mail, calls, ask, close };
@@ -4265,6 +4266,31 @@ test("after a restart a waiting email gets a fresh card exactly where its first 
   expect(after.calls.filter((call) => call.op === "compose").map((call) => call.params.seed)).toEqual([record!.id]);
   expect(after.calls.filter((call) => call.op === "send")).toHaveLength(1);
   await waitFor(() => channel.replaced.some((each) => each.ref === cards[1]!.ref && /Sent ✓/.test(each.text)));
+  await after.run.chat.stop();
+}, 15_000);
+
+test("an email waiting when a backup was taken, restored from it: its old card is closed, saying it was exported while it waited (its basis scrubbed), nothing sent", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await mailRun(dir, lineage);
+  void before.ask().catch(() => {});
+  await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
+  const [record] = before.records.approvals.list();
+  before.records.close(); before.blobs.close();
+  // What `house import` puts back: the export's copy, scrubbed (cancelled, its basis gone).
+  expect(scrubExportedApprovals(join(dir, "household.db"), Date.now())).toBe(1);
+  const after = await mailRun(dir, lineage);
+  expect(after.service.adopt(() => undefined)).toEqual([]);
+  expect(after.records.approvals.get(record!.id)!.basis).toBeUndefined();
+  expect(await after.close()).toBe(1);
+  const closed = after.run.opened[0]!.replaced.find((each) => each.ref === record!.cards[0]!.ref)!;
+  expect(closed.text).toStartWith("<b>Send an email to ann@example.org?</b>");
+  expect(closed.text.split("\n").at(-1)).toBe("Exported while it waited: an export never carries a change waiting for approval; nothing was done.");
+  expect(closed.text).not.toContain("Expires");
+  expect(after.calls.filter((call) => call.op === "send")).toEqual([]);
+  // Closed once: a later pass leaves it.
+  expect(await after.close()).toBe(0);
   await after.run.chat.stop();
 }, 15_000);
 

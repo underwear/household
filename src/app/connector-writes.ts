@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import { approvalCard, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
+import { approvalCard, clockTime, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
 import type { ApprovalBlob, ApprovalExecutor, ApprovalOperationDescriptor, StoredCard } from "../core/approval-records";
 import { ApprovalService, decidedWhere, NOT_WORKING, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
@@ -224,11 +224,61 @@ export function closingCard(write: ConnectorWriteView, record: StoredApproval, r
   const at = new Date(record.endedAt ?? now);
   const card = cardOf(write, at.getTime());
   const gone = record.state === "cancelled" && (record.endReason === "no-provider" || record.endReason === "no-operation");
-  const fresh = record.cards.some((each) => each.run === run);
-  const line = record.state === "preparing" || record.state === "pending" ? (fresh ? "Household restarted: answer the new card below" : "Household restarted: decide in the admin (Approvals)")
+  const line = isWaiting(record) ? waitingLine(record, run)
     : gone ? `${card.outcome("denied")}: ${oneLine(record.detail ?? "it can't be carried out any more")}`
     : endLine(card, write, at, timezone);
   return { text: `${card.body}\n\n${html(line)}`, line };
+}
+
+const isWaiting = (record: StoredApproval) => record.state === "preparing" || record.state === "pending";
+
+/** What an old card of a record still waiting says: answer the fresh card this run (`run`) posted, else decide in the admin. */
+const waitingLine = (record: StoredApproval, run: string) =>
+  record.cards.some((each) => each.run === run) ? "Household restarted: answer the new card below" : "Household restarted: decide in the admin (Approvals)";
+
+/** A record's end in a word, for a card whose own words can't be built again (`bareClosing`): what its record says. */
+const BARE_END: Record<ApprovalState, string> = {
+  preparing: "Waiting", pending: "Waiting", executing: "Being carried out", done: "Done ✓", failed: "Failed: nothing was done",
+  denied: "Denied: nothing was done", cancelled: "Cancelled: nothing was done", expired: "Expired: nothing was done", unknown: "It may have happened: check the account before asking again",
+};
+
+/**
+ * What a card of `record` posted before a restart says once it is closed when what it showed can't be built again
+ * (its basis scrubbed by an export, its provider gone, a record from before bases): the headline it was posted with,
+ * then its line from the record alone: still waiting, as any old card; else how it ended, in its record's own words
+ * (why it was cancelled: «Exported while it waited…», «Restored from a backup…»), with where it was decided.
+ * Never what it asked beyond its headline, so never anything the record no longer holds.
+ */
+export function bareClosing(record: StoredApproval, card: Pick<StoredCard, "headline" | "format">, run: string, now: number, timezone?: string): CardClosing {
+  const said = record.detail !== undefined ? oneLine(record.detail) : undefined;
+  let line: string;
+  if (isWaiting(record)) line = waitingLine(record, run);
+  else {
+    const ended = record.state === "done" ? `${BARE_END.done} ${clockTime(new Date(record.endedAt ?? now), timezone)}${said ? `; ${said}` : ""}`
+      : record.state === "failed" ? (said ? `Failed: ${said}` : BARE_END.failed)
+      : said ?? BARE_END[record.state];
+    const where = decidedWhere(record.decidedBy?.via);
+    line = where === undefined ? ended : `${ended} · decided ${where}`;
+  }
+  const headline = oneLine(card.headline);
+  return { text: card.format === "html" ? `<b>${html(headline)}</b>\n\n${html(line)}` : `${headline}\n\n${line}`, line };
+}
+
+/** What a card posted before a restart says once it is closed: its whole text (HTML), and its line alone. */
+export interface CardClosing { text: string; line: string }
+
+/**
+ * What a card of `record` posted before a restart says once it is closed (`ApprovalService.closeOldCards`): the words
+ * of the first of its providers that knows it and can show what it asked (`providers`: the connectors' writes, a
+ * connector's own such as an email); else, whatever its provider, what its record alone says (`bareClosing`). Every
+ * old card is closed, even one whose basis an export scrubbed: none keeps asking.
+ */
+export function oldCardClosing(record: StoredApproval, card: Pick<StoredCard, "headline" | "format">, providers: readonly ((record: StoredApproval) => CardClosing | undefined)[], run: string, now: number, timezone?: string): CardClosing {
+  for (const provider of providers) {
+    const closing = provider(record);
+    if (closing) return closing;
+  }
+  return bareClosing(record, card, run, now, timezone);
 }
 
 /**

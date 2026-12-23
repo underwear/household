@@ -1,7 +1,7 @@
-import { ConnectorWrites } from "./connector-writes";
+import { ConnectorWrites, oldCardClosing } from "./connector-writes";
 import { ApprovalService, restoredCheck } from "./approvals";
 import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
-import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore } from "../infra/approval-store";
+import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
@@ -2218,8 +2218,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
       // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
       void reposting.then(() => approvalService.closeOldCards((record, card) => {
-        const closing = connectorWrites.closing(record, timezone) ?? connectors.map((connector) => connector.closing?.(record, timezone)).find((each) => each !== undefined);
-        return closing ? chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line) : Promise.resolve(false);
+        const closing = oldCardClosing(record, card, [(each) => connectorWrites.closing(each, timezone), ...connectors.map((connector) => (each: StoredApproval) => connector.closing?.(each, timezone))], approvalService.run, Date.now(), timezone);
+        return chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line);
       }));
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
