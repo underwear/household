@@ -446,12 +446,18 @@ export class ApprovalService {
 
   /**
    * What a press on card `post` of workspace `house` is told once its record no longer waits (decided in the admin, from
-   * the CLI, expired…): for every messenger, on its old buttons too. Undefined for a post that is no approval's
-   * card, or one still waiting or being decided (its press goes on to it).
+   * the CLI, expired…): for every messenger, on its old buttons too. A card an earlier run posted whose record still
+   * waits says where to answer now, as its closing line does (`waitingLine`): it decides nothing. Undefined for a post
+   * that is no approval's card, or this run's card of one still waiting or being decided (its press goes on to it).
    */
   endedCard(house: string, post: string): string | undefined {
     const record = this.store.byCard(house, post);
-    if (!record || record.state === "pending" || record.state === "preparing" || record.state === "executing") return undefined;
+    if (!record) return undefined;
+    if (record.state === "pending" || record.state === "preparing") {
+      const card = record.cards.find((each) => each.ref === post);
+      return card !== undefined && card.run !== this.run ? waitingLine(record, this.run) : undefined;
+    }
+    if (record.state === "executing") return undefined;
     return endedWords(record);
   }
 
@@ -719,6 +725,13 @@ export class ApprovalService {
 /** Where a decision was taken, in the owner's words (as the admin and `house approvals` say it): the admin, the CLI. */
 export const decidedWhere = (via: ApprovalDecider["via"] | undefined): string | undefined =>
   via === "admin" ? "in the admin" : via === "cli" ? "from the CLI" : undefined;
+
+/**
+ * What a card an earlier run posted says of its record still waiting, closed or pressed: answer the fresh card this run
+ * (`run`) posted, else decide in the admin.
+ */
+export const waitingLine = (record: Pick<StoredApproval, "cards">, run: string) =>
+  record.cards.some((each) => each.run === run) ? "Household restarted: answer the new card below" : "Household restarted: decide in the admin (Approvals)";
 
 /** What a decision on a record that no longer waits is told: where it was decided, or how it ended. */
 function endedWords(record: StoredApproval | undefined): string {

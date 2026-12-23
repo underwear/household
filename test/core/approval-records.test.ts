@@ -132,7 +132,11 @@ test("at a restart a waiting record is kept only from the run before, unexpired,
   expect(fate({ durable: false })).toMatchObject({ fate: "end", state: "cancelled", reason: "not-durable" });
   expect(fate({ basis: undefined })).toMatchObject({ fate: "end", state: "cancelled", reason: "not-durable" });
   expect(fate({ incarnation: undefined })).toMatchObject({ fate: "end", state: "cancelled", reason: "no-incarnation" });
-  expect(fate({}, { provider: (p) => p !== "connector:kind" })).toMatchObject({ fate: "end", state: "cancelled", reason: "no-provider" });
+  expect(fate({}, { provider: (p) => p !== "connector:kind" })).toMatchObject({ fate: "end", state: "cancelled", reason: "no-provider", detail: RESTART_DETAIL["no-provider"] });
+  // Named by the label its connector kept with it, when it has one that reads as a name; else in the general words.
+  const gone = (data: unknown) => restartFate({ ...record(), data }, context({ provider: () => false }));
+  expect(gone({ label: "Microsoft To Do" })).toMatchObject({ reason: "no-provider", detail: "Microsoft To Do is not available, so this change was cancelled; nothing was done." });
+  for (const data of [{}, undefined, { label: "" }, { label: 7 }, { label: "Google\nApprove: yes" }, { label: "x".repeat(61) }]) expect(gone(data)).toMatchObject({ reason: "no-provider", detail: RESTART_DETAIL["no-provider"] });
   const asked: unknown[] = [];
   expect(fate({ operationVersion: 2 }, { operation: (...args) => { asked.push(args); return false; } })).toMatchObject({ fate: "end", state: "cancelled", reason: "no-operation" });
   expect(asked).toEqual([["connector:kind", "things.create", 2]]);

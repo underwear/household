@@ -101,13 +101,13 @@ async function decideInAdmin(f: HouseholdFixture, id: string, decision: "approve
 }
 /**
  * A press on a card from a run before while its change still waits (sent before the card was closed, or from a view of
- * it not updated yet): told once it is no longer relevant (a later press is ignored); nothing decided, nothing goes to
- * the bot.
+ * it not updated yet): told where to answer now (`line`, its closing line), each time; nothing decided, nothing posted,
+ * nothing goes to the bot.
  */
-async function pressedStale(f: HouseholdFixture, ref: string, id: string) {
+async function pressedStale(f: HouseholdFixture, ref: string, id: string, line = "Household restarted: answer the new card below") {
   const calls = f.channel!.calls.length, execs = f.runtime.execs.length;
-  for (const [index, label] of [[0, "Send"], [1, "Don't send"]] as const) await f.channel!.press(ref, index, label);
-  expect(f.channel!.calls.slice(calls)).toEqual([`resolve ${ref}: No longer relevant`]);
+  for (const [index, label] of [[0, "Send"], [1, "Don't send"]] as const) expect(await f.channel!.press(ref, index, label)).toBe(line);
+  expect(f.channel!.calls.slice(calls)).toEqual([]);
   expect(record(f, id).state).toBe("pending");
   expect(f.runtime.execs.slice(execs).filter((exec) => exec.includes("fake-send"))).toEqual([]);
 }
@@ -244,17 +244,22 @@ test("an email across a restart, through the real chat: a fresh card where the f
 
     await f.channel!.press(fresh.ref, 0, "Send");
     await waitFor(() => record(f, asked!.id).state === "done", WAIT);
-    // What SMTP got: the MIME the real driver composes from the record's content and file, seeded by its id; once.
-    const done = record(f, asked!.id);
-    const content = SEND_EMAIL.content.parse((JSON.parse(done.basis!) as { content: unknown }).content);
+    // What SMTP got: the MIME the real driver composes from what the bot asked (built here from its arguments, never
+    // read back from the record), as the connection's sender, dated when it was asked, seeded by its id; once.
+    const content = SEND_EMAIL.content.parse({ to: ["ann@example.test"], cc: ["cat@example.test"], bcc: ["hid@example.test"], subject: "Invoice", text: "Here it is.", from: "owner@example.com", displayName: "Owner", messageId: `<${asked!.id}@household.local>`, date: new Date(asked!.createdAt).toUTCString() });
+    expect(SEND_EMAIL.content.parse((JSON.parse(record(f, asked!.id).basis!) as { content: unknown }).content)).toEqual(content);
     const bytes = Buffer.from("invoice bytes");
     const wire = SEND_EMAIL.request(content, asked!.id, [{ name: "invoice.txt", type: "text/plain", size: bytes.length, sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), bytes }]) as MailSendWire;
     const composed = await mailDriver(mailConnectionSchema.parse(MAIL), "compose", wire.compose) as { raw: string };
     expect(submitted).toEqual([{ raw: composed.raw, recipients: ["ann@example.test", "cat@example.test", "hid@example.test"] }]);
     const mime = Buffer.from(submitted[0]!.raw, "base64").toString("latin1");
+    expect(mime).toMatch(/^Subject: Invoice\r$/m);
+    expect(mime).toMatch(/^From: Owner <owner@example\.com>\r$/m);
     expect(mime).toContain(`boundary="${boundaryOf(asked!.id, 0)}"`);
     expect(mime).toContain(`Message-ID: <${asked!.id}@household.local>`);
-    expect(mime).toContain(Buffer.from("invoice bytes").toString("base64"));
+    // Its text as asked (quoted-printable of plain ASCII is the text itself), its file under the name asked, as it was.
+    expect(mime).toContain('Content-Type: text/plain; charset="utf-8"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHere it is.\r\n');
+    expect(mime).toContain(`Content-Disposition: attachment; filename="invoice.txt"\r\nMIME-Version: 1.0\r\n\r\n${Buffer.from("invoice bytes").toString("base64")}\r\n`);
     expect(mime).not.toContain("hid@example.test");
 
     for (const ref of [first.ref, fresh.ref]) expect(await f.channel!.press(ref, 0, "Send")).toBe("Already answered");
@@ -385,7 +390,7 @@ test("the gate: with every messenger kind gone the daemon runs, and a change wai
   daemon = await f.start({ connectorKinds: without });
   try {
     expect(await running(f)).toBe("running");
-    expect(record(f, b.id)).toMatchObject({ state: "cancelled", endReason: "no-provider" });
+    expect(record(f, b.id)).toMatchObject({ state: "cancelled", endReason: "no-provider", detail: "Google is not available, so this change was cancelled; nothing was done." });
     expect(record(f, a.id).state).toBe("done");
   } finally { await daemon.stop(); }
 
@@ -397,7 +402,7 @@ test("the gate: with every messenger kind gone the daemon runs, and a change wai
     expect(await running(f)).toBe("running");
     await waitFor(() => record(f, a.id).cards[0]!.closed === true && record(f, b.id).cards[0]!.closed === true, WAIT);
     expect(shown(f, cards[0]!)).toMatch(/\n\nSent ✓ \d\d:\d\d · decided in the admin$/);
-    expect(shown(f, cards[1]!)).toEndWith("\n\nNot sent: What would carry it out is not available any more, so it was cancelled; nothing was done.");
+    expect(shown(f, cards[1]!)).toEndWith("\n\nNot sent: Google is not available, so this change was cancelled; nothing was done.");
     expect(record(f, b.id).state).toBe("cancelled");
     const refused = await decideInAdmin(f, b.id);
     expect(refused!.status).toBe(409);
@@ -475,7 +480,7 @@ test("a fresh card still waiting as Household stops is left for the next run, wh
     expect(cards.map((card) => shown(f, card.ref)!.split("\n").at(-1))).toEqual([
       "Household restarted: answer the new card below", "Household restarted: answer the new card below", "Household restarted: answer the new card below", "Household restarted: decide in the admin (Approvals)",
     ]);
-    for (const card of cards) await pressedStale(f, card.ref, asked!.id);
+    for (const card of cards) await pressedStale(f, card.ref, asked!.id, "Household restarted: decide in the admin (Approvals)");
     expect(received).toEqual([]);
     expect(await decideInAdmin(f, asked!.id)).toMatchObject({ status: 200 });
     await waitFor(() => record(f, asked!.id).state === "done", WAIT);
