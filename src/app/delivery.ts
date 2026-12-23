@@ -14,7 +14,7 @@ import type { PlacedPet } from "./agents";
 import type { AttachmentFetcher } from "./attachments";
 import { CLOCK, type Clock } from "../core/clock";
 import type { OpenDialog } from "./dialog-state";
-import { Mailbox, TIMING } from "./mailbox";
+import { Mailbox, TIMING, type DeliveryTiming } from "./mailbox";
 import { botErrors as botErrorsOf, failureLog, type BotErrors } from "./bot-errors";
 
 
@@ -75,6 +75,32 @@ const STOP_DECIDED_MS = 1_000;
 export const HELD_FENCE = "The bot can't run right now: nothing reaches it until it can.";
 export const PAUSED_FENCE = "The workspace is paused: nothing reaches its bots until it runs again.";
 
+/** What `Delivery` is made of. */
+export interface DeliveryOptions {
+  events: EventLog;
+  execIn: (house: string, pet: string) => Exec;
+  store: MessageStore;
+  report: (update: DeliveryUpdate) => void;
+  askPerson: AskPerson;
+  timing?: DeliveryTiming;
+  clock?: Clock;
+  timezone?: () => string;
+  /** What a pet keeps being told (its core memory, the house's scouts): sent with a message whenever its revision changed, and again in each new session. */
+  memoryContext?: (house: string, pet: string) => { revision: number | string; text: string };
+  attachments?: Pick<AttachmentFetcher, "fetch">;
+  /** Presentation/log filtering must never rewrite protocol payloads or inbox correlation. */
+  sanitizeEvent?: (house: string, pet: string, event: AgentEvent) => AgentEvent;
+  /** Startup blocks only delivery: hooks and permission dialogs must keep working. */
+  deliveryPolicy?: (house: string, pet: string) => { blocked: boolean; firstRef?: Message["ref"] };
+  /** What a pet may read of a failure (app/bot-errors.ts); the owner's log has the rest. Default: the failure log of `events`. */
+  botErrors?: BotErrors;
+  /**
+   * The bot's live incarnation (D-37): a mailbox is bound to the one it was made for, and an outcome that comes back
+   * after that one was retired (its bot deleted) changes nothing.
+   */
+  incarnationOf?: (house: string, pet: string) => string | undefined;
+}
+
 /**
  * Messages to pets and what pets report back. Each pet has an inbox; its agent's events move the pet between
  * idle, busy and dialog, and queued messages go out whenever no dialog is open. New messages the person sends in
@@ -109,30 +135,37 @@ export class Delivery {
   /** Bots waiting to be relaunched once idle (`atIdle`), and whether their delivery is held for it now. */
   private readonly idleWaiters = new Map<string, { waiter: { idle: () => void; held: boolean }; release: () => void }>();
 
-  constructor(
-    private readonly events: EventLog,
-    private readonly execIn: (house: string, pet: string) => Exec,
-    private readonly store: MessageStore,
-    private readonly report: (update: DeliveryUpdate) => void,
-    private readonly askPerson: AskPerson,
-    private readonly timing = TIMING,
-    private readonly clock: Clock = CLOCK,
-    private readonly timezone?: () => string,
-    /** What a pet keeps being told (its core memory, the house's scouts): sent with a message whenever its revision changed, and again in each new session. */
-    private readonly memoryContext?: (house: string, pet: string) => { revision: number | string; text: string },
-    private readonly attachments?: Pick<AttachmentFetcher, "fetch">,
-    /** Presentation/log filtering must never rewrite protocol payloads or inbox correlation. */
-    private readonly sanitizeEvent?: (house: string, pet: string, event: AgentEvent) => AgentEvent,
-    /** Startup blocks only delivery: hooks and permission dialogs must keep working. */
-    private readonly deliveryPolicy?: (house: string, pet: string) => { blocked: boolean; firstRef?: Message["ref"] },
-    /** What a pet may read of a failure (app/bot-errors.ts); the owner's log has the rest. */
-    private readonly botErrors: BotErrors = botErrorsOf(failureLog((text) => events.error(text))),
-    /**
-     * The bot's live incarnation (D-37): a mailbox is bound to the one it was made for, and an outcome that comes back
-     * after that one was retired (its bot deleted) changes nothing.
-     */
-    private readonly incarnationOf: (house: string, pet: string) => string | undefined = () => undefined,
-  ) {}
+  private readonly events: EventLog;
+  private readonly execIn: (house: string, pet: string) => Exec;
+  private readonly store: MessageStore;
+  private readonly report: (update: DeliveryUpdate) => void;
+  private readonly askPerson: AskPerson;
+  private readonly timing: DeliveryTiming;
+  private readonly clock: Clock;
+  private readonly timezone?: () => string;
+  private readonly memoryContext?: DeliveryOptions["memoryContext"];
+  private readonly attachments?: Pick<AttachmentFetcher, "fetch">;
+  private readonly sanitizeEvent?: DeliveryOptions["sanitizeEvent"];
+  private readonly deliveryPolicy?: DeliveryOptions["deliveryPolicy"];
+  private readonly botErrors: BotErrors;
+  private readonly incarnationOf: (house: string, pet: string) => string | undefined;
+
+  constructor(options: DeliveryOptions) {
+    this.events = options.events;
+    this.execIn = options.execIn;
+    this.store = options.store;
+    this.report = options.report;
+    this.askPerson = options.askPerson;
+    this.timing = options.timing ?? TIMING;
+    this.clock = options.clock ?? CLOCK;
+    this.timezone = options.timezone;
+    this.memoryContext = options.memoryContext;
+    this.attachments = options.attachments;
+    this.sanitizeEvent = options.sanitizeEvent;
+    this.deliveryPolicy = options.deliveryPolicy;
+    this.botErrors = options.botErrors ?? botErrorsOf(failureLog((text) => options.events.error(text)));
+    this.incarnationOf = options.incarnationOf ?? (() => undefined);
+  }
 
   /** Whether nothing goes out to the bot now: held for a restart (`suspend`) or as it cannot run (`hold`). */
   private paused(name: string): boolean {
