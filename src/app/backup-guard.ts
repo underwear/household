@@ -64,11 +64,17 @@ export async function cleanUpAfter(stateDir: string, runtime: Runtime, log: (lin
   const mine = instanceId(stateDir);
   const left: FrozenRecord["entries"] = [];
   for (const entry of record.entries) {
-    const info = await runtime.container(entry.vm).catch(() => undefined);
+    let info: ContainerInfo | undefined;
+    try { info = await runtime.container(entry.vm); } catch {
+      // Not read (msb failed): not known to be gone, so kept, for the next cleanup and doctor.
+      left.push(entry);
+      log(`${vmWords(entry.vm)}: a backup paused it (since ${entry.since}); its state could not be read, so it may still be paused (house doctor)`);
+      continue;
+    }
     if (!info || ownerOf(info) !== mine || info.state !== "paused" || (entry.lineage !== undefined && lineageOf(info) !== entry.lineage)) continue;
     try {
       await runtime.unpause(entry.vm);
-      log(`resumed ${entry.vm}: a backup paused it (since ${entry.since}) and stopped before it resumed it`);
+      log(`resumed ${vmWords(entry.vm)}: a backup paused it (since ${entry.since}) and stopped before it resumed it`);
     } catch {
       left.push({ ...entry, unresumed: true });
     }
@@ -82,9 +88,12 @@ export async function cleanUpAfter(stateDir: string, runtime: Runtime, log: (lin
  */
 export interface HeldLock { lock: BackupLock; previous?: LockState; madeStateDir?: true }
 
-/** Gives the lock up; the state dir too, when taking the lock made it and nothing else is in it. */
-export function releaseHeld(held: HeldLock, stateDir: string): void {
-  held.lock.release();
+/**
+ * Gives the lock up (a restore's that is committing stays, unless `committed`: a restore cut off midway is recorded
+ * there); the state dir too, when taking the lock made it and nothing else is in it.
+ */
+export function releaseHeld(held: HeldLock, stateDir: string, options: { committed?: boolean } = {}): void {
+  held.lock.release(options);
   if (held.madeStateDir) try { rmdirSync(stateDir); } catch { /* something is in it: it stays */ }
 }
 
@@ -103,18 +112,36 @@ export function takeBackupLock(stateDir: string, kind: LockState["kind"], option
 }
 
 /**
- * A daemon's start, right after it holds its socket (the one instance): refused while an export without a daemon or an
- * import runs, or after a restore cut off midway; otherwise what a backup that is gone left paused or staged is cleaned
- * up (a daemon's own record is stale at once: it is the only daemon). A daemon-mode export's own pauses are its own.
+ * Whether a daemon may start, from the lock alone, read only: refused while an export without a daemon or an import
+ * runs, after a restore cut off midway, or when the lock cannot be read. Asked first thing (before anything is written,
+ * the database opened or migrated), and again once the daemon holds its socket.
+ */
+export function refuseStartForBackup(stateDir: string, now = Date.now(), alive = pidAlive): void {
+  const there = readBackupLock(stateDir);
+  if (there && "unreadable" in there) throw new HouseholdError(`${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it, then start`);
+  const state = there?.state;
+  if (!state) return;
+  const live = lockLive(state, now, alive);
+  if (live && (state.kind === "import" || state.mode !== "daemon")) throw new HouseholdError(`${heldBy(state)}: start Household once it is done`);
+  if (!live && state.phase?.name === "committing") throw new HouseholdError(cutOffRestore(state.phase));
+}
+
+/**
+ * A daemon's start, right after it holds its socket (the one instance): refused as `refuseStartForBackup` says; otherwise
+ * what a backup that is gone left paused or staged is cleaned up (a daemon's own record is stale at once: it is the only
+ * daemon). A daemon-mode export's own pauses are its own.
  */
 export async function backupAtDaemonStart(stateDir: string, runtime: Runtime, log: (line: string) => void, now = Date.now(), alive = pidAlive): Promise<void> {
+  refuseStartForBackup(stateDir, now, alive);
   const there = readBackupLock(stateDir);
-  if (there && "unreadable" in there) throw new HouseholdError(`${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, remove it, then start`);
-  const state = there?.state;
-  const live = state ? lockLive(state, now, alive) : false;
-  if (state && live && (state.kind === "import" || state.mode !== "daemon")) throw new HouseholdError(`${heldBy(state)}: start Household once it is done`);
-  if (state && !live && state.phase?.name === "committing") throw new HouseholdError(cutOffRestore(state.phase));
-  await cleanUpAfter(stateDir, runtime, log, live ? state!.nonce : undefined);
+  const state = there && "state" in there ? there.state : undefined;
+  await cleanUpAfter(stateDir, runtime, log, state && lockLive(state, now, alive) ? state.nonce : undefined);
+}
+
+/** A VM as the owner is told of it: the bot or sideworker it is (`household.<workspace>.<name>`), and its name for msb. */
+export function vmWords(vm: string): string {
+  const named = /^household\.([^.]+)\.([^.]+)$/.exec(vm);
+  return named ? `bot ${named[1]}/${named[2]} (VM ${vm})` : `VM ${vm}`;
 }
 
 /** One line of what a backup or restore is doing, or left: `ok: false` for what needs the owner. */
@@ -125,7 +152,7 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
   const findings: BackupFinding[] = [];
   const there = readBackupLock(stateDir);
   let live: LockState | undefined;
-  if (there && "unreadable" in there) findings.push({ ok: false, text: `backup: ${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, remove it` });
+  if (there && "unreadable" in there) findings.push({ ok: false, text: `backup: ${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it` });
   else if (there) {
     const { state } = there;
     if (lockLive(state, now, alive)) {
@@ -135,13 +162,13 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
     else findings.push({ ok: true, text: `backup: an ${state.kind} stopped (pid ${state.pid}, since ${state.started}); the next export, import or start clears it` });
   }
   const frozen = readFrozen(stateDir);
-  if (frozen && "unreadable" in frozen) findings.push({ ok: false, text: `backup: ${join(stateDir, FROZEN_FILE)} cannot be read (${frozen.unreadable}): a VM a backup paused may still be paused` });
+  if (frozen && "unreadable" in frozen) findings.push({ ok: false, text: `backup: ${join(stateDir, FROZEN_FILE)} cannot be read (${frozen.unreadable}): a bot a backup paused may still be paused; resume each paused one (msb list shows them; msb resume <VM>), then remove that file` });
   else if (frozen) {
     const ours = frozen.record.freezer === "cli" && live !== undefined && frozen.record.nonce === live.nonce;
     for (const entry of frozen.record.entries) {
-      if (entry.unresumed) findings.push({ ok: false, text: `backup: VM ${entry.vm} was paused for a backup (since ${entry.since}) and could not be resumed: msb resume ${entry.vm}` });
-      else if (ours) findings.push({ ok: true, text: `backup: VM ${entry.vm} is paused while its files are copied (since ${entry.since})` });
-      else findings.push({ ok: true, text: `backup: VM ${entry.vm} was left paused by a backup that stopped (since ${entry.since}): the next start, export or import resumes it (or: msb resume ${entry.vm})` });
+      if (entry.unresumed) findings.push({ ok: false, text: `backup: ${vmWords(entry.vm)} was paused for a backup (since ${entry.since}) and could not be resumed: msb resume ${entry.vm} (the next start, export or import tries again)` });
+      else if (ours) findings.push({ ok: true, text: `backup: ${vmWords(entry.vm)} is paused while its files are copied (since ${entry.since})` });
+      else findings.push({ ok: true, text: `backup: ${vmWords(entry.vm)} was left paused by a backup that stopped (since ${entry.since}): the next start, export or import resumes it (or: msb resume ${entry.vm})` });
     }
   }
   return findings;
@@ -150,10 +177,11 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
 /**
  * `house import --abandon`: after a restore cut off midway (its lock stale, committing), puts back what it moved aside
  * (`*.bak-<suffix>`), sets what it had written in their place aside (`*.abandoned-<suffix>`, never deleted), and says what
- * could not be put back (an aside gone, the homes it replaced). Then the lock goes, so Household starts again. A lock
- * that cannot be read is cleared only with `yes`, nothing put back.
+ * could not be put back (an aside gone, the homes it replaced). Its progress is the lock's record, kept as it goes: one
+ * cut off itself is run again and goes on from there. Then the lock goes, so Household starts again. A lock that cannot
+ * be read is cleared only with `yes`, nothing put back.
  */
-export function abandonImport(stateDir: string, log: (line: string) => void, { yes = false, now = Date.now(), alive = pidAlive }: { yes?: boolean; now?: number; alive?: (pid: number) => boolean } = {}): void {
+export function abandonImport(stateDir: string, log: (line: string) => void, { yes = false, now = Date.now(), alive = pidAlive, settleMs }: { yes?: boolean; now?: number; alive?: (pid: number) => boolean; settleMs?: number } = {}): void {
   const there = readBackupLock(stateDir);
   const file = join(stateDir, BACKUP_LOCK_FILE);
   if (!there) throw new HouseholdError("no restore was cut off: nothing to abandon");
@@ -166,30 +194,55 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
   const { state } = there;
   if (lockLive(state, now, alive)) throw new HouseholdError(`${heldBy(state)}: nothing to abandon while it runs`);
   if (state.phase?.name !== "committing") throw new HouseholdError("no restore was cut off midway (the last one stopped before it changed anything): nothing to abandon");
-  const { lock } = BackupLock.acquire(stateDir, "import", "standalone", { now: () => now, alive });
+  const { lock, previous } = BackupLock.acquire(stateDir, "import", "standalone", { now: () => now, alive, ...(settleMs === undefined ? {} : { settleMs }) });
+  // What was taken over must be what was read: else another changed it meanwhile.
+  if (previous?.nonce !== state.nonce || previous.phase?.name !== "committing") {
+    lock.release();
+    throw new HouseholdError("the restore's record changed while it was read: run `house import --abandon` again");
+  }
+  let phase = previous.phase;
+  // The record carried at once: an abandon cut off itself leaves it, as far as it got.
+  lock.update({ phase });
+  const save = (next: typeof phase) => { phase = next; lock.update({ phase }); };
   try {
-    const { suffix, moved, written, homes } = state.phase;
-    const abandoned = `.abandoned-${suffix}`;
+    const abandoned = `.abandoned-${phase.suffix}`;
     const setAside = (path: string) => {
       if (!lstatSync(path, { throwIfNoEntry: false })) return;
-      renameSync(path, `${path}${abandoned}`);
-      log(`set aside what the restore wrote: ${path} → ${path}${abandoned}`);
+      let to = `${path}${abandoned}`;
+      for (let n = 2; lstatSync(to, { throwIfNoEntry: false }); n++) to = `${path}${abandoned}-${n}`;
+      renameSync(path, to);
+      log(`set aside what the restore wrote: ${path} → ${to}`);
     };
-    const missing: string[] = [];
-    for (const { path, aside } of moved) {
-      if (!lstatSync(aside, { throwIfNoEntry: false })) {
-        missing.push(aside);
-        log(`not found: ${aside} — it cannot be put back; ${existsSync(path) ? `${path} stays as the restore wrote it` : `there is no ${path}`}`);
+    let missing = 0;
+    for (const entry of [...phase.moved]) {
+      const rest = { ...phase, moved: phase.moved.filter((each) => each !== entry), written: phase.written.filter((each) => each.path !== entry.path) };
+      if (!entry.done) {
+        // Never moved (cut off before): it is where it was.
+        save(rest);
         continue;
       }
-      setAside(path);
-      renameSync(aside, path);
-      log(`put back: ${aside} → ${path}`);
+      if (!lstatSync(entry.aside, { throwIfNoEntry: false })) {
+        missing++;
+        log(`not found: ${entry.aside} — it cannot be put back; ${existsSync(entry.path) ? `${entry.path} stays as the restore wrote it` : `there is no ${entry.path}`}`);
+        save(rest);
+        continue;
+      }
+      setAside(entry.path);
+      renameSync(entry.aside, entry.path);
+      log(`put back: ${entry.aside} → ${entry.path}`);
+      save(rest);
     }
-    for (const path of written) if (!moved.some((each) => each.path === path)) setAside(path);
-    for (const home of homes) log(`replaced by the restore, cannot be put back: ${home}`);
-    log(missing.length ? `abandoned, ${missing.length} of what it moved aside not found (above): Household can start; check its config before you do` : "abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
-  } finally {
-    lock.release();
+    for (const entry of [...phase.written]) {
+      if (entry.done) setAside(entry.path);
+      save({ ...phase, written: phase.written.filter((each) => each !== entry) });
+    }
+    for (const home of phase.homes) if (home.done) log(`replaced by the restore, cannot be put back: ${home.path}`);
+    log("parked data the restore wrote stays parked (house status lists it)");
+    log(missing ? `abandoned, ${missing} of what it moved aside not found (above): Household can start; check its config before you do` : "abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
+  } catch (error) {
+    // Its record stays, as far as it got: run again, it goes on from there.
+    lock.fail();
+    throw error;
   }
+  lock.release({ committed: true });
 }

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
@@ -9,8 +9,9 @@ import { HouseholdError } from "../core/errors";
  * import that holds it, before it asks whether a daemon runs. It holds the holder's pid, a random nonce, what it is and
  * a heartbeat; a holder rewrites it every HEARTBEAT_MS, reading it first: one that finds another nonce there lost it (it
  * was taken over while it slept) and stops. A lock is stale when its pid is gone, its holder said it failed, or its
- * heartbeat is older than the longest a hold can take; a stale one is taken over by renaming it aside (only one taker
- * can), so two holders never both go on.
+ * heartbeat is older than the longest a hold can take (one whose pid is there is watched a while first); a stale one is
+ * taken over by renaming it aside and checking that what was renamed is the stale one read (else it is put back), and a
+ * holder finds a takeover at its next heartbeat.
  *
  * Beside it, the freezer's record (`backup-frozen.json`): each VM a backup paused, written before the pause, so a VM is
  * never left paused by a holder that died. And `backup-staging/`: what a holder copies a target into, swept when its
@@ -25,7 +26,9 @@ export const HEARTBEAT_MS = 10_000;
 /** A heartbeat older than this is a holder gone (asleep, its pid reused): the longest a copy can take, and a margin. */
 export const STALE_AFTER_MS = 15 * 60_000;
 
-const moved = z.object({ path: z.string().min(1), aside: z.string().min(1) }).strict();
+/** Each entry says whether it is done (`done`): an import marks it as it goes, an abandon as it undoes it. */
+const moved = z.object({ path: z.string().min(1), aside: z.string().min(1), done: z.literal(true).optional() }).strict();
+const step = z.object({ path: z.string().min(1), done: z.literal(true).optional() }).strict();
 /** An import's phase: checking (nothing changed yet), or committing (what it moves aside, writes and replaces). */
 const phaseSchema = z.discriminatedUnion("name", [
   z.object({ name: z.literal("checking") }).strict(),
@@ -34,12 +37,12 @@ const phaseSchema = z.discriminatedUnion("name", [
     /** The `.bak-<suffix>` of what it moved aside. */
     suffix: z.string().min(1),
     at: z.string().min(1),
-    /** Each path it moves aside, and where to. */
+    /** Each path it moves aside, and where to (`done` once moved). */
     moved: z.array(moved),
-    /** Each path it writes (where nothing was, or in the place of what it moved aside). */
-    written: z.array(z.string().min(1)),
-    /** The bots' homes it replaces: no undoing those. */
-    homes: z.array(z.string().min(1)),
+    /** Each path it writes, where nothing was or in the place of what it moved aside (`done` once written). */
+    written: z.array(step),
+    /** The bots' homes it replaces (`done` once replaced): no undoing those. */
+    homes: z.array(step),
   }).strict(),
 ]);
 const lockSchema = z.object({
@@ -93,18 +96,54 @@ export const heldBy = (state: LockState) => `a ${state.kind === "export" ? "back
 export const cutOffRestore = (phase: Extract<ImportPhase, { name: "committing" }>) =>
   `a restore stopped midway at ${phase.at}: run \`house import --force <file>\` again, or \`house import --abandon\` to put back what it moved aside (*.bak-${phase.suffix})`;
 
-/** Writes `text` to `path` whole: a temporary file beside it, then renamed over it (600). */
+/** Writes `text` to `path` whole: a temporary file beside it, then renamed over it (600); one that fails leaves nothing. */
 function writeWhole(path: string, text: string): void {
   const temporary = `${path}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
-  renameSync(temporary, path);
+  try {
+    writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
+/** Makes `file` (it must not be there) holding `text`; one whose write fails is removed, never left empty. */
+function create(file: string, text: string): boolean {
+  let fd: number;
+  try { fd = openSync(file, "wx", 0o600); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  }
+  try {
+    writeSync(fd, text);
+  } catch (error) {
+    closeSync(fd);
+    rmSync(file, { force: true });
+    throw error;
+  }
+  closeSync(fd);
+  return true;
+}
+
+/** The nonce of the lock in `path` (one renamed aside), if it reads as one. */
+function nonceIn(path: string): string | undefined {
+  try { return lockSchema.safeParse(JSON.parse(readFileSync(path, "utf8"))).data?.nonce; } catch { return undefined; }
 }
 
 export interface LockOptions {
   now?: () => number;
   alive?: (pid: number) => boolean;
   pid?: number;
+  /**
+   * How long a lock whose pid is there but whose heartbeat is old is watched before it is taken over (its holder may
+   * only have slept, or the clock jumped): two heartbeats unless given.
+   */
+  settleMs?: number;
 }
+
+/** When a lock that is no longer kept fresh stops counting as running: what a refusal says for a holder gone, its pid taken. */
+const clearsAt = (state: LockState) => new Date(state.heartbeat + STALE_AFTER_MS).toISOString();
 
 /** The lock held: its state, kept fresh by its heartbeat, given up by `release` (or left, failed, by `fail`). */
 export class BackupLock {
@@ -124,35 +163,39 @@ export class BackupLock {
     const file = lockFile(stateDir);
     for (;;) {
       const state: LockState = { pid: options.pid ?? process.pid, nonce: randomBytes(16).toString("hex"), kind, mode, started: new Date(now()).toISOString(), heartbeat: now() };
-      let fd: number | undefined;
-      try { fd = openSync(file, "wx", 0o600); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-      if (fd !== undefined) {
-        try { writeSync(fd, JSON.stringify(state)); } finally { closeSync(fd); }
-        return { lock: new BackupLock(stateDir, state, now) };
-      }
-      const there = readBackupLock(stateDir);
+      if (create(file, JSON.stringify(state))) return { lock: new BackupLock(stateDir, state, now) };
+      let there = readBackupLock(stateDir);
       if (there === undefined) continue; // gone meanwhile
       if ("unreadable" in there) {
         // Being written this instant reads as nothing; one that stays unreadable is someone's to look at.
         if (Date.now() - (lstatSync(file, { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) < 2_000) { Bun.sleepSync(20); continue; }
-        throw new HouseholdError(`${file} cannot be read (${there.unreadable}): if no backup or restore runs, remove it`);
+        throw new HouseholdError(`${file} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it`);
       }
-      if (lockLive(there.state, now(), options.alive)) throw new HouseholdError(`${heldBy(there.state)}: wait for it to finish`);
-      // Stale: renamed aside, which only one taker can do; then made anew as above.
+      const live = (state: LockState) => lockLive(state, now(), options.alive);
+      if (live(there.state)) throw new HouseholdError(`${heldBy(there.state)}: wait for it to finish (if none runs, this clears at ${clearsAt(there.state)})`);
+      // Its pid there, only its heartbeat old: watched a while first (its holder may have slept; the clock may have jumped).
+      if (!there.state.failed && (options.alive ?? pidAlive)(there.state.pid)) {
+        Bun.sleepSync(options.settleMs ?? 2 * HEARTBEAT_MS);
+        const again = readBackupLock(stateDir);
+        if (!again || "unreadable" in again || again.state.nonce !== there.state.nonce || again.state.heartbeat !== there.state.heartbeat) continue;
+        there = again;
+      }
+      // Stale: renamed aside, then made anew. The one renamed must be the stale one read: a taker that moved another's
+      // fresh lock aside (taken over in between) puts it back and starts again.
       const aside = `${file}.stale-${randomBytes(4).toString("hex")}`;
       try { renameSync(file, aside); } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; // another took it over
         throw error;
       }
-      try {
-        fd = openSync(file, "wx", 0o600);
-      } catch (error) {
+      if (nonceIn(aside) !== there.state.nonce) {
+        try { linkSync(aside, file); } catch { /* another made one meanwhile: that one holds */ }
         rmSync(aside, { force: true });
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-        throw error;
+        continue;
       }
-      try { writeSync(fd, JSON.stringify(state)); } finally { closeSync(fd); }
+      let made: boolean;
+      try { made = create(file, JSON.stringify(state)); } catch (error) { rmSync(aside, { force: true }); throw error; }
       rmSync(aside, { force: true });
+      if (!made) continue;
       return { lock: new BackupLock(stateDir, state, now), previous: there.state };
     }
   }
@@ -174,11 +217,11 @@ export class BackupLock {
   }
 
   /** Says it is alive every HEARTBEAT_MS until released; once it finds the lock lost, tells `onLost` and stops. */
-  beat(onLost: (error: Error) => void): void {
+  beat(onLost: (error: Error) => void, everyMs = HEARTBEAT_MS): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
       try { this.update({}); } catch (error) { this.stop(); onLost(error as Error); }
-    }, HEARTBEAT_MS);
+    }, everyMs);
     this.timer.unref?.();
   }
 
@@ -187,9 +230,13 @@ export class BackupLock {
     this.timer = undefined;
   }
 
-  /** Gives it up: removed, if it is still this holder's. */
-  release(): void {
+  /**
+   * Gives it up: removed, if it is still this holder's. A restore's lock that is committing stays (as it is: a restore cut
+   * off midway is recorded there) unless `committed` says it finished.
+   */
+  release({ committed = false }: { committed?: boolean } = {}): void {
     this.stop();
+    if (this.current.phase?.name === "committing" && !committed) return;
     const there = readBackupLock(this.stateDir);
     if (there && "state" in there && there.state.nonce === this.current.nonce) rmSync(lockFile(this.stateDir), { force: true });
   }

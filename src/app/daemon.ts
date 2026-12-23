@@ -89,7 +89,7 @@ import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } fr
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
 import { parkedLines } from "./parked";
-import { backupAtDaemonStart, backupFindings } from "./backup-guard";
+import { backupAtDaemonStart, backupFindings, refuseStartForBackup } from "./backup-guard";
 import type { ContainerRuntime } from "../infra/runtime";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
@@ -2296,8 +2296,9 @@ export async function startDaemon(deps: DaemonDeps) {
     for (const { id, state, reason } of claimed.ended) events.info(`approval ${id.slice(0, 8)}: ${state} as Household started (${reason})`);
     for (const connector of connectors) connector.claimStart?.();
   };
-  // This is the one daemon now: what a backup or restore needs of its start is checked before anything else runs.
-  try { await deps.afterBind?.(); } catch (error) { await control.stop(); throw error; }
+  // This is the one daemon now: no start while a backup or restore needs Household not to run, read only, before the
+  // start's claim writes anything (`afterBind`, the first job below, cleans up after one that is gone).
+  try { refuseStartForBackup(paths.stateDir); } catch (error) { await control.stop(); throw error; }
   let agentApi: ReturnType<typeof serveAgentApi> | undefined;
   // A bot that keeps trying a host its policy does not allow: one line for the repeats, not one each.
   const denies = new DenyFolding((entry) => events.append({ type: "proxy", ...entry }));
@@ -2306,6 +2307,9 @@ export async function startDaemon(deps: DaemonDeps) {
     claimStart();
     // The first job, so a reload that comes in meanwhile waits for the agent API and the fresh gateway image.
     await enqueue(async () => {
+      // This is the one daemon now: what a backup or restore needs of its start comes first of all, before anything is
+      // read or made (a refusal stops the start here, and the socket with it).
+      await deps.afterBind?.();
       const loaded = await config.load();
       const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
       deps.reservedPorts?.add(port).add(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
@@ -2519,6 +2523,9 @@ export interface DaemonServices {
 }
 
 export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths)): Promise<void> {
+  // First of all, read only: no start while a backup or restore needs Household not to run (nothing is written, no
+  // database opened or migrated, no msb run). Checked again, with its cleanup, once this is the one daemon (`afterBind`).
+  refuseStartForBackup(paths.stateDir);
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   // One daemon per state dir, decided before anything of it is read or written: a second start fails here, before the
   // database opens (its migration and the backup before it, every service's constructor), and changes nothing.

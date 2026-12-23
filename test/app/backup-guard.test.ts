@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { abandonImport, backupAtDaemonStart, backupFindings, cleanUpAfter, Freezer, takeBackupLock } from "../../src/app/backup-guard";
 import { instanceId } from "../../src/app/pet-plane";
@@ -24,12 +24,12 @@ const fails = (work: () => unknown) => { try { work(); } catch (error) { return 
 test("one backup or restore at a time: a live lock refuses, saying who; a dead, failed or silent one is taken over, once", () => {
   const stateDir = tempDir();
   const first = BackupLock.acquire(stateDir, "export", "pending", { now: () => T0, alive });
-  expect(fails(() => BackupLock.acquire(stateDir, "import", "pending", { now: () => T0, alive }))).toBe(`a backup is running (pid ${process.pid}, since 2026-11-03T21:15:07.000Z): wait for it to finish`);
+  expect(fails(() => BackupLock.acquire(stateDir, "import", "pending", { now: () => T0, alive }))).toBe(`a backup is running (pid ${process.pid}, since 2026-11-03T21:15:07.000Z): wait for it to finish (if none runs, this clears at 2026-11-03T21:30:07.000Z)`);
   // Its pid gone: taken over, the old state given back for its cleanup.
   const second = BackupLock.acquire(stateDir, "import", "pending", { now: () => T0, alive: dead });
   expect(second.previous?.nonce).toBe(first.lock.nonce);
   // A heartbeat older than the longest hold: as gone, its pid alive or not.
-  const third = BackupLock.acquire(stateDir, "export", "pending", { now: () => T0 + STALE_AFTER_MS, alive });
+  const third = BackupLock.acquire(stateDir, "export", "pending", { now: () => T0 + STALE_AFTER_MS, alive, settleMs: 0 });
   expect(third.previous?.nonce).toBe(second.lock.nonce);
   // A holder that failed and said so: stale at once.
   third.lock.fail();
@@ -39,7 +39,7 @@ test("one backup or restore at a time: a live lock refuses, saying who; a dead, 
 test("a holder whose lock was taken over (it slept past the limit) stops: it writes nothing, and its release leaves the new holder's lock", () => {
   const stateDir = tempDir();
   const sleeper = BackupLock.acquire(stateDir, "export", "standalone", { now: () => T0, alive }).lock;
-  const taker = BackupLock.acquire(stateDir, "export", "pending", { now: () => T0 + STALE_AFTER_MS + 1, alive }).lock;
+  const taker = BackupLock.acquire(stateDir, "export", "pending", { now: () => T0 + STALE_AFTER_MS + 1, alive, settleMs: 0 }).lock;
   expect(fails(() => sleeper.update({ mode: "daemon" }))).toBe("this backup's or restore's lock was taken over (it was stopped too long): it stopped here; run it again");
   sleeper.release();
   const there = readBackupLock(stateDir);
@@ -51,7 +51,7 @@ test("a lock that cannot be read refuses, naming the file; `takeBackupLock` says
   const stateDir = tempDir();
   writeFileSync(join(stateDir, "backup.lock"), "garbage");
   utimesSync(join(stateDir, "backup.lock"), new Date(T0), new Date(T0));
-  expect(fails(() => BackupLock.acquire(stateDir, "export", "pending"))).toBe(`${join(stateDir, "backup.lock")} cannot be read (not JSON): if no backup or restore runs, remove it`);
+  expect(fails(() => BackupLock.acquire(stateDir, "export", "pending"))).toBe(`${join(stateDir, "backup.lock")} cannot be read (not JSON): if no backup or restore runs, run \`house import --abandon --yes\` to clear it`);
   const fresh = join(tempDir(), "state");
   expect(takeBackupLock(fresh, "import").madeStateDir).toBe(true);
 });
@@ -68,7 +68,7 @@ test("the freezer records a VM before it pauses it, drops it once resumed, and k
   runtime.fail.add("unpause");
   await expect(freezer.thaw(name)).rejects.toThrow("msb resume failed");
   expect(readFrozen(stateDir)).toMatchObject({ record: { entries: [{ vm: name, unresumed: true }] } });
-  expect(backupFindings(stateDir, T0, dead)).toEqual([{ ok: false, text: `backup: VM ${name} was paused for a backup (since 2026-11-03T21:15:07.000Z) and could not be resumed: msb resume ${name}` }]);
+  expect(backupFindings(stateDir, T0, dead)).toEqual([{ ok: false, text: `backup: bot work/sibling (VM ${name}) was paused for a backup (since 2026-11-03T21:15:07.000Z) and could not be resumed: msb resume ${name} (the next start, export or import tries again)` }]);
 });
 
 test("what a holder that is gone left: its VMs resumed (still ours, paused, the same VM), its staging swept; a live holder's own left alone", async () => {
@@ -91,7 +91,7 @@ test("what a holder that is gone left: its VMs resumed (still ours, paused, the 
   const lines: string[] = [];
   await cleanUpAfter(stateDir, runtime, (line) => lines.push(line));
   expect(runtime.calls).toEqual([`unpause ${name}`]);
-  expect(lines).toEqual([`resumed ${name}: a backup paused it (since t) and stopped before it resumed it`]);
+  expect(lines).toEqual([`resumed bot work/sibling (VM ${name}): a backup paused it (since t) and stopped before it resumed it`]);
   expect(readFrozen(stateDir)).toBeUndefined();
   // One that fails to resume stays, for doctor.
   runtime.containers.get(name)!.state = "paused";
@@ -137,7 +137,7 @@ test("`house import --abandon`: puts back what was moved aside, sets the restore
   writeFileSync(join(auth, "auth.json"), "restored auth");
   const cut = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive }).lock;
   const missing = join(stateDir, "install.key");
-  cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [{ path: config, aside: `${config}.bak-S` }, { path: database, aside: `${database}.bak-S` }, { path: missing, aside: `${missing}.bak-S` }], written: [config, database, auth], homes: ["volume household.work.sibling.home"] } });
+  cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [{ path: config, aside: `${config}.bak-S`, done: true }, { path: database, aside: `${database}.bak-S`, done: true }, { path: missing, aside: `${missing}.bak-S`, done: true }], written: [{ path: config, done: true }, { path: database, done: true }, { path: auth, done: true }], homes: [{ path: "volume household.work.sibling.home", done: true }, { path: "volume household.work.stool.home" }] } });
   cut.fail();
   const lines: string[] = [];
   abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
@@ -148,6 +148,9 @@ test("`house import --abandon`: puts back what was moved aside, sets the restore
   expect(existsSync(auth)).toBe(false);
   expect(lines).toContain(`not found: ${missing}.bak-S — it cannot be put back; there is no ${missing}`);
   expect(lines).toContain("replaced by the restore, cannot be put back: volume household.work.sibling.home");
+  // Only the homes it did replace are said.
+  expect(lines.join("\n")).not.toContain("household.work.stool.home");
+  expect(lines).toContain("parked data the restore wrote stays parked (house status lists it)");
   expect(lines.at(-1)).toBe("abandoned, 1 of what it moved aside not found (above): Household can start; check its config before you do");
   // The phase is cleared: the start goes on.
   expect(readBackupLock(stateDir)).toBeUndefined();
@@ -175,10 +178,56 @@ test("status and doctor say a backup running, one stopped, and a VM it left paus
   writeFrozen(stateDir, { freezer: "cli", pid: process.pid, nonce: lock.nonce, entries: [{ vm: "household.work.sibling", since: "t" }] });
   expect(backupFindings(stateDir, T0, alive)).toEqual([
     { ok: true, text: `backup: a backup is running (pid ${process.pid}, since 2026-11-03T21:15:07.000Z)` },
-    { ok: true, text: "backup: VM household.work.sibling is paused while its files are copied (since t)" },
+    { ok: true, text: "backup: bot work/sibling (VM household.work.sibling) is paused while its files are copied (since t)" },
   ]);
   expect(backupFindings(stateDir, T0, dead)).toEqual([
     { ok: true, text: `backup: an export stopped (pid ${process.pid}, since 2026-11-03T21:15:07.000Z); the next export, import or start clears it` },
-    { ok: true, text: "backup: VM household.work.sibling was left paused by a backup that stopped (since t): the next start, export or import resumes it (or: msb resume household.work.sibling)" },
+    { ok: true, text: "backup: bot work/sibling (VM household.work.sibling) was left paused by a backup that stopped (since t): the next start, export or import resumes it (or: msb resume household.work.sibling)" },
   ]);
+});
+
+
+test("a frozen VM whose state cannot be read is kept, and said, never dropped as gone", async () => {
+  const { stateDir, runtime, name } = vmSetup("paused");
+  writeFrozen(stateDir, { freezer: "daemon", pid: 1, entries: [{ vm: name, lineage: "l1", since: "t" }] });
+  const lines: string[] = [];
+  await cleanUpAfter(stateDir, { ...runtime, container: async () => { throw new Error("msb list failed"); }, pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime) }, (line) => lines.push(line));
+  expect(readFrozen(stateDir)).toEqual({ record: { freezer: "daemon", pid: 1, entries: [{ vm: name, lineage: "l1", since: "t" }] } });
+  expect(lines).toEqual([`bot work/sibling (VM ${name}): a backup paused it (since t); its state could not be read, so it may still be paused (house doctor)`]);
+});
+
+test("an abandon cut off itself keeps the record as far as it got; run again, it goes on; never over an earlier abandoned copy; what was never moved is left", async () => {
+  const stateDir = tempDir();
+  const folder = tempDir();
+  const config = join(folder, "household.yaml");
+  const locked = join(tempDir(), "locked");
+  mkdirSync(locked);
+  const database = join(locked, "household.db");
+  const never = join(folder, "never.key");
+  for (const [path, text] of [[config, "restored config"], [`${config}.bak-S`, "my config"], [`${config}.abandoned-S`, "an earlier abandon's"], [database, "restored db"], [`${database}.bak-S`, "my db"], [never, "mine, never moved"]] as const) writeFileSync(path, text);
+  const cut = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive }).lock;
+  cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [
+    { path: database, aside: `${database}.bak-S`, done: true }, { path: config, aside: `${config}.bak-S`, done: true }, { path: never, aside: `${never}.bak-S` },
+  ], written: [{ path: database, done: true }, { path: config, done: true }], homes: [] } });
+  cut.fail();
+  chmodSync(locked, 0o500); // the database's folder cannot be written: the abandon stops at its first step
+  try {
+    expect(() => abandonImport(stateDir, () => {}, { now: T0, alive })).toThrow();
+  } finally {
+    chmodSync(locked, 0o700);
+  }
+  // Its record is the restore's, whole, as it took it over.
+  const there = readBackupLock(stateDir);
+  expect(there && "state" in there && there.state.phase?.name === "committing" ? there.state.phase.moved.map(({ path }) => path) : []).toEqual([database, config, never]);
+  expect(readFileSync(config, "utf8")).toBe("restored config");
+  await expect(backupAtDaemonStart(stateDir, new FakeRuntime(), () => {}, T0, alive)).rejects.toThrow("a restore stopped midway");
+  const lines: string[] = [];
+  abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
+  expect(readFileSync(database, "utf8")).toBe("my db");
+  expect(readFileSync(config, "utf8")).toBe("my config");
+  expect(readFileSync(`${config}.abandoned-S-2`, "utf8")).toBe("restored config");
+  expect(readFileSync(`${config}.abandoned-S`, "utf8")).toBe("an earlier abandon's");
+  expect(readFileSync(never, "utf8")).toBe("mine, never moved");
+  expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
+  expect(readBackupLock(stateDir)).toBeUndefined();
 });

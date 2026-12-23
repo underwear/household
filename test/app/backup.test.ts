@@ -28,7 +28,7 @@ import { setWorkers, storedWorkers } from "../agent-records-helpers";
 import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
 import { parkedFindings, parkedLines } from "../../src/app/parked";
 import type { DataContributor } from "../../src/app/backup-data";
-import { abandonImport, backupAtDaemonStart, backupFindings } from "../../src/app/backup-guard";
+import { abandonImport, backupAtDaemonStart, backupFindings, releaseHeld, takeBackupLock } from "../../src/app/backup-guard";
 import { BackupLock, readBackupLock, readFrozen } from "../../src/infra/backup-lock";
 import { dataLines } from "../../src/cli/status";
 import { protectedFolderList } from "../../src/infra/volume-folders";
@@ -607,7 +607,7 @@ test("resident VM with an ended main workload is still paused for export and blo
   const setup = await household();
   const { paths, runtime } = setup;
   const combined = backupRuntime(paths, {
-    pets: { machine: runtime.container.bind(runtime), listContainers: runtime.listContainers.bind(runtime), pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime), cancel() {} },
+    pets: { machine: runtime.container.bind(runtime), listMachines: runtime.listContainers.bind(runtime), pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime), cancel() {} },
     homes: { volumeHasFiles: runtime.volumeHasFiles.bind(runtime), saveVolume: runtime.saveVolume.bind(runtime), loadVolume: runtime.loadVolume.bind(runtime), cancel() {} },
   });
   // The workload-aware API would report exited; this raw lifecycle seam reports the resident machine running.
@@ -617,7 +617,7 @@ test("resident VM with an ended main workload is still paused for export and blo
   const fresh = blank();
   fresh.runtime.containers.set(SIBLING, { state: "running", labels: fresh.owner });
   const target = backupRuntime(fresh.paths, {
-    pets: { machine: fresh.runtime.container.bind(fresh.runtime), listContainers: fresh.runtime.listContainers.bind(fresh.runtime), pause: fresh.runtime.pause.bind(fresh.runtime), unpause: fresh.runtime.unpause.bind(fresh.runtime), cancel() {} },
+    pets: { machine: fresh.runtime.container.bind(fresh.runtime), listMachines: fresh.runtime.listContainers.bind(fresh.runtime), pause: fresh.runtime.pause.bind(fresh.runtime), unpause: fresh.runtime.unpause.bind(fresh.runtime), cancel() {} },
     homes: { volumeHasFiles: fresh.runtime.volumeHasFiles.bind(fresh.runtime), saveVolume: fresh.runtime.saveVolume.bind(fresh.runtime), loadVolume: fresh.runtime.loadVolume.bind(fresh.runtime), cancel() {} },
   });
   expect(await fails(importHousehold({ ...fresh.deps, runtime: target }, file, { force: true }))).toContain("is running: stop it first");
@@ -1188,7 +1188,7 @@ test("an export holds the lock: another running refuses it before anything; each
   const setup = await household();
   const other = BackupLock.acquire(setup.paths.stateDir, "import", "standalone").lock;
   const refused = join(tempDir(), "refused.tar.gz");
-  expect(await fails(exportHousehold(setup.deps, refused))).toBe(`a restore is running (pid ${process.pid}, since ${other.state.started}): wait for it to finish`);
+  expect(await fails(exportHousehold(setup.deps, refused))).toStartWith(`a restore is running (pid ${process.pid}, since ${other.state.started}): wait for it to finish (if none runs, this clears at `);
   expect(existsSync(refused)).toBe(false);
   expect(setup.runtime.calls).toEqual([]);
   other.release();
@@ -1207,14 +1207,14 @@ test("an export cut off between its pause and the resume leaves the VM recorded;
   setup.runtime.fail.add("unpause");
   expect(await fails(exportHousehold(setup.deps, join(tempDir(), "cut.tar.gz")))).toBe("msb resume failed");
   expect(setup.runtime.containers.get(SIBLING)!.state).toBe("paused");
-  expect(backupFindings(setup.paths.stateDir)).toEqual([{ ok: false, text: `backup: VM ${SIBLING} was paused for a backup (since ${NOW.toISOString()}) and could not be resumed: msb resume ${SIBLING}` }]);
-  // Its holder gone (a lock it left, failed): the next export resumes it before anything else.
-  BackupLock.acquire(setup.paths.stateDir, "export", "standalone").lock.fail();
+  expect(backupFindings(setup.paths.stateDir)).toEqual([{ ok: false, text: `backup: bot work/sibling (VM ${SIBLING}) was paused for a backup (since ${NOW.toISOString()}) and could not be resumed: msb resume ${SIBLING} (the next start, export or import tries again)` }]);
+  // Its lock given up as usual: the next export resumes it before anything else, every time, not only after a takeover.
+  expect(readBackupLock(setup.paths.stateDir)).toBeUndefined();
   setup.runtime.fail.clear();
   setup.runtime.calls = [];
   await exportHousehold(setup.deps, join(tempDir(), "next.tar.gz"));
   expect(setup.runtime.calls.slice(0, 2)).toEqual([`unpause ${SIBLING}`, `pause ${SIBLING}`]);
-  expect(setup.lines).toContain(`resumed ${SIBLING}: a backup paused it (since ${NOW.toISOString()}) and stopped before it resumed it`);
+  expect(setup.lines).toContain(`resumed bot work/sibling (VM ${SIBLING}): a backup paused it (since ${NOW.toISOString()}) and stopped before it resumed it`);
   expect(readFrozen(setup.paths.stateDir)).toBeUndefined();
 });
 
@@ -1238,7 +1238,7 @@ test("a restore cut off midway keeps its lock, failed, with what it moved aside:
   expect(await fails(importHousehold(dest.deps, file, { force: true }))).toBe(`restoring volume ${HOME} failed`);
   const there = readBackupLock(dest.paths.stateDir);
   const state = there && "state" in there ? there.state : undefined;
-  expect(state).toMatchObject({ kind: "import", failed: true, phase: { name: "committing", homes: [`volume ${HOME}`] } });
+  expect(state).toMatchObject({ kind: "import", failed: true, phase: { name: "committing", homes: [{ path: `volume ${HOME}` }] } });
   expect(state?.phase?.name === "committing" ? state.phase.moved.map(({ path }) => path) : []).toContain(dest.paths.configFile);
   await expect(backupAtDaemonStart(dest.paths.stateDir, dest.runtime, () => {})).rejects.toThrow("a restore stopped midway at");
   const lines: string[] = [];
@@ -1297,4 +1297,86 @@ test("an export refuses to write a backup its own import would refuse: a contrib
     expect(await fails(exportHousehold({ ...setup.deps, contributors: [contributor as DataContributor] }, file))).toBe(`this Household made a backup its own import would refuse: contributor ${contributor.id} declares a ${what} a backup does not take; nothing was written`);
     expect(existsSync(file)).toBe(false);
   }
+});
+
+
+// The F5.3a review's findings.
+
+test("an import keeps its lock fresh while it works, and stops at its next step once it finds the lock taken over", async () => {
+  const { file } = await exported();
+  const dest = blank();
+  const lockFile = join(dest.paths.stateDir, "backup.lock");
+  const beats: number[] = [];
+  const load = dest.runtime.loadVolume.bind(dest.runtime);
+  dest.runtime.loadVolume = async (volume, tar) => {
+    beats.push(JSON.parse(readFileSync(lockFile, "utf8")).heartbeat);
+    await Bun.sleep(150);
+    beats.push(JSON.parse(readFileSync(lockFile, "utf8")).heartbeat);
+    return load(volume, tar);
+  };
+  await importHousehold({ ...dest.deps, heartbeatMs: 20 }, file);
+  expect(beats[1]!).toBeGreaterThan(beats[0]!);
+  // Taken over while it checks (it slept past the limit): it stops before it changes anything.
+  const other = blank();
+  const look = other.runtime.container.bind(other.runtime);
+  other.runtime.container = async (name) => {
+    const there = JSON.parse(readFileSync(join(other.paths.stateDir, "backup.lock"), "utf8"));
+    writeFileSync(join(other.paths.stateDir, "backup.lock"), JSON.stringify({ ...there, nonce: "f".repeat(32) }));
+    await Bun.sleep(120);
+    return look(name);
+  };
+  expect(await fails(importHousehold({ ...other.deps, heartbeatMs: 20 }, file))).toBe("this backup's or restore's lock was taken over (it was stopped too long): it stopped here; run it again");
+  expect(existsSync(other.paths.configFile)).toBe(false);
+});
+
+/** A Household whose restore of `file` was cut off midway (its home's restore failed), its lock left failed. */
+async function cutOff(file: string) {
+  const dest = await household();
+  // Its own config, not the backup's: what an abandon must put back.
+  writeFileSync(dest.paths.configFile, `${readFileSync(dest.paths.configFile, "utf8")}# this Household's own\n`);
+  const before = readFileSync(dest.paths.configFile, "utf8");
+  dest.runtime.containers.get(SIBLING)!.state = "stopped";
+  dest.runtime.fail.add("load");
+  await fails(importHousehold(dest.deps, file, { force: true }));
+  dest.runtime.fail.clear();
+  return { ...dest, before };
+}
+
+test("running the import again after a restore was cut off, refused before it commits, keeps the record of the cut-off one", async () => {
+  const { file } = await exported();
+  const dest = await cutOff(file);
+  // Run again without --force: refused (it would replace), and the record of the first stays, as it was.
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file))).toStartWith("would replace:");
+  const there = readBackupLock(dest.paths.stateDir);
+  expect(there && "state" in there ? there.state.phase?.name : undefined).toBe("committing");
+  await expect(backupAtDaemonStart(dest.paths.stateDir, dest.runtime, () => {})).rejects.toThrow("a restore stopped midway at");
+  // And run again with --force, cut off once more: an abandon still goes back to the first originals.
+  dest.runtime.fail.add("load");
+  await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 120_000) }, file, { force: true }));
+  abandonImport(dest.paths.stateDir, () => {});
+  expect(readFileSync(dest.paths.configFile, "utf8")).toBe(dest.before);
+});
+
+test("a committing lock is never given up but on success: not when saying it failed fails too", async () => {
+  const { file } = await exported();
+  const dest = await household();
+  dest.runtime.containers.get(SIBLING)!.state = "stopped";
+  dest.runtime.fail.add("load");
+  const held = takeBackupLock(dest.paths.stateDir, "import");
+  held.lock.fail = () => {}; // its write failed (a full disk, say): `failed` never recorded
+  await fails(importHousehold({ ...dest.deps, lock: held }, file, { force: true }));
+  releaseHeld(held, dest.paths.stateDir); // as the CLI does after a failure
+  const there = readBackupLock(dest.paths.stateDir);
+  expect(there && "state" in there ? there.state.phase?.name : undefined).toBe("committing");
+});
+
+test("an import's VM check reads the VMs by their own lifecycle: one running whose main job is over still refuses", async () => {
+  const { file } = await exported();
+  const fresh = blank();
+  const raw = { name: "household.work.helper", state: "running", labels: fresh.owner };
+  const runtime = backupRuntime(fresh.paths, {
+    pets: { machine: fresh.runtime.container.bind(fresh.runtime), listMachines: async () => [raw], pause: fresh.runtime.pause.bind(fresh.runtime), unpause: fresh.runtime.unpause.bind(fresh.runtime), cancel() {} },
+    homes: { volumeHasFiles: fresh.runtime.volumeHasFiles.bind(fresh.runtime), saveVolume: fresh.runtime.saveVolume.bind(fresh.runtime), loadVolume: fresh.runtime.loadVolume.bind(fresh.runtime), cancel() {} },
+  });
+  expect(await fails(importHousehold({ ...fresh.deps, runtime }, file))).toBe("the VM household.work.helper is running: stop it first (msb stop household.work.helper)");
 });

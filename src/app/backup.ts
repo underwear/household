@@ -139,6 +139,8 @@ export interface BackupDeps {
   tmpDir?: string;
   /** The backup lock (app/backup-guard.ts), taken by the caller before it asked for a daemon; else export or import takes it. */
   lock?: HeldLock;
+  /** How often the lock's heartbeat is written (`HEARTBEAT_MS` unless given: tests make it short). */
+  heartbeatMs?: number;
   /** The data contributors (app/backup-data.ts): the registry's credential sources unless given (tests give others). */
   contributors?: readonly DataContributor[];
 }

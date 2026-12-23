@@ -308,8 +308,12 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
       throw error;
     }
     // The import keeps its lock, failed, when it is cut off midway (`house import --abandon`); else it is given up.
-    await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: console.log, lock }, file, { force, signal }), { outside: true })
-      .then(() => releaseHeld(lock, paths.stateDir), (error) => { if (lock.lock.state.failed !== true) releaseHeld(lock, paths.stateDir); throw error; });
+    try {
+      await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: console.log, lock }, file, { force, signal }), { outside: true });
+    } finally {
+      // A restore's lock that is committing (cut off midway) is never given up here: it stays, for `--abandon` or a rerun.
+      releaseHeld(lock, paths.stateDir);
+    }
   } finally {
     instance.release();
   }

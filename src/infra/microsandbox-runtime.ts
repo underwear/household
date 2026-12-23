@@ -777,6 +777,12 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return Promise.all(listed.map((row) => this.inspect(row.name)));
   }
 
+  /** `listContainers` by the VMs' own lifecycle (`machine`): a running VM whose main job is over is running. */
+  async listMachines(label: string): Promise<ContainerInfo[]> {
+    const listed = this.json(msbInventory, await this.checked(["list", "--label", label, "--format", "json"]), "invalid microsandbox inventory");
+    return Promise.all(listed.map((row) => this.inspect(row.name, false)));
+  }
+
   container(name: string): Promise<ContainerInfo | undefined> { return this.find(name, true); }
 
   /** Raw VM lifecycle for coherent backups/import guards: a dead main job can leave other guest jobs alive. */
