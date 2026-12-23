@@ -9,7 +9,6 @@ import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { Poller } from "../infra/inbox-pollers";
 import { HouseInboxes } from "./house-inboxes";
 import { askRedactedDialog, logSafeAgentEvent } from "./scout-redaction";
-import { ScoutSecretRequests } from "./scout-secrets";
 import { budgetProblems, type HostCapacity } from "../core/resources";
 import { pausedWords, unavailable as unavailableState } from "../core/resource-state";
 import { scoutRunTools, scoutTools } from "./scouts";
@@ -24,11 +23,10 @@ import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
 import { featureEnabled } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
-import { Previews, previewTools } from "./previews";
-import { dialPreviewVm, PreviewGateway } from "../infra/preview-gateway";
+import { previewTools } from "./previews";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
 import type { MsbReach } from "../infra/microsandbox-isolation";
-import { SecretRequests, secretRequestTool } from "./secret-requests";
+import { secretRequestTool } from "./secret-requests";
 import { PetOutboxFiles } from "../infra/pet-outbox";
 import { outboxTool } from "./outbox";
 import { HouseMessages, houseMessageTools } from "./house-messages";
@@ -72,7 +70,7 @@ import type { ProxyLogEntry } from "../infra/proxy-server";
 import { HistoryRunner } from "../infra/history-runner";
 import type { HistorySearch } from "../infra/history-store";
 import type { Paths } from "../infra/paths";
-import { ownAddresses, screenHost, systemResolve, type Resolve } from "../infra/public-resolve";
+import type { Resolve } from "../infra/public-resolve";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
 import { installKey, installKeyFile } from "../infra/secrets";
 import { SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
@@ -108,7 +106,7 @@ import type { AgentApiAccess, SubjectSpec } from "./gateway";
 import { HostNetworkPlane } from "./host-network-plane";
 import { KeyAllowances } from "./key-allowances";
 import { runtimeServices } from "./runtime-services";
-import { NetworkRequests } from "./network-requests";
+import { wireRequests } from "./wiring/requests";
 import { KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
 import { REPO_ROOT, VERSION } from "./version";
 import { COMPILED, releaseShare } from "../infra/release";
@@ -120,7 +118,7 @@ import { codexSigninInfo, dedicatedAuthRoot } from "./codex-auth-backup";
 import { ClaudeSignins, claudeAuthRoot, SigninState, SigninStore, signinReminder, startClaudeRefresh, UTILITY_SUBJECT, utilitySubject, type SigninPhase, type SigninVm } from "./claude-signins";
 import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
-import { VolumeRequests, volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
+import { volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
 import { protectedFolderList, protectedFolders } from "../infra/volume-folders";
 import { DenyFolding } from "./deny-folding";
 import { activity, deletionView, Deletions, heldForDeletion, StaleRemovalError, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps, type Teardown } from "./deletions";
@@ -1179,67 +1177,6 @@ export async function startDaemon(deps: DaemonDeps) {
   // And right before the launch itself, after every await of its preparation (a scout run whose calling bot lost its
   // access meanwhile included).
   pets.mayLaunch = (house, pet) => placed.some((each) => each.house === house && each.pet === pet) && !delivery.isHeld(house, pet) && !scouts.lapsed(pet);
-  const networkRequests = new NetworkRequests({
-    clock: deps.networkClock,
-    store: records,
-    policy: (house, pet) => {
-      // A paused workspace's bots get no grant: an approval decided meanwhile, temporary or permanent, finds none.
-      if (pausedReason(house) !== undefined) return undefined;
-      const configured = appliedHousehold?.houses.find(({ name }) => name === house);
-      const own = placed.find((p) => p.house === house && p.pet === pet && profileOf(p).network === "own");
-      if (own) return agentSubjects([own], settingUp)[0]?.policy;
-      return configured?.pets.some(({ name }) => name === pet) ? houseSubject(configured, placed).policy : undefined;
-    },
-    petTitle: (house, pet) => petDisplay(appliedHousehold?.houses.find(({ name }) => name === house)?.pets.find(({ name }) => name === pet) ?? { name: pet }),
-    screen: (domain) => screenHost(domain, deps.networkResolve ?? systemResolve, ownAddresses, undefined, true),
-    // Its card and notices where the bot asked (`admit`), as it asked: a bot's title and a checked host name in Household's words.
-    admit: (house, pet) => chat.admission(house, pet),
-    choose: (house, pet, card, signal, at) => chat.ownerCard(house, pet, card, signal, undefined, undefined, at),
-    notice: (house, pet, text, at) => chat.notice(house, pet, text, "notice", at ?? "turn"),
-    deferScreen: (house,pet)=>!!scouts.run(house,pet),
-    // A routine scout run: its card says its pet's messages reached it unreviewed, and an allow ends routine at once.
-    facts: (house,pet)=>scouts.networkFacts(house,pet),
-    allowed: (house,pet)=>scouts.grantDecided(house,pet),
-    // The asking bot bound as it asks: its live incarnation and its admission (`revocations`), both still to hold.
-    bind: (house, pet) => {
-      const incarnation = records.incarnations.current(house, pet)?.id;
-      const admitted = revocations.admit({ house, pet });
-      return () => records.incarnations.current(house, pet)?.id === incarnation && revocations.admitted(admitted);
-    },
-    // Its workspace's config as read now: one that would be paused is paused here, and grants nothing.
-    paused: async (house) => {
-      const household = await config.load();
-      const written = household.houses.find(({ name }) => name === house);
-      return written !== undefined && pausedReason(written, household) !== undefined;
-    },
-    // A scout's grants last for its run only: its card has no "forever" (its network is its capabilities').
-    permanent: async (house, domain, pet, lan) => { if (pet && scouts.run(house, pet)) throw new Error("A scout's network comes from its capabilities"); await (lan ? config.allowHost(house, domain) : config.grantHost(house, domain)); },
-    changed: (staged) => enqueue(async () => {
-      if (!appliedHousehold) return new Set<string>();
-      const latest = await config.load();
-      lastRead = latest;
-      // Only network settings change here: approvals and expiry never restart pets or their dialogs. A workspace paused,
-      // or one its config as read now would pause, takes nothing new from it (the reload this queues pauses it), and no
-      // grant of it is published: the verdict of this read is the one the publication goes by, and the one returned.
-      const paused = new Set(heldHouses.keys());
-      const household = { ...appliedHousehold, houses: appliedHousehold.houses.map((house) => {
-        const now = latest.houses.find(({ name }) => name === house.name);
-        if (now && pausedReason(now, latest) === undefined) return { ...house, network: now.network };
-        paused.add(house.name);
-        return house;
-      }) };
-      // A grant staged for this publication goes into it alone, unless its workspace is paused by this read. Right before
-      // it is used, synchronously: its request not cancelled, the bot that asked still the live one, still admitted (B9's
-      // fence); else it is dropped, never saved. Then saved, then published, in this step (no other publication runs in
-      // between): one that cannot be saved is published nowhere, one whose publication fails is taken back.
-      const carried = staged && !paused.has(staged.house) && staged.stillAsked() ? staged : undefined;
-      carried?.keep();
-      try { await applyPlacement(household, placed, [], { paused }); }
-      catch (error) { try { carried?.drop(); } catch { /* not saved again: the next publication still has none of it in force */ } throw error; }
-      appliedHousehold = household;
-      return paused;
-    }),
-  });
   // Secrets affect gateway substitution immediately. Placeholder env vars refresh at the next VM start.
   const applySecrets = () => enqueue(async () => {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
@@ -1259,71 +1196,46 @@ export async function startDaemon(deps: DaemonDeps) {
     await applyPlacement(household, wanted);
     appliedHousehold = household;
   });
-  const secretRequests = new SecretRequests({
-    house: name => appliedHousehold?.houses.find(house => house.name === name),
-    secrets: name => appliedHousehold?.houses.find(house => house.name === name)?.secrets ?? [],
-    save: async (house, name, value, hosts, env, header) => {
-      await config.addSecret(house, name, { value, hosts, env, header });
-      await applySecrets();
+  const { networkRequests, secretRequests, volumeRequests, scoutSecretRequests, previews } = wireRequests({
+    deps, chat, delivery, scouts, active, botErrors: botError, paused: (house, household) => pausedReason(house, household),
+    network: {
+      policy: (house, pet) => {
+        // A paused workspace's bots get no grant: an approval decided meanwhile, temporary or permanent, finds none.
+        if (pausedReason(house) !== undefined) return undefined;
+        const configured = appliedHousehold?.houses.find(({ name }) => name === house);
+        const own = placed.find((p) => p.house === house && p.pet === pet && profileOf(p).network === "own");
+        if (own) return agentSubjects([own], settingUp)[0]?.policy;
+        return configured?.pets.some(({ name }) => name === pet) ? houseSubject(configured, placed).policy : undefined;
+      },
+      changed: (staged) => enqueue(async () => {
+        if (!appliedHousehold) return new Set<string>();
+        const latest = await config.load();
+        lastRead = latest;
+        // Only network settings change here: approvals and expiry never restart pets or their dialogs. A workspace paused,
+        // or one its config as read now would pause, takes nothing new from it (the reload this queues pauses it), and no
+        // grant of it is published: the verdict of this read is the one the publication goes by, and the one returned.
+        const paused = new Set(heldHouses.keys());
+        const household = { ...appliedHousehold, houses: appliedHousehold.houses.map((house) => {
+          const now = latest.houses.find(({ name }) => name === house.name);
+          if (now && pausedReason(now, latest) === undefined) return { ...house, network: now.network };
+          paused.add(house.name);
+          return house;
+        }) };
+        // A grant staged for this publication goes into it alone, unless its workspace is paused by this read. Right before
+        // it is used, synchronously: its request not cancelled, the bot that asked still the live one, still admitted (B9's
+        // fence); else it is dropped, never saved. Then saved, then published, in this step (no other publication runs in
+        // between): one that cannot be saved is published nowhere, one whose publication fails is taken back.
+        const carried = staged && !paused.has(staged.house) && staged.stillAsked() ? staged : undefined;
+        carried?.keep();
+        try { await applyPlacement(household, placed, [], { paused }); }
+        catch (error) { try { carried?.drop(); } catch { /* not saved again: the next publication still has none of it in force */ } throw error; }
+        appliedHousehold = household;
+        return paused;
+      }),
     },
-    update: async (house, name, fields, expected) => {
-      // The owner approved this on a card that showed the new hosts: the value is kept for them.
-      await config.updateSecret(house, name, fields, { expected, keptFor: "owner card" });
-      await applySecrets();
-    },
-    remove: async (house, name, expected) => {
-      await config.removeSecret(house, name, expected);
-      await applySecrets();
-    },
-    // A secret's card always at the bot's private home (else the web chat): never typed where others read.
-    choose: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal, undefined, undefined, chat.privateAdmission(house, pet)),
-    notice: (house, pet, text) => chat.secretNotice(house, pet, text),
-    notify: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
-    log: text => events.info(text),
+    applySecrets, applyConfig: () => applyConfig(), forgetRelaunch: (house, pet) => forgetRelaunch(house, pet),
+    applied: () => appliedHousehold, placed: () => placed,
   });
-  // Worked out again at every use: msb reads its config on every call, so its storage can move at any time.
-  pets.protectFolders(() => protectedFolderList(paths));
-  // A bot's requests for host folders: each approved in the chat, applied once the bots it touches finish their turns.
-  const volumeRequests = new VolumeRequests({
-    identities: (house, bots) => Object.fromEntries(bots.map((bot) => [bot, active.name(house, bot) ? records.incarnations.current(house, bot)?.id : undefined])),
-    house: name => appliedHousehold?.houses.find(house => house.name === name),
-    current: async name => (await config.load()).houses.find(house => house.name === name),
-    volumes: () => (appliedHousehold?.houses ?? []).flatMap(house => (house.volumes ?? []).map(volume => ({ ...volume, house: house.name }))),
-    protectedDirs: () => protectedFolders(paths),
-    msbShareCheck: (share) => pets.msbShareCheck(share),
-    write: async (house, name, volume, expected, verify) => {
-      if (volume) await config.putVolume(house, name, { path: volume.path, access: volume.access, bots: volume.bots, note: volume.note }, { create: expected === null, expected, ...(verify ? { verify } : {}) });
-      else await config.removeVolume(house, name, expected ?? undefined);
-      await applyConfig();
-    },
-    affected: async (house, bots) => {
-      const states = await pets.status(placed);
-      return placed.filter(p => p.house === house && (bots.includes(p.pet) || (profileOf(p).volumes === "parent" && bots.includes(profileOf(p).parent!))) && states.some(s => s.house === house && s.pet === p.pet && s.state === "running")).map(p => p.pet);
-    },
-    // A restart with notice supersedes a relaunch waiting for idle: it restarts the VM with the new launch anyway.
-    prepareRestart: (house, pet, notice) => { forgetRelaunch(house, pet); return delivery.prepareRestart(house, pet, undefined, "restart", notice); },
-    admit: (house, pet) => chat.admission(house, pet),
-    choose: (house, pet, card, signal, at) => chat.ownerCard(house, pet, card, signal, undefined, undefined, at),
-    notify: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
-    log: text => events.info(text),
-    botErrors: botError,
-  });
-  // Its text quotes the calling bot's reason, inline: a relay.
-  const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text,"relay",chat.privateAdmission(c.house,c.pet)))throw new Error("The scout has no private chat to ask in");},text=>events.info(text));
-  chat.setSecretRequests({handle:async input=>await scoutSecretRequests.handle(input)||await secretRequests.handle(input)});
-  // A preview dials into its VM with msb exec, started through every check a launch passes (fence, pin, isolation).
-  const previewGateway = new PreviewGateway((machine, port) => dialPreviewVm(machine, port, (args) => pets.msbStream(args)));
-  const previews = new Previews({
-    house: name => appliedHousehold?.houses.find(h => h.name === name),
-    ready: async caller => (await pets.status(placed)).some(p => p.house === caller.house && p.pet === caller.pet && p.state === "running"),
-    open: (caller, port, settings, signal) => previewGateway.open({ machine: petContainer(caller.house, caller.pet), port, ...settings, signal }),
-    admit: (caller) => chat.admission(caller.house, caller.pet),
-    choose: (caller, card, signal, at) => chat.ownerCard(caller.house, caller.pet, card, signal, undefined, undefined, at),
-    notify: (caller, text) => { delivery.send(caller.house, caller.pet, { origin: "internal", text }); },
-    log: (caller, text) => events.info(`bot ${caller.house}/${caller.pet}: preview ${text}`),
-    botErrors: botError,
-  });
-  pets.onBeforeStop((house, pet) => previews.closePet({ house, pet }));
   pets.progress.onSlow = operation => {
     const target = operation.house && operation.pet ? `bot ${operation.house}/${operation.pet}` : "Household";
     const text = `${target}: still waiting for ${operation.phase} after ${Math.floor(operation.elapsedMs / 1000)}s${state === "starting" ? "; startup is incomplete and scheduled tasks are waiting" : ""}`;
