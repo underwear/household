@@ -4025,6 +4025,31 @@ test("after a restart, what a bot or a sideworker was answering when Household s
   }
 });
 
+test("after a restart, a bot whose VM ran on through it keeps what it was answering: no notice that no reply will come, and its turn's end answers it", async () => {
+  const { paths, config, deps, channels, runtime, network } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await connect(config, "work");
+  const key = channelKey((await config.load()).houses[0]!.channels[0]!);
+  // Its VM runs from the first start on, and is kept by the next.
+  await (await startDaemon(deps)).stop();
+  deps.messages.add("work", "sibling", { origin: "chat", text: "sleep then reply", place: petPlaceKey("sibling", key) }, "delivered");
+  const daemon = await startDaemon({ ...deps, network: network() });
+  try {
+    expect(runtime.calls.filter((call) => call === "run household.work.sibling")).toHaveLength(1); // kept, not started anew
+    const channel = channels.get("work")!;
+    await Bun.sleep(200);
+    expect(channel.calls.filter((call) => call.includes("Household restarted while answering"))).toEqual([]);
+    expect(deps.messages.unfinished("work", "sibling").map((message) => message.status)).toEqual(["delivered"]);
+    await postEvent(paths, "sibling", { hook_event_name: "Stop", last_assistant_message: "SLEEP-DONE" });
+    await waitFor(() => deps.messages.unfinished("work", "sibling").length === 0, 4_000);
+    expect(channel.calls.filter((call) => call.includes("Household restarted while answering"))).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test("a bot on a sign-in key with no token on this Household runs (its calls refused), and status and doctor say the key needs signing in", async () => {
   const { paths, runtime, deps } = setup();
   runtime.output = () => READY;

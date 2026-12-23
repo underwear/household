@@ -386,6 +386,82 @@ test("mailboxes a reload makes before the chat routes to them fail and tell what
   }
 });
 
+test("a bot whose VM ran on through the restart keeps what it had been given: its turn answers it, and nobody is told it was lost", async () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "sleep then reply", origin: "chat", place: "c1" }, "delivered");
+  let idle = false;
+  const { delivery, pet, updates, clock } = setup({ store, idle: async () => idle });
+  try {
+    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+    delivery.tellInterrupted([{ house: "work", pet: "chair" }]);
+    expect(updates.filter((update) => update.kind === "failed")).toEqual([]);
+    expect(store.unfinished("work", "chair").map((message) => message.status)).toEqual(["delivered"]);
+    // Busy past the quiet wait: still its own.
+    clock.tick(60_000);
+    await Bun.sleep(5);
+    expect(updates.filter((update) => update.kind === "failed")).toEqual([]);
+    // Its turn ends: what it had been given is answered.
+    await delivery.onPayload("work", "chair", { kind: "turn-finished", text: "SLEEP-DONE" });
+    idle = true;
+    clock.tick(120_000);
+    await Bun.sleep(5);
+    expect(store.unfinished("work", "chair")).toEqual([]);
+    expect(updates.filter((update) => update.kind === "failed")).toEqual([]);
+  } finally {
+    delivery.stop();
+  }
+});
+
+test("a bot whose VM ran on through the restart, its turn lost meanwhile (idle, unanswered), has its person told once", async () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  const { delivery, pet, updates, clock } = setup({ store, idle: async () => true });
+  try {
+    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+    delivery.tellInterrupted([{ house: "work", pet: "chair" }]);
+    expect(updates.filter((update) => update.kind === "failed")).toEqual([]);
+    clock.tick(60_000);
+    await waitFor(() => updates.some((update) => update.kind === "failed"));
+    clock.tick(60_000);
+    await Bun.sleep(5);
+    expect(updates.filter((update) => update.kind === "failed")).toMatchObject([{ kind: "failed", why: "interrupted", messages: [{ text: "given" }] }]);
+    expect(store.unfinished("work", "chair")).toEqual([]);
+  } finally {
+    delivery.stop();
+  }
+});
+
+test("a bot whose VM ran on through the restart, then restarted (or a new session), has its person told what it had been given is lost", async () => {
+  for (const end of ["restarted", "session"] as const) {
+    const store = new SqliteStore(":memory:");
+    store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+    const { delivery, pet, updates } = setup({ store, idle: async () => false });
+    try {
+      delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+      delivery.tellInterrupted([{ house: "work", pet: "chair" }]);
+      if (end === "restarted") delivery.restarted("work", "chair");
+      else await delivery.onPayload("work", "chair", { kind: "session-started" });
+      expect(updates.filter((update) => update.kind === "failed")).toMatchObject([{ kind: "failed", why: "interrupted", messages: [{ text: "given" }] }]);
+      expect(store.unfinished("work", "chair")).toEqual([]);
+    } finally {
+      delivery.stop();
+    }
+  }
+});
+
+test("a bot this restart started anew (not kept running) has what it had been given told as lost at once", async () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  const { delivery, pet, updates } = setup({ store });
+  try {
+    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+    delivery.tellInterrupted([]);
+    expect(updates.filter((update) => update.kind === "failed")).toMatchObject([{ kind: "failed", why: "interrupted", messages: [{ text: "given" }] }]);
+  } finally {
+    delivery.stop();
+  }
+});
+
 test("a message the channel replays (same ref) is taken once", async () => {
   const { delivery, send, sent } = setup();
   try {

@@ -41,6 +41,13 @@ export class Mailbox {
   /** A quiet scheduled submission is checked against native idle; events invalidate an in-flight probe. */
   cronEpoch = 0;
   cancelCronWatch?: () => void;
+  /**
+   * What it had been given before Household restarted, its VM kept running through it (`Delivery.tellInterrupted`): its
+   * turn may still answer them. Followed until it does, or is seen idle without (`resumedEpoch`: events invalidate a look).
+   */
+  readonly resumed = new Set<number>();
+  resumedEpoch = 0;
+  cancelResumedWatch?: () => void;
   /** Being typed into the agent right now: an edit can no longer change them. */
   sending: Message[] = [];
   /** Batches typed (or being typed), oldest first, as their text, until the agent says it took them. */
@@ -144,6 +151,8 @@ export class Mailbox {
   close(): void {
     this.cancelCronWatch?.();
     this.cronEpoch++;
+    this.cancelResumedWatch?.();
+    this.resumedEpoch++;
     for (const asking of this.asking) asking.controller.abort();
     this.dialogState.clear();
     this.retry.cancel();

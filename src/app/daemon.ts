@@ -2106,8 +2106,6 @@ export async function startDaemon(deps: DaemonDeps) {
       // owner reads its history and writes there, what they write kept for its bots, which wait as any that can't run.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
-      // What the bots were answering as Household stopped is told now that the chat knows their places, never before.
-      delivery.tellInterrupted();
       // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
       // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
       void approvalService.closeOldCards((record, card) => {
@@ -2148,7 +2146,11 @@ export async function startDaemon(deps: DaemonDeps) {
       // Not the reload's failure: a kept VM has no gateway token, so it reaches nothing meanwhile; a pet not placed on
       // a VM (its name taken, or its VM no longer the one read) is tried again on the next reload.
       for (const { house, pet, what, error } of failed) logFailure(() => `bot ${house}/${pet}: ${what === "stop" ? "not in the config, and its VM could not be stopped" : "not started"}: ${loggable(error)}`);
-      await pets.progress.run("checking existing agent dialogs", () => delivery.adopt(wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && still(pet))));
+      const kept = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && still(pet));
+      await pets.progress.run("checking existing agent dialogs", () => delivery.adopt(kept));
+      // What the bots were answering as Household stopped is told now that the chat knows their places and the bots are
+      // placed, never before; a bot whose VM ran on through it (kept, not restarted) may still answer it: followed instead.
+      delivery.tellInterrupted(kept.filter((pet) => !failed.some((each) => each.house === pet.house && each.pet === pet.pet)));
       const resuming = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && delivery.isSuspended(pet.house, pet.pet) && still(pet));
       const ready = [...await announceStarted(started.filter(still)), ...await pets.awaitReady(resuming)];
       // Complete: nothing of this reload is awaited from here. Its inboxes run as configured, a recovered workspace's
