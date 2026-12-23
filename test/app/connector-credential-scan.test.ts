@@ -168,11 +168,11 @@ test("mail's connector routes: each answered, none ever carries an IMAP or SMTP 
   // Write-only: an edit leaving both passwords empty keeps them.
   expect((await call("PUT", `${base}/${id}`, { ...config, title: "Edited", imap: { ...endpoint, password: "" }, smtp: { ...config.smtp, password: "" } })).status).toBe(200);
   expect((await call("POST", `${base}/test`, { id, config: { ...config, imap: { ...endpoint, password: "" }, smtp: { ...config.smtp, password: "" } } })).status).toBe(200);
-  // A send waiting for the owner, decided over the route.
+  // A send waiting for the owner: listed on the routes (decided under Approvals, never here).
   const sending = service.sendMessage({ house: "home", pet: "alice" }, id, { clientRequestId: "scan", to: ["recipient@example.test"], subject: "Hi", text: "Body" });
   await waitFor(() => service.list("home").sends.some((s) => s.state === "pending"));
-  const pending = service.list("home").sends.find((s) => s.state === "pending")!;
-  expect((await call("POST", `${base}/sends/${pending.id}`, { decision: "denied" })).status).toBe(200);
+  expect((await call("GET", base)).json().sends).toHaveLength(1);
+  service.cancelSend({ house: "home", pet: "alice" }, service.list("home").sends[0]!.id);
   await sending;
   expect((await call("GET", base)).status).toBe(200);
   expect((await call("DELETE", `${base}/${id}`)).status).toBe(200);

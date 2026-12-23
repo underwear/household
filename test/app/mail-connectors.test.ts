@@ -2,7 +2,7 @@ import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/conn
 import { expect, test } from "bun:test";
 import { MailConnectors, type MailApproval } from "../../src/app/mail-connectors";
 import { mailConnectorTools } from "../../src/app/mail-connector-tools";
-import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
+import { MAIL_CONNECTOR_ROUTES, mailConnectorRoutes } from "../../src/app/mail-connector-routes";
 import { mailApprovalCard, mailApprovalResult, mailCardOf } from "../../src/app/mail-approval";
 import { mailConnectionSchema } from "../../src/core/mail-connectors";
 import { HouseholdError } from "../../src/core/errors";
@@ -253,7 +253,6 @@ test("approval/withdrawal race closes before SMTP and another bot cannot cancel"
   const s = setup(), id = await s.connect("approval", { pets: ["alice", "bob"] });
   const call = s.service.sendMessage(caller, id, message()), p = await s.pending();
   expect(() => s.service.cancelSend({ ...caller, pet: "bob" }, p.id)).toThrow("unavailable");
-  await expect(s.service.decide("other", p.id, "approved")).rejects.toThrow("not found");
   const approving = s.decide(p.id, "approve");
   s.service.cancelSend(caller, p.id);
   expect(await approving).toMatchObject({ ended: "cancelled" });
@@ -307,14 +306,20 @@ test("config change while waiting invalidates the exact approval", async () => {
   expect(s.calls.some(c => c.op === "send")).toBe(false);
 });
 
-test("mail routes require known workspace and exact methods; owner can deny pending send", async () => {
+test("mail routes require known workspace and exact methods; an email waiting is decided under Approvals only, never on the mail routes", async () => {
   const s = setup(), id = await s.connect(), routes = mailConnectorRoutes(s.service);
   expect(await routes(new Request("http://localhost/unrelated"))).toBeUndefined();
   expect((await routes(new Request("http://localhost/api/houses/home/connectors/mail")))!.headers.get("cache-control")).toBe("no-store");
   await expect(routes(new Request("http://localhost/api/houses/missing/connectors/mail"))).rejects.toThrow("Workspace");
   const call = s.service.sendMessage(caller, id, message()), p = await s.pending();
-  const response = await routes(new Request(`http://localhost/api/houses/home/connectors/mail/sends/${p.id}`, { method: "POST", body: JSON.stringify({ decision: "denied" }) }));
-  expect(response!.status).toBe(200); expect((await call).state).toBe("denied");
+  // The old decision route is gone: not one of the routes this router answers, and nothing decided by it.
+  expect(MAIL_CONNECTOR_ROUTES.some((route) => route.method === "POST" && route.pattern.test(`/api/houses/home/connectors/mail/sends/${p.id}`))).toBe(false);
+  const response = await routes(new Request(`http://localhost/api/houses/home/connectors/mail/sends/${p.id}`, { method: "POST", body: JSON.stringify({ decision: "approved" }) }));
+  expect(response?.status ?? 404).not.toBe(200);
+  expect(s.store.approvals.get(p.id)!.state).toBe("pending");
+  await s.decide(p.id, "deny");
+  expect((await call).state).toBe("denied");
+  expect(s.calls.some(c => c.op === "send")).toBe(false);
 });
 
 test("send tools use full connector prefix and approval escapes untrusted content", async () => {

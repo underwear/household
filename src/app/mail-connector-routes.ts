@@ -10,9 +10,8 @@ export const MAIL_CONNECTOR_ROUTES: readonly RouteEntry[] = [
   { method: "GET", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail$/ },
   { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail$/ },
   { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/test$/ },
-  { method: "POST", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/sends\/[^/]+$/ },
-  { method: "PUT", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/(?!(?:sends|test)$)[^/]+$/ },
-  { method: "DELETE", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/(?!(?:sends|test)$)[^/]+$/ },
+  { method: "PUT", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/(?!test$)[^/]+$/ },
+  { method: "DELETE", pattern: /^\/api\/houses\/[^/]+\/connectors\/mail\/(?!test$)[^/]+$/ },
 ];
 
 export function mailConnectorRoutes(connectors: MailConnectors) {
@@ -33,12 +32,8 @@ export function mailConnectorRoutes(connectors: MailConnectors) {
       if (!parsed.success) throw new HouseholdError("Invalid mail test request");
       return json(await connectors.test(house, parsed.data.config, parsed.data.id));
     }
-    if (action === "sends" && target && request.method === "POST") {
-      const parsed = z.strictObject({ decision: z.enum(["approved", "denied", "cancelled"]) }).safeParse(await body());
-      if (!parsed.success) throw new HouseholdError("Choose approve, deny or cancel");
-      return json(await connectors.decide(house, decodeURIComponent(target), parsed.data.decision));
-    }
-    if (action && !target && !["sends", "test"].includes(action)) {
+    // An email waiting for approval is decided where every approval is (`/api/approvals`), never here.
+    if (action && !target && action !== "test") {
       if (request.method === "PUT") return json(await connectors.save(house, await body(), decodeURIComponent(action)));
       if (request.method === "DELETE") { connectors.disconnect(house, decodeURIComponent(action)); return json({ ok: true }); }
     }
