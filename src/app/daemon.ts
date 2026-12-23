@@ -90,12 +90,14 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { memoryTools } from "./memory-tools";
 import { cronTools } from "./cron-tools";
 import type { AgentAdapter } from "../core/agent";
-import { DEFAULT_AGENT, hostKeepers, hostLoginRefresher, isMarkerOf, knownAgents, placeEffective, readiness, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, hostKeepers, hostLoginRefresher, knownAgents, knownCredentialSources, placeEffective, readiness, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
-import { SubscriptionKeys, type Keeper } from "./subscription-keys";
+import { SubscriptionKeys } from "./subscription-keys";
+import { codeSignin, configKeys, keepersOf, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
+import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
@@ -115,7 +117,6 @@ import { webRoutes, type ApiHandler } from "./web-routes";
 import { Onboarding } from "./onboarding";
 import { startDeviceLogin } from "./codex-login";
 import { codexSigninInfo, dedicatedAuthRoot } from "./codex-auth-backup";
-import { ClaudeSignins, claudeAuthRoot, SigninState, SigninStore, signinReminder, startClaudeRefresh, UTILITY_SUBJECT, utilitySubject, type SigninPhase, type SigninVm } from "./claude-signins";
 import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, migrateHousehold } from "./migrations";
 import { volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
@@ -753,19 +754,16 @@ export async function startDaemon(deps: DaemonDeps) {
     close:()=>scouts.end(r,"cancelled"),
   };}});
   const histories = new History((house, pet) => chat.conversation(house, pet), records, history);
-  // Claude sign-ins: made and renewed by Claude Code in throwaway VMs that reach only Claude's sign-in hosts.
-  const signinStore = new SigninStore(claudeAuthRoot(paths.configFile));
-  const signinState = new SigninState();
-  // The harness Household's own sign-ins run on: its sign-in VMs, and the keys its marker names.
-  const signinAgent = agents.get("claude-code-tmux");
+  // The credential sources (each harness's sign-ins), started once. A source that signs in or renews in a throwaway VM
+  // boots one of its harness's, reaching that source's sign-in hosts alone.
   const utilities = new Map<string, SubjectSpec & { subject: AgentSubject }>();
-  const launchSigninVm = async (mode: "signin" | "renew", progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
+  const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
     if (!appliedHousehold) throw new HouseholdError("Household is still starting: try again in a moment");
-    if (appliedHousehold.houses.some((house) => house.name === UTILITY_SUBJECT)) throw new HouseholdError(`a workspace is named '${UTILITY_SUBJECT}', which Household keeps for its own sign-in VMs: rename it to sign in to Claude`);
-    const adapter = signinAgent;
-    if (!adapter) throw new HouseholdError("this Household has no Claude Code harness");
+    if (appliedHousehold.houses.some((house) => house.name === UTILITY_SUBJECT)) throw new HouseholdError(`a workspace is named '${UTILITY_SUBJECT}', which Household keeps for its own sign-in VMs: rename it to sign in to ${source.service}`);
+    const adapter = agents.get(source.harness);
+    if (!adapter) throw new HouseholdError(`this Household has no ${source.harness} harness`);
     const pet = `u-${randomBytes(5).toString("hex")}`;
-    utilities.set(pet, utilitySubject(pet));
+    utilities.set(pet, utilitySubject(pet, source.vmHosts ?? []));
     const network = () => enqueue(async () => { if (appliedHousehold) await applyPlacement(appliedHousehold, placed); });
     const release = async () => { utilities.delete(pet); await network().catch(() => {}); };
     try {
@@ -778,28 +776,20 @@ export async function startDaemon(deps: DaemonDeps) {
       throw error;
     }
   };
-  // Each harness's sign-ins go to their own keeper: the sign-in harness's are renewed in its VMs, the others' on the host.
-  const signinKeeper: Keeper = (options) => startClaudeRefresh(options, { store: signinStore, state: signinState, launch: () => launchSigninVm("renew") });
-  const keepers = new Map([...(signinAgent ? [[signinAgent.name, signinKeeper] as const] : []), ...hostKeepers(paths.configFile, hostLoginRefresher()), ...deps.keepers ?? []]);
+  const credentialKeys = configKeys(config);
+  const sources = startCredentialSources(knownCredentialSources(agents), paths.configFile, (source) => ({
+    keys: credentialKeys,
+    ...(source.vmHosts ? { launch: launchSigninVm(source) } : {}),
+    // A key a sign-in saved takes effect.
+    apply: async () => { await applyConfig(); },
+  }));
+  // Each harness's sign-ins go to their own source's keeper (in its VMs, or on the host).
+  const keepers = new Map([...keepersOf(sources), ...hostKeepers(paths.configFile, hostLoginRefresher()), ...deps.keepers ?? []]);
   const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers);
   liveSubscriptionTokens = () => subscriptionKeys.tokens();
-  const claudeSignins = new ClaudeSignins({
-    store: signinStore,
-    state: signinState,
-    launch: (progress) => launchSigninVm("signin", progress),
-    // A sign-in may replace only a sign-in: never quietly another kind of key (and its bots' harness with it).
-    refuse: async (name) => {
-      const existing = (await config.load()).keys.find((key) => key.name === name);
-      return existing && !isMarkerOf(agents, signinAgent, existing) ? `key '${name}' exists and is not a Claude sign-in: choose another name` : undefined;
-    },
-    saveKey: async (name, value, account) => {
-      const note = `Claude sign-in: ${[account.email, account.orgName].filter(Boolean).join(" · ")}`;
-      if ((await config.load()).keys.some((key) => key.name === name)) await config.updateKey(name, { provider: "anthropic", value, note });
-      else await config.addKey(name, { provider: "anthropic", value, note });
-      // Saved either way: a reload that fails says so in the log, not as a failed sign-in.
-      await applyConfig().catch(() => {});
-    },
-  });
+  const linkSignin = codeSignin(sources);
+  /** Ends every source's sign-ins under way. */
+  const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
   const allowances = new KeyAllowances(records, (text) => events.info(text));
   // When keys and secrets were added and replaced: the config keeps no times, so each reload notes what changed.
@@ -2186,10 +2176,10 @@ export async function startDaemon(deps: DaemonDeps) {
         applySecrets,
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
-        claudeSignins,
-        // Whose each sign-in is: Claude's from Household's own files, ChatGPT's from its own auth.json.
-        signins: (key) => signinStore.infoNow(key) ?? codexSigninInfo(dedicatedAuthRoot(paths.configFile), key),
-        forgetSignin: (key) => signinState.lock(key, () => signinStore.remove(key)), // after any renewal of it
+        ...(linkSignin ? { claudeSignins: linkSignin.flow } : {}),
+        // Whose each sign-in is, from the first source that holds one of that name; ChatGPT's from its own auth.json.
+        signins: (key) => signinInfo(sources, key) ?? codexSigninInfo(dedicatedAuthRoot(paths.configFile), key),
+        forgetSignin: async (key) => { for (const { live } of sources) await live.forget?.(key); }, // each after any renewal of it
         credentialTimes,
         generatedTokens,
         secretValues: () => savedSecrets(),
@@ -2344,7 +2334,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await volumeRequests.stop();
     await previews.stop();
     subscriptionKeys.stop();
-    await claudeSignins.stop();
+    await stopSignins();
     await network.stop();
     denies.stop();
     await chatWatches.stopAll();
@@ -2377,20 +2367,23 @@ export async function startDaemon(deps: DaemonDeps) {
   houseInboxes.start();
   lifecycles?.start();
   const stopSweeping = sweepInboxes(inboxes, events);
-  // A Claude sign-in's last days are said in its bots' chats, once a day (one bot per workspace says it).
+  // A sign-in's last days are said in its bots' chats, once a day (one bot per workspace says it), by a source that reminds.
   const remindSignins = async () => {
     const household = appliedHousehold;
     if (!household) return;
-    for (const key of household.keys.filter((key) => isMarkerOf(agents, signinAgent, key))) {
-      const info = signinStore.infoNow(key.name);
-      const said = `claude-signin.reminded.v1.${key.name}`;
-      const reminder = info && signinReminder(key.name, info, Date.now(), records.get(said));
-      if (!reminder) continue;
-      const tellers = new Map<string, string>();
-      for (const pet of placed) if (pet.key === key.name && roleOf(pet) !== "scout" && !tellers.has(pet.house)) tellers.set(pet.house, pet.pet);
-      for (const [house, pet] of tellers) await chat.notice(house, pet, reminder.text, "notice", "home").catch(() => {});
-      events.info(`Claude sign-in '${key.name}': ${info.endsAt !== undefined && info.endsAt <= Date.now() ? "ended" : "ends soon"}; reminded`);
-      records.set(said, reminder.day);
+    for (const { source, live } of sources) {
+      if (!live.reminder) continue;
+      for (const key of household.keys.filter((key) => namesSource(source, key))) {
+        const info = live.info(key.name);
+        const said = `${source.id}.reminded.v1.${key.name}`;
+        const reminder = info && live.reminder(key.name, info, Date.now(), records.get(said));
+        if (!reminder) continue;
+        const tellers = new Map<string, string>();
+        for (const pet of placed) if (pet.key === key.name && roleOf(pet) !== "scout" && !tellers.has(pet.house)) tellers.set(pet.house, pet.pet);
+        for (const [house, pet] of tellers) await chat.notice(house, pet, reminder.text, "notice", "home").catch(() => {});
+        events.info(`${source.marker.label} '${key.name}': ${info.endsAt !== undefined && info.endsAt <= Date.now() ? "ended" : "ends soon"}; reminded`);
+        records.set(said, reminder.day);
+      }
     }
   };
   const signinReminders = setInterval(() => void remindSignins().catch(() => {}), 60 * 60_000);
@@ -2421,10 +2414,10 @@ export async function startDaemon(deps: DaemonDeps) {
       const closed = control.stop();
       pets.stopWaiting();
       // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops.
-      await Promise.race([signinState.idle(), Bun.sleep(120_000)]);
+      await Promise.race([Promise.all(sources.map(({ live }) => live.idle?.())), Bun.sleep(120_000)]);
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       subscriptionKeys.stop();
-      await claudeSignins.stop();
+      await stopSignins();
       await chatWatches.stopAll();
       await chat.stop();
       delivery.stop();

@@ -9,6 +9,9 @@
  * dying at once; the refresh token ends about 29 days after the sign-in, renewals not moving that day.
  */
 
+import type { SubscriptionMarker } from "../../core/agent";
+import type { SigninVmExec } from "../../core/credential-source";
+
 /** A key's value for a sign-in Household holds: a reference, no credential (the tokens stay in Household's files). */
 export const SIGNIN_PREFIX = "claude-signin:";
 
@@ -18,6 +21,9 @@ export function parseSigninMarker(value: string): string | undefined {
   const org = value.slice(SIGNIN_PREFIX.length);
   return /^[A-Za-z0-9_-]{1,128}$/.test(org) ? org : undefined;
 }
+
+/** How the harness tells a key of a sign-in Household holds from a credential (`AgentAdapter.subscription`). */
+export const SIGNIN_MARKER: SubscriptionMarker = { prefix: SIGNIN_PREFIX, account: parseSigninMarker, label: "Claude sign-in", withoutToken: "empty" };
 
 /** The scopes a bot's claude is told its token has (`CLAUDE_CODE_OAUTH_SCOPES`): enough for claude.ai connectors. */
 export const SIGNIN_SCOPES = "user:inference user:mcp_servers";
@@ -84,7 +90,7 @@ export function parseStatus(text: string): ClaudeAccount | undefined {
 }
 
 /** A command in the throwaway VM, as the agent user: its exit and output. */
-export type VmExec = (command: string[], stdin?: string, timeoutMs?: number) => Promise<{ ok: boolean; output: string }>;
+export type VmExec = SigninVmExec;
 
 const LOGIN_SESSION = "signin";
 const CONFIG = "/home/agent/.household-signin";
