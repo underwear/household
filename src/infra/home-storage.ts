@@ -62,14 +62,15 @@ export type Settled = { stage: RestoreStage; removedCopy: boolean; putBack?: tru
 
 /**
  * Settles what restores cut off left in `root`, only while no restore runs (under the backup lock, or at a daemon's
- * start): the restore's own copy removed; the old home it moved aside put back when its home is missing, else kept,
- * never deleted (the owner decides); the stage removed once nothing is left in it.
+ * start): the restore's own copy removed; the old home it moved aside put back only when `mayPutBack` says the home is
+ * still that restore's to recover (its own `--abandon`) and the home is missing, else kept, never deleted (the owner
+ * decides: the name may be another bot's by now); the stage removed once nothing is left in it.
  */
-export function settleRestoreStages(root: string): Settled[] {
+export function settleRestoreStages(root: string, mayPutBack: (volume: string) => boolean = () => false): Settled[] {
   return restoreStages(root).map((stage) => {
     for (const part of STAGED_COPY) rmSync(join(stage.path, part), { recursive: true, force: true });
     let putBack = false;
-    if (stage.previous && stage.target && !lstatSync(stage.target, { throwIfNoEntry: false })) {
+    if (stage.previous && stage.target && stage.volume && mayPutBack(stage.volume) && !lstatSync(stage.target, { throwIfNoEntry: false })) {
       renameSync(stage.previous, stage.target);
       putBack = true;
     }

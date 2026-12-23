@@ -2364,7 +2364,8 @@ export async function startDaemon(deps: DaemonDeps) {
       if (size && free !== null && free < size.bytes + 1024 ** 3) throw new HouseholdError(`not enough free space to copy ${target.house}/${target.name}'s home (it takes ${Math.ceil(size.bytes / 1024 ** 2)} MiB): free some, then run the export again`);
     }
     mkdirSync(join(paths.stateDir, STAGING_DIR), { recursive: true, mode: 0o700 });
-    const dir = mkdtempSync(join(paths.stateDir, STAGING_DIR, "save-"));
+    // Named for the export it copies for (its lock's nonce): a sweep, and doctor, leave it while that export runs.
+    const dir = mkdtempSync(join(paths.stateDir, STAGING_DIR, `save-${nonce}-`));
     const file = join(dir, "copy.tar");
     let frozen: readonly string[] = [];
     try {
