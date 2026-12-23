@@ -34,6 +34,6 @@ Import refuses to overwrite an existing Household. `--force` replaces it: your c
 
 ### Data Household can't use
 
-A backup can hold something the restoring Household has no use for: sign-in data of a harness this version doesn't have, data newer than it reads, or a home or shared skills of a bot or workspace the restored settings don't have. Household never drops that and never puts it where it would be used. It parks it in its own state folder, out of reach of every bot, and `house status` and `house doctor` list it until you decide. A later backup carries parked data along. To use it, update Household, or sign in again where you're told to.
+A backup can hold something the restoring Household has no use for: sign-in data of a harness this version doesn't have, data newer than it reads, or a home or shared skills of a bot or workspace the restored settings don't have. Household never drops that and never puts it where it would be used. It parks it in its own state folder, out of reach of every bot, and `house status` and `house doctor` list it, each with its folder. A later backup carries parked data along. To use it, update Household, or sign in again where you're told to. If you don't need it, delete its folder; commands to restore or remove parked data are coming.
 
 ⚠️ When you move, stop Household on the old machine before you start it on the new one. Otherwise both would answer the same bots.

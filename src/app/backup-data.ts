@@ -67,8 +67,8 @@ export function readDataFile(contributor: FilesContributor, root: string, file: 
   return content;
 }
 
-/** What a restore of `file` into `root` sets aside first when it is there: its first segment (its key's folder, or the file). */
-export const dataTarget = (root: string, file: DataFile) => join(root, file.path.split("/")[0]!);
+/** What a restore of `file` into `root` sets aside first when it is there (`DataFile.aside`: its key's folder, or the file). */
+export const dataTarget = (root: string, file: DataFile) => join(root, file.aside);
 
 /** Where `file` goes in `root`: nothing on the way there but plain folders. */
 export function assertDataDestination(contributor: FilesContributor, root: string, file: DataFile): void {

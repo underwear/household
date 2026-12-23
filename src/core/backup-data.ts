@@ -45,15 +45,23 @@ export function validRelative(path: string): boolean {
   return segments.length <= MAX_SEGMENTS && segments.every((segment) => SEGMENT.test(segment) && !/^\.+$/.test(segment) && segment.trimEnd() === segment);
 }
 
-/** One file of a contributor's: where it is in its folder, and the key it is of when its path has one. */
-export interface DataFile { path: string; key?: BackupKey }
+/**
+ * One file of a contributor's: where it is in its folder, the key it is of when its path has one, and what a restore
+ * sets aside when something is in its way (`aside`): its path up to its key's segment (the key's own folder), or the
+ * file itself for a path without one.
+ */
+export interface DataFile { path: string; key?: BackupKey; aside: string }
 
 /** The files `data` names for `keys` (its keys in the config): one per path without `{key}`, one per key with it. */
 export function expandPaths(data: Pick<BackupFiles, "paths">, keys: readonly BackupKey[]): DataFile[] {
   return data.paths.flatMap((path) => {
     const segments = path.split("/");
-    if (!segments.includes(KEY_SEGMENT)) return [{ path }];
-    return keys.map((key) => ({ path: segments.map((segment) => (segment === KEY_SEGMENT ? key.name : segment)).join("/"), key }));
+    const at = segments.indexOf(KEY_SEGMENT);
+    if (at < 0) return [{ path, aside: path }];
+    return keys.map((key) => {
+      const named = segments.map((segment) => (segment === KEY_SEGMENT ? key.name : segment));
+      return { path: named.join("/"), key, aside: named.slice(0, at + 1).join("/") };
+    });
   });
 }
 

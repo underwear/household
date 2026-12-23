@@ -1,5 +1,6 @@
-import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { validRelative } from "../core/backup-data";
 import { HouseholdError } from "../core/errors";
 import { copyPlainTree } from "../infra/plain-tree";
 import { indexedFiles, PARKED_INDEX, parkedRoot, parseParkedIndex, readParked, type ParkedEntry, type ParkedIndex, type ParkedReason } from "../infra/parked-data";
@@ -21,23 +22,36 @@ export function parkedLine(dir: string, index: ParkedIndex, entry: ParkedEntry):
   return `parked: ${entry.label}${whose}, ${entry.files.length} file(s) from the backup made ${index.archive.created} by Household ${index.archive.household}, in ${join(dir, entry.name)}: ${REASONS[entry.reason]}`;
 }
 
-/** What `house status` and `house doctor` say of the parked data in the state dir: one line per entry, and what cannot be read. */
-export function parkedLines(stateDir: string): string[] {
+/** A line of what is parked; `unreadable`: a folder that cannot be read, which an export refuses to leave out. */
+export interface ParkedFinding { text: string; unreadable?: true }
+
+/** What `house status` and `house doctor` say of the parked data in the state dir: one per entry, and each folder that cannot be read. */
+export function parkedFindings(stateDir: string): ParkedFinding[] {
   const root = parkedRoot(stateDir);
+  const unreadable = (dir: string, why: string): ParkedFinding => ({ text: `parked data in ${dir} cannot be read (${why}): an export refuses until it is fixed or moved out of ${root}`, unreadable: true });
   let restores;
-  try { restores = readParked(root); } catch (error) { return [`parked data in ${root} cannot be read (${(error as NodeJS.ErrnoException).code ?? "error"})`]; }
-  return restores.flatMap((each) => "problem" in each
-    ? [`parked data in ${join(root, each.restore)} cannot be read: ${each.problem}`]
-    : each.index.entries.map((entry) => parkedLine(join(root, each.restore), each.index, entry)));
+  try { restores = readParked(root); } catch (error) { return [unreadable(root, (error as NodeJS.ErrnoException).code ?? "error")]; }
+  return restores.flatMap((each): ParkedFinding[] => {
+    const dir = join(root, each.restore);
+    if ("problem" in each) return [unreadable(dir, each.problem)];
+    if (!restoreName(each.restore)) return [unreadable(dir, "its name is not one a backup takes: rename it to plain letters, digits, dots and dashes")];
+    return each.index.entries.map((entry) => ({ text: parkedLine(dir, each.index, entry) }));
+  });
 }
+
+/** `parkedFindings`, as lines. */
+export const parkedLines = (stateDir: string): string[] => parkedFindings(stateDir).map((finding) => finding.text);
+
+/** Whether `name` may name a restore folder: one plain segment (the manifest's `parked` takes no other). */
+const restoreName = (name: string) => validRelative(name) && !name.includes("/");
 
 /**
  * The restore folder `from` (an archive's, or the state dir's) copied into new folder `to` as it is, checked whole: a
- * plain tree (no link anywhere), an index Household reads, and exactly the files it lists. Its index; `where` names it
- * in the refusal.
+ * plain tree (no link anywhere), an index Household reads, and exactly the files it lists (a dotfile, never Household's,
+ * is left out and told to `dotfile`). Its index; `where` names it in the refusal.
  */
-export function copyParked(from: string, to: string, where: string): ParkedIndex {
-  const copied = copyPlainTree(from, to);
+export function copyParked(from: string, to: string, where: string, dotfile: (path: string) => void = () => {}): ParkedIndex {
+  const copied = copyPlainTree(from, to, "", dotfile);
   const index = copied.includes(PARKED_INDEX) ? parseParkedIndex(readFileSync(join(to, PARKED_INDEX), "utf8")) : undefined;
   const listed = index ? indexedFiles(index) : [];
   if (!index || listed.length !== copied.length || !listed.every((file) => copied.includes(file))) {
@@ -48,16 +62,19 @@ export function copyParked(from: string, to: string, where: string): ParkedIndex
 
 /**
  * An export's: the parked data in the state dir, each restore folder copied into `into` as it is (checked whole). One that
- * cannot be read refuses the export: it would be dropped from this backup. Resolves to the folders, by name.
+ * cannot be read, or whose name a backup does not take, refuses the export: it would be dropped from this backup, or
+ * make one its import refuses. Resolves to the folders, by name.
  */
-export function carryParked(stateDir: string, into: string): string[] {
+export function carryParked(stateDir: string, into: string, log: (line: string) => void = () => {}): string[] {
   const root = parkedRoot(stateDir);
   const restores = readParked(root);
   if (restores.length === 0) return [];
   mkdirSync(into, { mode: 0o700 });
   return restores.map((each) => {
-    if ("problem" in each) throw new HouseholdError(`parked data in ${join(root, each.restore)} cannot be read (${each.problem}), so it would not be in this backup: move that folder out of ${root} and run the export again`);
-    copyParked(join(root, each.restore), join(into, each.restore), `parked data in ${join(root, each.restore)}`);
+    const dir = join(root, each.restore);
+    if ("problem" in each) throw new HouseholdError(`parked data in ${dir} cannot be read (${each.problem}), so it would not be in this backup: move that folder out of ${root} and run the export again`);
+    if (!restoreName(each.restore)) throw new HouseholdError(`parked data in ${dir} has a name a backup does not take: rename it to plain letters, digits, dots and dashes, then run the export again`);
+    copyParked(dir, join(into, each.restore), `parked data in ${dir}`, (path) => log(`skipped: ${join(dir, path)} (a dotfile, not Household's)`));
     return each.restore;
   });
 }
@@ -66,13 +83,23 @@ export function carryParked(stateDir: string, into: string): string[] {
 export interface Parking { entry: ParkedEntry; from: { dir: string } | { files: Record<string, string> } }
 
 /**
- * Parks `parking` in the state dir, in a new restore folder named `restore` (or that with a suffix, when a folder of that
- * name, in any case, is there already): its files, then its index. Resolves to the folder.
+ * The index a restore would write for `parking`, checked as a reader checks it (names, depths, counts, no two names
+ * one file on any disk): what is parked can always be read back. Asked before anything is restored, so a refusal
+ * changes nothing.
  */
-export function park(stateDir: string, restore: string, archive: ParkedIndex["archive"], parkedAt: string, parking: readonly Parking[]): { dir: string; index: ParkedIndex } {
-  // Checked as a reader checks it, before anything is written: what is parked can always be read back.
+export function planParked(archive: ParkedIndex["archive"], parkedAt: string, parking: readonly Parking[]): ParkedIndex {
   const index = parseParkedIndex(JSON.stringify({ archive, parkedAt, entries: parking.map(({ entry }) => entry) }));
-  if (!index) throw new HouseholdError("what this restore would park is not something Household can record: nothing was parked");
+  if (!index) {
+    throw new HouseholdError("not a Household backup this Household can restore: what it would park cannot be recorded (a name too long or with characters Household does not take, folders deeper than 16, more than 100000 files, or two names that are one file on a case-insensitive disk); nothing was restored");
+  }
+  return index;
+}
+
+/**
+ * Writes the parked data `index` (from `planParked`) records, from `parking`, in a new restore folder named `restore` in
+ * the state dir (or one of its own, when that name is taken): its files, then its index. Resolves to the folder.
+ */
+export function writeParked(stateDir: string, restore: string, index: ParkedIndex, parking: readonly Parking[]): string {
   const root = parkedRoot(stateDir);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const dir = freeName(root, restore);
@@ -89,22 +116,46 @@ export function park(stateDir: string, restore: string, archive: ParkedIndex["ar
     }
   }
   writeFileSync(join(dir, PARKED_INDEX), `${JSON.stringify(index, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-  return { dir, index };
-}
-
-/** Parked restore folder `from` (checked already) placed in the state dir under its own name, or that with a suffix. */
-export function carryIn(stateDir: string, restore: string, from: string): string {
-  const root = parkedRoot(stateDir);
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  const dir = freeName(root, restore);
-  copyPlainTree(from, dir);
   return dir;
 }
 
-/** `name` in `root`, or `name-2`, `name-3`…: the first that names nothing there (lstat finds it whatever its case). */
+/**
+ * Parked restore folder `from` (checked already) placed in the state dir under its own name, or one of its own when that
+ * is taken; nothing, when a folder of that name holds the same files already (the same backup restored again).
+ * Resolves to where it is, and whether it was there already.
+ */
+export function carryIn(stateDir: string, restore: string, from: string): { dir: string; already: boolean } {
+  const root = parkedRoot(stateDir);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const there = join(root, restore);
+  if (sameTree(from, there)) return { dir: there, already: true };
+  const dir = freeName(root, restore);
+  copyPlainTree(from, dir);
+  return { dir, already: false };
+}
+
+/** Whether plain folders `a` and `b` hold the same files, byte for byte (a link or anything else: not the same). */
+function sameTree(a: string, b: string): boolean {
+  const info = lstatSync(b, { throwIfNoEntry: false });
+  if (!info?.isDirectory()) return false;
+  const names = readdirSync(a).sort();
+  const others = readdirSync(b).sort();
+  if (names.length !== others.length || names.some((name, at) => name !== others[at])) return false;
+  return names.every((name) => {
+    const left = lstatSync(join(a, name)), right = lstatSync(join(b, name));
+    if (left.isDirectory()) return right.isDirectory() && sameTree(join(a, name), join(b, name));
+    return left.isFile() && right.isFile() && left.size === right.size && readFileSync(join(a, name)).equals(readFileSync(join(b, name)));
+  });
+}
+
+/**
+ * `name` in `root`, or `name-2`, `name-3`… (cut short to stay a name a backup takes): the first that names nothing there
+ * (lstat finds it whatever its case).
+ */
 function freeName(root: string, name: string): string {
   for (let n = 1; ; n++) {
-    const dir = join(root, n === 1 ? name : `${name}-${n}`);
+    const suffix = n === 1 ? "" : `-${n}`;
+    const dir = join(root, `${name.slice(0, 128 - suffix.length).trimEnd()}${suffix}`);
     if (!lstatSync(dir, { throwIfNoEntry: false })) return dir;
   }
 }

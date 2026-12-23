@@ -8,7 +8,7 @@ import { householdConfig } from "./kinds";
 import { snapshotDatabase } from "../infra/db-snapshot";
 import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
-import { BACKUP, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded } from "./backup";
+import { BACKUP, parseManifest, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded } from "./backup";
 import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
@@ -28,7 +28,7 @@ import { homeVolume } from "./homes";
  * Resolves to the archive and its size.
  */
 export async function exportHousehold(
-  { paths, runtime, log, now = () => new Date(), tmpDir }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), tmpDir, contributors = backupContributors(knownCredentialSources()) }: BackupDeps,
   file?: string,
   signal?: AbortSignal,
 ): Promise<{ file: string; bytes: number }> {
@@ -75,7 +75,7 @@ export async function exportHousehold(
     const data: ManifestData[] = [];
     const excluded: ManifestExcluded[] = [];
     mkdirSync(join(staging, BACKUP.data));
-    for (const contributor of backupContributors(knownCredentialSources())) {
+    for (const contributor of contributors) {
       if (contributor.data.kind === "excluded") {
         excluded.push({ id: contributor.id, label: contributor.data.label, why: contributor.data.why });
         continue;
@@ -89,7 +89,7 @@ export async function exportHousehold(
       data.push({ id: contributor.id, version: contributor.data.version, label: contributor.data.label, files: files.map((file) => file.path) });
     }
     // Parked data goes on as it is: never dropped by a backup.
-    const parked = carryParked(paths.stateDir, join(staging, BACKUP.parked));
+    const parked = carryParked(paths.stateDir, join(staging, BACKUP.parked), log);
     if (parked.length) log(`${BACKUP.parked}: ${parked.length} folder(s) of parked data carried on`);
     mkdirSync(join(staging, BACKUP.volumes));
     for (const house of household.houses) {
@@ -125,6 +125,8 @@ export async function exportHousehold(
     signal?.throwIfAborted();
     if (sideworkerBackupStamp(paths.database) !== workerStamp) throw new HouseholdError("A sideworker started during export; close all sideworkers and retry the export.");
     const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked };
+    // Read back as an import reads it: a backup this Household's own import would refuse is none.
+    parseManifest(JSON.stringify(manifest));
     writeFileSync(join(staging, BACKUP.manifest), `${JSON.stringify(manifest)}\n`);
     await packDir(staging, target);
     return { file: target, bytes: statSync(target).size };

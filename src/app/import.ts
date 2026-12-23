@@ -20,7 +20,7 @@ import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
 import { assertDataDestination, backupContributors, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, validRelative } from "../core/backup-data";
-import { carryIn, copyParked, park, parkedLine, type Parking } from "./parked";
+import { carryIn, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
 import { knownCredentialSources } from "./agents";
@@ -60,7 +60,7 @@ const databaseFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`];
  * plain form) is always removed.
  */
 export async function importHousehold(
-  { paths, runtime, log, now = () => new Date(), tmpDir }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), tmpDir, contributors = backupContributors(knownCredentialSources()) }: BackupDeps,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},
 ): Promise<void> {
@@ -92,7 +92,9 @@ export async function importHousehold(
     const database = entry(BACKUP.database);
     const tars = new Set(readdirSync(entry(BACKUP.volumes, "dir")));
     // Each checked whole by copying it (a link anywhere is refused): what is restored later is that clean copy.
-    const checked = (dir: string, to = join(staging, dir)) => ({ dir: to, files: copyPlainTree(entry(dir, "dir"), to) });
+    /** A dotfile in a folder copied for parking: never Household's, left out, said. */
+    const skipped = (dir: string) => (path: string) => log(`skipped: ${dir}/${path} (a dotfile, not Household's)`);
+    const checked = (dir: string, to = join(staging, dir), dotfile: (path: string) => void = skipped(dir)) => ({ dir: to, files: copyPlainTree(entry(dir, "dir"), to, "", dotfile) });
     const tls = checked(BACKUP.tls);
     for (const name of tls.files) if (!TLS_FILES.includes(name)) log(`ignored: ${BACKUP.tls}/${name} (a backup carries only the CA)`);
     const ca = tls.files.filter((name) => TLS_FILES.includes(name));
@@ -135,7 +137,6 @@ export async function importHousehold(
     }
     // The contributors' data their declarations put in a backup (core/backup-data.ts), checked before any change: from
     // format 5 as its manifest lists it, under `data/<id>/`; before, at a legacy contributor's own folder's name.
-    const contributors = backupContributors(knownCredentialSources());
     /** Lines said once the restore is done: what the owner signs in to again. */
     const notes: string[] = [];
     const restoresOf = (contributor: FilesContributor, from: string) => {
@@ -148,7 +149,8 @@ export async function importHousehold(
     };
     let auth: ReturnType<typeof restoresOf>;
     if (manifest.format === BACKUP.format) {
-      const data = checked(BACKUP.data);
+      // It holds exactly the files its manifest lists: a dotfile there is no Household's either.
+      const data = checked(BACKUP.data, join(staging, BACKUP.data), (path) => { throw new HouseholdError(`not a Household backup: ${BACKUP.data}/${path} is not in its manifest`); });
       const listed = manifest.data.flatMap((archived) => archived.files.map((path) => `${archived.id}/${path}`));
       if (listed.length !== data.files.length || !listed.every((path) => data.files.includes(path))) {
         throw new HouseholdError(`not a Household backup: ${BACKUP.data}/ does not hold what its manifest lists`);
@@ -168,14 +170,16 @@ export async function importHousehold(
         }
         return restoresOf(contributor, from);
       });
-      // A contributor the Household that made it did not have: its keys sign in again.
+      // A contributor the Household that made it did not have (or left out on purpose, said below): its keys sign in again.
       for (const contributor of filesContributors(contributors)) {
-        if (manifest.data.some((archived) => archived.id === contributor.id)) continue;
+        if (manifest.data.some((archived) => archived.id === contributor.id) || manifest.excluded.some((left) => left.id === contributor.id)) continue;
         for (const key of contributor.keys(household.keys)) notes.push(`${contributor.data.label} ${key.name}: not in this backup (the Household that made it did not have it): sign in again`);
       }
       // One a backup leaves out on purpose: so do its keys.
       for (const left of manifest.excluded) {
-        for (const key of contributors.find((each) => each.id === left.id)?.keys(household.keys) ?? []) notes.push(`${left.label} ${key.name}: not in backups, on purpose: sign in again`);
+        // Named as this Household names it: an archive's label is only ever shown as the archive's.
+        const contributor = contributors.find((each) => each.id === left.id);
+        for (const key of contributor?.keys(household.keys) ?? []) notes.push(`${contributor!.data.label} ${key.name}: not in backups, on purpose: sign in again`);
       }
     } else {
       auth = filesContributors(contributors).flatMap((contributor) => (contributor.data.legacy ? restoresOf(contributor, join(root, contributor.folder)) : []));
@@ -184,6 +188,7 @@ export async function importHousehold(
     const known = new Set<string>([BACKUP.manifest, BACKUP.config, BACKUP.database, BACKUP.tls, BACKUP.volumes, BACKUP.skills, BACKUP.installKey,
       ...(manifest.format === BACKUP.format ? [BACKUP.data, BACKUP.parked] : filesContributors(contributors).filter((each) => each.data.legacy).map((each) => each.folder))]);
     const prefix = manifest.format === BACKUP.format ? "unknown" : "legacy";
+    for (const name of readdirSync(root).filter((name) => name.startsWith("."))) log(`skipped: ${name} (a dotfile, not Household's)`);
     for (const name of readdirSync(root).filter((name) => !name.startsWith(".") && !known.has(name)).sort()) {
       if (!validRelative(`${prefix}-${name}`)) throw new HouseholdError("not a Household backup: it holds a name Household does not take");
       if (lstatSync(join(root, name)).isDirectory()) {
@@ -204,10 +209,13 @@ export async function importHousehold(
       if (manifest.parked.length) mkdirSync(join(staging, "parked-in"));
       for (const restore of manifest.parked) {
         const dir = join(staging, "parked-in", restore);
-        copyParked(entry(`${BACKUP.parked}/${restore}`, "dir"), dir, `the backup's ${BACKUP.parked}/${restore}`);
+        copyParked(entry(`${BACKUP.parked}/${restore}`, "dir"), dir, `the backup's ${BACKUP.parked}/${restore}`, skipped(`${BACKUP.parked}/${restore}`));
         carried.push({ restore, dir });
       }
     }
+    // What it parks, recorded as a reader reads it, now: a name it cannot record refuses here, before any change.
+    const parkedAt = now();
+    const parkIndex = parking.length ? planParked({ created, household: from.version }, parkedAt.toISOString(), parking) : undefined;
 
     const mine = instanceId(paths.stateDir);
     const blocked: string[] = [];
@@ -224,7 +232,7 @@ export async function importHousehold(
       }
     }
     if (blocked.length > 0) throw new HouseholdError(blocked.join("\n"));
-    const present = [paths.configFile, ...databaseFiles(paths.database), ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...auth.map(({ target }) => target)].filter((path) => existsSync(path));
+    const present = [paths.configFile, ...databaseFiles(paths.database), ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target))].filter((path) => existsSync(path));
     const used: string[] = [];
     for (const { volume } of restore) if (await runtime.volumeHasFiles(volume)) used.push(volume);
     const usedSkills: string[] = [];
@@ -273,15 +281,15 @@ export async function importHousehold(
         log(`${what}: dedicated authentication restored`);
       }
       // Parked: in the state dir, where nothing of it is used; said, until the owner takes it back or removes it.
-      if (parking.length) {
-        const { dir, index } = park(paths.stateDir, `${backupStamp(now())}-${randomBytes(2).toString("hex")}`, { created, household: from.version }, now().toISOString(), parking);
+      if (parkIndex) {
+        const dir = writeParked(paths.stateDir, `${backupStamp(parkedAt)}-${randomBytes(2).toString("hex")}`, parkIndex, parking);
         restored.push("parked data");
-        for (const each of index.entries) log(parkedLine(dir, index, each));
+        for (const each of parkIndex.entries) log(parkedLine(dir, parkIndex, each));
       }
       for (const { restore, dir } of carried) {
         const placed = carryIn(paths.stateDir, restore, dir);
         restored.push(`parked data ${restore}`);
-        log(`parked data carried on: ${placed}`);
+        log(placed.already ? `parked data carried on: ${placed.dir} (there already, the same)` : `parked data carried on: ${placed.dir}`);
       }
       // Preserve previous shared folders alongside restored state, including for old format-3 imports.
       for (const house of usedSkills) {

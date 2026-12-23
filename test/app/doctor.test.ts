@@ -1,7 +1,7 @@
 import { knownChannelKinds } from "../../src/app/kinds";
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { messengerSetup } from "../../src/app/channel-fields";
 import { doctor, heldFindings, placementFindings, type DoctorDeps } from "../../src/app/doctor";
@@ -317,4 +317,19 @@ test("what the daemon says of a paused workspace, and why; its bots are not name
   };
   expect(heldFindings(status)).toEqual([{ ok: false, text: "workspace home is paused: an owner on telegram: '@vera' is not a Telegram user id. Its bots wait; fix it and it starts." }]);
   expect(placementFindings(status)).toEqual([]);
+});
+
+test("parked data is a warning, each entry by its folder; a parked folder that cannot be read fails, since an export refuses then", async () => {
+  const { paths, config, check } = await setup(healthy);
+  await house(config);
+  const restore = join(paths.stateDir, "parked", "20261103T221507Z-ab12");
+  mkdirSync(join(restore, "volumes"), { recursive: true });
+  writeFileSync(join(restore, "volumes", "x.tar"), "x");
+  writeFileSync(join(restore, "parked.json"), JSON.stringify({ archive: { created: "2026-11-03T22:15:07.000Z", household: "0.17.0" }, parkedAt: "2026-11-03T22:15:07.000Z", entries: [{ name: "volumes", label: "bot homes no restored bot has", reason: "unclaimed", files: ["x.tar"] }] }));
+  mkdirSync(join(paths.stateDir, "parked", "broken"));
+  const parked = (await check()).filter((finding) => finding.text.startsWith("parked"));
+  expect(parked).toEqual([
+    { ok: true, warning: true, text: `parked: bot homes no restored bot has, 1 file(s) from the backup made 2026-11-03T22:15:07.000Z by Household 0.17.0, in ${join(restore, "volumes")}: nothing in the restored Household names it` },
+    { ok: false, text: `parked data in ${join(paths.stateDir, "parked", "broken")} cannot be read (it has no plain parked.json): an export refuses until it is fixed or moved out of ${join(paths.stateDir, "parked")}` },
+  ]);
 });
