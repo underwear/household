@@ -153,7 +153,7 @@ A `household.yaml` from a newer Household, or one whose harness, messenger or fe
 
 ### The model stops answering
 
-A Claude sign-in ends about once a month and after a restore: sign in again in **Settings → Keys**. A used-up allowance stops answers until it resets. See [Provider keys](../keys/).
+A Claude sign-in ends about once a month and after a restore: sign in again in **Settings → Keys**. Until then its bots run but get no answers, and `house status` and `house doctor` name the key. A used-up allowance stops answers until it resets. See [Provider keys](../keys/).
 
 ### A bot can't reach a site
 
