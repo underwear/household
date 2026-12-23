@@ -335,8 +335,10 @@ export function repostCards<V extends { id: string }>(options: {
         else if (answer === undefined) service.expireIfDue(id);
       }, () => undefined)
       .finally(resolve);
-    // Its end, whichever way and from wherever it is decided, is written on the fresh card.
+    // Its end, whichever way and from wherever it is decided, is written on the fresh card. Still waiting as Household
+    // stops, it is not over: its card is left as it is, for the next run to close (or to point to its own fresh one).
     void service.ended(id)?.then((end) => {
+      if (isWaiting(end.record)) return;
       const now = options.cardOf(end.record);
       if (now) options.settled(caller, now, (ref) => service.cardEnded(id, ref));
     });
