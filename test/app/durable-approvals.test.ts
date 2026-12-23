@@ -256,3 +256,15 @@ test("the sweep: a bot gone, replaced, not running or revoked when the start che
   expect(after.sent).toEqual([]);
   after.close();
 });
+
+test("a graceful stop: a durable change waiting stays waiting for the next start, and its call is told so; nothing is cancelled", async () => {
+  const s = durable();
+  const call = s.ask("hello", "c1");
+  const record = await pendingOne(s);
+  s.service.stop();
+  s.writes.stop();
+  // Told at once, never left hanging (bounded: a stop that forgets it fails here, fast).
+  expect(await Promise.race([call.then(() => "done", (error: Error) => error.message), Bun.sleep(1000).then(() => "still hanging")])).toBe(`Household is stopping; your request is still waiting for approval (${record.id}).`);
+  expect(s.store.approvals.get(record.id)!.state).toBe("pending");
+  expect(s.sent).toEqual([]);
+});
