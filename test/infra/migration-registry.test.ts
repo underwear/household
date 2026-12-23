@@ -195,8 +195,9 @@ test("a fresh database's schema is v0.15's plus owner_versions and core's own st
   ]);
   expect(ownerVersions(fresh)).toEqual([{ owner: "core", version: CORE_MIGRATIONS.length }]);
   // The bridge: core starts at 0 where the history ends; its first step (B15) made the agents' records, its second (F4)
-  // dropped the cron trigger, its third (P2.2) made the stored approvals, its fourth (P2.5) their end's reason.
-  expect(CORE_MIGRATIONS.length).toBe(4);
+  // dropped the cron trigger, its third (P2.2) made the stored approvals, its fourth (P2.5) their end's reason, its
+  // fifth (P2.7) moved the emails sent into them.
+  expect(CORE_MIGRATIONS.length).toBe(5);
   fresh.close();
   old.close();
 });

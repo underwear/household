@@ -1,7 +1,7 @@
 import { ConnectorWrites } from "./connector-writes";
 import { ApprovalService, restoredCheck } from "./approvals";
 import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
-import { approvalRunFile, basisBlobs, runLineageFile, type ApprovalStore } from "../infra/approval-store";
+import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
 import { approvalCards } from "./approval-cards";
@@ -954,7 +954,8 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The admin's Approvals (web and `house approvals`): every decision through the approvals' service. */
   const approvalRouter = approvalRoutes({
     store: records.approvals, service: approvalService,
-    preview: (record) => connectorWrites.previewOf(record),
+    // A connector's change in its connector's words; any other record (an email) as its fingerprinted basis shows it.
+    preview: (record) => connectorWrites.previewOf(record) ?? basisPreview(record),
     label: (provider) => connectors.find((connector) => `connector:${connector.provider}` === provider)?.label ?? provider,
     title: (house, agent) => {
       const pet = appliedHousehold?.houses.find(({ name }) => name === house)?.pets.find(({ name }) => name === agent);

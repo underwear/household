@@ -31,8 +31,8 @@ export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "deletions.", scope: "global", forget: kept("the deletions themselves: each ends with what it deletes") },
   { prefix: "homes.attributed.v1", scope: "global", forget: kept("whether the homes from before owners were recorded were attributed (D-38): no bot's") },
   { prefix: "house.connectors.", scope: "workspace", forget: forgets("connector bindings") },
-  { prefix: "house.connectors.mail.sends.", scope: "incarnation", forget: forgets("connector bindings") },
-  { prefix: "house.connectors.mail.used.", scope: "incarnation", forget: kept("hashed single-use request ids: say nothing, and a replacement's never match (they hash its own requests)") },
+  { prefix: "house.connectors.mail.sends.", scope: "incarnation", forget: forgets("connector bindings") }, // as kept before the approvals' table: core's fifth step moves it there
+  { prefix: "house.connectors.mail.used.", scope: "incarnation", forget: kept("hashed single-use request ids (as kept before the approvals' table: core's fifth step moves them there): say nothing, and a replacement's never match (they hash its own requests)") },
   { prefix: "house.connectors.writes.v1", scope: "incarnation", forget: forgets("connector writes") }, // as kept before the approvals' table: core's third step moves it there
   { prefix: "house.connectors.writes.used.", scope: "incarnation", forget: kept("hashed single-use request ids (as kept before the approvals' table: core's third step moves them there): say nothing, and a replacement's never match (they hash its own requests)") },
   { prefix: "house.inboxes.v1.", scope: "workspace", forget: forgets("inbox audiences") },

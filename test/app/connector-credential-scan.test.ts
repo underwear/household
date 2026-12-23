@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { GoogleConnectors } from "../../src/app/google-connectors";
 import { GOOGLE_CONNECTOR_ROUTES, googleConnectorRoutes } from "../../src/app/google-connector-routes";
+import { ConnectorWrites } from "../../src/app/connector-writes";
 import { MailConnectors } from "../../src/app/mail-connectors";
 import { MAIL_CONNECTOR_ROUTES, mailConnectorRoutes } from "../../src/app/mail-connector-routes";
 import { MicrosoftConnectors } from "../../src/app/microsoft-connectors";
@@ -151,7 +152,8 @@ test("mail's connector routes: each answered, none ever carries an IMAP or SMTP 
     if (op === "send") return { delivery: "sent" };
     return { ok: true };
   };
-  const service = new MailConnectors(new SqliteStore(":memory:"), { files: { read: async () => new Uint8Array(), save: async () => "inbox/x" }, driver: driverFake });
+  const store = new SqliteStore(":memory:");
+  const service = new MailConnectors(store, { files: { read: async () => new Uint8Array(), save: async () => "inbox/x" }, driver: driverFake, writes: new ConnectorWrites(store) });
   service.setHouses([house]);
   const router = mailConnectorRoutes(service);
   expect(router.routes).toBe(MAIL_CONNECTOR_ROUTES);

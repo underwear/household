@@ -768,7 +768,92 @@ function approvalsFromRecords(db: StepDatabase): undefined {
  */
 const approvalEndReason = "ALTER TABLE approvals ADD COLUMN end_reason TEXT;";
 
-export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason];
+/** The key-value records core's fifth step moves into `approvals`: the emails sent through Email connections. */
+export const LEGACY_MAIL_SENDS_KEY = "house.connectors.mail.sends.v1";
+/** The prefix of the emails' single-use request ids, one key each, holding `{id, inputHash}`. */
+export const LEGACY_MAIL_USED_PREFIX = "house.connectors.mail.used.v1.";
+
+/** What each state of an email as kept before becomes, and what it says then (a restart's, as its service did). */
+const FROZEN_SEND_STATES: Readonly<Record<string, { state: string; detail?: string; result?: unknown }>> = {
+  preparing: { state: "cancelled", detail: "Household restarted before submission." },
+  pending: { state: "cancelled", detail: "Household restarted before submission." },
+  sending: { state: "unknown", detail: "Household restarted during submission. The server may have accepted this message; inspect Sent and do not blindly resend." },
+  sent: { state: "done", result: { delivery: "sent" } },
+  "sent-copy-failed": { state: "done", result: { delivery: "sent", sentCopy: "failed" } },
+  denied: { state: "denied" },
+  cancelled: { state: "cancelled" },
+  failed: { state: "failed" },
+  unknown: { state: "unknown" },
+};
+
+/**
+ * Core's step 5 (P2.7): the emails sent through Email connections as their service kept them (one list under
+ * `LEGACY_MAIL_SENDS_KEY`, the used request ids one key each) moved into the stored approvals, under their own key space
+ * (`smtp`).
+ *
+ * Each email keeps its id, caller, incarnation, connection, sender (its account), request id's key and its message's
+ * hash, byte for byte (a request id used before stays used, its replay refused, whatever the connection's policy). Its
+ * provider is `connector:mail`, its operation `messages.send`. None is durable and none has a basis: none is ever sent
+ * again. One still waiting becomes cancelled and one being submitted unknown, as a restart left them; the rest keep how
+ * they ended (one sent but its Sent copy not saved is done, saying so). Its message as its service showed it (fields,
+ * attachments' names, types, sizes and hashes, Message-ID) goes into `data.send`; its composed wire form is dropped.
+ * Set aside, as it was, under `UNREADABLE_APPROVALS_KEY`: an entry with no id, workspace, bot or connection, a second one
+ * for an id, one in a state Household never wrote, and the list's whole text when it is no JSON list.
+ */
+function mailSendsFromRecords(db: StepDatabase): undefined {
+  const raw = db.query<{ value: string }>("SELECT value FROM state WHERE key = ?").get(LEGACY_MAIL_SENDS_KEY)?.value;
+  const unreadable: { key: string; why: string; entry: unknown }[] = [];
+  let entries: unknown[] = [];
+  if (raw !== undefined) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { parsed = undefined; }
+    if (Array.isArray(parsed)) entries = parsed;
+    else unreadable.push({ key: LEGACY_MAIL_SENDS_KEY, why: "not a list", entry: raw });
+  }
+  const insert = db.prepare(`INSERT INTO approvals (id, provider, operation, operation_version, house, agent, incarnation, connection, account_id, account,
+    policy, durable, key_namespace, idempotency_key, request_hash, params, fingerprint, state, detail, result, data, run, created_at, updated_at, expires_at, ended_at)
+    VALUES (?, 'connector:mail', 'messages.send', 1, ?, ?, ?, ?, '', ?, 'approval', 0, 'smtp', ?, ?, 'null', '', ?, ?, ?, ?, 'legacy', ?, ?, ?, ?)`);
+  const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+  const time = (value: unknown): number => { const at = Date.parse(text(value) ?? ""); return Number.isFinite(at) ? at : 0; };
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const own = !!entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Entry) : undefined;
+    const id = text(own?.id), house = text(own?.house), pet = text(own?.pet), connection = text(own?.connection);
+    if (!own || !id || !house || !pet || !connection) { unreadable.push({ key: LEGACY_MAIL_SENDS_KEY, why: "no id, workspace, bot or connection", entry }); continue; }
+    if (seen.has(id)) { unreadable.push({ key: LEGACY_MAIL_SENDS_KEY, why: "a second record for its id", entry }); continue; }
+    const became = typeof own.state === "string" && Object.hasOwn(FROZEN_SEND_STATES, own.state) ? FROZEN_SEND_STATES[own.state] : undefined;
+    if (!became) { unreadable.push({ key: LEGACY_MAIL_SENDS_KEY, why: "a state Household never wrote", entry }); continue; }
+    seen.add(id);
+    const createdAt = time(own.createdAt), expiresAt = time(own.expiresAt);
+    // Its message as its service showed it: never its wire form (`raw`), nor its key and hash (columns of their own).
+    const send = Object.fromEntries(Object.entries({ from: own.from, to: own.to, cc: own.cc, bcc: own.bcc, subject: own.subject, text: own.text, attachments: own.attachments, messageId: own.messageId }).filter(([, value]) => value !== undefined));
+    insert.run(id, house, pet, text(own.incarnation) ?? null, connection, text(own.from) ?? "", text(own.key) ?? `legacy:${id}`, text(own.inputHash) ?? "",
+      became.state, became.detail ?? text(own.detail) ?? null, became.result === undefined ? null : JSON.stringify(became.result), JSON.stringify({ send }),
+      createdAt, createdAt, expiresAt, createdAt);
+  }
+  // The used request ids, each with the email it named when there is one (none once its email was dropped). One whose
+  // value can't be read stays used all the same.
+  const keyed = db.prepare("INSERT OR IGNORE INTO approval_keys (namespace, key, approval, request_hash, created_at) VALUES ('smtp', ?, (SELECT id FROM approvals WHERE key_namespace = 'smtp' AND idempotency_key = ? ORDER BY rowid DESC LIMIT 1), ?, 0)");
+  const used = db.query<{ key: string; value: string }>("SELECT key, value FROM state WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key").all(LEGACY_MAIL_USED_PREFIX);
+  for (const { key, value } of used) {
+    const id = key.slice(LEGACY_MAIL_USED_PREFIX.length);
+    let hash: unknown;
+    try { hash = (JSON.parse(value) as { inputHash?: unknown } | null)?.inputHash; } catch { hash = undefined; }
+    keyed.run(id, id, text(hash) ?? "");
+  }
+  // An email whose id lost its key (none should): its id stays used all the same.
+  db.run("INSERT OR IGNORE INTO approval_keys (namespace, key, approval, request_hash, created_at) SELECT 'smtp', idempotency_key, id, request_hash, 0 FROM approvals WHERE key_namespace = 'smtp' AND idempotency_key NOT LIKE 'legacy:%'");
+  if (unreadable.length) {
+    const before = db.query<{ value: string }>("SELECT value FROM state WHERE key = ?").get(UNREADABLE_APPROVALS_KEY)?.value;
+    let kept: unknown;
+    try { kept = before === undefined ? [] : JSON.parse(before); } catch { kept = []; }
+    db.run("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [UNREADABLE_APPROVALS_KEY, JSON.stringify([...(Array.isArray(kept) ? kept : []), ...unreadable])]);
+  }
+  db.run("DELETE FROM state WHERE key = ?1 OR substr(key, 1, length(?2)) = ?2", [LEGACY_MAIL_SENDS_KEY, LEGACY_MAIL_USED_PREFIX]);
+  return undefined;
+}
+
+export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason, mailSendsFromRecords];
 
 /** Household's own owner: required (no database opens without it). */
 export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migrations: CORE_MIGRATIONS, required: true });

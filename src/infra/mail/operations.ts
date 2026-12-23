@@ -2,7 +2,7 @@ import { z } from "zod";
 import { mailFolder, mailMessageRef, type MailSendView } from "../../core/mail-connectors";
 import { HouseholdError } from "../../core/errors";
 import type { ApprovalFact, ApprovalPreview } from "../../core/approvals";
-import type { ApprovalBlob, ApprovalOperationDescriptor } from "../../core/approval-records";
+import type { ApprovalBlob, ApprovalBlobInfo, ApprovalOperationDescriptor } from "../../core/approval-records";
 
 const filter = z.string().min(1).max(300).refine(v => !/[\r\n\0]/.test(v));
 const date = z.iso.date();
@@ -74,11 +74,35 @@ export interface MailSendWire { compose: Record<string, unknown>; recipients: st
 /** What the driver is asked for an approved mailbox change: one operation, or (a draft) `compose` then `drafts.save`. */
 export interface MailChangeWire { operation: string; params: Record<string, unknown>; compose?: Record<string, unknown> }
 
-/** The card of an email to send: the message to its recipients, as `MailSendView` shows it. */
-export const mailSendView = (id: string, connection: string, pet: string, content: MailSendContent, blobs: readonly { name?: string; type: string; size: number; sha256: string }[]): Pick<MailSendView, "id" | "connection" | "pet" | "from" | "to" | "cc" | "bcc" | "subject" | "text" | "attachments" | "messageId"> => ({
-  id, connection, pet, from: content.from, to: content.to, cc: content.cc, bcc: content.bcc, subject: content.subject, text: content.text, messageId: content.messageId,
+/** An email's message as its bot and the admin's Email page see it (`MailSendView`'s fields), from what was approved. */
+export const mailSendFields = (content: MailSendContent, blobs: readonly ApprovalBlobInfo[]): Pick<MailSendView, "from" | "to" | "cc" | "bcc" | "subject" | "text" | "attachments" | "messageId"> => ({
+  from: content.from, to: content.to, cc: content.cc, bcc: content.bcc, subject: content.subject, text: content.text, messageId: content.messageId,
   attachments: blobs.map(({ name, type, size, sha256 }) => ({ filename: name ?? "attachment", contentType: type, size, sha256 })),
 });
+
+/**
+ * What the owner is shown of an email to send (its approval's preview, fingerprinted in its basis): a message to its
+ * recipients, every one of them (Cc, and Bcc said hidden from the others), its subject, its text quoted, each attachment
+ * (name, type, size, the start of its hash) and, when it answers a message, which one. Who it is from: its display name
+ * and address when it has a name (else the account's address, which it is, shown as From).
+ */
+export function mailSendPreview(content: Pick<MailSendContent, "to" | "cc" | "bcc" | "subject" | "text" | "from" | "displayName" | "replyHeaders">, blobs: readonly ApprovalBlobInfo[]): ApprovalPreview {
+  const attachments = blobs.length
+    ? blobs.map((blob) => ({ label: "Attachment", value: `${blob.name ?? "attachment"} (${blob.type}, ${blob.size} bytes, sha256 ${blob.sha256.slice(0, 16)}…)` }))
+    : [{ label: "Attachments", value: "none" }];
+  return {
+    kind: "message", what: "an email", to: content.to.join(", ") || "—", text: content.text,
+    ...(content.displayName ? { from: `${content.displayName} <${content.from}>` } : {}),
+    facts: [
+      ...(content.cc.length ? [{ label: "Cc", value: content.cc.join(", ") }] : []),
+      ...(content.bcc.length ? [{ label: "Bcc (hidden from the others)", value: content.bcc.join(", ") }] : []),
+      { label: "Subject", value: content.subject || "(none)" },
+      ...(content.replyHeaders ? [{ label: "In reply to", value: content.replyHeaders.messageId }] : []),
+      ...attachments,
+    ],
+    shown: ["to", "cc", "bcc", "subject", "text", "attachments", "replyTo"],
+  };
+}
 
 const attachmentsOf = (blobs: readonly ApprovalBlob[]) => blobs.map(({ name, type, bytes }) => ({ filename: name ?? "attachment", contentType: type, data: Buffer.from(bytes).toString("base64") }));
 
@@ -90,8 +114,8 @@ const attachmentsOf = (blobs: readonly ApprovalBlob[]) => blobs.map(({ name, typ
 export const MAIL_APPROVAL_OPERATIONS: readonly ApprovalOperationDescriptor[] = [
   {
     provider: MAIL_PROVIDER, id: "messages.send", version: 1, keys: "smtp", content: sendContent,
-    // The card of an email is its own (mail-approval.ts), made from the send's view: no change preview.
-    preview: () => undefined,
+    // What the owner is shown, kept in the basis: every chat card, the admin and the bot's status read it from there.
+    preview: (content, blobs) => mailSendPreview(content as MailSendContent, blobs),
     request: (content, seed, blobs): MailSendWire => {
       const c = content as MailSendContent;
       return {
