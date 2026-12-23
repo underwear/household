@@ -1,4 +1,4 @@
-import { CLOCK, type Clock } from "../core/clock";
+import type { Clock } from "../core/clock";
 
 /** How often every watched bot's VM is looked at. */
 export const HARNESS_LOOK_MS = 60_000;
@@ -49,7 +49,15 @@ export class HarnessWatch {
   private ticking?: Promise<void>;
 
   constructor(private readonly options: HarnessWatchOptions) {
-    this.clock = options.clock ?? CLOCK;
+    // Its own looks never keep a process alive (the daemon's own work does).
+    this.clock = options.clock ?? {
+      now: () => Date.now(),
+      after: (ms, run) => {
+        const timer = setTimeout(run, ms);
+        timer.unref?.();
+        return () => clearTimeout(timer);
+      },
+    };
   }
 
   start(): void {
