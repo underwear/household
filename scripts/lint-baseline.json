@@ -1,9 +1,6 @@
 {
   "//": "Per-file counts of known debt, written by `bun scripts/lint.ts --write`. They may only go down; see CONTRIBUTING.md.",
   "rules": {
-    "house/no-any": {
-      "src/infra/whatsapp/client.ts": 23
-    },
     "lint/inline-disable": {
       "web/app.tsx": 1,
       "web/components/key-connect.tsx": 1,
