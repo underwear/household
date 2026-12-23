@@ -7,7 +7,7 @@ import { GoogleConnectors, inboxName } from "../../src/app/google-connectors";
 import { googleConnectorTools } from "../../src/app/google-connector-tools";
 import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
 import { GOOGLE_SCOPES, GOOGLE_WRITE_SCOPES } from "../../src/core/google-connectors";
-import { googleRequest, mimeMessage } from "../../src/infra/google/operations";
+import { GOOGLE_APPROVAL_OPERATIONS, googleRequest, mimeMessage } from "../../src/infra/google/operations";
 import { parseAddressList } from "../../src/core/mime";
 import { boundedText, googleClient, type GoogleFetch } from "../../src/infra/google/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -148,7 +148,7 @@ test("an approval sends only the draft revision the owner saw: edited or deleted
   }
 });
 
-test("one card per draft: a second request while one waits is refused at prepare, and one let through another way never sends the draft again", async () => {
+test("one card per draft: a second request while one waits is refused, by any service over the same records (another run's too), and the draft is sent once", async () => {
   const answers: ((answer: "approved") => void)[] = [];
   const s = setup({ ask: async () => new Promise(resolve => { answers.push(resolve); }) }), id = await s.connect(true);
   s.service.setPets("home", id, ["alice"], "approval");
@@ -157,14 +157,11 @@ test("one card per draft: a second request while one waits is refused at prepare
   await waitFor(() => answers.length === 1);
   await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "second")).rejects.toThrow("already waiting");
   expect(answers).toHaveLength(1);
-  // Forced through (another service, past the one-card rule): its card waits on the same revision.
-  const forced = s.twin().request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "forced");
-  await waitFor(() => answers.length === 2);
+  // Another service over the same records (as the next run would be): the lock is the store's, refused there too.
+  await expect(s.twin().request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "forced")).rejects.toThrow("already waiting");
+  expect(answers).toHaveLength(1);
   answers[0]!("approved"); await first;
   expect([state.sent.length, state.deleted]).toEqual([1, 1]);
-  answers[1]!("approved");
-  await expect(forced).rejects.toThrow("The draft changed (or was removed)");
-  expect(state.sent).toHaveLength(1);
   // The first card answered, the draft can be asked about again (it is gone now, so that is refused for that reason).
   await expect(s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "third")).rejects.not.toThrow("already waiting");
 });
@@ -570,6 +567,8 @@ test("Drive uploads a binary file from the outbox through a resumable session, s
   expect(new URL(put!.url).searchParams.get("upload_id")).toBe("abc");
   expect([...new Uint8Array(put!.init!.body as Uint8Array)]).toEqual([...pdf]);
   expect((put!.init!.headers as Record<string, string>)["content-type"]).toBe("application/pdf");
+  // Its upload session lived in the execution only: no record keeps it, nor a token.
+  for (const secret of ["upload_id", "private-access", "private-refresh"]) expect(JSON.stringify(s.store.approvals.list())).not.toContain(secret);
   // The bot cleaned its outbox and asks again with the same id: the stored answer, no new read or upload.
   s.outbox.clear(); const after = s.calls.length;
   expect((await s.service.request(caller, id, "drive.files.upload", { path: "scans/naturgy.pdf", name: "2025-01-20 Naturgy.pdf", parents: ["folder1"] }, undefined, "up-1")).data).toMatchObject({ id: "f9" });
@@ -787,4 +786,48 @@ test("a send Google confirmed with an answer that is not JSON is sent: its statu
   });
   const result = await s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "garbage-answer") as { data: Record<string, unknown> };
   expect([state.sent.length, result.data.done, result.data.draft]).toEqual([1, true, "deleted"]);
+});
+
+test("a draft sent on approval is rebuilt from its record: its content the draft's fields and revision only, its request built with the record's id as seed, byte for byte", async () => {
+  let answer!: (value: "approved") => void;
+  const s = setup({ ask: async () => new Promise((resolve) => { answer = resolve; }) }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  const state = draftGmail(s, plainDraft());
+  const call = s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "pinned");
+  await waitFor(() => s.store.approvals.list().some((record) => record.state === "pending"));
+  const record = s.store.approvals.list()[0]!;
+  expect([record.durable, record.accountId, record.lockKey]).toEqual([true, "123", "gmail-draft:123/draft-1"]);
+  const basis = JSON.parse(record.basis!);
+  expect(Object.keys(basis.content).sort()).toEqual(["draftId", "fields", "revision"]);
+  expect(basis.content).toMatchObject({ draftId: "draft-1", revision: "message-1" });
+  answer("approved");
+  await call;
+  const descriptor = GOOGLE_APPROVAL_OPERATIONS.find((each) => each.id === "gmail.drafts.send")!;
+  const expected = descriptor.request(descriptor.content.parse(basis.content), record.id, []) as { body: string };
+  expect(s.calls.filter((each) => each.url.endsWith("/messages/send")).map((each) => each.init!.body)).toEqual([expected.body]);
+  expect(state.sent).toHaveLength(1);
+});
+
+test("the secret scan: no token, refresh token or upload session is kept in any record of a change, waiting or ended, for every kind of Google change", async () => {
+  const s = setup({ ask: async () => new Promise(() => {}) }), id = await s.connect(true);
+  s.service.setPets("home", id, ["alice"], "approval");
+  draftGmail(s, plainDraft());
+  s.outbox.set("scans/a.pdf", new TextEncoder().encode("%PDF"));
+  const calls = [
+    s.service.request(caller, id, "gmail.drafts.send", { id: "draft-1" }, undefined, "s1"),
+    s.service.request(caller, id, "gmail.messages.send", { to: ["ann@example.org"], text: "Hi" }, undefined, "s2"),
+    s.service.request(caller, id, "drive.files.upload", { path: "scans/a.pdf" }, undefined, "s3"),
+    s.service.request(caller, id, "calendar.events.insert", { summary: "Lunch", start: { date: "2026-03-01" }, end: { date: "2026-03-02" } }, undefined, "s4"),
+  ];
+  for (const call of calls) void call.catch(() => {});
+  await waitFor(() => s.store.approvals.list().filter((record) => record.state === "pending").length === 4);
+  const secrets = [...s.service.secretValues(), "private-access", "private-refresh", "upload-session"];
+  const rows = JSON.stringify(s.store.approvals.list());
+  for (const secret of secrets) expect(rows).not.toContain(secret);
+  // Ended: each withdrawn by its bot (a stop leaves a durable change waiting for the next start).
+  for (const record of s.store.approvals.list()) s.writes.cancel(caller, record.id, () => true);
+  await Promise.allSettled(calls);
+  expect(s.store.approvals.list().every((record) => record.state === "cancelled")).toBe(true);
+  const ended = JSON.stringify(s.store.approvals.list());
+  for (const secret of secrets) expect(ended).not.toContain(secret);
 });

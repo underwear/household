@@ -342,7 +342,8 @@ export interface ApprovalContext {
  * - `execute`: the change itself; `NotDone` when nothing happened, anything else is an unknown outcome.
  */
 export interface ApprovalExecutor<P = unknown, C = unknown> {
-  prepare(context: ApprovalContext, params: P, signal: AbortSignal): Promise<{ content: C; blobs: ApprovalBlob[] }>;
+  /** None when its provider prepares the content as the bot asks (its own call), the service never preparing it. */
+  prepare?(context: ApprovalContext, params: P, signal: AbortSignal): Promise<{ content: C; blobs: ApprovalBlob[] }>;
   /** Why it cannot be decided now (its provider not working), in the owner's words; nothing while it can. */
   unavailable?(context: ApprovalContext): string | undefined;
   authorize(context: ApprovalContext): void;

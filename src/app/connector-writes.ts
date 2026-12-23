@@ -2,11 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
 import { approvalCard, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
-import type { StoredCard } from "../core/approval-records";
-import { ApprovalService, decidedWhere, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
+import type { ApprovalBlob, ApprovalExecutor, ApprovalOperationDescriptor, StoredCard } from "../core/approval-records";
+import { ApprovalService, decidedWhere, NOT_WORKING, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
 import { APPROVAL_STATES, basisOf, type ApprovalState } from "../core/approval-records";
-import { basisPreview, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
+import { ApprovalLocked, basisPreview, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
+import { ApprovalBlobStore } from "../infra/approval-blob-store";
 import type { Admission, OwnerCard, PostedCard } from "./chat";
 import type { CallerGate } from "./revocations";
 import { GOOGLE_OPERATIONS } from "../infra/google/operations";
@@ -61,6 +62,21 @@ export interface ConnectorWriteApproval {
    */
   settled?(caller: PetIdentity, write: ConnectorWriteView, written?: (ref: string) => void): void;
 }
+/**
+ * A change its connector carries out by name (p2-design.md §2.2), asked for the owner's approval: a restart keeps it
+ * waiting. `prepare` reads, as the bot asks, what is approved: the typed `content` and `blobs` its operation's request
+ * is rebuilt from (`descriptor`), and what the bot's status shows of it (`review`). `accountId`: the account's stable
+ * identity, checked again before it runs. `lock`: one open approval per key (a draft sent once at a time), a second
+ * refused with its words.
+ */
+export interface DurableWrite {
+  descriptor: ApprovalOperationDescriptor;
+  accountId: string;
+  lock?: { key: string; words: string };
+  /** None: its content is its parameters as reviewed, no blobs. */
+  prepare?(signal: AbortSignal): Promise<{ content: unknown; blobs: ApprovalBlob[]; review: unknown }>;
+}
+
 /** The hash of a value's JSON: a request id's key and a request's hash, byte for byte as they always were. */
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const view = ({ house, pet, key, fingerprint, result, ...rest }: Write): ConnectorWriteView => structuredClone(rest);
@@ -81,7 +97,8 @@ function writeOf(record: StoredApproval): Write | undefined {
   return {
     id: record.id, provider, connection: record.connection ?? "", account: record.account, operation: record.operation, params: record.params,
     state: VIEW_STATE[record.state], expiresAt: new Date(record.expiresAt).toISOString(), ...(record.detail !== undefined ? { detail: record.detail } : {}),
-    ...(preview !== undefined ? { preview: preview as ApprovalPreview } : {}), ...(typeof label === "string" ? { label } : {}),
+    // What the owner is shown: its fingerprinted basis; a durable record never takes it from anywhere else (`data`).
+    ...((basisPreview(record) ?? (record.durable ? undefined : preview)) !== undefined ? { preview: (basisPreview(record) ?? preview) as ApprovalPreview } : {}), ...(typeof label === "string" ? { label } : {}),
     // The owner approved it: decided by them, and not a denial (what happens after is its result).
     ...(record.decidedBy !== undefined && record.decidedBy.via !== "policy" && record.state !== "denied" ? { approved: true as const } : {}),
     ...(record.endReason !== undefined && record.state === "cancelled" ? { restarted: true as const } : {}),
@@ -207,7 +224,23 @@ export class ConnectorWrites {
    */
   constructor(records: { readonly approvals: ApprovalStore }, private approval?: ConnectorWriteApproval, private now = Date.now, private lifetimeMs = 600_000, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate, service?: ApprovalService) {
     this.store = records.approvals;
-    this.service = service ?? new ApprovalService({ store: records.approvals, now });
+    // Its own service, unless given one: its blobs kept in memory (the daemon's are kept apart from the database).
+    const blobs = service ? undefined : new ApprovalBlobStore(":memory:");
+    this.service = service ?? new ApprovalService({ store: records.approvals, now, blobs: () => blobs });
+  }
+  /**
+   * A connector's executor of `descriptor`'s operation, bound to the approvals' service while the connector is made:
+   * what its durable records are carried out by. While the connector is not working (its own gate, `own`, refuses a
+   * caller the shared one admits), a decision on one is refused, and it waits. Returns how to unbind it.
+   */
+  bind(descriptor: ApprovalOperationDescriptor, executor: ApprovalExecutor, own?: CallerGate): () => void {
+    return this.service.bind(descriptor, {
+      ...executor,
+      unavailable: (context) => {
+        const caller = { house: context.house, pet: context.agent };
+        return own && this.gate && own.revoked(caller) && !this.gate.revoked(caller) ? NOT_WORKING : executor.unavailable?.(context);
+      },
+    });
   }
   /** Every change of this service, as kept now (another provider's records are not its own). */
   private writes(filter?: { house: string; agent: string }): Write[] {
@@ -242,7 +275,7 @@ export class ConnectorWrites {
    * when what was reviewed is no longer what would be changed; nothing is then done.
    * `gate`: the connector's own caller check, asked right before the change is executed (one not working admits no one).
    */
-  run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; label?: string; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T>; gate?: CallerGate; held?: () => number }): Promise<T> {
+  run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; label?: string; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T>; gate?: CallerGate; held?: () => number; durable?: DurableWrite }): Promise<T> {
     if (this.stopped) throw new HouseholdError("Connector approvals are stopped");
     // Its bot's admission as the change is asked for (`revocations`): fenced off by a revocation, it never executes,
     // whatever recovers meanwhile (the same incarnation included).
@@ -271,6 +304,8 @@ export class ConnectorWrites {
     }
     const incarnation = this.incarnation(input.caller);
     const asked = input.requireApproval !== false;
+    // Carried out by name only when the owner is asked: one made without asking runs now, in this run.
+    const durable = asked ? input.durable : undefined;
     const created = this.now();
     const w: Write = { id: randomUUID(), provider: input.provider, connection: input.connection, account: input.account, ...(input.label ? { label: input.label } : {}), operation: input.operation, params, state: "pending", expiresAt: new Date(created + this.lifetimeMs).toISOString(), ...input.caller, key, fingerprint, ...(incarnation ? { incarnation } : {}) };
     // Its connector's own gate when it gave one (`gate`: none admitted while that connector is not working), else the
@@ -287,31 +322,43 @@ export class ConnectorWrites {
       },
       execute: (signal) => input.execute(signal),
     };
-    this.service.create({
-      id: w.id, provider: providerOf(input.provider), operation: input.operation, operationVersion: 1, house: input.caller.house, agent: input.caller.pet,
-      ...(incarnation ? { incarnation } : {}), connection: input.connection, accountId: "", account: input.account, policy: asked ? "approval" : "auto",
-      durable: false, keyNamespace: "writes", idempotencyKey: key, requestHash: fingerprint, params, fingerprint: "", state: "preparing",
-      cards: [], run: this.service.run, createdAt: created, updatedAt: created, expiresAt: created + this.lifetimeMs, data: input.label ? { label: input.label } : {},
-    }, executor, [input.signal, ...(admitted ? [admitted.signal] : [])]);
-    const job = this.perform(w, input, asked, at);
+    try {
+      this.service.create({
+        id: w.id, provider: providerOf(input.provider), operation: input.operation, operationVersion: durable?.descriptor.version ?? 1, house: input.caller.house, agent: input.caller.pet,
+        ...(incarnation ? { incarnation } : {}), connection: input.connection, accountId: durable?.accountId ?? "", account: input.account, policy: asked ? "approval" : "auto",
+        durable: durable !== undefined, keyNamespace: "writes", idempotencyKey: key, requestHash: fingerprint, ...(durable?.lock ? { lockKey: durable.lock.key } : {}), params, fingerprint: "", state: "preparing",
+        cards: [], run: this.service.run, createdAt: created, updatedAt: created, expiresAt: created + this.lifetimeMs, data: input.label ? { label: input.label } : {},
+      }, durable ? undefined : executor, [input.signal, ...(admitted ? [admitted.signal] : [])], admitted);
+    } catch (error) {
+      // Another open approval holds its lock (a draft already waiting for its card's answer): nothing kept, said so.
+      if (error instanceof ApprovalLocked && durable?.lock) throw new HouseholdError(durable.lock.words);
+      throw error;
+    }
+    const job = this.perform(w, { ...input, durable }, asked, at);
     this.jobs.set(w.id, job);
     return job.finally(() => { this.jobs.delete(w.id); }) as Promise<T>;
   }
-  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; validate: () => void; held?: () => number }, asked: boolean, at?: Admission): Promise<T> {
+  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; validate: () => void; held?: () => number; durable?: DurableWrite }, asked: boolean, at?: Admission): Promise<T> {
     const ended = this.service.ended(w.id)!;
     const signal = this.service.signal(w.id);
     let abort: (() => void) | undefined;
     try {
       signal.throwIfAborted();
       const cancelled = new Promise<undefined>(resolve => { abort = () => resolve(undefined); signal.addEventListener("abort", abort, { once: true }); });
-      if (input.prepare) {
+      if (input.durable) {
+        const prepared = input.durable.prepare ? await Promise.race([input.durable.prepare(signal), cancelled]) : { content: w.params, blobs: [], review: w.params };
+        signal.throwIfAborted(); input.validate();
+        if (!prepared) throw new HouseholdError("Approval could not be completed. Nothing changed.");
+        this.preparedDurable(w, input.durable, prepared);
+      }
+      else if (input.prepare) {
         const prepared = await Promise.race([input.prepare(signal), cancelled]);
         signal.throwIfAborted(); input.validate();
         if (Buffer.byteLength(JSON.stringify(prepared)) > 128 * 1024) throw new HouseholdError("This change is too large to review in a chat. Split it into smaller changes.");
         w.params = structuredClone(prepared);
         this.service.prepared(w.id, { params: w.params });
       }
-      if (input.preview) {
+      if (input.preview && !input.durable) {
         // Its connector's words only when they show every parameter: otherwise the generic card, which shows all.
         try {
           const preview = input.preview(w.params);
@@ -319,9 +366,9 @@ export class ConnectorWrites {
         } catch { /* the generic card */ }
       }
       // What it holds in memory (an upload's bytes) counts against the caps: refused past one, nothing done.
-      if (input.held) this.service.hold(w.id, input.held());
+      if (input.held && !input.durable) this.service.hold(w.id, input.held());
       // What the owner is shown, and what is done, fingerprinted: a decision anywhere is taken on exactly that.
-      if (asked) {
+      if (asked && !input.durable) {
         const record = this.store.get(w.id)!;
         const basis = basisOf({
           provider: record.provider, operation: record.operation, operationVersion: record.operationVersion, house: record.house, agent: record.agent,
@@ -338,6 +385,36 @@ export class ConnectorWrites {
     if (!asked) return this.finish(w, await this.service.runAuto(w.id), asked);
     if (this.service.ask(w.id)) void this.askOwner(w, input.caller, signal, at);
     return this.finish(w, await ended, asked);
+  }
+  /**
+   * A durable change prepared (`DurableWrite.prepare`, or its parameters as they are): what the bot's status shows of it (`review`), its blobs kept
+   * (counted against the caps first), and its basis: what the owner is shown (its operation's words when they show
+   * every parameter, else the generic card), the typed content its request is rebuilt from, and its blobs' hashes.
+   * Nothing else is ever shown or done for it; `data` keeps its label only.
+   */
+  private preparedDurable(w: Write, durable: DurableWrite, prepared: { content: unknown; blobs: ApprovalBlob[]; review: unknown }): void {
+    // Plain data, as stored: what is parsed back from the basis before it runs.
+    const content = JSON.parse(JSON.stringify(prepared.content ?? null)) as unknown;
+    if (Buffer.byteLength(JSON.stringify(content)) > 128 * 1024) throw new HouseholdError("This change is too large to review in a chat. Split it into smaller changes.");
+    w.params = structuredClone(prepared.review);
+    this.service.prepared(w.id, { params: w.params });
+    const blobs = prepared.blobs.map(({ name, type, size, sha256 }) => ({ ...(name !== undefined ? { name } : {}), type, size, sha256 }));
+    let preview: ApprovalPreview | undefined;
+    try {
+      const own = durable.descriptor.preview(content, blobs);
+      if (own && showsAll(own, w.params)) preview = own;
+    } catch { /* the generic card */ }
+    w.preview = preview ?? genericPreview(view(w));
+    // Its files count against the caps (refused past one, nothing kept), then are kept apart from the database.
+    this.service.hold(w.id, prepared.blobs.reduce((total, blob) => total + blob.bytes.length, 0));
+    this.service.putBlobs(w.id, prepared.blobs);
+    const record = this.store.get(w.id)!;
+    const basis = basisOf({
+      provider: record.provider, operation: record.operation, operationVersion: record.operationVersion, house: record.house, agent: record.agent,
+      ...(record.incarnation !== undefined ? { incarnation: record.incarnation } : {}), ...(record.connection !== undefined ? { connection: record.connection } : {}),
+      accountId: record.accountId, account: record.account, preview: w.preview, content, blobs,
+    });
+    this.service.prepared(w.id, { basis, fingerprint: createHash("sha256").update(basis).digest("hex") });
   }
   /**
    * Its card, put to the owner: a press goes through the approvals' service (`hooks.decide`); a card that answers

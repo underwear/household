@@ -1,6 +1,7 @@
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { connectorWritePolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import type { ConnectorWrites } from "./connector-writes";
+import { NotDone, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { randomUUID } from "node:crypto";
 import { microsoftConnectSchema, type MicrosoftConnectionView, type MicrosoftAuthorizationView, type MicrosoftPollView } from "../core/microsoft-connectors";
 import type { House } from "../core/household";
@@ -8,7 +9,7 @@ import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { microsoftClient, MICROSOFT_AUTHORITY, microsoftJson, MicrosoftHttpError, type MicrosoftFetch } from "../infra/microsoft/client";
-import { microsoftCatalog, microsoftPage, microsoftRequest, microsoftApprovalPreview } from "../infra/microsoft/operations";
+import { microsoftCatalog, microsoftPage, microsoftRequest, microsoftApprovalPreview, MICROSOFT_APPROVAL_OPERATIONS, type MicrosoftWire } from "../infra/microsoft/operations";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 
@@ -56,6 +57,8 @@ export class MicrosoftConnectors {
     this.writes = options.writes;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
+    // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
+    if (this.writes) for (const descriptor of MICROSOFT_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate);
   }
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
   private write(items: Connection[]) { this.store.set(KEY, JSON.stringify(items)); }
@@ -278,9 +281,49 @@ export class MicrosoftConnectors {
     };
     if (write && (connectorWritePolicy(c.writePolicy, c.writable) === "approval" || (clientRequestId !== undefined && this.writes))) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
-      return this.writes.run({ caller, gate: this.gate, provider: "microsoft", connection: id, account: c.account, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.writable) === "approval", params: review, label: "Microsoft To Do", preview: (reviewed) => microsoftApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
+      // Asked for approval: carried out by name from what is approved (its content), whatever run decides it.
+      const durable = { descriptor: MICROSOFT_APPROVAL_OPERATIONS.find((each) => each.id === operation)!, accountId: c.subject };
+      return this.writes.run({ caller, gate: this.gate, provider: "microsoft", connection: id, account: c.account, operation, requireApproval: connectorWritePolicy(c.writePolicy, c.writable) === "approval", params: review, label: "Microsoft To Do", preview: (reviewed) => microsoftApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute, durable });
     }
     return execute(signal);
+  }
+  /**
+   * How an approved change is carried out, from its record alone (`ApprovalContext`): only through the connection it
+   * was asked on, still signed in to the same account, for a bot still bound to it with writing allowed; its request
+   * rebuilt from its content, the token fetched now. Nothing sent yet, or a refusal Microsoft guarantees had no effect:
+   * `NotDone`; anything else after a byte went out may have happened.
+   */
+  private executorOf(descriptor: ApprovalOperationDescriptor): ApprovalExecutor {
+    const connection = (context: ApprovalContext) => {
+      const c = this.allowed({ house: context.house, pet: context.agent }, context.connection ?? "", true);
+      if (c.subject !== context.accountId) throw new HouseholdError("This Microsoft connection is signed in to another account now, so the change was not made. Nothing was done.");
+      return c;
+    };
+    return {
+      authorize: (context) => { connection(context); },
+      execute: async (context, content, _blobs, signal) => {
+        const id = context.connection ?? "";
+        const request = descriptor.request(content, context.id, []) as MicrosoftWire;
+        if (!this.active.has(id)) this.active.set(id, new AbortController());
+        const controller = this.active.get(id)!;
+        let access: string;
+        try { access = await this.access(connection(context), controller.signal); connection(context); }
+        catch (error) { throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "Household could not get Microsoft's authorization."} Nothing was done.`); }
+        controller.signal.throwIfAborted(); signal.throwIfAborted();
+        try {
+          const data = await microsoftJson(this.fetcher, request.url, { method: request.method, headers: { ...request.headers, authorization: `Bearer ${access}` }, ...(request.body !== undefined ? { body: request.body } : {}), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000), signal]) });
+          return { trust: "external", data };
+        } catch (error) {
+          if (error instanceof MicrosoftHttpError) {
+            if (error.status === 401) this.reconnect(id);
+            if (error.status === 429) throw new NotDone(`Microsoft rate limit: nothing was done. Ask again after ${error.retryAfter ?? "a few"} seconds.`);
+            if (error.status === 412) throw new NotDone("This task or list changed since: nothing was done. Read it again before editing.");
+            if (error.status < 500) throw new NotDone(`Microsoft refused the change (${error.status}): nothing was done. Check account permissions and reconnect if needed.`);
+          }
+          throw new HouseholdError("Microsoft request failed or was cancelled. The change may have happened; inspect the task or list before retrying");
+        }
+      },
+    };
   }
   stop() { for (const id of this.active.keys()) this.abort(id); for (const id of this.pending.keys()) this.drop(id); }
 }
