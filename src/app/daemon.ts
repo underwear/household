@@ -219,6 +219,8 @@ export interface DaemonDeps {
   backup?: { runtime: Pick<ContainerRuntime, "container" | "pause" | "unpause">; mounts(): { shares: readonly MountedShare[]; unknown?: string }; freezes?: FreezeState };
   /** The kinds of connector it runs (`connectorKinds` unless given: tests make one fail). */
   connectorKinds?: (options: ConnectorOptions) => ConnectorKind[];
+  /** The approvals' timers (their expiries, the daily sweep): real ones unless given (tests see what is scheduled). */
+  approvalTimers?: (ms: number, run: () => void) => () => void;
 }
 
 /** A workspace's skills lock's key in `HomeLocks` (no bot can be called so). */
@@ -921,7 +923,7 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
   const incarnationOf = (caller: { house: string; pet: string }) => records.incarnations.current(caller.house, caller.pet)?.id;
   /** Every approval's state goes through it: a decision, from a chat card or the admin, is taken there only. */
-  const approvalService = new ApprovalService({ store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations });
+  const approvalService = new ApprovalService({ store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations, ...(deps.approvalTimers ? { after: deps.approvalTimers } : {}) });
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
   /** The connectors and sources of bots' tools that failed on their own, with why: status, doctor and the admin show them. */
   const providerHealth = new ProviderHealth();

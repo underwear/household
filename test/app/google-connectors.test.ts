@@ -866,3 +866,32 @@ test("approved, a change is sent only to the account the owner approved for: a c
   expect(s.store.approvals.list()[0]).toMatchObject({ state: "failed", detail: expect.stringContaining("signed in to another account") });
   expect(s.calls.some((each) => each.url.endsWith("/messages/send"))).toBe(false);
 });
+
+test("approved Google changes end as they did: a refusal Google guarantees had no effect (4xx) failed; another account signed in cancelled, nothing sent; an upload whose session was refused failed, one whose bytes failed after the session opened may have happened", async () => {
+  for (const scene of ["refused", "other account", "session refused", "bytes failed"] as const) {
+    let answer!: (value: "approved") => void;
+    const s = setup({ ask: async () => new Promise((resolve) => { answer = resolve; }) }), id = await s.connect(true);
+    s.service.setPets("home", id, ["alice"], "approval");
+    s.outbox.set("scans/a.pdf", new TextEncoder().encode("%PDF"));
+    const upload = scene === "session refused" || scene === "bytes failed";
+    const call = upload ? s.service.request(caller, id, "drive.files.upload", { path: "scans/a.pdf" }, undefined, `u-${scene.length}`)
+      : s.service.request(caller, id, "gmail.messages.send", { to: ["ann@example.org"], text: "Hi" }, undefined, `m-${scene.length}`);
+    void call.catch(() => {});
+    await waitFor(() => s.store.approvals.list().some((record) => record.state === "pending"));
+    if (scene === "refused") s.api(async () => Response.json({ error: { code: 400 } }, { status: 400 }));
+    if (scene === "session refused") s.api(async () => new Response(null, { status: 403 }));
+    if (scene === "bytes failed") s.api(async (_url, init) => init?.method === "POST" ? new Response(null, { status: 200, headers: { location: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc" } }) : new Response(null, { status: 500 }));
+    if (scene === "other account") {
+      const items = JSON.parse(s.store.get("house.connectors.google.v1")!) as { subject: string }[];
+      s.store.set("house.connectors.google.v1", JSON.stringify(items.map((item) => ({ ...item, subject: "999" }))));
+    }
+    answer("approved");
+    await expect(call).rejects.toThrow();
+    const [record] = s.store.approvals.list();
+    expect({ scene, state: record!.state }).toEqual({ scene, state: scene === "other account" ? "cancelled" : scene === "bytes failed" ? "unknown" : "failed" });
+    if (scene === "other account") {
+      expect(record!.detail).toContain("signed in to another account");
+      expect(s.calls.some((each) => each.url.endsWith("/messages/send"))).toBe(false);
+    }
+  }
+});

@@ -309,7 +309,8 @@ export class MicrosoftConnectors {
         let access: string;
         try { access = await this.access(connection(context), controller.signal); connection(context); }
         catch (error) { throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "Household could not get Microsoft's authorization."} Nothing was done.`); }
-        controller.signal.throwIfAborted(); signal.throwIfAborted();
+        // Stopped or revoked meanwhile: nothing was sent.
+        if (controller.signal.aborted || signal.aborted) throw new NotDone("Nothing was sent to Microsoft: its bot lost its access, or the change was stopped. Nothing was done.");
         try {
           const data = await microsoftJson(this.fetcher, request.url, { method: request.method, headers: { ...request.headers, authorization: `Bearer ${access}` }, ...(request.body !== undefined ? { body: request.body } : {}), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000), signal]) });
           return { trust: "external", data };

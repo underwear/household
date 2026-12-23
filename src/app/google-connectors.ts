@@ -485,7 +485,7 @@ export class GoogleConnectors {
       if (descriptor.id === "drive.files.upload") {
         const blob = blobs[0];
         if (!blob) throw new NotDone("The file to upload is missing. Nothing was uploaded.");
-        data = await this.upload(call, new URL(request.url), request.body ?? "", { bytes: blob.bytes, contentType: (content as UploadContent).contentType }, () => { opened = true; });
+        data = await this.upload(call, new URL(request.url), request.body ?? "", { bytes: blob.bytes, contentType: (content as UploadContent).contentType }, () => { opened = true; }, request.headers);
       } else {
         const response = await call(new URL(request.url), { method: request.method, headers: request.headers, ...(request.body !== undefined ? { body: request.body } : {}) });
         if (!response.ok) { await response.body?.cancel(); throw new GoogleHttpError(response.status); }
@@ -533,8 +533,12 @@ export class GoogleConnectors {
     }
   }
   /** Drive's resumable upload: open a session with the metadata, then send the bytes to it. Works for any size. */
-  private async upload(call: Call, url: URL, metadata: string, file: { bytes: Uint8Array; contentType: string }, opened?: () => void) {
-    const start = await call(url, { method: "POST", body: metadata, headers: { "content-type": "application/json; charset=UTF-8", "x-upload-content-type": file.contentType, "x-upload-content-length": String(file.bytes.length) } });
+  /**
+   * `headers`: the session start's, as an approval's request rebuilt them (what its pin covers); else made here from
+   * the file.
+   */
+  private async upload(call: Call, url: URL, metadata: string, file: { bytes: Uint8Array; contentType: string }, opened?: () => void, headers?: Record<string, string>) {
+    const start = await call(url, { method: "POST", body: metadata, headers: headers ?? { "content-type": "application/json; charset=UTF-8", "x-upload-content-type": file.contentType, "x-upload-content-length": String(file.bytes.length) } });
     await start.body?.cancel();
     if (!start.ok) throw new GoogleHttpError(start.status);
     // The session must stay on the upload endpoint asked for: a token never goes anywhere a response points. It is

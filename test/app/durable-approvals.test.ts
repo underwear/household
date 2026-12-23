@@ -302,3 +302,20 @@ test("a durable change being decided as Household stops: nothing is claimed, it 
   expect(await Promise.race([call.then(() => "done", (error: Error) => error.message), Bun.sleep(1000).then(() => "still hanging")])).toBe(`Household is stopping; your request is still waiting for approval (${record.id}).`);
   expect(s.store.approvals.get(record.id)!.state).toBe("pending");
 });
+
+test("a durable change's files count against the caps before they are kept: past a workspace's 64 MiB one is refused, nothing kept", async () => {
+  const s = durable();
+  const mib = 1024 * 1024;
+  const big = (name: string, size: number): ApprovalBlob => { const bytes = new Uint8Array(size); return { name, type: "application/octet-stream", size, sha256: createHash("sha256").update(bytes).digest("hex"), bytes }; };
+  const first = s.ask("one", "c1", [big("a.bin", 40 * mib)]);
+  void first.catch(() => {});
+  const record = await pendingOne(s);
+  expect(s.blobs.bytes([record.id])).toBe(40 * mib);
+  // Bounded: a cap that does not hold fails here at once, not after the change's 10 minutes.
+  const second = s.ask("two", "c2", [big("b.bin", 30 * mib)]);
+  expect(await Promise.race([second.then(() => "done", (error: Error) => error.message), Bun.sleep(1000).then(() => "still waiting")])).toContain("hold 64 MiB of files already");
+  const refused = s.store.approvals.list().find((each) => each.id !== record.id)!;
+  expect(refused.state).toBe("cancelled");
+  expect(s.blobs.get(refused.id)).toEqual([]);
+  s.close();
+});
