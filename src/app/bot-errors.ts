@@ -28,7 +28,7 @@ export { describeError } from "../infra/failures";
 
 /**
  * The owner's log of failures. Each line names the bot, what failed and the ref, then the error with every secret
- * Household knows for that bot (`secrets`: the config's, and a scout's own for its run), in their encoded forms
+ * Household knows (`secrets`: the daemon's are every one it holds or has seen since its start), in their encoded forms
  * too, and every credential shape taken out. The
  * ref never passes through redaction, so it always matches what the bot was told. When the error cannot be
  * described or redacted, the line has the ref alone; when `log` fails, `fallback` gets that (stderr: the service's

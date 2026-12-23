@@ -103,11 +103,14 @@ The daemon listens on:
 
 Once the start has completed, `runDaemon` installs `guardStrayErrors` (`app/stray-errors.ts`) on `process`, removed at
 stop: an `unhandledRejection` or `uncaughtException` (each of which ends a Bun process by default) is logged under a
-ref with its kind and its words and first stack frames redacted (`redact` from `startDaemon`: saved secrets, scout
-runs', live sign-in tokens, connectors', credential shapes), and the daemon runs on; rejections past five a minute
-are one count line. More than five uncaught exceptions within 60 s run the normal stop path (as a signal does) for at
-most 5 s, then exit 1, for the supervisor to restart it. During the start Bun's default stands (exit, never a
-half-started daemon). A synchronous hang is not caught. The count since the start is `StatusReport.strayErrors`.
+ref with its kind and its words and first stack frames redacted, then cut to 2 KB, and the daemon runs on; of each
+kind, those past five a minute are one count line. `redact` from `startDaemon` takes out credential shapes and every
+secret value the daemon holds or has seen since its start (`secretMemory`, bounded: the config's as read or applied,
+sign-in tokens as published, bots' relay tokens, connectors', every scout run's), so a token that rotated or a secret
+removed is still caught; failures logged under a ref (`failureLog`) use the same set. More than five uncaught
+exceptions within 60 s run the normal stop path (as a signal does) for at most 5 s, then exit 1, for the supervisor to
+restart it; errors meanwhile are only counted. During the start Bun's default stands (exit, never a half-started
+daemon). A synchronous hang is not caught. The count since the start is `StatusReport.strayErrors`.
 
 The web admin is optional: if its port is taken or the bundle fails, the daemon logs why and runs without it.
 History search runs in a separate process (`infra/history-runner.ts`) so a slow SQLite query can be killed without

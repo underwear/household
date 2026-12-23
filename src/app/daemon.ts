@@ -67,7 +67,7 @@ import { CLOCK, type Clock } from "../core/clock";
 import { harnessMayRecover, HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS, type Recovery } from "./harness-watch";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
-import { chatSecrets, householdSecrets, redactSecrets } from "../core/redact";
+import { chatSecrets, householdSecrets, redactSecrets, secretMemory } from "../core/redact";
 import { chatRoutes } from "./chat-routes";
 import { botErrors, describeError, failureLog } from "./bot-errors";
 import { withheldDetails } from "../infra/failures";
@@ -160,6 +160,8 @@ export interface DaemonDeps {
    * agent's request checks it.
    */
   revocations: Revocations;
+  /** The bots' relay tokens the gateway holds now (`PetTokenRegistry.values`): what the owner's log must never quote. */
+  petTokens?: () => readonly string[];
   pets: PetPlane;
   events: EventLog;
   messages: MessageStore;
@@ -548,10 +550,29 @@ export async function startDaemon(deps: DaemonDeps) {
     return configured ? roleOf(configured) : "bot";
   };
   let monitoring: Monitoring | undefined;
-  // What a bot may be told of a failure, and the owner's log of the rest: every secret of the config and of a scout taken out.
+  // What a bot may be told of a failure, and the owner's log of the rest: every secret Household holds or has seen taken out.
   /** Every secret saved in the config, whether published or not: what logs and errors mask. */
   const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold, knownChannelKinds()) : [], ...lastRead ? householdSecrets(lastRead, knownChannelKinds()) : []];
-  const failures = failureLog((text) => events.error(text), (house, pet) => [...savedSecrets(), ...scouts.secretValues(house, pet)]);
+  /**
+   * Every secret value seen since the start (bounded): the config's as each one is read or applied, the sign-ins' tokens
+   * as their keepers publish them, the bots' relay tokens at each publication and before a revocation, scout runs' as
+   * they end, and whatever was current at each line. What the owner's log takes out still once it rotated or went.
+   */
+  const secretsSeen = secretMemory();
+  /** Never the reload's failure: the log's memory of the config's secrets. */
+  const seeConfig = (household: Household) => { try { secretsSeen.remember(householdSecrets(household, knownChannelKinds())); } catch { /* read again at each line */ } };
+  const seePetTokens = () => { try { secretsSeen.remember(deps.petTokens?.() ?? []); } catch { /* read again at each line */ } };
+  /** The connectors' own (`Connector.secretValues`), once they exist below. */
+  let connectorSecrets: () => string[] = () => [];
+  /**
+   * What the owner's log redacts a failure with: every secret Household holds now (the config's, the live sign-in tokens,
+   * the connectors', every scout run's, the bots' relay tokens) and every one it has seen since the start. Throws when one
+   * of them cannot be read.
+   */
+  const loggedSecrets = () => secretsSeen.with([
+    ...savedSecrets(), ...liveSubscriptionTokens(), ...connectorSecrets(), ...scouts.allSecretValues(), ...deps.petTokens?.() ?? [],
+  ]);
+  const failures = failureLog((text) => events.error(text), () => loggedSecrets());
   /**
    * An error's words as the log may keep them: the config's secrets, `more` (a connector's own), and every credential
    * shape out, at the first write. Never throws: when what to redact cannot be read, the words are withheld, and the line
@@ -840,6 +861,7 @@ export async function startDaemon(deps: DaemonDeps) {
     enqueue: (job) => enqueue(job), launch: () => applyConfig(), discardVm, lastPlacement,
     setupDone: async () => { if (appliedHousehold) await applyPlacement(appliedHousehold, placed); },
     applied: () => appliedHousehold, placed: () => placed, unavailable: () => unavailable,
+    secretsRetired: (values) => secretsSeen.remember(values),
   });
   const capabilities = new Capabilities(config, records, () => applyConfig());
   // Scouts bots propose: a notice in the bot's chat when one is saved, an internal notice to it once the owner decides.
@@ -892,7 +914,7 @@ export async function startDaemon(deps: DaemonDeps) {
   // Each harness's sign-ins go to their own source's keeper (in its VMs, or on the host).
   const keepers = new Map([...keepersOf(sources), ...deps.keepers ?? []]);
   // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
-  const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers, (key, has) => tokenChanged(key, has));
+  const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers, (key, has) => tokenChanged(key, has), (token) => secretsSeen.remember([token]));
   liveSubscriptionTokens = () => subscriptionKeys.tokens();
   const linkSignin = codeSignin(sources);
   const deviceLogin = deviceSignin(sources);
@@ -961,6 +983,7 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The approvals' providers and operations declared (each kind's, made or not): what a start keeps records of. */
   const declared = declaredApprovals(kinds);
   const connectors = buildConnectors(connectorOptions, kinds);
+  connectorSecrets = () => connectors.flatMap((connector) => connector.secretValues());
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
   const connectorRouters = listed(connectors).map((connector) => connector.routes);
   /** The admin's Approvals (web and `house approvals`): every decision through the approvals' service. */
@@ -1178,7 +1201,9 @@ export async function startDaemon(deps: DaemonDeps) {
         ...staging.pets.map(each => ({ ...each, ...placement(each.house, each.pet), ...(freshTokens.has(`${each.house}/${each.pet}`) ? { fresh: true as const } : {}) })),
         ...own.map(({ subject }) => ({ house: subject.house, pet: subject.pet, credentials: [], placement: placementOf(PROFILES.utility) })),
       ] };
+      seePetTokens(); // those this publication may replace
       const result = await network.reconcile([...specsOf(household, wanted, options.paused), ...own], credentials, access);
+      seePetTokens();
       for (const pet of wanted) freshTokens.delete(`${pet.house}/${pet.pet}`);
       // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
       // is in it, and only the token published for it now, issued for the placement it has there, gets its profile.
@@ -1236,6 +1261,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const named = (each: { house: string; pet: string }) => gone.some((pet) => pet.house === each.house && pet.pet === each.pet);
     placed = placed.filter((pet) => !named(pet));
     if (!published) {
+      seePetTokens();
       try { network.revoke(gone.map(({ house, pet }) => ({ house, pet }))); }
       catch (error) { logFailure(() => `${gone.map(({ house, pet }) => `${house}/${pet}`).join(", ")}: access revoked, but not recorded in the gateway: ${loggable(error)}`); }
       directoryOf = { ...directoryOf, pets: directoryOf.pets.filter((pet) => !named(pet)), tokens: directoryOf.tokens.filter((token) => !named(token)) };
@@ -1376,6 +1402,7 @@ export async function startDaemon(deps: DaemonDeps) {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
     const written = await config.load();
     lastRead = written;
+    seeConfig(written);
     await credentials.now();
     // A workspace paused, or one its config as read now would pause, takes no new or changed secret (the reload this
     // queues pauses it): only those applied that its config still has exactly as they were; what it removed or rotated
@@ -1389,6 +1416,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? [] }));
     await applyPlacement(household, wanted);
     appliedHousehold = household;
+    seeConfig(household);
   });
   const { networkRequests, secretRequests, volumeRequests, scoutSecretRequests, previews } = wireRequests({
     deps, chat, delivery, scouts, active, botErrors: botError, paused: (house, household) => pausedReason(house, household),
@@ -1405,6 +1433,7 @@ export async function startDaemon(deps: DaemonDeps) {
         if (!appliedHousehold) return new Set<string>();
         const latest = await config.load();
         lastRead = latest;
+        seeConfig(latest);
         // Only network settings change here: approvals and expiry never restart pets or their dialogs. A workspace paused,
         // or one its config as read now would pause, takes nothing new from it (the reload this queues pauses it), and no
         // grant of it is published: the verdict of this read is the one the publication goes by, and the one returned.
@@ -1424,6 +1453,7 @@ export async function startDaemon(deps: DaemonDeps) {
         try { await applyPlacement(household, placed, [], { paused }); }
         catch (error) { try { carried?.drop(); } catch { /* not saved again: the next publication still has none of it in force */ } throw error; }
         appliedHousehold = household;
+        seeConfig(household);
         return paused;
       }),
     },
@@ -1815,6 +1845,7 @@ export async function startDaemon(deps: DaemonDeps) {
     if (current.length) {
       // And their tokens gone from the registry for good, recorded with each intent before its VM is touched: so after a
       // restart too (no network published yet), when no publication above dropped them, a name made again gets a new one.
+      seePetTokens();
       network.revoke(current.map(({ house, pet }) => ({ house, pet })));
       deletions.revoked(current.map(({ id }) => id));
       // Each intent bound to the incarnation it deletes (one recorded without: the name's live or dormant one of its
@@ -1975,6 +2006,7 @@ export async function startDaemon(deps: DaemonDeps) {
       readCount++;
       const { household: written, digest } = await config.loadWithDigest();
       lastRead = written;
+      seeConfig(written);
       // What this build keeps as written and does not use (an owner on a platform it does not have, a key of a provider
       // no harness takes, a feature it does not have): it pauses nothing; said in the log once, and in each reload's warnings.
       const unused = configWarnings(knownPlatforms(), agents, written);
@@ -2186,6 +2218,7 @@ export async function startDaemon(deps: DaemonDeps) {
       timezone = householdTimezone(household.timezone);
       crons?.setTimezone(timezone);
       appliedHousehold = household;
+      seeConfig(household);
       heldHouses = holding;
       events.info(`reconciled: ${subjects.map((s) => subjectHouse(s.subject)).join(", ") || "no workspaces"}`);
       for (const pet of wanted) placedOnce.add(`${pet.house}/${pet.pet}`);
@@ -2792,13 +2825,10 @@ export async function startDaemon(deps: DaemonDeps) {
     /** What a bot's deletion forgets the bot in (`BotScopes`), in order. */
     botScopes: () => botScopes.scopes(),
     /**
-     * `text` as the owner's log may keep it: every secret saved in the config, the scout runs', the live sign-in tokens
-     * and the connectors' taken out, with every credential shape. Throws when one of them cannot be read.
+     * `text` as the owner's log may keep it: every secret Household holds now or has seen since the start taken out
+     * (`loggedSecrets`), with every credential shape. Throws when one of them cannot be read.
      */
-    redact: (text: string) => redactSecrets(text, [
-      ...savedSecrets(), ...liveSubscriptionTokens(), ...connectors.flatMap((connector) => connector.secretValues()),
-      ...(appliedHousehold?.houses ?? []).flatMap((house) => scouts.list(house.name).flatMap((run) => scouts.secretValues(house.name, run.id))),
-    ]),
+    redact: (text: string) => redactSecrets(text, loggedSecrets()),
     /** Stops the daemon and the gateway. Pets keep running, without network until the next start. */
     async stop() {
       harnessWatch?.stop();
@@ -2876,6 +2906,7 @@ export interface DaemonServices {
   pets: PetPlane;
   /** The one the gateway (`network`) checks. */
   revocations: Revocations;
+  petTokens?: DaemonDeps["petTokens"];
 }
 
 export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths)): Promise<void> {
@@ -2889,7 +2920,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   // run; this lock given up again). Checked again, with its cleanup, once this is the one daemon (`afterBind`).
   try { refuseStartForBackup(paths.stateDir); } catch (error) { instance.release(); throw error; }
   const events = new EventLog(paths.eventLog, console.log);
-  const { runtime, network, pets, revocations, freezes } = services();
+  const { runtime, network, pets, revocations, freezes, petTokens } = services();
   // Before the database opens (its schema migrates then): what is to be migrated is copied aside first.
   const registry = new MigrationRegistry([coreMigrations()]);
   const { dir: backup, report } = backUpBeforeMigrating(paths, { registry });
@@ -2929,6 +2960,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       agents: knownAgents(),
       network,
       revocations,
+      ...(petTokens ? { petTokens } : {}),
       pets,
       events,
       messages: store,

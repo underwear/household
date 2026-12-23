@@ -32,6 +32,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { CRASH_LOOP_LINE } from "../../src/app/stray-errors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { PetMemory } from "../../src/app/memory";
 import { fakeClock, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
@@ -3428,6 +3429,51 @@ test("a bot found unable to run is refused at the gateway, the relay, the agent 
     const again = env.services.tokens.tokenFor({ house: "work", pet: "chair" });
     expect(await env.chairAccess(again, relayed(env.paths, "chair"))).toEqual({ relay: "taken", tools: "some", connectors: all });
   } finally { letPublish(); connectors.restore(); await env.daemon.stop(); }
+}, 20_000);
+
+test("the owner's log keeps out every secret seen since the start: a sign-in token after it rotated, a secret after it left the config, the relay token of a bot that went, and those live", async () => {
+  const env = setup();
+  env.runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester("refuse"));
+  // None of a credential's shape: only the daemon's values take them out.
+  const first = "first-token-of-the-sign-in", second = "second-token-of-the-sign-in", removed = "plain-secret-taken-out-of-the-config";
+  let publish: KeeperOptions["onToken"] | undefined;
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { publish = onToken; for (const { name } of keys) await onToken(name, first); return { stop() {} }; }]]);
+  await Bun.write(env.paths.configFile, `version: ${CONFIG_VERSION}\n${await Bun.file(env.paths.configFile).text()}`);
+  await env.config.createHouse("work");
+  await env.config.addSecret("work", "plain", { value: removed, hosts: ["a.example.com"], env: "PLAIN" });
+  await env.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await env.config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await env.config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await env.config.addPet("work", "desk", { title: "Desk", key: "claude" });
+  await connect(env.config, "work");
+  const daemon = await startDaemon({ ...env.deps, agents, keepers, memory: (env.deps.records as SqliteStore).memory, petTokens: () => env.services.tokens.values() });
+  const failing = spyOn(PetMemory.prototype, "get");
+  try {
+    await waitFor(() => publish !== undefined && policyOf(env.paths).tokens.some(({ pet }) => pet === "desk"));
+    const desk = env.services.tokens.tokenFor({ house: "work", pet: "desk" });
+    // The sign-in renews: its first token is live no more. The secret and the bot desk leave the config, and a reload
+    // applies that: desk's relay token is gone from the gateway.
+    await publish!("sub", second);
+    await env.config.removeSecret("work", "plain");
+    await env.config.removePet("work", "desk");
+    await callControl(env.paths.socket, "/reload");
+    expect(env.services.tokens.values()).not.toContain(desk);
+    // A token issued since the last publication, and one of a bot placed now.
+    const issued = env.services.tokens.tokenFor({ house: "work", pet: "newcomer" });
+    const relay = env.services.tokens.tokenFor({ house: "work", pet: "sibling" });
+    const quoted = `sent ${first}, ${second}, ${removed}, ${desk}, ${issued} and ${relay}`;
+    const masked = "sent [redacted], [redacted], [redacted], [redacted], [redacted] and [redacted]";
+    // What a stray error's line is redacted with.
+    expect(daemon.redact(quoted)).toBe(masked);
+    // A tool's failure, logged under its ref: the same.
+    failing.mockImplementation(() => { throw new Error(quoted); });
+    const answer = await callMcp(env.paths, "sibling", { method: "tools/call", params: { name: "memory_get", arguments: { key: "notes" } } });
+    expect(answer.result.isError).toBe(true);
+    const line = env.lines.find((each) => each.includes("bot work/sibling: tool memory_get failed (ref "));
+    expect(line).toContain(`: Error: ${masked}`);
+    for (const leak of [first, second, removed, desk, issued, relay]) expect(env.lines.join("\n")).not.toContain(leak);
+  } finally { failing.mockRestore(); await daemon.stop(); }
 }, 20_000);
 
 test("a connector whose update fails holds up no other, lifts no revocation, and keeps no stop from being queued", async () => {

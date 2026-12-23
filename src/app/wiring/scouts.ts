@@ -45,6 +45,8 @@ export interface ScoutWiring {
   applied: () => Household | undefined;
   placed: () => readonly PlacedPet[];
   unavailable: () => readonly UnplacedPet[];
+  /** A run's secret values as the scouts forget them (`ScoutDeps.secretsRetired`). */
+  secretsRetired?: (values: readonly string[]) => void;
 }
 
 /**
@@ -65,6 +67,7 @@ export function wireScouts(wiring: ScoutWiring): { scouts: Scouts; scoutStorage:
     return last === undefined || last === placementOf({ role: "scout", parent: run.parent });
   };
   const scouts = new Scouts({
+    ...(wiring.secretsRetired ? { secretsRetired: wiring.secretsRetired } : {}),
     allocations: wiring.allocations, registry: records.agentRecords, configured: () => config.load(), paused: (house, household) => wiring.paused(house, household),
     place: (house,pet,place,byOwner)=>chat.spawnPlace(house,pet,place,byOwner),
     choose: (caller,card,signal,channel,origin,privately)=>privately?chat.ownerCard(caller.house,caller.pet,card,signal,undefined,undefined,chat.privateAdmission(caller.house,caller.pet)):chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
