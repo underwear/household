@@ -19,7 +19,9 @@ export class SubscriptionKeys {
   /** The tokens the committed keepers publish now, by key: kept current as they republish. */
   private live = new Map<string, string>();
   /** By key, the renewals under way (`KeeperOptions.renewing`), and who waits for their outcome. */
-  private readonly renewals = new Map<string, { count: number; waiting: (() => void)[] }>();
+  private readonly renewals = new Map<string, { count: number; waiting: Set<() => void> }>();
+  /** The keys whose sign-in ended (`KeeperOptions.ended`): no token comes until one is published again. */
+  private readonly ended = new Set<string>();
 
   constructor(
     private readonly directory: string,
@@ -61,13 +63,14 @@ export class SubscriptionKeys {
       if (token) tokens.set(name, token);
       else tokens.delete(name);
       if (active) publish();
-      if (token) this.settle(name);
+      if (token) { this.ended.delete(name); this.settle(name); }
       if (!active) return;
       if (had && !token) this.log(tokenWithdrawn(name));
       if (had !== !!token) this.changed(name, !!token);
     };
     const renewing = (name: string, underway: boolean) => {
-      const renewal = this.renewals.get(name) ?? { count: 0, waiting: [] };
+      if (underway) this.ended.delete(name);
+      const renewal = this.renewals.get(name) ?? { count: 0, waiting: new Set<() => void>() };
       renewal.count = Math.max(0, renewal.count + (underway ? 1 : -1));
       this.renewals.set(name, renewal);
       if (renewal.count === 0) this.settle(name);
@@ -77,7 +80,8 @@ export class SubscriptionKeys {
     for (const [harness, keeper] of this.keepers) {
       const own = byHarness.get(harness);
       if (!own?.length) continue;
-      try { started.push(await keeper({ keys: own, log: this.log, onToken, renewing })); }
+      const ended = (name: string) => { if (!(active && this.live !== tokens) && !tokens.has(name)) this.ended.add(name); };
+      try { started.push(await keeper({ keys: own, log: this.log, onToken, renewing, ended })); }
       catch {
         // Fixed words: what a keeper says may quote a store.
         this.log(`the sign-ins of harness ${harness} could not be checked; their bots wait for the next reload`);
@@ -115,20 +119,28 @@ export class SubscriptionKeys {
   }
 
   /**
-   * While a renewal of sign-in `key` is under way: settles once it has its outcome (or the key a token); undefined when
-   * none is. The caller bounds the wait (`InterceptorOptions.holdMs`).
+   * Whether sign-in `key`, with no token now, gets one again (`TokenOutlook`): `ended` once its keeper said so (until a
+   * renewal starts or a token comes); else, while a renewal is under way, what settles once it has its outcome (or the
+   * key a token), or once `signal` aborts (the caller's bound): then it waits no more.
    */
-  renewal(key: string): Promise<void> | undefined {
+  outlook(key: string, signal?: AbortSignal): { ended: true } | { renewal?: Promise<void> } {
     const renewal = this.renewals.get(key);
-    if (!renewal?.count) return undefined;
-    return new Promise((done) => { renewal.waiting.push(done); });
+    if (!renewal?.count) return this.ended.has(key) ? { ended: true } : {};
+    if (signal?.aborted) return {};
+    return {
+      renewal: new Promise<void>((done) => {
+        const finish = () => { renewal.waiting.delete(finish); signal?.removeEventListener("abort", finish); done(); };
+        renewal.waiting.add(finish);
+        signal?.addEventListener("abort", finish, { once: true });
+      }),
+    };
   }
 
   /** Whoever waits on key `key`'s renewal hears it is over. */
   private settle(key: string): void {
     const renewal = this.renewals.get(key);
     if (!renewal) return;
-    for (const done of renewal.waiting.splice(0)) done();
+    for (const done of [...renewal.waiting]) done();
     if (renewal.count === 0) this.renewals.delete(key);
   }
 

@@ -30,6 +30,11 @@ export interface KeeperOptions {
    * while it has no token is held that long (briefly) instead of being refused at once.
    */
   renewing?(name: string, underway: boolean): void;
+  /**
+   * Key `name` has no token and none comes until it is signed in again (its sign-in ended): a request on it is refused
+   * at once, not told to try again. Lifted by the next renewal or token.
+   */
+  ended?(name: string): void;
 }
 /**
  * Keeps a source's tokens fresh, the first ones ready when it resolves, until it is stopped. A token it published that

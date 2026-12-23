@@ -47,9 +47,9 @@ export type HostSubjectStatus = SubjectSpec;
 
 /**
  * The daemon's seams on intercepted requests (`InterceptorOptions`): the allowance meter's, asked before and told after;
- * and the sign-ins' renewals under way (`renewing`), what a request on a key between tokens briefly waits for.
+ * and whether a sign-in's token is coming (`tokenComing`): what a request on a key between tokens is told, or briefly waits for.
  */
-export type Meter = Pick<InterceptorOptions, "guard" | "observe" | "renewing">;
+export type Meter = Pick<InterceptorOptions, "guard" | "observe" | "tokenComing">;
 
 interface Snapshot {
   policy: GatewayPolicy;
@@ -203,7 +203,7 @@ export class HostNetworkPlane {
         // Read through to the meter on every request: the one the daemon gave at reset, whatever interceptor is live.
         guard: (pet, target) => this.meter.guard?.(pet, target),
         observe: (pet, target, headers) => this.meter.observe?.(pet, target, headers),
-        renewing: (secret) => this.meter.renewing?.(secret),
+        tokenComing: (secret, signal) => this.meter.tokenComing?.(secret, signal) ?? {},
       });
       interceptor = created;
     }

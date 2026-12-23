@@ -263,6 +263,8 @@ export interface ClaudeRefreshOptions {
   log?(text: string): void;
   /** A renewal of the key started (`true`) or has its outcome (`false`): `KeeperOptions.renewing`. */
   renewing?(name: string, underway: boolean): void;
+  /** The key has no token, and none comes until it is signed in again: `KeeperOptions.ended`. */
+  ended?(name: string): void;
 }
 
 /**
@@ -318,13 +320,15 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       const ended = credentials.refreshTokenExpiresAt !== undefined && credentials.refreshTokenExpiresAt <= now();
       const due = credentials.expiresAt - now() < RENEW_BEFORE_MS && !ended && !state.foreign.has(name);
       const wait = (state.retryAt.get(name) ?? 0) - now();
-      // A token this keeper published that ran out during a backoff: renewed at once, before it is withdrawn.
+      // A token this keeper published that ran out during a backoff: withdrawn, and renewed at once.
       const lapsed = held.get(name) !== undefined && !usable(name, credentials);
       if (due && (first || (wait > 0 && !lapsed))) {
         await publish(name, usable(name, credentials));
         later(Math.max(0, within(wait, credentials)), () => keep(name, org, false));
         return;
       }
+      // A token that ran out goes before its renewal starts: meanwhile requests wait for it, never take the dead one.
+      if (lapsed) await publish(name, undefined);
       if (due) options.renewing?.(name, true);
       try {
         if (due) {
@@ -335,7 +339,10 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         await publish(name, usable(name, credentials));
       } finally { if (due) options.renewing?.(name, false); }
       if (ended || state.foreign.has(name)) {
-        if (!usable(name, credentials)) options.log?.(`Claude sign-in '${name}' has ended: its bots get no answers from Claude until it is signed in again (house key claude ${name})`);
+        if (!usable(name, credentials)) {
+          options.ended?.(name);
+          options.log?.(`Claude sign-in '${name}' has ended: its bots get no answers from Claude until it is signed in again (house key claude ${name})`);
+        }
         later(within(60 * 60_000, credentials), () => keep(name, org, false));
       } else {
         later(credentials.expiresAt - RENEW_BEFORE_MS - now(), () => keep(name, org, false));

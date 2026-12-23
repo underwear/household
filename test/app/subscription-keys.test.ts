@@ -156,23 +156,62 @@ test("a live token that goes is said in the log (never the token) and told, as i
   expect(manager.hasToken("codex")).toBe(true);
 });
 
-test("a request may wait for a renewal under way: until its outcome or a token, and not at all when none is under way", async () => {
+test("a request may wait for a renewal under way: until its outcome, a token or its own bound; an ended sign-in waits for nothing", async () => {
   let options!: KeeperOptions;
   const keeper = async (given: KeeperOptions) => { options = given; return { stop() {} }; };
   const manager = new SubscriptionKeys(join(tempDir(), "secrets"), () => {}, new Map([[codexAppServer.name, keeper]]));
   (await manager.prepare([pet], [key])).commit();
-  expect(manager.renewal("codex")).toBeUndefined();
+  expect(manager.outlook("codex")).toEqual({});
   options.renewing!("codex", true);
   let settled = 0;
-  void manager.renewal("codex")!.then(() => settled++);
+  const wait = () => { const outlook = manager.outlook("codex"); if (!("renewal" in outlook) || !outlook.renewal) throw new Error("no renewal"); void outlook.renewal.then(() => settled++); };
+  wait();
   await Bun.sleep(10);
   expect(settled).toBe(0);
   await options.onToken("codex", "eyJ-renewed"); // the token is there: whoever waits goes on
   await Bun.sleep(10);
   expect(settled).toBe(1);
-  void manager.renewal("codex")!.then(() => settled++);
+  wait();
   options.renewing!("codex", false); // its outcome, a token or none
   await Bun.sleep(10);
   expect(settled).toBe(2);
-  expect(manager.renewal("codex")).toBeUndefined();
+  // A wait its caller gives up on goes at once, and is not kept.
+  options.renewing!("codex", true);
+  const bound = new AbortController();
+  const outlook = manager.outlook("codex", bound.signal) as { renewal: Promise<void> };
+  bound.abort();
+  await outlook.renewal;
+  expect((manager as unknown as { renewals: Map<string, { waiting: Set<unknown> }> }).renewals.get("codex")!.waiting.size).toBe(0);
+  options.renewing!("codex", false);
+  expect(manager.outlook("codex")).toEqual({});
+  // Ended, with no token: no wait at all, until a renewal starts or a token comes.
+  await options.onToken("codex", undefined);
+  options.ended!("codex");
+  expect(manager.outlook("codex")).toEqual({ ended: true });
+  options.renewing!("codex", true);
+  expect("renewal" in manager.outlook("codex")).toBe(true);
+  options.renewing!("codex", false);
+  options.ended!("codex");
+  await options.onToken("codex", "eyJ-signed-in-again");
+  expect(manager.outlook("codex")).toEqual({});
+});
+
+test("a keeper replaced by a later commit publishes nothing more: neither the gateway's file, the live token, nor a change", async () => {
+  const dir = join(tempDir(), "secrets");
+  const changes: [string, boolean][] = [];
+  const kept: KeeperOptions[] = [];
+  const keeper = async (given: KeeperOptions) => { kept.push(given); await given.onToken("codex", `eyJ-token-${kept.length}`); return { stop() {} }; };
+  const manager = new SubscriptionKeys(dir, () => {}, new Map([[codexAppServer.name, keeper]]), (name, has) => changes.push([name, has]));
+  (await manager.prepare([pet], [key])).commit();
+  (await manager.prepare([pet], [key])).commit();
+  await kept[0]!.onToken("codex", undefined);
+  await kept[0]!.onToken("codex", "eyJ-stale");
+  kept[0]!.ended!("codex");
+  expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("eyJ-token-2");
+  expect([manager.hasToken("codex"), manager.tokens()]).toEqual([true, ["eyJ-token-2"]]);
+  expect(changes).toEqual([["codex", true]]);
+  // Its successor still publishes.
+  await kept[1]!.onToken("codex", undefined);
+  expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("");
+  expect(changes).toEqual([["codex", true], ["codex", false]]);
 });

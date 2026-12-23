@@ -4095,7 +4095,7 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
   const daemon = await startDaemon({ ...deps, agents, keepers, signinGraceMs: 300 });
   const tokens = () => policyOf(paths).tokens.map(({ pet }) => pet);
   const withdrawn = () => lines.filter((line) => line.includes("key sub: token withdrawn: bots on key sub get no answers until it is renewed or signed in again"));
-  const told = () => channels.get("work")!.calls.filter((line) => line.includes("Chair is paused: key <b>sub</b> (Claude sign-in) is not signed in"));
+  const told = () => channels.get("work")!.calls.filter((line) => line.includes("Chair is unavailable: key <b>sub</b> (Claude sign-in) is not signed in"));
   const listed = { key: "sub", label: "Claude sign-in", bots: ["work/chair"] };
   try {
     expect(tokens()).toEqual(["sibling", "chair"]);
@@ -4134,6 +4134,79 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
     expect((await status(paths.socket))!.unavailable).toBeUndefined();
     expect(told()).toHaveLength(1);
     expect(lines.join("\n")).not.toContain("token-signed-in-again");
+  } finally { await daemon.stop(); }
+}, 20_000);
+
+test("a sign-in's token back while the reload after its grace period's shrink runs is never lost: that reload's end places its bot again", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester("refuse"));
+  const sign = { in: true };
+  let publish: (token: string | undefined) => Promise<void> = async () => {};
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => {
+    for (const { name } of keys) await onToken(name, sign.in ? "token-of-the-sign-in" : undefined);
+    publish = async (token) => { for (const { name } of keys) await onToken(name, token); };
+    return { stop() {} };
+  }]]);
+  await config.createHouse("work");
+  await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await connect(config, "work");
+  const daemon = await startDaemon({ ...deps, agents, keepers, signinGraceMs: 200 });
+  const plane = planes.get(paths.stateDir)!;
+  const reconcile = plane.reconcile.bind(plane);
+  const { promise: held, resolve: letGo } = Promise.withResolvers<void>();
+  let publications = 0;
+  let holding = false;
+  const tokens = () => policyOf(paths).tokens.map(({ pet }) => pet);
+  try {
+    // The grace period's shrink is the first publication from here; the reload it queues, the second: held there, its
+    // keeper (started before it) finds the token back meanwhile, as the reload commits.
+    spyOn(plane, "reconcile").mockImplementation(async (...args) => { if (++publications === 2) { holding = true; await held; } return reconcile(...args); });
+    sign.in = false;
+    await publish(undefined);
+    await waitFor(() => holding);
+    expect(tokens()).toEqual(["sibling"]);
+    sign.in = true;
+    await publish("token-back");
+    letGo();
+    await waitFor(() => tokens().includes("chair"), 5000);
+    expect((await status(paths.socket))!.unavailable).toBeUndefined();
+  } finally { letGo(); await daemon.stop(); }
+}, 20_000);
+
+test("a sign-in its bots run without (Claude's) keeps them placed past the grace period, with no notice; status names the key", async () => {
+  const { paths, config, runtime, deps, channels, lines } = setup();
+  runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester("empty"));
+  let publish: (token: string | undefined) => Promise<void> = async () => {};
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => {
+    for (const { name } of keys) await onToken(name, "token-of-the-sign-in");
+    publish = async (token) => { for (const { name } of keys) await onToken(name, token); };
+    return { stop() {} };
+  }]]);
+  await config.createHouse("work");
+  await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await connect(config, "work");
+  const daemon = await startDaemon({ ...deps, agents, keepers, signinGraceMs: 100 });
+  const tokens = () => policyOf(paths).tokens.map(({ pet }) => pet);
+  try {
+    runtime.calls = [];
+    await publish(undefined);
+    await Bun.sleep(600);
+    expect(tokens()).toEqual(["sibling", "chair"]);
+    expect(runtime.calls.filter((call) => call.includes("chair"))).toEqual([]);
+    expect(channels.get("work")!.calls.some((line) => line.includes("is unavailable: key"))).toBe(false);
+    expect(lines.some((line) => line.includes("key sub: token withdrawn"))).toBe(true);
+    const report = (await status(paths.socket))!;
+    expect([report.unavailable, report.signedOut]).toEqual([undefined, [{ key: "sub", label: "Claude sign-in", bots: ["work/chair"] }]]);
+    // Back: it answers again with no restart.
+    await publish("token-back");
+    expect((await status(paths.socket))!.signedOut).toBeUndefined();
+    expect(runtime.calls.filter((call) => call.includes("chair"))).toEqual([]);
   } finally { await daemon.stop(); }
 }, 20_000);
 
