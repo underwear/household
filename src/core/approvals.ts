@@ -45,8 +45,8 @@ export type ApprovalPreview =
     shown: readonly string[];
   };
 
-/** How a change the owner was asked for ended. */
-export type ApprovalResult = "done" | "denied" | "expired" | "failed" | "unknown" | "closed";
+/** How a change the owner was asked for ended (`restarted`: Household restarted before it ran, nothing done). */
+export type ApprovalResult = "done" | "denied" | "expired" | "failed" | "unknown" | "closed" | "restarted";
 
 /** «09:41» in `timezone` (Household's): when a change was made. */
 export const clockTime = (at: Date, timezone?: string): string =>
@@ -173,8 +173,8 @@ export function approvalCard(preview: ApprovalPreview, { account, expiresAt, now
   const message = preview.kind === "message";
   const body = approvalBlocks(preview, account).map(blockHtml).join("\n\n");
   const words = message
-    ? { working: "Sending…", done: "Sent ✓", denied: "Not sent", expired: "Expired: not sent", failed: "Failed", unknown: "May have been sent: check before sending again", closed: "Not sent: the request closed" }
-    : { working: "Changing…", done: "Changed ✓", denied: "Not changed", expired: "Expired: not changed", failed: "Failed", unknown: "May have changed: check the account before asking again", closed: "Not changed: the request closed" };
+    ? { working: "Sending…", done: "Sent ✓", denied: "Not sent", expired: "Expired: not sent", failed: "Failed", unknown: "May have been sent: check before sending again", closed: "Not sent: the request closed", restarted: "Not sent: Household restarted" }
+    : { working: "Changing…", done: "Changed ✓", denied: "Not changed", expired: "Expired: not changed", failed: "Failed", unknown: "May have changed: check the account before asking again", closed: "Not changed: the request closed", restarted: "Not changed: Household restarted" };
   return {
     text: `${body}\n\n${footer}`,
     body,

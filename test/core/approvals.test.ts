@@ -81,3 +81,8 @@ test("a change's blocks: where, what it does with each value, then the account; 
     if (title.kind === "title") expect(title.parts.filter((part) => "text" in part).map((part) => ("text" in part ? part.text : ""))).toEqual(preview.kind === "message" ? ["Send ", " to ", "?"] : ["Make this change in ", "?"]);
   }
 });
+
+test("a card closed after a restart says so: not sent, or not changed, because Household restarted", () => {
+  expect(approvalCard({ kind: "message", what: "a message", to: "Ann", text: "Hi", shown: [] }, { account: "me", expiresAt: LATER, now: AT }).outcome("restarted")).toBe("Not sent: Household restarted");
+  expect(approvalCard({ kind: "change", where: "the calendar", action: "Create an event", shown: [] }, { account: "me", expiresAt: LATER, now: AT }).outcome("restarted")).toBe("Not changed: Household restarted");
+});

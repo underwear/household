@@ -2089,6 +2089,12 @@ export async function startDaemon(deps: DaemonDeps) {
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
       // What the bots were answering as Household stopped is told now that the chat knows their places, never before.
       delivery.tellInterrupted();
+      // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
+      // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
+      void approvalService.closeOldCards((record, card) => {
+        const closing = connectorWrites.closing(record, timezone);
+        return closing ? chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line) : Promise.resolve(false);
+      });
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
       const homes = homeProblems(knownChannelKinds(), running(houses));

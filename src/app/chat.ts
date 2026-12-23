@@ -1245,8 +1245,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * Runs `edit` of card `ref` after every edit of it asked before (each one's failure ends only itself): an answer
    * («Sending…») never lands after the result («Sent ✓»).
    */
-  private editCard(ref: PostRef, edit: () => Promise<void>): Promise<void> {
-    const next = (this.cardEdits.get(ref) ?? Promise.resolve()).then(edit).catch(() => {});
+  private editCard(ref: PostRef, edit: () => Promise<unknown>): Promise<void> {
+    const next = (this.cardEdits.get(ref) ?? Promise.resolve()).then(edit).then(() => {}, () => {});
     keep(this.cardEdits, ref, () => this.cardEdits.set(ref, next));
     return next;
   }
@@ -1257,7 +1257,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * Recorded in the conversation of the card's pet (in the life it had when the card was posted), for the transcript
    * only: a reply or reaction to it is routed as if Household kept no record of it, as before W1.
    */
-  private async cardLine(house: string, pet: Bound, channel: Channel, place: Place, ref: PostRef, line: string, headline?: string, start?: PostRef): Promise<void> {
+  private async cardLine(house: string, pet: Bound, channel: Channel, place: Place, ref: PostRef, line: string, headline?: string, start?: PostRef): Promise<boolean> {
     await channel.setChoices(ref, []).catch(() => {});
     const text = `→ ${headline ? `${headline}: ` : ""}${line}`;
     const refs = await (start && channel.noticeReply ? channel.noticeReply(place, text, start) : channel.notice(place, text)).catch((error: Error) => {
@@ -1265,6 +1265,32 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       return undefined;
     });
     if (refs) this.posted(house, pet, place, refs, { kind: "household" }, text, "notice", { unrouted: true });
+    return refs !== undefined;
+  }
+
+  /**
+   * An owner card posted by an earlier run (a restart in between), ended with nothing of it kept in memory: by its
+   * place and channel, as it was posted (`PostedCard`, kept with its approval). Its whole text with its line (`text`),
+   * its buttons gone; when it cannot take that (split over several posts, its channel refuses the edit), `line` in a
+   * short notice beside it. In the web chat the edit is its record's look, which is what that chat shows. Whether it
+   * was ended: not while its channel is not open (a later reload tries again). `pet`: the bot it was posted for, in
+   * the life it had then (a notice beside it is its record only while that life is its name's).
+   */
+  async closeCard(house: string, card: { channel?: string; place: string; ref: string; start?: string; split: boolean; headline: string; format: "plain" | "html" }, pet: Bound, text: string, line: string): Promise<boolean> {
+    // Its handles as the channel gave them, kept with its approval since.
+    const ref = card.ref as PostRef, start = card.start as PostRef | undefined;
+    const at = this.channels.spotAt(house, card.place);
+    if (!at?.channel || (card.channel !== undefined && card.channel !== "" && card.channel !== at.key)) return false;
+    const channel = at.channel;
+    if (!card.split) {
+      try {
+        await channel.setChoices(ref, [], undefined, { text, format: card.format });
+        return true;
+      } catch { /* its line beside it */ }
+    }
+    const spot = this.channels.spotsOf(house, pet.name).spots.find((each) => each.key === at.key && each.place.id === card.place);
+    if (!spot) return false;
+    return this.cardLine(house, pet, channel, spot.place, ref, line, card.headline, start);
   }
 
   /**
