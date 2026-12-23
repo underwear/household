@@ -90,8 +90,8 @@ export interface Parking { entry: ParkedEntry; from: { dir: string } | { files: 
  */
 export function planParked(archive: ParkedIndex["archive"], parkedAt: string, parking: readonly Parking[]): ParkedIndex {
   const index = parseParkedIndex(JSON.stringify({ archive, parkedAt, entries: parking.map(({ entry }) => entry) }));
-  if (!index) {
-    throw new HouseholdError("not a Household backup this Household can restore: what it would park cannot be recorded (a name too long or with characters Household does not take, folders deeper than 16, more than 100000 files, or two names that are one file on a case-insensitive disk); nothing was restored");
+  if (!index || JSON.stringify(index, null, 2).length + 1 > MAX_INDEX_BYTES) {
+    throw new HouseholdError("not a Household backup this Household can restore: what it would park cannot be recorded (a name too long or with characters Household does not take, folders deeper than 16, more than 100000 files, two names that are one file on a case-insensitive disk, or more names than its record holds); nothing was restored");
   }
   return index;
 }

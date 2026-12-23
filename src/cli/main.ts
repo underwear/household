@@ -50,7 +50,7 @@ import { describeCredential, keyCredentialKind } from "../app/credentials";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { HISTORY_PROCESS_COMMAND, runHistoryProcess } from "../infra/history-process";
 import { commandUsage, commandWord, noSuchForm, optionError, spokenCommand, UsageError } from "./usage";
-import { escapeControls } from "../infra/event-log";
+import { escapeControls, printableLines } from "../infra/event-log";
 
 /** Every command's entries: a line "  house <command> …" and the indented lines under it (`commandUsage`). */
 const COMMANDS = `  house --version                Household's version (and the commit, from a git checkout)
@@ -283,7 +283,7 @@ async function backUp(paths: Paths, file: string | undefined): Promise<void> {
   const lock = takeBackupLock(paths.stateDir, "export");
   let exported;
   try {
-    exported = await interruptible(paths, (runtime, signal) => exportHousehold({ paths, runtime, log: console.log, lock }, file, signal));
+    exported = await interruptible(paths, (runtime, signal) => exportHousehold({ paths, runtime, log: (line) => console.log(printableLines(line)), lock }, file, signal));
   } finally {
     releaseHeld(lock, paths.stateDir);
   }
@@ -309,7 +309,7 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
     }
     // The import keeps its lock, failed, when it is cut off midway (`house import --abandon`); else it is given up.
     try {
-      await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: console.log, lock }, file, { force, signal }), { outside: true });
+      await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: (line) => console.log(printableLines(line)), lock }, file, { force, signal }), { outside: true });
     } finally {
       // A restore's lock that is committing (cut off midway) is never given up here: it stays, for `--abandon` or a rerun.
       releaseHeld(lock, paths.stateDir);
@@ -685,6 +685,7 @@ else main(Bun.argv.slice(2)).catch((error) => {
     console.error(`${escapeControls(error.message)}\nsee \`${helpFor(Bun.argv.slice(2))}\``);
     process.exit(2);
   }
-  console.error(error instanceof HouseholdError || error instanceof OwnerError ? error.message : error);
+  // Whatever it says (a path from an archive, an OS error's), nothing in it steers the terminal.
+  console.error(printableLines(error instanceof HouseholdError || error instanceof OwnerError ? error.message : String((error as Error)?.stack ?? error)));
   process.exit(1);
 });

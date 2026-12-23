@@ -11,13 +11,13 @@ import { shownName } from "../core/backup-data";
 export function copyPlainTree(from: string, to: string, under = "", dotfile: (path: string) => void = () => {}): string[] {
   mkdirSync(to, { mode: 0o700 });
   const copied: string[] = [];
-  for (const name of readdirSync(from).sort()) {
+  for (const name of readable(from, () => readdirSync(from)).sort()) {
     if (name.startsWith(".")) {
       dotfile(join(under, name));
       continue;
     }
     const source = join(from, name);
-    if (lstatSync(source).isDirectory()) {
+    if (readable(source, () => lstatSync(source)).isDirectory()) {
       copied.push(...copyPlainTree(source, join(to, name), join(under, name), dotfile));
       continue;
     }
@@ -28,7 +28,7 @@ export function copyPlainTree(from: string, to: string, under = "", dotfile: (pa
       fd = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ELOOP") throw notPlain(source);
-      throw error;
+      throw cannotRead(source, error);
     }
     try {
       if (!fstatSync(fd).isFile()) throw notPlain(source);
@@ -48,7 +48,7 @@ const CHUNK = 1024 * 1024;
  * Copies open file `fd` into new file `target` (600, never over one there), a chunk at a time; a chunk of zeros is
  * skipped and the size set at the end, so a sparse file stays sparse.
  */
-function copyOpen(fd: number, target: string): void {
+export function copyOpen(fd: number, target: string, write: typeof writeSync = writeSync): void {
   const out = openSync(target, "wx", 0o600);
   try {
     const chunk = Buffer.allocUnsafe(CHUNK);
@@ -57,7 +57,8 @@ function copyOpen(fd: number, target: string): void {
     for (;;) {
       const read = readSync(fd, chunk, 0, CHUNK, position);
       if (read === 0) break;
-      if (chunk.compare(zeros, 0, read, 0, read) !== 0) writeSync(out, chunk, 0, read, position);
+      // A write may take less than it is given: the rest is written after it, never a hole left.
+      if (chunk.compare(zeros, 0, read, 0, read) !== 0) for (let done = 0; done < read;) done += write(out, chunk, done, read - done, position + done);
       position += read;
     }
     ftruncateSync(out, position);
@@ -88,6 +89,12 @@ export function sameFile(a: string, b: string): boolean {
     if (left !== undefined) closeSync(left);
     if (right !== undefined) closeSync(right);
   }
+}
+
+/** An OS error of reading `path`, said with the path shown escaped (an archive's names may hold anything). */
+const cannotRead = (path: string, error: unknown) => new HouseholdError(`${shownName(path)} cannot be read (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+function readable<T>(path: string, read: () => T): T {
+  try { return read(); } catch (error) { throw cannotRead(path, error); }
 }
 
 const notPlain = (path: string) => new HouseholdError(`${shownName(path)} is not a plain file or folder (a link?): not copied`);
