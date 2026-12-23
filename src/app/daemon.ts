@@ -105,8 +105,8 @@ import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { memoryTools } from "./memory-tools";
 import { cronTools } from "./cron-tools";
-import type { AgentAdapter } from "../core/agent";
-import { DEFAULT_AGENT, knownAgents, knownCredentialSources, placeEffective, readiness, signedOutKeys, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { subscriptionMarker, type AgentAdapter } from "../core/agent";
+import { DEFAULT_AGENT, knownAgents, knownCredentialSources, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -120,7 +120,7 @@ import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
 import { Dialogs } from "./dialogs";
 import { History, HISTORY_LIMITS } from "./history";
-import type { AgentApiAccess, SubjectSpec } from "./gateway";
+import { keyOfSecret, type AgentApiAccess, type SubjectSpec } from "./gateway";
 import { HostNetworkPlane } from "./host-network-plane";
 import { KeyAllowances } from "./key-allowances";
 import { runtimeServices } from "./runtime-services";
@@ -146,6 +146,11 @@ export interface DaemonDeps {
   agents: Agents;
   /** Sign-in keepers of harnesses besides those Household keeps itself, by harness name (tests). */
   keepers?: ReadonlyMap<string, Keeper>;
+  /**
+   * How long a sign-in's bots that never run without a token go on placed once it is withdrawn, for a renewal under way
+   * to bring one back (`SIGNIN_GRACE_MS` unless given: tests make it short).
+   */
+  signinGraceMs?: number;
   network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut" | "gate">;
   /**
    * Who has lost access now, the one the gateway checks (`HostNetworkPlaneOptions.gate`): every point that admits an
@@ -217,6 +222,11 @@ export interface DaemonDeps {
 
 /** A workspace's skills lock's key in `HomeLocks` (no bot can be called so). */
 const SKILLS_LOCK = "\0skills";
+/**
+ * How long a sign-in's token may be gone before the bots that never run without one (`withoutToken: "refuse"`) become
+ * unavailable: a renewal under way (a refresh takes seconds) brings it back first, with no flap and no notice.
+ */
+export const SIGNIN_GRACE_MS = 60_000;
 /** What `/backup/save` is asked: the export's lock nonce, a target, and for a home the owner it read. */
 const backupSaveRequest = z.object({
   nonce: z.string(),
@@ -866,7 +876,8 @@ export async function startDaemon(deps: DaemonDeps) {
   }));
   // Each harness's sign-ins go to their own source's keeper (in its VMs, or on the host).
   const keepers = new Map([...keepersOf(sources), ...deps.keepers ?? []]);
-  const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers);
+  // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
+  const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers, (key, has) => tokenChanged(key, has));
   liveSubscriptionTokens = () => subscriptionKeys.tokens();
   const linkSignin = codeSignin(sources);
   const deviceLogin = deviceSignin(sources);
@@ -1035,7 +1046,7 @@ export async function startDaemon(deps: DaemonDeps) {
         return waiting || unreadable ? { approvals: { waiting, unreadable } } : {};
       })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
-      ...(() => { const signedOut = signedOutKeys(placed, appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
+      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -1123,8 +1134,10 @@ export async function startDaemon(deps: DaemonDeps) {
     let unready: UnplacedPet[] = [];
     let wanted: PlacedPet[] = [];
     try {
-      staged = await subscriptionKeys.prepare(offered, household.keys, household.houses);
+      // The sign-ins of the agents waiting for one (`keylessNow`) are kept watched too: a token back is told, and placed.
+      staged = await subscriptionKeys.prepare([...offered, ...keylessNow().filter((pet) => !offered.some((each) => same(each, pet)))], household.keys, household.houses);
       ({ ready: wanted, unready } = readiness(offered, household.keys, staged.tokens));
+      noteKeyless(offered, unready, options.grow === true);
       for (const each of unready) pauseIn(pausing, each);
       // Found unable to run: no access from this moment, before anything is published or written (P2). So for an agent
       // of a paused workspace: whatever becomes of this publication, it does not run on the old one.
@@ -1229,6 +1242,66 @@ export async function startDaemon(deps: DaemonDeps) {
     retrying = true;
     void applyConfig().catch(() => {}).finally(() => { retrying = false; });
   };
+  /**
+   * The agents the last placements found unready (`readiness`: their sign-in had no token), as placed: what status
+   * names their key by (`signedOutKeys`) while they are unavailable, and what a token that comes back places again.
+   */
+  let keyless: PlacedPet[] = [];
+  const same = (a: { house: string; pet: string }, b: { house: string; pet: string }) => a.house === b.house && a.pet === b.pet;
+  const noteKeyless = (offered: readonly PlacedPet[], unready: readonly UnplacedPet[], grow: boolean) => {
+    const found = offered.filter((pet) => unready.some((each) => same(each, pet)));
+    keyless = grow ? found : [...keyless.filter((pet) => !offered.some((each) => same(each, pet))), ...found];
+  };
+  /** Those of them unavailable now. */
+  const keylessNow = () => keyless.filter((pet) => unavailable.some((each) => same(each, pet)) && !placed.some((each) => same(each, pet)));
+  /** The bots placed on sign-in `key` that never run without its token (`withoutToken: "refuse"`). */
+  const refusingOn = (key: string) => placed.filter((pet) => {
+    const value = appliedHousehold?.keys.find((each) => each.name === key)?.value;
+    return pet.key === key && value !== undefined && subscriptionMarker(pet.agent, value)?.withoutToken === "refuse";
+  });
+  /** Each sign-in whose token went, with its grace period's timer. */
+  const lapsing = new Map<string, ReturnType<typeof setTimeout>>();
+  /** The sign-ins whose lapse made bots unavailable, their owners told: told again only after a token came back. */
+  const lapseTold = new Set<string>();
+  const signinGraceMs = deps.signinGraceMs ?? SIGNIN_GRACE_MS;
+  /**
+   * A committed keeper's key got a token or lost it (the gateway already has it so). Lost: once the grace period is
+   * over with none back, the placement step grants use runs, finding its bots that never run without one unready
+   * (unavailable, needing their key), and their chats say so, once. Back within it: nothing changes. Back later: the
+   * reload that places them again. A sign-in its bots run without (`empty`) stays placed: the gateway answers their
+   * requests 503 until it has one, and they answer again the moment it does, with no restart.
+   */
+  const tokenChanged = (key: string, has: boolean) => {
+    if (has) {
+      clearTimeout(lapsing.get(key));
+      lapsing.delete(key);
+      lapseTold.delete(key);
+      if (keylessNow().some((pet) => pet.key === key)) retryReload();
+      return;
+    }
+    const waiting = () => keylessNow().filter((pet) => pet.key === key);
+    if (lapsing.has(key) || (refusingOn(key).length === 0 && waiting().length === 0)) return;
+    const timer = setTimeout(() => {
+      lapsing.delete(key);
+      void enqueue(async () => {
+        const household = appliedHousehold;
+        if (!household || subscriptionKeys.hasToken(key)) return;
+        if (refusingOn(key).length) await applyPlacement(household, placed);
+        // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, once.
+        const gone = waiting().filter((pet) => roleOf(pet) === "bot");
+        if (!gone.length || lapseTold.has(key)) return;
+        lapseTold.add(key);
+        const label = subscriptionMarker(gone[0]!.agent, household.keys.find((each) => each.name === key)?.value ?? "")?.label ?? "sign-in";
+        for (const pet of gone) {
+          events.info(`bot ${pet.house}/${pet.pet}: unavailable: key '${key}' (${label}) has no token; its owner told`);
+          await chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label), "notice", "home");
+        }
+      }).catch((error) => logFailure(() => `key ${key}: its bots could not be held for want of its token: ${loggable(error)}`));
+    }, signinGraceMs);
+    timer.unref?.();
+    lapsing.set(key, timer);
+  };
+  const stopLapses = () => { for (const timer of lapsing.values()) clearTimeout(timer); lapsing.clear(); };
   /** The reload a reader asked for (`askReload`), and the count of config reads (`readCount`) when it was: until that changes, it has read nothing. */
   let asked: { reads: number } | undefined;
   /**
@@ -2542,7 +2615,10 @@ export async function startDaemon(deps: DaemonDeps) {
       await startWeb(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
       await network.reset((entry) => {
         routeProxyLog(entry, { fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each) });
-      }, { guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers) });
+      }, {
+        guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),
+        renewing: (secret) => { const key = keyOfSecret(secret); return key === undefined ? undefined : subscriptionKeys.renewal(key); },
+      });
     });
     await networkRequests.start();
     await reload();
@@ -2553,6 +2629,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await volumeRequests.stop();
     await previews.stop();
     subscriptionKeys.stop();
+    stopLapses();
     await stopSignins();
     await network.stop();
     denies.stop();
@@ -2638,6 +2715,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await Promise.race([Promise.all(sources.map(({ live }) => live.idle?.())), Bun.sleep(120_000)]);
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       subscriptionKeys.stop();
+      stopLapses();
       await stopSignins();
       await chatWatches.stopAll();
       await chat.stop();

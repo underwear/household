@@ -157,7 +157,7 @@ A `household.yaml` from a newer Household, or one whose harness, messenger or fe
 
 ### The model stops answering
 
-A Claude sign-in ends about once a month and after a restore: sign in again in **Settings → Keys**. Until then its bots run but get no answers, and `house status` and `house doctor` name the key. A used-up allowance stops answers until it resets. See [Provider keys](../keys/).
+A Claude sign-in ends about once a month and after a restore: sign in again in **Settings → Keys**. Until then its bots run but get no answers, and `house status` and `house doctor` name the key. A ChatGPT sign-in that can't be renewed makes its bots unavailable after a minute, and each bot's chat says so; they start again by themselves once it works. A used-up allowance stops answers until it resets. See [Provider keys](../keys/#when-a-sign-in-has-no-token).
 
 ### A bot can't reach a site
 

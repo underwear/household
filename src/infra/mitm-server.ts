@@ -57,7 +57,21 @@ export interface InterceptorOptions {
   guard?: (pet: PetIdentity, target: Endpoint) => { reason: string; retryAfterMs?: number } | undefined;
   /** Told every answer's headers from `target` for the pet (what the host says of the key's allowance). */
   observe?: (pet: PetIdentity, target: Endpoint, headers: Headers) => void;
+  /**
+   * Asked of a managed key's secret (`CredentialRule.managed`) with no value now: settles once its renewal under way
+   * has an outcome, or undefined when none is under way. The request is held that long, never past `holdMs`, then
+   * read again.
+   */
+  renewing?: (secret: string) => Promise<void> | undefined;
+  /** The longest a request is held for a renewal under way (default 5 s). */
+  holdMs?: number;
 }
+
+/** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
+export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed, or must be signed in again); try again shortly";
+/** When a client told so may try again, in seconds. */
+export const TOKEN_RETRY_AFTER_S = 10;
+const HOLD_MS = 5_000;
 
 /** Why a request to upgrade its connection is refused, as logged (and told the client). */
 export const WEBSOCKET_REFUSED = "WebSocket refused: the gateway fills keys per request and does not relay WebSockets";
@@ -70,7 +84,8 @@ const DROPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfe
 /**
  * Terminates TLS for intercepted tunnels and replays each request to the real host with the tunnel's pet's
  * credentials in place of whatever credential headers it sent; fails closed: a request whose pet has none, whose
- * secret is missing, or that sent no credential header, is refused here. An owner's secret is filled in only
+ * secret is missing, or that sent no credential header, is refused here (a sign-in's key between tokens with a 503
+ * and when to try again, after holding it briefly while its renewal is under way). An owner's secret is filled in only
  * where its placeholder stands; the request goes to the tunnel's host whatever its Host header says.
  * Bodies stream back untouched (SSE included); a request to upgrade the connection (a WebSocket) is refused with
  * 426, so the client uses plain HTTP. It knows headers and secrets, not agents.
@@ -124,8 +139,21 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
         const headers = new Headers(request.headers);
         for (const name of DROPPED_REQUEST_HEADERS) headers.delete(name);
         if (keys.length > 0) {
-          const secrets = keys.map((credential) => ({ credential, secret: options.readSecret(credential.secret) }));
-          if (secrets.some(({ secret }) => secret === undefined)) return refuse("the caller's key is not available on the gateway");
+          const read = () => keys.map((credential) => ({ credential, secret: options.readSecret(credential.secret) }));
+          let secrets = read();
+          const missing = () => secrets.filter(({ secret }) => secret === undefined).map(({ credential }) => credential);
+          if (missing().some((credential) => !credential.managed)) return refuse("the caller's key is not available on the gateway");
+          if (missing().length > 0) {
+            // A sign-in between tokens: held while its renewal is under way (bounded), then tried once more. Still none:
+            // 503 with when to try again (it may be back in a moment), never anything sent without it.
+            const renewals = missing().flatMap((credential) => options.renewing?.(credential.secret) ?? []);
+            if (renewals.length > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([Promise.all(renewals), new Promise<void>((done) => { timer = setTimeout(done, options.holdMs ?? HOLD_MS); })]).finally(() => clearTimeout(timer));
+              secrets = read();
+            }
+            if (missing().length > 0) return refuse(TOKEN_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+          }
           // Every credential header of the host goes; exactly the pet's key's is set. None sent: nothing to replace.
           const strip = [...new Set(keys.flatMap((credential) => [credential.header, ...credential.strip]))];
           if (!strip.some((name) => request.headers.has(name))) return refuse("the request carries no credential to replace");

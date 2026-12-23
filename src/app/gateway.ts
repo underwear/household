@@ -11,6 +11,8 @@ import { credentialsOf, type GatewayPolicy, type PetCredentials, type PetIdentit
 export const AGENT_API_SECRET = "household-agent-api";
 /** File in the gateway's secrets dir holding key `name`'s value (a `.` no key name has: never the agent API's file). */
 export const keySecret = (name: string) => `key.${name}`;
+/** The key whose file `secret` is (`keySecret`'s inverse); undefined for any other file. */
+export const keyOfSecret = (secret: string): string | undefined => (secret.startsWith("key.") ? secret.slice("key.".length) : undefined);
 /** The gateway's file of an owner's secret. */
 export const ownSecret = (house: string, name: string) => `secret.${house}.${name}`;
 

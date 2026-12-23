@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { startInterceptor, WEBSOCKET_REFUSED, type Interceptor } from "../../src/infra/mitm-server";
+import { startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -29,6 +29,8 @@ const at = (pet: string | undefined) => {
 let secretError: Error | undefined;
 /** What the meter says of the next request (the gateway's `guard` seam); undefined lets it go. */
 let hold: { reason: string; retryAfterMs?: number } | undefined;
+/** A sign-in's renewal under way, by its key's file (the `renewing` seam); none: no renewal. */
+let renewal: ((secret: string) => Promise<void> | undefined) | undefined;
 /** What the meter was told of each answer (the `observe` seam). */
 const observed: { pet: string; target: string; headers: Record<string, string> }[] = [];
 const logs: ProxyLogEntry[] = [];
@@ -82,12 +84,16 @@ beforeAll(async () => {
       { house: "work", pet: "keyless", credentials: [] },
       { house: "work", pet: "api", credentials: [{ target, header: "x-api-key", prefix: "", secret: "key.one", strip: ["authorization", "x-api-key"] }] },
       { house: "work", pet: "coder", credentials: [{ target, header: "authorization", prefix: "", secret: "secret.github", strip: [], match: PLACEHOLDER }] },
+      // On a sign-in its credential source keeps: its token comes and goes.
+      { house: "work", pet: "signed", credentials: [{ ...wire, secret: "key.sub", managed: true }] },
     ],
   };
   at("sibling");
   interceptor = startInterceptor({
     ...tlsFiles, credentials: (pet, to) => petCredentials(policy, pet, to), readSecret, log: (e) => logs.push(e), upstreamCa: ca,
     guard: () => hold,
+    renewing: (secret) => renewal?.(secret),
+    holdMs: 300,
     observe: (pet, to, headers) => observed.push({ pet: pet.pet, target: `${to.host}:${to.port}`, headers: Object.fromEntries(headers) }),
   });
   proxy = await startProxy({ host: "127.0.0.1", port: 0, rules: () => rules, identify: () => who, interceptor, log: (e) => logs.push(e) });
@@ -179,6 +185,48 @@ test("fail closed: an unknown caller, a pet without a key, a key missing on the 
   expect(logs.some((e) => e.kind === "connect" && e.verdict === "DENY")).toBe(false);
 });
 
+
+test("a sign-in's key between tokens: 503 with when to try again, never sent; held while its renewal is under way; an owner's secret missing is still a 403", async () => {
+  seen.length = 0;
+  logs.length = 0;
+  const asked: string[] = [];
+  const answer = async (path = "/v1/messages", authorization = "Bearer placeholder") => {
+    const response = await call(path, { authorization });
+    return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.text() };
+  };
+  const unavailable = { status: 503, retryAfter: "10", body: `Household gateway: ${TOKEN_UNAVAILABLE}\n` };
+  try {
+    at("signed");
+    // No renewal under way: told at once.
+    expect(await answer()).toEqual(unavailable);
+    // A renewal that does not end in time: held no longer than the bound, then told the same.
+    renewal = (secret) => { asked.push(secret); return new Promise<void>(() => {}); };
+    const started = Date.now();
+    expect(await answer()).toEqual(unavailable);
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(asked).toEqual(["key.sub"]);
+    expect(seen).toEqual([]); // nothing reached upstream, not even the placeholder
+    // A renewal that brings a token back while the request waits: it goes out with that token.
+    renewal = () => new Promise<void>((done) => setTimeout(() => { secrets["key.sub"] = "RENEWED-TOKEN"; done(); }, 50));
+    expect((await answer()).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer RENEWED-TOKEN"]);
+    // An owner's secret is no sign-in: missing, it is a 403, as ever.
+    at("coder");
+    delete secrets["secret.github"];
+    expect((await answer("/own", PLACEHOLDER)).status).toBe(403);
+  } finally {
+    renewal = undefined;
+    delete secrets["key.sub"];
+    secrets["secret.github"] = OWN;
+    at("sibling");
+  }
+  const requests = logs.filter((e) => e.kind === "request");
+  expect(requests.map((e) => e.status)).toEqual([503, 503, 200, 403]);
+  expect(requests.slice(0, 2).map((e) => e.reason)).toEqual([TOKEN_UNAVAILABLE, TOKEN_UNAVAILABLE]);
+  expect(requests[0]).toMatchObject({ pet: "signed", swapped: false });
+  // The log never names the token.
+  expect(JSON.stringify(logs)).not.toContain("RENEWED-TOKEN");
+});
 
 test("streamed responses arrive chunk by chunk", async () => {
   const response = await call("/stream", { authorization: "Bearer placeholder" });

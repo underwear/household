@@ -261,13 +261,16 @@ export interface ClaudeRefreshOptions {
   onToken(name: string, token: string | undefined): void | Promise<void>;
   /** Fixed text only: never what Claude or the VM said, which could carry a token. */
   log?(text: string): void;
+  /** A renewal of the key started (`true`) or has its outcome (`false`): `KeeperOptions.renewing`. */
+  renewing?(name: string, underway: boolean): void;
 }
 
 /**
  * Keeps `keys` (sign-ins) fresh: each token published as it is, renewed in a VM 90 minutes before it runs out, one job
  * per key at a time (`state`), a failed one tried again in 5 minutes whichever keeper looks, an ended one only
- * looked at hourly. The first look never renews: it runs inside a network reload, and a renewal's VM needs one of its
- * own. Resolves once every key's token is published (or said to be none).
+ * looked at hourly. A token is withdrawn when it runs out, and one this keeper published that ran out during a backoff
+ * is renewed at once (`Keeper`). The first look never renews: it runs inside a network reload, and a renewal's VM needs
+ * one of its own. Resolves once every key's token is published (or said to be none).
  */
 export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { store: SigninStore; state: SigninState; launch(): Promise<SigninVm>; now?: () => number }): Promise<{ stop(): void }> {
   const { store, state } = deps;
@@ -282,9 +285,18 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
     timer.unref?.();
     timers.add(timer);
   };
-  const publish = async (name: string, token: string | undefined) => { if (!stopped) await options.onToken(name, token); };
+  /** What this keeper last published of each key. */
+  const held = new Map<string, string | undefined>();
+  const publish = async (name: string, token: string | undefined) => {
+    if (stopped) return;
+    await options.onToken(name, token);
+    held.set(name, token);
+  };
   const usable = (name: string, credentials: ClaudeCredentials | undefined) =>
     credentials && !state.foreign.has(name) && credentials.expiresAt > now() ? credentials.accessToken : undefined;
+  /** How long until the token goes (it is withdrawn then, and a renewal tried at once), at most `ms`. */
+  const within = (ms: number, credentials: ClaudeCredentials | undefined) =>
+    credentials && credentials.expiresAt > now() ? Math.min(ms, credentials.expiresAt - now()) : ms;
 
   const renewKey = (name: string, org: string) => state.lock(name, async () => {
     const current = await store.credentials(name); // gone (the key was removed): nothing to renew
@@ -306,20 +318,25 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       const ended = credentials.refreshTokenExpiresAt !== undefined && credentials.refreshTokenExpiresAt <= now();
       const due = credentials.expiresAt - now() < RENEW_BEFORE_MS && !ended && !state.foreign.has(name);
       const wait = (state.retryAt.get(name) ?? 0) - now();
-      if (due && (first || wait > 0)) {
+      // A token this keeper published that ran out during a backoff: renewed at once, before it is withdrawn.
+      const lapsed = held.get(name) !== undefined && !usable(name, credentials);
+      if (due && (first || (wait > 0 && !lapsed))) {
         await publish(name, usable(name, credentials));
-        later(Math.max(0, wait), () => keep(name, org, false));
+        later(Math.max(0, within(wait, credentials)), () => keep(name, org, false));
         return;
       }
-      if (due) {
-        await renewKey(name, org);
-        state.retryAt.delete(name);
-        credentials = await store.credentials(name);
-      }
-      await publish(name, usable(name, credentials));
+      if (due) options.renewing?.(name, true);
+      try {
+        if (due) {
+          await renewKey(name, org);
+          state.retryAt.delete(name);
+          credentials = await store.credentials(name);
+        }
+        await publish(name, usable(name, credentials));
+      } finally { if (due) options.renewing?.(name, false); }
       if (ended || state.foreign.has(name)) {
         if (!usable(name, credentials)) options.log?.(`Claude sign-in '${name}' has ended: its bots get no answers from Claude until it is signed in again (house key claude ${name})`);
-        later(60 * 60_000, () => keep(name, org, false));
+        later(within(60 * 60_000, credentials), () => keep(name, org, false));
       } else {
         later(credentials.expiresAt - RENEW_BEFORE_MS - now(), () => keep(name, org, false));
       }
@@ -327,12 +344,13 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       if (stopped) return;
       state.retryAt.set(name, now() + RETRY_MS);
       // A token still alive goes on being used until it runs out; renewal is tried again meanwhile.
-      const alive = usable(name, await store.credentials(name).catch(() => undefined));
+      const stored = await store.credentials(name).catch(() => undefined);
+      const alive = usable(name, stored);
       await publish(name, alive);
       options.log?.(alive
         ? `Claude sign-in '${name}': renewal failed; its token holds for now, retrying in 5 minutes`
         : `Claude sign-in '${name}' has no live token: its bots get no answers from Claude; retrying in 5 minutes (or sign in again: house key claude ${name})`);
-      later(RETRY_MS, () => keep(name, org, false));
+      later(within(RETRY_MS, alive ? stored : undefined), () => keep(name, org, false));
     }
   };
 

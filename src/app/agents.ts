@@ -10,6 +10,7 @@ import { DEFAULT_HARNESS, placedKeyUse, subscriptionMarker, type AgentAdapter, t
 import type { CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
+import { html } from "../core/card";
 import type { House, Household, Pet } from "../core/household";
 import { keyFor, type AgentKey } from "../core/keys";
 import type { AgentSubject } from "../core/egress";
@@ -243,8 +244,9 @@ export interface SignedOutKey { key: string; label: string; bots: string[] }
 
 /**
  * The sign-in keys `placed` bots run on with no live token now (`hasToken`): a harness that places its bots without one
- * (`withoutToken: "empty"`) runs them all the same, its provider refusing every call (fail closed), so the owner is told
- * here; one that refuses has them unavailable instead (`readiness`), never listed here.
+ * (`withoutToken: "empty"`) runs them all the same, the gateway refusing every call (fail closed), so the owner is told
+ * here. One that refuses has them unavailable instead (`readiness`) once its grace period is over: the daemon gives
+ * those too, as they were placed, while they wait for the key.
  */
 export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean): SignedOutKey[] {
   const out = new Map<string, SignedOutKey>();
@@ -257,6 +259,10 @@ export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly Agent
   }
   return [...out.values()];
 }
+
+/** What a bot's chat says, once, when it is held for want of its sign-in's token (`title`: the bot's name as shown). */
+export const signinLapsedNotice = (title: string, key: string, label: string) =>
+  `${html(title)} is paused: key <b>${html(key)}</b> (${html(label)}) is not signed in on this Household any more, so it would get no answers. Messages to it wait. It starts again by itself once the sign-in is renewed; if it isn't, sign in again in Settings → Keys in the admin.`;
 
 /** What status and `house doctor` say of such a key. */
 export const signedOutLine = ({ key, label, bots }: SignedOutKey) =>

@@ -119,3 +119,60 @@ test("the live tokens the keepers publish are what a provider's error is checked
   expect(shown("status 401: token …ZpW7k expired")).toEqual({ kind: "turn-failed", error: hidden });
   expect(shown("status 401: token expired")).toEqual({ kind: "turn-failed", error: "status 401: token expired" });
 });
+
+test("a live token that goes is said in the log (never the token) and told, as is one that comes back: by its keeper's publication, or as a commit publishes what its staging found", async () => {
+  const logs: string[] = [];
+  const changes: [string, boolean][] = [];
+  let options!: KeeperOptions;
+  let found: string | undefined = "eyJ-live-token";
+  const keeper = async (given: KeeperOptions) => { options = given; await given.onToken("codex", found); return { stop() {} }; };
+  const manager = new SubscriptionKeys(join(tempDir(), "secrets"), (text) => logs.push(text), new Map([[codexAppServer.name, keeper]]), (name, has) => changes.push([name, has]));
+  const staged = await manager.prepare([pet], [key]);
+  await options.onToken("codex", undefined); // before its commit: the placement goes by the snapshot
+  await options.onToken("codex", "eyJ-live-token");
+  expect([logs, changes]).toEqual([[], []]);
+  staged.commit(); // its first: a token where the gateway had none
+  expect(changes).toEqual([["codex", true]]);
+  await options.onToken("codex", "eyJ-refreshed"); // a refresh: still a token
+  await options.onToken("codex", undefined);
+  await options.onToken("codex", undefined);
+  await options.onToken("codex", "eyJ-back");
+  expect(changes).toEqual([["codex", true], ["codex", false], ["codex", true]]);
+  expect(logs).toEqual(["key codex: token withdrawn: bots on key codex get no answers until it is renewed or signed in again"]);
+  expect(logs.join("\n")).not.toContain("eyJ");
+  // A staging that finds it gone: said and told as it is committed (the gateway's file goes then), not before.
+  found = undefined;
+  const gone = await manager.prepare([pet], [key]);
+  expect([logs.length, changes.length]).toEqual([1, 3]);
+  gone.commit();
+  expect(logs).toHaveLength(2);
+  expect(changes.at(-1)).toEqual(["codex", false]);
+  expect(manager.hasToken("codex")).toBe(false);
+  // One that comes back between the snapshot and its commit: told as the commit publishes it.
+  const staged2 = await manager.prepare([pet], [key]);
+  await options.onToken("codex", "eyJ-meanwhile");
+  staged2.commit();
+  expect(changes.at(-1)).toEqual(["codex", true]);
+  expect(manager.hasToken("codex")).toBe(true);
+});
+
+test("a request may wait for a renewal under way: until its outcome or a token, and not at all when none is under way", async () => {
+  let options!: KeeperOptions;
+  const keeper = async (given: KeeperOptions) => { options = given; return { stop() {} }; };
+  const manager = new SubscriptionKeys(join(tempDir(), "secrets"), () => {}, new Map([[codexAppServer.name, keeper]]));
+  (await manager.prepare([pet], [key])).commit();
+  expect(manager.renewal("codex")).toBeUndefined();
+  options.renewing!("codex", true);
+  let settled = 0;
+  void manager.renewal("codex")!.then(() => settled++);
+  await Bun.sleep(10);
+  expect(settled).toBe(0);
+  await options.onToken("codex", "eyJ-renewed"); // the token is there: whoever waits goes on
+  await Bun.sleep(10);
+  expect(settled).toBe(1);
+  void manager.renewal("codex")!.then(() => settled++);
+  options.renewing!("codex", false); // its outcome, a token or none
+  await Bun.sleep(10);
+  expect(settled).toBe(2);
+  expect(manager.renewal("codex")).toBeUndefined();
+});

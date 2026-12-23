@@ -167,6 +167,8 @@ export interface CodexRefreshOptions {
   onToken: (name: string, token: string | undefined) => void | Promise<void>;
   /** Fixed diagnostic text only, never exceptions from auth or the child. */
   log?: (text: string) => void;
+  /** A refresh of the key's store started (`true`) or has its outcome (`false`): `KeeperOptions.renewing`. */
+  renewing?: (name: string, underway: boolean) => void;
 }
 
 /** By store (its home): refreshes that failed in a row, and when the next may run. */
@@ -271,6 +273,12 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
     }));
   };
   const update = async (): Promise<void> => {
+    // The keys whose renewal this check started: their outcome is published (or not, if stopped) before it ends.
+    const renewing: string[] = [];
+    try { await check(renewing); }
+    finally { for (const name of renewing) options.renewing?.(name, false); }
+  };
+  const check = async (renewing: string[]): Promise<void> => {
     const tokens = new Map<string, LocalCodexAuth | undefined>();
     let wake = now() + intervalMs;
     for (const home of new Set(keys.map((key) => key.home))) {
@@ -292,8 +300,12 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
         // Not due (renewed by another process, signed in anew): nothing failing to wait on any more.
         if (!due()) failures.delete(home);
         const failed = failures.get(home);
-        // A keeper started during a backoff (a reload) waits for it as well, whatever its store holds.
-        if (due() && (!failed || now() >= failed.retryAt)) {
+        // A token this keeper handed out that is unusable now (it ran out, its store went bad): renewed at once, even
+        // during a backoff, before it is withdrawn. A keeper started during a backoff (a reload) has handed out nothing:
+        // it waits for it, whatever its store holds.
+        const lapsed = own.some(({ name }) => published.get(name) !== undefined && !tokens.get(name));
+        if (due() && (!failed || now() >= failed.retryAt || lapsed)) {
+          for (const { name } of own) { renewing.push(name); options.renewing?.(name, true); }
           // Codex's account/read can answer even when its refresh failed: whether the store is still due tells.
           try { await refresh(home); } catch { /* judged by the store below */ }
           if (stopped) return;

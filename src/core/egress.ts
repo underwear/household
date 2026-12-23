@@ -64,6 +64,12 @@ export interface CredentialRule {
    * replaced by the value; nothing is stripped, and a request without it passes as it is. None: an agent's key.
    */
   match?: string;
+  /**
+   * An agent's key a credential source keeps (a sign-in): its token comes and goes as the source renews it. Without one
+   * now, a request is answered 503 with when to try again (it may be back in a moment), never sent; any other key
+   * missing is a 403.
+   */
+  managed?: true;
 }
 
 export interface SubjectRule {

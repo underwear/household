@@ -3180,7 +3180,7 @@ test("network approvals apply only network policy: temporary grants are the pet'
   } finally { await daemon.stop(); }
 }, 15_000);
 
-test("a grant update that finds a bot's sign-in gone holds it and drops its token, and the reload it queues stops it; a sign-in back starts it on the next reload only", async () => {
+test("a grant update that finds a bot's sign-in gone holds it and drops its token, and the reload it queues stops it; one that finds it back places nothing itself, and the reload it asks for starts it", async () => {
   const { paths, config, runtime, deps, channels } = setup();
   runtime.output = () => READY;
   const agents = new Map(knownAgents()).set("tester", tester("refuse"));
@@ -3208,11 +3208,13 @@ test("a grant update that finds a bot's sign-in gone holds it and drops its toke
   const publish = plane.reconcile.bind(plane);
   const { promise: reloadHeld, resolve: letReloadGo } = Promise.withResolvers<void>();
   let publications = 0;
+  /** The agents each publication gave keys to, in order. */
+  const keyed: string[][] = [];
   try {
     expect(tokens()).toEqual(["sibling", "chair"]);
     signedIn = false;
     runtime.calls = [];
-    spyOn(plane, "reconcile").mockImplementation(async (...args) => { if (++publications === 2) await reloadHeld; return publish(...args); });
+    spyOn(plane, "reconcile").mockImplementation(async (...args) => { keyed.push(args[1].pets.map(({ pet }) => pet)); if (++publications === 2) await reloadHeld; return publish(...args); });
     await grant("api.github.com");
     expect(tokens()).toEqual(["sibling"]);
     await waitFor(() => publications === 2);
@@ -3221,12 +3223,14 @@ test("a grant update that finds a bot's sign-in gone holds it and drops its toke
     await waitFor(() => runtime.calls.includes("stop household.work.chair"));
     letReloadGo();
     expect(await callControl(paths.socket, "/send", { house: "work", pet: "chair", text: "later" })).toMatchObject({ waiting: true });
-    // Signed in again: a grant update never starts it; the next reload does.
+    // Signed in again: the grant update's own publication places nothing; the reload it asks for (its token is back
+    // while its bot waits) starts it.
     signedIn = true;
     runtime.calls = [];
+    const before = keyed.length;
     await grant("uploads.github.com");
-    expect([tokens(), runtime.calls.filter((call) => call.includes("chair"))]).toEqual([["sibling"], []]);
-    await callControl(paths.socket, "/reload");
+    expect(keyed[before]).toEqual(["sibling"]);
+    await waitFor(() => tokens().includes("chair"));
     expect(tokens()).toEqual(["sibling", "chair"]);
     expect(runtime.calls).toContain("start household.work.chair");
     await waitFor(() => runtime.execs.includes("household.work.chair: tmux load-buffer -b household - < later"));
@@ -4070,6 +4074,68 @@ test("a bot on a sign-in key with no token on this Household runs (its calls ref
     await daemon.stop();
   }
 });
+
+test("a sign-in's token withdrawn after its commit: said and listed at once; within the grace period back with no flap or notice; past it its bot is unavailable, told once, and placed again when it comes back", async () => {
+  const { paths, config, runtime, deps, channels, lines } = setup();
+  runtime.output = () => READY;
+  const agents = new Map(knownAgents()).set("tester", tester("refuse"));
+  const sign = { in: true };
+  // The keeper the last placement step started (the committed one, once that step is done): what it publishes now.
+  let publish: (token: string | undefined) => Promise<void> = async () => {};
+  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => {
+    for (const { name } of keys) await onToken(name, sign.in ? "token-of-the-sign-in" : undefined);
+    publish = async (token) => { for (const { name } of keys) await onToken(name, token); };
+    return { stop() {} };
+  }]]);
+  await config.createHouse("work");
+  await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
+  await connect(config, "work");
+  const daemon = await startDaemon({ ...deps, agents, keepers, signinGraceMs: 300 });
+  const tokens = () => policyOf(paths).tokens.map(({ pet }) => pet);
+  const withdrawn = () => lines.filter((line) => line.includes("key sub: token withdrawn: bots on key sub get no answers until it is renewed or signed in again"));
+  const told = () => channels.get("work")!.calls.filter((line) => line.includes("Chair is paused: key <b>sub</b> (Claude sign-in) is not signed in"));
+  const listed = { key: "sub", label: "Claude sign-in", bots: ["work/chair"] };
+  try {
+    expect(tokens()).toEqual(["sibling", "chair"]);
+    // Withdrawn, and back within the grace period (a refresh under way): said, listed meanwhile, and nothing else.
+    sign.in = false;
+    await publish(undefined);
+    expect(withdrawn()).toHaveLength(1);
+    expect((await status(paths.socket))!.signedOut).toEqual([listed]);
+    sign.in = true;
+    await publish("token-renewed");
+    runtime.calls = [];
+    await Bun.sleep(700);
+    expect(tokens()).toEqual(["sibling", "chair"]);
+    expect([runtime.calls.filter((call) => call.includes("chair")), told()]).toEqual([[], []]);
+    expect((await status(paths.socket))!.signedOut).toBeUndefined();
+    // Withdrawn for good: once the grace period is over its bot is unavailable, needing its key, and its chat says so once.
+    sign.in = false;
+    await publish(undefined);
+    expect(withdrawn()).toHaveLength(2);
+    await waitFor(() => !tokens().includes("chair"));
+    await waitFor(() => runtime.calls.includes("stop household.work.chair"));
+    await callControl(paths.socket, "/reload"); // after the reload its stop queued: the keeper it started is the one in force
+    await publish(undefined);
+    await Bun.sleep(700);
+    const report = (await status(paths.socket))!;
+    expect(report.unavailable?.map(({ pet, needs }) => `${pet}: ${needs}`)).toEqual(["chair: key"]);
+    expect(report.signedOut).toEqual([listed]);
+    expect(told()).toHaveLength(1);
+    expect(withdrawn()).toHaveLength(2);
+    // Back: placed again by itself, on the reload it asks for.
+    sign.in = true;
+    runtime.calls = [];
+    await publish("token-signed-in-again");
+    await waitFor(() => tokens().includes("chair"));
+    await waitFor(() => runtime.calls.includes("start household.work.chair"));
+    expect((await status(paths.socket))!.unavailable).toBeUndefined();
+    expect(told()).toHaveLength(1);
+    expect(lines.join("\n")).not.toContain("token-signed-in-again");
+  } finally { await daemon.stop(); }
+}, 20_000);
 
 test("a start checks backups right after it holds its socket: a refusal frees the socket and touches nothing; status says a backup running", async () => {
   const { paths, config, runtime, deps } = setup();
