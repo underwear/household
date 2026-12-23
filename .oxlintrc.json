@@ -91,6 +91,13 @@
       "rules": {
         "house/no-console": "error"
       }
+    },
+    {
+      "files": ["src/cli/**"],
+      "excludeFiles": ["src/cli/print.ts", "src/cli/terminal.ts", "**/*.test.ts", "**/*.d.ts"],
+      "rules": {
+        "house/cli-print": "error"
+      }
     }
   ]
 }

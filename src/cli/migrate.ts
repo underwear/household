@@ -10,6 +10,7 @@ import type { Paths } from "../infra/paths";
 import { SqliteStore } from "../infra/sqlite-store";
 import { holdInstanceLock, type InstanceLock } from "../infra/instance-lock";
 import { installKey, installKeyFile } from "../infra/secrets";
+import { say, sayJson } from "./print";
 import { noSuchForm } from "./usage";
 import { api } from "./commands";
 import { refuseMigrationForBackup } from "../app/backup-guard";
@@ -27,12 +28,12 @@ async function daemonRunning(paths: Paths): Promise<boolean> {
 }
 
 function show(report: MigrationReport, json: boolean | undefined): void {
-  if (json) return console.log(JSON.stringify(report, null, 2));
-  console.log(`config     ${report.config ? `version ${report.config.version} of ${report.config.latest}` : "none yet"}`);
-  console.log(`database   ${report.database ? `schema ${report.database.schema} of ${report.database.latest}` : "none yet"}`);
-  if (report.pending.length === 0) return console.log("nothing to migrate");
-  console.log("to run:");
-  for (const each of report.pending) console.log(`  ${each.store === "database" ? "" : `${each.id}. `}${each.name} (${each.store})`);
+  if (json) return sayJson(report);
+  say(`config     ${report.config ? `version ${report.config.version} of ${report.config.latest}` : "none yet"}`);
+  say(`database   ${report.database ? `schema ${report.database.schema} of ${report.database.latest}` : "none yet"}`);
+  if (report.pending.length === 0) return say("nothing to migrate");
+  say("to run:");
+  for (const each of report.pending) say(`  ${each.store === "database" ? "" : `${each.id}. `}${each.name} (${each.store})`);
 }
 
 /** `house migrate …`; false when `command` is not migrate. */
@@ -66,16 +67,16 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     try {
       const { dir, report } = backUpBeforeMigrating(paths);
       if (!dir) return (show(report, values.json), true);
-      if (!values.json) console.log(`config and database copied to ${dir}`);
+      if (!values.json) say(`config and database copied to ${dir}`);
       const store = new SqliteStore(paths.database); // its schema migrates as it opens
       try {
-        const ran = await migrateHousehold({ config: householdConfig(paths.configFile, configCheck(knownAgents())), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : console.log });
+        const ran = await migrateHousehold({ config: householdConfig(paths.configFile, configCheck(knownAgents())), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : say });
         const dataProblems = store.dataProblems.map((problem) => problem.error.message);
-        if (values.json) console.log(JSON.stringify({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database, ...(dataProblems.length ? { dataProblems } : {}) }, null, 2));
+        if (values.json) sayJson({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database, ...(dataProblems.length ? { dataProblems } : {}) });
         else {
           // The schema's history, then each owner's tables (`database schema 24 → 25`, `database tables of Household 0 → 1`).
-          for (const each of report.pending) if (each.store === "database") console.log(each.name);
-          for (const problem of dataProblems) console.log(`data: ${problem}`);
+          for (const each of report.pending) if (each.store === "database") say(each.name);
+          for (const problem of dataProblems) say(`data: ${problem}`);
         }
       } finally {
         store.close();
@@ -87,9 +88,9 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
   }
   if (verb === "backups" && !name) {
     const backups = listBackups(paths);
-    if (values.json) console.log(JSON.stringify(backups, null, 2));
-    else if (backups.length === 0) console.log("no migration backups");
-    else for (const backup of backups) console.log(`${backup.name}  ${backup.files.join(", ")}`);
+    if (values.json) sayJson(backups);
+    else if (backups.length === 0) say("no migration backups");
+    else for (const backup of backups) say(`${backup.name}  ${backup.files.join(", ")}`);
     return true;
   }
   if (verb === "restore" && name && rest.length === 0) {
@@ -97,13 +98,13 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     const lock = await migrationLock(paths);
     let aside: string;
     try { aside = restoreBackup(paths, name); } finally { lock.release(); }
-    console.log(`restored ${name}; the config and database it replaced are in ${aside}`);
-    console.log("a backup from before an update needs the Household it was taken with: check out that version before you start");
+    say(`restored ${name}; the config and database it replaced are in ${aside}`);
+    say("a backup from before an update needs the Household it was taken with: check out that version before you start");
     return true;
   }
   if (verb === "forget-unreadable" && !name) {
     const { forgotten } = await api<{ forgotten: number }>(paths, "DELETE", "/api/unreadable-agents");
-    console.log(forgotten ? `${forgotten} unreadable record(s) dropped` : "no unreadable records");
+    say(forgotten ? `${forgotten} unreadable record(s) dropped` : "no unreadable records");
     return true;
   }
   throw noSuchForm("migrate", args, MIGRATE_USAGE);

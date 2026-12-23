@@ -197,22 +197,49 @@ const noEnvRead = {
 const noConsole = {
   meta: { type: "suggestion", docs: { description: "The daemon reports through the event log, not the console." } },
   create(context) {
-    /** `console.x(…)` on the global or an imported console module; `x(…)` imported from one by name. */
-    const method = (callee) => {
-      if (callee.type === "MemberExpression") {
-        const console = isGlobal(context, callee.object, "console") || CONSOLE_MODULES.has(moduleOf(context, callee.object));
-        return console ? propertyName(callee) ?? "[…]" : undefined;
-      }
-      const from = importedFrom(context, callee);
-      return from?.name !== undefined && CONSOLE_MODULES.has(from.source) ? from.name : undefined;
-    };
     return {
       CallExpression(node) {
-        const name = method(node.callee);
+        const name = consoleMethod(context, node.callee);
         if (name === undefined) return;
         context.report({
           node,
           message: `console.${name} in the daemon reaches only the service's stdout, not \`house logs\`. Report through the event log: take an EventLog (src/infra/event-log.ts) or the service's \`log\` function as a parameter and call it. Redact secrets and tokens first (AGENTS.md, Security invariants).`,
+        });
+      },
+    };
+  },
+};
+
+/** `console.x(…)` on the global or an imported console module, or `x(…)` imported from one by name: `x`, else undefined. */
+function consoleMethod(context, callee) {
+  if (callee.type === "MemberExpression") {
+    const console = isGlobal(context, callee.object, "console") || CONSOLE_MODULES.has(moduleOf(context, callee.object));
+    return console ? propertyName(callee) ?? "[…]" : undefined;
+  }
+  const from = importedFrom(context, callee);
+  return from?.name !== undefined && CONSOLE_MODULES.has(from.source) ? from.name : undefined;
+}
+
+/** `process.stdout.write` or `process.stderr.write` (the global `process`): the stream's name, else undefined. */
+function streamWrite(context, callee) {
+  if (callee.type !== "MemberExpression" || propertyName(callee) !== "write") return undefined;
+  const stream = callee.object;
+  if (stream.type !== "MemberExpression" || !isGlobal(context, stream.object, "process")) return undefined;
+  const name = propertyName(stream);
+  return name === "stdout" || name === "stderr" ? `process.${name}.write` : undefined;
+}
+
+const cliPrint = {
+  meta: { type: "problem", docs: { description: "The CLI prints through src/cli/print.ts, which shows terminal controls as their codes." } },
+  create(context) {
+    return {
+      CallExpression(node) {
+        const method = consoleMethod(context, node.callee);
+        const name = method === undefined ? streamWrite(context, node.callee) : `console.${method}`;
+        if (name === undefined) return;
+        context.report({
+          node,
+          message: `${name} prints straight to the owner's terminal: text from a bot, its VM or a third party could move the cursor, hide or forge lines, or write the clipboard (OSC 52). Print through src/cli/print.ts: say or write (stdout), note, warn or writeError (stderr), sayJson for --json; put a value from outside into a coloured line with inline.`,
         });
       },
     };
@@ -263,5 +290,6 @@ export default {
     "no-console": noConsole,
     "no-any": noAny,
     "no-ts-directive": noTsDirective,
+    "cli-print": cliPrint,
   },
 };

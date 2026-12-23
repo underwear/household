@@ -112,12 +112,22 @@ test("--follow and -f of bot and scout logs: every piece read shows its controls
   expect(printed.filter((each) => each.includes("\\x1b]52;"))).toHaveLength(2);
 }, 10_000);
 
-test("--json stays JSON, with the C1 controls and DEL as \\u escapes and the same values", async () => {
+test("--json stays JSON, with the C1 controls and DEL as \\u escapes and the same values: a file's exact content", async () => {
   const { paths, printed } = await daemon(answers);
   await runScouts(paths, "scout", ["screen", "work", "r1"], { json: true });
   const out = printed.join("");
   expect(out).not.toMatch(RAW);
   expect(JSON.parse(out)).toEqual({ text: HOSTILE });
+  // house skills cat --json: the file exactly, as capability skills cat --json gives it.
+  for (const [command, running] of [
+    ["house skills cat --json", () => runMore(paths, "skills", ["cat", "work", "SKILL.md"], { json: true })],
+    ["house capability skills cat --json", () => runScouts(paths, "capability", ["skills", "cat", "work", "media", "SKILL.md"], { json: true })],
+  ] as const) {
+    printed.length = 0;
+    await running();
+    expect(printed.join(""), command).not.toMatch(RAW);
+    expect(JSON.parse(printed.join("")), command).toEqual({ content: HOSTILE, revision: "r1" });
+  }
   expect(jsonText({ tag: "a\u202eb\u{e0041}" })).toBe('{\n  "tag": "a\\u202eb\\udb40\\udc41"\n}');
 });
 
@@ -127,4 +137,23 @@ test("one scheme: printableText is printableLines with tabs kept and a CRLF as a
   expect(inline("name\nforged line\x1b[8m")).toBe("name\\x0aforged line\\x1b[8m");
   // Escaping twice changes nothing: what is shown carries no control left to escape.
   expect(printableText(printableText(HOSTILE))).toBe(printableText(HOSTILE));
+});
+
+test("a zero-width joiner between two pictographs stays (one emoji); anywhere else it shows as its code", () => {
+  const family = "\u{1f468}\u200d\u{1f469}\u200d\u{1f467}"; // 👨‍👩‍👧
+  const heart = "\u2764\ufe0f\u200d\u{1f525}"; // ❤️‍🔥: past the presentation selector
+  const tone = "\u{1f9d1}\u{1f3fd}\u200d\u{1f4bb}"; // 🧑🏽‍💻: past the skin tone
+  for (const emoji of [family, heart, tone]) {
+    expect(printableText(`a ${emoji} b`)).toBe(`a ${emoji} b`);
+    expect(inline(emoji)).toBe(emoji);
+  }
+  // Not between two pictographs: after a letter, before one, at an end, doubled, or after a lone low surrogate.
+  expect(printableText("a\u200d\u{1f468}")).toBe("a\\u{200d}\u{1f468}");
+  expect(printableText("\u{1f468}\u200db")).toBe("\u{1f468}\\u{200d}b");
+  expect(printableText("\u{1f468}\u200d")).toBe("\u{1f468}\\u{200d}");
+  expect(printableText("\u200d\u{1f468}")).toBe("\\u{200d}\u{1f468}");
+  expect(printableText("\u{1f468}\u200d\u200d\u{1f469}")).toBe("\u{1f468}\\u{200d}\\u{200d}\u{1f469}");
+  expect(printableText("\udc68\u200d\u{1f469}")).toBe("\udc68\\u{200d}\u{1f469}");
+  // Other format characters beside a pictograph still show: a bidi override, a zero-width space.
+  expect(printableText("\u{1f468}\u202e\u{1f469}\u200b")).toBe("\u{1f468}\\u{202e}\u{1f469}\\u{200b}");
 });

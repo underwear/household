@@ -5,7 +5,7 @@ import type { PetLogView } from "../app/pet-logs";
 import { api, follow, lineCount, textFrom } from "./commands";
 import { noSuchForm, UsageError } from "./usage";
 import { queuedLine } from "./status";
-import { inline, say, sayJson, write } from "./print";
+import { inline, note, say, sayJson, write } from "./print";
 
 /*
  * Features, capabilities and scouts: what the admin's Scouts pages do, through the daemon's own API (the control
@@ -38,6 +38,7 @@ export const CAPABILITY_USAGE = `  house capability ls <workspace>    shared cap
   house capability key rm <workspace> <name> <secret>
   house capability skills <workspace> <name>  its skill files, copied into every scout that has it
   house capability skills cat|put|rm <workspace> <name> <path> [<file>]
+                                 cat shows a skill file with its controls as codes; cat --json gives its exact content
   house capability drafts <workspace>  what bots proposed (capability_draft), waiting for review
   house capability draft show|apply|discard <workspace> <id>`;
 
@@ -386,7 +387,7 @@ async function capability(paths: Paths, args: string[], values: ScoutValues): Pr
     return out(values, { ok: true }, () => say(`capability '${name}' removed`));
   }
   if (verb === "test" && rest.length === 0) {
-    if (!values.json) console.error("installing in a fresh VM (minutes for a big install)…");
+    if (!values.json) note("installing in a fresh VM (minutes for a big install)…");
     const result = await api<{ at: number; ok: boolean; seconds: number; output: string }>(paths, "POST", `${at(name)}/test`);
     process.exitCode = result.ok ? 0 : 1;
     return out(values, result, () => {
@@ -655,7 +656,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     const source = values.source === "on-start" ? "onStart" : (values.source ?? "setup");
     const read = async (query: string) => {
       const view = await api<PetLogView>(paths, "GET", `${run(name)}/logs?source=${enc(source)}&${query}`);
-      if (view.restarted) console.error("… the log started over");
+      if (view.restarted) note("… the log started over");
       write(view.text);
       return view;
     };
@@ -667,14 +668,14 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       // Its VM is gone: what the daemon kept of a failed setup is all there is.
       const r = await api<RunDetail>(paths, "GET", run(name)).catch(() => undefined);
       if (r?.setupFailure) {
-        console.error(`${inline((error as Error).message)}; what was kept of its setup:`);
+        note(`${inline((error as Error).message)}; what was kept of its setup:`);
         say(r.setupFailure);
         return true;
       }
       throw error;
     }
     if (!values.follow) {
-      if (first.missing) console.error(`no ${values.source ?? "setup"} log yet`);
+      if (first.missing) note(`no ${values.source ?? "setup"} log yet`);
       else if (first.text && !first.text.endsWith("\n")) write("\n");
       return true;
     }

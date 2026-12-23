@@ -43,7 +43,7 @@ New production code under `src/` and `web/` follows these rules; tests and `scri
 ## Build, test, run
 
 - `bun run typecheck`, `bun test` and `bun run lint` pass before every PR.
-- `bun run lint` runs oxlint with the project rules of `scripts/oxlint-plugin.mjs` (no blocking child processes or console output in the daemon, the environment read through a parameter, no `any` or `@ts-` directives in production code, no inline lint disables anywhere) and the repo rules, each against its baseline; fix-it messages tell you what to do.
+- `bun run lint` runs oxlint with the project rules of `scripts/oxlint-plugin.mjs` (no blocking child processes or console output in the daemon, the CLI printing only through `src/cli/print.ts`, which shows terminal controls as their codes, the environment read through a parameter, no `any` or `@ts-` directives in production code, no inline lint disables anywhere) and the repo rules, each against its baseline; fix-it messages tell you what to do.
 - Never let a dev run touch a live Household: set `HOUSEHOLD_CONFIG_DIR` and `HOUSEHOLD_STATE_DIR` to a scratch directory for any dev `start`, CLI edit or manual check (details in CONTRIBUTING.md). Tests stay isolated through `test/helpers.ts` and `tempDir()`.
 
 ## Issues and pull requests

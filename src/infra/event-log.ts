@@ -135,12 +135,37 @@ export const printableText = (text: string): string => escapeControls(text.repla
 
 /**
  * Replaces C0/C1 controls (newline, ESC, …) and format characters (bidi overrides, zero-width) with escapes; those in
- * `keep` (`"\n"`, `"\n\t"`) stay as they are.
+ * `keep` (`"\n"`, `"\n\t"`) stay as they are, and so does a zero-width joiner inside an emoji sequence (`joinsEmoji`).
  */
 export function escapeControls(text: string, keep = ""): string {
-  return text.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]/gu, (c) => {
-    if (keep.includes(c)) return c;
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]/gu, (c, at: number) => {
+    if (keep.includes(c) || (c === ZWJ && joinsEmoji(text, at))) return c;
     const code = c.codePointAt(0)!;
     return code < 0x100 ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u{${code.toString(16)}}`;
   });
+}
+
+const ZWJ = "\u200d";
+const PICTOGRAPH = /^\p{Extended_Pictographic}$/u;
+/** What may stand between a pictograph and its joiner: the emoji presentation selector, a skin tone. */
+const isEmojiMark = (point: string) => point === "\ufe0f" || (point.codePointAt(0)! >= 0x1f3fb && point.codePointAt(0)! <= 0x1f3ff);
+
+/** The code point that ends just before `end` in `text`, and where it starts. */
+function pointBefore(text: string, end: number): [string, number] | undefined {
+  if (end <= 0) return undefined;
+  const start = end >= 2 && /[\udc00-\udfff]/.test(text[end - 1]!) && /[\ud800-\udbff]/.test(text[end - 2]!) ? end - 2 : end - 1;
+  return [text.slice(start, end), start];
+}
+
+/**
+ * The joiner at `at` sits between two pictographs (past the one before's selector or skin tone): it makes one emoji of
+ * them (👨‍👩‍👧) and hides nothing, so it is kept, as `visible()` keeps it on an approval card. Anywhere else it shows as
+ * its code.
+ */
+function joinsEmoji(text: string, at: number): boolean {
+  const after = text.codePointAt(at + 1);
+  if (after === undefined || !PICTOGRAPH.test(String.fromCodePoint(after))) return false;
+  let before = pointBefore(text, at);
+  while (before && isEmojiMark(before[0])) before = pointBefore(text, before[1]);
+  return before !== undefined && PICTOGRAPH.test(before[0]);
 }

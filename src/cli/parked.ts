@@ -6,7 +6,7 @@ import { backupContributors } from "../app/backup-data";
 import { householdConfig } from "../app/kinds";
 import { listParked, removeParked, restoreParked, type ParkedView } from "../app/parked";
 import { api } from "./commands";
-import { say, sayJson } from "./print";
+import { say, sayJson, write } from "./print";
 import { holdUnlessDaemon, releaseHeld, takeBackupLock } from "../app/backup-guard";
 
 /**
@@ -37,7 +37,7 @@ async function changeParked<T>(paths: Paths, throughDaemon: () => Promise<T>, he
 /** A question answered at the terminal: yes only on `y`; no terminal, no. */
 async function askYes(question: string): Promise<boolean> {
   if (!process.stdin.isTTY) return false;
-  process.stdout.write(question);
+  write(question);
   for await (const line of console) return /^y(es)?$/i.test(String(line).trim());
   return false;
 }

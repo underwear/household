@@ -53,7 +53,7 @@ import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { HISTORY_PROCESS_COMMAND, runHistoryProcess } from "../infra/history-process";
 import { commandUsage, commandWord, noSuchForm, optionError, spokenCommand, UsageError } from "./usage";
 import { escapeControls, printableLines } from "../infra/event-log";
-import { say, warn } from "./print";
+import { note, say, warn } from "./print";
 
 /** Every command's entries: a line "  house <command> …" and the indented lines under it (`commandUsage`). */
 const COMMANDS = `  house --version                Household's version (and the commit, from a git checkout)
@@ -144,7 +144,8 @@ ${MIGRATE_USAGE}`;
 
 const USAGE = `usage:
 ${COMMANDS}
-  --json on features, capability and scout commands: what the daemon answered, as JSON
+  --json on features, capability and scout commands and house skills cat: what the daemon answered, as JSON: a
+                                 file's or a screen's exact text, which the plain form shows with its controls as codes
   house <command> --help (or house help <command>): that command's lines only`;
 
 async function notifyDaemon(paths: Paths): Promise<void> {
@@ -248,7 +249,7 @@ async function readStdin(): Promise<string> {
     stty("echo");
     process.exit(130);
   };
-  console.error("paste the value (it is not shown), then Enter and Ctrl-D");
+  note("paste the value (it is not shown), then Enter and Ctrl-D");
   stty("-echo");
   process.once("SIGINT", restore);
   try {
@@ -611,7 +612,7 @@ async function main(argv: string[]): Promise<void> {
 
 /** A command that is none: one line saying so (exit 2), never the usage. */
 function unknownCommand(command: string): void {
-  console.error(`unknown command ${spokenCommand(command)} — run \`house --help\``);
+  note(`unknown command ${spokenCommand(command)} — run \`house --help\``);
   process.exitCode = 2;
 }
 
@@ -676,10 +677,10 @@ else main(Bun.argv.slice(2)).catch((error) => {
   // A command line that is none: what is wrong, and where its usage is (exit 2); anything else failed running (1).
   if (error instanceof UsageError) {
     // One line each, whatever a message carries.
-    console.error(`${escapeControls(error.message)}\nsee \`${helpFor(Bun.argv.slice(2))}\``);
+    note(`${escapeControls(error.message)}\nsee \`${helpFor(Bun.argv.slice(2))}\``);
     process.exit(2);
   }
   // Whatever it says (a path from an archive, an OS error's), nothing in it steers the terminal.
-  console.error(printableLines(error instanceof HouseholdError || error instanceof OwnerError ? error.message : String((error as Error)?.stack ?? error)));
+  note(printableLines(error instanceof HouseholdError || error instanceof OwnerError ? error.message : String((error as Error)?.stack ?? error)));
   process.exit(1);
 });

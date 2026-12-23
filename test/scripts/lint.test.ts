@@ -139,6 +139,25 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
     "web/log.ts": 'console.log("in the browser");\n',
     "test/app/logs.test.ts": 'console.log("in a test");\n',
 
+    // house/cli-print
+    "src/cli/loud.ts": [
+      'console.log("a");',
+      'process.stdout.write("b");',
+      'process.stderr.write("c");',
+      'import { error } from "node:console";',
+      'error("d");',
+      'console["info"]("e");',
+      "",
+    ].join("\n"),
+    "src/cli/quiet.ts": [
+      "export const tty = process.stdout.isTTY;",
+      'export function f(process: { stdout: { write(s: string): void } }) { process.stdout.write("x"); }',
+      'export function g(out: { write(s: string): void }) { out.write("y"); }',
+      "",
+    ].join("\n"),
+    "src/cli/terminal.ts": 'process.stdout.write("a question");\nconsole.log("a coloured line");\n',
+    "test/cli/loud.test.ts": 'console.log("in a test");\nprocess.stdout.write("x");\n',
+
     // house/no-any
     "src/core/any.ts": [
       "export const a = 1 as any;",
@@ -264,6 +283,19 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
     expect(at("src/agent-adapters/codex-app-server/control.ts", "house/no-console")).toEqual([]);
     expect(at("web/log.ts")).toEqual([]);
     expect(at("test/app/logs.test.ts")).toEqual([]);
+  });
+
+  test("cli-print: console calls and process.stdout/stderr.write in the CLI, the console imported or not", () => {
+    expect(at("src/cli/loud.ts")).toEqual([1, 2, 3, 5, 6].map((line) => `house/cli-print ${line}`));
+    expect(hits.find((h) => h.file === "src/cli/loud.ts" && h.line === 2)!.detail).toStartWith("process.stdout.write prints straight to the owner's terminal");
+    expect(hits.find((h) => h.file === "src/cli/loud.ts")!.detail).toContain("Print through src/cli/print.ts");
+  });
+
+  test("cli-print: print.ts and terminal.ts themselves, a stream read or shadowed, other writes and tests don't count", () => {
+    expect(at("src/cli/print.ts")).toEqual([]);
+    expect(at("src/cli/terminal.ts")).toEqual([]);
+    expect(at("src/cli/quiet.ts")).toEqual([]);
+    expect(at("test/cli/loud.test.ts")).toEqual([]);
   });
 
   test("no-any: every `any` type in src/ and web/", () => {
