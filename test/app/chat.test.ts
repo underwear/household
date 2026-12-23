@@ -4193,3 +4193,19 @@ test("no fresh card when its place is gone, when less than 2 minutes remain, or 
     await after.run.chat.stop();
   }
 });
+
+test("a fresh card goes only to the very channel of the first: a stored channel key that is not the place's now gets none", async () => {
+  const s = setup();
+  await s.chat.setHouses([work()]);
+  const card: OwnerCard<number> = { text: "Approve?", format: "plain", start: 0, view: () => ({ choices: [["Yes"]], text: "Approve?" }), press: (state) => state };
+  const channel = s.opened[0]!;
+  const posts = channel.calls.length;
+  expect(await s.chat.freshCard("work", "sibling", undefined, SIBLING, card, new AbortController().signal, "telegram-private:another")).toBeUndefined();
+  expect(channel.calls.length).toBe(posts);
+  // Its own channel's key: posted there.
+  const asked = new AbortController();
+  void s.chat.freshCard("work", "sibling", undefined, SIBLING, card, asked.signal, KEY);
+  await waitFor(() => channel.calls.length > posts);
+  asked.abort();
+  await s.chat.stop();
+});

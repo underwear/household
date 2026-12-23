@@ -5,11 +5,11 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { ApprovalService, NOT_WHAT_WAS_SHOWN } from "../../src/app/approvals";
+import { ApprovalService, NOT_WHAT_WAS_SHOWN, RESTORED_REFUSALS, restoredCheck, type RestoredCheckDeps } from "../../src/app/approvals";
 import { ConnectorWrites, type DurableWrite } from "../../src/app/connector-writes";
 import type { ApprovalBlob, ApprovalContext, ApprovalOperationDescriptor } from "../../src/core/approval-records";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
-import { basisBlobs, type RunLineage } from "../../src/infra/approval-store";
+import { basisBlobs, type RunLineage, type StoredApproval } from "../../src/infra/approval-store";
 import { Revocations } from "../../src/app/revocations";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir, waitFor } from "../helpers";
@@ -267,4 +267,38 @@ test("a graceful stop: a durable change waiting stays waiting for the next start
   expect(await Promise.race([call.then(() => "done", (error: Error) => error.message), Bun.sleep(1000).then(() => "still hanging")])).toBe(`Household is stopping; your request is still waiting for approval (${record.id}).`);
   expect(s.store.approvals.get(record.id)!.state).toBe("pending");
   expect(s.sent).toEqual([]);
+});
+
+test("the start's check of a kept change: the bot's life replaced (or none recorded), not placed (a paused workspace, turned off), its name being deleted, or revoked each cancels it, saying which; all well, it waits on", () => {
+  const record = { house: "home", agent: "alice", incarnation: "life-1" } as StoredApproval;
+  const well: RestoredCheckDeps = { incarnation: () => "life-1", placed: () => true, active: () => true, revoked: () => false };
+  const asked: string[] = [];
+  const check = (over: Partial<RestoredCheckDeps>, of: StoredApproval = record) => restoredCheck({ ...well, ...over, revoked: (caller) => { asked.push(`${caller.house}/${caller.pet}`); return (over.revoked ?? well.revoked)(caller); } })(of);
+  expect(check({})).toBeUndefined();
+  expect(asked).toEqual(["home/alice"]);
+  expect(check({ incarnation: () => "life-2" })).toBe(RESTORED_REFUSALS.replaced);
+  expect(check({ incarnation: () => undefined })).toBe(RESTORED_REFUSALS.replaced);
+  expect(check({}, { ...record, incarnation: undefined })).toBe(RESTORED_REFUSALS.replaced);
+  expect(check({ placed: () => false })).toBe(RESTORED_REFUSALS.notPlaced);
+  expect(check({ active: () => false })).toBe(RESTORED_REFUSALS.notActive);
+  expect(check({ revoked: () => true })).toBe(RESTORED_REFUSALS.revoked);
+  // Asked of the record's own bot, in its own workspace.
+  const seen: string[] = [];
+  restoredCheck({ incarnation: (house, agent) => { seen.push(`${house}/${agent}`); return "life-1"; }, placed: (house, agent) => { seen.push(`${house}/${agent}`); return true; }, active: () => true, revoked: () => false })(record);
+  expect(seen).toEqual(["home/alice", "home/alice"]);
+});
+
+test("a durable change being decided as Household stops: nothing is claimed, it waits on, and its call is told so at once", async () => {
+  const s = durable();
+  const call = s.ask("hello", "c1");
+  const record = await pendingOne(s);
+  // Its decision held in its re-check (a slow draft check, say) while Household stops.
+  const { promise: rechecked, resolve: recheck } = Promise.withResolvers<void>();
+  s.writes.bind(SEND as ApprovalOperationDescriptor, { authorize: () => {}, recheck: () => rechecked, execute: async () => ({ ran: true }) });
+  const decision = s.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+  s.service.stop();
+  recheck();
+  expect(await decision).toMatchObject({ refused: "stopped" });
+  expect(await Promise.race([call.then(() => "done", (error: Error) => error.message), Bun.sleep(1000).then(() => "still hanging")])).toBe(`Household is stopping; your request is still waiting for approval (${record.id}).`);
+  expect(s.store.approvals.get(record.id)!.state).toBe("pending");
 });

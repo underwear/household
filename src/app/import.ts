@@ -3,7 +3,7 @@ import type { Household } from "../core/household";
 import { z } from "zod";
 import { HostHomeStorage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
-import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { installKeyFile, installKeyProblem } from "../infra/secrets";
@@ -26,6 +26,7 @@ import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
 import { dropStaging, newStaging, type BackupLock, type ImportPhase } from "../infra/backup-lock";
 import { holdFileLock } from "../infra/file-lock";
+import { approvalRunFile } from "../infra/approval-store";
 import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
@@ -538,6 +539,9 @@ async function importHeld(
       done("written", paths.database);
       restored.push("database");
       log(`database: ${paths.database} (schema ${schema})`);
+      // The run that owned the approvals here is not the one of the records restored (this install's own backup
+      // included): without a lineage, whatever the archive left waiting is cancelled at the next start, never decided.
+      rmSync(approvalRunFile(paths.stateDir), { force: true });
       if (ca.length > 0) {
         mkdirSync(paths.tlsDir, { mode: 0o700 });
         for (const name of ca) writeFileSync(join(paths.tlsDir, name), readFileSync(join(tls.dir, name)), { mode: 0o600, flag: "wx" });

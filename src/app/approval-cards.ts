@@ -30,13 +30,13 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
     const { text, line } = ended.result();
     void chat.endCard(house, notice, text, line).then((done) => { if (done) ended.written?.(notice.ref); });
   };
-  const ask = async (house: string, pet: string, id: string, card: (posted: (notice: PostedCard) => void) => Parameters<Chat["ownerCard"]>[2], signal: AbortSignal, at?: Admission, hooks?: Pick<ApprovalCardHooks, "posted">, fresh?: { place: string; life?: string }) => {
+  const ask = async (house: string, pet: string, id: string, card: (posted: (notice: PostedCard) => void) => Parameters<Chat["ownerCard"]>[2], signal: AbortSignal, at?: Admission, hooks?: Pick<ApprovalCardHooks, "posted">, fresh?: { place: string; life?: string; channel?: string }) => {
     try {
       // Its end is written once, by `end`, whichever way it ends: never «the request closed» before «Expired». Where it
       // goes was taken as the bot asked (`at`): never the conversation of a turn that started while it was prepared. A
       // fresh one after a restart goes exactly where the first one was, or nowhere (`fresh`).
       const shown = { ...card(posted(house, id, hooks)), endedElsewhere: true };
-      const answer = fresh ? await (chat.freshCard?.(house, pet, fresh.life, fresh.place, shown, signal) ?? undefined) : await chat.ownerCard(house, pet, shown, signal, undefined, undefined, at);
+      const answer = fresh ? await (chat.freshCard?.(house, pet, fresh.life, fresh.place, shown, signal, fresh.channel) ?? undefined) : await chat.ownerCard(house, pet, shown, signal, undefined, undefined, at);
       return answer === "approved" || answer === "denied" ? answer : undefined;
     } catch (error) {
       cards.delete(id);

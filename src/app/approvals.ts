@@ -456,15 +456,23 @@ export class ApprovalService {
       // A durable one waiting, nobody deciding it, waits on: the next start keeps it. Its call is told so; its card is
       // left as it is (the next run closes it, or posts a fresh one).
       if (record?.durable && record.state === "pending" && live.lockedAt === undefined) {
-        live.cancelExpiry?.();
-        live.release();
-        this.live.delete(id);
-        live.ended.resolve({ record, error: new HouseholdError(`Household is stopping; your request is still waiting for approval (${id}).`) });
-        live.asking.abort();
+        this.waitsOn(record, live);
         continue;
       }
       live.controller.abort();
     }
+  }
+
+  /**
+   * A durable record waiting as Household stops: it waits on (the next start keeps it), this run lets it go. Its call
+   * is told so at once; its card is left as it is (the next run closes it, or posts a fresh one).
+   */
+  private waitsOn(record: StoredApproval, live: Live): void {
+    live.cancelExpiry?.();
+    live.release();
+    this.live.delete(record.id);
+    live.ended.resolve({ record, error: new HouseholdError(`Household is stopping; your request is still waiting for approval (${record.id}).`) });
+    live.asking.abort();
   }
 
   /** The daily sweep, from now on: ended records past retention dropped, blobs no open record holds dropped. */
@@ -564,11 +572,15 @@ export class ApprovalService {
 
   /**
    * Household stopped while it was decided: nothing claimed, the record waits as it did (durable: the next start keeps
-   * it). One this run carries out (not durable) ends with its run, as a stop ends it.
+   * it, and its call is told so). One this run carries out (not durable) ends with its run, as a stop ends it.
    */
   private stoppedRefusal(id: string, live: Live): DecisionRefusal {
     live.lockedAt = undefined;
-    if (this.store.get(id)?.durable === false) this.endStopped(id);
+    const record = this.store.get(id);
+    // One this run carries out (not durable) ends as a stop ends it, saying Household restarted (`endStopped`).
+    if (record?.durable === false) this.endStopped(id);
+    // A durable one being decided as Household stopped (`stop` left it to its decision): let go now, its call told.
+    else if (record?.state === "pending" && this.live.get(id) === live) this.waitsOn(record, live);
     return { refused: "stopped", words: "Household is stopping: decide once it runs again", closed: false };
   }
 
@@ -678,3 +690,37 @@ function endedWords(record: StoredApproval | undefined): string {
 
 /** The states a record of this run is still under way in. */
 export const isOpen = (state: ApprovalState) => OPEN_STATES.includes(state);
+
+/** What the start's check of a kept record asks of who runs now (`restoredCheck`). */
+export interface RestoredCheckDeps {
+  /** The bot's live incarnation now; none for a bot deleted. */
+  incarnation(house: string, agent: string): string | undefined;
+  /** Whether the bot is placed and enabled now (a paused workspace places none of its bots). */
+  placed(house: string, agent: string): boolean;
+  /** Whether the bot's name is usable now (not being deleted). */
+  active(house: string, agent: string): boolean;
+  revoked(caller: { house: string; pet: string }): boolean;
+}
+
+/** Why a kept record is cancelled at the start's check, in the owner's words (`RESTORED_REFUSALS`). */
+export const RESTORED_REFUSALS = {
+  replaced: "Its bot was deleted or made again since it asked; nothing was done.",
+  notPlaced: "Its bot is not running now (its workspace paused, the bot turned off or unavailable); nothing was done.",
+  notActive: "Its bot is being deleted; nothing was done.",
+  revoked: "Its bot lost its access while Household restarted; nothing was done.",
+} as const;
+
+/**
+ * The start's check of a record kept from the run before (`ApprovalService.adopt`), once the first reload placed the
+ * bots (p2-design.md §4): it waits on only when the very life of the bot that asked is the one there now, placed and
+ * enabled, its name not being deleted, and not revoked; else why not.
+ */
+export function restoredCheck(deps: RestoredCheckDeps): (record: StoredApproval) => string | undefined {
+  return (record) => {
+    if (record.incarnation === undefined || deps.incarnation(record.house, record.agent) !== record.incarnation) return RESTORED_REFUSALS.replaced;
+    if (!deps.placed(record.house, record.agent)) return RESTORED_REFUSALS.notPlaced;
+    if (!deps.active(record.house, record.agent)) return RESTORED_REFUSALS.notActive;
+    if (deps.revoked({ house: record.house, pet: record.agent })) return RESTORED_REFUSALS.revoked;
+    return undefined;
+  };
+}
