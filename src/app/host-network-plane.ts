@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { Server, Socket } from "node:net";
 import { join } from "node:path";
+import { MAX_TIMER_MS } from "../core/clock";
 import { openUntil, type Identify, type PetIdentity, type PetTokenIdentity, type TokenHolder } from "../core/egress";
 import type { Endpoint, Reach } from "../core/network-policy";
 import { ensureCertificates } from "../infra/certificates";
@@ -298,6 +299,6 @@ export class HostNetworkPlane {
     const now = Date.now();
     const until = openUntil(this.snapshot.policy.rules, tunnel.pet, tunnel.target, tunnel.opened, now);
     if (until === undefined) return void socket.destroy();
-    if (Number.isFinite(until)) tunnel.timer = setTimeout(() => this.enforce(socket, tunnel), Math.max(0, Math.min(until - now, 2_147_483_647)));
+    if (Number.isFinite(until)) tunnel.timer = setTimeout(() => this.enforce(socket, tunnel), Math.max(0, Math.min(until - now, MAX_TIMER_MS)));
   }
 }

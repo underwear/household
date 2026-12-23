@@ -95,6 +95,21 @@ test("keeping sign-ins: the first look publishes what there is without a VM; a d
   keeper.stop();
 });
 
+test("a token that lives longer than a timer can wait (about 24.8 days) is looked at again in steps, never in a loop", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("long", Date.now() + 30 * 24 * HOUR, Date.now() + 60 * 24 * HOUR), account);
+  const vm = renewingVm(credentials("new", Date.now() + 8 * HOUR));
+  const published: (string | undefined)[] = [];
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: (_, token) => void published.push(token) }, { store, state: new SigninState(), launch: vm.launch });
+  try {
+    await Bun.sleep(200);
+    expect(published).toEqual(["sk-ant-oat01-long"]);
+    expect(vm.used.launched).toBe(0);
+  } finally {
+    keeper.stop();
+  }
+});
+
 test("a renewal that comes back for another account is kept but never published, until signed in again", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);

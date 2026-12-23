@@ -8,6 +8,7 @@ import {
 } from "./signin";
 import type { CodeSignin, CredentialSource, CredentialSourceDeps, LiveCredentialSource, PendingSignin, SigninPhase, SigninProgress, SigninVm } from "../../core/credential-source";
 import { namesSource } from "../../core/credential-source";
+import { MAX_TIMER_MS } from "../../core/clock";
 import { HouseholdError } from "../../core/errors";
 import { claudeCodeTmux } from ".";
 
@@ -276,7 +277,8 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const later = (ms: number, job: () => Promise<void>) => {
     if (stopped) return;
-    const timer = setTimeout(() => { timers.delete(timer); void job(); }, Math.max(1000, ms));
+    // One due further ahead than a timer can wait looks again then (`keep` re-arms it), never at once.
+    const timer = setTimeout(() => { timers.delete(timer); void job(); }, Math.min(MAX_TIMER_MS, Math.max(1000, ms)));
     timer.unref?.();
     timers.add(timer);
   };
