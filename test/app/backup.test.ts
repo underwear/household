@@ -203,6 +203,16 @@ test("export refuses to write over a file, and needs a config and a database", a
   writeFileSync(file, "mine");
   expect(await fails(exportHousehold(deps, file))).toBe(`${file} exists; give another file name`);
   expect(readFileSync(file, "utf8")).toBe("mine");
+  expect(readdirSync(dirname(file))).toEqual(["taken.tar.gz"]); // nothing beside it either
+  // One that comes under its name while the export runs is not written over either: the archive is given up.
+  const late = join(tempDir(), "late.tar.gz");
+  const save = deps.runtime.saveVolume.bind(deps.runtime);
+  deps.runtime.saveVolume = async (...args) => { writeFileSync(late, "theirs"); return save(...args); };
+  expect(await fails(exportHousehold(deps, late))).toBe(`${late} exists; give another file name`);
+  expect(readFileSync(late, "utf8")).toBe("theirs");
+  expect(readdirSync(dirname(late))).toEqual(["late.tar.gz"]);
+  expect(existsSync(join(paths.stateDir, "backup-staging"))).toBe(false);
+  deps.runtime.saveVolume = save;
   rmSync(paths.database);
   expect(await fails(exportHousehold(deps, join(tempDir(), "x.tar.gz")))).toBe(`nothing to export: no database at ${paths.database}`);
 });
@@ -556,7 +566,14 @@ async function killedMidway(kind: "export" | "import", paths: { configFile: stri
 
 test("an export or import killed midway leaves its working copy in the state dir, never in a shared folder: doctor says so; the next start, export or import removes it; a start clears the dead export's lock", async () => {
   const source = await household();
-  const left = await killedMidway("export", source.paths, join(tempDir(), "killed.tar.gz"));
+  const destination = join(tempDir(), "killed.tar.gz");
+  const left = await killedMidway("export", source.paths, destination);
+  // Nothing under the destination's name: its archive was being written beside it, hidden, owner only.
+  expect(existsSync(destination)).toBe(false);
+  const [partial, ...others] = readdirSync(dirname(destination));
+  expect(others).toEqual([]);
+  expect(partial).toMatch(/^\.killed\.tar\.gz\.partial-[0-9a-f]{32}$/);
+  expect(statSync(join(dirname(destination), partial!)).mode & 0o777).toBe(0o600);
   // Every secret in it, owner only, under the state dir.
   expect(dirname(dirname(left))).toBe(source.paths.stateDir);
   expect(readFileSync(join(left, BACKUP.config), "utf8")).toContain(KEY);
@@ -564,17 +581,22 @@ test("an export or import killed midway leaves its working copy in the state dir
   const said = () => backupFindings(source.paths.stateDir).map(({ text }) => text);
   expect(said()).toContain(`backup: a backup or restore that stopped left its working copy at ${left} (it holds the config's keys and every home): the next export, import or start removes it`);
   expect(said().some((text) => text.startsWith("backup: an export stopped"))).toBe(true);
+  expect(said()).toContain(`backup: an export that stopped left part of its archive at ${join(dirname(destination), partial!)} (it may hold the config's keys and homes): the next export, import or start removes it`);
   // A start removes it, and the dead export's lock (as doctor said it would).
   const lines: string[] = [];
   await backupAtDaemonStart(source.paths.stateDir, source.runtime, (line) => lines.push(line));
   expect(existsSync(left)).toBe(false);
+  expect(readdirSync(dirname(destination))).toEqual([]);
   expect(readBackupLock(source.paths.stateDir)).toBeUndefined();
   expect(lines.some((line) => line.startsWith("cleared the lock of an export that stopped (pid "))).toBe(true);
   expect(said()).toEqual([]);
   // Killed again: the next export removes it.
-  const again = await killedMidway("export", source.paths, join(tempDir(), "killed-again.tar.gz"));
+  const againTo = join(tempDir(), "killed-again.tar.gz");
+  const again = await killedMidway("export", source.paths, againTo);
+  expect(readdirSync(dirname(againTo))).toHaveLength(1);
   await exportHousehold(source.deps, join(tempDir(), "next.tar.gz"));
   expect(existsSync(again)).toBe(false);
+  expect(readdirSync(dirname(againTo))).toEqual([]);
   expect(stagingLeft(source.paths.stateDir)).toEqual([]);
 
   // An import killed midway: the archive unpacked (every secret) left in the state dir; the next import removes it.
