@@ -24,6 +24,11 @@ import { WebChannel, webChat } from "../../src/channel-adapters/web";
 import { approvalCards } from "../../src/app/approval-cards";
 import { ConnectorWrites } from "../../src/app/connector-writes";
 import { ApprovalService } from "../../src/app/approvals";
+import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
+import type { RunLineage } from "../../src/infra/approval-store";
+import type { ApprovalOperationDescriptor } from "../../src/core/approval-records";
+import { Database } from "bun:sqlite";
+import { z } from "zod";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
 import { ChatCommands, coreChatCommands, STOP_COMMAND, type ChatCommandCall } from "../../src/core/chat-command";
 
@@ -4104,4 +4109,87 @@ test("a card whose end its own run wrote is never closed again after a restart: 
   expect(channel.replaced.filter((each) => each.ref === card.ref)).toEqual([]);
   expect(channel.calls.filter((call) => call.includes("Household restarted") || call.startsWith("reply"))).toEqual([]);
   await next.after.chat.stop();
+});
+
+/** A durable change of the test's own: its content a text; what its executor sent, by seed. */
+const FRESH_SEND = {
+  provider: "connector:google", id: "test.send", version: 1, keys: "writes" as const, content: z.strictObject({ text: z.string() }),
+  preview: (content: { text: string }) => ({ kind: "change" as const, where: "Test", action: "Send a text", facts: [{ label: "Text", value: content.text }], shown: ["text"] }),
+  request: (content: { text: string }, seed: string) => ({ text: content.text, seed }),
+} satisfies ApprovalOperationDescriptor<{ text: string }>;
+
+/** A run of the fresh-card tests over the database and blobs in `dir`: its chat up with `house`, its writes bound. */
+async function durableRun(dir: string, lineage: RunLineage, house = work()) {
+  const records = new SqliteStore(join(dir, "household.db")), blobs = new ApprovalBlobStore(join(dir, "approval-blobs.db"));
+  const claimed = records.approvals.claimStart({ lineage, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
+  const run = setup({ records });
+  await run.chat.setHouses([house]);
+  const service = new ApprovalService({ store: records.approvals, blobs: () => blobs });
+  service.keep(claimed.kept);
+  // Sibling's life, the same across the runs (its incarnation is kept in the database): what its change is stamped with.
+  const life = records.incarnations.ensure("work", "sibling", "bot")?.id;
+  const writes = new ConnectorWrites(records, approvalCards(run.chat, () => "UTC").connector, Date.now, 600_000, () => life, undefined, service);
+  const sent: unknown[] = [];
+  writes.bind(FRESH_SEND as ApprovalOperationDescriptor, { authorize: () => {}, execute: async (context, content) => { sent.push(FRESH_SEND.request(content as { text: string }, context.id)); return { ok: true }; } });
+  const ask = () => writes.run({ caller: { house: "work", pet: "sibling" }, provider: "google", connection: "c1", account: "me@example.org", operation: "test.send", params: { text: "hello" }, clientRequestId: "fresh", signal: new AbortController().signal, validate: () => {}, execute: async (): Promise<unknown> => ({}), durable: { descriptor: FRESH_SEND as ApprovalOperationDescriptor, accountId: "subject-1" } });
+  const close = () => service.closeOldCards((record, card) => {
+    const closing = writes.closing(record, "UTC")!;
+    return run.chat.closeCard(record.house, card, { name: record.agent }, closing.text, closing.line);
+  });
+  return { records, blobs, run, service, writes, sent, ask, close };
+}
+
+test("after a restart a waiting durable change gets a fresh card exactly where its first was; the old one says to answer the new card below; one press there carries it out once, its end written on it", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await durableRun(dir, lineage);
+  void before.ask().catch(() => {});
+  await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
+  const [record] = before.records.approvals.list();
+  const first = record!.cards[0]!;
+  before.records.close(); before.blobs.close();
+  const after = await durableRun(dir, lineage);
+  const adopted = after.service.adopt(() => undefined);
+  expect(adopted).toEqual([record!.id]);
+  await after.writes.repost(adopted);
+  const cards = after.records.approvals.get(record!.id)!.cards;
+  expect(cards).toHaveLength(2);
+  expect(cards[1]).toMatchObject({ place: first.place, channel: first.channel, run: after.records.approvals.run, reposts: 1 });
+  expect(await after.close()).toBe(1);
+  const channel = after.run.opened[0]!;
+  expect(channel.replaced.find((each) => each.ref === first.ref)!.text.split("\n").at(-1)).toBe("Household restarted: answer the new card below");
+  // The fresh card's press carries it out, once (an old card's press finds nothing of this run: see above).
+  await channel.press(cards[1]!.ref as PostRef, 0, "Approve change", { place: SIBLING });
+  await waitFor(() => after.records.approvals.get(record!.id)!.state === "done");
+  expect(after.sent).toEqual([{ text: "hello", seed: record!.id }]);
+  await waitFor(() => channel.replaced.some((each) => each.ref === cards[1]!.ref && /Changed ✓/.test(each.text)));
+  await after.run.chat.stop();
+});
+
+test("no fresh card when its place is gone, when less than 2 minutes remain, or after 3: the old card says to decide in the admin", async () => {
+  for (const why of ["place gone", "little time", "three reposts"] as const) {
+    const dir = tempDir();
+    let last: string | undefined;
+    const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+    const before = await durableRun(dir, lineage);
+    void before.ask().catch(() => {});
+    await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
+    const [record] = before.records.approvals.list();
+    if (why !== "place gone") {
+      const raw = new Database(join(dir, "household.db"));
+      if (why === "little time") raw.run("UPDATE approvals SET expires_at = ? WHERE id = ?", [Date.now() + 90_000, record!.id]);
+      else raw.run("UPDATE approvals SET cards = ? WHERE id = ?", [JSON.stringify(record!.cards.map((card) => ({ ...card, reposts: 3 }))), record!.id]);
+      raw.close();
+    }
+    before.records.close(); before.blobs.close();
+    const after = await durableRun(dir, lineage, why === "place gone" ? work([{ ...DM, chat: "-100999" }]) : work());
+    await after.writes.repost(after.service.adopt(() => undefined));
+    expect({ why, cards: after.records.approvals.get(record!.id)!.cards.length }).toEqual({ why, cards: 1 });
+    if (why !== "place gone") {
+      expect(await after.close()).toBe(1);
+      expect(after.run.opened[0]!.replaced.at(-1)!.text.split("\n").at(-1)).toBe("Household restarted: decide in the admin (Approvals)");
+    }
+    await after.run.chat.stop();
+  }
 });

@@ -757,6 +757,20 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return this.ownerCardAt(house, pet, spot, card, signal);
   }
 
+  /**
+   * A fresh card for what was asked before a restart, at exactly the place its first card was (`place`, as kept with
+   * it): only while that is still a place of the pet in its workspace, for the same life of it (`life`), and not a
+   * one-way channel. Never anywhere else: not its home, nor its private chat (`admittedTarget`'s fallback): a fresh card
+   * never lands where the first one was not. Undefined at once when it can't go there.
+   */
+  freshCard<S>(house: string, pet: string, life: string | undefined, place: string, card: OwnerCard<S>, signal: AbortSignal): Promise<S | undefined> {
+    if (signal.aborted || (life !== undefined && life !== this.bind(house, pet).life)) return Promise.resolve(undefined);
+    let spot: Spot;
+    try { spot = this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: place, kind: "pet-thread", title: pet }).id); } catch { return Promise.resolve(undefined); }
+    if (!spot.channel || spot.channel.oneWay || spot.place.id !== place) return Promise.resolve(undefined);
+    return this.ownerCardAt(house, pet, spot, card, signal);
+  }
+
   /** `bound`: the pet as bound when the operation the card belongs to began (`bind`); bound now when left out. */
   private ownerCardAt<S>(house: string, pet: string, at: Spot, card: OwnerCard<S>, signal: AbortSignal, bound?: Bound): Promise<S | undefined> {
     // Nothing is pressed in a one-way channel: the card goes where the pet's owner can answer it (its home, else the web chat).
