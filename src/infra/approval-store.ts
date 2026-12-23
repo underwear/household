@@ -35,6 +35,8 @@ export interface ApprovalChange {
   data?: Record<string, unknown>;
   /** Only where none is recorded: a record from before incarnations, stamped as its deleted bot's. */
   incarnation?: string;
+  /** Why Household's stop ended it (as a start ends what a crash left): its card then says Household restarted. */
+  endReason?: RestartReason;
 }
 
 /** Where the run that last owned the records is kept: outside the database, so no backup or copy of it carries it. */
@@ -220,11 +222,12 @@ export class SqliteApprovalStore implements ApprovalStore {
         ...(change.cards !== undefined ? { cards: change.cards } : {}),
         ...(change.data !== undefined ? { data: change.data } : {}),
         ...(change.incarnation !== undefined ? { incarnation: change.incarnation } : {}),
+        ...(change.endReason !== undefined ? { endReason: change.endReason } : {}),
       };
       this.db.run(`UPDATE approvals SET state = ?, detail = ?, params = ?, basis = ?, fingerprint = ?, result = ?, decided_by = ?, decided_at = ?, cards = ?, data = ?,
-        incarnation = ?, updated_at = ?, ended_at = ? WHERE id = ?`, [
+        incarnation = ?, updated_at = ?, ended_at = ?, end_reason = ? WHERE id = ?`, [
         next.state, next.detail ?? null, JSON.stringify(next.params ?? null), next.basis ?? null, next.fingerprint, column(next.result), column(next.decidedBy),
-        next.decidedAt ?? null, JSON.stringify(next.cards), JSON.stringify(next.data), next.incarnation ?? null, next.updatedAt, next.endedAt ?? null, id,
+        next.decidedAt ?? null, JSON.stringify(next.cards), JSON.stringify(next.data), next.incarnation ?? null, next.updatedAt, next.endedAt ?? null, next.endReason ?? null, id,
       ]);
       return next;
     });
