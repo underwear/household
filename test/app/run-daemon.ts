@@ -1,14 +1,39 @@
 // `house start` over a fake VM runtime, as a process of its own: for tests of signals and exit codes.
 // HANG_BUILD=1: the image build hangs until the runtime is cancelled.
+// THROW_AT_START=1: an exception nothing catches while it starts (as its first image build begins).
+// STRAYS: on SIGUSR2, errors nothing handles, each quoting STRAY_SECRET: "some" (7 rejections and one exception),
+// "loop" (six exceptions).
 import { runDaemon } from "../../src/app/daemon";
 import { resolvePaths } from "../../src/infra/paths";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
 
 const runtime = new FakeRuntime();
-if (process.env.HANG_BUILD) runtime.gate = new Promise((_, reject) => (runtime.cancel = () => reject(new Error("cancelled"))));
+if (process.env.HANG_BUILD) {
+  runtime.gate = new Promise((_, reject) => (runtime.cancel = () => reject(new Error("cancelled"))));
+  runtime.gate.catch(() => {}); // cancelled before a build awaits it: no rejection nothing handles (which ends the process)
+}
+if (process.env.THROW_AT_START) {
+  // Once the start is well under way (its control socket bound, a bot's image being built).
+  const prepare = runtime.prepareImage.bind(runtime);
+  runtime.prepareImage = (tag) => { setTimeout(() => { throw new Error("thrown while starting"); }, 0); return prepare(tag); };
+}
+const strays = process.env.STRAYS;
+const secret = process.env.STRAY_SECRET ?? "";
+if (strays) {
+  process.on("SIGUSR2", () => {
+    const rejections = strays === "some" ? 7 : 0;
+    const exceptions = strays === "some" ? 1 : 6;
+    for (let each = 0; each < rejections; each++) void Promise.reject(new Error(`rejected with ${secret}`));
+    for (let each = 0; each < exceptions; each++) setTimeout(() => { throw new TypeError(`thrown with ${secret}`); }, 0);
+  });
+}
 const paths = resolvePaths();
-await runDaemon(paths, () => {
+// No top-level await, as `house`'s own entry (cli/main.ts): with one pending, Bun defers its exit on an error nothing handles.
+runDaemon(paths, () => {
   const services = testServices(paths, runtime);
   return { ...services, network: services.network() };
+}).catch((error: unknown) => {
+  process.stderr.write(`${String((error as Error)?.stack ?? error)}\n`);
+  process.exit(1);
 });

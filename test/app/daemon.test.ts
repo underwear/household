@@ -30,6 +30,7 @@ import { capabilityDefinitionSchema } from "../../src/infra/config-schema";
 import { callControl, serveControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
+import { CRASH_LOOP_LINE } from "../../src/app/stray-errors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeClock, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
@@ -3043,11 +3044,11 @@ test("a bot serves one house, whatever its token", async () => {
 });
 
 /** `house start` (over a fake VM runtime) as a process; `HANG_BUILD`: its image build waits until cancelled. */
-async function daemonProcess(config = "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\n", hang = false) {
+async function daemonProcess(config = "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\n", hang = false, more: Record<string, string> = {}) {
   const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
   const paths = resolvePaths(dirs);
   writeFileSync(paths.configFile, config);
-  const env: Record<string, string | undefined> = { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, HANG_BUILD: hang ? "1" : undefined };
+  const env: Record<string, string | undefined> = { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, HANG_BUILD: hang ? "1" : undefined, ...more };
   const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env, stdout: "pipe", stderr: "pipe" });
   const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then((parts) => parts.join(""));
   return { paths, proc, output };
@@ -3087,6 +3088,51 @@ test("as a process: SIGTERM stops it cleanly (exit 0), also while it starts, and
   expect(await broken.proc.exited).toBe(1);
   expect(await broken.output).toContain("invalid config");
 }, 15_000);
+
+test("as a process: once started, an error nothing handles is logged under a ref, redacted, and the daemon runs on; six uncaught exceptions within a minute stop it through the stop path with exit 1; one while it starts exits as before", async () => {
+  const secret = "correct-horse-battery-staple"; // no credential's shape: only the saved secrets' redaction takes it out
+  const config = `daemon:\n  agentPort: 0\n  webPort: 0\nhouses:\n  work:\n    network: {allow: []}\n    secrets:\n      plain: {value: ${secret}, hosts: [a.example.com], env: PLAIN}\n`;
+  const withPet = "daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: sk-ant-oat01-process}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n";
+  const some = await daemonProcess(config, false, { STRAYS: "some", STRAY_SECRET: secret });
+  const loop = await daemonProcess(config, false, { STRAYS: "loop", STRAY_SECRET: secret });
+  const starting = await daemonProcess(withPet, true, { THROW_AT_START: "1" });
+  const log = (paths: Paths) => (existsSync(paths.eventLog) ? readFileSync(paths.eventLog, "utf8") : "");
+  try {
+    await reaches(some.paths.socket, some.proc, "running");
+    some.proc.kill("SIGUSR2");
+    await waitFor(() => log(some.paths).includes("an exception nothing caught"), 5_000);
+    const report = await status(some.paths.socket);
+    expect([report?.state, report?.strayErrors]).toEqual(["running", 8]);
+    const lines = log(some.paths).split("\n").filter((line) => line.includes("an unexpected error (ref "));
+    // Five rejections a minute one by one, the rest counted; each line with its ref, its kind and its words redacted.
+    expect(lines.filter((line) => line.includes("a promise's rejection nothing handled): Error: rejected with [redacted] (at "))).toHaveLength(5);
+    expect(lines.filter((line) => line.includes("an exception nothing caught): TypeError: thrown with [redacted] (at "))).toHaveLength(1);
+    some.proc.kill("SIGTERM");
+    expect(await some.proc.exited).toBe(0);
+    expect(log(some.paths)).toContain("2 more unexpected error(s) (promise rejections nothing handled) in a minute");
+    expect(log(some.paths)).not.toContain(secret);
+    expect(await some.output).not.toContain(secret);
+
+    await reaches(loop.paths.socket, loop.proc, "running");
+    loop.proc.kill("SIGUSR2");
+    expect(await loop.proc.exited).toBe(1);
+    const said = await loop.output;
+    expect(said).toContain(CRASH_LOOP_LINE);
+    expect(said).toContain("unexpected errors: stopping");
+    expect(said).toContain("stopped");
+    expect(said).not.toContain(secret);
+    expect(existsSync(loop.paths.socket)).toBe(false);
+
+    // While it starts, Bun's own handling stands: it exits, never runs on half started.
+    expect(await starting.proc.exited).toBe(1);
+    expect(await starting.output).toContain("thrown while starting");
+    expect(log(starting.paths)).not.toContain("unexpected error");
+  } finally {
+    some.proc.kill(); // exact PIDs: only these test daemons, if a check above failed
+    loop.proc.kill();
+    starting.proc.kill();
+  }
+}, 20_000);
 
 test("as a process: a second start against a running daemon fails at the state dir's lock, before its database opens: no file, approval, mail send or scout run of the first changes", async () => {
   const first = await daemonProcess();

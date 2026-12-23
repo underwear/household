@@ -4,6 +4,7 @@ import { pausedWords } from "../core/resource-state";
 import { troubleLine, type ProviderTrouble } from "../app/provider-health";
 import { signedOutLine, type SignedOutKey } from "../app/agents";
 import { unreadableApprovalsLine } from "../app/approval-routes";
+import { strayErrorsLine } from "../app/stray-errors";
 
 /** The roles of the subject kinds a daemon reported before agent subjects: a scout run's, a sign-in VM's. */
 const LEGACY_ROLES: Readonly<Record<string, string>> = { scout: "scout", household: "utility" };
@@ -86,6 +87,6 @@ export function approvalLines(report: { approvals?: { waiting: number; unreadabl
 }
 
 /** What `house status` says of the data the database's migration left as it was (`StatusReport.dataProblems`). */
-export function dataLines(report: { dataProblems?: string[]; parked?: string[]; backup?: string[] }): string[] {
-  return [...(report.dataProblems ?? []).map((problem) => `data: ${problem} (house doctor)`), ...(report.parked ?? []), ...(report.backup ?? [])];
+export function dataLines(report: { dataProblems?: string[]; parked?: string[]; backup?: string[]; strayErrors?: number }): string[] {
+  return [...(report.dataProblems ?? []).map((problem) => `data: ${problem} (house doctor)`), ...(report.parked ?? []), ...(report.backup ?? []), ...(report.strayErrors ? [strayErrorsLine(report.strayErrors)] : [])];
 }

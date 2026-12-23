@@ -71,6 +71,7 @@ import { chatSecrets, householdSecrets, redactSecrets } from "../core/redact";
 import { chatRoutes } from "./chat-routes";
 import { botErrors, describeError, failureLog } from "./bot-errors";
 import { withheldDetails } from "../infra/failures";
+import { guardStrayErrors, type StrayErrors } from "./stray-errors";
 import { petDisplay, petTitle, withoutPets, type House, type Household } from "../core/household";
 import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
@@ -209,6 +210,8 @@ export interface DaemonDeps {
   dataProblems?: readonly string[];
   /** The parked data in the state dir as the daemon started, one line each (app/parked.ts `parkedLines`). */
   parked?: readonly string[];
+  /** How many unexpected errors (nothing else handled them) were logged since the start (app/stray-errors.ts). */
+  strayErrors?: () => number;
   /**
    * Run right after the control socket is bound (this is the one daemon): refuses the start while a backup or restore
    * needs it not to run, and resumes what one that is gone left paused (app/backup-guard.ts `backupAtDaemonStart`).
@@ -346,6 +349,8 @@ export interface StatusReport {
   parked?: string[];
   /** How many records from before the agents' records core's first migration set aside (`house doctor`). */
   unreadableAgents?: number;
+  /** How many unexpected errors were logged since the start, each under a ref (`house doctor`); none when there were none. */
+  strayErrors?: number;
   /** Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out). */
   approvals?: { waiting: number; unreadable: number };
   /**
@@ -1055,6 +1060,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(deps.parked?.length ? { parked: [...deps.parked] } : {}),
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
+      ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => {
         const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
         const unreadable = records.approvals.unreadable().length + unreadableApprovalCount(records);
@@ -2785,6 +2791,14 @@ export async function startDaemon(deps: DaemonDeps) {
   return {
     /** What a bot's deletion forgets the bot in (`BotScopes`), in order. */
     botScopes: () => botScopes.scopes(),
+    /**
+     * `text` as the owner's log may keep it: every secret saved in the config, the scout runs', the live sign-in tokens
+     * and the connectors' taken out, with every credential shape. Throws when one of them cannot be read.
+     */
+    redact: (text: string) => redactSecrets(text, [
+      ...savedSecrets(), ...liveSubscriptionTokens(), ...connectors.flatMap((connector) => connector.secretValues()),
+      ...(appliedHousehold?.houses ?? []).flatMap((house) => scouts.list(house.name).flatMap((run) => scouts.secretValues(house.name, run.id))),
+    ]),
     /** Stops the daemon and the gateway. Pets keep running, without network until the next start. */
     async stop() {
       harnessWatch?.stop();
@@ -2903,6 +2917,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   process.on("SIGINT", () => onSignal("SIGINT"));
   process.on("SIGTERM", () => onSignal("SIGTERM"));
   let daemon;
+  // Installed once the start has completed (`guardStrayErrors`); counted in `house status` and `house doctor`.
+  let strays: StrayErrors | undefined;
   // One lock per messenger bot, for the channels' pollers and for the daemon's other readers alike.
   const writtenBots = new WrittenBots();
   const reservations = new BotReservations(undefined, (bot) => writtenBots.usedBy(bot));
@@ -2932,6 +2948,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       reservedPorts,
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
       parked: parkedLines(paths.stateDir),
+      strayErrors: () => strays?.handled() ?? 0,
       // A backup's holds: the VMs' raw lifecycle (a running VM whose main job is over still writes), their mounts.
       ...(runtime.pause && runtime.unpause && runtime.mountedShares && (runtime.machine ?? runtime.container) ? { backup: {
         runtime: { container: (runtime.machine ?? runtime.container)!.bind(runtime), pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime) },
@@ -2947,15 +2964,30 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     events.info(`stopped while starting (${(error as Error).message})`);
     process.exit(0);
   }
+  // From here an error nothing else handled no longer ends the process (Bun's default, still in force while it starts,
+  // so there is never a half-started daemon): it is logged, redacted, and the daemon runs on, unless uncaught
+  // exceptions come in a loop, which stop it as a signal does, then exit with 1.
+  const running = daemon;
+  const stopped = Promise.withResolvers<void>();
+  let exitCode = 0; // 1 once it stops for unexpected errors: its service manager starts it again
+  strays = guardStrayErrors({
+    events: process,
+    log: (line) => events.error(line),
+    redact: (text) => running.redact(text),
+    stop: () => { exitCode = 1; onSignal("unexpected errors"); return stopped.promise; },
+    exit: (code) => process.exit(code),
+  });
   await signalled.promise;
   try {
-    await daemon.stop();
+    await running.stop();
   } finally {
+    strays.remove();
     history.stop();
     store.close();
     instance.release();
+    stopped.resolve();
   }
-  process.exit(0);
+  process.exit(exitCode);
 }
 
 /** How long a relaunch waits for its bot to be idle before it restarts it with notice. */
