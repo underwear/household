@@ -1,8 +1,8 @@
 import { HostHomeStorage, MAX_HOME, validateTar } from "../infra/home-storage";
 import { MAX_UNPACKED_BYTES } from "./import";
 import { houseSkillsRoot } from "../infra/house-skills";
-import { dropStaging, newStaging } from "../infra/backup-lock";
-import { lstatSync, readdirSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { dropArchive, dropStaging, finishArchive, newStaging, partialArchive } from "../infra/backup-lock";
+import { lstatSync, readdirSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { BackupHolds, targetWords, type HoldTarget } from "./backup-holds";
 import { join, resolve } from "node:path";
@@ -120,11 +120,13 @@ async function exportHeld(
     if (!existsSync(path)) throw new HouseholdError(`nothing to export: no ${what} at ${path}`);
   }
   const household = await householdConfig(paths.configFile).load();
-  try {
-    // Made here, empty, by this process only: never someone else's file, never readable by others (private history).
-    writeFileSync(target, "", { mode: 0o600, flag: "wx" });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new HouseholdError(`${target} exists; give another file name`);
+  const exists = () => new HouseholdError(`${target} exists; give another file name`);
+  if (lstatSync(target, { throwIfNoEntry: false })) throw exists();
+  // Written beside it until whole, made here by this process only, never readable by others (private history): one
+  // killed midway leaves nothing under the destination's name, and the next export, import or start removes its part.
+  let partial: string;
+  try { partial = partialArchive(paths.stateDir, target, nonce); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw exists();
     throw error;
   }
   // Every secret goes in it: in the state dir (0700), swept by the next export, import or start if this one is killed.
@@ -213,10 +215,16 @@ async function exportHeld(
       throw new HouseholdError(`this Household made a backup its own import would refuse (${(error as Error).message}): nothing was written`);
     }
     writeFileSync(join(staging, BACKUP.manifest), `${JSON.stringify(manifest)}\n`);
-    await packDir(staging, target);
-    return { file: target, bytes: statSync(target).size };
+    await packDir(staging, partial);
+    const bytes = statSync(partial).size;
+    // Never over a file that came under its name meanwhile.
+    try { finishArchive(paths.stateDir, nonce, partial, target); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw exists();
+      throw error;
+    }
+    return { file: target, bytes };
   } catch (error) {
-    rmSync(target, { force: true }); // ours, from above: a half-written archive is not a backup
+    dropArchive(paths.stateDir, nonce, partial); // ours, from above: a half-written archive is not a backup
     throw error;
   } finally {
     signal?.removeEventListener("abort", cancelSkills);

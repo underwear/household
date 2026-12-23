@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
-import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
+import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
 import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
 import { restoreStages, settleRestoreStages, type RestoreStage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
@@ -331,7 +331,15 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
     else findings.push({ ok: true, text: `backup: an ${state.kind} stopped (pid ${state.pid}, since ${state.started}); the next export, import or start clears it` });
   }
   // A working copy (every secret) left by a holder that is gone (not the live one's own): said until swept.
-  for (const path of stagingLeft(stateDir, live?.nonce)) findings.push({ ok: false, text: `backup: a backup or restore that stopped left its working copy at ${path} (it holds the config's keys and every home): the next export, import or start removes it` });
+  for (const path of stagingLeft(stateDir, live?.nonce)) {
+    // An export's record of the archive it was writing: that archive is what it left (beside where it was to go).
+    const partial = partialLeft(path);
+    if (partial) {
+      if (lstatSync(partial, { throwIfNoEntry: false })) findings.push({ ok: false, text: `backup: an export that stopped left part of its archive at ${partial} (it may hold the config's keys and homes): the next export, import or start removes it` });
+      continue;
+    }
+    findings.push({ ok: false, text: `backup: a backup or restore that stopped left its working copy at ${path} (it holds the config's keys and every home): the next export, import or start removes it` });
+  }
   // What a restore cut off left beside the homes (none is under way: no import holds the lock).
   if (live?.kind !== "import") {
     for (const stage of restoresLeft(stateDir)) {

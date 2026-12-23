@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
 import { writeWhole } from "./file-lock";
@@ -247,7 +247,12 @@ export function writeFrozen(stateDir: string, record: FrozenRecord | undefined):
  * holder now (`liveNonce`: an export through a running daemon, whose copy a daemon's start must leave).
  */
 export function sweepStaging(stateDir: string, liveNonce?: string): void {
-  for (const path of stagingLeft(stateDir, liveNonce)) rmSync(path, { recursive: true, force: true });
+  for (const path of stagingLeft(stateDir, liveNonce)) {
+    // An export's record of its archive being written (`partialArchive`): that archive goes first, then the record.
+    const partial = partialLeft(path);
+    if (partial) rmSync(partial, { force: true });
+    rmSync(path, { recursive: true, force: true });
+  }
   try { rmdirSync(join(stateDir, STAGING_DIR)); } catch { /* a live holder's copy is in it, or it is gone */ }
 }
 
@@ -281,4 +286,61 @@ export function stagingLeft(stateDir: string, liveNonce?: string): string[] {
 /** Removes the lock of a backup that is gone, not cut off midway, if it is still that one (its nonce): what a start clears. */
 export function clearStaleLock(stateDir: string, nonce: string): boolean {
   return changeIfOwn(lockFile(stateDir), (text) => { const there = parseLock(text); return "state" in there && there.state.nonce === nonce; }, undefined);
+}
+
+/** The record, in `backup-staging/`, of where an export writes its archive until it is whole (`partialArchive`). */
+const ARCHIVE_RECORD = /^export-([0-9a-f]{32})-archive$/;
+const archiveRecord = (stateDir: string, nonce: string) => join(stateDir, STAGING_DIR, `export-${nonce}-archive`);
+
+/**
+ * Where an export writes its archive until it is whole: a hidden file beside `target`, named for it and for its holder's
+ * lock (`.<name>.partial-<nonce>`), made exclusively and readable by the owner only. Recorded in `backup-staging/` before
+ * it is made, so one a killed export left is removed by the next export, import or start (`sweepStaging`) and said by
+ * doctor until then (`partialLeft`); nothing is ever under the destination's name but a whole archive (`finishArchive`).
+ */
+export function partialArchive(stateDir: string, target: string, nonce: string): string {
+  const root = join(stateDir, STAGING_DIR);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
+  const path = join(dirname(target), `.${basename(target)}.partial-${nonce}`);
+  writeWhole(archiveRecord(stateDir, nonce), path);
+  try { writeFileSync(path, "", { mode: 0o600, flag: "wx" }); } catch (error) {
+    rmSync(archiveRecord(stateDir, nonce), { force: true });
+    throw error;
+  }
+  return path;
+}
+
+/**
+ * Puts the whole archive at `partial` under its destination's name, never over a file there (`EEXIST`): a hard link,
+ * then the partial name goes; where the file system has none, a rename right after a check that nothing is there.
+ * Its record goes with it.
+ */
+export function finishArchive(stateDir: string, nonce: string, partial: string, target: string): void {
+  try {
+    linkSync(partial, target);
+    unlinkSync(partial);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "EXDEV") throw error;
+    if (lstatSync(target, { throwIfNoEntry: false })) throw Object.assign(new Error(`${target} exists`), { code: "EEXIST" });
+    renameSync(partial, target);
+  }
+  rmSync(archiveRecord(stateDir, nonce), { force: true });
+}
+
+/** An export that gave up: its partial archive (if there) and its record go. */
+export function dropArchive(stateDir: string, nonce: string, partial: string): void {
+  rmSync(partial, { force: true });
+  rmSync(archiveRecord(stateDir, nonce), { force: true });
+}
+
+/** The partial archive a record in `backup-staging/` names (`partialArchive`); undefined for anything else there. */
+export function partialLeft(record: string): string | undefined {
+  const named = ARCHIVE_RECORD.exec(basename(record));
+  if (!named) return undefined;
+  let path: string;
+  try { path = readFileSync(record, "utf8"); } catch { return undefined; }
+  // Only a name an export gives its archive, of this very lock: a record never removes anything else.
+  return isAbsolute(path) && /^\..+\.partial-[0-9a-f]{32}$/.test(basename(path)) && basename(path).endsWith(`.partial-${named[1]}`) ? path : undefined;
 }
