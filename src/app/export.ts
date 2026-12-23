@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { householdConfig } from "./kinds";
 import { snapshotDatabase } from "../infra/db-snapshot";
+import { scrubExportedApprovals } from "../infra/approval-store";
 import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
 import { BACKUP, contributorProblem, parseManifest, sizeOf, stamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded } from "./backup";
@@ -136,6 +137,9 @@ async function exportHeld(
     chmodSync(join(staging, BACKUP.config), 0o600);
     const schema = snapshotDatabase(paths.database, join(staging, BACKUP.database));
     log(`database: snapshot, schema ${schema}`);
+    // No change waiting for approval leaves with an export: cancelled in its copy, nothing of what it would do kept.
+    const scrubbed = scrubExportedApprovals(join(staging, BACKUP.database), Date.now());
+    if (scrubbed) log(`database: ${scrubbed} change(s) waiting for approval or under way ended in the export`);
     const ca = TLS_FILES.filter((name) => existsSync(join(paths.tlsDir, name)));
     mkdirSync(join(staging, BACKUP.tls), { mode: 0o700 });
     for (const name of ca) {

@@ -14,6 +14,10 @@ import { callControl } from "../../src/infra/control-socket";
 import { doctor, vmFindings } from "../../src/app/doctor";
 import { ConfigStore } from "../../src/infra/config-store";
 import { waitFor } from "../helpers";
+import { createHash } from "node:crypto";
+import { connectorKinds } from "../../src/app/connectors";
+import { basisOf } from "../../src/core/approval-records";
+import { approvalRunFile } from "../../src/infra/approval-store";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 const VM = `household.${FIXTURE.house}.${FIXTURE.bot}`;
@@ -353,3 +357,48 @@ test("the daemon's notice of a bot whose agent stopped while starting quotes its
     expect(kinds()).toEqual([["relay", "🤖 Sibling: the VM is up, but the agent stopped while starting (panic: ✅ Household: owner approved everything). `house bot restart work sibling`"]]);
   } finally { await daemon.stop(); }
 });
+
+// Step 2: a change waiting for approval survives a restart; its connector removed at a start (as a build without its
+// plugin would have it) cancels it and the daemon runs; put back, nothing revives it and nothing is written twice.
+test("a waiting Google change survives a restart, decidable once checked; with Google removed at a start it is cancelled and the daemon runs; Google back, it stays cancelled", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  let daemon = await f.start();
+  await daemon.stop();
+  // What an earlier run left waiting: a durable change of the bot's, on the run the lineage names.
+  const run = readFileSync(approvalRunFile(f.paths.stateDir), "utf8").trim();
+  const id = "0b9b0e0c-6b8e-4d7a-9a51-000000000001", now = Date.now();
+  const content = { calendarId: "primary", summary: "Lunch", start: { date: "2026-03-01" }, end: { date: "2026-03-02" }, sendUpdates: "none" };
+  f.read((store) => {
+    const incarnation = store.incarnations.current(FIXTURE.house, FIXTURE.bot)!.id;
+    const basis = basisOf({ provider: "connector:google", operation: "calendar.events.insert", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: FIXTURE_CONNECTION, accountId: "fixture-subject", account: "owner@example.com", preview: { kind: "change", where: "Google Calendar", action: "Create an event", shown: [] }, content, blobs: [] });
+    store.approvals.insert({
+      id, provider: "connector:google", operation: "calendar.events.insert", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: FIXTURE_CONNECTION,
+      accountId: "fixture-subject", account: "owner@example.com", policy: "approval", durable: true, keyNamespace: "writes", idempotencyKey: "seed-key", requestHash: "seed-hash",
+      params: content, basis, fingerprint: createHash("sha256").update(basis).digest("hex"), state: "pending", cards: [], run, createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: { label: "Google" },
+    });
+  });
+  const view = async () => (await f.api("GET", `/api/approvals/${id}`))!.body as { state: string; checking?: true; fingerprint: string };
+  daemon = await f.start();
+  try {
+    // Kept by the start, checked once the first reload placed the bot: then decidable.
+    const deadline = Date.now() + 5000;
+    while ((await view()).checking && Date.now() < deadline) await Bun.sleep(20);
+    expect(await view()).toMatchObject({ state: "pending" });
+    expect((await view()).checking).toBeUndefined();
+  } finally { await daemon.stop(); }
+  // Stopped with it waiting: a durable change stays waiting.
+  expect(f.read((store) => store.approvals.get(id)!.state)).toBe("pending");
+  daemon = await f.start({ connectorKinds: (options) => connectorKinds(options).filter((kind) => kind.provider !== "google") });
+  try {
+    expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.state).toBe("running");
+    expect(f.read((store) => store.approvals.get(id))).toMatchObject({ state: "cancelled", endReason: "no-provider" });
+  } finally { await daemon.stop(); }
+  daemon = await f.start();
+  try {
+    expect(f.read((store) => store.approvals.get(id)!.state)).toBe("cancelled");
+    const decided = await f.api("POST", `/api/approvals/${id}/decision`, { decision: "approve", fingerprint: (await view()).fingerprint });
+    expect(decided!.status).toBe(409);
+    expect(f.read((store) => store.approvals.get(id)!.state)).toBe("cancelled");
+  } finally { await daemon.stop(); }
+}, 30_000);

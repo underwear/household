@@ -1941,3 +1941,32 @@ test("what a backup is counted as: each entry's tar header, each file rounded up
   writeFileSync(join(dir, "sub", "two"), "y".repeat(513));
   expect(sizeOf(dir)).toBe(512 + 512 + 512 + 512 + 1024);
 });
+
+test("export: no change waiting for approval leaves with it: in the archive's database one waiting or being prepared is cancelled, one under way unknown, none keeps its basis; ended ones are kept as they were; the household's own records are untouched", async () => {
+  const setup = await household();
+  const store = new SqliteStore(setup.deps.paths.database);
+  const now = Date.now();
+  const record = (id: string, state: "preparing" | "pending" | "executing" | "done") => ({
+    id, provider: "connector:google", operation: "gmail.drafts.send", operationVersion: 1, house: "work", agent: "sibling", incarnation: "life-1", connection: "c1",
+    accountId: "subject-1", account: "me@example.org", policy: "approval" as const, durable: true, keyNamespace: "writes" as const, idempotencyKey: `key-${id}`, requestHash: "h",
+    params: {}, basis: '{"v":1,"blobs":[{"type":"text/plain","size":1,"sha256":"x"}]}', fingerprint: "fp", state, cards: [], run: store.approvals.run,
+    createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: {},
+  });
+  for (const [id, state] of [["a-preparing", "preparing"], ["a-pending", "pending"], ["a-executing", "executing"], ["a-done", "done"]] as const) store.approvals.insert(record(id, state));
+  store.close();
+  const file = join(tempDir(), "backup.tar.gz");
+  await exportHousehold(setup.deps, file);
+  const dir = tempDir();
+  await unpackFile(file, dir, 1e9);
+  const db = new Database(join(dir, "household.db"), { readonly: true });
+  const rows = db.query<{ id: string; state: string; basis: string | null; detail: string | null }, []>("SELECT id, state, basis, detail FROM approvals ORDER BY id").all();
+  db.close();
+  expect(rows.map(({ id, state, basis }) => [id, state, basis === null])).toEqual([["a-done", "done", false], ["a-executing", "unknown", true], ["a-pending", "cancelled", true], ["a-preparing", "cancelled", true]]);
+  expect(rows.find(({ id }) => id === "a-pending")!.detail).toContain("Exported while it waited");
+  // Blobs are never in an export: their store is not in the archive.
+  expect(readdirSync(dir)).not.toContain("approval-blobs.db");
+  // The household it was exported from keeps its own as they are.
+  const own = new SqliteStore(setup.deps.paths.database);
+  expect(own.approvals.get("a-pending")!.state).toBe("pending");
+  own.close();
+});
