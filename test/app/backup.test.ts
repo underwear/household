@@ -1251,3 +1251,50 @@ test("a restore cut off midway keeps its lock, failed, with what it moved aside:
   await fails(importHousehold(clean.deps, await altered(file, (dir) => writeFileSync(join(dir, "manifest.json"), '{"format":9}'))));
   expect(readBackupLock(clean.paths.stateDir)).toBeUndefined();
 });
+
+// The verification of 725fe15: big parked files, names shown escaped, the export's own check.
+
+test("a parked home tar past 4 GiB goes out with an export and back in, twice (the second time found there already), never read whole", async () => {
+  const source = await renamedParked("20261103T221507Z-big1");
+  const tar = join(source.paths.stateDir, "parked", "20261103T221507Z-big1", "volumes", "household.work.ghost.home.tar");
+  const grown = await runCommand(["truncate", "-s", "4100M", tar]);
+  expect(grown.ok).toBe(true);
+  // Its index lists the file by name only: it holds as it is.
+  const archive = join(tempDir(), "big.tar.gz");
+  await exportHousehold(source.deps, archive);
+  const dest = blank();
+  await importHousehold(dest.deps, archive);
+  const restored = join(dest.paths.stateDir, "parked", "20261103T221507Z-big1", "volumes", "household.work.ghost.home.tar");
+  expect(statSync(restored).size).toBe(4100 * 1024 ** 2);
+  await importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, archive, { force: true });
+  expect(dest.lines).toContain(`parked data carried on: ${join(dest.paths.stateDir, "parked", "20261103T221507Z-big1")} (there already, the same)`);
+  expect(readdirSync(join(dest.paths.stateDir, "parked"))).toEqual(["20261103T221507Z-big1"]);
+}, 600_000);
+
+test("archive names a line shows are escaped: a dotfile's, one in data/, an odd TLS file's", async () => {
+  const { file } = await subscriptionHousehold();
+  const odd = ".\u001b[2Jx";
+  const dest = blank();
+  await importHousehold(dest.deps, await altered(file, (dir) => {
+    mkdirSync(join(dir, "extra")); writeFileSync(join(dir, "extra", "x"), "x"); writeFileSync(join(dir, "extra", odd), "x");
+    writeFileSync(join(dir, "tls", "ca\u001b.pem"), "x");
+  }));
+  expect(dest.lines).toContain(`skipped: "extra/.\\u001b[2Jx" (a dotfile, not Household's)`);
+  expect(dest.lines).toContain(`ignored: "tls/ca\\u001b.pem" (a backup carries only the CA)`);
+  expect(dest.lines.join("\n")).not.toContain("\u001b");
+  const refused = blank();
+  expect(await fails(importHousehold(refused.deps, await altered(file, (dir) => writeFileSync(join(dir, "data", "codex-chatgpt", odd), "x"))))).toBe(`not a Household backup: "data/codex-chatgpt/.\\u001b[2Jx" is not in its manifest`);
+});
+
+test("an export refuses to write a backup its own import would refuse: a contributor's label or reason a manifest does not take", async () => {
+  const setup = await household();
+  for (const [contributor, what] of [
+    [{ id: "long-label", folder: "x", data: { kind: "files", label: "L".repeat(65), version: 1, paths: [] }, keys: () => [] }, "label"],
+    [{ id: "long-why", folder: "y", data: { kind: "excluded", label: "Why", why: "w".repeat(301) }, keys: () => [] }, "reason for leaving its data out"],
+    [{ id: "Upper", folder: "z", data: { kind: "excluded", label: "Upper", why: "w" }, keys: () => [] }, "id"],
+  ] as const) {
+    const file = join(tempDir(), "refused.tar.gz");
+    expect(await fails(exportHousehold({ ...setup.deps, contributors: [contributor as DataContributor] }, file))).toBe(`this Household made a backup its own import would refuse: contributor ${contributor.id} declares a ${what} a backup does not take; nothing was written`);
+    expect(existsSync(file)).toBe(false);
+  }
+});

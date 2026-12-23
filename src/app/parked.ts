@@ -1,9 +1,9 @@
 import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { validRelative } from "../core/backup-data";
+import { shownName, validRelative } from "../core/backup-data";
 import { HouseholdError } from "../core/errors";
-import { copyPlainTree } from "../infra/plain-tree";
-import { indexedFiles, PARKED_INDEX, parkedRoot, parseParkedIndex, readParked, type ParkedEntry, type ParkedIndex, type ParkedReason } from "../infra/parked-data";
+import { copyPlainTree, sameFile } from "../infra/plain-tree";
+import { indexedFiles, MAX_INDEX_BYTES, PARKED_INDEX, parkedRoot, parseParkedIndex, readParked, type ParkedEntry, type ParkedIndex, type ParkedReason } from "../infra/parked-data";
 
 /*
  * Parked data (infra/parked-data.ts) as backups and the owner meet it: carried on by an export as it is, parked by a
@@ -52,7 +52,8 @@ const restoreName = (name: string) => validRelative(name) && !name.includes("/")
  */
 export function copyParked(from: string, to: string, where: string, dotfile: (path: string) => void = () => {}): ParkedIndex {
   const copied = copyPlainTree(from, to, "", dotfile);
-  const index = copied.includes(PARKED_INDEX) ? parseParkedIndex(readFileSync(join(to, PARKED_INDEX), "utf8")) : undefined;
+  const readable = copied.includes(PARKED_INDEX) && lstatSync(join(to, PARKED_INDEX)).size <= MAX_INDEX_BYTES;
+  const index = readable ? parseParkedIndex(readFileSync(join(to, PARKED_INDEX), "utf8")) : undefined;
   const listed = index ? indexedFiles(index) : [];
   if (!index || listed.length !== copied.length || !listed.every((file) => copied.includes(file))) {
     throw new HouseholdError(`${where} is not parked data as Household writes it (its ${PARKED_INDEX} and the files it lists)`);
@@ -74,7 +75,7 @@ export function carryParked(stateDir: string, into: string, log: (line: string) 
     const dir = join(root, each.restore);
     if ("problem" in each) throw new HouseholdError(`parked data in ${dir} cannot be read (${each.problem}), so it would not be in this backup: move that folder out of ${root} and run the export again`);
     if (!restoreName(each.restore)) throw new HouseholdError(`parked data in ${dir} has a name a backup does not take: rename it to plain letters, digits, dots and dashes, then run the export again`);
-    copyParked(dir, join(into, each.restore), `parked data in ${dir}`, (path) => log(`skipped: ${join(dir, path)} (a dotfile, not Household's)`));
+    copyParked(dir, join(into, each.restore), `parked data in ${dir}`, (path) => log(`skipped: ${shownName(join(dir, path))} (a dotfile, not Household's)`));
     return each.restore;
   });
 }
@@ -120,21 +121,25 @@ export function writeParked(stateDir: string, restore: string, index: ParkedInde
 }
 
 /**
- * Parked restore folder `from` (checked already) placed in the state dir under its own name, or one of its own when that
- * is taken; nothing, when a folder of that name holds the same files already (the same backup restored again).
- * Resolves to where it is, and whether it was there already.
+ * Whether the state dir holds restore folder `restore` already with the same files as `from` (the same backup restored
+ * again): asked in a restore's check phase, so its commit only copies.
  */
-export function carryIn(stateDir: string, restore: string, from: string): { dir: string; already: boolean } {
+export const parkedAlready = (stateDir: string, restore: string, from: string): boolean => sameTree(from, join(parkedRoot(stateDir), restore));
+
+/**
+ * Parked restore folder `from` (checked already) placed in the state dir under its own name, or one of its own when that
+ * is taken; nothing when `already` (`parkedAlready`, decided before). Resolves to where it is.
+ */
+export function carryIn(stateDir: string, restore: string, from: string, already: boolean): string {
   const root = parkedRoot(stateDir);
+  if (already) return join(root, restore);
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  const there = join(root, restore);
-  if (sameTree(from, there)) return { dir: there, already: true };
   const dir = freeName(root, restore);
   copyPlainTree(from, dir);
-  return { dir, already: false };
+  return dir;
 }
 
-/** Whether plain folders `a` and `b` hold the same files, byte for byte (a link or anything else: not the same). */
+/** Whether plain folders `a` and `b` hold the same files, compared a chunk at a time (a link or anything else: not the same). */
 function sameTree(a: string, b: string): boolean {
   const info = lstatSync(b, { throwIfNoEntry: false });
   if (!info?.isDirectory()) return false;
@@ -142,9 +147,8 @@ function sameTree(a: string, b: string): boolean {
   const others = readdirSync(b).sort();
   if (names.length !== others.length || names.some((name, at) => name !== others[at])) return false;
   return names.every((name) => {
-    const left = lstatSync(join(a, name)), right = lstatSync(join(b, name));
-    if (left.isDirectory()) return right.isDirectory() && sameTree(join(a, name), join(b, name));
-    return left.isFile() && right.isFile() && left.size === right.size && readFileSync(join(a, name)).equals(readFileSync(join(b, name)));
+    if (lstatSync(join(a, name)).isDirectory()) return lstatSync(join(b, name)).isDirectory() && sameTree(join(a, name), join(b, name));
+    return sameFile(join(a, name), join(b, name));
   });
 }
 

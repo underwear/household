@@ -15,6 +15,8 @@ import { validRelative } from "../core/backup-data";
 export const parkedRoot = (stateDir: string) => join(stateDir, "parked");
 /** Each restore folder's index. */
 export const PARKED_INDEX = "parked.json";
+/** No index Household writes comes near this (a hundred thousand files' names): a larger one is not read. */
+export const MAX_INDEX_BYTES = 32 * 1024 ** 2;
 
 /** Text an archive gives that is printed: one short line, nothing that steers a terminal. */
 export const printable = (max: number) => z.string().min(1).max(max).regex(/^[^\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+$/);
@@ -74,7 +76,9 @@ export function readParked(root: string): ParkedRestore[] {
   return readdirSync(root).filter((name) => !name.startsWith(".")).sort().map((restore): ParkedRestore => {
     if (!lstatSync(join(root, restore)).isDirectory()) return { restore, problem: "it is not a plain folder" };
     const file = join(root, restore, PARKED_INDEX);
-    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return { restore, problem: `it has no plain ${PARKED_INDEX}` };
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (!info?.isFile()) return { restore, problem: `it has no plain ${PARKED_INDEX}` };
+    if (info.size > MAX_INDEX_BYTES) return { restore, problem: `its ${PARKED_INDEX} is larger than Household writes one` };
     const index = parseParkedIndex(readFileSync(file, "utf8"));
     return index ? { restore, index } : { restore, problem: `its ${PARKED_INDEX} is not one Household reads` };
   });

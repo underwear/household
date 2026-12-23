@@ -86,6 +86,14 @@ const formatFive = z.object({
   parked: z.array(segment).max(10_000).refine(distinctOnDisk),
 });
 
+/** What of contributor `contributor`'s declaration a manifest would not take (its import would refuse it); none: undefined. */
+export function contributorProblem(contributor: Pick<DataContributor, "id" | "data">): string | undefined {
+  if (!contributorId.safeParse(contributor.id).success) return "id";
+  if (!printable(64).safeParse(contributor.data.label).success) return "label";
+  if (contributor.data.kind === "excluded" && !printable(300).safeParse(contributor.data.why).success) return "reason for leaving its data out";
+  return undefined;
+}
+
 /** Reads an archive's manifest: a format this Household reads. */
 export function parseManifest(text: string): Manifest {
   let manifest: { format?: unknown; created?: unknown; household?: { version?: unknown; commit?: unknown }; schema?: unknown } | null;

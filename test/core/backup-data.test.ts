@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { declaredFile, expandPaths, validRelative } from "../../src/core/backup-data";
+import { declaredFile, expandPaths, shownName, validRelative } from "../../src/core/backup-data";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { knownCredentialSources } from "../../src/app/agents";
@@ -53,4 +53,10 @@ test("every registered contributor's id names folders safely, its label and why 
     expect(source.backup.version).toBeGreaterThanOrEqual(1);
     for (const file of expandPaths(source.backup, [{ name: "a-key", account: "x" }])) expect(validRelative(file.path)).toBe(true);
   }
+});
+
+test("a name shown in a line: as it is when plain, else quoted with every control and non-ASCII character escaped", () => {
+  expect(shownName("data/codex-chatgpt/work/auth.json")).toBe("data/codex-chatgpt/work/auth.json");
+  expect(shownName("extra/.\u001b[2Jx")).toBe('"extra/.\\u001b[2Jx"');
+  expect(shownName("caf\u00e9\u202e")).toBe('"caf\\u00e9\\u202e"');
 });

@@ -1,6 +1,7 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { HouseholdError } from "../core/errors";
+import { shownName } from "../core/backup-data";
 
 /**
  * Copies dir `from` into new dir `to` with only its folders (made 0700) and plain files (0600), dotfiles left
@@ -31,7 +32,7 @@ export function copyPlainTree(from: string, to: string, under = "", dotfile: (pa
     }
     try {
       if (!fstatSync(fd).isFile()) throw notPlain(source);
-      writeFileSync(join(to, name), readFileSync(fd), { mode: 0o600, flag: "wx" });
+      copyOpen(fd, join(to, name));
     } finally {
       closeSync(fd);
     }
@@ -40,4 +41,53 @@ export function copyPlainTree(from: string, to: string, under = "", dotfile: (pa
   return copied;
 }
 
-const notPlain = (path: string) => new HouseholdError(`${path} is not a plain file or folder (a link?): not copied`);
+/** Copied a chunk at a time (a file of any size: a home's tar may be past 4 GiB), never all of it in memory. */
+const CHUNK = 1024 * 1024;
+
+/**
+ * Copies open file `fd` into new file `target` (600, never over one there), a chunk at a time; a chunk of zeros is
+ * skipped and the size set at the end, so a sparse file stays sparse.
+ */
+function copyOpen(fd: number, target: string): void {
+  const out = openSync(target, "wx", 0o600);
+  try {
+    const chunk = Buffer.allocUnsafe(CHUNK);
+    const zeros = Buffer.alloc(CHUNK);
+    let position = 0;
+    for (;;) {
+      const read = readSync(fd, chunk, 0, CHUNK, position);
+      if (read === 0) break;
+      if (chunk.compare(zeros, 0, read, 0, read) !== 0) writeSync(out, chunk, 0, read, position);
+      position += read;
+    }
+    ftruncateSync(out, position);
+  } finally {
+    closeSync(out);
+  }
+}
+
+/**
+ * Whether plain files `a` and `b` hold the same bytes, compared a chunk at a time (a file of any size). Never follows a
+ * link: one that is not a plain file is not the same.
+ */
+export function sameFile(a: string, b: string): boolean {
+  const open = (path: string) => { try { return openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch { return undefined; } };
+  const left = open(a), right = open(b);
+  try {
+    if (left === undefined || right === undefined) return false;
+    const [one, two] = [fstatSync(left), fstatSync(right)];
+    if (!one.isFile() || !two.isFile() || one.size !== two.size) return false;
+    const x = Buffer.allocUnsafe(CHUNK), y = Buffer.allocUnsafe(CHUNK);
+    for (let position = 0; ;) {
+      const read = readSync(left, x, 0, CHUNK, position);
+      if (read === 0) return true;
+      if (readSync(right, y, 0, read, position) !== read || x.compare(y, 0, read, 0, read) !== 0) return false;
+      position += read;
+    }
+  } finally {
+    if (left !== undefined) closeSync(left);
+    if (right !== undefined) closeSync(right);
+  }
+}
+
+const notPlain = (path: string) => new HouseholdError(`${shownName(path)} is not a plain file or folder (a link?): not copied`);
