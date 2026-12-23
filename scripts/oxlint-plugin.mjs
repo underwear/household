@@ -282,6 +282,53 @@ const noTsDirective = {
   },
 };
 
+/** Globals a plugin reaches the host with only through ctx (house/plugin-ctx-only). */
+const PLUGIN_GLOBALS = new Set(["fetch", "setTimeout", "setInterval", "setImmediate", "WebSocket", "XMLHttpRequest", "EventSource"]);
+/** `Bun.x` a plugin reaches the host with only through ctx: servers, sockets, processes, files, the shell. */
+// Bun.spawnSync is no-blocking-child-process's already.
+const PLUGIN_BUN = new Set(["serve", "listen", "connect", "udpSocket", "spawn", "file", "write", "$", "plugin"]);
+
+const pluginCtxOnly = {
+  meta: { type: "problem", docs: { description: "A plugin reaches the host (network, files, processes, timers) only through ctx." } },
+  create(context) {
+    const report = (node, name) => context.report({
+      node,
+      message: `${name} in a plugin goes around what Household tracks for it: what it opens is not closed when the plugin is turned off, and its traffic and files are nobody's to account for. Use ctx: ctx.timers for timers, ctx.net.listen for a listening port. A plugin has no outbound network, files or processes of its own (there is no ctx.http: where traffic may go is the gateway's call) (AGENTS.md, Layers).`,
+    });
+    /** A global of `names` (not shadowed), as `x` or `globalThis.x`: its name, else undefined. */
+    const globalName = (node, names) => {
+      if (node.type === "Identifier" && names.has(node.name) && variableOf(context, node) === null) return node.name;
+      if (node.type === "MemberExpression" && isGlobal(context, node.object, "globalThis")) {
+        const name = propertyName(node);
+        if (name && names.has(name)) return `globalThis.${name}`;
+      }
+      return undefined;
+    };
+    return {
+      CallExpression(node) {
+        const name = globalName(node.callee, PLUGIN_GLOBALS);
+        if (name) report(node, name);
+      },
+      NewExpression(node) {
+        const name = globalName(node.callee, PLUGIN_GLOBALS);
+        if (name) report(node, `new ${name}`);
+      },
+      MemberExpression(node) {
+        const name = propertyName(node);
+        if (name && PLUGIN_BUN.has(name) && isGlobal(context, node.object, "Bun")) report(node, `Bun.${name}`);
+      },
+      // const { serve } = Bun
+      VariableDeclarator(node) {
+        if (node.id.type !== "ObjectPattern" || !isGlobal(context, node.init, "Bun")) return;
+        for (const p of node.id.properties) {
+          const name = keyName(p);
+          if (name && PLUGIN_BUN.has(name)) report(p, `Bun.${name}`);
+        }
+      },
+    };
+  },
+};
+
 export default {
   meta: { name: "house" },
   rules: {
@@ -291,5 +338,6 @@ export default {
     "no-any": noAny,
     "no-ts-directive": noTsDirective,
     "cli-print": cliPrint,
+    "plugin-ctx-only": pluginCtxOnly,
   },
 };

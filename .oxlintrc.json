@@ -98,6 +98,13 @@
       "rules": {
         "house/cli-print": "error"
       }
+    },
+    {
+      "files": ["src/plugins/**"],
+      "excludeFiles": ["**/*.test.ts", "**/*.test.tsx", "**/*.d.ts"],
+      "rules": {
+        "house/plugin-ctx-only": "error"
+      }
     }
   ]
 }

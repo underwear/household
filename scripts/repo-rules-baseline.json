@@ -46,6 +46,9 @@
       "web/api.ts": 1
     },
     "no-commonjs-loaders": {},
+    "plugin-imports": {},
+    "plugin-api-types-only": {},
+    "plugin-ids": {},
     "home-paths": {}
   }
 }

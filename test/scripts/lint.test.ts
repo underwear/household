@@ -208,6 +208,37 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
     ].join("\n"),
     "src/app/not-disabled.ts": '// not an eslint-disable comment\n// eslint-enable\nexport const s = "oxlint-disable";\n// eslint-disabled-thing\n',
     "test/app/disabled.test.ts": "// oxlint-disable-next-line no-debugger\ndebugger;\n",
+
+    // house/plugin-ctx-only (and the daemon rules, which cover plugins too)
+    "src/plugins/demo/daemon.ts": [
+      'export const a = await fetch("https://example.com");',
+      "setTimeout(() => {}, 10);",
+      "const id = setInterval(() => {}, 10);",
+      "Bun.serve({ port: 1, fetch: () => new Response() });",
+      'Bun.spawn(["ls"]);',
+      'export const f = Bun.file("/etc/hosts");',
+      'await Bun.write("/tmp/x", "x");',
+      "const { serve, connect } = Bun;",
+      'export const g = await globalThis.fetch("https://example.com");',
+      'export const w = new WebSocket("wss://example.com");',
+      "export const env = process.env.HOME;",
+      'console.log("x");',
+      "Bun.$`ls`;",
+      "export { id, serve, connect };",
+      "",
+    ].join("\n"),
+    "src/plugins/demo/ok.ts": [
+      "export function run(ctx: { timers: { timeout(fn: () => void, ms: number): void } }, fetch: (url: string) => Promise<unknown>) {",
+      "  ctx.timers.timeout(() => {}, 10);",
+      '  return fetch("https://example.com");',
+      "}",
+      "export const names = { fetch: 1, setTimeout: 2 };",
+      "export const shadow = (Bun: { serve(): void }) => Bun.serve();",
+      "export const hash = Bun.hash(\"x\");",
+      "",
+    ].join("\n"),
+    "src/plugins/demo/daemon.test.ts": 'setTimeout(() => {}, 1);\nexport const a = await fetch("https://example.com");\n',
+    "src/app/timers.ts": 'setTimeout(() => {}, 10);\nexport const a = await fetch("https://example.com");\n',
   };
   let hits: Hit[] = [];
   beforeAll(() => {
@@ -283,6 +314,24 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
     expect(at("src/agent-adapters/codex-app-server/control.ts", "house/no-console")).toEqual([]);
     expect(at("web/log.ts")).toEqual([]);
     expect(at("test/app/logs.test.ts")).toEqual([]);
+  });
+
+  test("plugin-ctx-only: a plugin's network, timers, servers, processes, files and shell, as globals or on Bun", () => {
+    expect(at("src/plugins/demo/daemon.ts", "house/plugin-ctx-only")).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 10, 13].map((line) => `house/plugin-ctx-only ${line}`));
+    const message = hits.find((h) => h.file === "src/plugins/demo/daemon.ts" && h.rule === "house/plugin-ctx-only")!.detail;
+    expect(message).toStartWith("fetch in a plugin goes around what Household tracks for it");
+    expect(message).toContain("ctx.timers for timers, ctx.net.listen for a listening port");
+  });
+
+  test("plugin-ctx-only: the daemon's own rules hold in a plugin too (the environment, the console)", () => {
+    expect(at("src/plugins/demo/daemon.ts", "house/no-env-read")).toEqual(["house/no-env-read 11"]);
+    expect(at("src/plugins/demo/daemon.ts", "house/no-console")).toEqual(["house/no-console 12"]);
+  });
+
+  test("plugin-ctx-only: ctx, a parameter or binding of the same name, a property name and Bun's pure helpers don't count; tests and the rest of src don't", () => {
+    expect(at("src/plugins/demo/ok.ts")).toEqual([]);
+    expect(at("src/plugins/demo/daemon.test.ts")).toEqual([]);
+    expect(at("src/app/timers.ts")).toEqual([]);
   });
 
   test("cli-print: console calls and process.stdout/stderr.write in the CLI, the console imported or not", () => {
