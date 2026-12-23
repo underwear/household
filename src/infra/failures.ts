@@ -19,7 +19,12 @@ export function describeError(error: unknown): string {
  */
 export function withheldDetails(error: unknown, why: unknown): string {
   let kind = "an error";
-  try { if (error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(error.name)) kind = error.name; } catch { /* a name that cannot be read: just "an error" */ }
+  try {
+    // Read once (a getter may answer differently each time), and only an error class's usual name: no digits, so no
+    // token can pass for one.
+    const name: unknown = error instanceof Error ? error.name : undefined;
+    if (typeof name === "string" && /^(?:[A-Z][A-Za-z]{0,30})?Error$/.test(name)) kind = name;
+  } catch { /* a name that cannot be read: just "an error" */ }
   return `[${kind}; details withheld: ${why instanceof HouseholdError ? why.message : "they could not be redacted"}]`;
 }
 

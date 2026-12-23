@@ -12,7 +12,7 @@ import { runConnectors } from "../../src/cli/connectors";
 import { spyOn } from "bun:test";
 
 /** What the fake steps of the Google connector do now: fail, or go on as the real one. */
-interface Failing { build?: boolean; setHouses?: boolean; stop?: boolean; tools?: boolean; unreadable?: boolean }
+interface Failing { build?: boolean; setHouses?: boolean; stop?: boolean; tools?: boolean; unreadable?: boolean; secretsUnreadable?: boolean }
 
 /**
  * The real kinds of connector, the Google one (the fixture's bot has a connection of it) wrapped to fail as `failing`
@@ -34,7 +34,7 @@ function kinds(failing: Failing, updated: string[]) {
           updated.push(kind.provider);
         },
         secretValues: () => {
-          if (kind.provider === "google" && failing.unreadable) throw new SyntaxError("JSON Parse error: Unexpected identifier \"fake-stored-password\"");
+          if (kind.provider === "google" && (failing.unreadable || failing.secretsUnreadable)) throw new SyntaxError("JSON Parse error: Unexpected identifier \"fake-stored-password\"");
           return service.secretValues();
         },
         tools: () => {
@@ -133,6 +133,19 @@ test("a connector whose saved data cannot be read: the log says so once per relo
     expect(f.lines.filter((each) => each.includes("fake-stored-password"))).toEqual([]);
     // What status and doctor point to is there.
     expect(degradedFindings((await status(f))!)[0]!.text).toContain("(the daemon's log says what failed; house reload tries again)");
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test("a connector's tools that cannot be made while its saved data cannot be read: the log says why its words are withheld", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start({ connectorKinds: kinds({ tools: true, secretsUnreadable: true }, []) });
+  try {
+    await waitFor(() => f.lines.some((line) => line.includes("connector Google's tools: not offered")), 5000);
+    expect(f.lines.filter((line) => line.includes("connector Google's tools: not offered")).map((line) => line.slice(line.indexOf("connector")))[0]).toBe("connector Google's tools: not offered: [Error; details withheld: its saved data could not be read, and the error's words may quote it]");
+    expect(f.lines.filter((line) => line.includes("fake-access-token") || line.includes("fake-stored-password"))).toEqual([]);
   } finally {
     await daemon.stop();
   }
