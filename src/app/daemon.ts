@@ -2192,21 +2192,24 @@ export async function startDaemon(deps: DaemonDeps) {
       // What waited from the run before is checked once, now that the bots are placed: one whose bot is gone, replaced,
       // not running or revoked is cancelled; the rest wait again, decidable from now on. (What the bots were answering
       // as Household stopped is told after the reconcile: `delivery.tellInterrupted` below.)
+      let reposting: Promise<void> = Promise.resolve();
       if (!approvalsAdopted) {
         approvalsAdopted = true;
-        approvalService.adopt((record) => {
+        const adopted = approvalService.adopt((record) => {
           if (record.incarnation === undefined || records.incarnations.current(record.house, record.agent)?.id !== record.incarnation) return "Its bot was deleted or made again since it asked; nothing was done.";
           if (!placed.some((each) => each.house === record.house && each.pet === record.agent && each.enabled !== false) || !active.name(record.house, record.agent)) return "Its bot is not running now (its workspace paused, the bot turned off or unavailable); nothing was done.";
           if (revocations.revoked({ house: record.house, pet: record.agent })) return "Its bot lost its access while Household restarted; nothing was done.";
           return undefined;
         });
+        // Each gets a fresh card where its last one was, when it still can (its old card then points to it).
+        reposting = connectorWrites.repost(adopted);
       }
       // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
       // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
-      void approvalService.closeOldCards((record, card) => {
+      void reposting.then(() => approvalService.closeOldCards((record, card) => {
         const closing = connectorWrites.closing(record, timezone);
         return closing ? chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line) : Promise.resolve(false);
-      });
+      }));
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
       const homes = homeProblems(knownChannelKinds(), running(houses));
