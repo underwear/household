@@ -1,4 +1,5 @@
 import type { SubscriptionMarker } from "./agent";
+import type { BackupData } from "./backup-data";
 import type { AgentKey, Provider } from "./keys";
 import type { Endpoint } from "./network-policy";
 
@@ -44,21 +45,6 @@ export interface SigninAccount {
   orgName?: string;
   subscriptionType?: string;
 }
-
-/**
- * How a source's data is in a backup. `excluded`: never, on purpose (`why`); a restored Household signs in again (its
- * keys say so). `per-key`: for each of its keys, `<folder>/<key>/<file>` beside the config, at the same place in the
- * archive; on export and on restore alike a plain file only, and one `matches` finds of the key's account.
- */
-export type CredentialBackup =
-  | { readonly kind: "excluded"; readonly why: string }
-  | {
-    readonly kind: "per-key";
-    readonly file: string;
-    /** What people call one of them, in the backup's messages. */
-    readonly label: string;
-    matches(content: string, account: string): boolean;
-  };
 
 /** Throwaway sign-in VMs: one boots for a sign-in, or for a renewal, and goes after. */
 export type SigninVmMode = "signin" | "renew";
@@ -165,7 +151,11 @@ export interface CredentialSource {
   readonly folder: string;
   /** What a sign-in VM of its harness may reach (tunnelled, never intercepted); absent: it boots none. */
   readonly vmHosts?: readonly Endpoint[];
-  readonly backup: CredentialBackup;
+  /**
+   * Its data in a backup (core/backup-data.ts), in its folder: `{key}` paths for its keys. `excluded`: a restored
+   * Household signs in again (its keys say so).
+   */
+  readonly backup: BackupData;
   start(deps: CredentialSourceDeps): LiveCredentialSource;
 }
 

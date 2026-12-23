@@ -212,7 +212,7 @@ export const codexSubscription: CredentialSource = {
   provider: "openai",
   service: "ChatGPT",
   folder: "codex-auth",
-  backup: { kind: "per-key", file: "auth.json", label: "Codex subscription", matches: storeOfAccount },
+  backup: { kind: "files", label: "Codex subscription", version: 1, paths: ["{key}/auth.json"], legacy: true, accept: (_path, content, key) => key !== undefined && storeOfAccount(content, key.account) },
   start: (deps) => startCodexSubscriptions(deps, new CodexRefresher()),
 };
 

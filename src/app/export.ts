@@ -13,7 +13,7 @@ import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
-import { backedUpSources, copyBackedUp, readBackedUp, sourceKeys } from "./credential-backup";
+import { backupContributors, contributorFiles, filesContributors, readDataFile, writeDataFile } from "./backup-data";
 import { credentialRoot } from "./credential-sources";
 import { knownCredentialSources } from "./agents";
 import { homeVolume } from "./homes";
@@ -69,12 +69,12 @@ export async function exportHousehold(
       chmodSync(join(staging, BACKUP.installKey), 0o600);
       log(`${BACKUP.installKey}: this install's key`);
     }
-    // The credential sources' data their declarations put in a backup (`CredentialSource.backup`).
-    for (const source of backedUpSources(knownCredentialSources())) {
-      for (const { name, account } of sourceKeys(source, household.keys)) {
-        const content = readBackedUp(source, credentialRoot(paths.configFile, source), name, account);
-        copyBackedUp(source, content, join(staging, source.folder), name);
-        log(`${source.backup.label} ${name}: dedicated authentication saved`);
+    // The contributors' data their declarations put in a backup (core/backup-data.ts), each its folder beside the config.
+    for (const contributor of filesContributors(backupContributors(knownCredentialSources()))) {
+      for (const file of contributorFiles(contributor, household.keys)) {
+        const content = readDataFile(contributor, credentialRoot(paths.configFile, contributor), file);
+        writeDataFile(join(staging, contributor.folder), file, content);
+        log(`${contributor.data.label} ${file.key?.name ?? file.path}: dedicated authentication saved`);
       }
     }
     mkdirSync(join(staging, BACKUP.volumes));

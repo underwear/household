@@ -12,7 +12,7 @@ import type { HouseholdVersion } from "./version";
  * A backup is one `.tar.gz` (mode 600) of: `manifest.json`, the config `household.yaml` (with the keys and bot
  * tokens in it), a snapshot of the database `household.db`, Household's CA (certificate and key) as `tls/` —
  * all in plain form, so the archive is as private as the config (TODO, the owner's call: encrypt it) — and the
- * credential sources' data each declares for backups (`CredentialSource.backup`, app/credential-backup.ts: the
+ * data contributors' data each declares for backups (core/backup-data.ts, app/backup-data.ts: the
  * ChatGPT subscriptions' `codex-auth/<key>/auth.json`), this install's own key as `install.key`
  * (what keys everything Household derived from a secret or an id: when each credential last changed, which tokens it
  * made, inboxes' alert ids; the archive already holds the secrets themselves, so a restored Household reads all of it

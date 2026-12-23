@@ -79,7 +79,7 @@ test("a removed key's sign-in is forgotten by every source: its folder goes with
 
 test("the backup declarations: the Claude sign-ins excluded on purpose, the ChatGPT stores carried per key at the same paths", () => {
   expect(claudeSignin.backup.kind).toBe("excluded");
-  expect(codexSubscription.backup).toMatchObject({ kind: "per-key", file: "auth.json", label: "Codex subscription" });
+  expect(codexSubscription.backup).toMatchObject({ kind: "files", label: "Codex subscription", version: 1, paths: ["{key}/auth.json"], legacy: true });
   expect(codexSubscription.folder).toBe("codex-auth");
 });
 
@@ -112,7 +112,7 @@ const keys = [
 ];
 const keptSource: CredentialSource = {
   id: "kept", harness: kept.name, marker: kept.subscription!, provider: "anthropic", service: "Kept", folder: "kept-auth",
-  backup: { kind: "excluded", why: "test" },
+  backup: { kind: "excluded", label: "Kept sign-in", why: "test" },
   start: (): LiveCredentialSource => ({
     refresh: async (options) => { for (const { name } of options.keys) await options.onToken(name, "kept-token"); return { stop() {} }; },
     info: () => undefined,
