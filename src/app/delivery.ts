@@ -134,6 +134,11 @@ export class Delivery {
   private readonly noticeEnds = new Map<string, () => void>();
   /** Bots waiting to be relaunched once idle (`atIdle`), and whether their delivery is held for it now. */
   private readonly idleWaiters = new Map<string, { waiter: { idle: () => void; held: boolean }; release: () => void }>();
+  /**
+   * What mailboxes made before the chat routes to them (`setPets` with `flush: false`) failed as interrupted: told
+   * only once the chat knows the bots' places (`tellInterrupted`), never into none.
+   */
+  private untold: Extract<DeliveryUpdate, { kind: "failed" }>[] = [];
 
   private readonly events: EventLog;
   private readonly execIn: (house: string, pet: string) => Exec;
@@ -188,7 +193,8 @@ export class Delivery {
    * until it is placed). A bot placed again resumes on its own mailbox, once its restart lets it (`resume`); queued inbox
    * events no longer `eligible` for it are taken out first, never given to it (and only then: a held bot's are kept).
    * `frozen`: the paused workspaces, whose mailboxes all stay, held, whatever the config lists. `flush: false` makes the mailboxes
-   * without sending anything yet (`retry` starts each): a reload makes them before the chat routes to them.
+   * without sending anything yet (`retry` starts each), nor telling what failed as interrupted (`tellInterrupted` does): a
+   * reload makes them before the chat routes to them.
    */
   setPets(pets: PlacedPet[], held: readonly { house: string; pet: string; agent?: PlacedPet["agent"] }[] = [], options: { flush?: boolean; eligible?: (house: string, pet: string, message: Message) => boolean; frozen?: ReadonlySet<string> } = {}): void {
     const flush = options.flush !== false;
@@ -250,7 +256,12 @@ export class Delivery {
     const stale = eligible ? unfinished.filter((message) => message.origin === "inbox" && message.status === "received" && !eligible(house, pet, message)) : [];
     for (const message of stale) this.mark(message, "rejected");
     this.restore(house, pet, box, unfinished.filter((message) => message.status === "received"));
-    this.fail(house, pet, unfinished.filter((message) => message.status !== "received" && message.status !== "rejected"), "interrupted");
+    const interrupted = unfinished.filter((message) => message.status !== "received" && message.status !== "rejected");
+    if (flush) this.fail(house, pet, interrupted, "interrupted");
+    else if (interrupted.length > 0) {
+      for (const message of interrupted) this.mark(message, "failed");
+      this.untold.push({ kind: "failed", house, pet, messages: interrupted, why: "interrupted" });
+    }
     if (box.inbox.size > 0) this.events.info(`bot ${house}/${pet}: ${box.inbox.size} queued message(s) from before the restart`);
     if (flush) void this.flush(house, pet);
   }
@@ -532,6 +543,16 @@ export class Delivery {
   resume(house: string, pet: string): void {
     this.suspended.delete(key(house, pet));
     void this.flush(house, pet);
+  }
+
+  /**
+   * The chat routes to the mailboxes now (it has the bots' places): what failed as interrupted as they were made is
+   * told, each once.
+   */
+  tellInterrupted(): void {
+    const untold = this.untold;
+    this.untold = [];
+    for (const update of untold) this.report(update);
   }
 
   /** Reconsider queued messages after a startup policy changes, without changing suspension state. */

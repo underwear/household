@@ -3843,3 +3843,34 @@ test("a pre-upgrade queued inbox event is given to its bot suppressed on the ver
     expect(typed).not.toContain(hidden);
   } finally { await daemon.stop(); }
 }, 15_000);
+
+test("after a restart, what a bot or a sideworker was answering when Household stopped is told once, where the person wrote or in the sideworker's thread", async () => {
+  const { config, deps, channels, lines, runtime } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  const key = channelKey((await config.load()).houses[0]!.channels[0]!);
+  const telegram = petPlaceKey("sibling", key);
+  setWorkers(deps.records.agentRecords, [{ house: "work", name: "sw-one", parent: "sibling", channel: key, originPlace: telegram, placement: "thread", place: petPlaceKey("sw-one", key), cwd: "/home/agent", createdAt: 1, cpus: 1, memoryMiB: 1024 }]);
+  // Each was with its agent as Household stopped.
+  deps.messages.add("work", "sibling", { origin: "chat", text: "a busy question", place: telegram }, "delivered");
+  deps.messages.add("work", "sw-one", { origin: "internal", text: "run the long task" }, "delivered");
+  const daemon = await startDaemon(deps);
+  try {
+    const channel = channels.get("work")!;
+    const told = () => channel.calls.filter((call) => call.includes("Household restarted while answering"));
+    await waitFor(() => told().length === 2, 4_000);
+    await Bun.sleep(50);
+    // The person's, where they wrote; the sideworker's (its parent's errand), in its own thread.
+    expect(told()).toEqual([
+      'notice 🤖 Sibling: Household restarted while answering "a busy question". No reply will come: write again.',
+      'notice ⛏️ sw-one: Household restarted while answering "run the long task". No reply will come: write again.',
+    ]);
+    expect(lines.filter((line) => line.includes("notice (no chat)"))).toEqual([]);
+    expect(deps.messages.unfinished("work", "sibling")).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});

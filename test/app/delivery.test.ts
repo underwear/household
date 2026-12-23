@@ -357,6 +357,23 @@ test("after a restart, queued messages are delivered; those already with the pet
   }
 });
 
+test("mailboxes a reload makes before the chat routes to them tell what was interrupted only once it does, each once", async () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  const { delivery, pet, updates } = setup({ store });
+  try {
+    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+    // Failed at once, so no later mailbox takes it up again; told only once the chat knows the places.
+    expect(store.unfinished("work", "chair")).toEqual([]);
+    expect(updates.filter((update) => update.kind === "failed")).toEqual([]);
+    delivery.tellInterrupted();
+    delivery.tellInterrupted();
+    expect(updates.filter((update) => update.kind === "failed")).toMatchObject([{ kind: "failed", house: "work", pet: "chair", why: "interrupted", messages: [{ text: "given" }] }]);
+  } finally {
+    delivery.stop();
+  }
+});
+
 test("a message the channel replays (same ref) is taken once", async () => {
   const { delivery, send, sent } = setup();
   try {
