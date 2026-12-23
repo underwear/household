@@ -242,9 +242,13 @@ export function writeFrozen(stateDir: string, record: FrozenRecord | undefined):
   writeWhole(join(stateDir, FROZEN_FILE), JSON.stringify(record));
 }
 
-/** Removes what a holder that is gone left staged. */
-export function sweepStaging(stateDir: string): void {
-  rmSync(join(stateDir, STAGING_DIR), { recursive: true, force: true });
+/**
+ * Removes what holders that are gone left staged: everything in `backup-staging/` but the working copies of the lock's
+ * holder now (`liveNonce`: an export through a running daemon, whose copy a daemon's start must leave).
+ */
+export function sweepStaging(stateDir: string, liveNonce?: string): void {
+  for (const path of stagingLeft(stateDir, liveNonce)) rmSync(path, { recursive: true, force: true });
+  try { rmdirSync(join(stateDir, STAGING_DIR)); } catch { /* a live holder's copy is in it, or it is gone */ }
 }
 
 /**
@@ -252,11 +256,12 @@ export function sweepStaging(stateDir: string): void {
  * the state dir's `backup-staging/` (0700), never in a shared temporary folder: one its holder leaves (killed midway)
  * is removed by the next export, import or start (`sweepStaging`), and said by doctor until then.
  */
-export function newStaging(stateDir: string, kind: "export" | "import"): string {
+export function newStaging(stateDir: string, kind: "export" | "import", nonce: string): string {
   const root = join(stateDir, STAGING_DIR);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
-  return mkdtempSync(join(root, `${kind}-`));
+  // Named for its holder's lock (its nonce): a sweep leaves the live holder's own.
+  return mkdtempSync(join(root, `${kind}-${nonce}-`));
 }
 
 /** A working copy (`newStaging`) removed, and `backup-staging/` with it when nothing else is in it. */
@@ -265,10 +270,12 @@ export function dropStaging(staging: string): void {
   try { rmdirSync(dirname(staging)); } catch { /* something else is in it, or it is gone */ }
 }
 
-/** What is in `backup-staging/` now (working copies, a daemon's copies for an export): their paths. */
-export function stagingLeft(stateDir: string): string[] {
+/** What is in `backup-staging/` now (working copies, a daemon's copies for an export) but the holder's of `liveNonce`. */
+export function stagingLeft(stateDir: string, liveNonce?: string): string[] {
   const root = join(stateDir, STAGING_DIR);
-  try { return readdirSync(root).map((name) => join(root, name)); } catch { return []; }
+  let names: string[];
+  try { names = readdirSync(root); } catch { return []; }
+  return names.filter((name) => liveNonce === undefined || !name.includes(`-${liveNonce}-`)).map((name) => join(root, name));
 }
 
 /** Removes the lock of a backup that is gone, not cut off midway, if it is still that one (its nonce): what a start clears. */

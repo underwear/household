@@ -1,5 +1,5 @@
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
-import { createReadStream, createWriteStream, lstatSync, readdirSync, rmSync } from "node:fs";
+import { createReadStream, createWriteStream, lstatSync, readdirSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { dirname, join, posix, resolve } from "node:path";
 import { runCommand } from "./process";
@@ -11,21 +11,71 @@ const TIMEOUT = 10 * 60_000;
 const validVolume = (name: string) => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/.test(name);
 
 /** Host homes retain the existing volume names and plain-tar backup format. */
-/** A home being restored is extracted beside the homes first, in `<root>/.household-home-restore-*`. */
+/**
+ * A home being restored is extracted beside the homes first, in its stage `<root>/.household-home-restore-<home>.<6>`:
+ * the archive (`home.tar`) and what it holds (`home/`), then the live home moved in as `previous/` while the restored one
+ * takes its place. A stage from before stages were named for their home has no `<home>.` in its name.
+ */
 const RESTORE_STAGE = ".household-home-restore-";
+/** What of a stage is the restore's own copy (half made when it was cut off): never the owner's. */
+const STAGED_COPY = ["home.tar", "home"];
 
-/** The restore stages in `root` (each a home being restored, or one a restore cut off left), with their size. */
-export function restoreStages(root: string): { path: string; bytes: number }[] {
-  let names: string[];
-  try { names = readdirSync(root).filter((name) => name.startsWith(RESTORE_STAGE)); } catch { return []; }
-  return names.map((name) => ({ path: join(root, name), bytes: treeBytes(join(root, name)) }));
+/** A restore stage as a restore cut off left it: its home (when its name says), its own copy's size, and the old home it kept. */
+export interface RestoreStage {
+  path: string;
+  /** The home it restored, and where that home lives; undefined for a stage that does not say. */
+  volume?: string;
+  target?: string;
+  /** The bytes of the restore's own copy in it (`home.tar`, `home/`). */
+  copyBytes: number;
+  /** The live home it moved aside, still there: the owner's, never deleted here. */
+  previous?: string;
 }
 
-/** Removes the restore stages in `root`: only while no restore runs (under the backup lock, or at a daemon's start). */
-export function sweepRestoreStages(root: string): string[] {
-  const stages = restoreStages(root).map(({ path }) => path);
-  for (const path of stages) rmSync(path, { recursive: true, force: true });
-  return stages;
+/** The home a stage's name says it restored (`.household-home-restore-<home>.<6 chars>`), if it is a valid one. */
+function stageVolume(name: string): string | undefined {
+  const rest = name.slice(RESTORE_STAGE.length);
+  if (rest.length < 8 || rest.at(-7) !== ".") return undefined;
+  const volume = rest.slice(0, -7);
+  return validVolume(volume) ? volume : undefined;
+}
+
+/** The restore stages in `root` (each a home being restored, or what one a restore cut off left). */
+export function restoreStages(root: string): RestoreStage[] {
+  let names: string[];
+  try { names = readdirSync(root).filter((name) => name.startsWith(RESTORE_STAGE)); } catch { return []; }
+  return names.map((name) => {
+    const path = join(root, name);
+    const volume = stageVolume(name);
+    const previous = join(path, "previous");
+    return {
+      path,
+      ...(volume ? { volume, target: join(root, volume) } : {}),
+      copyBytes: STAGED_COPY.reduce((sum, part) => sum + treeBytes(join(path, part)), 0),
+      ...(lstatSync(previous, { throwIfNoEntry: false })?.isDirectory() ? { previous } : {}),
+    };
+  });
+}
+
+/** What settling a stage did: its copy removed, the old home put back where it was missing, or kept (a home is there). */
+export type Settled = { stage: RestoreStage; removedCopy: boolean; putBack?: true; kept?: true };
+
+/**
+ * Settles what restores cut off left in `root`, only while no restore runs (under the backup lock, or at a daemon's
+ * start): the restore's own copy removed; the old home it moved aside put back when its home is missing, else kept,
+ * never deleted (the owner decides); the stage removed once nothing is left in it.
+ */
+export function settleRestoreStages(root: string): Settled[] {
+  return restoreStages(root).map((stage) => {
+    for (const part of STAGED_COPY) rmSync(join(stage.path, part), { recursive: true, force: true });
+    let putBack = false;
+    if (stage.previous && stage.target && !lstatSync(stage.target, { throwIfNoEntry: false })) {
+      renameSync(stage.previous, stage.target);
+      putBack = true;
+    }
+    try { rmdirSync(stage.path); } catch { /* the old home is kept in it */ }
+    return { stage, removedCopy: stage.copyBytes > 0, ...(putBack ? { putBack: true as const } : stage.previous ? { kept: true as const } : {}) };
+  });
 }
 
 /** The bytes of the files under `path` (links not followed). */
@@ -108,7 +158,8 @@ export class HostHomeStorage implements StorageRuntime {
     const target = (await this.path(volume, true))!;
     const source = await lstat(file);
     if (!source.isFile() || source.size > MAX_HOME) throw new Error("invalid or oversized Household home archive");
-    const stage = await mkdtemp(join(dirname(target), RESTORE_STAGE));
+    // Named for its home: a restore cut off between its renames leaves the old home in it, put back from there.
+    const stage = await mkdtemp(join(dirname(target), `${RESTORE_STAGE}${volume}.`));
     const saved = join(stage, "previous");
     const incoming = join(stage, "home");
     let moved = false;

@@ -2,10 +2,10 @@ import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync, rmSync } fro
 import { HouseholdError } from "../core/errors";
 import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
 import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
-import { restoreStages, sweepRestoreStages } from "../infra/home-storage";
+import { restoreStages, settleRestoreStages, type RestoreStage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
 import type { ContainerInfo, ContainerRuntime } from "../infra/runtime";
-import { homeRestoresLeft, sweepHomeRestores } from "./homes";
+import { homeRestoresLeft, settleHomeRestores } from "./homes";
 import { instanceId, lineageOf, ownerOf } from "./pet-plane";
 import { join } from "node:path";
 
@@ -63,13 +63,22 @@ export class Freezer {
 /** What restores cut off left half-extracted: beside the bots' homes, and beside the workspaces' shared skills. */
 const restoresLeft = (stateDir: string) => [...homeRestoresLeft(stateDir), ...restoreStages(houseSkillsRoot(stateDir))];
 
+/** The old home a restore cut off kept, and what the owner may do with it (a home is in its place, or none says which). */
+const previousWords = (stage: RestoreStage) => stage.target
+  ? `your previous home of ${stage.volume}, kept by a restore that stopped, is at ${stage.previous}: move it back to ${stage.target}, or delete it`
+  : `a previous home, kept by a restore that stopped, is at ${stage.previous}: move it back to the home it was, or delete it`;
+
 /**
- * Removes what a restore cut off left half-extracted beside the homes (`.household-home-restore-*`): only where no
- * restore runs (under the backup lock: an export, an import, `--abandon`; or a daemon's start, which no import runs
- * beside).
+ * Settles what a restore cut off left beside the homes (`settleRestoreStages`): its half-made copy removed, the old home
+ * it moved aside put back where that home is missing, else kept for the owner. Only where no restore runs (under the
+ * backup lock: an export, an import, `--abandon`; or a daemon's start, which no import runs beside).
  */
 function sweepRestores(stateDir: string, log: (line: string) => void): void {
-  for (const stage of [...sweepHomeRestores(stateDir), ...sweepRestoreStages(houseSkillsRoot(stateDir))]) log(`removed what a cut-off restore left of a home: ${stage}`);
+  for (const { stage, removedCopy, putBack, kept } of [...settleHomeRestores(stateDir), ...settleRestoreStages(houseSkillsRoot(stateDir))]) {
+    if (removedCopy) log(`removed what a cut-off restore left of a home: ${stage.path}`);
+    if (putBack) log(`put back the home a cut-off restore had moved aside: ${stage.previous} → ${stage.target}`);
+    if (kept) log(`kept: ${previousWords(stage)}`);
+  }
 }
 
 /**
@@ -78,7 +87,7 @@ function sweepRestores(stateDir: string, log: (line: string) => void): void {
  * that fails to resume stays recorded, for doctor. `liveNonce`: the lock's holder now, whose own record is left alone.
  */
 export async function cleanUpAfter(stateDir: string, runtime: Runtime, log: (line: string) => void, liveNonce?: string): Promise<void> {
-  sweepStaging(stateDir);
+  sweepStaging(stateDir, liveNonce);
   sweepRestores(stateDir, log);
   const there = readFrozen(stateDir);
   if (!there) return;
@@ -245,11 +254,17 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
     } else if (state.phase?.name === "committing") findings.push({ ok: false, text: `backup: ${cutOffRestore(state.phase)}` });
     else findings.push({ ok: true, text: `backup: an ${state.kind} stopped (pid ${state.pid}, since ${state.started}); the next export, import or start clears it` });
   }
-  // A holder's working copy (every secret), or a home half restored, left by one that is gone: said until swept.
-  if (!live) {
-    for (const path of stagingLeft(stateDir)) findings.push({ ok: false, text: `backup: a backup or restore that stopped left its working copy at ${path} (it holds the config's keys and every home): the next export, import or start removes it` });
-    for (const { path, bytes } of restoresLeft(stateDir)) {
-      findings.push({ ok: false, text: `backup: a restore that stopped left part of a home at ${path} (${Math.ceil(bytes / 1024 ** 2)} MB): the next export, import, start or \`house import --abandon\` removes it` });
+  // A working copy (every secret) left by a holder that is gone (not the live one's own): said until swept.
+  for (const path of stagingLeft(stateDir, live?.nonce)) findings.push({ ok: false, text: `backup: a backup or restore that stopped left its working copy at ${path} (it holds the config's keys and every home): the next export, import or start removes it` });
+  // What a restore cut off left beside the homes (none is under way: no import holds the lock).
+  if (live?.kind !== "import") {
+    for (const stage of restoresLeft(stateDir)) {
+      if (stage.copyBytes > 0) findings.push({ ok: false, text: `backup: a restore that stopped left part of a home at ${stage.path} (${Math.ceil(stage.copyBytes / 1024 ** 2)} MB): the next export, import, start or \`house import --abandon\` removes it` });
+      if (!stage.previous) continue;
+      const missing = stage.target !== undefined && !existsSync(stage.target);
+      findings.push({ ok: false, text: missing
+        ? `backup: your previous home of ${stage.volume} is at ${stage.previous}, moved aside by a restore that stopped: the next start, export, import or \`house import --abandon\` puts it back`
+        : `backup: ${previousWords(stage)}` });
     }
   }
   // An earlier Household's export or import staged in the system's temporary folder (`systemTmp`, doctor's); one killed

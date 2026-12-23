@@ -1888,6 +1888,9 @@ test("a restored sideworker's record is checked whole: as its start reads it, it
   // channel the workspace does not have.
   await refuse("UPDATE agents SET data = json_set(data, '$.place', 'pet:sw-one@c99') WHERE name = 'sw-one'", "records sideworker work/sw-one in a place of a channel its workspace does not have");
   await refuse("INSERT INTO chat_ids (house, kind, seq, value) VALUES ('work', 'channel', 98, 'telegram-private:999'); UPDATE agents SET data = json_set(data, '$.place', 'pet:sw-one@c98') WHERE name = 'sw-one'", "records sideworker work/sw-one in a place of a channel its workspace does not have");
+  // A place of another bot's of its workspace (its own thread or its bot's, as a spawn records them; its origin its bot's).
+  await refuse(`UPDATE agents SET data = json_set(data, '$.place', 'pet:stool@${FIXTURE_CHANNEL}') WHERE name = 'sw-one'`, "records sideworker work/sw-one in another's place");
+  await refuse(`UPDATE agents SET data = json_set(data, '$.originPlace', 'pet:sw-old@${FIXTURE_CHANNEL}') WHERE name = 'sw-one'`, "records sideworker work/sw-one in another's place");
   // An id another workspace minted, even for this workspace's own chat: ids are each workspace's own.
   await refuse(`INSERT INTO chat_ids (house, kind, seq, value) VALUES ('elsewhere', 'channel', 97, '${FIXTURE_CHANNEL}'); UPDATE agents SET data = json_set(data, '$.place', 'pet:sw-one@c97') WHERE name = 'sw-one'`, "records sideworker work/sw-one in a place of a channel its workspace does not have");
   await refuse("UPDATE agents SET data = json_set(data, '$.channel', 'slack:T1/C1') WHERE name = 'sw-one'", "records sideworker work/sw-one on a channel its workspace does not have");
