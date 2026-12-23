@@ -1063,6 +1063,21 @@ test("request place is pinned through delivery elsewhere; explicit place overrid
   await resumed.chat.stop();
 });
 
+test("after a restart, a turn its VM ran on with answers where it did before: its replies and cards go there, no live message opens; its end lets go", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work([DM, FAMILY])]);
+  await expect(chat.reply("work", "sibling", "ambiguous")).rejects.toThrow("pass place");
+  const origin = inboxKey(channelKey(FAMILY));
+  chat.onDelivery({ kind: "turn-resumed", house: "work", pet: "sibling", messages: [message({}, origin)] });
+  expect(opened.flatMap((channel) => channel.calls)).toEqual([]); // nothing shown for it: no live message, no typing
+  expect(await chat.reply("work", "sibling", "resumed")).toMatchObject({ channel: "c2", place: "inbox@c2" });
+  expect(chat.spawnPlace("work", "sibling")).toEqual({ channel: channelKey(FAMILY), origin, publicOrigin: "inbox@c2" });
+  // Its end, whatever turn id the harness gives it, ends what it knew.
+  chat.onDelivery({ kind: "turn-finished", house: "work", pet: "sibling", turn: "native-7" });
+  await expect(chat.reply("work", "sibling", "after")).rejects.toThrow("pass place");
+  await chat.stop();
+});
+
 test("a channel that goes ends the dialogs its cards show: the agent is refused with why, the card says so; a dialog elsewhere waits on", async () => {
   const { chat, opened } = setup();
   // Sibling has two private chats: its home is the one it names, the DM (the first, too).

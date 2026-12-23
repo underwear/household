@@ -59,6 +59,11 @@ export class PetInbox {
     return true;
   }
 
+  /** A turn from before Household restarted goes on (no event says so; the agent's session ran on through it). */
+  resumed(): void {
+    if (!this.dialog) this.current = "busy";
+  }
+
   /** The agent was stopped (no event says so): it waits for input, no dialog open. */
   stopped(): void {
     this.current = "idle";

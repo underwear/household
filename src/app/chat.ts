@@ -1357,7 +1357,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (update.kind === "notification") { void this.notice(house, pet, update.text, "relay", "turn"); return; }
     if (update.kind === "turn-finished") {
       const context = this.turnPlaces.get(`${house}/${pet}`);
-      if (!update.turn || context?.turn === update.turn) this.turnPlaces.delete(`${house}/${pet}`);
+      if (!update.turn || context?.turn === undefined || context.turn === update.turn) this.turnPlaces.delete(`${house}/${pet}`);
       // A one-way channel's request waits for the bot's words: the turn that answers it, ending with words after it
       // posted nothing anywhere, answers with those, as its reply, before it ends there. No request waits (a
       // 0-second endpoint, one that timed out): nothing is posted.
@@ -1370,6 +1370,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       return this.live.finish(house, pet, update.turn);
     }
     if (update.kind === "turn-started") return this.turnStarted(house, pet, update.turn, update.messages);
+    // A turn from before the restart goes on (its VM ran on): its cards and words go where it answers, as before.
+    if (update.kind === "turn-resumed") return void this.turnPlace(house, pet, undefined, update.messages);
     if (update.kind === "progress") return this.live.progress(house, pet, update.event);
     if (update.kind === "dialog") {
       // One only the terminal can answer (seen on screen after a restart, or asked without the hook): the person is told.
@@ -1384,11 +1386,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     }
     if (update.kind === "turn-lost") {
       const context = this.turnPlaces.get(`${house}/${pet}`);
-      if (!update.turn || context?.turn === update.turn) this.turnPlaces.delete(`${house}/${pet}`);
+      if (!update.turn || context?.turn === undefined || context.turn === update.turn) this.turnPlaces.delete(`${house}/${pet}`);
       return this.live.lost(house, pet, update.why === "failed" ? "failed" : "other", update.turn);
     }
     const { messages } = update;
-    if (update.kind === "failed") {
+    if (update.kind === "failed" || update.kind === "silent") {
       const found = this.channels.spotsOf(house, pet).found;
       const told = !!found && profileOf(found).internalFailureTold;
       // Nobody waits for an answer to a cron's message, nor to a group's line nobody addressed to the pet.
@@ -1396,7 +1398,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if (!first) return;
       const what = more.length === 0 ? quote(first.text) : `${quote(first.text)} and ${more.length} more`;
       const text =
-        update.why === "interrupted"
+        update.kind === "silent"
+          ? `Household restarted while answering ${what}; no reply has come since. If none comes, write again.`
+          : update.why === "interrupted"
           ? `Household restarted while answering ${what}. No reply will come: write again.`
           : `${what} not sent: the agent seems to be in a dialog. ${this.terminalHint(house, pet, "`house bot attach`")}`;
       // Where someone wrote to the pet (an answer to them: a one-way channel's request too); an inbox's event, a CLI's or
@@ -1449,12 +1453,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     }
     const { found } = this.channels.spotsOf(house, pet);
     if (!found) return;
-    const last = messages.filter((message) => (message.origin === "chat" || message.origin === "inbox") && message.place !== undefined).at(-1);
-    // A conversation Household's posts stay in: someone wrote to the pet. Not an inbox's event, nor a group's lines
-    // nobody addressed to it (a quiet turn: its cards and notices go home, never into the group).
-    // Someone addressed the pet where the turn answers (one line of a batch is enough: the rest is context).
-    const conversation = last?.origin === "chat" && messages.some((message) => message.origin === "chat" && message.place === last.place && !unaddressed(message));
-    this.turnPlaces.set(`${house}/${pet}`, { turn, place: last?.place, conversation });
+    const { last, conversation } = this.turnPlace(house, pet, turn, messages);
     const at = last && this.channels.spotAt(house, last.place!);
     // Delegated work has no chat-origin place. A worker's own thread still shows its native progress;
     // internal reminders delivered to ordinary pets and scheduled tasks remain silent.
@@ -1465,6 +1464,19 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const quiet = last ? !conversation : messages.every(unaddressed);
     const spot = quiet ? undefined : at ? this.replyTarget(house, pet).spot : internalWork ? this.household(house, pet, undefined, false).spot : undefined;
     this.live.start(house, pet, turn, spot?.channel ? { channel: spot.channel, place: { ...spot.place, ...petPlace(found, spot.place.id), kind: spot.place.kind } } : undefined, messages.flatMap((message) => message.ref ? [message.ref] : []));
+  }
+
+  /**
+   * Where a turn of the pet answers, from the messages it took (`turnPlaces`): the place of the last someone wrote, and
+   * whether it is a conversation Household's posts stay in (someone addressed the pet there). Not an inbox's event,
+   * nor a group's lines nobody addressed to it (a quiet turn: its cards and notices go home, never into the group).
+   */
+  private turnPlace(house: string, pet: string, turn: string | undefined, messages: Message[]): { last?: Message; conversation: boolean } {
+    const last = messages.filter((message) => (message.origin === "chat" || message.origin === "inbox") && message.place !== undefined).at(-1);
+    // Someone addressed the pet where the turn answers (one line of a batch is enough: the rest is context).
+    const conversation = last?.origin === "chat" && messages.some((message) => message.origin === "chat" && message.place === last.place && !unaddressed(message));
+    this.turnPlaces.set(`${house}/${pet}`, { turn, place: last?.place, conversation });
+    return { ...(last ? { last } : {}), conversation };
   }
 
   /**

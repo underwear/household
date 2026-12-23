@@ -347,7 +347,7 @@ export class ApprovalService {
    * card, or one still waiting or being decided (its press goes on to it).
    */
   endedCard(house: string, post: string): string | undefined {
-    const record = this.store.list({ house }).find((each) => each.cards.some((card) => card.ref === post));
+    const record = this.store.byCard(house, post);
     if (!record || record.state === "pending" || record.state === "preparing" || record.state === "executing") return undefined;
     return endedWords(record);
   }
@@ -417,8 +417,8 @@ export class ApprovalService {
   private withdrawn(id: string): void {
     const live = this.live.get(id);
     if (!live || live.lockedAt !== undefined) return;
-    // A stop leaves a durable one waiting (the next start keeps it); anything else withdrawn is cancelled.
-    if (this.stopped && this.store.get(id)?.durable === true && this.store.get(id)?.state === "pending") return;
+    // A stop leaves a durable one waiting (the next start keeps it), whichever stops first; anything else withdrawn is cancelled.
+    if ((this.stopped || live.stopping) && this.store.get(id)?.durable === true && this.store.get(id)?.state === "pending") return;
     if (this.stopped || live.stopping) return void this.endStopped(id);
     this.end(id, ["preparing", "pending"], "cancelled", WITHDRAWN);
   }

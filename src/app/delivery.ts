@@ -33,6 +33,10 @@ import { botErrors as botErrorsOf, failureLog, type BotErrors } from "./bot-erro
 export type DeliveryUpdate =
   | { kind: "delivered"; house: string; pet: string; messages: Message[] }
   | { kind: "failed"; house: string; pet: string; messages: Message[]; why: "stuck" | "interrupted" }
+  /** What a turn from before the restart had (its VM ran on): it goes on, answering them; nothing is shown for it. */
+  | { kind: "turn-resumed"; house: string; pet: string; messages: Message[] }
+  /** A resumed turn has answered nothing for long, and its agent was never seen idle: the person is told it may not come. */
+  | { kind: "silent"; house: string; pet: string; messages: Message[] }
   | { kind: "turn-started"; house: string; pet: string; turn?: string; messages: Message[] }
   | { kind: "progress"; house: string; pet: string; event: TurnProgress }
   | { kind: "notification"; house: string; pet: string; text: string }
@@ -61,6 +65,11 @@ const sameText = (typed: string, accepted: string) => {
 
 /** Give delayed hooks time to arrive; elapsed time alone never proves a scheduled turn ended. */
 const CRON_QUIET_MS = 60_000;
+/**
+ * How long a turn resumed after a restart may go on answering nothing, its agent never seen idle (a dead agent process
+ * in a VM that ran on, say), before its person is told the reply may not come (`DeliveryUpdate` `silent`), once.
+ */
+const RESUMED_SILENT_MS = 15 * 60_000;
 
 /**
  * Puts a pet's dialog to its person; resolves to their answer, or undefined when it stays in the pet's session.
@@ -324,7 +333,17 @@ export class Delivery {
       // Each once: a mailbox made again meanwhile (its bot removed and added back) finds the same ones still there.
       const held = new Set(this.untold.flatMap((update) => update.messages.map((message) => message.id)));
       const fresh = interrupted.filter((message) => !held.has(message.id));
-      if (fresh.length > 0) this.untold.push({ kind: "failed", house, pet, messages: fresh, why: "interrupted" });
+      // What its agent had been given and not answered waits for its answer from now on: its VM may have run on through
+      // the restart, its turn with it. Whether it did is decided once the bots are placed (`tellInterrupted`); a turn
+      // that ends meanwhile answers them. A cron's run is never taken up again: its outcome is its own.
+      const given = fresh.filter((message) => message.origin !== "cron" && message.status === "delivered");
+      if (given.length > 0) {
+        box.awaiting.push(...given);
+        for (const message of given) box.resumed.add(message.id);
+        box.resumedUndecided = true;
+      }
+      const rest = fresh.filter((message) => !given.includes(message));
+      if (rest.length > 0) this.untold.push({ kind: "failed", house, pet, messages: rest, why: "interrupted" });
     }
     if (box.inbox.size > 0) this.events.info(`bot ${house}/${pet}: ${box.inbox.size} queued message(s) from before the restart`);
     if (flush) void this.flush(house, pet);
@@ -574,6 +593,7 @@ export class Delivery {
         return { status: "fenced", reason };
       }
       box.inbox.stopped();
+      this.stoppedResumed(house, pet, box);
       this.events.info(`${name}: stopped by its person (its dialog refused with an interrupt)`);
       return { status: "stopped" };
     }
@@ -588,6 +608,7 @@ export class Delivery {
     if (result.status === "stopped") {
       this.record(house, pet, box, { kind: "dialog-closed" });
       box.inbox.stopped();
+      this.stoppedResumed(house, pet, box);
       box.retry.reset();
       if (box.inbox.size) box.retry.schedule(() => void this.flush(house, pet));
     }
@@ -622,31 +643,49 @@ export class Delivery {
    * The chat routes to the mailboxes now (it has the bots' places), and the bots are placed: what was found interrupted
    * as they were made fails now and is told, each once; one whose status changed meanwhile (its bot's deletion failed
    * it) is neither. `going`: the bots whose VM this reload kept running as it was, their agent's session with it (a
-   * VM outlives Household's stop). What they had been given and not answered is theirs still: their turn may well
-   * answer it. It is followed, not failed, and told only once their turn is seen lost: the agent idle without having
-   * answered it, or its session ended (`loseResumed`). A harness that cannot say it is idle has it told now.
+   * VM outlives Household's stop). What they had been given and not answered (taken up as their mailbox was made) is
+   * theirs still: their turn may well answer it. It is followed, not failed, and told only once their turn is seen lost:
+   * the agent idle without having answered it, or its session ended (`loseResumed`); after long, said to be late
+   * (`silent`). Any other bot's, or one of a harness that cannot say it is idle, is told now. One answered meanwhile:
+   * nothing.
    */
   tellInterrupted(going: readonly { house: string; pet: string }[] = []): void {
+    const kept = new Set(going.map(({ house, pet }) => key(house, pet)));
+    for (const [name, box] of this.boxes) {
+      if (!box.resumedUndecided) continue;
+      box.resumedUndecided = false;
+      const [house, pet] = [name.slice(0, name.indexOf("/")), name.slice(name.indexOf("/") + 1)];
+      if (kept.has(name) && !this.held.has(name) && box.agent.isIdle) this.resumeAwaiting(house, pet, box);
+      else this.loseResumed(house, pet, box);
+    }
     const untold = this.untold;
     this.untold = [];
-    const kept = new Set(going.map(({ house, pet }) => key(house, pet)));
     for (const update of untold) {
-      const name = key(update.house, update.pet);
-      const box = kept.has(name) && !this.held.has(name) ? this.boxes.get(name) : undefined;
-      // Only what is still given and unanswered in the store (a cron's run is never taken up again: its outcome is its own).
-      const given = box?.agent.isIdle ? new Set(this.store.unfinished(update.house, update.pet).filter((message) => message.status === "delivered").map((message) => message.id)) : new Set<number>();
-      const resumed = update.messages.filter((message) => message.origin !== "cron" && message.status === "delivered" && given.has(message.id));
-      if (box && resumed.length > 0) this.resumeAwaiting(update.house, update.pet, box, resumed);
-      const failed = update.messages.filter((message) => !resumed.includes(message) && this.mark(message, "failed"));
+      const failed = update.messages.filter((message) => this.mark(message, "failed"));
       if (failed.length > 0) this.report({ ...update, messages: failed });
     }
   }
 
-  /** Takes up what the bot's surviving session had been given before the restart, as awaiting its answer again. */
-  private resumeAwaiting(house: string, pet: string, box: Mailbox, messages: Message[]): void {
-    box.awaiting.push(...messages);
+  /**
+   * What the bot's surviving session had been given before the restart, taken up as its mailbox was made, waits for its
+   * turn's answer: the turn goes on (busy, so a stop presses), and its chat knows where it answers.
+   */
+  private resumeAwaiting(house: string, pet: string, box: Mailbox): void {
+    const messages = box.awaiting.filter((message) => box.resumed.has(message.id));
+    box.resumed.clear();
+    if (messages.length === 0) return; // answered meanwhile
     for (const message of messages) box.resumed.add(message.id);
+    box.resumedAt = this.clock.now();
+    box.inbox.resumed();
     this.events.info(`bot ${house}/${pet}: its VM ran on through the restart: ${messages.length} message(s) it had been given wait for its turn to answer them`);
+    this.report({ kind: "turn-resumed", house, pet, messages });
+    this.watchResumed(house, pet, box);
+  }
+
+  /** Its person stopped the turn it resumed with: they know no reply comes; it is followed no more, nothing told. */
+  private stoppedResumed(house: string, pet: string, box: Mailbox): void {
+    if (box.resumedUndecided || box.resumed.size === 0) return;
+    box.resumed.clear();
     this.watchResumed(house, pet, box);
   }
 
@@ -655,7 +694,7 @@ export class Delivery {
     box.cancelResumedWatch?.();
     box.cancelResumedWatch = undefined;
     const epoch = ++box.resumedEpoch;
-    if (box.resumed.size === 0) return;
+    if (box.resumed.size === 0 || box.resumedUndecided) return;
     box.cancelResumedWatch = this.clock.after(CRON_QUIET_MS, () => void this.checkResumed(house, pet, box, epoch));
   }
 
@@ -670,7 +709,18 @@ export class Delivery {
     try { idle = await agent.isIdle?.(this.execIn(house, pet)) ?? false; } catch { /* unknown: keep waiting */ }
     // Any event while the agent was looked at invalidates that look.
     if (!current()) return;
-    if (!idle || blocked() || box.agent !== agent) return this.watchResumed(house, pet, box);
+    if (blocked() || box.agent !== agent) return this.watchResumed(house, pet, box);
+    if (!idle) {
+      if (this.clock.now() - box.resumedAt < RESUMED_SILENT_MS) return this.watchResumed(house, pet, box);
+      // Never seen idle, nothing answered for long (its agent gone, say): its person is told once that the reply may not
+      // come, and it is followed no more. Its turn's end, if one comes, still answers them.
+      const waiting = box.awaiting.filter((message) => box.resumed.has(message.id));
+      box.resumed.clear();
+      this.watchResumed(house, pet, box);
+      this.events.info(`bot ${house}/${pet}: nothing answered for ${RESUMED_SILENT_MS / 60_000} min of what it had been given before the restart, and never seen idle`);
+      if (waiting.length > 0) this.report({ kind: "silent", house, pet, messages: waiting });
+      return;
+    }
     this.events.info(`bot ${house}/${pet}: idle without answering what it had been given before the restart`);
     this.loseResumed(house, pet, box);
   }
@@ -682,6 +732,14 @@ export class Delivery {
     box.resumed.clear();
     this.watchResumed(house, pet, box);
     box.awaiting = box.awaiting.filter((message) => !lost.includes(message));
+    // Not decided yet (the chat may not know the bots' places): told with the rest, by `tellInterrupted`.
+    if (box.resumedUndecided) {
+      box.resumedUndecided = false;
+      if (lost.length > 0) this.untold.push({ kind: "failed", house, pet, messages: lost, why: "interrupted" });
+      return;
+    }
+    // Its turn is over: it waits for input.
+    box.inbox.stopped();
     this.fail(house, pet, lost, "interrupted");
   }
 

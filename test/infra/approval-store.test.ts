@@ -43,6 +43,18 @@ test("a record is kept as given and read back whole; its request id stays used; 
   expect(store.approvals.openIds()).toEqual([record.id, work.id]);
 });
 
+test("a record is found by one of its cards' posts, in its workspace only, by the whole ref", () => {
+  const store = new SqliteStore(":memory:");
+  const card = (ref: string) => ({ channel: "c", place: "p", ref, split: false, format: "html" as const, headline: "h", run: "run-x", reposts: 0 });
+  const one = approval(store, { cards: [card("t.1.5"), card("t.1.9")] });
+  store.approvals.insert(one);
+  store.approvals.insert(approval(store, { house: "work", cards: [card("t.1.7")] }));
+  expect(store.approvals.byCard("home", "t.1.9")?.id).toBe(one.id);
+  expect(store.approvals.byCard("home", "t.1.7")).toBeUndefined(); // another workspace's
+  expect(store.approvals.byCard("home", "t.1.")).toBeUndefined();
+  expect(store.approvals.byCard("home", "%")).toBeUndefined();
+});
+
 test("one open record per lock key: a second is refused while the first is open, and allowed once it ended", () => {
   const store = new SqliteStore(":memory:");
   const first = approval(store, { lockKey: "draft:subject/d1", state: "preparing" });

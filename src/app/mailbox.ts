@@ -46,6 +46,13 @@ export class Mailbox {
    * turn may still answer them. Followed until it does, or is seen idle without (`resumedEpoch`: events invalidate a look).
    */
   readonly resumed = new Set<number>();
+  /**
+   * Taken up as its mailbox was made, before the reload knows whether its VM ran on (`Delivery.tellInterrupted`
+   * decides): followed only once it does; an answer meanwhile answers them all the same.
+   */
+  resumedUndecided = false;
+  /** When the resumed messages were taken up for good (the clock's time): how long their turn has gone on since. */
+  resumedAt = 0;
   resumedEpoch = 0;
   cancelResumedWatch?: () => void;
   /** Being typed into the agent right now: an edit can no longer change them. */
