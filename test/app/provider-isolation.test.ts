@@ -78,6 +78,11 @@ test("a connector whose update fails: the start and reloads succeed, the others 
     // The admin's Connectors page (and `house connector ls`) says why, for Google alone.
     const summaries = (await f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as ConnectorSummary[];
     expect(summaries.filter((each) => each.trouble).map((each) => [each.kind, each.trouble])).toEqual([["google", reason]]);
+    // Its own section and paths say why it is not working, never that the workspace is unavailable: the admin's, the CLI's.
+    const own = (await f.api("GET", `/api/houses/${FIXTURE.house}/connectors/google`))!;
+    expect([own.status, (own.body as { error: string }).error]).toEqual([503, `Google is not working now: ${reason}`]);
+    await expect(runConnectors(f.paths, "connector", ["rm", FIXTURE.house, "google", "any"], {})).rejects.toThrow(`Google is not working now: ${reason}`);
+    expect((await f.api("GET", `/api/houses/${FIXTURE.house}/connectors/mail`))!.status).toBe(200);
     // Fails closed: its tools refuse the bot bound to its connection; the others' are offered.
     const names = await toolNames(f);
     expect(ofKind(names, "google")).toEqual([]);

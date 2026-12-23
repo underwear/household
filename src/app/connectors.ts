@@ -201,11 +201,11 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
   // The first update comes with the start's reload, right after the attempt above: one that failed again then is not
   // logged a second time; each later reload's attempt is.
   let justTried = !built;
-  /** Its own admin paths, answered with why while it could not be made. */
+  /** Its own admin paths, answered with why while it is not working (marked so, or it could not be made). */
   const own = new RegExp(`^/api/houses/[^/]+/connectors/${kind.provider}(?:/|$)`);
   const routes: ConnectorRoutes = Object.assign(async (request: Request) => {
-    if (built) return built.routes(request);
-    if (!own.test(new URL(request.url).pathname)) return undefined;
+    if (built && !closed()) return built.routes(request);
+    if (!own.test(new URL(request.url).pathname)) return built ? built.routes(request) : undefined;
     return Response.json({ error: `${kind.label} is not working now: ${health.reason(key) ?? TROUBLE.start}` }, { status: 503, headers: { "cache-control": "no-store" } });
   }, {
     // Its own summary, with why it is not working when it is marked so. Marked, one it cannot make (it never took the
