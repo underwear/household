@@ -84,6 +84,22 @@ test("the socket is asked for with the version known, Chrome's identity, full hi
   expect("version" in none.sock().config).toBe(false);
 });
 
+test("Signal keys Baileys sets go to the store under their type and id; a null deletes one", async () => {
+  const h = await harness();
+  const keys = h.sock().config.auth.keys;
+  const preKey = { public: new Uint8Array([1, 2]), private: new Uint8Array([3, 4]) };
+  await keys.set({ "pre-key": { "1": preKey, "2": preKey }, session: { "34611222333.0": new Uint8Array([9]) } });
+  const read = (key: string) => { const value = h.store.authGet("a1", key); return value === undefined ? undefined : JSON.parse(value, BufferJSON.reviver); };
+  expect(read("pre-key-1")).toEqual({ public: Buffer.from([1, 2]), private: Buffer.from([3, 4]) });
+  expect(read("pre-key-2")).toEqual({ public: Buffer.from([1, 2]), private: Buffer.from([3, 4]) });
+  expect(read("session-34611222333.0")).toEqual(Buffer.from([9]));
+  await keys.set({ "pre-key": { "1": null } });
+  expect(h.store.authGet("a1", "pre-key-1")).toBeUndefined();
+  expect(read("pre-key-2")).toBeDefined();
+  // Another auth's keys are its own.
+  expect(h.store.authGet("other", "pre-key-2")).toBeUndefined();
+});
+
 test("Baileys' logger stays quiet but for errors, which go to the log in words", async () => {
   const h = await harness();
   const logger = h.sock().config.logger;
@@ -235,7 +251,10 @@ test("incoming messages: text, media, an edit and a deletion are kept; a reactio
     ],
   });
   await tick(20);
-  expect(h.logs).toEqual(["whatsapp: a message was skipped: null is not an object (evaluating 'm.key')", "whatsapp: a message was skipped: undefined is not an object (evaluating 'key.remoteJid')", "whatsapp: a deleted message's file could not be kept: offline"]);
+  // Two skipped (the null message, the one with no key), in the runtime's own words after the prefix.
+  expect(h.logs).toHaveLength(3);
+  for (const line of h.logs.slice(0, 2)) expect(line).toStartWith("whatsapp: a message was skipped: ");
+  expect(h.logs[2]).toBe("whatsapp: a deleted message's file could not be kept: offline");
   const anna = KEY.remoteJid;
   expect(h.calls.map(c => c[0])).toEqual(["addMessages", "addMessages", "editMessage", "editMessage", "fileBytes"]);
   expect(h.calls[0]).toEqual(["addMessages", "c1", [{ chat: anna, id: "M1", fromMe: false, at: 10, kind: "text", text: "hi", sender: anna }]]);
