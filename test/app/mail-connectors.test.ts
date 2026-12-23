@@ -422,3 +422,36 @@ test("every end of a send the owner was asked about reaches its card: sent, deni
     { state: "cancelled", approved: false, line: "Not sent: the request closed" },
   ]);
 });
+
+test("a mailbox change asked for approval is durable: carried out by name from its record (a draft composed with the record's id as seed); bound to the connection as it was (another revision cancels it); a failure before the server was reached is failed, one after may have changed the mailbox", async () => {
+  for (const scene of ["draft", "changed", "unreached", "after"] as const) {
+    let answer!: (value: "approved") => void;
+    const s = setup(undefined, undefined, undefined, { ask: async () => new Promise((resolve) => { answer = resolve; }) });
+    const id = await s.connect("approval", { writePolicy: "approval", allowManage: true });
+    const call = scene === "draft" ? s.service.request(caller, id, "drafts.save", { to: ["ann@example.test"], subject: "Draft", text: "Body" }, undefined, `d-${scene}`)
+      : s.service.request(caller, id, "mailboxes.create", { mailbox: "New folder" }, undefined, `m-${scene}`);
+    void call.catch(() => {});
+    await waitFor(() => s.store.approvals.list().some((record) => record.state === "pending"));
+    const record = s.store.approvals.list()[0]!;
+    expect(record.durable).toBe(true);
+    expect(record.accountId).toMatch(/^[a-f0-9]{64}:[0-9a-f-]{36}$/);
+    if (scene === "changed") {
+      const items = JSON.parse(s.store.get("house.connectors.mail.v1")!) as { revision: string }[];
+      s.store.set("house.connectors.mail.v1", JSON.stringify(items.map((item) => ({ ...item, revision: "another-revision" }))));
+    }
+    if (scene === "unreached") s.behavior(async () => { throw new MailTransportError("authentication"); });
+    if (scene === "after") s.behavior(async () => { throw new MailTransportError("imap-operation"); });
+    const before = s.calls.length;
+    answer("approved");
+    if (scene === "draft") {
+      await call;
+      const [compose, save] = s.calls.slice(before);
+      expect(compose).toMatchObject({ op: "compose", params: { seed: record.id, to: ["ann@example.test"], subject: "Draft", text: "Body", messageId: JSON.parse(record.basis!).content.messageId } });
+      expect(save).toMatchObject({ op: "drafts.save", params: { mailbox: "Drafts" } });
+      continue;
+    }
+    await expect(call).rejects.toThrow();
+    expect({ scene, state: s.store.approvals.list()[0]!.state }).toEqual({ scene, state: scene === "changed" ? "cancelled" : scene === "unreached" ? "failed" : "unknown" });
+    if (scene === "changed") expect(s.calls.slice(before).some((each) => each.op === "mailboxes.create")).toBe(false);
+  }
+});
