@@ -12,6 +12,7 @@ import { backupRuntime } from "../../src/app/backup-runtime";
 import { exportHousehold } from "../../src/app/export";
 import { importHousehold } from "../../src/app/import";
 import { instanceId } from "../../src/app/pet-plane";
+import { homesRoot } from "../../src/app/homes";
 import { REPO_ROOT, VERSION } from "../../src/app/version";
 import { checkoutCommit } from "../../src/infra/git";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -49,6 +50,8 @@ const KEY = "sk-ant-oat01-the-key";
 function blank() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   const runtime = new FakeRuntime();
+  runtime.homesDir = homesRoot(paths);
+  runtime.skillsDir = houseSkillsRoot(paths.stateDir);
   const lines: string[] = [];
   const deps: BackupDeps = { paths, runtime, log: (line) => lines.push(line), now: () => NOW };
   return { paths, runtime, lines, deps, owner: { "household.owner": instanceId(paths.stateDir) } };
@@ -607,7 +610,7 @@ test("resident VM with an ended main workload is still paused for export and blo
   const setup = await household();
   const { paths, runtime } = setup;
   const combined = backupRuntime(paths, {
-    pets: { machine: runtime.container.bind(runtime), listMachines: runtime.listContainers.bind(runtime), pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime), cancel() {} },
+    pets: { machine: runtime.container.bind(runtime), listMachines: runtime.listContainers.bind(runtime), mountedShares: runtime.mountedShares.bind(runtime), pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime), cancel() {} },
     homes: { volumeHasFiles: runtime.volumeHasFiles.bind(runtime), saveVolume: runtime.saveVolume.bind(runtime), loadVolume: runtime.loadVolume.bind(runtime), cancel() {} },
   });
   // The workload-aware API would report exited; this raw lifecycle seam reports the resident machine running.
@@ -662,21 +665,21 @@ test("shared skills roundtrip once per house, retain scripts/assets, and old bac
   expect(await new HouseSkills(houseSkillsRoot(legacy.paths.stateDir)).list("work")).toEqual([]);
 });
 
-test("export refuses active workers before archiving homes; closed workers permit backup", async () => {
-  const { paths, runtime, deps } = await household();
+test("an export no longer refuses open sideworkers: each VM that writes a home (the bot's, its workers') is paused while it is copied", async () => {
+  const { paths, runtime, deps, lines, owner } = await household();
   const store = new SqliteStore(paths.database);
   setWorkers(store.agentRecords, [{ house: "work", name: "sw-review", parent: "sibling" }]);
-  const file = join(tempDir(), "workers.tar.gz");
-  await expect(exportHousehold(deps, file)).rejects.toThrow("Close all sideworkers before backup or restore");
-  expect(existsSync(file)).toBe(false);
-  expect(runtime.calls).toEqual([]);
-  setWorkers(store.agentRecords, []);
-  store.set("sideworkers.v1.used-names", '["work/sw-review"]');
-  await exportHousehold(deps, file);
-  expect(existsSync(file)).toBe(true);
   store.close();
+  // The worker mounts its own home and its bot's (and the workspace's skills): msb's records say so.
+  const worker = "household.work.sw-review";
+  runtime.containers.set(worker, { state: "running", labels: owner });
+  runtime.mounts.set(worker, [{ path: join(homesRoot(paths), `${worker}.home`), readOnly: false }, { path: join(homesRoot(paths), HOME), readOnly: false }]);
+  const file = join(tempDir(), "workers.tar.gz");
+  await exportHousehold(deps, file);
+  expect(runtime.calls).toEqual([`pause ${SIBLING}`, `pause ${worker}`, `save ${HOME}`, `unpause ${SIBLING}`, `unpause ${worker}`]);
+  expect(lines).toContain(`bot work/sibling: home ${HOME} (paused while saved, with ${worker})`);
+  expect(runtime.containers.get(worker)!.state).toBe("running");
 });
-
 test("the backup's sideworker check reads a database from before the agents' records too (an archive's, not migrated yet)", () => {
   const path = join(tempDir(), "household.db");
   const legacy = new Database(path);
@@ -690,20 +693,23 @@ test("the backup's sideworker check reads a database from before the agents' rec
   expect(sideworkerBackupStamp(path)).toBe('["work/sw-review"]');
 });
 
-test("export discards a backup if a worker was created and closed while homes were being read", async () => {
-  const { paths, runtime, deps } = await household();
-  const store = new SqliteStore(paths.database);
-  const save = runtime.saveVolume.bind(runtime);
-  runtime.saveVolume = async (volume, file) => {
-    await save(volume, file);
-    store.set("sideworkers.v1.used-names", '["work/sw-transient"]');
-  };
-  const file = join(tempDir(), "workers.tar.gz");
-  await expect(exportHousehold(deps, file)).rejects.toThrow("sideworker started during export");
-  expect(existsSync(file)).toBe(false);
-  store.close();
+test("a copy is discarded when a VM began writing it meanwhile: one started, or one frozen and resumed by someone else", async () => {
+  for (const change of ["started", "resumed"] as const) {
+    const { paths, runtime, deps, owner } = await household();
+    const helper = "household.work.helper";
+    runtime.containers.set(helper, { state: "stopped", labels: owner });
+    runtime.mounts.set(helper, [{ path: join(homesRoot(paths), HOME), readOnly: false }]);
+    const save = runtime.saveVolume.bind(runtime);
+    runtime.saveVolume = async (volume, file) => {
+      await save(volume, file);
+      if (change === "started") runtime.containers.get(helper)!.state = "running";
+      else runtime.containers.get(SIBLING)!.state = "running";
+    };
+    const file = join(tempDir(), "changed.tar.gz");
+    await expect(exportHousehold(deps, file)).rejects.toThrow(`${change === "started" ? helper : SIBLING} began using work/sibling's home while it was copied: the copy is not kept; run the export again`);
+    expect(existsSync(file)).toBe(false);
+  }
 });
-
 
 test("import refuses current workers even when configured pets are stopped", async () => {
   const { file } = await exported();
@@ -717,7 +723,7 @@ test("import refuses current workers even when configured pets are stopped", asy
   store.close();
 });
 
-test("a skills export that fails resumes the bots and throws its own failure; when a resume fails too, both are kept as the cause", async () => {
+test("a skills export that fails resumes the bots and throws its own failure; a resume that fails too stays recorded, for the next export", async () => {
   for (const resumeFails of [false, true]) {
     const { deps, runtime, paths } = await household();
     await new HouseSkills(houseSkillsRoot(paths.stateDir)).write("work", "review/SKILL.md", "# Shared\n", null);
@@ -729,18 +735,15 @@ test("a skills export that fails resumes the bots and throws its own failure; wh
     const file = join(tempDir(), "skills.tar.gz");
     const error = await exportHousehold(deps, file).then(() => undefined, (e: Error) => e);
     expect(existsSync(file)).toBe(false);
+    expect(error?.message).toContain("unsafe Household home archive");
     if (!resumeFails) {
-      expect(error?.message).toContain("unsafe Household home archive");
       expect(runtime.containers.get(SIBLING)!.state).toBe("running");
       continue;
     }
-    expect(error?.message).toBe("could not resume every bot after skills export; check house status");
-    const cause = error?.cause as AggregateError;
-    expect(cause).toBeInstanceOf(AggregateError);
-    expect(cause.errors.map((e: Error) => e.message)).toEqual([expect.stringContaining("unsafe Household home archive"), "unpause failed"]);
+    expect(runtime.containers.get(SIBLING)!.state).toBe("paused");
+    expect(readFrozen(paths.stateDir)).toMatchObject({ record: { entries: [{ vm: SIBLING, unresumed: true }] } });
   }
 });
-
 test("the install key goes with a backup: imported, an inbox's alerts read as the same ones (nothing new, nothing cleared), a real change still says so; an archive without it re-baselines quietly", async () => {
   const { installKey, installKeyFile } = await import("../../src/infra/secrets");
   const { alertScope } = await import("../../src/app/house-inboxes");
@@ -1205,7 +1208,7 @@ test("an export cut off between its pause and the resume leaves the VM recorded;
   const setup = await household();
   setup.runtime.fail.add("save");
   setup.runtime.fail.add("unpause");
-  expect(await fails(exportHousehold(setup.deps, join(tempDir(), "cut.tar.gz")))).toBe("msb resume failed");
+  expect(await fails(exportHousehold(setup.deps, join(tempDir(), "cut.tar.gz")))).toBe("cancelled");
   expect(setup.runtime.containers.get(SIBLING)!.state).toBe("paused");
   expect(backupFindings(setup.paths.stateDir)).toEqual([{ ok: false, text: `backup: bot work/sibling (VM ${SIBLING}) was paused for a backup (since ${NOW.toISOString()}) and could not be resumed: msb resume ${SIBLING} (the next start, export or import tries again)` }]);
   // Its lock given up as usual: the next export resumes it before anything else, every time, not only after a takeover.

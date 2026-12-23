@@ -5,8 +5,11 @@ import { failureAnswer, type FailureSink } from "./failures";
 // The CLI ↔ daemon channel is HTTP over a unix socket in the state dir (mode 0700).
 // Never TCP on 127.0.0.1: anything on the machine could call it; the socket is the owner's alone.
 
-/** Route handlers get the request's JSON body (undefined when there is none). */
-export type ControlRoutes = Record<string, (body: unknown) => Promise<unknown>>;
+/**
+ * Route handlers get the request's JSON body (undefined when there is none) and its signal (aborted once the caller
+ * goes: its connection closed). One may answer with a `Response` of its own (a stream), sent as it is.
+ */
+export type ControlRoutes = Record<string, (body: unknown, request: { signal: AbortSignal }) => Promise<unknown>>;
 
 /**
  * Listens on `socketPath`. Doubles as the single-instance guard: fails if another process answers there,
@@ -30,7 +33,8 @@ export async function serveControl(
         if (!route) return Response.json({ error: "not found" }, { status: 404 });
         try {
           const body = request.headers.get("content-type") === "application/json" ? await request.json() : undefined;
-          return Response.json({ result: await route(body) });
+          const result = await route(body, { signal: request.signal });
+          return result instanceof Response ? result : Response.json({ result });
         } catch (error) {
           // A Household or owner error's message; of any other, a ref only (its text may quote a credential).
           return Response.json({ error: failureAnswer(error, `control ${path}`, failures) }, { status: 500 });

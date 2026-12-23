@@ -13,6 +13,9 @@ import type { HomeLocks } from "./home-locks";
 /** The folder of every bot's home, in Household's state. */
 export const homesRoot = (paths: { stateDir: string }) => join(paths.stateDir, "homes");
 
+/** The folder of a bot's home, to read it whole (a backup's copy, app/backup-holds.ts); never to write into. */
+export const homeFolderToRead = (paths: { stateDir: string }, house: string, pet: string) => join(homesRoot(paths), petVolume(house, pet));
+
 /** The name of a bot's home (its folder under `homesRoot`, the volume its VM mounts). For writing, take a handle. */
 export const homeVolume = (house: string, pet: string) => petVolume(house, pet);
 

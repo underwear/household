@@ -1,3 +1,4 @@
+import { FreezeState } from "../infra/freezes";
 import { PetInstructions } from "../infra/pet-instructions";
 import { HouseSkills, houseSkillsRoot } from "../infra/house-skills";
 import { join } from "node:path";
@@ -165,7 +166,7 @@ export class MsbIsolationGuard {
  * `outside`: for a command that starts no VM and must not write in the state dir before it has checked everything (an
  * import into it): its pin goes in that folder (the caller's to remove), and no gateway ports are chosen.
  */
-export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: Record<string, string | undefined>; options?: MicrosandboxPathOptions } = {}, outside?: { pinDir: string }) {
+export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: Record<string, string | undefined>; options?: MicrosandboxPathOptions } = {}, outside?: { pinDir: string }, freezes?: FreezeState) {
   const env = msb.env ?? process.env, options = msb.options ?? {};
   // A VM such a command started could reach no gateway: none is ever started with these.
   const ports = outside ? { proxy: 1, relay: 1 } : gatewayPorts(paths.stateDir);
@@ -178,6 +179,7 @@ export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: 
     msb: executable ?? null, ...(reachable instanceof Error ? { msbRefusal: `${reachable.message}: Household runs no msb command` } : {}),
     builder: new DockerCli(), released: (tag, contextDir) => releasedImageFor(tag, contextDir),
     homesDir: homesRoot(paths), proxyPort: ports.proxy, relayPort: ports.relay, storage, isolation: guard,
+    ...(freezes ? { freezes } : {}),
   });
   guard.track(() => liveMounts(runtime));
   return runtime;
@@ -188,7 +190,9 @@ export function runtimeServices(paths: Paths) {
   const tokens = new PetTokenRegistry(join(paths.stateDir, "pet-tokens.json"));
   // One choice for the gateway's listeners, the VMs' net rules and the pets' proxy and relay URLs.
   const ports = gatewayPorts(paths.stateDir);
-  const runtime = microvmRuntime(paths);
+  // What a backup's holds freeze, as every command the runtime runs in a VM asks it.
+  const freezes = new FreezeState();
+  const runtime = microvmRuntime(paths, undefined, {}, undefined, freezes);
   // The daemon's start: the pins no process uses any more go (a command's next run writes its own again).
   removeStalePins(paths.stateDir, runtime.msbEnv().MSB_CONFIG_PATH);
   // Who has lost access now: the gateway checks it on every request, and the daemon (with every other point that admits
@@ -199,5 +203,5 @@ export function runtimeServices(paths: Paths) {
     host: runtime.host, proxyPort: ports.proxy, relayPort: ports.relay,
     tokenFor: (pet: { house: string; pet: string }) => tokens.tokenFor(pet),
   };
-  return { runtime, network, revocations, pets: new PetPlane(runtime, tlsFiles(paths.tlsDir).caCert, instanceId(paths.stateDir), 60_000, transport, new HouseSkills(houseSkillsRoot(paths.stateDir)), new PetInstructions(homesRoot(paths))) };
+  return { runtime, freezes, network, revocations, pets: new PetPlane(runtime, tlsFiles(paths.tlsDir).caCert, instanceId(paths.stateDir), 60_000, transport, new HouseSkills(houseSkillsRoot(paths.stateDir)), new PetInstructions(homesRoot(paths))) };
 }

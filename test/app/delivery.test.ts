@@ -2595,3 +2595,43 @@ test("a late outcome settles nothing for an incarnation retired since its mailbo
     expect(updates.some((update) => update.kind === "delivered")).toBe(false);
   } finally { delivery.stop(); }
 });
+
+test("a backup's pause: nothing is typed to the bot meanwhile, no fence; its queue goes after; a stop waits for the thaw and is applied then", async () => {
+  const { delivery, post, send, sent, interrupts } = setup();
+  try {
+    await post({ kind: "prompt-accepted", text: "go", turn: "t1" });
+    const pause = delivery.pauseForBackup("work", "sibling");
+    await pause.settled;
+    expect(delivery.fenced("work", "sibling")).toBeUndefined();
+    const before = sent.length;
+    await post({ kind: "turn-finished", text: "done", turn: "t1" });
+    send("while frozen");
+    await Bun.sleep(50);
+    expect(sent.length).toBe(before); // nothing typed into a frozen VM
+    await post({ kind: "prompt-accepted", text: "again", turn: "t2" });
+    const told: string[] = [];
+    const stopping = delivery.interrupt("work", "sibling", async () => false, (text) => told.push(text));
+    await Bun.sleep(30);
+    expect(interrupts).toEqual([]); // waits for the thaw
+    expect(told).toEqual(["its home is being backed up; it stops when the copy ends (a moment)"]);
+    pause.end();
+    expect(await stopping).toEqual({ status: "stopped" });
+    expect(interrupts).toEqual(["Escape"]);
+  } finally {
+    delivery.stop();
+  }
+});
+
+test("a backup's pause waits for what is being typed to settle, bounded: one that does not settle ends the pause and refuses", async () => {
+  const gate = Promise.withResolvers<SendResult>();
+  const { delivery, send } = setup({ sends: [gate.promise] });
+  try {
+    send("slow");
+    await Bun.sleep(20);
+    const pause = delivery.pauseForBackup("work", "sibling", 50);
+    await expect(pause.settled).rejects.toThrow("what was being typed to it did not settle in time");
+    gate.resolve({ status: "sent" });
+  } finally {
+    delivery.stop();
+  }
+});

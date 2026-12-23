@@ -3,7 +3,8 @@ import { Lapsed } from "../../src/infra/runtime";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { MAIN_JOB_LABEL, MicrosandboxRuntime, type MicrosandboxRun } from "../../src/infra/microsandbox-runtime";
+import { MAIN_JOB_LABEL, FrozenError, MicrosandboxRuntime, type MicrosandboxRun } from "../../src/infra/microsandbox-runtime";
+import { FreezeState } from "../../src/infra/freezes";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript } from "../../src/infra/environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "../../src/infra/guest-services";
 import { GUEST_TRUST_SETUP } from "../../src/infra/guest-trust";
@@ -685,4 +686,31 @@ test("a VM of other labels under the name right after the conditional removal is
   const commands = env.calls.map(({ command }) => command.slice(1).join(" "));
   const removeAt = commands.indexOf("remove --force household.work.sibling");
   expect(commands[removeAt - 1]).toBe("inspect household.work.sibling --format json");
+});
+
+test("a command into a VM a backup froze is not run, and one that ran across a freeze is `frozen`, never a failure (N2); a stream into one is refused", async () => {
+  const env = setup();
+  const freezes = new FreezeState();
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((done) => { entered = done; });
+  const held = new Promise<void>((done) => { release = done; });
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, freezes, run: async (command, options) => {
+    if (command.includes("slow")) { entered(); await held; return { ok: false, stdout: "", stderr: "timed out", code: 1 }; }
+    return env.run(command, options);
+  } });
+  freezes.freeze("pet");
+  const before = env.calls.length;
+  expect(await runtime.exec("pet", ["true"])).toEqual({ ok: false, output: "", frozen: true });
+  expect(env.calls.length).toBe(before); // nothing spawned
+  expect(() => runtime.spawnStream(["exec", "pet"], "pet")).toThrow(FrozenError);
+  freezes.thaw("pet");
+  // In flight as the freeze came: as hung as the VM, said `frozen`, whatever msb said.
+  const running = runtime.exec("pet", ["slow"]);
+  await started;
+  expect(freezes.inFlight("pet")).toBe(1);
+  freezes.freeze("pet");
+  release();
+  expect(await running).toEqual({ ok: false, output: "", frozen: true });
+  expect(freezes.inFlight("pet")).toBe(0);
 });

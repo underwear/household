@@ -1,3 +1,7 @@
+import { homesRoot } from "../../src/app/homes";
+import { saveThroughDaemon } from "../../src/app/export";
+import { instanceId } from "../../src/app/pet-plane";
+import { runCommand } from "../../src/infra/process";
 import { HouseholdError } from "../../src/core/errors";
 import { BackupLock } from "../../src/infra/backup-lock";
 import { knownChannelKinds } from "../../src/app/kinds";
@@ -4018,6 +4022,47 @@ test("the start's backup check runs on the job queue: a reload asked meanwhile w
   try {
     await reload;
     expect(order).toEqual(["check", "checked", "reloaded"]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test("`/backup/save`: only for the export holding the lock in daemon mode; a home copied held (its VM paused, recorded), streamed back, nothing staged left", async () => {
+  const { paths, config, runtime, deps } = setup();
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  const home = join(homesRoot(paths), "household.work.sibling.home");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "memory.md"), "Oleg loves elephants");
+  runtime.homesDir = homesRoot(paths);
+  const daemon = await startDaemon({ ...deps, backup: { runtime, mounts: () => runtime.mountedShares() } });
+  try {
+    const save = (body: unknown) => fetch("http://household/backup/save", { unix: paths.socket, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } as RequestInit);
+    const target = { kind: "home", house: "work", name: "sibling" };
+    const refused = async (body: unknown) => ((await (await save(body)).json()) as { error: string }).error;
+    expect(await refused({ nonce: "x", target })).toBe("only the export holding the backup lock copies through Household: run `house export` again");
+    const { lock } = BackupLock.acquire(paths.stateDir, "export", "standalone");
+    expect(await refused({ nonce: lock.nonce, target })).toBe("only the export holding the backup lock copies through Household: run `house export` again");
+    lock.update({ mode: "daemon" });
+    expect(await refused({ nonce: lock.nonce, target: { kind: "home", house: "elsewhere", name: "x" } })).toBe("no workspace elsewhere to copy");
+    expect(await refused({ nonce: lock.nonce, target: { kind: "home", house: "work", name: "ghost" } })).toBe("no home of work/ghost to copy");
+    runtime.containers.set("household.work.sibling", { state: "running", labels: { "household.owner": instanceId(paths.stateDir) } });
+    runtime.calls = [];
+    const answer = await save({ nonce: lock.nonce, target });
+    expect(answer.headers.get("content-type")).toBe("application/x-tar");
+    expect(answer.headers.get("x-household-frozen")).toBe("household.work.sibling");
+    const tar = join(tempDir(), "copy.tar");
+    await Bun.write(tar, answer);
+    const listed = await runCommand(["tar", "-tf", tar]);
+    expect(listed.stdout).toContain("memory.md");
+    expect(runtime.calls).toEqual(["pause household.work.sibling", "unpause household.work.sibling"]);
+    expect(readdirSync(join(paths.stateDir, "backup-staging"))).toEqual([]);
+    // The export's side: written into a file of its own, what was frozen said; a refusal said as Household's.
+    const into = join(tempDir(), "home.tar");
+    expect(await saveThroughDaemon(paths.socket, { nonce: lock.nonce, target: { kind: "home", house: "work", name: "sibling" } }, into, new AbortController().signal)).toEqual(["household.work.sibling"]);
+    expect((await runCommand(["tar", "-tf", into])).stdout).toContain("memory.md");
+    await expect(saveThroughDaemon(paths.socket, { nonce: "wrong", target: { kind: "skills", house: "work" } }, join(tempDir(), "x.tar"), new AbortController().signal)).rejects.toThrow("Household could not copy workspace work's shared skills: only the export holding the backup lock copies through Household");
+    lock.release();
   } finally {
     await daemon.stop();
   }

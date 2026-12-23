@@ -604,7 +604,13 @@ up and writes its result on it once the change is over. Every interface lists co
   nonce and a heartbeat, taken before the daemon is probed; a daemon checks it right after binding its socket) and the
   freezer's record of every VM a backup pauses, written before the pause, so a pause never sticks
   (`app/backup-guard.ts`). An import records its phase; one cut off midway blocks the start until it is run again or
-  `house import --abandon`.
+  `house import --abandon`. While a target (a home, a workspace's skills) is copied it is held (`app/backup-holds.ts`):
+  marked first, so a launch, stop, spawn or deletion that would touch it lapses instead of waiting on the reload queue;
+  its lock taken; lifecycle calls and commands in its writers drained; delivery to them paused; every VM whose mounts
+  write it (msb's records, overlap by path) frozen and recorded; the copy made by the daemon into its own staging and
+  streamed to the export (`/backup/save`); then re-checked and resumed. A command into a frozen VM, or one that ran
+  across a freeze, is `frozen` (infra/freezes.ts), never a failure. Without a daemon the export holds by itself; a VM
+  started and stopped by hand within one copy is then not seen (documented).
 
 ## Instructions and built-in skills
 

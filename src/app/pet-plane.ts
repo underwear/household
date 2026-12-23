@@ -206,17 +206,30 @@ export function launchChanges(before: Launched, after: Launched): string[] {
  */
 export interface VmChanges { epoch: number; inFlight: number }
 
-/** The runtime, keeping `changes` for every call that makes a VM or changes its labels. Household alone writes them, all through here. */
-function counted(runtime: ExecutionRuntime, changes: Map<string, VmChanges>): ExecutionRuntime {
-  const moved = (name: string, by: number) => {
+/** Runs `call` counted in `changes` for VM `name` (`VmChanges`): in flight while it runs, its epoch moved at both ends. */
+function tracked<T>(changes: Map<string, VmChanges>, name: string, call: () => Promise<T>): Promise<T> {
+  const moved = (by: number) => {
     const now = changes.get(name) ?? { epoch: 0, inFlight: 0 };
     changes.set(name, { epoch: now.epoch + 1, inFlight: now.inFlight + by });
   };
+  moved(1);
+  let result: Promise<T>;
+  try { result = call(); } catch (error) { result = Promise.reject(error); }
+  return result.finally(() => moved(-1));
+}
+
+/** Every call that makes, starts, stops, removes or relabels a VM: what `counted` counts, and refuses while it is held. */
+const LIFECYCLE = new Set(["runContainer", "configureLaunch", "label", "startContainer", "stopContainer", "removeContainerIf"]);
+
+/**
+ * The runtime, keeping `changes` for every lifecycle call of a VM (`LIFECYCLE`). Household alone makes them, all through
+ * here. One for a VM a backup holds (`held`: it writes a home or skills being copied) is refused (`Lapsed`) before it is
+ * made: a path with no gate of its own never starts, stops or remakes such a VM meanwhile.
+ */
+function counted(runtime: ExecutionRuntime, changes: Map<string, VmChanges>, held: (name: string) => boolean = () => false): ExecutionRuntime {
   const around = (name: string, call: () => Promise<void>) => {
-    moved(name, 1);
-    let result: Promise<void>;
-    try { result = call(); } catch (error) { result = Promise.reject(error); }
-    return result.finally(() => moved(name, -1));
+    if (held(name)) return Promise.reject(new Lapsed(`${name}: its home is being backed up`));
+    return tracked(changes, name, call);
   };
   return new Proxy(runtime, {
     get(target, key, receiver) {
@@ -224,7 +237,7 @@ function counted(runtime: ExecutionRuntime, changes: Map<string, VmChanges>): Ex
       if (typeof value !== "function") return value;
       const method = (value as (...args: unknown[]) => Promise<void>).bind(target);
       if (key === "runContainer") return (spec: ContainerSpec) => around(spec.name, () => method(spec));
-      if (key === "configureLaunch" || key === "label") return (name: string, ...rest: unknown[]) => around(name, () => method(name, ...rest));
+      if (typeof key === "string" && LIFECYCLE.has(key)) return (name: string, ...rest: unknown[]) => around(name, () => method(name, ...rest));
       return method;
     },
   });
@@ -416,6 +429,19 @@ export class PetPlane {
   private mayLaunch: (house: string, pet: string) => boolean = () => true;
   onLaunchGate(gate: (house: string, pet: string) => boolean) { this.mayLaunch = gate; }
 
+  /**
+   * Whether a backup holds VM `name` (it writes a home or skills being copied, app/backup-holds.ts): no lifecycle call
+   * is made for it meanwhile (`counted`), a disabled one's stop and session reset wait for the reload after the hold,
+   * `stopKept` leaves it, and an owner's restart is refused.
+   */
+  private heldVm: (name: string) => boolean = () => false;
+  onBackupHeld(held: (name: string) => boolean) { this.heldVm = held; }
+
+  /** Whether nothing of VM `name`'s lifecycle is in flight now (a reconcile's preparation of it included). */
+  lifecycleIdle(name: string): boolean { return this.settled(name) !== undefined; }
+  /** The epoch of VM `name`'s lifecycle calls (`VmChanges`); undefined while one is in flight. */
+  lifecycleEpoch(name: string): number | undefined { return this.settled(name); }
+
   constructor(
     private readonly runtime: ExecutionRuntime,
     /** Host path of Household's CA certificate. */
@@ -432,7 +458,7 @@ export class PetPlane {
     private readonly instructions?: PetInstructions,
   ) {
     this.mine = `${LABEL.owner}=${owner}`;
-    this.runtime = counted(fenced(runtime), this.vmChanges);
+    this.runtime = counted(fenced(runtime), this.vmChanges, (name) => this.heldVm(name));
     // What bots can reach of the shared folders: those mounted, or about to be, in the VMs placed here.
     runtime.trackShares?.(() => this.reachableShares());
   }
@@ -617,6 +643,8 @@ export class PetPlane {
       const name = petContainer(placed.house, placed.pet);
       const current = existing.get(name);
       if (placed.enabled === false) {
+        // Held for a backup: its stop and session reset wait for the reload after the copy (never on this queue).
+        if (this.heldVm(name)) continue;
         if (current?.state === "paused") throw new Error("bot VM is paused; finish its backup before disabling");
         if (current && current.state !== "stopped") {
           await this.progress.run("stopping disabled VM", () => this.stop(name, true), placed);
@@ -633,7 +661,8 @@ export class PetPlane {
       // The commit guard of its launch (`CommitGuard`): asked synchronously right before each irreversible step, down to
       // the runtime's start of its agent.
       const still = () => this.mayLaunch(placed.house, placed.pet);
-      const moved = await this.progress.run("preparing instructions", () => this.prepareInstructions(placed), placed);
+      // Counted as its VM's lifecycle: a backup's hold waits for it before it freezes, and sees it if it moved.
+      const moved = await this.progress.run("preparing instructions", () => tracked(this.vmChanges, name, () => this.prepareInstructions(placed)), placed);
       /** Not launched after all (it lapsed while it was prepared): its moved instructions are still said. */
       const skipped = () => { moved?.(); };
       let vm: PetVm;
@@ -739,6 +768,8 @@ export class PetPlane {
    */
   async stopKept(house: string, pet: string): Promise<boolean> {
     const name = petContainer(house, pet);
+    // Held for a backup: left (its access is gone already); the reload after the copy stops it.
+    if (this.heldVm(name)) return false;
     const present = await this.runtime.container(name);
     if (!present || ownerOf(present) !== this.owner || present.state === "stopped" || present.state === "paused") return false;
     await this.stop(name, true);
@@ -808,6 +839,7 @@ export class PetPlane {
     const name = petContainer(placed.house, placed.pet);
     const current = await this.runtime.container(name);
     if (!current || ownerOf(current) !== this.owner) throw new Error("bot VM is unavailable or belongs to another Household");
+    if (this.heldVm(name)) throw new HouseholdError("its home is being backed up; try again in a moment");
     if (current.state === "paused") throw new Error("bot VM is paused; finish its backup before restarting");
     if (!this.runtime.stopContainer || !this.runtime.startContainer) throw new Error("runtime does not support VM restart");
     if (placed.agent.sessionFile && !this.runtime.resetSession) throw new Error("runtime cannot reset this harness’s session");
@@ -1076,9 +1108,9 @@ export class PetPlane {
    */
   msbShareCheck(share: string): string | undefined { return this.runtime.msbShareRefusal?.(share) ?? this.msbIsolation([share]); }
   /** One msb process for a stream (a preview's), through every check a launch passes (the runtime's own). */
-  msbStream(args: string[]) {
+  msbStream(args: string[], vm?: string) {
     if (!this.runtime.spawnStream) throw new HouseholdError(NO_MSB);
-    return this.runtime.spawnStream(args);
+    return this.runtime.spawnStream(args, vm);
   }
   /** Why these folders alone would reach msb's files (a share whose bots are withheld for it); none when they would not. */
   msbOverlap(folders: readonly string[]): string | undefined { return this.runtime.msbOverlap?.(folders); }

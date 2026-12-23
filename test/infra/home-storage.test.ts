@@ -155,3 +155,18 @@ test("a restore whose swap and rollback both fail retains the old home and keeps
   const saved = error!.message.slice("old Household home retained at ".length);
   expect(readFileSync(join(saved, "old"), "utf8")).toBe("old memory");
 });
+
+test("a home's save past its limit is refused, nothing left (a restore would refuse it); one save's abort cancels that save alone", async () => {
+  const homes = tempDir();
+  mkdirSync(join(homes, "h"));
+  writeFileSync(join(homes, "h", "big"), Buffer.alloc(2 * 1024 ** 2, 1));
+  const storage = new HostHomeStorage(homes);
+  const out = tempDir();
+  await expect(storage.saveVolume("h", join(out, "h.tar"), { maxBytes: 1024 ** 2 })).rejects.toThrow("Household home h is larger than 1 MiB, which a restore refuses: not saved");
+  expect(readdirSync(out)).toEqual([]);
+  const aborted = new AbortController();
+  aborted.abort();
+  const [one, other] = await Promise.allSettled([storage.saveVolume("h", join(out, "a.tar"), { signal: aborted.signal }), storage.saveVolume("h", join(out, "b.tar"))]);
+  expect([one.status, other.status]).toEqual(["rejected", "fulfilled"]);
+  expect(readdirSync(out)).toEqual(["b.tar"]);
+});

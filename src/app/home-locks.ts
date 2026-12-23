@@ -2,6 +2,7 @@ import type { PetInstructions } from "../infra/pet-instructions";
 import type { PetSkills } from "../infra/house-skills";
 import type { HomeVolume } from "../core/names";
 import type { HomeAccess } from "./homes";
+import { HouseholdError } from "../core/errors";
 
 /**
  * One lock per bot home (by workspace and bot): the admin's edits of a home (its instructions, its skills) and a
@@ -9,6 +10,31 @@ import type { HomeAccess } from "./homes";
  */
 export class HomeLocks {
   private readonly tails = new Map<string, Promise<void>>();
+
+  /**
+   * Takes the bot's home's lock, after whatever holds it now, waiting at most `timeoutMs` (or until `signal` aborts):
+   * resolves to what gives it up. One that gives up waiting takes its turn when it comes and lets it go at once, so the
+   * line behind it is never stuck. A backup's hold takes it so (app/backup-holds.ts): nothing waits on it unbounded.
+   */
+  async acquire(house: string, pet: string, timeoutMs: number, signal?: AbortSignal): Promise<() => void> {
+    const key = `${house}/${pet}`;
+    const before = this.tails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const tail = before.then(() => new Promise<void>((resolve) => { release = resolve; }));
+    this.tails.set(key, tail);
+    const free = () => { release(); if (this.tails.get(key) === tail) this.tails.delete(key); };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const given = await Promise.race([
+      before.then(() => true),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); signal?.addEventListener("abort", () => resolve(false), { once: true }); }),
+    ]);
+    clearTimeout(timer);
+    if (!given) {
+      void before.then(free);
+      throw new HouseholdError(`${house}/${pet}'s home is busy (an edit or a deletion holds it): run the export again in a moment`);
+    }
+    return free;
+  }
 
   /** Runs `work` alone for the bot's home, after whatever holds it now. */
   async run<T>(house: string, pet: string, work: () => Promise<T>): Promise<T> {

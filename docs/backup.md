@@ -22,7 +22,7 @@ house export                          # household-YYYYMMDD-HHMM.tar.gz in the cu
 house export ~/backups/house.tar.gz   # or where you say
 ```
 
-Household can keep running; each bot pauses for a moment while its files are copied. Close all [sideworkers](../sideworkers/) first: they share their bots' files, so the export refuses to run while any are open.
+Household can keep running. While a bot's files are copied, everything that writes them pauses for a moment: the bot itself and any [sideworker](../sideworkers/) working in its home. Messages wait, and a stop is applied when the copy ends. Without Household running, don't start or stop bots by hand with `msb` while an export runs: Household can't see a bot that starts and stops again within one copy.
 
 One backup or restore runs at a time, and Household doesn't start while an export without it, or a restore, is running. If an export is cut off while a bot is paused, the next start or export resumes the bot; `house doctor` says so, with the command, if that fails.
 

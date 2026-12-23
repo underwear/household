@@ -20,7 +20,8 @@ export interface ContainerRuntime {
    * Runs a command in a running container. A command that does not finish in time (5 s unless given) is killed and
    * fails. `still`: its commit guard, asked right before the command is spawned: refused, nothing runs (`fenced`).
    */
-  exec(container: string, command: string[], stdin?: string, timeoutMs?: number, still?: CommitGuard): Promise<{ ok: boolean; output: string; fenced?: true }>;
+  /** `frozen`: a backup froze the VM (before, or while it ran): nothing failed, it is not now (infra/freezes.ts). */
+  exec(container: string, command: string[], stdin?: string, timeoutMs?: number, still?: CommitGuard): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true }>;
   /** Runs an interactive command in a container on the caller's terminal; resolves to its exit code. */
   attach(container: string, command: string[]): Promise<number>;
   /** A container by name (running or not, Household's or not), or undefined when there is none. */
@@ -31,7 +32,7 @@ export interface ContainerRuntime {
   /** Whether a named volume exists and has files. */
   volumeHasFiles(volume: string): Promise<boolean>;
   /** Writes the volume's files as a tar to host file `file`, the volume mounted read-only. */
-  saveVolume(volume: string, file: string): Promise<void>;
+  saveVolume(volume: string, file: string, options?: { signal?: AbortSignal; maxBytes?: number }): Promise<void>;
   /**
    * Replaces the volume's files with those of tar `file` (modes and file times kept; owner: the pets' uid; the
    * volume's own dir as it is), creating it if missing. The old files go only once the new ones are all unpacked.
@@ -160,7 +161,8 @@ export type PetRuntime = Pick<ContainerRuntime,
   /** Why the runtime's own files are not kept from the bots, `extra` folders counted too; none when they are. */
   msbIsolation?(extra?: readonly string[]): string | undefined;
   /** Starts one runtime CLI process for a stream (a preview's), through every check a launch passes; throws when refused. */
-  spawnStream?(args: string[]): import("node:child_process").ChildProcessWithoutNullStreams;
+  /** `vm`: the VM it is into, refused (`FrozenError`) while a backup has it frozen. */
+  spawnStream?(args: string[], vm?: string): import("node:child_process").ChildProcessWithoutNullStreams;
   /** The host folders mounted writable in VMs as the runtime recorded them: of the VMs `names`, or of all there are. */
   mountedShares?(names?: readonly string[]): { shares: import("./microsandbox-runtime").MountedShare[]; unknown?: string };
   /** Why these folders alone would reach the runtime's own files; none when they would not. */

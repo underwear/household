@@ -24,6 +24,8 @@ export interface BotDataDeps {
   release: (house: string, names: readonly string[], incarnation: string | undefined) => void;
   /** Runs `work` holding the bot's home lock: no edit of its home through the admin runs meanwhile (`HomeLocks`). */
   locked: <T>(house: string, pet: string, work: () => Promise<T>) => Promise<T>;
+  /** Whether a backup is copying the home under the name now: a deletion that would move it lapses until the reload after. */
+  backupHeld?: (house: string, name: string) => boolean;
   /**
    * Everything else the name holds, in the records and in memory (`BotScopes`): queue, scheduled tasks, memory,
    * journal, last place, grants, pending approvals, drafts, connections. Idempotent.
@@ -60,7 +62,14 @@ export async function purgeBotData(deps: BotDataDeps, id: string): Promise<Files
     return found;
   };
   const { house, pet } = current();
+  // A home being copied for a backup (its own, or a worker's): asked before its lock (never waited for on this queue).
+  const copying = () => {
+    const names = [pet, ...deps.workers(house, pet, current().incarnation)];
+    if (names.some((name) => deps.backupHeld?.(house, name))) throw new HouseholdError(`${house}/${pet}: its home is being backed up: the deletion goes on at the next reload`);
+  };
+  copying();
   return deps.locked(house, pet, async () => {
+    copying();
     let intent = current();
     // Before each step: still the incarnation it deletes (dormant, live and being deleted, or retired by it).
     const check = () => { if (deps.superseded(current())) throw new SupersededError(`${house}/${pet} is another bot's now`); };

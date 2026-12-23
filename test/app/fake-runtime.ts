@@ -125,6 +125,22 @@ export class FakeRuntime implements ContainerRuntime {
 
   /** Named volumes: file path → content. */
   volumes = new Map<string, Record<string, string>>();
+  /** Where its VMs' homes and workspaces' skills are on the host, as `mountedShares` says each VM mounts them. */
+  homesDir = "/fake/homes";
+  skillsDir = "/fake/skills";
+  /** A VM's mounts as given here, instead of its own home and its workspace's skills. */
+  mounts = new Map<string, { path: string; readOnly: boolean }[]>();
+
+  /** What each VM mounts (msb's records): its own home (`<name>.home`) and its workspace's skills, unless `mounts` says. */
+  mountedShares(): { shares: { path: string; readOnly: boolean; vm: string }[] } {
+    return { shares: [...this.containers.keys()].flatMap((vm) => {
+      const given = this.mounts.get(vm);
+      if (given) return given.map((share) => ({ ...share, vm }));
+      const house = /^household\.([^.]+)\./.exec(vm)?.[1];
+      return [{ path: `${this.homesDir}/${vm}.home`, readOnly: false, vm }, ...(house ? [{ path: `${this.skillsDir}/${house}`, readOnly: false, vm }] : [])];
+    }) };
+  }
+
   /** Calls that fail, as a cancelled docker call would: `pause` after the container is paused. */
   fail = new Set<"pause" | "save" | "load" | "unpause">();
 
