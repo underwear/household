@@ -1999,6 +1999,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // owner reads its history and writes there, what they write kept for its bots, which wait as any that can't run.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
+      // What the bots were answering as Household stopped is told now that the chat knows their places, never before.
+      delivery.tellInterrupted();
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
       const homes = homeProblems(knownChannelKinds(), running(houses));
