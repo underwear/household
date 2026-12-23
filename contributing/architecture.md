@@ -126,10 +126,13 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   the gateway uses a new value at once (`app/pet-plane.ts`).
 - **A harness gone from its VM.** `app/harness-watch.ts` looks at every placed bot's and sideworker's VM each minute,
   and at once when a message to it is refused. The runtime says `exited` when the VM runs and its main job (the
-  harness) is over, whatever the harness: found so on two looks in a row, it asks a reload, which starts that VM's
-  harness again (`start`, the session going on). At most three starts in 30 minutes; then the owner is told once, and
-  only a start by something else (a restart, a reload) seen running gives a fresh budget. A bot that may not run now
-  (held, a paused workspace, a backup's hold, restarting or relaunching, being deleted) is neither counted nor started.
+  harness) is over, whatever the harness: found so on two looks in a row, that agent alone is started again on the
+  reload queue (`PetPlane.startExited`: a reconcile of that one VM, `start`, the session going on), never a whole
+  reload. Only starts that happened count, at most three in 30 minutes for a bot and its sideworkers together; then
+  the owner is told once, and nothing gives a budget back but the owner (a restart through the API, `house reload`)
+  or the agent leaving the watch: being seen running again (another's reload started it) does not. An agent that may
+  not run now (`harnessMayRecover`: held, a paused workspace, a backup's hold, restarting or relaunching, being
+  deleted) is neither counted nor started.
 - **Storage.** The bot's home is a host directory under `<state>/homes/`, kept across VM recreation and included in
   backups. A separate disk holds the VM's Docker data. Shared host folders are mounted at `/volumes/<name>`.
 - **Ownership.** VM names are `household.<house>.<pet>`, global to the machine; VMs are labelled with their

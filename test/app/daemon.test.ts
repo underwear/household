@@ -4421,11 +4421,12 @@ test("`/api/parked`: the admin's and the CLI's one way to parked data; replacing
   }
 });
 
-test("a harness that stopped inside its running VM is started again (its session going on), at most three times in half an hour; then its owner is told once", async () => {
+test("a harness that stopped inside its running VM is started again, that bot alone (its session going on), at most three times in half an hour; then its owner is told once, until a restart or reload of theirs", async () => {
   const { paths, config, runtime, lines, deps, channels } = setup();
   runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
+  await config.addPet("work", "other", { key: "claude" });
   await connect(config, "work");
   const clock = fakeClock();
   const daemon = await startDaemon({ ...deps, harnessClock: clock });
@@ -4433,44 +4434,66 @@ test("a harness that stopped inside its running VM is started again (its session
     const notices = channels.get("work")!.calls;
     notices.length = 0;
     const vm = runtime.containers.get("household.work.sibling")!;
-    const starts = () => runtime.calls.filter((call) => call === "start household.work.sibling").length;
+    const other = runtime.containers.get("household.work.other")!;
+    const starts = (name = "sibling") => runtime.calls.filter((call) => call === `start household.work.${name}`).length;
+    const reloads = () => lines.filter((line) => line.includes("reconciled:")).length;
+    const reloaded = reloads();
     /** A minute on, and the look it brings given time to settle. */
     const minute = async () => {
       clock.tick(60_000);
       await Bun.sleep(50);
     };
-    // Its harness's process ends; its VM runs on.
+    // Its harness's process ends; its VM runs on. The other bot's ended too, long ago, and Household gave up on it.
     vm.state = "exited";
     await minute();
     expect(starts()).toBe(0); // one look proves little
     await minute();
     await waitFor(() => starts() === 1 && vm.state === "running");
-    await waitFor(() => notices.includes("notice 🤖 Sibling: 🤖 Sibling started."));
-    expect(lines.some((line) => line.includes("bot work/sibling: its harness stopped in its running VM; starting it again (1 of 3 in 30 min)"))).toBe(true);
-    // No new VM, no new session: the same one, its harness started again.
+    await waitFor(() => notices.some((notice) => notice.endsWith("Sibling started.")));
+    await waitFor(() => lines.some((line) => line.includes("bot work/sibling: its harness had stopped in its running VM; started it again (1 of 3 in 30 min)")));
+    // That bot alone: no reload, nothing else started; no new VM, no new session.
+    expect(reloads()).toBe(reloaded);
+    expect(starts("other")).toBe(0);
     expect(runtime.calls.filter((call) => call.endsWith(" household.work.sibling"))).not.toContain("stop household.work.sibling");
     expect(runtime.containers.get("household.work.sibling")).toBe(vm);
-    // It keeps stopping: started again twice more, then left as it is and its owner told, once.
+    // It keeps stopping (the other one too): started again twice more, then left as it is and its owner told, once.
     for (const expected of [2, 3]) {
       vm.state = "exited";
+      other.state = "exited";
       await minute();
       await minute();
-      await waitFor(() => starts() === expected && vm.state === "running");
+      await waitFor(() => starts() === expected && vm.state === "running" && starts("other") === expected - 1 && other.state === "running");
     }
     notices.length = 0;
     vm.state = "exited";
+    other.state = "exited";
     for (let look = 0; look < 6; look++) await minute();
+    await waitFor(() => starts("other") === 3 && other.state === "running");
+    other.state = "exited";
+    for (let look = 0; look < 4; look++) await minute();
     expect(starts()).toBe(3);
+    expect(starts("other")).toBe(3);
     const gaveUp = notices.filter((notice) => notice.includes("its harness keeps stopping"));
-    expect(gaveUp).toEqual(["notice 🤖 Sibling: 🤖 Sibling: its harness keeps stopping. Household started it again 3 times in 30 minutes and leaves it stopped now; messages to it wait. Restart it once its problem is fixed: `house bot restart work sibling`, or Restart on its page in the admin."]);
-    // Started by its owner (a reload, say), it is watched again, with a fresh budget.
-    await callControl(paths.socket, "/reload");
+    expect(gaveUp).toContain("notice 🤖 Sibling: 🤖 Sibling: its harness keeps stopping. Household has started this bot's harness (or its sideworkers') again 3 times in 30 minutes and leaves it stopped now; messages to it wait. Restart it once its problem is fixed: `house bot restart work sibling`, or Restart on its page in the admin.");
+    expect(gaveUp).toHaveLength(2);
+    // Its owner restarts it: watched again, with a whole budget; the other bot stays as Household left it.
+    const api = (method: string, path: string, body?: unknown) => callControl<{ status: number }>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) });
+    expect((await api("POST", "/api/houses/work/pets/sibling/environment/restart", { mode: "now" }))!.status).toBe(200);
     expect(vm.state).toBe("running");
-    await minute();
+    const before = starts();
     vm.state = "exited";
     await minute();
     await minute();
-    await waitFor(() => starts() === 5 && vm.state === "running");
+    await waitFor(() => starts() === before + 1 && vm.state === "running");
+    for (let look = 0; look < 4; look++) await minute();
+    expect(starts("other")).toBe(3);
+    // Its owner's reload starts the other one, and gives it its budget back too.
+    await callControl(paths.socket, "/reload");
+    expect(other.state).toBe("running");
+    other.state = "exited";
+    await minute();
+    await minute();
+    await waitFor(() => starts("other") === 5 && other.state === "running");
   } finally { await daemon.stop(); }
 });
 
