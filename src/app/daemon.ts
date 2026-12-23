@@ -1,4 +1,5 @@
 import { ConnectorWrites } from "./connector-writes";
+import { ApprovalService } from "./approvals";
 import { approvalRunFile, basisBlobs, runLineageFile, type ApprovalStore } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { approvalCards } from "./approval-cards";
@@ -831,7 +832,9 @@ export async function startDaemon(deps: DaemonDeps) {
   const approvals = approvalCards(chat, () => timezone);
   /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
   const incarnationOf = (caller: { house: string; pet: string }) => records.incarnations.current(caller.house, caller.pet)?.id;
-  const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations);
+  /** Every approval's state goes through it: a decision, from a chat card or the admin, is taken there only. */
+  const approvalService = new ApprovalService({ store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs });
+  const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
   /** The connectors and sources of bots' tools that failed on their own, with why: status, doctor and the admin show them. */
   const providerHealth = new ProviderHealth();
   /** The agent API's handler: built at the start; what a reload asks to try again the tool providers that failed. */
@@ -2252,7 +2255,7 @@ export async function startDaemon(deps: DaemonDeps) {
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
   }, { log: (line) => events.error(line), secrets: () => savedSecrets() });
-  /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim. */
+  /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim (none if it fails). */
   let approvalBlobs: ApprovalBlobStore | undefined;
   /**
    * The start's claim on what an earlier run left, now that this daemon is the only one (the socket above is the
@@ -2261,16 +2264,18 @@ export async function startDaemon(deps: DaemonDeps) {
    * closes what its own records left under way.
    */
   const claimStart = () => {
-    approvalBlobs = new ApprovalBlobStore(approvalBlobsFile(paths.stateDir));
-    for (const warning of approvalBlobs.fileWarnings) events.warn(warning);
+    // A blobs' file that cannot be opened never stops the start: what needs blobs is cancelled, the rest goes on.
+    try { approvalBlobs = new ApprovalBlobStore(approvalBlobsFile(paths.stateDir)); }
+    catch (error) { events.error(`approvals' blobs could not be opened (${(error as Error).message}): changes waiting with files or emails are cancelled`); }
+    for (const warning of approvalBlobs?.fileWarnings ?? []) events.warn(warning);
     const blobs = approvalBlobs;
     const claimed = records.approvals.claimStart({
       lineage: runLineageFile(approvalRunFile(paths.stateDir)), now: Date.now(),
       // No provider runs its approvals by name yet (P2.6): every one kept so far is not durable, and ends.
       provider: () => true, operation: () => true,
-      blobs: (record) => blobs.holds(record.id, basisBlobs(record)),
+      blobs: (record) => (blobs ? blobs.holds(record.id, basisBlobs(record)) : basisBlobs(record).length === 0),
     });
-    blobs.sweep(records.approvals.openIds());
+    blobs?.sweep(records.approvals.openIds());
     for (const { id, state, reason } of claimed.ended) events.info(`approval ${id.slice(0, 8)}: ${state} as Household started (${reason})`);
     for (const connector of connectors) connector.claimStart?.();
   };
@@ -2433,6 +2438,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await monitoring?.stop();
       crons?.stop();
       connectorWrites.stop();
+      approvalService.stop();
       for (const connector of connectors) connector.stop();
       await houseInboxes.stop();
       lifecycles?.stop();

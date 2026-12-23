@@ -177,8 +177,21 @@ export interface OwnerCard<S> {
    * leaves the card to that, so it is edited once, straight to how it ended; only an interim answer shows at once.
    */
   endedElsewhere?: boolean;
-  /** The card is up: its handle, to rewrite it later (`rewrite`), after it is answered. */
-  posted?(notice: PostedNotice): void;
+  /** The card is up: its handle, to rewrite it later (`rewrite`), after it is answered, and how to end it with no state kept. */
+  posted?(notice: PostedCard): void;
+}
+
+/**
+ * An owner card as posted: its handle (`PostedNotice`), and what ending it later needs with nothing kept in memory
+ * (a restart in between): its channel's key, its first post and whether it was split over several, its headline (all
+ * given by `Chat.ownerCard`; a test's card may give its handle only).
+ */
+export interface PostedCard extends PostedNotice {
+  channel?: string;
+  start?: PostRef;
+  split?: boolean;
+  headline?: string;
+  format?: "plain" | "html";
 }
 
 /** A card's first line as plain text (its title): what a notice of its result is headed with. */
@@ -798,7 +811,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       start = refs[0];
       split = refs.length > 1;
       keep(this.ownerCards, posted, () => this.ownerCards.set(posted, { channel, pet: who, place: spot.place, format: card.format, headline, split, start: refs[0]! }));
-      try { card.posted?.({ place: spot.place.id, ref: posted }); } catch { /* the card goes on without it */ }
+      try { card.posted?.({ place: spot.place.id, ref: posted, channel: spot.key, start: refs[0]!, split, headline, format: card.format ?? "plain" }); } catch { /* the card goes on without it */ }
       // Cancellation or a reload may win while Telegram is posting the card.
       if (settled || !this.channels.accepts(house, spot.key, channel)) {
         finish();

@@ -2118,7 +2118,8 @@ test("an owner card tells its handle once it is up, to rewrite it after it is an
   const card: OwnerCard<"pending" | "yes"> = { text: "Run?", format: "html", start: "pending", view: (s) => s === "pending" ? { choices: [["Run"]] } : { outcome: "Ran" }, press: () => "yes", posted: (notice) => { handle = notice; } };
   void chat.ownerCard("work", "sibling", card, new AbortController().signal);
   await waitFor(() => handle !== undefined);
-  expect(handle).toEqual({ place: SIBLING, ref: expect.any(String) });
+  // And what ends it later with nothing kept in memory: its channel, first post, whether split, headline and format.
+  expect(handle).toEqual({ place: SIBLING, ref: expect.any(String), channel: "telegram-private:1", start: expect.any(String), split: false, headline: "Run?", format: "html" });
   expect(opened[0]!.calls[0]).toContain("notice 🤖 Sibling: Run?");
   await chat.stop();
 });

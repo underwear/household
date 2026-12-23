@@ -2,12 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
 import { approvalCard, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
-import type { PostedNotice } from "../core/channel";
+import type { StoredCard } from "../core/approval-records";
+import { ApprovalService, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
 import { APPROVAL_STATES, type ApprovalState } from "../core/approval-records";
-import type { ApprovalChange, ApprovalStore, StoredApproval } from "../infra/approval-store";
-import type { Admission, OwnerCard } from "./chat";
-import type { Admission as GateAdmission, CallerGate } from "./revocations";
+import type { ApprovalStore, StoredApproval } from "../infra/approval-store";
+import type { Admission, OwnerCard, PostedCard } from "./chat";
+import type { CallerGate } from "./revocations";
 import { GOOGLE_OPERATIONS } from "../infra/google/operations";
 import { SLACK_OPERATIONS } from "../infra/slack/operations";
 import { MICROSOFT_OPERATIONS } from "../infra/microsoft/operations";
@@ -34,8 +35,20 @@ export interface ConnectorWriteView {
 interface Write extends ConnectorWriteView { house: string; pet: string; key: string; fingerprint: string; result?: unknown; incarnation?: string }
 /** What a deleted bot's records from before incarnations are stamped with: no live incarnation is ever this. */
 const RETIRED = "retired";
+/**
+ * What a card asking for a change takes its owner's press through (`decide`: the approvals' service, which claims it or
+ * says why not), and where it says it is up (`posted`: kept with the record, to close it later).
+ */
+export interface ApprovalCardHooks {
+  decide(answer: "approved" | "denied", by?: Pick<DecisionBy, "channel" | "person">): Promise<DecisionResult>;
+  posted(card: Omit<StoredCard, "run" | "reposts">): void;
+}
 export interface ConnectorWriteApproval {
-  ask(caller: PetIdentity, write: ConnectorWriteView, signal: AbortSignal, at?: Admission): Promise<"approved" | "denied" | undefined>;
+  /**
+   * Its card, put to the owner. `hooks`: its presses go through the approvals' service (a card without them answers
+   * as before: the service takes the answer it resolves to).
+   */
+  ask(caller: PetIdentity, write: ConnectorWriteView, signal: AbortSignal, at?: Admission, hooks?: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
   /** Where its card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while the change is prepared. */
   admit?(caller: PetIdentity): Admission;
   /** A change the owner was asked for is over, whichever way (made, denied, expired, failed, unknown): its card says so. */
@@ -54,7 +67,7 @@ const VIEW_STATE: Record<ApprovalState, ConnectorWriteView["state"]> = {
   preparing: "pending", pending: "pending", executing: "executing", done: "succeeded", failed: "cancelled", unknown: "unknown", denied: "denied", cancelled: "cancelled", expired: "cancelled",
 };
 /** The change a record of this service is: undefined for a record of another provider. */
-function writeOf(record: StoredApproval, approved: boolean): Write | undefined {
+function writeOf(record: StoredApproval): Write | undefined {
   const provider = kindOf(record.provider);
   if (!provider || record.keyNamespace !== "writes") return undefined;
   const { label, preview } = record.data as { label?: unknown; preview?: unknown };
@@ -62,8 +75,8 @@ function writeOf(record: StoredApproval, approved: boolean): Write | undefined {
     id: record.id, provider, connection: record.connection ?? "", account: record.account, operation: record.operation, params: record.params,
     state: VIEW_STATE[record.state], expiresAt: new Date(record.expiresAt).toISOString(), ...(record.detail !== undefined ? { detail: record.detail } : {}),
     ...(preview !== undefined ? { preview: preview as ApprovalPreview } : {}), ...(typeof label === "string" ? { label } : {}),
-    // The owner approved it (a chat's answer kept with it, or one this run holds while it is checked again).
-    ...(approved || (record.decidedBy !== undefined && record.decidedBy.via !== "policy") ? { approved: true as const } : {}),
+    // The owner approved it: decided by them, and not a denial (what happens after is its result).
+    ...(record.decidedBy !== undefined && record.decidedBy.via !== "policy" && record.state !== "denied" ? { approved: true as const } : {}),
     house: record.house, pet: record.agent, key: record.idempotencyKey, fingerprint: record.requestHash,
     ...(record.result !== undefined ? { result: record.result } : {}), ...(record.incarnation !== undefined ? { incarnation: record.incarnation } : {}),
   };
@@ -114,12 +127,30 @@ const cardOf = (write: ConnectorWriteView, now: number) => approvalCard(write.pr
  * answered, the card keeps what it asked (without its expiry) and ends with the answer. `posted`: the card's handle,
  * to end it with the change's result once it is over (`connectorWriteResult`).
  */
-export function connectorWriteCard(write: ConnectorWriteView, now = Date.now(), posted?: (notice: PostedNotice) => void): OwnerCard<"pending" | "approved" | "denied"> {
+export function connectorWriteCard(write: ConnectorWriteView, now = Date.now(), posted?: (notice: PostedCard) => void, decide?: ApprovalCardHooks["decide"]): OwnerCard<"pending" | "approved" | "denied" | "closed"> {
   const card = cardOf(write, now);
+  /** Why its last press was not taken, under its buttons (a provider not working); what it says once it is over elsewhere. */
+  let note: string | undefined, closed = "";
   return {
     text: card.text, format: "html", start: "pending",
-    view: state => state === "pending" ? { choices: [[card.approve], [card.deny]], text: card.text } : (state === "approved" ? { outcome: card.working, text: card.body, interim: true } : { outcome: card.outcome("denied"), text: card.body }),
+    view: state => state === "pending" ? { choices: [[card.approve], [card.deny]], text: card.text, ...(note !== undefined ? { note } : {}) }
+      : state === "approved" ? { outcome: card.working, text: card.body, interim: true }
+      : state === "closed" ? { outcome: closed, text: card.body, interim: true }
+      : { outcome: card.outcome("denied"), text: card.body },
     press: (state, index) => state !== "pending" ? state : index === 0 ? "approved" : index === 1 ? "denied" : state,
+    // Its press goes through the approvals' service: taken (claimed or denied), refused with why (it stays, or it is
+    // over: decided elsewhere, expired), or taken and then ended by a check.
+    ...(decide ? {
+      act: async (state: "pending" | "approved" | "denied" | "closed", index: number) => {
+        if (state !== "pending" || (index !== 0 && index !== 1)) return state;
+        const result = await decide(index === 0 ? "approved" : "denied");
+        if ("taken" in result) return result.taken;
+        if ("ended" in result) { closed = result.detail; return "closed" as const; }
+        if (result.closed) { closed = result.words; return "closed" as const; }
+        note = result.words;
+        return "pending" as const;
+      },
+    } : {}),
     cancelledText: () => `${card.body}\n\n${html(card.outcome("closed"))}`,
     ...(posted ? { posted } : {}),
   };
@@ -142,41 +173,32 @@ export function connectorWriteResult(write: ConnectorWriteView, at: Date, timezo
 }
 
 /**
- * Durable, single-use approvals of connectors' changes, kept as stored approvals (`ApprovalStore`). No write is retried
- * after a crash or an uncertain result: a start ends what was waiting or under way (`ApprovalStore.claimStart`, after
- * the single-instance guard), never this service as it is made. Its records are not durable yet: an in-run
- * continuation executes each, so a restart cancels what waited.
+ * Single-use approvals of connectors' changes, kept as stored approvals and moved through the approvals' service
+ * (`ApprovalService`): a decision, from the chat card or anywhere else, is taken there only. No write is retried after
+ * a crash or an uncertain result: a start ends what was waiting or under way (`ApprovalStore.claimStart`, after the
+ * single-instance guard). Its records are not durable yet: its continuation in this run executes each.
  */
 export class ConnectorWrites {
   private jobs = new Map<string, Promise<unknown>>();
-  private active = new Map<string, AbortController>();
-  /** Changes the owner approved that are being checked again: approved, not claimed yet (no stored «approved»). */
-  private approvedNow = new Set<string>();
   private stopped = false;
   private readonly store: ApprovalStore;
+  private readonly service: ApprovalService;
   /**
    * `records`: where the approvals are kept (the database's). `incarnation`: the caller's live incarnation: a change is
    * its bot's, not its name's. A bot made again under a deleted one's name sees none of its changes, nor replays them;
-   * the owner's record of them stays.
+   * the owner's record of them stays. `service`: the approvals' service the daemon shares (its own one, unless given).
    */
-  constructor(records: { readonly approvals: ApprovalStore }, private approval?: ConnectorWriteApproval, private now = Date.now, private lifetimeMs = 600_000, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate) {
+  constructor(records: { readonly approvals: ApprovalStore }, private approval?: ConnectorWriteApproval, private now = Date.now, private lifetimeMs = 600_000, private incarnation: (caller: PetIdentity) => string | undefined = () => undefined, private gate?: CallerGate, service?: ApprovalService) {
     this.store = records.approvals;
+    this.service = service ?? new ApprovalService({ store: records.approvals, now });
   }
   /** Every change of this service, as kept now (another provider's records are not its own). */
   private writes(filter?: { house: string; agent: string }): Write[] {
-    return this.store.list(filter).flatMap((record) => writeOf(record, this.approvedNow.has(record.id)) ?? []);
+    return this.store.list(filter).flatMap((record) => writeOf(record) ?? []);
   }
   private find(id: string): Write | undefined {
     const record = this.store.get(id);
-    return record ? writeOf(record, this.approvedNow.has(record.id)) : undefined;
-  }
-  /** The record's state moved (only from `from`) with `change`; the change's view as it is then. */
-  private moved(w: Write, from: readonly ApprovalState[], change: ApprovalChange): void {
-    const next = this.store.update(w.id, from, change, this.now());
-    if (!next) throw new HouseholdError(`Connector change ${w.id} changed meanwhile. Nothing more was done.`);
-    const now = writeOf(next, this.approvedNow.has(next.id));
-    if (now) Object.assign(w, { state: now.state, ...(now.detail !== undefined ? { detail: now.detail } : {}) });
-    if (next.state === "done" || next.state === "failed" || next.state === "unknown" || next.state === "denied" || next.state === "cancelled" || next.state === "expired") this.store.prune(this.now());
+    return record ? writeOf(record) : undefined;
   }
   private prior(w: Write): unknown {
     if (w.state === "succeeded") return structuredClone(w.result);
@@ -193,7 +215,7 @@ export class ConnectorWrites {
     const w = this.find(id);
     if (!w || !this.mine(w, caller) || !accessible(w.provider, w.connection)) throw new HouseholdError("Connector change unavailable to this bot");
     if (w.state !== "pending") return { cancelled: false, state: w.state };
-    this.active.get(id)?.abort();
+    this.service.withdraw(id);
     return { cancelled: true, state: "cancelled" };
   }
   /**
@@ -215,15 +237,16 @@ export class ConnectorWrites {
     const key = digest([input.caller.house, input.caller.pet, input.provider, input.connection, input.clientRequestId]);
     const fingerprint = digest([input.operation, input.params]);
     const stored = this.store.byKey("writes", key);
-    const prior = stored ? writeOf(stored, this.approvedNow.has(stored.id)) : undefined;
+    const prior = stored ? writeOf(stored) : undefined;
     // Another incarnation's under the same name: never replayed to this one, nothing of it said.
     if (prior && !this.mine(prior, input.caller)) throw new HouseholdError("clientRequestId was already used; choose another for this change");
     if (prior) {
       if (prior.fingerprint !== fingerprint) throw new HouseholdError("clientRequestId was already used for different parameters");
+      // Under way in this run: the replay waits for it (its job); else it is answered as it ended.
       return (this.jobs.get(prior.id) ?? Promise.resolve().then(() => this.prior(prior))) as Promise<T>;
     }
     if (this.store.used("writes", key)) throw new HouseholdError("clientRequestId was already used; its history expired. No change was retried.");
-    if (this.active.size >= 20) throw new HouseholdError("Too many connector approvals in progress");
+    if (this.jobs.size >= 20) throw new HouseholdError("Too many connector approvals in progress");
     let params = structuredClone(input.review ?? input.params);
     if (Buffer.byteLength(JSON.stringify(params)) > 128 * 1024) {
       if (input.requireApproval !== false) throw new HouseholdError("This change is too large to review in a chat. Split it into smaller changes.");
@@ -233,29 +256,34 @@ export class ConnectorWrites {
     const asked = input.requireApproval !== false;
     const created = this.now();
     const w: Write = { id: randomUUID(), provider: input.provider, connection: input.connection, account: input.account, ...(input.label ? { label: input.label } : {}), operation: input.operation, params, state: "pending", expiresAt: new Date(created + this.lifetimeMs).toISOString(), ...input.caller, key, fingerprint, ...(incarnation ? { incarnation } : {}) };
-    this.store.insert({
+    // Its connector's own gate when it gave one (`gate`: none admitted while that connector is not working), else the
+    // one every connector shares.
+    const own = input.gate ?? this.gate;
+    const executor: InRunExecutor = {
+      // Its connector not working (its own gate refuses one the shared gate admits): not decided now, it waits.
+      unavailable: () => (input.gate && this.gate && input.gate.revoked(input.caller) && !this.gate.revoked(input.caller) ? "Its connector is not working now: try again once it works. Nothing was done." : undefined),
+      // What was reviewed is still what would be changed (a draft not edited since): otherwise nothing is done.
+      ...(input.recheck ? { recheck: input.recheck } : {}),
+      authorize: () => {
+        input.validate();
+        if (admitted && own && !own.admitted(admitted)) throw new HouseholdError("Its bot lost its access meanwhile. Nothing changed.");
+      },
+      execute: (signal) => input.execute(signal),
+    };
+    this.service.create({
       id: w.id, provider: providerOf(input.provider), operation: input.operation, operationVersion: 1, house: input.caller.house, agent: input.caller.pet,
       ...(incarnation ? { incarnation } : {}), connection: input.connection, accountId: "", account: input.account, policy: asked ? "approval" : "auto",
       durable: false, keyNamespace: "writes", idempotencyKey: key, requestHash: fingerprint, params, fingerprint: "", state: "preparing",
-      cards: [], run: this.store.run, createdAt: created, updatedAt: created, expiresAt: created + this.lifetimeMs, data: input.label ? { label: input.label } : {},
-    });
-    const controller = new AbortController(); this.active.set(w.id, controller);
-    // Its admission ending aborts this change (its own controller): a listener taken off as the job ends, never the
-    // long-lived admission signal combined into another.
-    const revoked = () => controller.abort();
-    if (admitted?.signal.aborted) controller.abort();
-    else admitted?.signal.addEventListener("abort", revoked, { once: true });
-    const combined = AbortSignal.any([input.signal, controller.signal]);
-    const job = this.perform(w, input, controller, combined, at, admitted);
+      cards: [], run: this.service.run, createdAt: created, updatedAt: created, expiresAt: created + this.lifetimeMs, data: input.label ? { label: input.label } : {},
+    }, executor, [input.signal, ...(admitted ? [admitted.signal] : [])]);
+    const job = this.perform(w, input, asked, at);
     this.jobs.set(w.id, job);
-    return job.finally(() => { admitted?.signal.removeEventListener("abort", revoked); this.jobs.delete(w.id); this.active.delete(w.id); this.approvedNow.delete(w.id); }) as Promise<T>;
+    return job.finally(() => { this.jobs.delete(w.id); }) as Promise<T>;
   }
-  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; requireApproval?: boolean; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T>; gate?: CallerGate }, controller: AbortController, signal: AbortSignal, at?: Admission, admitted?: GateAdmission) {
-    const timer = setTimeout(() => controller.abort(), Math.max(0, Date.parse(w.expiresAt) - this.now()));
-    let abort!: () => void;
-    const asked = input.requireApproval !== false;
-    /** Its last state as kept: what an end moves it from. */
-    const open: readonly ApprovalState[] = ["preparing", "pending"];
+  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; validate: () => void }, asked: boolean, at?: Admission): Promise<T> {
+    const ended = this.service.ended(w.id)!;
+    const signal = this.service.signal(w.id);
+    let abort: (() => void) | undefined;
     try {
       signal.throwIfAborted();
       const cancelled = new Promise<undefined>(resolve => { abort = () => resolve(undefined); signal.addEventListener("abort", abort, { once: true }); });
@@ -264,69 +292,59 @@ export class ConnectorWrites {
         signal.throwIfAborted(); input.validate();
         if (Buffer.byteLength(JSON.stringify(prepared)) > 128 * 1024) throw new HouseholdError("This change is too large to review in a chat. Split it into smaller changes.");
         w.params = structuredClone(prepared);
-        this.moved(w, ["preparing"], { params: w.params });
+        this.service.prepared(w.id, { params: w.params });
       }
       if (input.preview) {
         // Its connector's words only when they show every parameter: otherwise the generic card, which shows all.
         try {
           const preview = input.preview(w.params);
-          if (preview && showsAll(preview, w.params)) { w.preview = preview; this.moved(w, ["preparing"], { data: { ...(w.label ? { label: w.label } : {}), preview } }); }
+          if (preview && showsAll(preview, w.params)) { w.preview = preview; this.service.prepared(w.id, { data: { ...(w.label ? { label: w.label } : {}), preview } }); }
         } catch { /* the generic card */ }
       }
-      if (asked) this.moved(w, ["preparing"], { state: "pending" });
-      const answer = !asked ? "approved" : await Promise.race([this.approval?.ask(input.caller, view(w), signal, at), cancelled]);
-      if (answer !== "approved" || signal.aborted || this.now() >= Date.parse(w.expiresAt)) {
-        this.moved(w, open, {
-          // Unanswered in its time: expired (its view, as before, says cancelled).
-          state: answer === "denied" && !signal.aborted ? "denied" : this.now() >= Date.parse(w.expiresAt) && w.state === "pending" ? "expired" : "cancelled",
-          detail: signal.aborted ? "Approval expired, access was revoked or the call was cancelled." : "No owner approval was granted. Nothing changed.",
-        });
-        if (asked) this.settle(input.caller, w);
-        return this.prior(w);
-      }
-      /** When the owner decided: what its expiry is measured at (a slow check after it never turns it into an expiry). */
-      const decidedAt = this.now();
-      if (asked) { this.approvedNow.add(w.id); w.approved = true; }
-      clearTimeout(timer);
-      input.validate(); signal.throwIfAborted();
-      // What was reviewed is still what would be changed (a draft not edited since): otherwise nothing is done.
-      await input.recheck?.(signal);
-      signal.throwIfAborted();
-      // Its connector's own gate when it gave one (`gate`: none admitted while that connector is not working), else
-      // the one every connector shares.
-      const own = input.gate ?? this.gate;
-      if (admitted && own && !own.admitted(admitted)) throw new HouseholdError("Its bot lost its access meanwhile. Nothing changed.");
-      // Claimed: from here on it may have happened, and it never runs again.
-      if (asked) {
-        if (!this.store.claim(w.id, { fingerprint: "", lockedAt: decidedAt, decidedBy: { via: "chat" }, at: this.now() })) throw new HouseholdError("This change was no longer waiting for approval. Nothing changed.");
-        w.state = "executing";
-      } else this.moved(w, ["preparing"], { state: "executing", decidedBy: { via: "policy" }, decidedAt });
-      const result = await input.execute(signal);
-      w.result = result;
-      this.moved(w, ["executing"], { state: "done", result });
-      if (asked) this.settle(input.caller, w);
-      return result;
     } catch (error) {
-      const current = this.store.get(w.id)?.state;
-      if (current === "executing") {
-        this.moved(w, ["executing"], { state: "unknown", detail: "The change may have happened. Inspect the account; this request will never execute again." });
-      } else if (current === "preparing" || current === "pending") {
-        // After the owner's approval, why it did not go on, in the words a HouseholdError has for it.
-        const detail = w.approved && error instanceof HouseholdError ? error.message : w.approved && signal.aborted ? "access was revoked or the call was cancelled. Nothing changed." : "Approval could not be completed. Nothing changed.";
-        this.moved(w, open, { state: "cancelled", detail, ...(w.approved ? { decidedBy: { via: "chat" as const }, decidedAt: this.now() } : {}) });
-      }
-      // Every end of a change the owner was asked about goes on its card (one never asked has none: no entry).
-      if (asked) this.settle(input.caller, w);
-      if (w.state === "unknown") return this.prior(w);
-      if (error instanceof HouseholdError) throw error;
-      return this.prior(w);
-    } finally { clearTimeout(timer); if (abort) signal.removeEventListener("abort", abort); controller.abort(); }
+      // Its preparation failed, or it was withdrawn meanwhile: nothing done, said on its card when it was asked for one.
+      this.service.cancel(w.id, "Approval could not be completed. Nothing changed.", error);
+      return this.finish(w, await ended, asked);
+    } finally { if (abort) signal.removeEventListener("abort", abort); }
+    if (!asked) return this.finish(w, await this.service.runAuto(w.id), asked);
+    if (this.service.ask(w.id)) void this.askOwner(w, input.caller, signal, at);
+    return this.finish(w, await ended, asked);
+  }
+  /**
+   * Its card, put to the owner: a press goes through the approvals' service (`hooks.decide`); a card that answers
+   * without it (no hooks taken) has its answer taken by the service the same way. No card (no chat, closed, refused):
+   * withdrawn, unless it is decided elsewhere meanwhile.
+   */
+  private async askOwner(w: Write, caller: PetIdentity, signal: AbortSignal, at?: Admission): Promise<void> {
+    let pressed = false;
+    const hooks: ApprovalCardHooks = {
+      decide: (answer, by) => { pressed = true; return this.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by }); },
+      posted: (card) => this.service.cardPosted(w.id, card),
+    };
+    let answer: "approved" | "denied" | undefined, failure: unknown;
+    try { answer = await this.approval?.ask(caller, view(w), AbortSignal.any([signal, this.service.askingSignal(w.id)]), at, hooks); }
+    catch (error) { failure = error; }
+    if ((answer === "approved" || answer === "denied") && !pressed) await this.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat" });
+    else if (answer === undefined) this.service.cancel(w.id, failure === undefined ? "No owner approval was granted. Nothing changed." : "Approval could not be completed. Nothing changed.", failure);
+  }
+  /** How the bot's call ends: its result once done; the error that ended it before; else what its record says. */
+  private finish<T>(w: Write, end: ApprovalEnd, asked: boolean): T {
+    const now = writeOf(end.record) ?? w;
+    Object.assign(w, { state: now.state, ...(now.detail !== undefined ? { detail: now.detail } : {}), ...(now.approved ? { approved: true } : {}) });
+    // Every end of a change the owner was asked about goes on its card (one never asked has none: no entry).
+    if (asked) this.settle({ house: w.house, pet: w.pet }, now);
+    if (end.record.state === "done") return (end.result !== undefined ? end.result : structuredClone(end.record.result)) as T;
+    if (end.record.state === "cancelled" && end.error instanceof HouseholdError) throw end.error;
+    return this.prior(now) as T;
   }
   /** Its card says how the change ended; a card that cannot be written to keeps its answer. */
   private settle(caller: PetIdentity, w: Write) {
     try { this.approval?.settled?.(caller, view(w)); } catch { /* the change's record is what counts */ }
   }
-  stop() { this.stopped = true; for (const controller of this.active.values()) controller.abort(); }
+  stop() {
+    this.stopped = true;
+    for (const id of this.jobs.keys()) this.service.withdraw(id);
+  }
   /**
    * A deleted bot's changes (of its incarnation `incarnation`, and its name's from before incarnations): those waiting
    * for approval are withdrawn (their cards close, nothing changes); one being carried out finishes as it would. All stay
@@ -336,7 +354,7 @@ export class ConnectorWrites {
   forgetBot(house: string, pet: string, incarnation?: string) {
     const own = (w: Write) => w.house === house && w.pet === pet && (w.incarnation === undefined || w.incarnation === incarnation);
     const items = this.writes({ house, agent: pet });
-    for (const w of items) if (own(w) && w.state === "pending") this.active.get(w.id)?.abort();
+    for (const w of items) if (own(w) && w.state === "pending") this.service.withdraw(w.id);
     this.store.transaction(() => {
       for (const w of items) if (own(w) && w.incarnation === undefined) this.store.update(w.id, APPROVAL_STATES, { incarnation: incarnation ?? RETIRED }, this.now());
     });
