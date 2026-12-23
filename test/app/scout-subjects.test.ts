@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { agentSubjects, type PlacedPet } from "../../src/app/agents";
-import { utilitySubject } from "../../src/app/claude-signins";
+import { utilitySubject } from "../../src/app/credential-sources";
+import { SIGNIN_HOSTS } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { houseSubject, routeProxyLog } from "../../src/app/daemon";
 import { decide } from "../../src/core/egress";
 import type { House } from "../../src/core/household";
@@ -31,7 +32,7 @@ test("only a pet with a network of its own is an agent subject: a scout, never a
 test("the gateway's decisions for a bot, a sideworker, a scout and a sign-in VM, from the rules the daemon builds", () => {
   const house = { name: "work", network: { allow: [{ host: "github.com", port: 443 }] } } as unknown as House;
   const pets = [bot, sideworker, scout];
-  const rules = [houseSubject(house, pets), ...agentSubjects(pets, () => true), utilitySubject("u-1")];
+  const rules = [houseSubject(house, pets), ...agentSubjects(pets, () => true), utilitySubject("u-1", SIGNIN_HOSTS)];
   const targets = ["api.anthropic.com:443", "github.com:443", "omega.naturgy.es:443", "deb.debian.org:443", "platform.claude.com:443"];
   const callers = [["work", "sibling"], ["work", "helper"], ["work", "sc-1"], ["household-auth", "u-1"], ["household-auth", "u-2"]] as const;
   const table = Object.fromEntries(callers.map(([h, p]) => [`${h}/${p}`, targets.map(target => {

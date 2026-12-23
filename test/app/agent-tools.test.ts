@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentRoutes, chatTools } from "../../src/app/agent-routes";
-import { UTILITY_SUBJECT } from "../../src/app/claude-signins";
+import { UTILITY_SUBJECT } from "../../src/app/credential-sources";
 import { Scouts } from "../../src/app/scouts";
 import { Sideworkers } from "../../src/app/sideworkers";
 import { agentDirectory, BOT_ONLY_TOOLS, SCOUT_ONLY_TOOLS } from "../../src/core/agent-profile";

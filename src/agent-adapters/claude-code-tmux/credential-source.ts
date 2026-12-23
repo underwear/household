@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
-  checkCode, credentialsFile, finishLogin, parseCredentials, parseSigninMarker, renew, SIGNIN_PREFIX, startLogin,
-  type ClaudeAccount, type ClaudeCredentials, type VmExec,
-} from "../agent-adapters/claude-code-tmux/signin";
-import type { AgentSubject } from "../core/egress";
-import { HouseholdError } from "../core/errors";
-import type { SubjectSpec } from "./gateway";
+  checkCode, credentialsFile, finishLogin, parseCredentials, parseSigninMarker, renew, SIGNIN_MARKER, SIGNIN_PREFIX, startLogin,
+  type ClaudeAccount, type ClaudeCredentials,
+} from "./signin";
+import type { CodeSignin, CredentialSource, CredentialSourceDeps, LiveCredentialSource, PendingSignin, SigninPhase, SigninProgress, SigninVm } from "../../core/credential-source";
+import { namesSource } from "../../core/credential-source";
+import { HouseholdError } from "../../core/errors";
+import { claudeCodeTmux } from ".";
 
 /*
  * Household's Claude sign-ins (`claude-signin:` keys): made by Claude Code in a throwaway VM, kept here, renewed by
@@ -16,29 +17,11 @@ import type { SubjectSpec } from "./gateway";
  * One sign-in has one keeper: every renewal kills the tokens before it, so nothing else may hold them.
  */
 
-/** Where the sign-ins live: beside the config, one folder per key (`<key>/credentials.json`, `<key>/account.json`). */
-export const CLAUDE_AUTH_DIR = "claude-auth";
-export const claudeAuthRoot = (configFile: string) => join(dirname(configFile), CLAUDE_AUTH_DIR);
-
-/** The house Household's own sign-in VMs are under, as the gateway knows them (`utilitySubject`): a name no workspace may take. */
-export const UTILITY_SUBJECT = "household-auth";
-
 /**
  * What a sign-in VM may reach: Claude's sign-in and token hosts (Claude Code's own OAuth: platform.claude.com's
  * token endpoint, api.anthropic.com's profile), nothing else. Tunnelled, never intercepted: Household reads nothing.
  */
 export const SIGNIN_HOSTS = ["platform.claude.com", "api.anthropic.com", "claude.ai", "claude.com"].map((host) => ({ host, port: 443 }));
-
-/**
- * Sign-in VM `pet`'s network subject: its own (`utility`), under the name Household keeps for them, reaching Claude's
- * sign-in hosts alone; never a workspace's, nor a scout's.
- */
-export function utilitySubject(pet: string): SubjectSpec & { subject: AgentSubject } {
-  return { subject: { kind: "agent", house: UTILITY_SUBJECT, pet, role: "utility" }, policy: { kind: "allowlist", allow: SIGNIN_HOSTS }, intercept: [] };
-}
-
-/** A VM of the claude harness's image, booted for one sign-in or renewal and removed after. */
-export interface SigninVm { exec: VmExec; close(): Promise<void> }
 
 /** What the owner sees of a sign-in: whose it is and until when. */
 export interface SigninInfo extends ClaudeAccount {
@@ -148,20 +131,14 @@ export class SigninState {
   reset(key: string): void { this.retryAt.delete(key); this.foreign.delete(key); }
 }
 
-/** A sign-in under way: the link the person opens, waiting for the code they bring back. */
-export interface PendingSignin { id: string; key: string; url: string; startedAt: number }
-
-/**
- * How far a sign-in's start has got: getting the VM's image (the first one downloads it, over a gigabyte), booting
- * the VM, then Claude Code's own login giving its link.
+/*
+ * How far a sign-in's start has got (`SigninPhase`): getting the VM's image (the first one downloads it, over a
+ * gigabyte), booting the VM, then Claude Code's own login giving its link.
  */
-export type SigninPhase = "image" | "booting" | "login";
-export interface SigninProgress { phase: SigninPhase; since: number; startedAt: number }
-
 const SIGNIN_TTL_MS = 10 * 60_000;
 
 /** Sign-ins under way and done: each in its own throwaway VM, the code typed back into Claude Code's own login. */
-export class ClaudeSignins {
+export class ClaudeSignins implements CodeSignin {
   private readonly pending = new Map<string, PendingSignin & { vm: SigninVm; timer: ReturnType<typeof setTimeout> }>();
   /** Starts under way, one per key: a second start joins it (a click again, a page opened again), never a second VM. */
   private readonly starting = new Map<string, { promise: Promise<PendingSignin>; progress: SigninProgress; cancelled: boolean }>();
@@ -381,4 +358,53 @@ export function signinReminder(key: string, info: Pick<SigninInfo, "endsAt" | "e
   const days = Math.ceil(left / DAY_MS);
   const when = new Date(info.endsAt).toLocaleDateString("en", { day: "numeric", month: "short" });
   return { day, text: `Claude sign-in <b>${key}</b>${info.email ? ` (${escapeHtml(info.email)})` : ""} ends ${days === 1 ? "tomorrow" : `in ${days} days`}, on ${when}: Claude asks for a new sign-in about monthly. ${again}` };
+}
+
+/** Household's Claude sign-ins, as their harness declares them. */
+export const claudeSignin: CredentialSource = {
+  id: "claude-signin",
+  harness: claudeCodeTmux.name,
+  marker: SIGNIN_MARKER,
+  provider: "anthropic",
+  service: "Claude",
+  // One folder per key (`<key>/credentials.json`, `<key>/account.json`).
+  folder: "claude-auth",
+  vmHosts: SIGNIN_HOSTS,
+  backup: { kind: "excluded", why: "each renewal (every few hours) kills the tokens before it, so a copy is dead within hours" },
+  start: startClaudeSignins,
+};
+
+/** The sign-ins started: their store, their one job per key at a time, the sign-ins under way and their keeper. */
+function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
+  const store = new SigninStore(deps.root);
+  const state = new SigninState();
+  const launch = (mode: "signin" | "renew", progress?: (phase: SigninPhase) => void): Promise<SigninVm> =>
+    deps.launch ? deps.launch(mode, progress) : Promise.reject(new HouseholdError("this Household boots no sign-in VMs here"));
+  const signins = new ClaudeSignins({
+    store,
+    state,
+    launch: (progress) => launch("signin", progress),
+    // A sign-in may replace only a sign-in: never quietly another kind of key (and its bots' harness with it).
+    refuse: async (name) => {
+      const existing = await deps.keys.find(name);
+      return existing && !namesSource(claudeSignin, existing) ? `key '${name}' exists and is not a Claude sign-in: choose another name` : undefined;
+    },
+    saveKey: async (name, value, account) => {
+      const fields = { provider: claudeSignin.provider, value, note: `Claude sign-in: ${[account.email, account.orgName].filter(Boolean).join(" · ")}` };
+      if (await deps.keys.find(name)) await deps.keys.update(name, fields);
+      else await deps.keys.add(name, fields);
+      // Saved either way: a reload that fails says so in the log, not as a failed sign-in.
+      await deps.apply?.().catch(() => {});
+    },
+    ...(deps.now ? { now: deps.now } : {}),
+  });
+  return {
+    refresh: (options) => startClaudeRefresh(options, { store, state, launch: () => launch("renew"), ...(deps.now ? { now: deps.now } : {}) }),
+    info: (key) => store.infoNow(key),
+    mint: { kind: "code", flow: signins },
+    forget: (key) => state.lock(key, () => store.remove(key)), // after any renewal of it
+    reminder: signinReminder,
+    idle: () => state.idle(),
+    stop: () => signins.stop(),
+  };
 }

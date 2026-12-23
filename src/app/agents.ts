@@ -6,9 +6,11 @@ import { join } from "node:path";
 import { codexAppServer } from "../agent-adapters/codex-app-server";
 import { CodexRefresher, startCodexRefresh, type RefreshFailures, type RefreshReservations } from "../agent-adapters/codex-app-server/host-auth";
 import { claudeCodeTmux } from "../agent-adapters/claude-code-tmux";
+import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
 import { DEFAULT_HARNESS, placedKeyUse, subscriptionMarker, type AgentAdapter, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import { dedicatedAuthRoot } from "./codex-auth-backup";
 import type { Keeper } from "./subscription-keys";
+import type { CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
 import type { House, Household, Pet } from "../core/household";
@@ -27,6 +29,15 @@ export const DEFAULT_AGENT = DEFAULT_HARNESS;
 /** The adapters this build knows. A new agent kind is one more entry here. */
 export function knownAgents(): Agents {
   return new Map([[claudeCodeTmux.name, claudeCodeTmux], [codexAppServer.name, codexAppServer]]);
+}
+
+/**
+ * The credential sources this build knows, each its harness's own (the sign-ins its marker names), of the harnesses
+ * in `agents`, in this order. A harness with sign-ins declares its source; it is one more entry here. A sign-in key
+ * no source here keeps never gets a token: its hosts stay closed.
+ */
+export function knownCredentialSources(agents: Agents = knownAgents()): CredentialSource[] {
+  return [claudeSignin].filter((source) => agents.get(source.harness)?.subscription === source.marker);
 }
 
 /**
@@ -353,9 +364,6 @@ export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value"> & Pa
   return undefined;
 }
 
-/** Whether `key` names a sign-in of `agent`'s (by its marker), as opposed to another harness's or a credential. */
-export const isMarkerOf = (agents: Agents, agent: AgentAdapter | undefined, key: Pick<AgentKey, "value">): boolean =>
-  agent !== undefined && subscriptionOf(agents, key)?.agent === agent;
 
 /** What renews a harness's login files that Household keeps on the host. */
 export interface LoginRefresher {

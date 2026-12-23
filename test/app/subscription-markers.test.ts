@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { isMarkerOf, knownAgents, subscriptionOf, type PlacedPet } from "../../src/app/agents";
+import { knownAgents, subscriptionOf, type PlacedPet } from "../../src/app/agents";
+import { namesSource } from "../../src/core/credential-source";
 import { keyViews, petKeys } from "../../src/app/keys";
 import { SubscriptionKeys, type Keeper } from "../../src/app/subscription-keys";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
@@ -34,11 +35,13 @@ test("a key names a sign-in when its value starts with an adapter's marker, whic
   expect(subscriptionOf(new Map([[plain.name, plain]]), keys[0]!)).toBeUndefined();
 });
 
-test("a sign-in belongs to the adapter whose marker it is: another harness's marker is not one, whatever it declares", () => {
-  // As the daemon asks it of the sign-in harness, for its refusal and its reminders.
-  expect(keys.filter((key) => isMarkerOf(agents, waits, key)).map(({ name }) => name)).toEqual(["wait"]);
-  expect(keys.filter((key) => isMarkerOf(agents, third, key)).map(({ name }) => name)).toEqual(["third"]);
-  expect(keys.filter((key) => isMarkerOf(agents, undefined, key))).toEqual([]);
+test("a sign-in belongs to the source whose marker it is: another harness's marker is not one, whatever it declares", () => {
+  // As the daemon and a source ask it, for a sign-in's refusal and its reminders.
+  const sourceOf = (agent: AgentAdapter) => ({ provider: "anthropic", marker: agent.subscription! });
+  expect(keys.filter((key) => namesSource(sourceOf(waits), key)).map(({ name }) => name)).toEqual(["wait"]);
+  expect(keys.filter((key) => namesSource(sourceOf(third), key)).map(({ name }) => name)).toEqual(["third"]);
+  // A key of another provider is never its sign-in.
+  expect(namesSource(sourceOf(waits), { provider: "openai", value: "wait-signin:org-1" })).toBe(false);
 });
 
 test("the key list shows a sign-in only for a key that names one", () => {

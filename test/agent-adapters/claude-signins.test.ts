@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { ClaudeSignins, SigninState, SigninStore, signinReminder, startClaudeRefresh, type SigninVm } from "../../src/app/claude-signins";
+import { ClaudeSignins, SigninState, SigninStore, signinReminder, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import type { SigninVm } from "../../src/core/credential-source";
 import { credentialsFile, type ClaudeCredentials } from "../../src/agent-adapters/claude-code-tmux/signin";
 import { petKeys } from "../../src/app/keys";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
