@@ -214,6 +214,71 @@ function endLine(card: ReturnType<typeof cardOf>, write: ConnectorWriteView, at:
 }
 
 /**
+ * What a card of `record` posted before a restart says once it is closed (`ApprovalService.closeOldCards`), `write` being
+ * how its cards show it: what it asked, and its line: still waiting, answered on the fresh card this run (`run`) posted
+ * or else in the admin; ended by a start because what would carry it out is gone, said so; ended by another reason of a
+ * start or a stop (its stored `endReason`: `write.restarted`), «Not sent: Household restarted»; else how it ended, with
+ * where it was decided when that was not on its card (`endLine`).
+ */
+export function closingCard(write: ConnectorWriteView, record: StoredApproval, run: string, now: number, timezone?: string): { text: string; line: string } {
+  const at = new Date(record.endedAt ?? now);
+  const card = cardOf(write, at.getTime());
+  const gone = record.state === "cancelled" && (record.endReason === "no-provider" || record.endReason === "no-operation");
+  const fresh = record.cards.some((each) => each.run === run);
+  const line = record.state === "preparing" || record.state === "pending" ? (fresh ? "Household restarted: answer the new card below" : "Household restarted: decide in the admin (Approvals)")
+    : gone ? `${card.outcome("denied")}: ${oneLine(record.detail ?? "it can't be carried out any more")}`
+    : endLine(card, write, at, timezone);
+  return { text: `${card.body}\n\n${html(line)}`, line };
+}
+
+/**
+ * Fresh cards for the records an earlier run asked for that wait again (adopted after a restart: `ApprovalService.adopt`),
+ * each as its provider's cards show it (`cardOf`; none: not this provider's): posted exactly where its last card was
+ * (`askAgain`), while that is still its bot's place, at least `REPOSTS.leftMs` remain and it had fewer than
+ * `REPOSTS.max` fresh cards; else it is decided in the admin. A press decides on the fingerprint the card shows, through
+ * the approvals' service; its end, from wherever it is decided, is written on the card (`settled`). Resolves once each
+ * was posted or could not be (what the old cards then say depends on it).
+ */
+export function repostCards<V extends { id: string }>(options: {
+  service: ApprovalService;
+  now: number;
+  ids: readonly string[];
+  cardOf(record: StoredApproval): V | undefined;
+  askAgain(caller: PetIdentity, view: V, place: { place: string; life?: string; channel?: string }, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
+  settled(caller: PetIdentity, view: V, written: (ref: string) => void): void;
+}): Promise<void> {
+  const { service } = options;
+  const waits: Promise<void>[] = [];
+  for (const id of options.ids) {
+    const record = service.get(id);
+    const shown = record && options.cardOf(record);
+    const last = record?.cards.at(-1);
+    if (!record || !shown || !last || record.state !== "pending" || last.run === service.run || last.reposts >= REPOSTS.max || record.expiresAt - options.now < REPOSTS.leftMs) continue;
+    const caller = { house: record.house, pet: record.agent };
+    const { promise: settled, resolve } = Promise.withResolvers<void>();
+    waits.push(settled);
+    let pressed = false;
+    const hooks: ApprovalCardHooks = {
+      decide: (answer, by) => { pressed = true; return service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, fingerprint: record.fingerprint }); },
+      posted: (card) => { service.cardPosted(id, card, last.reposts + 1); resolve(); },
+    };
+    const signal = AbortSignal.any([service.signal(id), service.askingSignal(id)]);
+    void options.askAgain(caller, shown, { place: last.place, channel: last.channel, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, signal, hooks)
+      .then(async (answer) => {
+        if ((answer === "approved" || answer === "denied") && !pressed) await service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint: record.fingerprint });
+        else if (answer === undefined) service.expireIfDue(id);
+      }, () => undefined)
+      .finally(resolve);
+    // Its end, whichever way and from wherever it is decided, is written on the fresh card.
+    void service.ended(id)?.then((end) => {
+      const now = options.cardOf(end.record);
+      if (now) options.settled(caller, now, (ref) => service.cardEnded(id, ref));
+    });
+  }
+  return Promise.all(waits).then(() => undefined);
+}
+
+/**
  * Single-use approvals of connectors' changes, kept as stored approvals and moved through the approvals' service
  * (`ApprovalService`): a decision, from the chat card or anywhere else, is taken there only. No write is retried after
  * a crash or an uncertain result: a start ends what was waiting or under way (`ApprovalStore.claimStart`, after the
@@ -468,17 +533,7 @@ export class ConnectorWrites {
    */
   closing(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined {
     const w = writeOf(record);
-    if (!w) return undefined;
-    const at = new Date(record.endedAt ?? this.now());
-    const card = cardOf(view(w), at.getTime());
-    // Ended by a start because what would carry it out is gone (its connector, its operation at its version): said so.
-    const gone = record.state === "cancelled" && (record.endReason === "no-provider" || record.endReason === "no-operation");
-    // Still waiting: answered on the fresh card this run posted for it, else in the admin.
-    const fresh = record.cards.some((card) => card.run === this.service.run);
-    const line = record.state === "preparing" || record.state === "pending" ? (fresh ? "Household restarted: answer the new card below" : "Household restarted: decide in the admin (Approvals)")
-      : gone ? `${card.outcome("denied")}: ${oneLine(record.detail ?? "it can't be carried out any more")}`
-      : endLine(card, view(w), at, timezone);
-    return { text: `${card.body}\n\n${html(line)}`, line };
+    return w ? closingCard(view(w), record, this.service.run, this.now(), timezone) : undefined;
   }
   /**
    * Fresh cards for the changes an earlier run asked for that wait again (adopted after a restart: `ApprovalService.adopt`):
@@ -488,34 +543,13 @@ export class ConnectorWrites {
    * posted or could not be (what the old cards then say depends on it).
    */
   repost(ids: readonly string[]): Promise<void> {
-    const waits: Promise<void>[] = [];
-    for (const id of ids) {
-      const record = this.store.get(id);
-      const w = record && writeOf(record);
-      const last = record?.cards.at(-1);
-      if (!record || !w || !last || record.state !== "pending" || last.run === this.service.run || last.reposts >= REPOSTS.max || record.expiresAt - this.now() < REPOSTS.leftMs || !this.approval?.askAgain) continue;
-      const caller = { house: record.house, pet: record.agent };
-      const { promise: settled, resolve } = Promise.withResolvers<void>();
-      waits.push(settled);
-      let pressed = false;
-      const hooks: ApprovalCardHooks = {
-        decide: (answer, by) => { pressed = true; return this.service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, fingerprint: record.fingerprint }); },
-        posted: (card) => { this.service.cardPosted(id, card, last.reposts + 1); resolve(); },
-      };
-      const signal = AbortSignal.any([this.service.signal(id), this.service.askingSignal(id)]);
-      void this.approval.askAgain(caller, view(w), { place: last.place, channel: last.channel, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, signal, hooks)
-        .then(async (answer) => {
-          if ((answer === "approved" || answer === "denied") && !pressed) await this.service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint: record.fingerprint });
-          else if (answer === undefined) this.service.expireIfDue(id);
-        }, () => undefined)
-        .finally(resolve);
-      // Its end, whichever way and from wherever it is decided, is written on the fresh card.
-      void this.service.ended(id)?.then((end) => {
-        const now = writeOf(end.record);
-        if (now) this.settle(caller, now, (ref) => this.service.cardEnded(id, ref));
-      });
-    }
-    return Promise.all(waits).then(() => undefined);
+    const askAgain = this.approval?.askAgain;
+    if (!askAgain) return Promise.resolve();
+    return repostCards({
+      service: this.service, now: this.now(), ids, cardOf: (record) => { const w = writeOf(record); return w && view(w); },
+      askAgain: (caller, write, place, signal, hooks) => askAgain.call(this.approval, caller, write, place, signal, hooks),
+      settled: (caller, write, written) => { try { this.approval?.settled?.(caller, write, written); } catch { /* the change's record is what counts */ } },
+    });
   }
   /**
    * What the owner is shown of `record` (the admin's Approvals, `house approvals`): its fingerprinted basis's preview,

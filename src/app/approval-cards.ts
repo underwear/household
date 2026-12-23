@@ -74,6 +74,7 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
       admit: (caller) => chat.admission?.(caller.house, caller.pet) ?? {},
       // Its presses go through the approvals' service too (`hooks.decide`), on the fingerprint its card shows.
       ask: (caller, send, signal, at, hooks) => ask(caller.house, caller.pet, send.id, (posted) => mailApprovalCard(send, now(), posted, hooks?.decide), signal, at, hooks),
+      askAgain: (caller, send, place, signal, hooks) => ask(caller.house, caller.pet, send.id, (posted) => mailApprovalCard(send, now(), posted, hooks.decide), signal, undefined, hooks, place),
       settled: (caller, send, written) => end(caller.house, send.id, () => mailApprovalResult(send, new Date(now()), timezone()), written),
     },
   };

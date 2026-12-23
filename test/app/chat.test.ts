@@ -23,6 +23,8 @@ import { FakeChannel, OWNER, ref, text } from "./fake-channel";
 import { WebChannel, webChat } from "../../src/channel-adapters/web";
 import { approvalCards } from "../../src/app/approval-cards";
 import { ConnectorWrites } from "../../src/app/connector-writes";
+import { MailConnectors } from "../../src/app/mail-connectors";
+import type { MailDriver } from "../../src/infra/mail/client";
 import { ApprovalService } from "../../src/app/approvals";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
 import type { RunLineage } from "../../src/infra/approval-store";
@@ -4209,3 +4211,89 @@ test("a fresh card goes only to the very channel of the first: a stored channel 
   asked.abort();
   await s.chat.stop();
 });
+
+/** A run of the email fresh-card tests over the database and blobs in `dir`: its chat up, an Email connection made once. */
+async function mailRun(dir: string, lineage: RunLineage) {
+  const records = new SqliteStore(join(dir, "household.db")), blobs = new ApprovalBlobStore(join(dir, "approval-blobs.db"));
+  const claimed = records.approvals.claimStart({ lineage, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
+  const run = setup({ records });
+  await run.chat.setHouses([work()]);
+  const service = new ApprovalService({ store: records.approvals, blobs: () => blobs });
+  service.keep(claimed.kept);
+  const life = records.incarnations.ensure("work", "sibling", "bot")?.id;
+  const writes = new ConnectorWrites(records, undefined, Date.now, 600_000, () => life, undefined, service);
+  const calls: { op: string; params: Record<string, unknown> }[] = [];
+  const driver: MailDriver = async (_config, op, params) => { calls.push({ op, params }); return op === "compose" ? { raw: Buffer.from(String(params.seed ?? "")).toString("base64") } : op === "send" ? { delivery: "sent" } : { ok: true }; };
+  const mail = new MailConnectors(records, { files: { read: async () => new Uint8Array(), save: async () => "" }, driver, writes, approval: approvalCards(run.chat, () => "UTC").mail, incarnation: () => life });
+  mail.setHouses([work()]);
+  const endpoint = { host: "127.0.0.1", port: 1143, security: "starttls", username: "me@example.org", password: "mail-password" };
+  const connection = () => mail.list("work").connections[0]?.id;
+  if (!connection()) await mail.save("work", { title: "Mail", email: "me@example.org", imap: endpoint, smtp: { ...endpoint, port: 1025 }, sendPolicy: "approval", pets: ["sibling"] });
+  const ask = () => mail.sendMessage({ house: "work", pet: "sibling" }, connection()!, { clientRequestId: "fresh", to: ["ann@example.org"], subject: "Hello", text: "Hi Ann" });
+  const close = () => service.closeOldCards((record, card) => {
+    const closing = mail.closing(record, "UTC")!;
+    return run.chat.closeCard(record.house, card, { name: record.agent }, closing.text, closing.line);
+  });
+  return { records, blobs, run, service, mail, calls, ask, close };
+}
+
+test("after a restart a waiting email gets a fresh card exactly where its first was, showing what its record shows; the old one says to answer the new card below; Send there sends it once, its end written on it", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await mailRun(dir, lineage);
+  void before.ask().catch(() => {});
+  await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
+  const [record] = before.records.approvals.list();
+  const first = record!.cards[0]!;
+  before.records.close(); before.blobs.close();
+  const after = await mailRun(dir, lineage);
+  const adopted = after.service.adopt(() => undefined);
+  expect(adopted).toEqual([record!.id]);
+  await after.mail.repost(adopted);
+  const cards = after.records.approvals.get(record!.id)!.cards;
+  expect(cards).toHaveLength(2);
+  expect(cards[1]).toMatchObject({ place: first.place, channel: first.channel, run: after.records.approvals.run, reposts: 1 });
+  const channel = after.run.opened[0]!;
+  const fresh = channel.calls.find((call) => call.includes("Send an email to ann@example.org?"));
+  expect(fresh).toContain("Hi Ann");
+  expect(await after.close()).toBe(1);
+  expect(channel.replaced.find((each) => each.ref === first.ref)!.text.split("\n").at(-1)).toBe("Household restarted: answer the new card below");
+  await channel.press(cards[1]!.ref as PostRef, 0, "Send", { place: SIBLING });
+  await waitFor(() => after.records.approvals.get(record!.id)!.state === "done");
+  // Composed with the record's id as seed, sent once.
+  expect(after.calls.filter((call) => call.op === "compose").map((call) => call.params.seed)).toEqual([record!.id]);
+  expect(after.calls.filter((call) => call.op === "send")).toHaveLength(1);
+  await waitFor(() => channel.replaced.some((each) => each.ref === cards[1]!.ref && /Sent ✓/.test(each.text)));
+  await after.run.chat.stop();
+}, 15_000);
+
+test("an email's card closed after a restart says how it ended: no fresh card (under 2 minutes left), decide in the admin; cancelled at the start as Household can't send it so any more, said so", async () => {
+  for (const why of ["little time", "no operation"] as const) {
+    const dir = tempDir();
+    let last: string | undefined;
+    const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+    const before = await mailRun(dir, lineage);
+    void before.ask().catch(() => {});
+    await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
+    const [record] = before.records.approvals.list();
+    const raw = new Database(join(dir, "household.db"));
+    if (why === "little time") raw.run("UPDATE approvals SET expires_at = ? WHERE id = ?", [Date.now() + 90_000, record!.id]);
+    else raw.run("UPDATE approvals SET operation_version = 99 WHERE id = ?", [record!.id]);
+    raw.close();
+    before.records.close(); before.blobs.close();
+    const after = why === "little time" ? await mailRun(dir, lineage) : await (async () => {
+      // Its version no longer declared: the start cancels it, saying why.
+      const records = new SqliteStore(join(dir, "household.db"));
+      records.approvals.claimStart({ lineage, now: Date.now(), provider: () => true, operation: (_p, _o, version) => version === 1, blobs: () => true });
+      records.close();
+      return mailRun(dir, lineage);
+    })();
+    await after.mail.repost(after.service.adopt(() => undefined));
+    expect({ why, cards: after.records.approvals.get(record!.id)!.cards.length }).toEqual({ why, cards: 1 });
+    expect(await after.close()).toBe(1);
+    expect({ why, line: after.run.opened[0]!.replaced.at(-1)!.text.split("\n").at(-1) }).toEqual({ why, line: why === "little time" ? "Household restarted: decide in the admin (Approvals)" : "Not sent: Household was updated and no longer runs this change as it was asked; nothing was done. Ask again." });
+    expect(after.calls.filter((call) => call.op === "send")).toEqual([]);
+    await after.run.chat.stop();
+  }
+}, 20_000);

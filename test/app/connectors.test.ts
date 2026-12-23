@@ -230,3 +230,33 @@ test("a summary that fails is the request's failure, as before, unless its conne
   for (const connector of connectors) connector.setHouses([HOUSE]);
   expect(slack.routes.summary!("home")).toEqual({ kind: "slack", label: "Fake slack", ready: false, connect: "admin", accounts: [], trouble: "its bots' access could not be updated, so none of its bots may use it", notWorking: true });
 });
+
+test("a connector's own approvals' fresh cards and closing lines reach it while it is made; one not made, or failing at it, posts none and closes none", async () => {
+  const record = { id: "a-1" } as Parameters<NonNullable<ConnectorService["closing"]>>[0];
+  const reposted: string[][] = [];
+  let fails = false, builds = 0;
+  const kind: ConnectorKind = {
+    provider: "mail", label: "Email",
+    build: (): ConnectorService => {
+      builds++;
+      if (builds === 1) throw new Error("not made");
+      return {
+        ...fakeKind("mail", {}).kind.build(new Revocations()),
+        repost: async (ids) => { if (fails) throw new Error("repost failed"); reposted.push([...ids]); },
+        closing: (shown) => { if (fails) throw new Error("closing failed"); return shown.id === "a-1" ? { text: "card", line: "Sent ✓" } : undefined; },
+      };
+    },
+  };
+  const [connector] = buildConnectors(options(false), [kind]);
+  // Not made: nothing posted, nothing closed.
+  await connector!.repost!(["a-1"]);
+  expect(connector!.closing!(record)).toBeUndefined();
+  connector!.setHouses([HOUSE]);
+  await connector!.repost!(["a-1"]);
+  expect(reposted).toEqual([["a-1"]]);
+  expect(connector!.closing!(record)).toEqual({ text: "card", line: "Sent ✓" });
+  fails = true;
+  await connector!.repost!(["a-1"]);
+  expect(connector!.closing!(record)).toBeUndefined();
+  connector!.stop();
+});

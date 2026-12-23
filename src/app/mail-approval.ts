@@ -5,7 +5,7 @@ import type { MailSendState, MailSendView } from "../core/mail-connectors";
 import { basisBlobs, basisPreview, type StoredApproval } from "../infra/approval-store";
 import { MAIL_APPROVAL_OPERATIONS, MAIL_PROVIDER, mailSendFields, type MailSendContent } from "../infra/mail/operations";
 import type { OwnerCard, PostedCard } from "./chat";
-import { connectorWriteCard, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteView } from "./connector-writes";
+import { closingCard, connectorWriteCard, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteView } from "./connector-writes";
 
 /*
  * An email sent through an Email connection is a stored approval (`approvals`, key space `smtp`). What anyone is shown
@@ -55,6 +55,14 @@ export function mailApprovalCard(send: MailCardView, now = Date.now(), posted?: 
 /** An email's card once it is over: what it asked, and the line saying how it ended («Sent ✓ 09:41», «Failed: …»). */
 export function mailApprovalResult(send: MailCardView, at: Date, timezone?: string): { text: string; line: string } {
   return connectorWriteResult(asCard(send), at, timezone);
+}
+
+/**
+ * What an email's card posted before a restart says once it is closed: what it asked, and its line (still waiting:
+ * answer the new card, or decide in the admin; ended: how, or that Household restarted). `run`: this run's id.
+ */
+export function mailClosing(send: MailCardView, record: StoredApproval, run: string, now: number, timezone?: string): { text: string; line: string } {
+  return closingCard(asCard(send), record, run, now, timezone);
 }
 
 /** A record's state as the email's view says it: under way is sending, done sent, expired cancelled. */

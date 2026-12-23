@@ -1,6 +1,6 @@
 import type { Admission } from "./chat";
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
-import type { ApprovalCardHooks, ConnectorWrites, DurableWrite } from "./connector-writes";
+import { repostCards, type ApprovalCardHooks, type ConnectorWrites, type DurableWrite } from "./connector-writes";
 import { APPROVAL_STATES, basisOf, DoneWithDetail, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomUUID } from "node:crypto";
 import { mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
@@ -12,7 +12,7 @@ import type { KeyValueStore } from "../infra/sqlite-store";
 import { mailDriver, mailErrorText, MailTransportError, type MailDelivery, type MailDriver, type MailDriverResult, type MailEnvelope } from "../infra/mail/client";
 import { mailCatalog, mailOperation, mailApprovalPreview, MAIL_APPROVAL_OPERATIONS, MAIL_PROVIDER, type MailChangeWire, type MailSendContent, type MailSendWire } from "../infra/mail/operations";
 import { chunkedSha256, type ApprovalEnd, type InRunExecutor } from "./approvals";
-import { isMailSend, mailCardOf, mailSendOf, type MailCardView } from "./mail-approval";
+import { isMailSend, mailCardOf, mailClosing, mailSendOf, type MailCardView } from "./mail-approval";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 
@@ -38,6 +38,11 @@ export interface MailApproval {
    * the answer it resolves to).
    */
   ask(caller: PetIdentity, send: MailCardView, signal: AbortSignal, at?: Admission, hooks?: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
+  /**
+   * A fresh card for an email asked before a restart, at exactly the place its first card was (`place`), for the same
+   * life of its bot; never anywhere else (undefined at once when it can't go there).
+   */
+  askAgain?(caller: PetIdentity, send: MailCardView, place: { place: string; life?: string; channel?: string }, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
   /** Where its card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while the mail is composed. */
   admit?(caller: PetIdentity): Admission;
   /**
@@ -556,6 +561,24 @@ export class MailConnectors {
     } catch {
       return new DoneWithDetail({ delivery: "sent", sentCopy: "failed" }, "SMTP accepted this message, but its Sent copy could not be confirmed. Do not send it again.");
     }
+  }
+  /**
+   * Fresh cards for the emails an earlier run asked for that wait again (adopted after a restart), each where its last
+   * card was, as every connector's change gets one (`repostCards`); its end, from wherever it is decided, written on it.
+   */
+  repost(ids: readonly string[]): Promise<void> {
+    const askAgain = this.approval?.askAgain;
+    if (!this.writes || !askAgain) return Promise.resolve();
+    return repostCards({
+      service: this.writes.service, now: this.now(), ids, cardOf: mailCardOf,
+      askAgain: (caller, send, place, signal, hooks) => askAgain.call(this.approval, caller, send, place, signal, hooks),
+      settled: (caller, send, written) => { try { this.approval?.settled?.(caller, send, written); } catch { /* the email's record is what counts */ } },
+    });
+  }
+  /** What an email's card posted before a restart says once it is closed (`mailClosing`); undefined for any other record. */
+  closing(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined {
+    const card = mailCardOf(record);
+    return card && this.writes ? mailClosing(card, record, this.writes.service.run, this.now(), timezone) : undefined;
   }
   /** Work under way through every connection stops; an email waiting for its owner is the approvals' service's to keep. */
   stop() {
