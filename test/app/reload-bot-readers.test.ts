@@ -41,7 +41,8 @@ const yaml = ({ group, inbox, inboxName = "updates", home = false }: { group: bo
 /**
  * A daemon over the fake Bot API, its inboxes reading their bots there too, with one lock per bot that waits `waitMs`.
  * An inbox read of a bot goes on, past being stopped, for `slow()` ms, then until `hang` (when given) resolves.
- * Every read is checked as it begins: the lock is its reader's, and no other read of that bot is under way.
+ * Every read is checked on its reader's side as it begins (any but an inbox's also as it settles there): the lock is its
+ * reader's, and no other read of that bot is under way.
  */
 async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: { slow?: () => number; hang?: () => Promise<void> | undefined; waitMs?: number } = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
@@ -62,14 +63,29 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
   const violations: string[] = [];
   const feedReads: number[] = [];
   const lockOf = (bot: string) => reservations.holderOf(`telegram:${bot}`)?.kind;
-  api.hooks.getUpdates = (bot, params) => {
-    // A channel's poll asks for presses; an inbox's read (checked as it begins, below) asks for []; the rest is a
-    // reader for a while's (a list of the bot's groups, the setup's wait), its last confirmation asking for nothing.
+  // A channel's poll asks for presses; an inbox's read (checked as it begins, below) asks for []; the rest is a reader
+  // for a while's (a list of the bot's groups, the setup's wait), its last confirmation asking for nothing.
+  const check = (bot: string, params: { allowed_updates?: string[] }, when: string) => {
     const kinds = params.allowed_updates?.includes("callback_query") ? ["channel"] : Array.isArray(params.allowed_updates) && params.allowed_updates.length === 0 ? undefined : ["watch", "setup"];
     if (!kinds) return;
-    if ((inboxReading.get(bot) ?? 0) > 0) violations.push(`a ${kinds[0]} read bot ${bot} while an inbox read it`);
-    if (!kinds.includes(lockOf(bot) ?? "")) violations.push(`a ${kinds[0]} read bot ${bot} without its lock (${lockOf(bot)})`);
+    if ((inboxReading.get(bot) ?? 0) > 0) violations.push(`a ${kinds[0]} read bot ${bot} while an inbox read it (${when})`);
+    if (!kinds.includes(lockOf(bot) ?? "")) violations.push(`a ${kinds[0]} read bot ${bot} without its lock (${lockOf(bot)}, ${when})`);
   };
+  // Every other read is checked on the reader's side, as it is sent and as it settles there, not as the fake Bot API
+  // gets it: a poll its reader has given up on (stopped) may still get there after the lock moved on, as on any network;
+  // the next reader's own poll cuts it short, as Telegram does (`api.conflicts` counts only cuts of a reader still waiting).
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign((input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const bot = url.startsWith(`${api.url}/bot`) && url.endsWith("/getUpdates") ? url.slice(api.url.length + 4).split(":")[0]! : undefined;
+    const params = bot && typeof init?.body === "string" ? (JSON.parse(init.body) as { allowed_updates?: string[] }) : undefined;
+    if (!bot || !params) return realFetch(input, init);
+    check(bot, params, "sent");
+    const answer = realFetch(input, init);
+    void answer.then(() => check(bot, params, "answered"), () => check(bot, params, "given up"));
+    return answer;
+  }, { preconnect: realFetch.preconnect });
+  stops.push(() => { globalThis.fetch = realFetch; });
   const inboxPoller: Poller = async (source, _cursor, _initial, signal) => {
     if (source.kind === "rss") {
       feedReads.push(Date.now());
@@ -344,6 +360,35 @@ test("a channel's bot moved to another workspace is named as it is now, by whoev
   const moved = yaml({ group: false }) + `  home:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-plain-group, name: Kitchen, token: "${X}", chat: -42, pets: []}\n`;
   expect(await reload(moved)).toBe("applied");
   await waitFor(() => named() === "workspace home's channel Kitchen", 5000);
+}, 15_000);
+
+test("a channel's poll that the fake Bot API gets late, after a reload gave its bot to an inbox, is no second reader", async () => {
+  const { api, reload, channelReads, violations, reservations } = await daemon(yaml({ group: true }));
+  await waitFor(() => channelReads("222").length > 0, 5000);
+  api.slow("getUpdates", 400, "222"); // the next poll reaches the fake now, and its answer waits
+  const before = channelReads("222").length;
+  await waitFor(() => channelReads("222").length > before, 5000);
+  expect(await reload(yaml({ group: false, inbox: X }))).toBe("applied");
+  await waitFor(() => reservations.holderOf("telegram:222")?.kind === "inbox", 2000);
+  await Bun.sleep(600); // the stopped poll's request is past the fake's wait
+  expect(violations).toEqual([]);
+  expect(api.conflicts).toEqual([]);
+}, 15_000);
+
+test("a list of a bot's groups closed while its poll is on the way to the fake Bot API: the late poll is no read without the lock", async () => {
+  const { api, call, violations, reservations } = await daemon(yaml({ group: false }));
+  const started = await call("POST", "/api/houses/lab/chat-watches", { kind: "telegram-plain-group", token: X });
+  expect(started.status).toBe(201);
+  const watched = () => api.calls.filter((each) => each.method === "getUpdates" && each.bot === "222").length;
+  await waitFor(() => watched() > 0, 5000);
+  api.slow("getUpdates", 400, "222"); // the next poll reaches the fake now, and its answer waits
+  const before = watched();
+  await waitFor(() => watched() > before, 5000);
+  await call("DELETE", `/api/houses/lab/chat-watches/${(started.body as { id: string }).id}`);
+  expect(reservations.holderOf("telegram:222")).toBeUndefined(); // the list let its bot go
+  await Bun.sleep(600); // the stopped poll's request is past the fake's wait
+  expect(violations).toEqual([]);
+  expect(api.conflicts).toEqual([]);
 }, 15_000);
 
 /** A small seeded random: the same sequence every run. */
