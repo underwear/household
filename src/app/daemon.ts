@@ -87,10 +87,8 @@ import type { Paths } from "../infra/paths";
 import type { Resolve } from "../infra/public-resolve";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
 import { installKey, installKeyFile } from "../infra/secrets";
-import { SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
+import { householdRegistry, SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
 import { HomeArchive } from "../infra/home-archive";
-import { MigrationRegistry } from "../infra/migration-registry";
-import { coreMigrations } from "../infra/sqlite-schema";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { AgentRecordStore } from "../infra/agent-record-store";
 import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgentCount, unreadableAgentsLine } from "./agent-records";
@@ -2923,7 +2921,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const events = new EventLog(paths.eventLog, console.log);
   const { runtime, network, pets, revocations, freezes, petTokens } = services();
   // Before the database opens (its schema migrates then): what is to be migrated is copied aside first.
-  const registry = new MigrationRegistry([coreMigrations()]);
+  const registry = householdRegistry();
   const { dir: backup, report } = backUpBeforeMigrating(paths, { registry });
   if (backup) events.info(`to migrate: ${report.pending.map((each) => each.name).join("; ")}; the config and the database are backed up to ${backup}`);
   const store = new SqliteStore(paths.database, registry);

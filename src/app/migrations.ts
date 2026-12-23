@@ -16,8 +16,7 @@ import type { InboxRenaming, KeyListing, KeyValueStore } from "../infra/sqlite-s
 import type { IncarnationStore } from "../infra/incarnation-store";
 import { roleOf } from "../core/agent-profile";
 import type { AgentRecordStore } from "../infra/agent-record-store";
-import { SCHEMA_VERSION } from "../infra/sqlite-store";
-import { coreMigrations } from "../infra/sqlite-schema";
+import { householdRegistry, SCHEMA_VERSION } from "../infra/sqlite-store";
 import { HouseholdError } from "../core/errors";
 import { CORE_OWNER, MigrationRegistry, newerDatabase } from "../infra/migration-registry";
 import { configVersionOf } from "../infra/yaml-doc";
@@ -260,7 +259,7 @@ export interface MigrationReport {
  * without changing either. A store newer than this Household throws; an owner's tables newer than `registry` knows
  * (a plugin's) do not: the database still opens, without them (`SqliteStore.dataProblems`). A required owner's do.
  */
-export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">, dir: string, migrations: readonly Migration[] = MIGRATIONS, registry = new MigrationRegistry([coreMigrations()])): MigrationReport {
+export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">, dir: string, migrations: readonly Migration[] = MIGRATIONS, registry = householdRegistry()): MigrationReport {
   let config: MigrationReport["config"] = null, database: MigrationReport["database"] = null, applied: AppliedMigration[] = [];
   let owners: ReturnType<MigrationRegistry["pending"]> = [];
   if (existsSync(paths.configFile)) {

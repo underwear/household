@@ -16,6 +16,7 @@ import { makeId, parseId } from "../core/ids";
 import { changedLook, type ChannelFacts, type ChatRecord, type ChatSender, type Message, type MessageDraft, type MessageStatus, type PostLook } from "../core/message";
 import { coreMigrations, factsColumn, floorKey, migrate, mint } from "./sqlite-schema";
 import { MigrationRegistry, type OwnerProblem } from "./migration-registry";
+import { pluginHostMigrations, SqlitePluginRecords } from "./plugin-store";
 import { MessageStatusListeners } from "./message-status";
 import { HouseholdError } from "../core/errors";
 
@@ -73,6 +74,7 @@ export const BOT_TABLES_KEPT: Readonly<Record<string, string>> = {
   incarnations: "the lives of names: a deletion retires the bot's (and its sideworkers'), never removes it, so what is bound to one stays bound to it",
   agents: "the spawned agents' records: a bot's sideworkers go with it (`Sideworkers.expanded`), its scout runs stay, each with its own cleanup (D-4)",
   approvals: "the owner's record of what bots asked to do outside: a deletion withdraws those still waiting (`ConnectorWrites.forgetBot`) and keeps the rest under the deleted incarnation, so a bot made again under the name never sees or replays them",
+  plugin_pending: "a deleted bot's data a plugin that was off still holds (P3.5): the row is that deletion's own record, by incarnation, drained when the plugin is next on",
 };
 
 /**
@@ -287,6 +289,12 @@ export function privateFiles(path: string, chmod: (path: string, mode: number) =
   return warnings;
 }
 
+/**
+ * The owners of Household's database, in the order they migrate: its core (required), then the plugin host's records
+ * (optional: when they fail, local plugins are unknown that start, and nothing else stops).
+ */
+export const householdRegistry = () => new MigrationRegistry([coreMigrations(), pluginHostMigrations()]);
+
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
 export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
   private readonly db: Database;
@@ -299,6 +307,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly agentRecords: AgentRecordStore;
   /** The stored approvals (core/approval-records.ts). */
   readonly approvals: ApprovalStore;
+  /** The local plugins' records (owner `plugin-host`): they refuse when its tables could not be made. */
+  readonly plugins: SqlitePluginRecords;
   /** Its files that could not be made its owner's alone as it opened, one line each (`privateFiles`). */
   readonly fileWarnings: readonly string[];
   /** The owners' data its schema migration left behind as it opened (newer than this Household knows, or failed). */
@@ -307,7 +317,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   private readonly statuses = new MessageStatusListeners();
 
   /** `registry`: whose schema it migrates as it opens, after the frozen history; Household's own core unless given. */
-  constructor(path: string, registry = new MigrationRegistry([coreMigrations()])) {
+  constructor(path: string, registry = householdRegistry()) {
     const file = path !== ":memory:" && !path.startsWith("file:");
     // Its owner's alone, as household.yaml: it holds connector passwords and tokens. Made so (or tightened: one an older
     // Household made with the umask) before SQLite opens it, so the WAL and shared-memory files it makes take that mode.
@@ -331,6 +341,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.incarnations = new IncarnationStore(this.db);
     this.agentRecords = new SqliteAgentRecords(this.db);
     this.approvals = new SqliteApprovalStore(this.db);
+    this.plugins = new SqlitePluginRecords(this.db);
   }
 
   /**

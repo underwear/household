@@ -43,6 +43,8 @@ export function v22Database(path: string): ChatRecord[] {
   db.run("DELETE FROM sqlite_sequence WHERE name = 'agents'");
   db.run("DROP TABLE approvals"); // core's own (P2.2), with their indexes
   db.run("DROP TABLE approval_keys");
+  db.run("DROP TABLE plugins"); // the plugin host's own (P3.4), an optional owner
+  db.run("DROP TABLE plugin_pending");
   db.run("PRAGMA user_version = 22");
   db.close();
   return records;
