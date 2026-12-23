@@ -76,7 +76,8 @@ export function WaitingApproval({ view, onDecided, notify }: { view: ApprovalVie
       <ApprovalBody view={view} />
       <p className="hint">Fingerprint {view.fingerprint.slice(0, 16)}</p>
       {refusal && <p className="error" role="alert">{refusal}</p>}
-      {view.state === "pending" && (
+      {view.checking && <p className="hint">Checking after Household restarted: you can decide in a moment.</p>}
+      {view.state === "pending" && !view.checking && (
         <Cluster>
           <button type="button" className="btn primary" disabled={busy} onClick={() => void decide("approve")}>{card.approve}</button>
           <button type="button" className="btn" disabled={busy} onClick={() => void decide("deny")}>{card.deny}</button>

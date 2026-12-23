@@ -9,6 +9,8 @@ import { ApprovalService, NOT_WHAT_WAS_SHOWN } from "../../src/app/approvals";
 import { ConnectorWrites, type DurableWrite } from "../../src/app/connector-writes";
 import type { ApprovalBlob, ApprovalContext, ApprovalOperationDescriptor } from "../../src/core/approval-records";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
+import { basisBlobs, type RunLineage } from "../../src/infra/approval-store";
+import { Revocations } from "../../src/app/revocations";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir, waitFor } from "../helpers";
 
@@ -25,23 +27,35 @@ export const SEND: ApprovalOperationDescriptor<{ text: string }> = {
 };
 
 /** A store, blobs and service in files (`path`), a connector's writes over them, and the executor bound for SEND. */
-export function durable(dir = tempDir(), approval?: ConstructorParameters<typeof ConnectorWrites>[1]) {
+export function durable(dir = tempDir(), approval?: ConstructorParameters<typeof ConnectorWrites>[1], options: { gate?: Revocations; bind?: boolean; execute?: () => Promise<unknown> } = {}) {
   const path = join(dir, "household.db"), blobsPath = join(dir, "approval-blobs.db");
   const store = new SqliteStore(path), blobs = new ApprovalBlobStore(blobsPath);
-  const service = new ApprovalService({ store: store.approvals, blobs: () => blobs });
-  const writes = new ConnectorWrites(store, approval ?? { ask: async () => undefined }, Date.now, 600_000, () => "life-1", undefined, service);
+  const service = new ApprovalService({ store: store.approvals, blobs: () => blobs, ...(options.gate ? { gate: options.gate } : {}) });
+  const writes = new ConnectorWrites(store, approval ?? { ask: async () => undefined }, Date.now, 600_000, () => "life-1", options.gate, service);
   const sent: unknown[] = [], contexts: ApprovalContext[] = [];
   let refuse: string | undefined;
-  writes.bind(SEND, {
-    authorize: (context) => { contexts.push(context); if (refuse) throw new Error(refuse); },
-    execute: async (context, content, files) => { sent.push(SEND.request(content as { text: string }, context.id, files)); return { ok: true }; },
-  });
+  const executor = {
+    authorize: (context: ApprovalContext) => { contexts.push(context); if (refuse) throw new Error(refuse); },
+    execute: async (context: ApprovalContext, content: unknown, files: readonly ApprovalBlob[]) => { sent.push(SEND.request(content as { text: string }, context.id, files)); return options.execute ? options.execute() : { ok: true }; },
+  };
+  const bind = () => writes.bind(SEND as ApprovalOperationDescriptor, executor);
+  // What a connector that is made binds (one that failed to be made binds nothing).
+  if (options.bind !== false) bind();
   const ask = (text: string, request: string, files: ApprovalBlob[] = [blobOf("a.txt", `file of ${text}`)], over: Partial<DurableWrite> = {}) => writes.run({
     caller, provider: "google", connection: "conn-1", account: "me@example.org", operation: "test.send", params: { text }, clientRequestId: request,
     signal: new AbortController().signal, validate: () => {}, execute: async (): Promise<unknown> => { throw new Error("the call's own continuation never runs a durable change"); },
     durable: { descriptor: SEND as ApprovalOperationDescriptor, accountId: "subject-1", prepare: async () => ({ content: { text }, blobs: files, review: { text, file: files.map((file) => file.name).join(", ") } }), ...over },
   });
-  return { path, blobsPath, store, blobs, service, writes, sent, contexts, ask, refuse: (why?: string) => { refuse = why; } };
+  /** The start's claim on what an earlier run left, with `declared` providers and operations (SEND's by default). */
+  const claim = (lineage: RunLineage, declared: { provider?: boolean; version?: number } = {}) => {
+    const claimed = store.approvals.claimStart({
+      lineage, now: Date.now(), provider: () => declared.provider ?? true, operation: (_provider, _operation, version) => version === (declared.version ?? SEND.version),
+      blobs: (record) => blobs.holds(record.id, basisBlobs(record)),
+    });
+    service.keep(claimed.kept);
+    return claimed;
+  };
+  return { path, blobsPath, store, blobs, service, writes, sent, contexts, ask, claim, bind, refuse: (why?: string) => { refuse = why; }, close: () => { service.stop(); writes.stop(); store.close(); blobs.close(); } };
 }
 
 const pendingOne = async (s: ReturnType<typeof durable>) => {
@@ -136,4 +150,109 @@ test("a lock key holds while its record is open: a second change under it is ref
   await waitFor(() => s.store.approvals.list().some((each) => each.state === "pending"));
   s.service.withdraw(s.store.approvals.list().find((each) => each.state === "pending")!.id);
   await expect(again).rejects.toThrow();
+});
+
+/** A run lineage held in memory: what the state dir's file holds across the runs of a test. */
+const memoryLineage = (): RunLineage => { let run: string | undefined; return { read: () => run, write: (next) => { run = next; } }; };
+
+/** A first run that claimed its start, asked for a change and was stopped with it waiting: the next run's dir. */
+async function waitingAcrossRestart(text = "hello") {
+  const dir = tempDir(), lineage = memoryLineage();
+  const before = durable(dir);
+  before.claim(lineage);
+  void before.ask(text, "c1").catch(() => {});
+  const record = await pendingOne(before);
+  before.close();
+  return { dir, lineage, record };
+}
+
+test("restart: a waiting durable change stays waiting; decided during the startup window it is refused (Household is still starting), nothing done; checked, it is carried out by the new run, once, from what it holds", async () => {
+  const { dir, lineage, record } = await waitingAcrossRestart();
+  const after = durable(dir);
+  const claimed = after.claim(lineage);
+  expect(claimed.kept).toEqual([record.id]);
+  expect(after.service.isChecking(record.id)).toBe(true);
+  expect(await after.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint })).toEqual({ refused: "starting", words: "Household is still starting: decide in a moment", closed: false });
+  expect([after.store.approvals.get(record.id)!.state, after.sent]).toEqual(["pending", []]);
+  expect(after.service.adopt(() => undefined)).toEqual([record.id]);
+  expect(after.service.isChecking(record.id)).toBe(false);
+  expect(await after.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint })).toEqual({ taken: "approved" });
+  await waitFor(() => after.store.approvals.get(record.id)!.state === "done");
+  expect(after.sent).toEqual([{ text: "hello", seed: record.id, files: ["file of hello"] }]);
+  expect(after.store.approvals.get(record.id)!.decidedBy).toEqual({ via: "admin" });
+  after.close();
+});
+
+test("restart: a change under way when Household stopped may have happened (unknown) and is never carried out again", async () => {
+  const dir = tempDir(), lineage = memoryLineage();
+  const before = durable(dir, undefined, { execute: () => new Promise(() => {}) });
+  before.claim(lineage);
+  void before.ask("hello", "c1").catch(() => {});
+  const record = await pendingOne(before);
+  await before.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+  await waitFor(() => before.sent.length === 1);
+  before.store.close(); before.blobs.close();
+  const after = durable(dir);
+  expect(after.claim(lineage).ended).toEqual([{ id: record.id, state: "unknown", reason: "executing" }]);
+  after.service.adopt(() => undefined);
+  expect(await after.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint })).toMatchObject({ refused: "not-waiting" });
+  expect(after.sent).toEqual([]);
+  after.close();
+});
+
+test("disable: a connector no longer declared at the start cancels its waiting changes, saying so on their cards; declared again, they stay cancelled and nothing is sent", async () => {
+  const { dir, lineage, record } = await waitingAcrossRestart();
+  const gone = durable(dir, undefined, { bind: false });
+  expect(gone.claim(lineage, { provider: false }).ended).toEqual([{ id: record.id, state: "cancelled", reason: "no-provider" }]);
+  const ended = gone.store.approvals.get(record.id)!;
+  expect(gone.writes.closing(ended)!.line).toBe("Not changed: What would carry it out is not available any more, so it was cancelled; nothing was done.");
+  gone.close();
+  // Enabled again: nothing revives it; an old decision finds it over.
+  const back = durable(dir);
+  expect(back.claim(lineage).kept).toEqual([]);
+  back.service.adopt(() => undefined);
+  expect(await back.service.decide(record.id, "approve", { via: "chat", fingerprint: record.fingerprint })).toMatchObject({ refused: "not-waiting", closed: true });
+  expect([back.store.approvals.get(record.id)!.state, back.sent]).toEqual(["cancelled", []]);
+  back.close();
+});
+
+test("degraded: a connector declared but not made keeps its changes waiting, a decision refused (not working, 409); once it is made, approvable", async () => {
+  const { dir, lineage, record } = await waitingAcrossRestart();
+  const after = durable(dir, undefined, { bind: false });
+  expect(after.claim(lineage).kept).toEqual([record.id]);
+  after.service.adopt(() => undefined);
+  expect(await after.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint })).toMatchObject({ refused: "unavailable", closed: false });
+  expect(after.store.approvals.get(record.id)!.state).toBe("pending");
+  after.bind();
+  expect(await after.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint })).toEqual({ taken: "approved" });
+  await waitFor(() => after.store.approvals.get(record.id)!.state === "done");
+  expect(after.sent).toHaveLength(1);
+  after.close();
+});
+
+test("an operation version no longer declared at the start cancels the change (Household was updated), nothing sent", async () => {
+  const { dir, lineage, record } = await waitingAcrossRestart();
+  const after = durable(dir);
+  expect(after.claim(lineage, { version: 2 }).ended).toEqual([{ id: record.id, state: "cancelled", reason: "no-operation" }]);
+  expect(after.sent).toEqual([]);
+  after.close();
+});
+
+test("the sweep: a bot gone, replaced, not running or revoked when the start checks cancels its change; one kept listens to its bot's admission, and a revocation then cancels it", async () => {
+  const { dir, lineage, record } = await waitingAcrossRestart();
+  const refused = durable(dir);
+  refused.claim(lineage);
+  expect(refused.service.adopt(() => "Its bot was deleted or made again since it asked; nothing was done.")).toEqual([]);
+  expect(refused.store.approvals.get(record.id)).toMatchObject({ state: "cancelled", detail: "Its bot was deleted or made again since it asked; nothing was done." });
+  refused.close();
+  const again = await waitingAcrossRestart();
+  const gate = new Revocations();
+  const after = durable(again.dir, undefined, { gate });
+  after.claim(again.lineage);
+  expect(after.service.adopt(() => undefined)).toEqual([again.record.id]);
+  gate.revoke([caller]);
+  await waitFor(() => after.store.approvals.get(again.record.id)!.state === "cancelled");
+  expect(await after.service.decide(again.record.id, "approve", { via: "admin", fingerprint: again.record.fingerprint })).toMatchObject({ refused: "not-waiting" });
+  expect(after.sent).toEqual([]);
+  after.close();
 });

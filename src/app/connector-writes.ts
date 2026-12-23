@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import { approvalCard, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
+import { approvalCard, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
 import type { ApprovalBlob, ApprovalExecutor, ApprovalOperationDescriptor, StoredCard } from "../core/approval-records";
 import { ApprovalService, decidedWhere, NOT_WORKING, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
@@ -460,7 +460,10 @@ export class ConnectorWrites {
     if (!w) return undefined;
     const at = new Date(record.endedAt ?? this.now());
     const card = cardOf(view(w), at.getTime());
+    // Ended by a start because what would carry it out is gone (its connector, its operation at its version): said so.
+    const gone = record.state === "cancelled" && (record.endReason === "no-provider" || record.endReason === "no-operation");
     const line = record.state === "preparing" || record.state === "pending" ? "Household restarted: decide in the admin (Approvals)"
+      : gone ? `${card.outcome("denied")}: ${oneLine(record.detail ?? "it can't be carried out any more")}`
       : endLine(card, view(w), at, timezone);
     return { text: `${card.body}\n\n${html(line)}`, line };
   }

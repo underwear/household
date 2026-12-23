@@ -81,7 +81,7 @@ export function approvalText(view: ApprovalView, now = Date.now()): string[] {
   lines.push(
     `id: ${view.id}`,
     `asked by: ${who(view)}  through ${view.providerLabel}  (${view.policy === "auto" ? "made without asking" : "ask me first"})`,
-    `state: ${STATE_WORDS[view.state]}${view.state === "pending" ? `, ${expiresIn(view, now)}` : ""}${view.detail ? ` (${oneLine(view.detail)})` : ""}`,
+    `state: ${STATE_WORDS[view.state]}${view.state === "pending" ? `, ${expiresIn(view, now)}` : ""}${view.checking ? " (checking after Household restarted: decide in a moment)" : ""}${view.detail ? ` (${oneLine(view.detail)})` : ""}`,
     ...(view.decidedBy ? [`decided: ${view.decidedBy.via === "chat" ? "in the chat" : view.decidedBy.via === "policy" ? "by the connection's access (full access)" : view.decidedBy.via === "cli" ? "from the CLI" : "in the admin"}`] : []),
   );
   if (view.state === "pending") {
