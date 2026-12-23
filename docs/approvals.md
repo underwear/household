@@ -30,6 +30,9 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
   access must still allow changes, and the workspace must be running. If any of that changed, nothing is done, and
   you're told why. If the connector isn't working at that moment, your decision is refused and the change keeps
   waiting until it works again.
+- **A file goes as it was when the bot asked.** A file a change carries (an upload, a file sent on WhatsApp, an
+  attachment) is read once, as the bot asks, and the card shows its size and its SHA-256 hash (or the hash's start).
+  What is sent is that file, even if it changes in the bot's outbox before you decide.
 - **A change runs once.** If Household can't tell whether it happened (the connection dropped while it was being
   made), it's marked **May have happened**, and it is never tried again: check the account first. The bot has to ask
   again, as a new change, for it to be retried.
@@ -41,13 +44,14 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
 ## How long it waits
 
 - **Ten minutes.** A change nobody decides on in that time expires, and nothing is done.
-- **A restart.** A Google, Microsoft To Do or Email change (an email to send included) waiting when Household
-  restarts or is stopped keeps waiting until its ten minutes run out. For a moment after the start Household checks
-  that the bot that asked is still there and still allowed; until then deciding answers "Household is still starting". Its old card in the chat then says to answer
+- **A restart.** A change waiting when Household restarts or is stopped keeps waiting until its ten minutes run out,
+  whatever the connector: Google, Microsoft To Do, Email (an email to send included), Slack or WhatsApp. For a moment
+  after the start Household checks that the bot that asked is still there and still allowed; until then deciding
+  answers "Household is still starting". Its old card in the chat then says to answer
   the new card below, and a fresh card follows in the same place (when at least two minutes remain, at most three
   times); otherwise decide on the Approvals page. A change that was being carried out when Household stopped is marked
-  **May have happened** and never runs again. Changes through other connectors (Slack, WhatsApp) are still cancelled
-  by a restart, and their cards say so.
+  **May have happened** and never runs again. A WhatsApp message approved right after a restart, before Household's
+  linked device is back online, isn't sent: it's marked **Failed** (nothing was sent), and the bot has to ask again.
 - **A connector that's gone.** If a connector isn't available at all after a restart, its waiting changes are
   cancelled and their cards say why; turning it back on doesn't bring them back. A connector that is only not working
   keeps them waiting.

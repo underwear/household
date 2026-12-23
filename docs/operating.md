@@ -10,7 +10,7 @@ house update            # the newest release; `house update v0.10.2` for a given
 
 The new release takes over when you restart Household. On its first start it copies your config and database aside, then converts them if needed.
 
-A restart of Household does not restart the bots: a bot's VM runs on through it, and a bot in the middle of an answer usually still finishes it and replies. Household tells you that no reply will come only when it sees the answer was really lost: the bot stopped without replying, or it had to be restarted itself (a changed setting, a new VM). If a bot still hasn't replied 15 minutes after the restart and Household can't tell whether it is still working, it says the reply may not come. Changes waiting for your approval through Google, Microsoft To Do or Email keep waiting through a restart, with a fresh card (see [Approvals](../approvals/)); the others are cancelled by any restart, and their cards say so.
+A restart of Household does not restart the bots: a bot's VM runs on through it, and a bot in the middle of an answer usually still finishes it and replies. Household tells you that no reply will come only when it sees the answer was really lost: the bot stopped without replying, or it had to be restarted itself (a changed setting, a new VM). If a bot still hasn't replied 15 minutes after the restart and Household can't tell whether it is still working, it says the reply may not come. Changes waiting for your approval keep waiting through a restart, whatever the connector, with a fresh card (see [Approvals](../approvals/)).
 
 **To go back**, stop Household, then:
 
