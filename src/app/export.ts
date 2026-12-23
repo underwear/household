@@ -195,7 +195,10 @@ async function exportHeld(
     signal.throwIfAborted();
     // No bigger than a restore unpacks: one that is would only be refused there.
     const total = sizeOf(staging);
-    if (total > MAX_UNPACKED_BYTES) throw new HouseholdError(`this backup would be ${Math.ceil(total / 1024 ** 3)} GiB, more than a restore takes (${MAX_UNPACKED_BYTES / 1024 ** 3} GiB): nothing was written`);
+    if (total > MAX_UNPACKED_BYTES) {
+      const largest = readdirSync(join(staging, BACKUP.volumes)).map((name) => ({ name: name.replace(/\.tar$/, ""), bytes: lstatSync(join(staging, BACKUP.volumes, name)).size })).sort((a, b) => b.bytes - a.bytes).slice(0, 3);
+      throw new HouseholdError(`this backup would be ${Math.ceil(total / 1024 ** 3)} GiB, more than a restore takes (${MAX_UNPACKED_BYTES / 1024 ** 3} GiB)${largest.length ? `; the largest homes: ${largest.map(({ name, bytes }) => `${name} ${Math.ceil(bytes / 1024 ** 3)} GiB`).join(", ")}` : ""}: nothing was written`);
+    }
     const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked };
     // Read back as an import reads it: a backup this Household's own import would refuse is none.
     try { parseManifest(JSON.stringify(manifest)); } catch (error) {
@@ -233,12 +236,12 @@ async function saveHome(runtime: BackupDeps["runtime"], copier: Copier, house: s
   log(`${what} ${house}/${pet}: home ${volume} (${how})`);
 }
 
-/** The bytes of every file under `dir`, as they are (what a restore unpacks). */
+/** What a tar of everything under `dir` takes (what a restore counts): each entry's 512-byte header, each file rounded up to 512. */
 function sizeOf(dir: string): number {
   let total = 0;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
-    total += entry.isDirectory() ? sizeOf(path) : lstatSync(path).size;
+    total += 512 + (entry.isDirectory() ? sizeOf(path) : Math.ceil(lstatSync(path).size / 512) * 512);
   }
   return total;
 }

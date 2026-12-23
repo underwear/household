@@ -1049,3 +1049,15 @@ test("a readiness or idleness asked of a VM frozen for a backup draws no verdict
   // Any other failure is as it was.
   await expect(Promise.reject(new Error("msb failed")).catch(unlessFrozen("not now"))).rejects.toThrow("msb failed");
 });
+
+test("a restored worker's notice is posted once, whatever restarts come before its task is given (its mark cleared as it is posted)", async () => {
+  const announced: string[] = [];
+  const f = fixture({ announce: async (_worker, text) => { announced.push(text); return undefined; }, placed: () => true, ready: () => new Promise<boolean>(() => {}) });
+  setWorkers(f.store.agentRecords, [{ house: "home", name: "sw-review", parent: "parent", cwd: task.cwd, createdAt: 1, cpus: 1, memoryMiB: 512, starting: { task: task.task, restored: true } }]);
+  new Sideworkers(f.deps).resumeStarts();
+  await Bun.sleep(30); // its notice posted; its start waits for a ready that never comes
+  // Household restarts before the task is given: the restarted start does not say it again.
+  new Sideworkers(f.deps).resumeStarts();
+  await Bun.sleep(30);
+  expect(announced.filter((text) => text.includes("was restored from a backup"))).toHaveLength(1);
+});

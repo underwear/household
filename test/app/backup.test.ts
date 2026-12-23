@@ -1429,8 +1429,17 @@ test("a restore refuses a database whose homes are not its workspaces' own, or a
     expect(existsSync(dest.paths.configFile)).toBe(false);
   };
   await refuse((db) => db.run("UPDATE incarnations SET house = 'other' WHERE name = 'sw-old'"), "not a Household backup: its database records the home of work/sw-old as another workspace's bot's");
-  await refuse((db) => db.run("UPDATE agents SET parent = 'nobody' WHERE name = 'sw-one'"), "not a Household backup: its database records sideworker work/sw-one working for a bot its workspace does not have");
+  await refuse((db) => db.run("UPDATE agents SET parent = 'nobody', data = json_set(data, '$.parent', 'nobody') WHERE name = 'sw-one'"), "not a Household backup: its database records sideworker work/sw-one working for a bot its workspace does not have");
   await refuse((db) => db.run("UPDATE home_owners SET name = 'a/../b' WHERE name = 'sw-old'"), "not a Household backup: its database records a home under a name Household does not take");
+  // The worker's record as the service reads it (its data), not only its row (M1): another workspace's bot's, refused.
+  await refuse((db) => db.run("UPDATE agents SET data = json_set(data, '$.house', 'other', '$.parent', 'victim') WHERE name = 'sw-one'"), "not a Household backup: its database records sideworker other/sw-one as two different ones (its row and its record)");
+  await refuse((db) => db.run("UPDATE agents SET data = json_set(data, '$.parent', 'nobody') WHERE name = 'sw-one'"), "not a Household backup: its database records sideworker work/sw-one as two different ones (its row and its record)");
+  await refuse((db) => db.run("UPDATE agents SET data = 'not json' WHERE name = 'sw-one'"), "not a Household backup: its database records a sideworker it cannot read");
+  // A table not as Household makes it: refused before anything is restored (item 1).
+  await refuse((db) => { db.run("CREATE TABLE agents2 AS SELECT agent_id, house, name, role, parent, incarnation FROM agents"); db.run("DROP TABLE agents"); db.run("ALTER TABLE agents2 RENAME TO agents"); }, "not a Household backup: its database cannot be read as Household reads its records");
+  // A home recorded as another bot's of the same workspace (item 2); names Household does not take (item 3).
+  await refuse((db) => db.run("UPDATE home_owners SET incarnation = (SELECT id FROM incarnations WHERE name = 'gone-bot') WHERE name = 'sw-old'"), "not a Household backup: its database records the home of work/sw-old as another bot's");
+  await refuse((db) => db.run("UPDATE home_owners SET name = 'Sw-Old' WHERE name = 'sw-old'"), "not a Household backup: its database records a home under a name Household does not take");
   // A home its database records in a workspace the restored config does not have: parked, never restored.
   const dest = blank();
   await importHousehold(dest.deps, await altered(file, (dir) => {
@@ -1458,9 +1467,10 @@ test("a restore no longer refuses because the current Household has sideworkers:
 test("an export bigger than a restore takes is refused before anything is written", async () => {
   const setup = await renamedParked("20261103T221507Z-huge");
   const tar = join(setup.paths.stateDir, "parked", "20261103T221507Z-huge", "volumes", "household.work.ghost.home.tar");
-  expect((await runCommand(["truncate", "-s", "21G", tar])).ok).toBe(true);
+  expect((await runCommand(["truncate", "-s", "201G", tar])).ok).toBe(true);
   const file = join(tempDir(), "huge.tar.gz");
-  expect(await fails(exportHousehold(setup.deps, file))).toMatch(/^this backup would be 2[12] GiB, more than a restore takes \(20 GiB\): nothing was written$/);
+  // 200 GiB at most, whole; with its tar headers counted; the largest homes named.
+  expect(await fails(exportHousehold(setup.deps, file))).toMatch(/^this backup would be 20[12] GiB, more than a restore takes \(200 GiB\); the largest homes: household\.work\.sibling\.home 1 GiB: nothing was written$/);
   expect(existsSync(file)).toBe(false);
 }, 120_000);
 
@@ -1519,4 +1529,29 @@ test("`house parked` with Household stopped: lists, restores (--force too) and r
     console.log = log;
   }
   await expect(runParked(dest.paths, "parked", ["restore"], {})).rejects.toThrow("usage: house parked [restore <entry> [--force] | remove <entry>]");
+});
+
+
+test("a database from before the agents' records: its sideworkers are checked the same, and one still starting is marked restored (item 4)", async () => {
+  const { file } = await exported();
+  const legacy = (workers: object[]) => altered(file, (dir) => {
+    const db = new Database(join(dir, "household.db"));
+    db.run("INSERT OR REPLACE INTO state (key, value) VALUES ('sideworkers.v1', ?)", [JSON.stringify(workers)]);
+    db.close();
+  });
+  const refused = blank();
+  expect(await fails(importHousehold(refused.deps, await legacy([{ house: "work", name: "sw-x", parent: "nobody" }])))).toBe("not a Household backup: its database records sideworker work/sw-x working for a bot its workspace does not have");
+  expect(existsSync(refused.paths.configFile)).toBe(false);
+  const dest = blank();
+  await importHousehold(dest.deps, await legacy([{ house: "work", name: "sw-x", parent: "sibling", starting: { task: "go" } }]));
+  expect(dest.lines).toContain("sideworker work/sw-x was starting when the backup was made: its task is sent again once Household starts (its bot's place says so)");
+});
+
+test("a standalone export saves each home with the restore's limit (20 GiB)", async () => {
+  const setup = await household();
+  const limits: (number | undefined)[] = [];
+  const save = setup.runtime.saveVolume.bind(setup.runtime);
+  setup.runtime.saveVolume = async (volume, into, options) => { limits.push(options?.maxBytes); return save(volume, into); };
+  await exportHousehold(setup.deps, join(tempDir(), "limits.tar.gz"));
+  expect(limits).toEqual([20 * 1024 ** 3]);
 });
