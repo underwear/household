@@ -7,9 +7,9 @@ import { basename, dirname, join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { parseManifest, stamp, type BackupDeps } from "../../src/app/backup";
+import { parseManifest, sizeOf, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
-import { exportHousehold, sizeOf } from "../../src/app/export";
+import { exportHousehold } from "../../src/app/export";
 import { importHousehold } from "../../src/app/import";
 import { instanceId } from "../../src/app/pet-plane";
 import { homesRoot } from "../../src/app/homes";
@@ -27,7 +27,8 @@ import { searchHistory } from "../../src/infra/history-store";
 import { v22Database } from "../infra/v22-database";
 import { setWorkers, storedWorkers } from "../agent-records-helpers";
 import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
-import { listParked, parkedFindings, parkedLines, planParked, removeParked, restoreParked } from "../../src/app/parked";
+import { listParked, parkedFindings, parkedLines, parkedLock, planParked, removeParked, restoreParked } from "../../src/app/parked";
+import { holdFileLock } from "../../src/infra/file-lock";
 import { backupContributors } from "../../src/app/backup-data";
 import { knownCredentialSources } from "../../src/app/agents";
 import { householdConfig } from "../../src/app/kinds";
@@ -1688,14 +1689,16 @@ test("the locks' order for an export: against a daemon still starting (its lock 
 test("a restore of parked data that fails midway undoes what it did: nothing half restored, the entry still parked", async () => {
   const two: DataContributor = {
     id: "two-places", folder: "two-auth",
-    data: { kind: "files", label: "Two", version: 1, paths: ["{key}/a.json", "shared/b.json"] },
+    data: { kind: "files", label: "Two", version: 1, paths: ["{key}/a.json", "more/c.json", "shared/b.json"] },
     keys: (keys) => keys.filter((key) => key.name === "claude").map((key) => ({ name: key.name, account: "x" })),
   };
   const source = await household();
   const folder = join(dirname(source.paths.configFile), "two-auth");
   mkdirSync(join(folder, "claude"), { recursive: true });
   mkdirSync(join(folder, "shared"));
+  mkdirSync(join(folder, "more"));
   writeFileSync(join(folder, "claude", "a.json"), "A");
+  writeFileSync(join(folder, "more", "c.json"), "C");
   writeFileSync(join(folder, "shared", "b.json"), "B");
   const file = join(tempDir(), "two.tar.gz");
   await exportHousehold({ ...source.deps, contributors: [two] }, file);
@@ -1711,8 +1714,25 @@ test("a restore of parked data that fails midway undoes what it did: nothing hal
   } finally {
     chmodSync(join(there, "shared"), 0o700);
   }
-  expect(existsSync(join(there, "claude"))).toBe(false);
+  // Only what it made is gone: its files and its folders (`more` too, no target of its own); `shared` was there.
+  expect(readdirSync(there)).toEqual(["shared"]);
   expect(listParked(dest.paths.stateDir, [two]).entries).toHaveLength(1);
+});
+
+test("a restore that parks takes the parked store's lock before it changes anything: while another holds it, nothing is committed", async () => {
+  const { file } = await subscriptionHousehold();
+  const dest = blank();
+  mkdirSync(dest.paths.stateDir, { recursive: true });
+  const other = await holdFileLock(parkedLock(dest.paths.stateDir));
+  const importing = importHousehold({ ...dest.deps, contributors: [] }, file);
+  await Bun.sleep(1500);
+  // Waiting for the lock, with every check done: no config written, nothing moved, nothing parked yet.
+  expect(existsSync(dest.paths.configFile)).toBe(false);
+  expect(existsSync(join(dest.paths.stateDir, "parked"))).toBe(false);
+  other.release();
+  await importing;
+  expect(existsSync(dest.paths.configFile)).toBe(true);
+  expect(listParked(dest.paths.stateDir, []).entries.length).toBeGreaterThan(0);
 });
 
 test("the approvals' blob file is no backup's: an export leaves it out, a restore neither parks nor touches it", async () => {
@@ -1733,6 +1753,10 @@ test("the approvals' blob file is no backup's: an export leaves it out, a restor
 
 test("a restored sideworker's record is checked whole: as its start reads it, its places, channel and key its workspace's", async () => {
   const setup = await withRecordedHomes();
+  // A key only another workspace may use.
+  const config = new ConfigStore(setup.paths.configFile, knownChannelKinds());
+  await config.createHouse("elsewhere");
+  await config.addKey("limited", { provider: "anthropic", value: "sk-ant-oat01-limited", houses: ["elsewhere"] });
   const file = join(tempDir(), "homes.tar.gz");
   await exportHousehold(setup.deps, file);
   const refuse = async (sql: string, says: string) => {
@@ -1741,6 +1765,9 @@ test("a restored sideworker's record is checked whole: as its start reads it, it
     expect(existsSync(dest.paths.configFile)).toBe(false);
   };
   await refuse("UPDATE agents SET data = json_remove(data, '$.cwd') WHERE name = 'sw-one'", "records a sideworker it cannot read");
+  await refuse("UPDATE agents SET data = json_remove(data, '$.cpus') WHERE name = 'sw-one'", "records a sideworker it cannot read");
+  await refuse("UPDATE agents SET data = json_set(data, '$.cwd', '') WHERE name = 'sw-one'", "records a sideworker it cannot read");
+  await refuse("UPDATE agents SET data = json_set(data, '$.launch', json('{\"agent\":\"claude-code-tmux\",\"key\":\"limited\",\"model\":\"opus\"}')) WHERE name = 'sw-one'", "records sideworker work/sw-one running on a key its workspace may not use");
   await refuse("UPDATE agents SET data = json_set(data, '$.starting', json('{}')) WHERE name = 'sw-one'", "records a sideworker it cannot read");
   await refuse("UPDATE agents SET data = json_set(data, '$.place', 'slack:T1/C1#sw-one') WHERE name = 'sw-one'", "records sideworker work/sw-one in a place of a channel its workspace does not have");
   await refuse("UPDATE agents SET data = json_set(data, '$.channel', 'slack:T1/C1') WHERE name = 'sw-one'", "records sideworker work/sw-one on a channel its workspace does not have");
@@ -1770,8 +1797,17 @@ test("a restore checks there is room: to unpack the backup, then for the homes w
   expect(existsSync(tight.paths.configFile)).toBe(false);
   const homes = blank();
   const unpacking = (path: string) => path.includes("household-import-");
-  expect(await fails(importHousehold({ ...homes.deps, freeBytes: (path) => (unpacking(path) ? 1e15 : 0) }, file))).toStartWith("not enough free space to restore the bots' homes:");
+  expect(await fails(importHousehold({ ...homes.deps, freeBytes: (path) => (unpacking(path) ? 1e15 : 0) }, file))).toStartWith("not enough free space to restore the bots' homes and parked data:");
   expect(existsSync(homes.paths.configFile)).toBe(false);
+  // What it parks counts too: room for the homes (and the margin), not for a big file of no use here, parked.
+  const parking = await altered(file, (dir) => writeFileSync(join(dir, "from-a-later-version.bin"), Buffer.alloc(4 * 1024 ** 2, 1)));
+  const parked = blank();
+  expect(await fails(importHousehold({ ...parked.deps, freeBytes: (path) => (unpacking(path) ? 1e15 : 1024 ** 3 + 2 * 1024 ** 2) }, parking))).toStartWith("not enough free space to restore the bots' homes and parked data:");
+  expect(existsSync(parked.paths.configFile)).toBe(false);
+  // The same backup without it fits.
+  const fits = blank();
+  await importHousehold({ ...fits.deps, freeBytes: (path) => (unpacking(path) ? 1e15 : 1024 ** 3 + 2 * 1024 ** 2) }, file);
+  expect(existsSync(fits.paths.configFile)).toBe(true);
 });
 
 test("what a backup is counted as: each entry's tar header, each file rounded up to a block", () => {

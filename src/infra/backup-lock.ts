@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
+import { createWhole, sweepTemporaries } from "./file-lock";
 
 /*
  * One backup or restore at a time per Household: `backup.lock` in the state dir, made exclusively by the export or
@@ -110,23 +111,8 @@ function writeWhole(path: string, text: string): void {
   }
 }
 
-/** Makes `file` (it must not be there) holding `text`; one whose write fails is removed, never left empty. */
-function create(file: string, text: string): boolean {
-  let fd: number;
-  try { fd = openSync(file, "wx", 0o600); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
-  }
-  try {
-    writeSync(fd, text);
-  } catch (error) {
-    closeSync(fd);
-    rmSync(file, { force: true });
-    throw error;
-  }
-  closeSync(fd);
-  return true;
-}
+/** Makes `file` (it must not be there) holding `text`, whole: never empty or partial, whenever its maker dies. */
+const create = createWhole;
 
 /** How long a takeover may hold its mutex: far longer than one takes (a read, a write); past it, its taker is gone. */
 const TAKEOVER_MS = 10_000;
@@ -146,7 +132,12 @@ function underMutex<T>(file: string, pid: number, work: () => T): { done: T } | 
   if (!made) {
     if (Date.now() - (lstatSync(mutex, { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) > TAKEOVER_MS) {
       const aside = `${mutex}.${randomBytes(4).toString("hex")}`;
-      try { renameSync(mutex, aside); rmSync(aside, { force: true }); } catch { /* another moved it */ }
+      try {
+        renameSync(mutex, aside);
+        // What was moved must be the old one: a fresh one (a taker made it after the age was read) goes back.
+        if (Date.now() - lstatSync(aside).mtimeMs <= TAKEOVER_MS) try { linkSync(aside, mutex); } catch { /* another made one meanwhile */ }
+        rmSync(aside, { force: true });
+      } catch { /* another moved it */ }
     } else Bun.sleepSync(5);
     return undefined;
   }
@@ -193,7 +184,7 @@ export class BackupLock {
     const file = lockFile(stateDir);
     for (;;) {
       const state: LockState = { pid: options.pid ?? process.pid, nonce: randomBytes(16).toString("hex"), kind, mode, started: new Date(now()).toISOString(), heartbeat: now() };
-      if (create(file, JSON.stringify(state))) return { lock: new BackupLock(stateDir, state, now) };
+      if (create(file, JSON.stringify(state))) { sweepTemporaries(file); return { lock: new BackupLock(stateDir, state, now) }; }
       let there = readBackupLock(stateDir);
       if (there === undefined) continue; // gone meanwhile
       if ("unreadable" in there) {
@@ -220,7 +211,7 @@ export class BackupLock {
         writeWhole(file, JSON.stringify(state));
         return true;
       });
-      if (taken) return { lock: new BackupLock(stateDir, state, now), previous: stale };
+      if (taken) { sweepTemporaries(file); return { lock: new BackupLock(stateDir, state, now), previous: stale }; }
     }
   }
 

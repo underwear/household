@@ -1,4 +1,5 @@
-import { basename } from "node:path";
+import { lstatSync, readdirSync } from "node:fs";
+import { basename, join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { tlsFiles } from "../infra/certificates";
 import type { Paths } from "../infra/paths";
@@ -148,3 +149,12 @@ export interface BackupDeps {
   contributors?: readonly DataContributor[];
 }
 
+/** What a tar of everything under `dir` takes (what a restore counts): each entry's 512-byte header, each file rounded up to 512. */
+export function sizeOf(dir: string): number {
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    total += 512 + (entry.isDirectory() ? sizeOf(path) : Math.ceil(lstatSync(path).size / 512) * 512);
+  }
+  return total;
+}

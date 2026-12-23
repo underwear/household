@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { abandonImport, backupAtDaemonStart, backupFindings, cleanUpAfter, Freezer, takeBackupLock } from "../../src/app/backup-guard";
+import { abandonImport, backupAtDaemonStart, backupFindings, cleanUpAfter, Freezer, refuseStartForBackup, takeBackupLock } from "../../src/app/backup-guard";
+import { withFileLock } from "../../src/infra/file-lock";
 import { instanceId } from "../../src/app/pet-plane";
 import { BackupLock, readBackupLock, readFrozen, STALE_AFTER_MS, writeFrozen } from "../../src/infra/backup-lock";
 import { tempDir } from "../helpers";
@@ -61,6 +62,22 @@ test("a stale lock taken over by many processes at once: exactly one wins, the o
     expect(readdirSync(stateDir)).toEqual([]);
   }
 }, 60_000);
+
+test("a taker that dies while it makes a lock leaves none, never an empty one: the next start or taker goes on without the owner", async () => {
+  const crash = join(import.meta.dir, "backup-lock-crash.ts");
+  const stateDir = tempDir();
+  const backup = Bun.spawn(["bun", crash, "backup", stateDir], { stdout: "pipe", stderr: "pipe" });
+  expect(await backup.exited).toBe(9);
+  expect(readBackupLock(stateDir)).toBeUndefined();
+  expect(() => refuseStartForBackup(stateDir)).not.toThrow();
+  BackupLock.acquire(stateDir, "export", "pending").lock.release();
+  // The same for a file lock (the parked store's): the next editor takes it at once.
+  const store = join(tempDir(), "store");
+  const file = Bun.spawn(["bun", crash, "file", store], { stdout: "pipe", stderr: "pipe" });
+  expect(await file.exited).toBe(9);
+  expect(existsSync(`${store}.lock`)).toBe(false);
+  expect(await withFileLock(store, async () => "taken", 100)).toBe("taken");
+});
 
 test("a takeover's mutex its taker left (it died mid-takeover) is cleared by the next taker, which then takes the stale lock", () => {
   const stateDir = tempDir();

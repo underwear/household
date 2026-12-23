@@ -4031,7 +4031,7 @@ test("the locks' order: a daemon's lock refuses an import before its backup lock
       expect(held.lock.state.mode).toBe("standalone");
       return runDaemon(paths, built).then(() => "started", (error: Error) => error.message);
     }, { throughDaemon: kind === "export" });
-    expect(start).toStartWith(`\`house ${kind}\` is running (pid ${process.pid}): wait for it to finish`);
+    expect(start).toStartWith(`\`house ${kind}\` is running (pid ${process.pid}): wait for it to finish${kind === "export" ? " (Household can start once it has)" : ""}`);
     expect(readdirSync(paths.stateDir)).toEqual([]);
   }
   expect(existsSync(paths.database)).toBe(false);

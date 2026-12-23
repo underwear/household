@@ -1,4 +1,6 @@
-import { closeSync, openSync, readFileSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { linkSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { OwnerError } from "../core/errors";
 
 /** A lock older than this is left over: an edit holds it for milliseconds. */
@@ -10,7 +12,24 @@ const STALE_MS = 30_000;
  * (no such pid, or older than STALE_MS) is removed. Waits up to `timeoutMs` for a live holder.
  * Not covered: two editors removing the same stale lock at the same instant (only after a crash, rare enough).
  */
-export async function withFileLock<T>(path: string, work: () => Promise<T>, timeoutMs = 5000, refreshMs = STALE_MS / 3): Promise<T> {
+export async function withFileLock<T>(path: string, work: (refresh: () => void) => Promise<T>, timeoutMs = 5000, refreshMs = STALE_MS / 3): Promise<T> {
+  const held = await holdFileLock(path, timeoutMs, refreshMs);
+  try {
+    return await work(held.refresh);
+  } finally {
+    held.release();
+  }
+}
+
+/** `<path>.lock` held, as `withFileLock` holds it, for work that is no one callback: given up by `release`. */
+export interface FileLockHold {
+  /** Keeps it fresh from work that runs long without yielding (a copy calls it as it goes; at most once in `refreshMs`). */
+  refresh(): void;
+  release(): void;
+}
+
+/** Takes `<path>.lock` (see `withFileLock`): waits up to `timeoutMs` for a live holder, then refuses. */
+export async function holdFileLock(path: string, timeoutMs = 5000, refreshMs = STALE_MS / 3): Promise<FileLockHold> {
   const lock = `${path}.lock`;
   const deadline = Date.now() + timeoutMs;
   while (!tryCreate(lock)) {
@@ -24,31 +43,60 @@ export async function withFileLock<T>(path: string, work: () => Promise<T>, time
     }
     await Bun.sleep(20);
   }
-  // Kept fresh while held, so a long hold (a big copy) never reads as left over.
-  const refresh = setInterval(() => { try { const now = new Date(); utimesSync(lock, now, now); } catch { /* gone: nothing to keep */ } }, refreshMs);
-  refresh.unref?.();
-  try {
-    return await work();
-  } finally {
-    clearInterval(refresh);
-    rmSync(lock, { force: true });
-  }
+  // Kept fresh while held, so a long hold (a big copy) never reads as left over: on a timer, and through `refresh`.
+  let refreshed = Date.now();
+  const keepFresh = () => { refreshed = Date.now(); try { const now = new Date(); utimesSync(lock, now, now); } catch { /* gone: nothing to keep */ } };
+  const timer = setInterval(keepFresh, refreshMs);
+  timer.unref?.();
+  let released = false;
+  return {
+    refresh: () => { if (!released && Date.now() - refreshed >= refreshMs) keepFresh(); },
+    release: () => {
+      if (released) return;
+      released = true;
+      clearInterval(timer);
+      rmSync(lock, { force: true });
+    },
+  };
 }
 
 function tryCreate(lock: string): boolean {
-  let fd: number;
+  if (!createWhole(lock, String(process.pid))) return false;
+  sweepTemporaries(lock);
+  return true;
+}
+
+/**
+ * Makes `path` holding `text` whole (600), or false when it is there: written into a temporary file beside it, then
+ * hard-linked in place (EEXIST: it is there), the temporary file removed. A crash at any point leaves no empty or partial
+ * `path`, at most a temporary file (`sweepTemporaries`).
+ */
+export function createWhole(path: string, text: string): boolean {
+  const temporary = `${path}.${randomBytes(4).toString("hex")}.new`;
   try {
-    fd = openSync(lock, "wx", 0o600);
+    writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+    linkSync(temporary, path);
+    return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
     throw error;
-  }
-  try {
-    writeSync(fd, String(process.pid));
   } finally {
-    closeSync(fd);
+    rmSync(temporary, { force: true });
   }
-  return true;
+}
+
+/** How old a temporary file of `path`'s must be to be a crash's leftover: far longer than a write takes. */
+const LEFTOVER_MS = 60_000;
+
+/** Removes the temporary files a crash left beside `path` (`<name>.<hex>.new` or `.tmp`), each older than a minute. */
+export function sweepTemporaries(path: string): void {
+  const dir = dirname(path);
+  const leftover = new RegExp(`^${basename(path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[0-9a-f]{8}\\.(new|tmp)$`);
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names.filter((each) => leftover.test(each))) {
+    try { if (Date.now() - statSync(join(dir, name)).mtimeMs > LEFTOVER_MS) rmSync(join(dir, name), { force: true }); } catch { /* gone meanwhile */ }
+  }
 }
 
 /** The pid holding the lock, "stale" when it is left over, undefined when it cannot be told (yet). */

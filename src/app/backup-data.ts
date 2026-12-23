@@ -1,5 +1,5 @@
 import { chmodSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expandPaths, type BackupData, type BackupFiles, type BackupKey, type DataFile } from "../core/backup-data";
 import type { CredentialSource } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
@@ -84,15 +84,21 @@ export function assertDataDestination(contributor: FilesContributor, root: strin
   }
 }
 
-/** Writes `file` into `root`, private (folders 700, the file 600); never over one that is there. */
-export function writeDataFile(root: string, file: DataFile, content: string): void {
+/**
+ * Writes `file` into `root`, private (folders 700, the file 600); never over one that is there. Each folder it makes is
+ * added to `made` (outermost first), for an undo to remove only those.
+ */
+export function writeDataFile(root: string, file: DataFile, content: string, made: string[] = []): void {
+  const missing: string[] = [];
+  for (let at = root; !lstatSync(at, { throwIfNoEntry: false }); at = dirname(at)) missing.unshift(at);
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  made.push(...missing);
   chmodSync(root, 0o700);
   const segments = file.path.split("/");
   let folder = root;
   for (const segment of segments.slice(0, -1)) {
     folder = join(folder, segment);
-    if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) mkdirSync(folder, { mode: 0o700 });
+    if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) { mkdirSync(folder, { mode: 0o700 }); made.push(folder); }
   }
   const path = join(root, file.path);
   writeFileSync(path, content, { mode: 0o600, flag: "wx" });
