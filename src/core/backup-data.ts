@@ -70,3 +70,12 @@ export function declaredFile(data: Pick<BackupFiles, "paths">, path: string, key
   if (!validRelative(path)) return undefined;
   return expandPaths(data, keys).find((file) => file.path === path);
 }
+
+/**
+ * A name from an archive (or a folder of the owner's) as a line shows it: as it is when it is plain, else quoted with
+ * every control or non-ASCII character escaped, so nothing in it steers a terminal or hides what it is.
+ */
+export function shownName(name: string): string {
+  if (/^[\w .@+/-]*$/.test(name)) return name;
+  return JSON.stringify(name).replace(/[\u007f-\uffff]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}

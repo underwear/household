@@ -44,6 +44,9 @@ export function sourceKeys(source: Pick<CredentialSource, "provider" | "marker">
 /** The files `contributor` has for `keys` (the config's), as it declares them. */
 export const contributorFiles = (contributor: FilesContributor, keys: readonly AgentKey[]): DataFile[] => expandPaths(contributor.data, contributor.keys(keys));
 
+/** A contributor's file larger than this is no data it keeps (they are read whole). */
+const MAX_DATA_FILE = 64 * 1024 ** 2;
+
 /** How a message names one of a contributor's files: by its key when it has one, else by its path. */
 const named = (contributor: FilesContributor, file: DataFile) => `${contributor.data.label} ${file.key?.name ?? file.path}`;
 const last = (path: string) => path.slice(path.lastIndexOf("/") + 1);
@@ -59,6 +62,8 @@ export function readDataFile(contributor: FilesContributor, root: string, file: 
   if (!folders.every((folder) => lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) || !lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
     throw new HouseholdError(`${named(contributor, file)}: a plain dedicated ${last(file.path)} is required for backup`);
   }
+  // Read whole: one far larger than any a contributor keeps is not read at all.
+  if (lstatSync(path).size > MAX_DATA_FILE) throw new HouseholdError(`${named(contributor, file)}: its ${last(file.path)} is larger than a backup carries`);
   let content: string;
   try { content = readFileSync(path, "utf8"); } catch { content = ""; }
   if (!content || (contributor.data.accept && !contributor.data.accept(file.path, content, file.key))) {

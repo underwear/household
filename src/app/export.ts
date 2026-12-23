@@ -8,13 +8,14 @@ import { householdConfig } from "./kinds";
 import { snapshotDatabase } from "../infra/db-snapshot";
 import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
-import { BACKUP, parseManifest, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded } from "./backup";
+import { BACKUP, contributorProblem, parseManifest, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded } from "./backup";
 import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
 import { backupContributors, contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
 import { carryParked } from "./parked";
+import { shownName } from "../core/backup-data";
 import { cleanUpAfter, Freezer, releaseHeld, takeBackupLock } from "./backup-guard";
 import { credentialRoot } from "./credential-sources";
 import { knownCredentialSources } from "./agents";
@@ -96,6 +97,8 @@ async function exportHeld(
     const excluded: ManifestExcluded[] = [];
     mkdirSync(join(staging, BACKUP.data));
     for (const contributor of contributors) {
+      const problem = contributorProblem(contributor);
+      if (problem) throw new HouseholdError(`this Household made a backup its own import would refuse: contributor ${shownName(contributor.id)} declares a ${problem} a backup does not take; nothing was written`);
       if (contributor.data.kind === "excluded") {
         excluded.push({ id: contributor.id, label: contributor.data.label, why: contributor.data.why });
         continue;
@@ -146,7 +149,9 @@ async function exportHeld(
     if (sideworkerBackupStamp(paths.database) !== workerStamp) throw new HouseholdError("A sideworker started during export; close all sideworkers and retry the export.");
     const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked };
     // Read back as an import reads it: a backup this Household's own import would refuse is none.
-    parseManifest(JSON.stringify(manifest));
+    try { parseManifest(JSON.stringify(manifest)); } catch (error) {
+      throw new HouseholdError(`this Household made a backup its own import would refuse (${(error as Error).message}): nothing was written`);
+    }
     writeFileSync(join(staging, BACKUP.manifest), `${JSON.stringify(manifest)}\n`);
     await packDir(staging, target);
     return { file: target, bytes: statSync(target).size };
