@@ -759,7 +759,7 @@ export async function startDaemon(deps: DaemonDeps) {
     if (!appliedHousehold) throw new HouseholdError("Household is still starting: try again in a moment");
     if (appliedHousehold.houses.some((house) => house.name === UTILITY_SUBJECT)) throw new HouseholdError(`a workspace is named '${UTILITY_SUBJECT}', which Household keeps for its own sign-in VMs: rename it to sign in to ${source.service}`);
     const adapter = agents.get(source.harness);
-    if (!adapter) throw new HouseholdError(`this Household has no ${source.harness} harness`);
+    if (!adapter) throw new HouseholdError(`this Household has no harness for ${source.service} sign-ins`);
     const pet = `u-${randomBytes(5).toString("hex")}`;
     utilities.set(pet, utilitySubject(pet, source.vmHosts ?? []));
     const network = () => enqueue(async () => { if (appliedHousehold) await applyPlacement(appliedHousehold, placed); });
