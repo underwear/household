@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { tmpdir } from "node:os";
 import { cliArgs, normalizeCommand, operands } from "./terminology";
 import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
@@ -216,7 +217,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, sources: reado
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
     paths, config, agents: knownAgents(), run: runCommand, messengers: messengerSetup(process.env.HOUSEHOLD_TELEGRAM_API),
-    released: (tag, contextDir) => releasedImageFor(tag, contextDir),
+    released: (tag, contextDir) => releasedImageFor(tag, contextDir), systemTmp: tmpdir(),
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
   process.exitCode = findings.every((finding) => finding.ok) ? 0 : 1;

@@ -137,8 +137,6 @@ export interface BackupDeps {
   /** Progress, a line at a time. */
   log: (line: string) => void;
   now?: () => Date;
-  /** Where export and import stage their files (the system's temporary folder unless given). */
-  tmpDir?: string;
   /** The backup lock (app/backup-guard.ts), taken by the caller before it asked for a daemon; else export or import takes it. */
   lock?: HeldLock;
   /** The bytes free on the disk of a folder (the system's word unless given: tests give less). */

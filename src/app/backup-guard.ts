@@ -1,8 +1,11 @@
-import { existsSync, lstatSync, renameSync, rmdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
-import { BackupLock, cutOffRestore, heldBy, lockLive, pidAlive, readBackupLock, readFrozen, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
+import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
 import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
+import { restoreStages, sweepRestoreStages } from "../infra/home-storage";
+import { houseSkillsRoot } from "../infra/house-skills";
 import type { ContainerInfo, ContainerRuntime } from "../infra/runtime";
+import { homeRestoresLeft, sweepHomeRestores } from "./homes";
 import { instanceId, lineageOf, ownerOf } from "./pet-plane";
 import { join } from "node:path";
 
@@ -57,6 +60,18 @@ export class Freezer {
   }
 }
 
+/** What restores cut off left half-extracted: beside the bots' homes, and beside the workspaces' shared skills. */
+const restoresLeft = (stateDir: string) => [...homeRestoresLeft(stateDir), ...restoreStages(houseSkillsRoot(stateDir))];
+
+/**
+ * Removes what a restore cut off left half-extracted beside the homes (`.household-home-restore-*`): only where no
+ * restore runs (under the backup lock: an export, an import, `--abandon`; or a daemon's start, which no import runs
+ * beside).
+ */
+function sweepRestores(stateDir: string, log: (line: string) => void): void {
+  for (const stage of [...sweepHomeRestores(stateDir), ...sweepRestoreStages(houseSkillsRoot(stateDir))]) log(`removed what a cut-off restore left of a home: ${stage}`);
+}
+
 /**
  * Resumes what a backup whose holder is gone left paused: each recorded VM still this instance's, still paused, and
  * still the one recorded (its lineage: a VM made again under the name is left alone); and removes what it staged. One
@@ -64,6 +79,7 @@ export class Freezer {
  */
 export async function cleanUpAfter(stateDir: string, runtime: Runtime, log: (line: string) => void, liveNonce?: string): Promise<void> {
   sweepStaging(stateDir);
+  sweepRestores(stateDir, log);
   const there = readFrozen(stateDir);
   if (!there) return;
   if ("unreadable" in there) return log(`${join(stateDir, FROZEN_FILE)} cannot be read (${there.unreadable}): a VM a backup paused may still be paused (house doctor)`);
@@ -189,7 +205,10 @@ export async function backupAtDaemonStart(stateDir: string, runtime: Runtime, lo
   refuseStartForBackup(stateDir, now, alive);
   const there = readBackupLock(stateDir);
   const state = there && "state" in there ? there.state : undefined;
-  await cleanUpAfter(stateDir, runtime, log, state && lockLive(state, now, alive) ? state.nonce : undefined);
+  const live = state !== undefined && lockLive(state, now, alive);
+  await cleanUpAfter(stateDir, runtime, log, live ? state.nonce : undefined);
+  // The lock of a backup that is gone, cleaned up after now: cleared (one cut off midway refused the start above).
+  if (state && !live && clearStaleLock(stateDir, state.nonce)) log(`cleared the lock of an ${state.kind} that stopped (pid ${state.pid}, since ${state.started})`);
 }
 
 /** A VM as the owner is told of it: the bot or sideworker it is (`household.<workspace>.<name>`), and its name for msb. */
@@ -202,7 +221,18 @@ export function vmWords(vm: string): string {
 export interface BackupFinding { ok: boolean; text: string }
 
 /** What `house status` and `house doctor` say of backups: one running, a restore cut off, VMs a backup left paused. */
-export function backupFindings(stateDir: string, now = Date.now(), alive = pidAlive): BackupFinding[] {
+/** Working copies earlier versions staged in the system's temporary folder `tmp` (this user's folders only). */
+function legacyStaging(tmp: string): string[] {
+  let names: string[];
+  try { names = readdirSync(tmp).filter((name) => /^household-(export|import)-/.test(name)); } catch { return []; }
+  const uid = process.getuid?.();
+  return names.map((name) => join(tmp, name)).filter((path) => {
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    return info?.isDirectory() === true && (uid === undefined || info.uid === uid);
+  });
+}
+
+export function backupFindings(stateDir: string, now = Date.now(), alive = pidAlive, systemTmp?: string): BackupFinding[] {
   const findings: BackupFinding[] = [];
   const there = readBackupLock(stateDir);
   let live: LockState | undefined;
@@ -215,6 +245,16 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
     } else if (state.phase?.name === "committing") findings.push({ ok: false, text: `backup: ${cutOffRestore(state.phase)}` });
     else findings.push({ ok: true, text: `backup: an ${state.kind} stopped (pid ${state.pid}, since ${state.started}); the next export, import or start clears it` });
   }
+  // A holder's working copy (every secret), or a home half restored, left by one that is gone: said until swept.
+  if (!live) {
+    for (const path of stagingLeft(stateDir)) findings.push({ ok: false, text: `backup: a backup or restore that stopped left its working copy at ${path} (it holds the config's keys and every home): the next export, import or start removes it` });
+    for (const { path, bytes } of restoresLeft(stateDir)) {
+      findings.push({ ok: false, text: `backup: a restore that stopped left part of a home at ${path} (${Math.ceil(bytes / 1024 ** 2)} MB): the next export, import, start or \`house import --abandon\` removes it` });
+    }
+  }
+  // An earlier Household's export or import staged in the system's temporary folder (`systemTmp`, doctor's); one killed
+  // left it there. Never removed here: that folder is shared (another Household's export may be using its own now).
+  for (const path of systemTmp === undefined ? [] : legacyStaging(systemTmp)) findings.push({ ok: false, text: `backup: an export or import of an earlier Household left its working copy at ${path} (it holds the config's keys and every home): remove it once no export or import runs` });
   const frozen = readFrozen(stateDir);
   if (frozen && "unreadable" in frozen) findings.push({ ok: false, text: `backup: ${join(stateDir, FROZEN_FILE)} cannot be read (${frozen.unreadable}): a bot a backup paused may still be paused; resume each paused one (msb list shows them; msb resume <VM>), then remove that file` });
   else if (frozen) {
@@ -256,6 +296,8 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
     throw new HouseholdError("the restore's record changed while it was read: run `house import --abandon` again");
   }
   let phase = previous.phase;
+  // What the restore left half-extracted beside the homes: of no use, removed (no restore runs: this holds the lock).
+  sweepRestores(stateDir, log);
   // The record carried at once: an abandon cut off itself leaves it, as far as it got.
   lock.update({ phase });
   const save = (next: typeof phase) => { phase = next; lock.update({ phase }); };
@@ -296,7 +338,8 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
     }
     for (const home of phase.homes) if (home.done) log(`replaced by the restore, cannot be put back: ${home.path}`);
     log("parked data the restore wrote stays parked (house status lists it)");
-    log(missing ? `abandoned, ${missing} of what it moved aside not found (above): Household can start; check its config before you do` : "abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
+    const replaced = phase.homes.some((home) => home.done);
+    log(missing ? `abandoned, ${missing} of what it moved aside not found (above): Household can start; check its config before you do` : `abandoned: Household is as it was before the restore${replaced ? ", but for the homes it replaced (above)" : ""}`);
   } catch (error) {
     // Its record stays, as far as it got: run again, it goes on from there.
     lock.fail();

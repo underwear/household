@@ -48,6 +48,8 @@ export interface DoctorDeps {
   msb?: (args: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
   /** Where msb's config is read from: this process's environment and the platform's files unless a test says. */
   microsandbox?: MicrosandboxPathOptions & { env?: Record<string, string | undefined> };
+  /** The system's temporary folder, where an earlier Household's export or import staged its working copy: looked in for one left. */
+  systemTmp?: string;
 }
 
 const firstLine = (text: string) => text.split("\n")[0]!.trim();
@@ -56,7 +58,7 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents, run, messengers, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args) }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents, run, messengers, released, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
   const built: string[] = [];
   for (const agent of agents.values()) if (!(await released?.(agentImage(agent), agent.imageContext))) built.push(agent.name);
@@ -144,7 +146,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
   }
 
   // A backup or restore running, or what one left: read here too.
-  findings.push(...backupFindings(paths.stateDir).map(({ ok, text }): Finding => (ok ? { ok, warning: true, text } : { ok, text })));
+  findings.push(...backupFindings(paths.stateDir, Date.now(), undefined, systemTmp).map(({ ok, text }): Finding => (ok ? { ok, warning: true, text } : { ok, text })));
   // Parked data a restore set aside: read here, so it is said whether the daemon runs or not.
   // One that cannot be read fails: an export refuses then.
   findings.push(...parkedFindings(paths.stateDir).map(({ text, unreadable }): Finding => (unreadable ? { ok: false, text } : { ok: true, warning: true, text })));

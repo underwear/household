@@ -1,5 +1,5 @@
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream, lstatSync, readdirSync, rmSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { dirname, join, posix, resolve } from "node:path";
 import { runCommand } from "./process";
@@ -11,6 +11,33 @@ const TIMEOUT = 10 * 60_000;
 const validVolume = (name: string) => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/.test(name);
 
 /** Host homes retain the existing volume names and plain-tar backup format. */
+/** A home being restored is extracted beside the homes first, in `<root>/.household-home-restore-*`. */
+const RESTORE_STAGE = ".household-home-restore-";
+
+/** The restore stages in `root` (each a home being restored, or one a restore cut off left), with their size. */
+export function restoreStages(root: string): { path: string; bytes: number }[] {
+  let names: string[];
+  try { names = readdirSync(root).filter((name) => name.startsWith(RESTORE_STAGE)); } catch { return []; }
+  return names.map((name) => ({ path: join(root, name), bytes: treeBytes(join(root, name)) }));
+}
+
+/** Removes the restore stages in `root`: only while no restore runs (under the backup lock, or at a daemon's start). */
+export function sweepRestoreStages(root: string): string[] {
+  const stages = restoreStages(root).map(({ path }) => path);
+  for (const path of stages) rmSync(path, { recursive: true, force: true });
+  return stages;
+}
+
+/** The bytes of the files under `path` (links not followed). */
+function treeBytes(path: string): number {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return 0;
+  if (!info.isDirectory()) return info.size;
+  let names: string[];
+  try { names = readdirSync(path); } catch { return 0; }
+  return names.reduce((sum, name) => sum + treeBytes(join(path, name)), 0);
+}
+
 export class HostHomeStorage implements StorageRuntime {
   private running = new AbortController();
   /** `move` is the rename that swaps a restored home in; tests make it fail. */
@@ -81,7 +108,7 @@ export class HostHomeStorage implements StorageRuntime {
     const target = (await this.path(volume, true))!;
     const source = await lstat(file);
     if (!source.isFile() || source.size > MAX_HOME) throw new Error("invalid or oversized Household home archive");
-    const stage = await mkdtemp(join(dirname(target), ".household-home-restore-"));
+    const stage = await mkdtemp(join(dirname(target), RESTORE_STAGE));
     const saved = join(stage, "previous");
     const incoming = join(stage, "home");
     let moved = false;
