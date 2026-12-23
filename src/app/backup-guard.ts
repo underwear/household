@@ -330,20 +330,28 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
     } else if (state.phase?.name === "committing") findings.push({ ok: false, text: `backup: ${cutOffRestore(state.phase)}` });
     else findings.push({ ok: true, text: `backup: an ${state.kind} stopped (pid ${state.pid}, since ${state.started}); the next export, import or start clears it` });
   }
+  // Who removes what a holder that is gone left, as things are now: while a restore is cut off, a start and an export
+  // refuse (only its abandon or a rerun to its end goes); while the lock cannot be read, nothing goes until it is cleared.
+  const cutOff = !live && there !== undefined && "state" in there && there.state.phase?.name === "committing";
+  const removes = cutOff
+    ? "`house import --abandon`, or the restore run again to its end (`house import --force <file>`), removes it"
+    : there !== undefined && "unreadable" in there
+      ? "once the lock is cleared (`house import --abandon --yes`, above), the next export, import or start removes it"
+      : "the next export, import or start removes it";
   // A working copy (every secret) left by a holder that is gone (not the live one's own): said until swept.
   for (const path of stagingLeft(stateDir, live?.nonce)) {
     // An export's record of the archive it was writing: that archive is what it left (beside where it was to go).
     const partial = partialLeft(path);
     if (partial) {
-      if (lstatSync(partial, { throwIfNoEntry: false })) findings.push({ ok: false, text: `backup: an export that stopped left part of its archive at ${partial} (it may hold the config's keys and homes): the next export, import or start removes it` });
+      if (lstatSync(partial, { throwIfNoEntry: false })) findings.push({ ok: false, text: `backup: an export that stopped left part of its archive at ${partial} (it may hold the config's keys and homes): ${removes}` });
       continue;
     }
-    findings.push({ ok: false, text: `backup: a backup or restore that stopped left its working copy at ${path} (it holds the config's keys and every home): the next export, import or start removes it` });
+    findings.push({ ok: false, text: `backup: a backup or restore that stopped left its working copy at ${path} (it holds the config's keys and every home): ${removes}` });
   }
   // What a restore cut off left beside the homes (none is under way: no import holds the lock).
   if (live?.kind !== "import") {
     for (const stage of restoresLeft(stateDir)) {
-      if (stage.copyBytes > 0) findings.push({ ok: false, text: `backup: a restore that stopped left part of a home at ${stage.path} (${Math.ceil(stage.copyBytes / 1024 ** 2)} MB): the next export, import, start or \`house import --abandon\` removes it` });
+      if (stage.copyBytes > 0) findings.push({ ok: false, text: `backup: a restore that stopped left part of a home at ${stage.path} (${Math.ceil(stage.copyBytes / 1024 ** 2)} MB): ${removes}` });
       if (!stage.previous) continue;
       // Its restore's record still names it, its home missing: that restore's `--abandon` puts it back; else the owner.
       const missing = stage.target !== undefined && !lstatSync(stage.target, { throwIfNoEntry: false });
@@ -372,7 +380,8 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
 /**
  * `house import --abandon`: after a restore cut off midway (its lock stale, committing), puts back what it moved aside
  * (`*.bak-<suffix>`), sets what it had written in their place aside (`*.abandoned-<suffix>`, never deleted), and says what
- * could not be put back (an aside gone, the homes it replaced). Its progress is the lock's record, kept as it goes: one
+ * could not be put back (an aside gone, the homes it replaced), and removes its working copy and what it left half extracted
+ * beside the homes. Its progress is the lock's record, kept as it goes: one
  * cut off itself is run again and goes on from there. Then the lock goes, so Household starts again. A lock that cannot
  * be read is cleared only with `yes`, nothing put back.
  */
@@ -401,6 +410,11 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
   // old home it had moved aside, of a home its record names and still missing, put back.
   const named = new Set(phase.homes.map(({ path }) => path));
   sweepRestores(stateDir, log, (volume) => named.has(`volume ${volume}`));
+  // And its working copy (the archive it unpacked, every secret): no holder is left to use it, as doctor said.
+  if (stagingLeft(stateDir, lock.nonce).length) {
+    sweepStaging(stateDir, lock.nonce);
+    log("removed the cut-off restore's working copy");
+  }
   // The record carried at once: an abandon cut off itself leaves it, as far as it got.
   lock.update({ phase });
   const save = (next: typeof phase) => { phase = next; lock.update({ phase }); };
