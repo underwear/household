@@ -509,6 +509,34 @@ test("a resumed turn never seen idle that answers nothing for 15 minutes has its
   }
 });
 
+test("a resumed turn that visibly works is never said to be late; 15 quiet minutes after its last event, it is, once", async () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  const { delivery, pet, updates, clock } = setup({ store, idle: async () => false });
+  const silent = () => updates.filter((update) => update.kind === "silent" || update.kind === "failed");
+  try {
+    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+    delivery.tellInterrupted([{ house: "work", pet: "chair" }]);
+    // Its tools report every 30 s for 16 minutes, then a quiet minute: it works, so nothing is said.
+    for (let at = 0; at < 32; at++) {
+      clock.tick(30_000);
+      await delivery.onPayload("work", "chair", { kind: "tool-started", tool: "Bash", summary: "make", call: `c${at}` });
+    }
+    clock.tick(60_000);
+    await Bun.sleep(5);
+    expect(silent()).toEqual([]);
+    // Then quiet: 15 minutes after its last event (one of them gone already), its person is told once.
+    for (let minute = 2; minute < 15; minute++) { clock.tick(60_000); await Bun.sleep(2); }
+    expect(silent()).toEqual([]);
+    clock.tick(60_000);
+    await waitFor(() => silent().length === 1);
+    for (let minute = 0; minute < 5; minute++) { clock.tick(60_000); await Bun.sleep(2); }
+    expect(silent()).toMatchObject([{ kind: "silent", messages: [{ text: "given" }] }]);
+  } finally {
+    delivery.stop();
+  }
+});
+
 test("a resumed turn is a turn: a stop presses one (its person then told nothing more), and what it does keeps its quiet watch from looking", async () => {
   const store = new SqliteStore(":memory:");
   store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
