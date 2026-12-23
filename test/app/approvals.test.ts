@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { NotDone } from "../../src/core/approval-records";
 import { HouseholdError } from "../../src/core/errors";
-import { ApprovalService, CARD_GRACE_MS, SWEEP_MS, WITHDRAWN, type InRunExecutor } from "../../src/app/approvals";
+import { ApprovalService, CARD_GRACE_MS, chunkedSha256, HASH_CHUNK, SWEEP_MS, WITHDRAWN, type InRunExecutor } from "../../src/app/approvals";
 import { connectorWriteCard } from "../../src/app/connector-writes";
 import type { StoredApproval } from "../../src/infra/approval-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -356,4 +356,25 @@ test("closing old cards: only another run's, not closed yet, while its record is
   expect(s.store.approvals.get(old.id)!.cards.map((each) => [each.ref, each.closed ?? false])).toEqual([["r1", true], ["r2", true], ["r3", false]]);
   expect(s.store.approvals.get(refused.id)!.cards[0]!.closed).toBeUndefined();
   expect(s.lines).toContain("approvals: 1 card(s) from before Household restarted closed");
+});
+
+test("a daily sweep that fails is logged and never stops the next day's: nothing escapes its timer", () => {
+  const store = new SqliteStore(":memory:");
+  const time = manualTime();
+  const lines: string[] = [];
+  let sweeps = 0;
+  const service = new ApprovalService({ store: store.approvals, now: time.now, after: time.after, log: (line) => lines.push(line), blobs: () => ({ put: () => {}, get: () => [], delete: () => {}, sweep: () => { sweeps++; throw new Error("the blobs' file is gone /private/path"); } }) });
+  service.start();
+  expect(() => time.tick(SWEEP_MS)).not.toThrow();
+  expect(() => time.tick(SWEEP_MS)).not.toThrow();
+  expect(sweeps).toBe(2);
+  expect(lines).toEqual(["approvals' daily sweep failed (Error); tried again tomorrow", "approvals' daily sweep failed (Error); tried again tomorrow"]);
+  service.stop();
+});
+
+test("a blob is hashed a chunk at a time, to the same sha256 as whole, at every size around a chunk's edge", () => {
+  for (const size of [0, 1, HASH_CHUNK - 1, HASH_CHUNK, HASH_CHUNK + 1, Math.floor(2.5 * HASH_CHUNK)]) {
+    const bytes = new Uint8Array(size).map((_, at) => (at * 31 + 7) % 251);
+    expect({ size, hash: chunkedSha256(bytes) }).toEqual({ size, hash: createHash("sha256").update(bytes).digest("hex") });
+  }
 });

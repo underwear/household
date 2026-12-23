@@ -116,6 +116,14 @@ export const SWEEP_MS = 24 * 60 * 60_000;
 const TIMER_MAX = 2 ** 31 - 1;
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+/** How much of a blob is hashed at a time (p2-design.md §3): a large file is never hashed as one copy of itself. */
+export const HASH_CHUNK = 1024 * 1024;
+/** A blob's sha256, hashed `HASH_CHUNK` at a time over views of its bytes (no copy). */
+export function chunkedSha256(bytes: Uint8Array): string {
+  const hasher = new Bun.CryptoHasher("sha256");
+  for (let at = 0; at < bytes.length; at += HASH_CHUNK) hasher.update(bytes.subarray(at, at + HASH_CHUNK));
+  return hasher.digest("hex");
+}
 const ENDED: readonly ApprovalState[] = ["done", "failed", "unknown", "denied", "cancelled", "expired"];
 /** What a withdrawal says (its call ended, its bot's access was revoked, it expired while prepared); a stop says Household restarted. */
 export const WITHDRAWN = "Approval expired, access was revoked or the call was cancelled.";
@@ -477,7 +485,11 @@ export class ApprovalService {
 
   /** The daily sweep, from now on: ended records past retention dropped, blobs no open record holds dropped. */
   start(): void {
-    const tick = () => { this.sweep(); this.stopSweep = this.after(SWEEP_MS, tick); };
+    // The next one scheduled first: a sweep that fails (its blob file gone, say) is logged, and the next day's still runs.
+    const tick = () => {
+      this.stopSweep = this.after(SWEEP_MS, tick);
+      try { this.sweep(); } catch (error) { this.log(`approvals' daily sweep failed (${error instanceof Error ? error.name : "error"}); tried again tomorrow`); }
+    };
     this.stopSweep = this.after(SWEEP_MS, tick);
   }
 
@@ -516,7 +528,7 @@ export class ApprovalService {
       const blobs = infos.length ? this.options.blobs?.()?.get(r.id) ?? [] : [];
       const same = blobs.length === infos.length && blobs.every((blob, at) => {
         const info = infos[at]!;
-        return blob.size === info.size && blob.bytes.length === info.size && blob.sha256 === info.sha256 && createHash("sha256").update(blob.bytes).digest("hex") === info.sha256 && blob.type === info.type && blob.name === info.name;
+        return blob.size === info.size && blob.bytes.length === info.size && blob.sha256 === info.sha256 && chunkedSha256(blob.bytes) === info.sha256 && blob.type === info.type && blob.name === info.name;
       });
       if (!same) throw new HouseholdError(NOT_WHAT_WAS_SHOWN);
       return { content, blobs };

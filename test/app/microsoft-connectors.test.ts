@@ -1,3 +1,6 @@
+import { waitFor } from "../helpers";
+import { MICROSOFT_APPROVAL_OPERATIONS } from "../../src/infra/microsoft/operations";
+import { NotDone, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../../src/core/approval-records";
 import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
 import { expect, test } from "bun:test";
 import { HouseholdError } from "../../src/core/errors";
@@ -397,4 +400,46 @@ test("plain-text task bodies become escaped HTML on create and update", () => {
 test("the OAuth client is Household's own unless the environment names another (a source build's)", () => {
   expect(microsoftClient({}).id).toBe("db38d3fa-318d-4940-910f-56e7cf1506be");
   expect(microsoftClient({ HOUSEHOLD_MICROSOFT_CLIENT_ID: "my-id" })).toEqual({ id: "my-id" });
+});
+
+test("approved To Do changes end as they did: a refusal Microsoft guarantees had no effect (4xx) failed, stopped after the token and before any byte failed, another account signed in cancelled; nothing sent in the last two", async () => {
+  for (const scene of ["refused", "stopped", "other account"] as const) {
+    let answer!: (value: "approved") => void;
+    const s = setup({ ask: async () => new Promise((resolve) => { answer = resolve; }) }), id = await s.connect(true);
+    s.service.setPets("home", id, ["alice"], "approval");
+    const call = s.service.request(caller, id, "todo.lists.create", { displayName: "New list" }, undefined, `c-${scene.length}`);
+    void call.catch(() => {});
+    await waitFor(() => s.store.approvals.list().some((record) => record.state === "pending"));
+    const posts = () => s.calls.filter((each) => each.url.endsWith("/todo/lists") && each.init?.method === "POST").length;
+    if (scene === "refused") s.api(async () => Response.json({ error: { code: "invalidRequest" } }, { status: 400 }));
+    if (scene === "stopped") {
+      // Its token fetched again, slowly; Household stops the connector meanwhile.
+      s.advance(3600_000);
+      s.token(async () => { s.service.stop(); return Response.json({ access_token: "new-access", expires_in: 3600, scope: "User.Read Tasks.ReadWrite" }); });
+    }
+    if (scene === "other account") {
+      const items = JSON.parse(s.store.get("house.connectors.microsoft.v1")!) as { subject: string }[];
+      s.store.set("house.connectors.microsoft.v1", JSON.stringify(items.map((item) => ({ ...item, subject: "another-account" }))));
+    }
+    answer("approved");
+    await expect(call).rejects.toThrow();
+    const [record] = s.store.approvals.list();
+    expect({ scene, state: record!.state }).toEqual({ scene, state: scene === "other account" ? "cancelled" : "failed" });
+    if (scene !== "refused") expect(posts()).toBe(0);
+    if (scene === "other account") expect(record!.detail).toContain("signed in to another account");
+  }
+});
+
+test("an approved To Do change stopped after its token and before its request goes out is not done (failed), never may-have-happened", async () => {
+  const s = setup(), id = await s.connect(true);
+  const descriptor = MICROSOFT_APPROVAL_OPERATIONS.find((each) => each.id === "todo.lists.create")!;
+  const executorOf = Reflect.get(s.service, "executorOf") as (descriptor: ApprovalOperationDescriptor) => ApprovalExecutor;
+  const executor = executorOf.call(s.service, descriptor);
+  const subject = (JSON.parse(s.store.get("house.connectors.microsoft.v1")!) as { subject: string }[])[0]!.subject;
+  const context = { id: "r-1", house: "home", agent: "alice", connection: id, accountId: subject, account: "account-1@example.com" };
+  const stopped = AbortSignal.abort();
+  const posts = s.calls.length;
+  const outcome = await executor.execute(context, { displayName: "New list" }, [], stopped).then(() => "done", (error: unknown) => error);
+  expect(outcome).toBeInstanceOf(NotDone);
+  expect(s.calls.slice(posts).some((each) => each.url.endsWith("/todo/lists"))).toBe(false);
 });

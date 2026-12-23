@@ -1,3 +1,4 @@
+import { SWEEP_MS } from "../../src/app/approvals";
 import { homesRoot } from "../../src/app/homes";
 import { saveThroughDaemon } from "../../src/app/export";
 import { runCommand } from "../../src/infra/process";
@@ -250,6 +251,17 @@ test("house approvals over the control socket: listed with its workspace and bot
     expect((await status(paths.socket))!.approvals).toEqual({ waiting: 1, unreadable: 0 });
   } finally {
     log.mockRestore();
+    await daemon.stop();
+  }
+});
+
+test("the approvals' daily sweep is scheduled once the start has claimed what an earlier run left", async () => {
+  const { deps } = setup();
+  const scheduled: number[] = [];
+  const daemon = await startDaemon({ ...deps, approvalTimers: (ms) => { scheduled.push(ms); return () => {}; } });
+  try {
+    expect(scheduled).toContain(SWEEP_MS);
+  } finally {
     await daemon.stop();
   }
 });
