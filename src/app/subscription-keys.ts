@@ -78,6 +78,9 @@ export class SubscriptionKeys {
 
   stop(): void { this.current?.stop(); }
 
+  /** Whether sign-in `key` has a live token now, as the gateway puts it in. */
+  hasToken(key: string): boolean { return this.live.has(key); }
+
   /** The live tokens of the sign-ins bots run on, as the gateway puts them in: what a log must never quote. */
   tokens(): string[] { return [...this.live.values()]; }
 }

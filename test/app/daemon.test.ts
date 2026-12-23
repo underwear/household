@@ -3,7 +3,7 @@ import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { channelLines } from "../../src/cli/status";
+import { channelLines, signedOutLines } from "../../src/cli/status";
 import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
 import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
@@ -3870,6 +3870,27 @@ test("after a restart, what a bot or a sideworker was answering when Household s
     ]);
     expect(lines.filter((line) => line.includes("notice (no chat)"))).toEqual([]);
     expect(deps.messages.unfinished("work", "sibling")).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test("a bot on a sign-in key with no token on this Household runs (its calls refused), and status and doctor say the key needs signing in", async () => {
+  const { paths, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await Bun.write(paths.configFile, `daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\n  mine: {provider: anthropic, value: "claude-signin:org-1"}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: mine}\n      chair: {key: claude}\n`);
+  const daemon = await startDaemon(deps);
+  try {
+    const report = (await status(paths.socket))!;
+    // Fail closed as before: placed, with no token for the gateway to put in.
+    expect(report.pets.map(({ pet, state }) => `${pet} ${state}`)).toEqual(["sibling running", "chair running"]);
+    expect(report.unavailable).toBeUndefined();
+    const line = "key mine (Claude sign-in): not signed in on this Household, so its bots (work/sibling) get no answers until it is signed in again (Settings → Keys in the admin)";
+    expect(report.signedOut).toEqual([{ key: "mine", label: "Claude sign-in", bots: ["work/sibling"] }]);
+    expect(signedOutLines(report)).toEqual([line]);
+    const fine = async () => ({ ok: true, stdout: "", stderr: "" });
+    const findings = await doctor({ paths, config: deps.config, agents: deps.agents, run: fine, msb: fine, messengers: { ...messengerSetup("http://127.0.0.1:9"), checkBots: async () => [] } });
+    expect(findings.filter(({ text }) => text.startsWith("key "))).toEqual([{ ok: true, text: "key claude (subscription): bots work/chair" }, { ok: false, text: line }]);
   } finally {
     await daemon.stop();
   }

@@ -238,6 +238,30 @@ export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[
   return { ready: held.placed, unready: [...unready, ...held.unavailable] };
 }
 
+/** A sign-in key bots run on that has no token on this Household: they get no answers until it is signed in again. */
+export interface SignedOutKey { key: string; label: string; bots: string[] }
+
+/**
+ * The sign-in keys `placed` bots run on with no live token now (`hasToken`): a harness that places its bots without one
+ * (`withoutToken: "empty"`) runs them all the same, its provider refusing every call (fail closed), so the owner is told
+ * here; one that refuses has them unavailable instead (`readiness`), never listed here.
+ */
+export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean): SignedOutKey[] {
+  const out = new Map<string, SignedOutKey>();
+  for (const pet of placed) {
+    const value = keys.find((each) => each.name === pet.key)?.value;
+    const marker = value === undefined ? undefined : subscriptionMarker(pet.agent, value);
+    if (!marker || hasToken(pet.key)) continue;
+    const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: marker.label, bots: [] }).get(pet.key)!;
+    entry.bots.push(`${pet.house}/${pet.pet}`);
+  }
+  return [...out.values()];
+}
+
+/** What status and `house doctor` say of such a key. */
+export const signedOutLine = ({ key, label, bots }: SignedOutKey) =>
+  `key ${key} (${label}): not signed in on this Household, so its bots (${bots.join(", ")}) get no answers until it is signed in again (Settings → Keys in the admin)`;
+
 /**
  * The pets placed; or, if any could not be, the config error that names each (one line each), before any container is
  * touched, so a typo leaves everything running as it was.

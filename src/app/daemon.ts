@@ -91,7 +91,7 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { memoryTools } from "./memory-tools";
 import { cronTools } from "./cron-tools";
 import type { AgentAdapter } from "../core/agent";
-import { DEFAULT_AGENT, knownAgents, knownCredentialSources, placeEffective, readiness, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, knownAgents, knownCredentialSources, placeEffective, readiness, signedOutKeys, withHeldWorkspaces, type Agents, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, messengerSetup, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -291,6 +291,8 @@ export interface StatusReport {
    * while the others carry on.
    */
   degraded?: ProviderTrouble[];
+  /** The sign-in keys its bots run on that have no token on this Household: those bots get no answers. */
+  signedOut?: SignedOutKey[];
   /**
    * What pins the daemon's msb processes, with its essential folders' identities: a command that runs msb itself while
    * it runs uses the same storage, held to the same folders.
@@ -934,6 +936,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(deps.dataProblems?.length ? { dataProblems: [...deps.dataProblems] } : {}),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
+      ...(() => { const signedOut = signedOutKeys(placed, appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };

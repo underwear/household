@@ -5,7 +5,7 @@ import { sameOwner, type Household } from "../core/household";
 import type { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
-import { placePets, type Agents, type PlacedPet } from "./agents";
+import { placePets, signedOutLine, type Agents, type PlacedPet } from "./agents";
 import type { MessengerSetup } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { configWarnings, knownChannelKinds, knownPlatforms, workspaceOwnerProblems } from "./kinds";
@@ -165,7 +165,12 @@ export async function doctor({ paths, config, agents, run, messengers, released,
         const at = findings.findIndex((finding) => finding.text.startsWith(unavailableBot(house, pet)));
         if (at >= 0) findings.splice(at, 1);
       }
-      findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...paused);
+      // A sign-in key with no token on this Household: its line is no ✓ (its bots run, and get no answers).
+      for (const { key } of status.signedOut ?? []) {
+        const at = findings.findIndex((finding) => finding.ok && finding.text.startsWith(`key ${key} (`));
+        if (at >= 0) findings.splice(at, 1);
+      }
+      findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...signedOutFindings(status), ...paused);
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
@@ -216,6 +221,10 @@ export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords"
 export function degradedFindings(status: Pick<StatusReport, "degraded">): Finding[] {
   return (status.degraded ?? []).map((trouble): Finding => ({ ok: false, text: `${troubleLine(trouble)} (the daemon's log says what failed; house reload tries again)` }));
 }
+
+/** What the running daemon says of the sign-in keys its bots run on with no token: a failure each. */
+export const signedOutFindings = (status: Pick<StatusReport, "signedOut">): Finding[] =>
+  (status.signedOut ?? []).map((key): Finding => ({ ok: false, text: signedOutLine(key) }));
 
 /**
  * What the running daemon says of the bots that do not run as configured, besides those the config check named: one
