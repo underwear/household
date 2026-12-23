@@ -25,6 +25,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeClock, tempDir, waitFor } from "../helpers";
+import { approvalRunFile } from "../../src/infra/approval-store";
 import type { HouseView } from "../../src/app/web-views";
 import { FakeChannel, text } from "./fake-channel";
 import { testServices } from "./test-services";
@@ -143,6 +144,35 @@ test("status over the socket; config edits apply on reload; stop cleans up", asy
   }
   expect(existsSync(paths.socket)).toBe(false);
   expect(await status(paths.socket)).toBeUndefined();
+});
+
+test("a second start against a running daemon fails at its control socket having rewritten nothing: no approval, no mail send, no lineage", async () => {
+  const { paths, config, deps, network } = setup();
+  await config.createHouse("work");
+  const daemon = await startDaemon(deps);
+  try {
+    const lineage = approvalRunFile(paths.stateDir);
+    // The running daemon claimed the records as it started: its run is the lineage.
+    expect(readFileSync(lineage, "utf8").trim()).toBe(deps.records.approvals.run);
+    // What a start would end if it claimed them: an approval of another run, waiting; a mail send waiting.
+    const at = Date.now();
+    deps.records.approvals.insert({
+      id: "a-other-run", provider: "connector:kind", operation: "things.create", operationVersion: 1, house: "work", agent: "alice", incarnation: "inc-1",
+      accountId: "", account: "me", policy: "approval", durable: false, keyNamespace: "writes", idempotencyKey: "k-1", requestHash: "h-1", params: {},
+      fingerprint: "", state: "pending", cards: [], run: "run-elsewhere", createdAt: at, updatedAt: at, expiresAt: at + 600_000, data: {},
+    });
+    const sends = JSON.stringify([{ id: "s-1", connection: "c", house: "work", pet: "alice", revision: "r", key: "k", inputHash: "h", from: "me@example.org", to: ["a@example.org"], cc: [], bcc: [], subject: "s", text: "t", attachments: [], state: "pending", messageId: "<s-1@household.local>", createdAt: new Date(at).toISOString(), expiresAt: new Date(at + 600_000).toISOString() }]);
+    deps.records.set("house.connectors.mail.sends.v1", sends);
+    const approvals = JSON.stringify(deps.records.approvals.list());
+    const lineageBefore = readFileSync(lineage, "utf8");
+
+    await expect(startDaemon({ ...deps, network: network() })).rejects.toThrow("a daemon is already running");
+    expect(JSON.stringify(deps.records.approvals.list())).toBe(approvals);
+    expect(deps.records.get("house.connectors.mail.sends.v1")).toBe(sends);
+    expect(readFileSync(lineage, "utf8")).toBe(lineageBefore);
+  } finally {
+    await daemon.stop();
+  }
 });
 
 test("status reports the data the database's migration left as it was, and none when there is none", async () => {

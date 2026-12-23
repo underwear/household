@@ -58,6 +58,12 @@ export interface Connector {
    * `HouseholdError` saying why when they cannot be read (then the line withholds the error's words).
    */
   secretValues(): string[];
+  /**
+   * The start's claim on what an earlier run left (requests under way or waiting, ended as a restart ends them): once
+   * this daemon is the only one (the control socket bound), never as the connector is made. One made later (it failed
+   * at the start) claims as it is made.
+   */
+  claimStart?(): void;
   stop(): void;
 }
 
@@ -106,6 +112,7 @@ function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accoun
     boundBots: (house) => service.boundBots(house),
     forgetBot: (house, pet, incarnation) => service.forgetBot(house, pet, incarnation),
     secretValues: () => service.secretValues(),
+    claimStart: () => service.claimStart?.(),
     stop: () => service.stop(),
   };
 }
@@ -144,6 +151,7 @@ const TROUBLE = {
   bound: "Household could not read which bots its accounts have, so none of its bots may use it",
   forget: "a deleted bot could not be taken off its accounts, so none of its bots may use it",
   stop: "it did not stop cleanly",
+  claim: "what it was doing before Household restarted could not be closed, so its bots can't use it",
 } as const;
 
 /**
@@ -183,6 +191,8 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     fenced: (admission, signal) => gate.fenced(admission, signal),
   };
   let built: ConnectorService | undefined;
+  /** Whether the start has claimed what an earlier run left: one made after that claims as it is made. */
+  let started = false;
   // Its own secrets, for the log line's redaction: none known while it could not be made, nor while its saved data
   // cannot be read; then the error's words are withheld (a parser's quote that data), and the log says why.
   const secrets = () => {
@@ -194,10 +204,15 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     health.degrade(key, what, reason);
     if (!quiet) report(`${what} is not working: ${reason}`, error, secrets);
   };
+  /** Its claim on what an earlier run left; one that fails marks it degraded, as any failure of its does. */
+  const claim = (service: ConnectorService) => {
+    try { service.claimStart?.(); } catch (error) { degrade(TROUBLE.claim, error); }
+  };
   const notWorking = () => new ConnectorNotWorking(`${what} is not working now (house doctor says why): try again once it works`);
   const made = (quiet = false): ConnectorService | undefined => {
     if (built) return built;
     try { built = kind.build(closing); } catch (error) { degrade(TROUBLE.start, error, quiet); }
+    if (built && started) claim(built);
     return built;
   };
   made();
@@ -255,6 +270,11 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     },
     // Through the same check as its own log lines: one that cannot say them says why (`HouseholdError`).
     secretValues: secrets,
+    claimStart: () => {
+      if (started) return;
+      started = true;
+      if (built) claim(built);
+    },
     stop: () => {
       try { built?.stop(); } catch (error) { degrade(TROUBLE.stop, error); }
     },

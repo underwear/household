@@ -1,4 +1,6 @@
 import { ConnectorWrites } from "./connector-writes";
+import { approvalRunFile, basisBlobs, runLineageFile, type ApprovalStore } from "../infra/approval-store";
+import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { buildConnectors, ConnectorNotWorking, connectorKinds, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
@@ -155,7 +157,7 @@ export interface DaemonDeps {
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
-  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore };
+  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore };
   /** Where deleted bots' homes are archived or deleted (the homes' folder's, `HomeArchive`, unless given: tests make it fail). */
   homeArchive?: HomeArchive;
   /** Where the pets' history searches run, off the daemon's connection. */
@@ -2250,11 +2252,34 @@ export async function startDaemon(deps: DaemonDeps) {
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
   }, { log: (line) => events.error(line), secrets: () => savedSecrets() });
+  /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim. */
+  let approvalBlobs: ApprovalBlobStore | undefined;
+  /**
+   * The start's claim on what an earlier run left, now that this daemon is the only one (the socket above is the
+   * single-instance guard: a second start fails there and has rewritten nothing): every approval waiting or under way
+   * meets its fate (`restartFate`), this run becomes the lineage, blobs no open approval holds go, and each connector
+   * closes what its own records left under way.
+   */
+  const claimStart = () => {
+    approvalBlobs = new ApprovalBlobStore(approvalBlobsFile(paths.stateDir));
+    for (const warning of approvalBlobs.fileWarnings) events.warn(warning);
+    const blobs = approvalBlobs;
+    const claimed = records.approvals.claimStart({
+      lineage: runLineageFile(approvalRunFile(paths.stateDir)), now: Date.now(),
+      // No provider runs its approvals by name yet (P2.6): every one kept so far is not durable, and ends.
+      provider: () => true, operation: () => true,
+      blobs: (record) => blobs.holds(record.id, basisBlobs(record)),
+    });
+    blobs.sweep(records.approvals.openIds());
+    for (const { id, state, reason } of claimed.ended) events.info(`approval ${id.slice(0, 8)}: ${state} as Household started (${reason})`);
+    for (const connector of connectors) connector.claimStart?.();
+  };
   let agentApi: ReturnType<typeof serveAgentApi> | undefined;
   // A bot that keeps trying a host its policy does not allow: one line for the repeats, not one each.
   const denies = new DenyFolding((entry) => events.append({ type: "proxy", ...entry }));
   events.info("starting: host proxy and isolated bot VMs");
   try {
+    claimStart();
     // The first job, so a reload that comes in meanwhile waits for the agent API and the fresh gateway image.
     await enqueue(async () => {
       const loaded = await config.load();
@@ -2349,6 +2374,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await agentApi?.stop();
     await web?.stop();
     await control.stop();
+    approvalBlobs?.close();
     throw error;
   }
   // Scheduled restarts run with the scheduler (production), never in a daemon without one.
@@ -2432,6 +2458,7 @@ export async function startDaemon(deps: DaemonDeps) {
       await network.stop();
       denies.stop();
       await closed;
+      approvalBlobs?.close();
       events.info("stopped");
     },
   };

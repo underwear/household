@@ -18,6 +18,7 @@ const forgets = (scope: string) => ({ forgets: scope });
 
 export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "agents.last-placement.", scope: "bot", forget: forgets("placement record") },
+  { prefix: "approvals.unreadable.v1", scope: "workspace", forget: kept("connector writes from before the approvals' table that could not become a record, kept as they were for the owner") },
   { prefix: "agents.unreadable.v1", scope: "workspace", forget: kept("entries from before the agents' records that could not become one, kept as they were for the owner: house doctor counts them, house migrate forget-unreadable drops them") },
   { prefix: "capabilities.drafts.v1.", scope: "workspace", forget: forgets("capability drafts") },
   { prefix: "capabilities.revisions.v1.", scope: "workspace", forget: kept("the owner's history of a capability: names the bot whose draft the owner applied; no bot reads it") },
@@ -32,8 +33,8 @@ export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "house.connectors.", scope: "workspace", forget: forgets("connector bindings") },
   { prefix: "house.connectors.mail.sends.", scope: "incarnation", forget: forgets("connector bindings") },
   { prefix: "house.connectors.mail.used.", scope: "incarnation", forget: kept("hashed single-use request ids: say nothing, and a replacement's never match (they hash its own requests)") },
-  { prefix: "house.connectors.writes.v1", scope: "incarnation", forget: forgets("connector writes") },
-  { prefix: "house.connectors.writes.used.", scope: "incarnation", forget: kept("hashed single-use request ids: say nothing, and a replacement's never match (they hash its own requests)") },
+  { prefix: "house.connectors.writes.v1", scope: "incarnation", forget: forgets("connector writes") }, // as kept before the approvals' table: core's third step moves it there
+  { prefix: "house.connectors.writes.used.", scope: "incarnation", forget: kept("hashed single-use request ids (as kept before the approvals' table: core's third step moves them there): say nothing, and a replacement's never match (they hash its own requests)") },
   { prefix: "house.inboxes.v1.", scope: "workspace", forget: forgets("inbox audiences") },
   { prefix: "household.migrations.v1", scope: "global", forget: kept("which migrations ran") },
   { prefix: "inboxes.renames.v1", scope: "workspace", forget: kept("inboxes' former names: no bot's") },

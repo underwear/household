@@ -628,8 +628,141 @@ function agentsFromRecords(db: StepDatabase): undefined {
  */
 const cronTriggerDropped = "DROP TRIGGER IF EXISTS cron_message_status;";
 
+/** The key-value records core's third step moves into `approvals` (their old home: the records' `state` table). */
+export const LEGACY_WRITES_KEY = "house.connectors.writes.v1";
+/** The prefix of the connector writes' single-use request ids, one key each, holding the request's hash. */
+export const LEGACY_WRITES_USED_PREFIX = "house.connectors.writes.used.v1.";
+/** Where connector writes that could not become an approval's record are kept, as they were (`approvalsFromRecords`). */
+export const UNREADABLE_APPROVALS_KEY = "approvals.unreadable.v1";
+
+/**
+ * The stored approvals' tables (p2-design.md §3): one row per approval, whatever its provider, and the single-use
+ * request ids, kept for good (a record goes after 30 days; its id stays used). Frozen as written here.
+ */
+const APPROVALS_TABLES = `CREATE TABLE approvals (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    operation_version INTEGER NOT NULL,
+    house TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    incarnation TEXT,
+    connection TEXT,
+    account_id TEXT NOT NULL,
+    account TEXT NOT NULL,
+    policy TEXT NOT NULL CHECK (policy IN ('approval', 'auto')),
+    durable INTEGER NOT NULL CHECK (durable IN (0, 1)),
+    key_namespace TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    lock_key TEXT,
+    params TEXT NOT NULL,
+    basis TEXT,
+    fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('preparing', 'pending', 'executing', 'done', 'failed', 'unknown', 'denied', 'cancelled', 'expired')),
+    detail TEXT,
+    result TEXT,
+    decided_by TEXT,
+    cards TEXT NOT NULL DEFAULT '[]',
+    data TEXT NOT NULL DEFAULT '{}',
+    run TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    decided_at INTEGER,
+    ended_at INTEGER
+  );
+  CREATE INDEX approvals_open ON approvals (state, expires_at);
+  CREATE INDEX approvals_agent ON approvals (house, agent);
+  CREATE INDEX approvals_key ON approvals (key_namespace, idempotency_key);
+  CREATE UNIQUE INDEX approvals_lock ON approvals (lock_key) WHERE lock_key IS NOT NULL AND state IN ('preparing', 'pending', 'executing');
+  CREATE TABLE approval_keys (
+    namespace TEXT NOT NULL,
+    key TEXT NOT NULL,
+    approval TEXT,
+    request_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (namespace, key)
+  );`;
+
+/** What each state of a connector write as kept before becomes, and what it says then (a restart's, as its service did). */
+const FROZEN_WRITE_STATES: Readonly<Record<string, { state: string; detail?: string }>> = {
+  pending: { state: "cancelled", detail: "Household restarted before approval." },
+  executing: { state: "unknown", detail: "Household restarted during the change. Inspect the account before trying again." },
+  succeeded: { state: "done" },
+  denied: { state: "denied" },
+  cancelled: { state: "cancelled" },
+  unknown: { state: "unknown" },
+};
+
+/**
+ * Core's step 3 (P2.2): the stored approvals' tables, and the connector writes as their service kept them (one list
+ * under `LEGACY_WRITES_KEY`, the used request ids one key each) moved in, in one transaction with the tables made.
+ *
+ * Each write keeps its id, caller, incarnation, account, operation, parameters, result and request id's hash and key,
+ * byte for byte (a request id used before stays used). Its provider becomes `connector:<kind>`. None of them is durable
+ * and none has a basis: none is ever executed again. One still waiting becomes cancelled and one under way unknown, as
+ * a restart left them; the rest keep how they ended. What only its own service shows (the card's words, the
+ * connector's name for the owner) goes into `data`. Set aside, as it was, under `UNREADABLE_APPROVALS_KEY`: an entry
+ * with no id, workspace, bot or kind, a second one for an id, one in a state Household never wrote, and the list's
+ * whole text when it is no JSON list.
+ */
+function approvalsFromRecords(db: StepDatabase): undefined {
+  for (const statement of APPROVALS_TABLES.split(";").map((each) => each.trim()).filter(Boolean)) db.run(statement);
+  const raw = db.query<{ value: string }>("SELECT value FROM state WHERE key = ?").get(LEGACY_WRITES_KEY)?.value;
+  const unreadable: { key: string; why: string; entry: unknown }[] = [];
+  let entries: unknown[] = [];
+  if (raw !== undefined) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { parsed = undefined; }
+    if (Array.isArray(parsed)) entries = parsed;
+    else unreadable.push({ key: LEGACY_WRITES_KEY, why: "not a list", entry: raw });
+  }
+  const insert = db.prepare(`INSERT INTO approvals (id, provider, operation, operation_version, house, agent, incarnation, connection, account_id, account,
+    policy, durable, key_namespace, idempotency_key, request_hash, params, fingerprint, state, detail, result, decided_by, data, run, created_at, updated_at, expires_at, ended_at)
+    VALUES (?, ?, ?, 1, ?, ?, ?, ?, '', ?, 'approval', 0, 'writes', ?, ?, ?, '', ?, ?, ?, ?, ?, 'legacy', ?, ?, ?, ?)`);
+  const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const own = !!entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Entry) : undefined;
+    const id = text(own?.id), house = text(own?.house), pet = text(own?.pet), kind = text(own?.provider);
+    if (!own || !id || !house || !pet || !kind) { unreadable.push({ key: LEGACY_WRITES_KEY, why: "no id, workspace, bot or kind", entry }); continue; }
+    if (seen.has(id)) { unreadable.push({ key: LEGACY_WRITES_KEY, why: "a second record for its id", entry }); continue; }
+    const became = typeof own.state === "string" ? FROZEN_WRITE_STATES[own.state] : undefined;
+    if (!became) { unreadable.push({ key: LEGACY_WRITES_KEY, why: "a state Household never wrote", entry }); continue; }
+    seen.add(id);
+    const expires = Date.parse(text(own.expiresAt) ?? "");
+    const expiresAt = Number.isFinite(expires) ? expires : 0;
+    // It kept no time of its own: the time it was asked, ten minutes before its expiry (its service's lifetime).
+    const createdAt = Math.max(0, expiresAt - 600_000);
+    const data = Object.fromEntries(Object.entries({ label: own.label, preview: own.preview }).filter(([, value]) => value !== undefined));
+    const detail = became.detail ?? text(own.detail);
+    insert.run(id, `connector:${kind}`, text(own.operation) ?? "", house, pet, text(own.incarnation) ?? null, text(own.connection) ?? null, text(own.account) ?? "",
+      text(own.key) ?? `legacy:${id}`, text(own.fingerprint) ?? "", JSON.stringify(own.params ?? null), became.state, detail ?? null,
+      own.result === undefined ? null : JSON.stringify(own.result), own.approved === true ? JSON.stringify({ via: "chat" }) : null, JSON.stringify(data),
+      createdAt, createdAt, expiresAt, createdAt);
+  }
+  // The used request ids, each with the record it named when there is one (none once its record was dropped).
+  const keyed = db.prepare("INSERT OR IGNORE INTO approval_keys (namespace, key, approval, request_hash, created_at) VALUES ('writes', ?, (SELECT id FROM approvals WHERE key_namespace = 'writes' AND idempotency_key = ? ORDER BY rowid DESC LIMIT 1), ?, 0)");
+  const used = db.query<{ key: string; value: string }>("SELECT key, value FROM state WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key").all(LEGACY_WRITES_USED_PREFIX);
+  for (const { key, value } of used) {
+    const id = key.slice(LEGACY_WRITES_USED_PREFIX.length);
+    keyed.run(id, id, value);
+  }
+  // A record whose id lost its key (none should): its id stays used all the same.
+  db.run("INSERT OR IGNORE INTO approval_keys (namespace, key, approval, request_hash, created_at) SELECT 'writes', idempotency_key, id, request_hash, 0 FROM approvals WHERE key_namespace = 'writes' AND idempotency_key NOT LIKE 'legacy:%'");
+  if (unreadable.length) {
+    const before = db.query<{ value: string }>("SELECT value FROM state WHERE key = ?").get(UNREADABLE_APPROVALS_KEY)?.value;
+    let kept: unknown;
+    try { kept = before === undefined ? [] : JSON.parse(before); } catch { kept = []; }
+    db.run("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [UNREADABLE_APPROVALS_KEY, JSON.stringify([...(Array.isArray(kept) ? kept : []), ...unreadable])]);
+  }
+  db.run("DELETE FROM state WHERE key = ?1 OR substr(key, 1, length(?2)) = ?2", [LEGACY_WRITES_KEY, LEGACY_WRITES_USED_PREFIX]);
+  return undefined;
+}
+
 /** Household's own schema changes after the frozen history, in order (owner `core`). Append only. */
-export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped];
+export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords];
 
 /** Household's own owner: required (no database opens without it). */
 export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migrations: CORE_MIGRATIONS, required: true });

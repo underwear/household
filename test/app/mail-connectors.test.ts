@@ -57,6 +57,8 @@ function setup(store = new SqliteStore(":memory:"), now?: () => number, approval
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
   const service = new MailConnectors(store, { files, approval, driver, now, writes, incarnation: (c) => lives.get(c.pet) });
+  // As the daemon does once it is the only one (its control socket bound): what an earlier run left is closed.
+  service.claimStart();
   service.setHouses([house, { ...house, name: "other" }]);
   const connect = async (policy = "approval", changes: object = {}) => (await service.save("home", { ...config(policy), ...changes })).id;
   const pending = async () => { await waitFor(() => service.list("home").sends.some(s => s.state === "pending")); return service.list("home").sends.find(s => s.state === "pending")!; };
@@ -342,7 +344,7 @@ test("send IDs survive bounded history and expiry; pending approvals stay ahead 
   expect(s.service.list("home").sends[0]!.id).toBe(p.id);
   s.service.decide("home", p.id, "denied"); await call;
   s.store.set("house.connectors.mail.sends.v1", "[]"); // History expiry/cleanup does not remove tombstones.
-  const restarted = new MailConnectors(s.store, { files: s.files, driver: s.driver }); restarted.setHouses([s.house]);
+  const restarted = new MailConnectors(s.store, { files: s.files, driver: s.driver }); restarted.claimStart(); restarted.setHouses([s.house]);
   await expect(restarted.sendMessage(caller, id, message("many-104"))).rejects.toThrow("already used");
   expect(s.calls.filter(c => c.op === "send")).toHaveLength(105);
 });

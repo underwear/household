@@ -3,7 +3,15 @@ import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval } from
 import { connectorWriteTools } from "../../src/app/connector-write-tools";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
-import { listenerCount } from "../helpers";
+import { listenerCount, tempDir } from "../helpers";
+import { Database } from "bun:sqlite";
+import { join } from "node:path";
+import { APPROVAL_RETENTION, type RunLineage } from "../../src/infra/approval-store";
+
+/** A run lineage held in memory: what the state dir's file holds. */
+const memoryLineage = (): RunLineage => { let run: string | undefined; return { read: () => run, write: (next) => { run = next; } }; };
+/** Every provider and operation declared, no blob missing: what a start knows before any provider runs by name. */
+const declared = { provider: () => true, operation: () => true, blobs: () => true };
 
 const caller = { house: "home", pet: "alice" }, accessible = () => true;
 function setup(approval?: ConnectorWriteApproval, lifetime = 600_000, gate?: CallerGate) {
@@ -61,13 +69,28 @@ test("uncertain execution is never retried, even after restart or switching to f
   expect(calls).toBe(1); expect(JSON.stringify(s.writes.status(caller, accessible))).not.toContain("private upstream");
 });
 
-test("restart closes pending approvals and marks interrupted submissions unknown", async () => {
-  for (const state of ["pending", "executing"] as const) {
-    const s = setup();
-    s.store.set("house.connectors.writes.v1", JSON.stringify([{ id: "old", ...caller, provider: "slack", connection: "account", state }]));
-    const recovered = new ConnectorWrites(s.store);
-    expect(recovered.status(caller, accessible)[0]!.state).toBe(state === "pending" ? "cancelled" : "unknown");
-    expect(s.executions()).toBe(0);
+test("a start closes what an earlier run left: approvals being prepared or waiting cancelled, interrupted submissions unknown; nothing runs", async () => {
+  for (const state of ["preparing", "pending", "executing"] as const) {
+    const path = join(tempDir(), "household.db");
+    const before = new SqliteStore(path);
+    const lineage = memoryLineage();
+    before.approvals.claimStart({ lineage, now: Date.now(), ...declared });
+    const earlier = new ConnectorWrites(before, { ask: async () => new Promise(() => {}) });
+    void earlier.run({ caller, provider: "slack", connection: "account", account: "Team", operation: "chat.postMessage", params: { text: "hi" }, clientRequestId: "c1", signal: new AbortController().signal, validate: () => {}, execute: async () => ({}) }).catch(() => {});
+    await Bun.sleep(5);
+    const [record] = before.approvals.list();
+    if (state !== "pending") before.approvals.update(record!.id, ["pending"], {}, Date.now());
+    if (state === "executing") expect(before.approvals.claim(record!.id, { fingerprint: "", lockedAt: Date.now(), decidedBy: { via: "chat" }, at: Date.now() })).toBe(true);
+    if (state === "preparing") new Database(path).run("UPDATE approvals SET state = 'preparing'");
+    before.close();
+    // The next start: nothing of it changes until the daemon claims them (once it is the only one).
+    const store = new SqliteStore(path);
+    const writes = new ConnectorWrites(store);
+    expect(writes.status(caller, accessible)[0]!.state).toBe(state === "executing" ? "executing" : "pending");
+    const claimed = store.approvals.claimStart({ lineage, now: Date.now(), ...declared });
+    expect(claimed.ended.map(({ reason }) => reason)).toEqual([state === "pending" ? "not-durable" : state]);
+    expect(writes.status(caller, accessible)[0]!.state).toBe(state === "executing" ? "unknown" : "cancelled");
+    store.close();
   }
 });
 
@@ -95,10 +118,10 @@ test("approval requires a stable id and complete review; large changes cannot si
 
 test("pruned history retains a tombstone and cannot execute the same id again", async () => {
   const s = setup({ ask: async () => "approved" });
-  for (let i = 0; i <= 100; i++) await s.writes.run({ ...s.input, clientRequestId: `id-${i}` });
-  expect(s.writes.status(caller, accessible)).toHaveLength(100);
+  for (let i = 0; i <= APPROVAL_RETENTION.perWorkspace; i++) await s.writes.run({ ...s.input, clientRequestId: `id-${i}` });
+  expect(s.writes.status(caller, accessible)).toHaveLength(APPROVAL_RETENTION.perWorkspace);
   expect(() => s.writes.run({ ...s.input, clientRequestId: "id-0" })).toThrow("history expired");
-  expect(s.executions()).toBe(101);
+  expect(s.executions()).toBe(APPROVAL_RETENTION.perWorkspace + 1);
 });
 
 test("snapshot preparation is deduplicated and approval displays escaped exact parameters", async () => {
@@ -139,8 +162,8 @@ test("a change is its bot's incarnation's: a bot made again under the name sees 
   expect(() => writes.run(input)).toThrow("clientRequestId was already used; choose another for this change");
   expect(writes.status({ house: "home", pet: "bob" }, accessible).map(({ state }) => state)).toEqual(["pending"]);
   // The owner's record of both stays, under the deleted incarnation.
-  const record = JSON.parse(store.get("house.connectors.writes.v1")!) as { pet: string; state: string; incarnation?: string }[];
-  expect(record.filter((w) => w.pet === "alice").map(({ state, incarnation }) => `${state}:${incarnation}`).sort()).toEqual(["cancelled:first", "succeeded:first"]);
+  const record = store.approvals.list();
+  expect(record.filter((w) => w.agent === "alice").map(({ state, incarnation }) => `${state}:${incarnation}`).sort()).toEqual(["cancelled:first", "done:first"]);
   writes.stop();
 });
 
@@ -153,7 +176,7 @@ test("changes from before incarnations are their name's until its bot is deleted
   await expect(pending).rejects.toThrow();
   const fresh = new ConnectorWrites(s.store, undefined, Date.now, 600_000, () => "new");
   expect(fresh.status(caller, accessible)).toEqual([]);
-  expect((JSON.parse(s.store.get("house.connectors.writes.v1")!) as { incarnation?: string }[]).map(({ incarnation }) => incarnation)).toEqual(["gone"]);
+  expect(s.store.approvals.list().map(({ incarnation }) => incarnation)).toEqual(["gone"]);
   s.writes.stop();
 });
 

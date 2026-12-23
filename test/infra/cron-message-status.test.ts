@@ -122,6 +122,8 @@ test("a status change rolled back leaves the run as it was", () => {
 
 /** Household's core as v0.17 knows it: the agents' records moved (step 1), the trigger still there. */
 const v017Registry = () => new MigrationRegistry([{ owner: CORE_OWNER, migrations: CORE_MIGRATIONS.slice(0, 1), required: true }]);
+/** Household's core up to its second step (F4), the one these tests are about: later steps are their own tests'. */
+const v018Registry = () => new MigrationRegistry([{ owner: CORE_OWNER, migrations: CORE_MIGRATIONS.slice(0, 2), required: true }]);
 
 const read = <T>(path: string, work: (db: Database) => T): T => {
   const db = new Database(path, { readonly: true });
@@ -166,7 +168,7 @@ test("core's step 2 drops the trigger of a v0.17 database with data, its rows as
   expect(before.cron_runs.map((run) => (run as { status: string }).status)).toEqual(["received", "dispatching", "delivered", "answered", "failed", "rejected"]);
   expect(before.cron_events.length).toBeGreaterThan(12);
 
-  const store = new SqliteStore(path);
+  const store = new SqliteStore(path, v018Registry());
   try {
     expect(store.dataProblems).toEqual([]);
     expect(hasTrigger(path)).toBe(false);
@@ -180,7 +182,7 @@ test("core's step 2 drops the trigger of a v0.17 database with data, its rows as
 
   const after = dump(path);
   const schema = read(path, (db) => db.query("SELECT type, name, sql FROM sqlite_master ORDER BY name").all());
-  new SqliteStore(path).close();
+  new SqliteStore(path, v018Registry()).close();
   expect(coreVersion(path)).toBe(2);
   expect(dump(path)).toEqual(after);
   expect(read(path, (db) => db.query("SELECT type, name, sql FROM sqlite_master ORDER BY name").all())).toEqual(schema);
@@ -193,7 +195,7 @@ test("core's step 2 upgrades a v0.17 database that has no trigger the same", () 
   db.run("DROP TRIGGER cron_message_status");
   db.close();
   const before = dump(path);
-  new SqliteStore(path).close();
+  new SqliteStore(path, v018Registry()).close();
   expect(coreVersion(path)).toBe(2);
   expect(dump(path)).toEqual(before);
 });
@@ -202,13 +204,13 @@ test("a crash in core's upgrade after the drop leaves the trigger and core's ver
   const path = join(tempDir(), "household.db");
   v017Database(path);
   const before = dump(path);
-  const crashing = new MigrationRegistry([{ owner: CORE_OWNER, migrations: [...CORE_MIGRATIONS, () => { throw new Error("power cut"); }], required: true }]);
+  const crashing = new MigrationRegistry([{ owner: CORE_OWNER, migrations: [...CORE_MIGRATIONS.slice(0, 2), () => { throw new Error("power cut"); }], required: true }]);
   expect(() => new SqliteStore(path, crashing)).toThrow("Household's own data could not be upgraded from version 1");
   expect(hasTrigger(path)).toBe(true);
   expect(coreVersion(path)).toBe(1);
   expect(dump(path)).toEqual(before);
   // The next start upgrades it.
-  new SqliteStore(path).close();
+  new SqliteStore(path, v018Registry()).close();
   expect(hasTrigger(path)).toBe(false);
   expect(coreVersion(path)).toBe(2);
 });
@@ -216,7 +218,7 @@ test("a crash in core's upgrade after the drop leaves the trigger and core's ver
 test("v0.17 refuses the upgraded database in plain words: as it opens and at a start's check; its rows stay", () => {
   const path = join(tempDir(), "household.db");
   v017Database(path);
-  new SqliteStore(path).close();
+  new SqliteStore(path, v018Registry()).close();
   const before = dump(path);
   expect(() => new SqliteStore(path, v017Registry())).toThrow("Household's own data is version 2, newer than this Household knows (1)");
   expect(() => inspectMigrations({ configFile: join(tempDir(), "household.yaml"), database: path }, tempDir(), undefined, v017Registry()))

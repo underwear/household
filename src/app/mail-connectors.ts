@@ -70,7 +70,14 @@ export class MailConnectors {
     this.writes = options.writes;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
-    // A crash is never a reason to resend or honor an approval from a lost call.
+  }
+  /**
+   * The start's claim on what an earlier run left (`Connector.claimStart`): called once this daemon is the only one (the
+   * control socket bound), never as the service is made, so a second start that fails there rewrites nothing. A crash
+   * is never a reason to resend or honor an approval from a lost call: a send under way may have gone (unknown), one
+   * waiting is cancelled; every request id stays used.
+   */
+  claimStart() {
     const sends = this.sends();
     for (const s of sends) {
       this.remember(s);
