@@ -82,11 +82,14 @@ export function MarkdownEditor({ value, onChange, onSave, markdownFile = true }:
   const editor = useRef<EditorView>(null);
   const callbacks = useRef({ onChange, onSave });
   callbacks.current = { onChange, onSave };
+  // The text a new editor starts with: the value now. Typing does not make a new editor; the effect below follows it.
+  const latestValue = useRef(value);
+  latestValue.current = value;
   useEffect(() => {
     const view = new EditorView({
       parent: host.current!,
       state: EditorState.create({
-        doc: value,
+        doc: latestValue.current,
         extensions: [
           lineNumbers(),
           highlightActiveLineGutter(),

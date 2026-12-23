@@ -4,6 +4,13 @@ import { emojiOf } from "../../src/core/emoji";
 import { ALL_EMOJI, EMOJI_GROUPS } from "./emoji-data";
 import { Field } from "./fields";
 
+/** The emoji `terms` finds (its words, lowercase, one space apart), or with no words the `group`'s. */
+function emojiShown(terms: string, group: number) {
+  if (!terms) return EMOJI_GROUPS[group]!.emoji;
+  const words = terms.split(" ");
+  return ALL_EMOJI.filter(([emoji, about]) => words.every((word) => about.split(" ").some((each) => each.startsWith(word)) || emoji === word));
+}
+
 /**
  * A bot's (or scout's) emoji: a button that shows it and opens a picker under the form, a row of its own — search by
  * word, groups as tabs, a grid to click or move through with the arrow keys, a die for a random one, and a box to
@@ -19,11 +26,8 @@ export function EmojiField({ label = "Emoji", value, onChange, fallback = "🤖"
   const trigger = useRef<HTMLButtonElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const grid = useRef<HTMLDivElement>(null);
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const shown = useMemo(
-    () => (words.length > 0 ? ALL_EMOJI.filter(([emoji, about]) => words.every((word) => about.split(" ").some((each) => each.startsWith(word)) || emoji === word)) : EMOJI_GROUPS[group]!.emoji),
-    [words.join(" "), group],
-  );
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean).join(" ");
+  const shown = useMemo(() => emojiShown(terms, group), [terms, group]);
   const pastedEmoji = pasted.trim() ? emojiOf(pasted.trim()) : undefined;
 
   useEffect(() => {
@@ -113,7 +117,7 @@ export function EmojiField({ label = "Emoji", value, onChange, fallback = "🤖"
               <Dices size={18} aria-hidden />
             </button>
           </div>
-          {words.length === 0 && (
+          {!terms && (
             <div className="emoji-tabs" role="tablist" aria-label="Emoji groups">
               {EMOJI_GROUPS.map((each, index) => (
                 <button key={each.name} type="button" role="tab" aria-selected={index === group} className={index === group ? "emoji-tab current" : "emoji-tab"} title={each.name} onClick={() => setGroup(index)}>
@@ -123,7 +127,7 @@ export function EmojiField({ label = "Emoji", value, onChange, fallback = "🤖"
               ))}
             </div>
           )}
-          <p className="emoji-picker-caption">{words.length > 0 ? (shown.length > 0 ? `${shown.length} found` : "Nothing found — paste any emoji below") : EMOJI_GROUPS[group]!.name}</p>
+          <p className="emoji-picker-caption">{terms ? (shown.length > 0 ? `${shown.length} found` : "Nothing found — paste any emoji below") : EMOJI_GROUPS[group]!.name}</p>
           <div ref={grid} className="emoji-grid" role="listbox" aria-label="Emoji" onKeyDown={move}>
             {shown.map(([emoji, about]) => (
               <button key={emoji} type="button" role="option" aria-selected={emoji === value} aria-label={about.split(" ")[0]} title={about.split(" ")[0]} className={emoji === value ? "emoji-cell current" : "emoji-cell"} onClick={() => pick(emoji)}>
