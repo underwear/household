@@ -33,6 +33,10 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
 - **A change runs once.** If Household can't tell whether it happened (the connection dropped while it was being
   made), it's marked **May have happened**, and it is never tried again: check the account first. The bot has to ask
   again, as a new change, for it to be retried.
+- **An email is sent before its copy is saved.** Once the mail server accepts an email, it counts as sent and is never
+  sent again, whatever happens to its copy in your Sent folder. If Household stops while it saves that copy, or the
+  copy fails, the card, the Approvals page, `house approvals show` and the Email page say the copy is not confirmed
+  (or not saved); look in your Sent folder.
 
 ## How long it waits
 

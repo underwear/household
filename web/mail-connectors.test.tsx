@@ -84,6 +84,8 @@ test("a connection's notices: emails waiting for your OK, and recent ones that m
   expect(problems.map((n) => n.tone)).toEqual(["danger", "danger"]);
   expect(problems[0]!.text).toContain("«Invoice» may not have gone out: check Sent");
   expect(problems[1]!.text).toBe("«No subject» wasn't sent");
+  // Sent, its copy in Sent never confirmed (Household stopped while it was saved): said, as a failed copy is.
+  expect(mailNotices([{ ...send("8", "sent", "Report"), sentCopy: "unconfirmed" }], "c1", title, now)).toEqual([{ key: "8", tone: "wait", text: "«Report» was sent, but its copy in your Sent folder is not confirmed" }]);
   // A withdrawn email is no news: nothing to say on the row.
   expect(mailNotices([send("9", "cancelled", "Withdrawn")], "c1", title, now)).toEqual([]);
 });

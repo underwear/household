@@ -76,6 +76,8 @@ export interface Connector {
   repost?(ids: readonly string[]): Promise<void>;
   /** What a card of its own approval posted before a restart says once closed; undefined for a record not its own. */
   closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined;
+  /** How one of its own approvals ended, for the owner's Approvals, when its state and detail don't say it all; undefined otherwise. */
+  ending?(record: StoredApproval): string | undefined;
   stop(): void;
 }
 
@@ -113,7 +115,7 @@ export interface ConnectorOptions {
 export type ConnectorService = Omit<Connector, "provider" | "label">;
 
 /** A service and what the daemon reaches it by. */
-function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing"> & { accounts(caller: PetIdentity): { id: string }[]; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined }>(
+function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing" | "ending"> & { accounts(caller: PetIdentity): { id: string }[]; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
   service: S, routes: (service: S) => ConnectorRoutes, tools: (service: S) => McpTool<PetIdentity>[],
 ): ConnectorService {
   return {
@@ -127,6 +129,7 @@ function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accoun
     claimStart: () => service.claimStart?.(),
     ...(service.repost ? { repost: (ids: readonly string[]) => service.repost!(ids) } : {}),
     ...(service.closing ? { closing: (record: StoredApproval, timezone?: string) => service.closing!(record, timezone) } : {}),
+    ...(service.ending ? { ending: (record: StoredApproval) => service.ending!(record) } : {}),
     stop: () => service.stop(),
   };
 }
@@ -306,6 +309,9 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     },
     closing: (record, timezone) => {
       try { return built?.closing?.(record, timezone); } catch { return undefined; }
+    },
+    ending: (record) => {
+      try { return built?.ending?.(record); } catch { return undefined; }
     },
     stop: () => {
       try { built?.stop(); } catch (error) { degrade(TROUBLE.stop, error); }

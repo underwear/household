@@ -964,6 +964,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // A connector's change in its connector's words; any other record (an email) as its fingerprinted basis shows it.
     preview: (record) => connectorWrites.previewOf(record) ?? basisPreview(record),
     label: (provider) => connectors.find((connector) => `connector:${connector.provider}` === provider)?.label ?? provider,
+    ending: (record) => connectors.find((connector) => `connector:${connector.provider}` === record.provider)?.ending?.(record),
     title: (house, agent) => {
       const pet = appliedHousehold?.houses.find(({ name }) => name === house)?.pets.find(({ name }) => name === agent);
       return pet ? petTitle(pet) : agent;

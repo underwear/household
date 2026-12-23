@@ -4294,6 +4294,28 @@ test("an email waiting when a backup was taken, restored from it: its old card i
   await after.run.chat.stop();
 }, 15_000);
 
+test("an email sent as Household stopped while its copy was saved to Sent: its old card says it was sent and that its copy is not confirmed", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await mailRun(dir, lineage);
+  void before.ask().catch(() => {});
+  await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
+  const [record] = before.records.approvals.list();
+  before.records.close(); before.blobs.close();
+  // Approved from the CLI, SMTP accepted it, then Household was killed before its copy in Sent was confirmed.
+  const raw = new Database(join(dir, "household.db"));
+  raw.run("UPDATE approvals SET state = 'done', result = ?, decided_by = ?, decided_at = ?, ended_at = ? WHERE id = ?", [JSON.stringify({ delivery: "sent", sentCopy: "pending" }), JSON.stringify({ via: "cli" }), Date.parse("2026-12-23T09:41:00Z"), Date.parse("2026-12-23T09:41:00Z"), record!.id]);
+  raw.close();
+  const after = await mailRun(dir, lineage);
+  after.service.adopt(() => undefined);
+  expect(await after.close()).toBe(1);
+  const closed = after.run.opened[0]!.replaced.find((each) => each.ref === record!.cards[0]!.ref)!;
+  expect(closed.text.split("\n").at(-1)).toBe("Sent ✓ 09:41; its copy in Sent is not confirmed · decided from the CLI");
+  expect(after.mail.ending(after.records.approvals.get(record!.id)!)).toBe("Sent; its copy in Sent is not confirmed");
+  await after.run.chat.stop();
+}, 15_000);
+
 test("an email's card closed after a restart says how it ended: no fresh card (under 2 minutes left), decide in the admin; cancelled at the start as Household can't send it so any more, said so", async () => {
   for (const why of ["little time", "no operation"] as const) {
     const dir = tempDir();

@@ -64,6 +64,7 @@ export function mailNotices(sends: MailSendView[], connection: string, botTitle:
     if (s.state === "unknown") notices.push({ key: s.id, tone: "danger", text: `${subject(s)} may not have gone out: check Sent before asking ${botTitle(s.pet)} to send it again` });
     else if (s.state === "failed") notices.push({ key: s.id, tone: "danger", text: `${subject(s)} wasn't sent`, detail: s.detail });
     else if (s.state === "sent-copy-failed") notices.push({ key: s.id, tone: "wait", text: `${subject(s)} was sent, but its copy wasn't saved to your Sent folder` });
+    else if (s.state === "sent" && s.sentCopy === "unconfirmed") notices.push({ key: s.id, tone: "wait", text: `${subject(s)} was sent, but its copy in your Sent folder is not confirmed` });
   }
   return notices.slice(0, 3);
 }
