@@ -112,6 +112,8 @@ export interface DeliveryOptions {
    * after that one was retired (its bot deleted) changes nothing.
    */
   incarnationOf?: (house: string, pet: string) => string | undefined;
+  /** A message to the bot was refused and kept to retry (its harness not ready for input, say): whoever watches its harness looks. */
+  refused?: (house: string, pet: string) => void;
 }
 
 /**
@@ -168,6 +170,7 @@ export class Delivery {
   private readonly deliveryPolicy?: DeliveryOptions["deliveryPolicy"];
   private readonly botErrors: BotErrors;
   private readonly incarnationOf: (house: string, pet: string) => string | undefined;
+  private readonly refused: (house: string, pet: string) => void;
 
   constructor(options: DeliveryOptions) {
     this.events = options.events;
@@ -184,6 +187,7 @@ export class Delivery {
     this.deliveryPolicy = options.deliveryPolicy;
     this.botErrors = options.botErrors ?? botErrorsOf(failureLog((text) => options.events.error(text)));
     this.incarnationOf = options.incarnationOf ?? (() => undefined);
+    this.refused = options.refused ?? (() => {});
   }
 
   /**
@@ -1391,6 +1395,7 @@ export class Delivery {
           for (const message of scheduled) this.mark(message, "received");
           if (result.reason !== box.refusal) this.events.info(`${name}: message kept in queue (${result.reason}); retrying`);
           box.refusal = result.reason;
+          this.refused(house, pet);
           if (result.blockedBy === "dialog" && box.inbox.activity !== "dialog") {
             this.record(house, pet, box, { kind: "dialog-opened", dialog: "unknown", summary: "on screen while sending" });
           }

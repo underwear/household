@@ -64,6 +64,7 @@ import { HostHomeStorage, MAX_HOME } from "../infra/home-storage";
 import { basename, dirname, join } from "node:path";
 import { homeProblems, channelKey, channelName, shownKind } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
+import { HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS } from "./harness-watch";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
 import { chatSecrets, householdSecrets, redactSecrets } from "../core/redact";
@@ -196,6 +197,8 @@ export interface DaemonDeps {
   lifecycleClock?: Clock;
   /** Injectable clock for the deadline of a relaunch waiting for its bot to be idle. */
   relaunchClock?: Clock;
+  /** Injectable clock for the looks at whether bots' harnesses still run (`HarnessWatch`). */
+  harnessClock?: Clock;
   /** The machine's CPUs and memory, what budgets and bot sizes are bounded by; this one's when not given. */
   host?: HostCapacity;
   /** How a domain a pet asks for is resolved before its owner is asked; tests stub it. */
@@ -755,6 +758,8 @@ export async function startDaemon(deps: DaemonDeps) {
   let liveSubscriptionTokens: () => string[] = () => [];
   /** The web chat's press key (`pressState`): this daemon's, made once at its start, never kept. */
   const chatStateKey = new Uint8Array(randomBytes(32));
+  /** Starts a harness that stopped inside its running VM again (`HarnessWatch`); made once the services it asks are. */
+  let harnessWatch: HarnessWatch | undefined;
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
   const delivery = new Delivery({
     events,
@@ -789,6 +794,8 @@ export async function startDaemon(deps: DaemonDeps) {
     botErrors: botError,
     // Each mailbox is its incarnation's: an outcome that comes back after a deletion retired it settles nothing.
     incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
+    // A refused message may be a harness gone from its VM: looked at now rather than at the next minute's look.
+    refused: (house, pet) => harnessWatch?.nudge(house, pet),
   });
   /** Each workspace's shared skills' lock: the admin's writes take it, and so does a backup's copy of them. */
   const skillLocks = new HomeLocks();
@@ -2690,11 +2697,31 @@ export async function startDaemon(deps: DaemonDeps) {
     error: (message) => events.error(message),
     ...(deps.lifecycleClock ? { clock: deps.lifecycleClock } : {}),
   }) : undefined;
+  // Bots and sideworkers placed to run; a scout's run is its own business (it ends with its VM).
+  const watchedHarness = (house: string, pet: string) => placed.find((each) => each.house === house && each.pet === pet && each.enabled !== false && roleOf(each) !== "scout");
+  harnessWatch = new HarnessWatch({
+    watched: () => placed.filter((each) => each.enabled !== false && roleOf(each) !== "scout"),
+    // Never a bot that may not run now: held (it can't run, or its workspace is paused), frozen or held for a backup's copy,
+    // being restarted, relaunched, started or closed, or deleted; nor while the runtime's storage moved (no VM step runs).
+    mayRecover: (house, pet) => {
+      const worker = sideworkers.worker(house, pet);
+      return !!watchedHarness(house, pet) && !delivery.isHeld(house, pet) && !heldHouses.has(house) && !(holds?.blocksAgent(house, pet) ?? false)
+        && !relaunches.has(`${house}/${pet}`) && !(environment.isRestarting?.(house, pet) ?? false) && !worker?.starting && !worker?.closing
+        && active.name(house, pet) && !pets.storageMoved();
+    },
+    state: (house, pet) => pets.agentState(house, pet),
+    // The normal path: a reload starts an exited VM's harness again (its session goes on), and says it started.
+    recover: async () => { await reload({ unlessFailed: true }).catch((error) => logFailure(() => `reload failed: ${loggable(error)}`)); },
+    gaveUp: (house, pet) => void chat.notice(house, pet, `${lifecycleTitle(house, pet)}: its harness keeps stopping. Household started it again ${HARNESS_RECOVERIES} times in ${HARNESS_WINDOW_MS / 60_000} minutes and leaves it stopped now; messages to it wait. Restart it once its problem is fixed: \`house bot restart ${house} ${pet}\`, or Restart on its page in the admin.`, "notice", "home").catch(() => {}),
+    log: events,
+    ...(deps.harnessClock ? { clock: deps.harnessClock } : {}),
+  });
   sideworkers.start();
   // A run from before runs were bound to their bot: bound to it as it is now (D-39), before any of it is acted on.
   scouts.stampParents((house, pet) => records.incarnations.current(house, pet)?.id);
   scouts.start();
   monitoring?.start();
+  harnessWatch.start();
   crons?.start();
   houseInboxes.start();
   lifecycles?.start();
@@ -2728,6 +2755,7 @@ export async function startDaemon(deps: DaemonDeps) {
     botScopes: () => botScopes.scopes(),
     /** Stops the daemon and the gateway. Pets keep running, without network until the next start. */
     async stop() {
+      harnessWatch?.stop();
       sideworkers.stop();
       await scouts.stop();
       await monitoring?.stop();
