@@ -197,7 +197,7 @@ export class HarnessWatch {
       }
       entry.unstarted = undefined;
       // A budget given back meanwhile (its owner restarted it) counts from this start.
-      const counted = this.budgets.get(owner) ?? budget;
+      const counted = this.budgets.get(owner) ?? { starts: [], gaveUp: false };
       this.budgets.set(owner, counted);
       counted.starts.push(now);
       this.options.log.info(`bot ${house}/${pet}: its harness had stopped in its running VM; started it again (${counted.starts.length} of ${HARNESS_RECOVERIES} in ${HARNESS_WINDOW_MS / 60_000} min)`);
