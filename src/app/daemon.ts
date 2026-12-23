@@ -8,20 +8,18 @@ import { coreChatCommands } from "../core/chat-command";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { Poller } from "../infra/inbox-pollers";
 import { HouseInboxes } from "./house-inboxes";
-import type { LiveNotice } from "./chat";
 import { askRedactedDialog, logSafeAgentEvent } from "./scout-redaction";
 import { ScoutSecretRequests } from "./scout-secrets";
 import { budgetProblems, type HostCapacity } from "../core/resources";
 import { pausedWords, unavailable as unavailableState } from "../core/resource-state";
-import { Scouts, scoutRunTools, scoutTools } from "./scouts";
+import { scoutRunTools, scoutTools } from "./scouts";
+import { wireScouts } from "./wiring/scouts";
 import { agentDirectory, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf } from "../core/agent-profile";
 import { AMBIGUOUS_PLACEMENT, subjectHouse, type AgentSubject } from "../core/egress";
-import { ScoutStorage } from "../infra/scout-storage";
-import { ScoutArtifacts } from "../infra/scout-artifacts";
 import { Capabilities, capabilityTools } from "./capabilities";
 import { mayDraft, ScoutDrafts, scoutDraftTools } from "./scout-drafts";
 import { CapabilityTests } from "./capability-test";
-import { scoutsBlock, scoutInstallHosts, scoutNetwork } from "../core/scouts";
+import { scoutsBlock } from "../core/scouts";
 import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
 import { featureEnabled } from "../core/house-features";
@@ -55,7 +53,7 @@ import { petEnvironment } from "./environment";
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { homeProblems, channelKey, channelName, parsePlaceKey, shownKind } from "../core/channels";
+import { homeProblems, channelKey, channelName, shownKind } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
@@ -677,11 +675,6 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const lastPlacementKey = (house: string, pet: string) => `agents.last-placement.${JSON.stringify([house, pet])}`;
   const lastPlacement = (house: string, pet: string): string | undefined => records.get(lastPlacementKey(house, pet)) || undefined;
-  /** A scout run's thread, found by its id, is its own while no other agent has been placed under that id since. */
-  const threadOwned = (run: { house: string; id: string; parent: string }) => {
-    const last = lastPlacement(run.house, run.id);
-    return last === undefined || last === placementOf({ role: "scout", parent: run.parent });
-  };
   const notePlacements = (wanted: readonly PlacedPet[]) => {
     for (const pet of wanted) {
       if (wanted.filter(each => each.house === pet.house && each.pet === pet.pet).length !== 1) continue;
@@ -737,95 +730,11 @@ export async function startDaemon(deps: DaemonDeps) {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
   }, delivery, (house, from, to, text) => chat.peerMessage(house, from, to, text));
-  const scoutStorage = new ScoutStorage(paths.stateDir);
-  const scoutArtifacts = new ScoutArtifacts(paths.stateDir, scoutStorage, (run,text)=>scouts.redact(run.house,run.id,text));
-  const scoutPostedFiles = new Set<string>();
-  // Scout runs whose install scripts have not run yet: their install hosts are open (`agentSubjects`). Only a run
-  // prepared now enters it; one this daemon did not start (it restarted meanwhile) has had its setup.
-  const scoutSetup = new Set<string>();
-  const settingUp = (house: string, pet: string) => scoutSetup.has(`${house}/${pet}`);
-  const scouts = new Scouts({
-    allocations: allocationsOf, registry: records.agentRecords, configured: () => config.load(), paused: (house, household) => pausedReason(house, household),
-    place: (house,pet,place,byOwner)=>chat.spawnPlace(house,pet,place,byOwner),
-    choose: (caller,card,signal,channel,origin,privately)=>privately?chat.ownerCard(caller.house,caller.pet,card,signal,undefined,undefined,chat.privateAdmission(caller.house,caller.pet)):chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
-    prepare: async (run,values,inVm)=>{
-      // One read: the values the VM is made with are the ones its logs mask (a rotation cannot come between).
-      const current=await config.load();
-      const written=current.houses.find(house => house.name === run.house);
-      // The same read its secrets come from: a workspace paused, or one this config would pause, gives none to a VM.
-      if(!written||pausedReason(written,current)!==undefined)throw new HouseholdError("its workspace is paused: nothing of the run is prepared");
-      const owned=written.secrets ?? [];
-      inVm?.(scoutStorage.vmValues(run.house,run.definition,run.capabilities,owned));
-      const material=await scoutStorage.prepare(run.house,run.id,run.definition,{capabilities:run.capabilities,values,ownedSecrets:owned,sharedSkills:await new HouseSkills(houseSkillsRoot(paths.stateDir)).ensure(run.house)});
-      // No capability limits it: any host, any port. A limit's own `*` stays as written (its port too).
-      const network=scoutNetwork(run.definition,run.capabilities);
-      // Where its capabilities' install scripts download from: open until they have run (`pets.scoutSetupDone`).
-      const setupNetwork=scoutInstallHosts(run.definition,run.capabilities);
-      if(setupNetwork.length)scoutSetup.add(`${run.house}/${run.id}`);
-      return {...material,...(setupNetwork.length?{setupNetwork}:{}),capabilities:run.capabilities.map(capability=>capability.name),definition:run.scout,parent:run.parent,network:{kind:"allowlist",allow:[...network.allow,...(!network.limitedBy.length?[{host:"*",port:"*" as const,reach:"public" as const}]:[])]},instructions:run.definition.instructions};
-    },
-    launch: ()=>applyConfig(),
-    discard: run=>discardVm(run.house,run.id,"scout",placementOf({role:"scout",parent:run.parent}),run.parent),
-    discarding: run=>deletions.has(run.house,run.id),
-    ready: async run=>{const p=placed.find(p=>p.house===run.house&&p.pet===run.id);return !!p&&(await p.agent.isReady(pets.exec(run.house,run.id),p.mode)).ready;},
-    // Its bot is unavailable (the run with it): it ends, cancelled, as it starts.
-    held: run=>unavailable.some(item=>item.house===run.house&&item.pet===run.id),
-    // Its calling bot's admission as it called it: checked (no listener kept) before the run is prepared and launched.
-    admission: caller=>{const admitted=revocations.admit(caller);return ()=>revocations.admitted(admitted);},
-    isIdle: async (house,id)=>{const p=placed.find(p=>p.house===house&&p.pet===id);return p?.agent.isIdle?p.agent.isIdle(pets.exec(house,id)):false;},
-    remove: run=>{scoutSetup.delete(`${run.house}/${run.id}`);return scoutStorage.deleteRun(run.house,run.id);},
-    closedNotice: run=>chat.prepareSideworkerCloseNotice(run.house,run.id,"Scout"),
-    notice: (run,text,kind)=>chat.notice(run.house,run.id,scouts.redact(run.house,run.id,text),kind,"home"), // a run's lifecycle: its home (its origin)
-    status: async (run,text,handle)=>{
-      const shown=scouts.redact(run.house,run.id,text);
-      if(handle){await chat.editLiveNotice(handle as LiveNotice,shown);return handle;}
-      return chat.liveNotice(run.house,run.id,shown,"notice","home"); // its card: Household's, the bot's task and the VM's log line quoted
-    },
-    send: (house,pet,text)=>{delivery.send(house,pet,{origin:"internal",text});},
-    rewrite: (run,notice,text,link)=>chat.rewrite(run.house,notice,scouts.redact(run.house,run.id,text),link && run.placement !== "same" ? run.id : undefined),
-    // A routine run's start, where its launch card would be: in its pet's place.
-    announce: (run,text)=>chat.announce(run.house,run.parent,scouts.redact(run.house,run.id,text),undefined,run.originPlace),
-    // An ended run is no pet of the config any more: its thread is found as its pet's.
-    canRemoveThread: run=>{
-      const origin=run.channel??parsePlaceKey(run.announcement?.place)?.channel;
-      return !!origin && chat.canRemovePlaces(run.house,run.parent,origin);
-    },
-    // Its thread is found by its id: still its own only while no other agent has been placed under that id since.
-    ownsThread: run=>threadOwned(run),
-    // On the reload queue: no reload can place another agent under its id between the last ownership check and the
-    // removal (one already under way finishes first, and then the check refuses).
-    removeThread: run=>enqueue(async()=>{
-      const origin=run.channel??parsePlaceKey(run.announcement?.place)?.channel;
-      if(!origin) throw new Error("The scout’s original channel is unknown; its thread was not deleted");
-      if(!threadOwned(run))return undefined;
-      return chat.removePlaces(run.house,run.parent,run.id,origin);
-    }),
-    secret: async (run,key,value)=>{await scoutStorage.giveSecret(run.house,run.id,key,value);},
-    collect: async (run,files)=>{const result=await scoutArtifacts.collect(run,files);for(const file of await scoutArtifacts.ownerFiles(run,result.map(f=>f.id))){const key=`${run.id}/${file.id}`;if(scoutPostedFiles.has(key))continue;await chat.sendAttachment(run.house,run.id,{kind:"document",name:file.name,bytes:file.bytes});scoutPostedFiles.add(key);}return result;},
-    file: (run,name)=>scoutArtifacts.file(run,name),
-    // Into its bot's home through a handle taken now: only that bot's, if it is still the one (`homeAccess`).
-    parentIdentity: (house,pet)=>(active.name(house,pet)?records.incarnations.current(house,pet)?.id:undefined),
-    parentOf: (run)=>{
-      // Only the incarnation it was bound to (stamped at the start for a run from before): never the name's now.
-      const id=run.parentIncarnation;
-      return {valid:()=>id!==undefined&&records.incarnations.current(run.house,run.parent)?.id===id&&active.name(run.house,run.parent),home:homeAccess.bound(run.house,run.parent,id)};
-    },
-    passFiles: (run,files,bound)=>{const home=bound??homeAccess.capture(run.house,run.parent);return scoutArtifacts.pass(run,files,(day,name,bytes)=>home.run((volume)=>inboxes.save(volume,day,name,bytes)),placed.find(p=>p.house===run.house&&p.pet===run.parent)?.agent.home??"/home/agent");},
-    title: (house,pet)=>{const found=appliedHousehold?.houses.find(h=>h.name===house)?.pets.find(p=>p.name===pet);return found?petDisplay(found):pet;},
-    fileNames: async (run,ids)=>Object.fromEntries((await scoutArtifacts.list(run)).filter(f=>ids.includes(f.id)).map(f=>[f.id,f.name])),
-    setupProgress: async run=>{
-      // Its VM answers once booted; the setup log fills as its capabilities install.
-      const log=await pets.exec(run.house,run.id,3_000)(["bash","-lc","test -d ~/environment && { tail -n 5 ~/environment/setup.log 2>/dev/null || true; }"]).catch(()=>undefined);
-      if(!log?.ok)return undefined;
-      return log.output.split("\n").map(line=>line.trim()).filter(Boolean).at(-1)??"";
-    },
-    setupFailure: async run=>{
-      const result=pets.environmentSetupResult(run.house,run.id);
-      if(result?.status!=="failed")return undefined;
-      const log=await pets.exec(run.house,run.id,20_000)(["bash","-lc","tail -n 40 ~/environment/setup.log 2>/dev/null"]).catch(()=>undefined);
-      return `Setup failed. Last lines:\n${(log?.output??"").slice(-3000)}`;
-    },
-    log: text=>events.info(text),
+  const { scouts, scoutStorage, settingUp } = wireScouts({
+    deps, allocations: allocationsOf, paused: (house, household) => pausedReason(house, household), chat, delivery, homeAccess, inboxes, deletions, active,
+    enqueue: (job) => enqueue(job), launch: () => applyConfig(), discardVm, lastPlacement,
+    setupDone: async () => { if (appliedHousehold) await applyPlacement(appliedHousehold, placed); },
+    applied: () => appliedHousehold, placed: () => placed, unavailable: () => unavailable,
   });
   const capabilities = new Capabilities(config, records, () => applyConfig());
   // Scouts bots propose: a notice in the bot's chat when one is saved, an internal notice to it once the owner decides.
@@ -1256,10 +1165,6 @@ export async function startDaemon(deps: DaemonDeps) {
     // The tool providers that failed asked again: a connector made or working again since offers its tools at once.
     agentHandle?.retry();
   };
-  // Its install scripts have run: its install hosts close (open tunnels to them too) before its agent starts. This
-  // runs inside the reload that starts its VM, after it applied the network: the policy as applied, minus those hosts.
-  // Applied in full, keys prepared afresh: credentials kept from that apply hold tokens minutes old by now, and writing
-  // them again would put back one a refresher has replaced meanwhile.
   // Once, as Household moves a pet's instruction link (an update, a harness switch): its session started from the
   // old one, and its notes may still name it.
   pets.instructionsMoved = (house, pet, path, retired) => {
@@ -1274,11 +1179,6 @@ export async function startDaemon(deps: DaemonDeps) {
   // And right before the launch itself, after every await of its preparation (a scout run whose calling bot lost its
   // access meanwhile included).
   pets.mayLaunch = (house, pet) => placed.some((each) => each.house === house && each.pet === pet) && !delivery.isHeld(house, pet) && !scouts.lapsed(pet);
-  pets.scoutSetupDone = async (house, pet) => {
-    if (!scoutSetup.delete(`${house}/${pet}`) || !appliedHousehold) return;
-    // Inside a reload's launch: what this may shrink, the reload's next launches and resumes look at again.
-    await applyPlacement(appliedHousehold, placed);
-  };
   const networkRequests = new NetworkRequests({
     clock: deps.networkClock,
     store: records,
