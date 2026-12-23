@@ -4,7 +4,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, hostLoginRefresher, keyKind, knownAgents, type LoginRefresher } from "../app/agents";
+import { DEFAULT_AGENT, keyKind, knownAgents, knownCredentialSources } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -28,7 +28,7 @@ import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalL
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { channelLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, subjectLine, storageLines } from "./status";
-import { connectCodex } from "../app/codex-login";
+import { configKeys, deviceSignin, startCredentialSources, type StartedSource } from "../app/credential-sources";
 import { claudeSigninCode, claudeSigninLink, signInClaude } from "./claude-signin";
 import { onboard } from "./onboard";
 import { update } from "./update";
@@ -155,7 +155,14 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
   if (open && !(await openInBrowser(link.url))) console.log("could not open a browser: open the link yourself");
 }
 
-async function startOnboarding(paths: Paths, config: ConfigStore, refresher: LoginRefresher): Promise<void> {
+/** Key `name` signed in by a device code at this terminal, by the source that signs in so. */
+async function signInByDevice(sources: readonly StartedSource[], name: string, note?: string): Promise<void> {
+  const device = deviceSignin(sources);
+  if (!device) throw new HouseholdError("this Household cannot sign in to ChatGPT");
+  await device.flow.inTerminal(name, console.log, note);
+}
+
+async function startOnboarding(paths: Paths, config: ConfigStore, sources: readonly StartedSource[]): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
   const telegramApi = process.env.HOUSEHOLD_TELEGRAM_API;
   const messengers = messengerSetup(telegramApi);
@@ -174,7 +181,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, refresher: Log
     // With a daemon running, its own setup wait watches the bot (one reader per bot); without one, nothing else reads it.
     watch: async (token, options) => ((await callControl(paths.socket, "/status")) !== undefined ? daemonWatch(paths)(token, options) : messengers.watch(token, options)),
     checkGroup: messengers.checkGroup,
-    codexLogin: (name) => connectCodex(paths, config, name, console.log, refresher),
+    codexLogin: (name) => signInByDevice(sources, name),
     claudeSignin: (name, terminal) => signInClaude(terminal, paths, name),
     claudeHere: async () => Bun.which("claude") !== null,
     async claudeSetupToken() {
@@ -363,13 +370,14 @@ async function main(argv: string[]): Promise<void> {
   if (values.version) return console.log(`household ${formatVersion(await householdVersion())}`);
   const paths = resolvePaths();
   const config = householdConfig(paths.configFile, configCheck(knownAgents()));
-  // This process's one refresher of the harness logins Household keeps (a Codex sign-in renews an expired one).
-  const refresher = hostLoginRefresher();
+  // The credential sources, started once for this process: its one refresher of the logins Household keeps on the host
+  // (a device sign-in renews an expired one).
+  const sources = startCredentialSources(knownCredentialSources(), paths.configFile, () => ({ keys: configKeys(config) }));
   const [givenCommand, ...givenArgs] = positionals;
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
   if (command === "start" && args.length === 0) return runDaemon(paths);
-  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, refresher);
+  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, sources);
   if (command === "update" && args.length <= 1) { await update({ tag: args[0] }); return; }
   if (command === "status" && args.length === 0) return status(paths);
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
@@ -387,7 +395,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "key" && args[0] === "codex" && args.length === 2) {
     if (values.local) throw new UsageError("Household no longer copies this machine's Codex login: `house key codex <name>` signs it in on its own");
-    await connectCodex(paths, config, args[1]!, console.log, refresher, values.note);
+    await signInByDevice(sources, args[1]!, values.note);
     return notifyDaemon(paths);
   }
   // The daemon boots the sign-in VM and saves the key; it reloads by itself.

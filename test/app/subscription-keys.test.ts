@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SubscriptionKeys } from "../../src/app/subscription-keys";
 import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
-import { hostKeepers } from "../../src/app/agents";
+import { codexKeeper, codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { credentialRoot } from "../../src/app/credential-sources";
 import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
 import type { KeeperOptions } from "../../src/app/subscription-keys";
 import { readiness, type PlacedPet } from "../../src/app/agents";
@@ -67,7 +68,7 @@ test("a keeper that fails leaves its own keys without a token, never the reload"
 test("the host keeper refreshes each key's dedicated store, beside the config, on the refresher it is given", async () => {
   const dir = tempDir();
   const homes: string[] = [];
-  const keeper = hostKeepers(join(dir, "config", "household.yaml"), { async refresh(home) { homes.push(home); throw new Error("no store"); } }).get(codexAppServer.name)!;
+  const keeper = codexKeeper(credentialRoot(join(dir, "config", "household.yaml"), codexSubscription), { async refresh(home) { homes.push(home); throw new Error("no store"); } });
   // No store: the key has no token (its bots wait), and the keeper does not fail.
   const published: [string, string | undefined][] = [];
   (await keeper({ keys: [key], onToken(name, token) { published.push([name, token]); } })).stop();
@@ -75,7 +76,7 @@ test("the host keeper refreshes each key's dedicated store, beside the config, o
   expect(homes).toEqual([join(dir, "config", "codex-auth", "codex")]);
 });
 
-test("keepers built through hostKeepers share their refresher's reservations and failures: one renewal of a store at a time, one backoff", async () => {
+test("keepers built through codexKeeper share their refresher's reservations and failures: one renewal of a store at a time, one backoff", async () => {
   const { mkdirSync, writeFileSync } = await import("node:fs");
   const config = join(tempDir(), "config");
   const store = join(config, "codex-auth", "codex");
@@ -87,7 +88,7 @@ test("keepers built through hostKeepers share their refresher's reservations and
   const held: boolean[] = [];
   // The store stays as it was: the renewal fails, a backoff is recorded.
   const refresher: CodexRefresher = new CodexRefresher(async () => { held.push(refresher.reservations.has(store)); });
-  const keeper = hostKeepers(join(config, "household.yaml"), refresher).get(codexAppServer.name)!;
+  const keeper = codexKeeper(credentialRoot(join(config, "household.yaml"), codexSubscription), refresher);
   const subscription = { name: "codex", provider: "openai" as const, value: "codex-chatgpt:account-1" };
   (await keeper({ keys: [subscription], onToken() {} })).stop();
   // Its renewal was held in the refresher's own map, and its outcome recorded there.

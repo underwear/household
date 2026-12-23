@@ -343,8 +343,8 @@ test("a store fixed from outside while its refresh backs off is read at the usua
 });
 
 test("a keeper started again (a reload) while its store's refresh backs off does not retry at once", async () => {
-  const { hostKeepers } = await import("../../src/app/agents");
-  const { codexAppServer } = await import("../../src/agent-adapters/codex-app-server");
+  const { codexKeeper, codexSubscription } = await import("../../src/agent-adapters/codex-app-server/credential-source");
+  const { credentialRoot } = await import("../../src/app/credential-sources");
   const config = await home();
   const store = join(config, "codex-auth", "codex");
   await mkdir(store, { recursive: true });
@@ -353,7 +353,7 @@ test("a keeper started again (a reload) while its store's refresh backs off does
   await writeFile(join(store, "auth.json"), JSON.stringify(auth(claimsToken({ iat: Math.floor((now - 8 * 3_600_000) / 1000), exp: Math.floor((now + 2 * 3_600_000) / 1000) }))));
   let refreshes = 0;
   const refresher = new CodexRefresher(async () => { refreshes++; });
-  const keeper = hostKeepers(join(config, "household.yaml"), refresher).get(codexAppServer.name)!;
+  const keeper = codexKeeper(credentialRoot(join(config, "household.yaml"), codexSubscription), refresher);
   const keys = [{ name: "codex", provider: "openai" as const, value: key.value }];
   const first = await keeper({ keys, onToken() {} });
   first.stop();

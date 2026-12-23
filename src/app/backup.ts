@@ -12,15 +12,17 @@ import type { HouseholdVersion } from "./version";
  * A backup is one `.tar.gz` (mode 600) of: `manifest.json`, the config `household.yaml` (with the keys and bot
  * tokens in it), a snapshot of the database `household.db`, Household's CA (certificate and key) as `tls/` —
  * all in plain form, so the archive is as private as the config (TODO, the owner's call: encrypt it) — and the
- * configured ChatGPT subscription credentials as `codex-auth/<key>/auth.json`, this install's own key as `install.key`
+ * credential sources' data each declares for backups (`CredentialSource.backup`, app/credential-backup.ts: the
+ * ChatGPT subscriptions' `codex-auth/<key>/auth.json`), this install's own key as `install.key`
  * (what keys everything Household derived from a secret or an id: when each credential last changed, which tokens it
  * made, inboxes' alert ids; the archive already holds the secrets themselves, so a restored Household reads all of it
  * as before: no alert seen anew, no credential's time lost), and the
  * home volume of each pet that has one, as `volumes/<volume>.tar`. Enough for a whole Household on a new Mac:
  * pets keep trusting the same CA. Not the leaf (made again on the next start), the gateway's copies of the keys
- * (made on every start) or the logs. Which pets there are, and so which volumes, is the config's to say. Not the
- * Claude sign-ins (`claude-auth/`) either: each renewal (every few hours) kills the tokens before it, so a copy is
- * dead within hours; a restored Household signs in to Claude again (its keys say so).
+ * (made on every start) or the logs. Which pets there are, and so which volumes, is the config's to say. Not a
+ * source's data that it declares excluded either: the Claude sign-ins (`claude-auth/`), on purpose, since each
+ * renewal (every few hours) kills the tokens before it, so a copy is dead within hours; a restored Household signs in
+ * to Claude again (its keys say so).
  */
 export const BACKUP = {
   /** 4: shared house skills, once per house. Format 3 remains importable (no shared skills). */

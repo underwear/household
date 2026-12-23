@@ -4,7 +4,10 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { dedicatedAuthRoot } from "../../src/app/codex-auth-backup";
+import { credentialRoot } from "../../src/app/credential-sources";
+import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+
+const dedicatedAuthRoot = (configFile: string) => credentialRoot(configFile, codexSubscription);
 import { parseManifest, sideworkerBackupStamp, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
 import { exportHousehold } from "../../src/app/export";

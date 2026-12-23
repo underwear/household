@@ -2,14 +2,11 @@ import { profileOf } from "../core/agent-profile";
 import type { ChannelKinds } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
 import { systemPrompt, type PromptRole } from "../core/prompts";
-import { join } from "node:path";
 import { codexAppServer } from "../agent-adapters/codex-app-server";
-import { CodexRefresher, startCodexRefresh, type RefreshFailures, type RefreshReservations } from "../agent-adapters/codex-app-server/host-auth";
+import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { claudeCodeTmux } from "../agent-adapters/claude-code-tmux";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
 import { DEFAULT_HARNESS, placedKeyUse, subscriptionMarker, type AgentAdapter, type KeyUse, type SubscriptionMarker } from "../core/agent";
-import { dedicatedAuthRoot } from "./codex-auth-backup";
-import type { Keeper } from "./subscription-keys";
 import type { CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
@@ -37,7 +34,7 @@ export function knownAgents(): Agents {
  * no source here keeps never gets a token: its hosts stay closed.
  */
 export function knownCredentialSources(agents: Agents = knownAgents()): CredentialSource[] {
-  return [claudeSignin].filter((source) => agents.get(source.harness)?.subscription === source.marker);
+  return [claudeSignin, codexSubscription].filter((source) => agents.get(source.harness)?.subscription === source.marker);
 }
 
 /**
@@ -364,33 +361,6 @@ export function subscriptionOf(agents: Agents, key: Pick<AgentKey, "value"> & Pa
   return undefined;
 }
 
-
-/** What renews a harness's login files that Household keeps on the host. */
-export interface LoginRefresher {
-  refresh(home: string): Promise<void>;
-  /** Its stores' failed refreshes in a row, shared by every keeper on it (`CodexRefresher.failures`). */
-  readonly failures?: RefreshFailures;
-  /** Its stores' renewals under way, shared too (`CodexRefresher.reservations`). */
-  readonly reservations?: RefreshReservations;
-}
-
-/**
- * The process's refresher of those files: build one and pass it to everything that refreshes them, so two refreshes
- * of a file never overlap (each rotates its refresh token). Another process's refreshes are not seen.
- */
-export const hostLoginRefresher = (): LoginRefresher => new CodexRefresher();
-
-/**
- * The keepers of the sign-ins harnesses renew on the host from their own login files (Household's dedicated
- * copies, beside the config), by harness: all of them on `refresher`.
- */
-export function hostKeepers(configFile: string, refresher: LoginRefresher): ReadonlyMap<string, Keeper> {
-  const keeper: Keeper = (options) => startCodexRefresh(
-    { ...options, keys: options.keys.map((key) => ({ ...key, home: join(dedicatedAuthRoot(configFile), key.name) })) },
-    { refresh: (home) => refresher.refresh(home), ...(refresher.failures ? { failures: refresher.failures } : {}), ...(refresher.reservations ? { reservations: refresher.reservations } : {}) },
-  );
-  return new Map([[codexAppServer.name, keeper]]);
-}
 
 /**
  * The pets whose traffic follows a policy of their own (`AgentProfile.network: "own"`), each with its own exact
