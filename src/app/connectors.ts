@@ -53,7 +53,10 @@ export interface Connector {
   boundBots(house: string): string[];
   /** A deleted bot: bound to none of its connections; its work and sign-ins under way for it cancelled. */
   forgetBot(house: string, pet: string, incarnation?: string): void;
-  /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
+  /**
+   * The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. Throws a
+   * `HouseholdError` saying why when they cannot be read (then the line withholds the error's words).
+   */
   secretValues(): string[];
   stop(): void;
 }
@@ -250,7 +253,8 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
       if (!built) throw notWorking();
       try { built.forgetBot(house, pet, incarnation); } catch (error) { degrade(TROUBLE.forget, error); throw notWorking(); }
     },
-    secretValues: () => built?.secretValues() ?? [],
+    // Through the same check as its own log lines: one that cannot say them says why (`HouseholdError`).
+    secretValues: secrets,
     stop: () => {
       try { built?.stop(); } catch (error) { degrade(TROUBLE.stop, error); }
     },
