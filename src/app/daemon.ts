@@ -1165,18 +1165,18 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   // Once, as Household moves a pet's instruction link (an update, a harness switch): its session started from the
   // old one, and its notes may still name it.
-  pets.instructionsMoved = (house, pet, path, retired) => {
+  pets.onInstructionsMoved((house, pet, path, retired) => {
     delivery.send(house, pet, { origin: "internal", text: instructionsMovedNotice(path, retired) });
-  };
+  });
   // What a bot runs on once a launch of it took effect: the one model and effort a typo may fall back to.
-  pets.onLaunched = (pet) => {
+  pets.onLaunched((pet) => {
     const own = records.incarnations.current(pet.house, pet.pet);
     if (own) lastGood.set(own.id, { harness: pet.agent.name, model: pet.model, ...(pet.reasoningEffort === undefined ? {} : { reasoningEffort: pet.reasoningEffort }) });
-  };
+  });
   // Asked before each launch of a reconcile: what is placed may have shrunk since it began.
   // And right before the launch itself, after every await of its preparation (a scout run whose calling bot lost its
   // access meanwhile included).
-  pets.mayLaunch = (house, pet) => placed.some((each) => each.house === house && each.pet === pet) && !delivery.isHeld(house, pet) && !scouts.lapsed(pet);
+  pets.onLaunchGate((house, pet) => placed.some((each) => each.house === house && each.pet === pet) && !delivery.isHeld(house, pet) && !scouts.lapsed(pet));
   // Secrets affect gateway substitution immediately. Placeholder env vars refresh at the next VM start.
   const applySecrets = () => enqueue(async () => {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
@@ -1236,7 +1236,7 @@ export async function startDaemon(deps: DaemonDeps) {
     applySecrets, applyConfig: () => applyConfig(), forgetRelaunch: (house, pet) => forgetRelaunch(house, pet),
     applied: () => appliedHousehold, placed: () => placed,
   });
-  pets.progress.onSlow = operation => {
+  pets.progress.onSlow(operation => {
     const target = operation.house && operation.pet ? `bot ${operation.house}/${operation.pet}` : "Household";
     const text = `${target}: still waiting for ${operation.phase} after ${Math.floor(operation.elapsedMs / 1000)}s${state === "starting" ? "; startup is incomplete and scheduled tasks are waiting" : ""}`;
     events.error(text);
@@ -1246,7 +1246,7 @@ export async function startDaemon(deps: DaemonDeps) {
         return pet ? [{ house: house.name, pet: pet.name }] : [];
       });
     for (const { house, pet } of targets) void chat.notice(house, pet, text, "notice", "home").catch(() => {});
-  };
+  });
   pets.onLog({ info: (text) => events.info(text), error: (text) => events.error(text) });
   // A reload that restarts a bot says why: what in its launch changed (names only), or a new image or mounts.
   pets.onRelaunch((house, pet, why) => events.info(`bot ${house}/${pet}: restarting to apply ${why.kind === "recreate" ? "a new image or mounts" : launchWords(why.changed)}`));

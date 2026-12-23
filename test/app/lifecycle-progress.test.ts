@@ -6,7 +6,7 @@ test("a slow lifecycle step exposes its phase and bot and warns once without aba
   const clock = fakeClock();
   const progress = new LifecycleProgress(clock);
   const warnings: unknown[] = [];
-  progress.onSlow = operation => { warnings.push(operation); };
+  progress.onSlow(operation => { warnings.push(operation); });
   let finish!: () => void;
   const pet = { house: "work", pet: "sibling", keyUse: { credential: "private" }, env: { TOKEN: "private" } };
   const work = progress.run("starting VM and agent", () => new Promise<void>(resolve => { finish = resolve; }), pet);
@@ -26,7 +26,7 @@ test("completed and failed steps cancel their diagnostic timers, while parallel 
   const clock = fakeClock();
   const progress = new LifecycleProgress(clock);
   const warnings: unknown[] = [];
-  progress.onSlow = operation => { warnings.push(operation); };
+  progress.onSlow(operation => { warnings.push(operation); });
   let finish!: () => void;
   const pending = progress.run("reading VM inventory", () => new Promise<void>(resolve => { finish = resolve; }));
   await expect(progress.run("preparing image", async () => { throw new Error("failed"); })).rejects.toThrow("failed");

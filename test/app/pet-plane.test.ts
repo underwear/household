@@ -1238,7 +1238,7 @@ test("a pet's instruction link moves into its working directory once, and the pe
   const logged: string[] = [];
   plane.onLog({ info: (text) => logged.push(`info ${text}`), error: (text) => logged.push(`error ${text}`) });
   // Told once its VM is started, not before: a session the new VM replaces would take the notice with it.
-  plane.instructionsMoved = (...args) => { moved.push([...args, runtime.calls.some(call => call.startsWith("run "))]); };
+  plane.onInstructionsMoved((...args) => { moved.push([...args, runtime.calls.some(call => call.startsWith("run "))]); });
   const configured = [{ ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" } }];
   await plane.reconcile({ wanted: configured });
   expect(moved).toEqual([["work", "sibling", "work/CLAUDE.md", [".claude/CLAUDE.md"], true]]);
@@ -1258,7 +1258,7 @@ test("a log that cannot be written stops no VM and hides no instruction move", a
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
   plane.onLog({ info: () => { throw new Error("disk full"); }, error: () => { throw new Error("disk full"); } });
   const moved: string[] = [];
-  plane.instructionsMoved = (_house, _pet, path) => { moved.push(path); };
+  plane.onInstructionsMoved((_house, _pet, path) => { moved.push(path); });
   const folder = join(await realpath(tempDir()), "gone");
   await mkdir(folder); await rm(folder, { recursive: true }); // a volume whose folder is not there: logged, left out
   const pet = { ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" }, volumes: [{ name: "gone", path: folder, access: "read" as const }] };
@@ -1417,7 +1417,7 @@ test("a disabled bot's VM lookup that fails is tried again on later ticks, ever 
 test("what a bot runs on is told once a launch of it took effect (made, adopted as it runs); never for one put off, failed, or no longer to run", async () => {
   const { runtime, plane } = setup();
   const launched: string[] = [];
-  const watch = (each: PetPlane) => { each.onLaunched = (pet) => void launched.push(`${pet.pet} ${pet.model}`); };
+  const watch = (each: PetPlane) => { each.onLaunched((pet) => void launched.push(`${pet.pet} ${pet.model}`)); };
   watch(plane);
   await plane.reconcile({ wanted: pets });
   expect(launched).toEqual(["sibling small", "chair small"]);
@@ -1440,11 +1440,11 @@ test("what a bot runs on is told once a launch of it took effect (made, adopted 
   expect(launched.filter((each) => each.startsWith("cousin"))).toEqual([]);
   // One no longer to run when its turn to launch comes (what is placed shrank meanwhile) is left as it is.
   runtime.runContainer = run;
-  fresh.mayLaunch = (_house, pet) => pet !== "cousin";
+  fresh.onLaunchGate((_house, pet) => pet !== "cousin");
   runtime.calls = [];
   await fresh.reconcile({ wanted: [...pets, cousin] });
   expect([launched.filter((each) => each.startsWith("cousin")), runtime.calls.filter((call) => call.includes("cousin"))]).toEqual([[], []]);
-  fresh.mayLaunch = undefined;
+  fresh.onLaunchGate(() => true);
   await fresh.reconcile({ wanted: [...pets, cousin] });
   expect(launched.filter((each) => each.startsWith("cousin"))).toEqual(["cousin big"]);
 });
@@ -1452,7 +1452,7 @@ test("what a bot runs on is told once a launch of it took effect (made, adopted 
 test("whether a pet is still to run is asked again right before its launch, after every await of its preparation", async () => {
   const { runtime, plane } = setup();
   let allowed = true;
-  plane.mayLaunch = () => allowed;
+  plane.onLaunchGate(() => allowed);
   // Its placement lapses while its image is prepared.
   const prepare = runtime.prepareImage.bind(runtime);
   runtime.prepareImage = async (tag) => { allowed = false; return prepare(tag); };
@@ -1467,9 +1467,9 @@ test("a launch that lapses inside the runtime (its setup's last step) starts no 
   await instructions.read("household.work.sibling.home" as HomeVolume, ".claude/CLAUDE.md"); // as an earlier Household linked it
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, undefined, instructions);
   const moved: string[] = [];
-  plane.instructionsMoved = (_house, _pet, path) => { moved.push(path); };
+  plane.onInstructionsMoved((_house, _pet, path) => { moved.push(path); });
   let allowed = true;
-  plane.mayLaunch = () => allowed;
+  plane.onLaunchGate(() => allowed);
   // Its bot loses its access as its setup ends (a network republished then).
   runtime.duringSetup = () => { allowed = false; };
   const result = await plane.reconcile({ wanted: [{ ...pets[0]!, agent: { ...agent, workspaceInstructionsFile: "CLAUDE.md" } }] });
@@ -1485,7 +1485,7 @@ test("a recreate no longer to run is skipped before anything of its old VM goes"
   // A daemon started again (its image built anew): its placement lapses while that image is prepared.
   const fresh = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT);
   let allowed = true;
-  fresh.mayLaunch = (_house, pet) => pet !== "sibling" || allowed;
+  fresh.onLaunchGate((_house, pet) => pet !== "sibling" || allowed);
   const prepare = runtime.prepareImage.bind(runtime);
   runtime.prepareImage = async (tag) => { allowed = false; return prepare(tag); };
   runtime.calls = [];
@@ -1499,7 +1499,7 @@ test("a recreate whose placement lapses while its old VM's services close keeps 
   const vm = runtime.containers.get("household.work.sibling")!;
   vm.labels["household.identity"] = "someone-elses"; // another identity: a recreation
   let allowed = true;
-  plane.mayLaunch = (_house, pet) => pet !== "sibling" || allowed;
+  plane.onLaunchGate((_house, pet) => pet !== "sibling" || allowed);
   plane.onBeforeStop(async (_house, pet) => { if (pet === "sibling") allowed = false; });
   runtime.calls = [];
   await plane.reconcile({ wanted: pets });
