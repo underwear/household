@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, writeSync } from "node:fs";
 import { uptime } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
+import { callControl } from "./control-socket";
 
 /*
  * The structural single-instance guard (p2-design.md §4; D-66): one daemon per state dir (and no import or migration
@@ -51,6 +52,10 @@ export function pidState(pid: number): PidState {
 export const bootTime = (): number => Date.now() - uptime() * 1000;
 
 export interface InstanceLockOptions {
+  /** Whether a daemon answers on the control socket (the state dir's, unless given). */
+  probe?: () => Promise<boolean>;
+  /** Tests only: called under the mutex once the lock is judged stale, before it is removed (a stall injected). */
+  onJudged?: () => void | Promise<void>;
   holder?: LockState["holder"];
   /** Make the state dir when it is not there, and remove it on release if it is still empty (a refusal leaves nothing). */
   makeDir?: boolean;
@@ -113,20 +118,24 @@ export class InstanceLockHeld extends HouseholdError {
 /** How long a takeover may hold its mutex: far longer than one takes (a read, a removal); past it, its taker is gone. */
 const TAKEOVER_MS = 10_000;
 
+/** How long a probe of the control socket may take before it counts as no answer. */
+const PROBE_MS = 2_000;
+
 /**
  * Takes the state dir's lock, or refuses saying who holds it. A stale one (see above) is removed only under the
- * takeover's mutex (`daemon.lock.takeover`, made exclusively), and only if it is still stale as read under it: a fresh
- * lock (live, of this boot) is never removed, whoever reads what when. Then whoever makes the lock first holds it, and
- * every other taker finds it held. A file being written this instant reads as no lock for a moment: looked at again
- * shortly, then taken over.
+ * takeover's mutex (`daemon.lock.takeover`, made exclusively, holding its taker's nonce), and only if it is still stale
+ * as read under it; it is removed by renaming it aside and reading that copy: only the very lock judged stale is
+ * deleted, anything else (another's fresh lock, made meanwhile by a taker that cleared a mutex its holder stalled on)
+ * goes back where it was. Then whoever makes the lock first holds it, and every other taker finds it held. A mutex is
+ * removed by its own taker only (its nonce). A file being written this instant reads as no lock for a moment: looked
+ * at again shortly, then taken over.
  */
-export function holdInstanceLock(stateDir: string, options: InstanceLockOptions = {}): InstanceLock {
+export async function holdInstanceLock(stateDir: string, options: InstanceLockOptions = {}): Promise<InstanceLock> {
   const path = instanceLockFile(stateDir);
-  const mutex = `${path}.takeover`;
   const made = options.makeDir === true && !existsSync(stateDir);
   if (made) mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   try {
-    return withDir(take(path, mutex, options), stateDir, made);
+    return withDir(await take(stateDir, path, options), stateDir, made);
   } catch (error) {
     if (made) removeIfEmpty(stateDir);
     throw error;
@@ -142,30 +151,56 @@ function removeIfEmpty(dir: string): void {
   try { rmdirSync(dir); } catch { /* not empty (what was made in it stays), or gone */ }
 }
 
+/** Whether a daemon answers on the state dir's control socket now (within `PROBE_MS`). */
+async function socketAnswers(stateDir: string): Promise<boolean> {
+  const answer = callControl(join(stateDir, "household.sock"), "/status").then((status) => status !== undefined, () => false);
+  return Promise.race([answer, Bun.sleep(PROBE_MS).then(() => false)]);
+}
+
 /** The lock in `path`, taken (`holdInstanceLock`). */
-function take(path: string, mutex: string, options: InstanceLockOptions): InstanceLock {
+async function take(stateDir: string, path: string, options: InstanceLockOptions): Promise<InstanceLock> {
+  const mutex = `${path}.takeover`;
   const now = options.now ?? Date.now;
   const boot = (options.boot ?? bootTime)();
   const stateOf = options.pidState ?? pidState;
+  const probe = options.probe ?? (() => socketAnswers(stateDir));
   const mine: LockState = { pid: options.pid ?? process.pid, boot, nonce: randomBytes(16).toString("hex"), holder: options.holder ?? "daemon", started: new Date(now()).toISOString() };
   const text = JSON.stringify(mine);
-  const age = (file: string) => now() - (lstatSync(file, { throwIfNoEntry: false })?.mtimeMs ?? now());
-  /** Whether the lock there now is stale (its refusal when it is held; "wait" while it may be being written). */
-  const verdict = (): "gone" | "stale" | "wait" | { held: LockState } => {
+  /** How old a file is; a clock stepped back since it was written (a negative age) counts as old. */
+  const age = (file: string) => {
+    const at = lstatSync(file, { throwIfNoEntry: false })?.mtimeMs;
+    if (at === undefined) return 0;
+    const elapsed = now() - at;
+    return elapsed < 0 ? Number.POSITIVE_INFINITY : elapsed;
+  };
+  const raw = (file: string): string | undefined => { try { return readFileSync(file, "utf8"); } catch { return undefined; } };
+  /** Whether the lock there now is stale (its text, as judged), held (its refusal), or may be being written ("wait"). */
+  const verdict = async (): Promise<"gone" | "wait" | { stale: string } | { held: LockState }> => {
+    const was = raw(path);
+    if (was === undefined) return "gone";
     const there = read(path);
     if (there === undefined) return "gone";
-    if ("unreadable" in there) return age(path) < 2_000 ? "wait" : "stale";
+    if ("unreadable" in there) return age(path) < 2_000 ? "wait" : { stale: was };
     const { state } = there;
-    return Math.abs(state.boot - boot) <= SAME_BOOT_MS && stateOf(state.pid) === "alive" ? { held: state } : "stale";
+    const alive = stateOf(state.pid) === "alive";
+    if (alive && Math.abs(state.boot - boot) <= SAME_BOOT_MS) return { held: state };
+    // Its pid is alive and ours, but it was written in another boot as this boot is read now: stale, unless a daemon
+    // answers on the control socket (then it is held). Whether a step of the clock moves `bootTime()` on macOS is not
+    // verified, hence this probe and the 60 s (SAME_BOOT_MS); a probe can only keep a lock, never take one.
+    if (alive && (await probe())) return { held: state };
+    return { stale: was };
   };
+  const myMutex = randomBytes(16).toString("hex");
+  const releaseMutex = () => { if (raw(mutex) === myMutex) rmSync(mutex, { force: true }); };
   for (let attempt = 0; attempt < 500; attempt++) {
     if (create(path, text)) return held(path, mine.nonce);
-    const first = verdict();
-    if (typeof first === "object") throw new InstanceLockHeld(first.held.holder, first.held.pid, `${heldBy(first.held)}; this lock clears by itself once its holder is gone (${path})`);
-    if (first !== "stale") { if (first === "wait") Bun.sleepSync(20); continue; }
+    const first = await verdict();
+    if (first === "gone") continue;
+    if (first === "wait") { Bun.sleepSync(20); continue; }
+    if ("held" in first) throw new InstanceLockHeld(first.held.holder, first.held.pid, `${heldBy(first.held)}; this lock clears by itself once its holder is gone (${path})`);
     // Stale: removed under the takeover's mutex, if still stale as read under it.
-    if (!create(mutex, String(mine.pid))) {
-      // A taker gone mid-takeover left it: moved aside by exactly one (a rename takes the file once), then dropped.
+    if (!create(mutex, myMutex)) {
+      // A taker gone (or stalled) mid-takeover left it: moved aside by exactly one (a rename takes the file once).
       if (age(mutex) > TAKEOVER_MS) {
         const aside = `${mutex}.${randomBytes(4).toString("hex")}`;
         try { renameSync(mutex, aside); rmSync(aside, { force: true }); } catch { /* another moved it */ }
@@ -173,9 +208,19 @@ function take(path: string, mutex: string, options: InstanceLockOptions): Instan
       continue;
     }
     try {
-      if (verdict() === "stale") rmSync(path, { force: true });
+      const again = await verdict();
+      if (typeof again !== "object" || !("stale" in again)) continue;
+      await options.onJudged?.();
+      // Moved aside, then read: deleted only if it is the very lock judged stale; anything else goes back.
+      const aside = `${path}.stale-${randomBytes(4).toString("hex")}`;
+      try { renameSync(path, aside); } catch { continue; } // gone meanwhile
+      if (raw(aside) === again.stale) rmSync(aside, { force: true });
+      else {
+        try { linkSync(aside, path); } catch { /* another was made meanwhile: that one holds */ }
+        rmSync(aside, { force: true });
+      }
     } finally {
-      rmSync(mutex, { force: true });
+      releaseMutex();
     }
   }
   throw new HouseholdError(`${path} keeps changing as it is taken: try again`);

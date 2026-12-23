@@ -307,7 +307,7 @@ async function abandon(paths: Paths, yes: boolean): Promise<void> {
     throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then abandon");
   }
   // The daemon's lock first (no start while it puts things back), then the backup lock, which `abandonImport` takes.
-  const instance = holdInstanceLock(paths.stateDir, { holder: "import", makeDir: true });
+  const instance = await holdInstanceLock(paths.stateDir, { holder: "import", makeDir: true });
   try {
     abandonImport(paths.stateDir, console.log, { yes });
   } finally {

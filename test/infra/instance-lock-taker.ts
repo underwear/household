@@ -3,7 +3,7 @@
 import { holdInstanceLock } from "../../src/infra/instance-lock";
 
 try {
-  const lock = holdInstanceLock(process.argv[2]!);
+  const lock = await holdInstanceLock(process.argv[2]!);
   console.log("won");
   await Bun.sleep(1500);
   lock.release();

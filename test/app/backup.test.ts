@@ -491,7 +491,7 @@ test("house import --abandon takes the daemon's lock first: refused while a daem
   cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [], written: [], homes: [] } });
   cut.fail();
   const record = readFileSync(join(paths.stateDir, "backup.lock"), "utf8");
-  const daemon = holdInstanceLock(paths.stateDir);
+  const daemon = await holdInstanceLock(paths.stateDir);
   try {
     const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
     const env = { ...process.env, HOUSEHOLD_CONFIG_DIR: join(paths.configFile, ".."), HOUSEHOLD_STATE_DIR: paths.stateDir };
@@ -1643,13 +1643,13 @@ test("the locks' order for `house parked`: a daemon's lock means through it (one
   const stateDir = dest.paths.stateDir;
   const [entry] = listParked(stateDir, backupContributors(knownCredentialSources())).entries;
   // A daemon starting: its lock held, its socket not answering yet. Never run beside it; no backup lock taken.
-  const daemon = holdInstanceLock(stateDir);
+  const daemon = await holdInstanceLock(stateDir);
   await expect(runParked(dest.paths, "parked", ["restore", entry!.id], {})).rejects.toThrow("Household is starting and does not answer yet: run this again once it is up");
   await expect(runParked(dest.paths, "parked", ["restore", entry!.id], { force: true })).rejects.toThrow("replacing what is in the way needs Household stopped");
   expect(readBackupLock(stateDir)).toBeUndefined();
   daemon.release();
   // Another command holding the daemon's lock: refused by it, saying which, before the backup lock.
-  const importing = holdInstanceLock(stateDir, { holder: "import" });
+  const importing = await holdInstanceLock(stateDir, { holder: "import" });
   await expect(runParked(dest.paths, "parked", ["remove", entry!.id], { yes: true })).rejects.toThrow(`\`house import\` is running (pid ${process.pid}): wait for it to finish`);
   expect(readBackupLock(stateDir)).toBeUndefined();
   importing.release();
@@ -1666,7 +1666,7 @@ test("the locks' order for an export: against a daemon still starting (its lock 
   const { paths } = source;
   const stateDir = paths.stateDir;
   const export_ = (into: string) => withBackupLocks(stateDir, "export", (lock) => exportHousehold({ ...source.deps, lock }, into), { throughDaemon: true });
-  const daemon = holdInstanceLock(stateDir);
+  const daemon = await holdInstanceLock(stateDir);
   expect(await fails(export_(join(tempDir(), "a.tar.gz")))).toBe("Household is starting and does not answer yet: run `house export` again once it is up");
   expect(readBackupLock(stateDir)).toBeUndefined();
   expect(JSON.parse(readFileSync(instanceLockFile(stateDir), "utf8"))).toMatchObject({ pid: process.pid, holder: "daemon" });

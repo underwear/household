@@ -3983,19 +3983,21 @@ async function cardOfEarlierRun(path: string, channelKeyOf?: (chat: Chat) => str
   await waitFor(() => records.approvals.list()[0]?.cards.length === 1);
   const [record] = records.approvals.list();
   // Household crashes here: nothing of the run ends the card or its record (a stop would close both).
-  return { run: records.approvals.run, record: record!, card: record!.cards[0]! };
+  return { run: records.approvals.run, record: record!, card: record!.cards[0]!, before, records };
 }
 
 /** The next run: its records claimed (what waited, not durable, cancelled), its chat up, its service and writes. */
 async function nextRun(path: string, lastRun: string, house = work()) {
   const records = new SqliteStore(path);
-  records.approvals.claimStart({ lineage: { read: () => lastRun, write: () => {} }, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
+  const claimed = records.approvals.claimStart({ lineage: { read: () => lastRun, write: () => {} }, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
+  // What this start's claim ended: their cards say Household restarted (as the daemon keeps them).
+  const endedByRestart = new Set(claimed.ended.map(({ id }) => id));
   const after = setup({ records });
   await after.chat.setHouses([house]);
   const service = new ApprovalService({ store: records.approvals });
   const writes = new ConnectorWrites(records, undefined, Date.now, 600_000, undefined, undefined, service);
   const close = () => service.closeOldCards((record, card) => {
-    const closing = writes.closing(record, "UTC")!;
+    const closing = writes.closing(record, "UTC", endedByRestart.has(record.id))!;
     return after.chat.closeCard(record.house, card, { name: record.agent }, closing.text, closing.line);
   });
   return { records, after, close };
@@ -4057,5 +4059,21 @@ test("a card whose channel is not open now stays as it is, and is closed by a la
   await next.after.chat.setHouses([work()]);
   expect(await next.close()).toBe(1);
   expect(next.after.opened.at(-1)!.replaced.some((each) => each.ref === card.ref)).toBe(true);
+  await next.after.chat.stop();
+});
+
+
+test("a card whose end its own run wrote is never closed again after a restart: no edit, no notice beside it", async () => {
+  const path = join(tempDir(), "household.db");
+  const { run, record, card, before, records } = await cardOfEarlierRun(path);
+  // Denied on its card: its end is written in its run, and its record says so.
+  await before.opened[0]!.press(card.ref as PostRef, 1, "Don't send", { place: SIBLING });
+  await waitFor(() => records.approvals.get(record.id)!.cards[0]!.closed === true);
+  records.close();
+  const next = await nextRun(path, run);
+  const channel = next.after.opened[0]!;
+  expect(await next.close()).toBe(0);
+  expect(channel.replaced.filter((each) => each.ref === card.ref)).toEqual([]);
+  expect(channel.calls.filter((call) => call.includes("Household restarted") || call.startsWith("reply"))).toEqual([]);
   await next.after.chat.stop();
 });

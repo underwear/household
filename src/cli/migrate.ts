@@ -41,8 +41,8 @@ function show(report: MigrationReport, json: boolean | undefined): void {
  * the locks' order (app/backup-guard.ts), the backup lock read: refused (the lock given up again) while a backup or
  * restore runs, or after a restore cut off midway (`house import --force` again, or `--abandon`).
  */
-function migrationLock(paths: Paths): InstanceLock {
-  const lock = holdInstanceLock(paths.stateDir, { holder: "migrate", makeDir: true });
+async function migrationLock(paths: Paths): Promise<InstanceLock> {
+  const lock = await holdInstanceLock(paths.stateDir, { holder: "migrate", makeDir: true });
   try { refuseMigrationForBackup(paths.stateDir); } catch (error) { lock.release(); throw error; }
   return lock;
 }
@@ -62,7 +62,7 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
   if (verb === "apply" && !name) {
     if (await daemonRunning(paths)) throw new HouseholdError("the daemon is running: it migrated when it started; to run new ones, restart it (or stop it, then house migrate apply)");
     // The daemon's own lock, held while it migrates: no daemon starts beside it. Released as it ends.
-    const lock = migrationLock(paths);
+    const lock = await migrationLock(paths);
     try {
       const { dir, report } = backUpBeforeMigrating(paths);
       if (!dir) return (show(report, values.json), true);
@@ -94,7 +94,7 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
   }
   if (verb === "restore" && name && rest.length === 0) {
     if (await daemonRunning(paths)) throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then restore");
-    const lock = migrationLock(paths);
+    const lock = await migrationLock(paths);
     let aside: string;
     try { aside = restoreBackup(paths, name); } finally { lock.release(); }
     console.log(`restored ${name}; the config and database it replaced are in ${aside}`);

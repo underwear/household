@@ -18,7 +18,7 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
    * Ends that came before their card was up (cancelled while it was being posted): written when it is, never held in
    * `cards`. A card never posted leaves its end here: the oldest go beyond MAX_EARLY.
    */
-  const early = new Map<string, { house: string; result: () => { text: string; line: string } }>();
+  const early = new Map<string, { house: string; result: () => { text: string; line: string }; written?: (ref: string) => void }>();
   const posted = (house: string, id: string, hooks?: Pick<ApprovalCardHooks, "posted">) => (notice: PostedCard) => {
     // Kept with its record: what ends it later needs nothing kept here (a restart in between).
     try { hooks?.posted({ channel: notice.channel ?? "", place: notice.place, ref: notice.ref, ...(notice.start !== undefined ? { start: notice.start } : {}), split: notice.split ?? false, format: notice.format ?? "html", headline: notice.headline ?? "" }); }
@@ -28,7 +28,7 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
     if (!ended) { cards.set(id, { house, notice }); return; }
     if (ended.house !== house) return;
     const { text, line } = ended.result();
-    void chat.endCard(house, notice, text, line);
+    void chat.endCard(house, notice, text, line).then((done) => { if (done) ended.written?.(notice.ref); });
   };
   const ask = async (house: string, pet: string, id: string, card: (posted: (notice: PostedCard) => void) => Parameters<Chat["ownerCard"]>[2], signal: AbortSignal, at?: Admission, hooks?: Pick<ApprovalCardHooks, "posted">) => {
     try {
@@ -41,18 +41,21 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
       throw error;
     }
   };
-  /** The end of what card `id` asked: written on it, and the card forgotten (whether or not it was ever posted). */
-  const end = (house: string, id: string, result: () => { text: string; line: string }) => {
+  /**
+   * The end of what card `id` asked: written on it, and the card forgotten (whether or not it was ever posted).
+   * `written`: told the card's handle once its end is written (its record then knows it needs no closing later).
+   */
+  const end = (house: string, id: string, result: () => { text: string; line: string }, written?: (ref: string) => void) => {
     const card = cards.get(id);
     cards.delete(id);
     if (!card) {
-      early.set(id, { house, result });
+      early.set(id, { house, result, ...(written ? { written } : {}) });
       for (const key of early.keys()) { if (early.size <= MAX_EARLY) break; early.delete(key); }
       return;
     }
     if (card.house === house) {
       const { text, line } = result();
-      void chat.endCard(house, card.notice, text, line);
+      void chat.endCard(house, card.notice, text, line).then((done) => { if (done) written?.(card.notice.ref); });
     }
   };
   return {
@@ -62,7 +65,7 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
       admit: (caller) => chat.admission?.(caller.house, caller.pet) ?? {},
       // Its presses go through the approvals' service (`hooks.decide`): what is claimed, denied or refused, and why.
       ask: (caller, write, signal, at, hooks) => ask(caller.house, caller.pet, write.id, (posted) => connectorWriteCard(write, now(), posted, hooks?.decide), signal, at, hooks),
-      settled: (caller, write) => end(caller.house, write.id, () => connectorWriteResult(write, new Date(now()), timezone())),
+      settled: (caller, write, written) => end(caller.house, write.id, () => connectorWriteResult(write, new Date(now()), timezone()), written),
     },
     mail: {
       admit: (caller) => chat.admission?.(caller.house, caller.pet) ?? {},
