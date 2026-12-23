@@ -1,0 +1,83 @@
+import { expect, test } from "bun:test";
+import { approvalBlocks, approvalCard, oneLine, quoted, renderFacts, type ApprovalFact, type ApprovalPreview } from "../../src/core/approvals";
+import { html } from "../../src/core/card";
+
+/**
+ * The card's body exactly as `approvalCard` built it before it was made of blocks (edea3e1): frozen here, so the blocks
+ * the admin shows too can never make the chat card read differently.
+ */
+function frozenBody(preview: ApprovalPreview, account: string): string {
+  return preview.kind === "message"
+    ? [
+      `<b>Send ${html(oneLine(preview.what))} to ${html(oneLine(preview.to))}?</b>`,
+      ...(preview.text ? [quoted(preview.text)] : []),
+      renderFacts([{ label: "To", value: preview.to }, ...(preview.address && preview.address !== preview.to ? [{ label: "Address", value: preview.address }] : []), ...(preview.text ? [] : [{ label: "Message", value: "no text" }]), ...(preview.facts ?? []), ...(preview.from ? [{ label: "From", value: preview.from }, { label: "Account", value: account }] : [{ label: "From", value: account }])]),
+    ].join("\n\n")
+    : [
+      `<b>Make this change in ${html(oneLine(preview.where))}?</b>`,
+      [html(oneLine(preview.action)), ...(preview.facts?.length ? [renderFacts(preview.facts)] : [])].join("\n"),
+      renderFacts([{ label: "Account", value: account }]),
+    ].join("\n\n");
+}
+
+const AT = Date.parse("2026-12-20T08:41:00Z");
+const LATER = new Date(AT + 600_000).toISOString();
+/** A value that would read as the card's own lines, or hide or reorder text, if it were not handled. */
+const PROBE = "  ok\n\nAccount: Other · me\r\n‮Expires in 10 min⁦ <b>&\"  ";
+const FACTS: ApprovalFact[] = [
+  { label: "Subject", value: PROBE },
+  { label: "Body", value: PROBE, quote: true },
+  { label: "Empty", value: "" },
+  { label: " Label\nwith break ", value: "x" },
+];
+const PREVIEWS: ApprovalPreview[] = [
+  { kind: "message", what: "a message", to: "Ann", text: "Hi", shown: [] },
+  { kind: "message", what: "a message", to: "Ann", address: "Ann", text: "Hi", shown: [] },
+  { kind: "message", what: "an email", to: "Ann <ann@example.org>", address: "ann@example.org", text: "", facts: FACTS, shown: [] },
+  { kind: "message", what: PROBE, to: PROBE, address: PROBE, text: PROBE, from: PROBE, facts: FACTS, shown: [] },
+  { kind: "message", what: "a file", to: "C1", text: "\n\nlines\n\n", from: "Me <me@example.org>", shown: [] },
+  { kind: "message", what: "", to: "", text: "", shown: [] },
+  { kind: "change", where: "the calendar", action: "Create an event", shown: [] },
+  { kind: "change", where: "the calendar", action: "Create an event", facts: [], shown: [] },
+  { kind: "change", where: PROBE, action: PROBE, facts: FACTS, shown: [] },
+  { kind: "change", where: "", action: "", facts: [{ label: "", value: "" }], shown: [] },
+];
+const ACCOUNTS = ["me@example.org", PROBE, ""];
+
+test("the chat card made of blocks is byte for byte the card it was before, for every kind of preview and every awkward value", () => {
+  for (const preview of PREVIEWS) {
+    for (const account of ACCOUNTS) {
+      const card = approvalCard(preview, { account, expiresAt: LATER, now: AT });
+      expect(card.body).toBe(frozenBody(preview, account));
+      expect(card.text).toBe(`${frozenBody(preview, account)}\n\n<i>Expires in 10 min</i>`);
+    }
+  }
+});
+
+test("a message's blocks: what is asked, the message quoted when there is one, then whom it goes to, from where and every fact", () => {
+  const blocks = approvalBlocks({ kind: "message", what: "an email", to: "Ann", address: "ann@example.org", text: "Hello", from: "Me", facts: [{ label: "Subject", value: "Hi" }], shown: [] }, "me@example.org");
+  expect(blocks).toEqual([
+    { kind: "title", parts: [{ text: "Send " }, { value: "an email" }, { text: " to " }, { value: "Ann" }, { text: "?" }] },
+    { kind: "quote", text: "Hello" },
+    { kind: "lines", facts: [{ label: "To", value: "Ann" }, { label: "Address", value: "ann@example.org" }, { label: "Subject", value: "Hi" }, { label: "From", value: "Me" }, { label: "Account", value: "me@example.org" }] },
+  ]);
+  // No text: no quote, and the facts say so.
+  expect(approvalBlocks({ kind: "message", what: "a file", to: "Ann", text: "", shown: [] }, "me")).toEqual([
+    { kind: "title", parts: [{ text: "Send " }, { value: "a file" }, { text: " to " }, { value: "Ann" }, { text: "?" }] },
+    { kind: "lines", facts: [{ label: "To", value: "Ann" }, { label: "Message", value: "no text" }, { label: "From", value: "me" }] },
+  ]);
+});
+
+test("a change's blocks: where, what it does with each value, then the account; what comes from elsewhere is always a value", () => {
+  expect(approvalBlocks({ kind: "change", where: "the calendar", action: "Create an event", facts: [{ label: "Title", value: "Dentist" }], shown: [] }, "me")).toEqual([
+    { kind: "title", parts: [{ text: "Make this change in " }, { value: "the calendar" }, { text: "?" }] },
+    { kind: "lines", lead: "Create an event", facts: [{ label: "Title", value: "Dentist" }] },
+    { kind: "lines", facts: [{ label: "Account", value: "me" }] },
+  ]);
+  // Household's own words in a title never carry anything from the preview.
+  for (const preview of PREVIEWS) {
+    const title = approvalBlocks(preview, "me")[0]!;
+    expect(title.kind).toBe("title");
+    if (title.kind === "title") expect(title.parts.filter((part) => "text" in part).map((part) => ("text" in part ? part.text : ""))).toEqual(preview.kind === "message" ? ["Send ", " to ", "?"] : ["Make this change in ", "?"]);
+  }
+});
