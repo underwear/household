@@ -13,7 +13,7 @@ import { doctor } from "../app/doctor";
 import { releasedImageFor } from "../app/agent-images";
 import { exportHousehold } from "../app/export";
 import { importHousehold } from "../app/import";
-import { abandonImport, releaseHeld, takeBackupLock } from "../app/backup-guard";
+import { abandonImport, withBackupLocks } from "../app/backup-guard";
 import { PARKED_USAGE, runParked } from "./parked";
 import { backupRuntime } from "../app/backup-runtime";
 import { askDaemonMicrosandbox, microvmRuntime } from "../app/runtime-services";
@@ -281,44 +281,24 @@ async function interruptible<T>(paths: Paths, run: (runtime: ReturnType<typeof b
 }
 
 async function backUp(paths: Paths, file: string | undefined): Promise<void> {
-  // The backup lock first, before anything asks whether a daemon runs: a daemon starting meanwhile refuses.
-  const lock = takeBackupLock(paths.stateDir, "export");
-  let exported;
-  try {
-    exported = await interruptible(paths, (runtime, signal) => exportHousehold({ paths, runtime, log: (line) => console.log(printableLines(line)), lock }, file, signal));
-  } finally {
-    releaseHeld(lock, paths.stateDir);
-  }
-  const { file: archive, bytes } = exported;
+  // Its locks, before anything asks whether a daemon runs: the daemon's (with Household stopped: no start meanwhile),
+  // then the backup lock (`withBackupLocks`); a daemon holding its lock is gone through.
+  const { file: archive, bytes } = await withBackupLocks(paths.stateDir, "export", (lock) =>
+    interruptible(paths, (runtime, signal) => exportHousehold({ paths, runtime, log: (line) => console.log(printableLines(line)), lock }, file, signal)), { throughDaemon: true });
   console.log(`exported to ${archive} (${(bytes / 1024 / 1024).toFixed(1)} MB, mode 600; CONTAINS SECRETS — keep it private)`);
 }
 
 async function restore(paths: Paths, file: string, force: boolean): Promise<void> {
-  // The daemon's own lock first, held while it imports: no daemon starts beside it (nor another import). Released as it
-  // ends, with the state dir it made for it when nothing else went in (a refused import leaves nothing).
-  const instance = holdInstanceLock(paths.stateDir, { holder: "import", makeDir: true });
-  try {
-    // Then the backup lock: one backup or restore at a time. Nothing else goes in the state dir before the import has
-    // checked everything (a refusal leaves it as it was, the lock gone with it).
-    const lock = takeBackupLock(paths.stateDir, "import");
-    try {
-      if ((await callControl(paths.socket, "/status")) !== undefined) {
-        throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then import");
-      }
-    } catch (error) {
-      releaseHeld(lock, paths.stateDir);
-      throw error;
+  // Both locks, the daemon's first (no daemon starts beside it, nor another import), then the backup lock; given up as
+  // it ends, with the state dir made for them when nothing else went in (a refused import leaves nothing). A restore's
+  // backup lock that is committing (cut off midway) stays, for `--abandon` or a rerun.
+  await withBackupLocks(paths.stateDir, "import", async (lock) => {
+    if ((await callControl(paths.socket, "/status")) !== undefined) {
+      throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then import");
     }
-    // The import keeps its lock, failed, when it is cut off midway (`house import --abandon`); else it is given up.
-    try {
-      await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: (line) => console.log(printableLines(line)), lock }, file, { force, signal }), { outside: true });
-    } finally {
-      // A restore's lock that is committing (cut off midway) is never given up here: it stays, for `--abandon` or a rerun.
-      releaseHeld(lock, paths.stateDir);
-    }
-  } finally {
-    instance.release();
-  }
+    // Nothing else goes in the state dir before the import has checked everything (a refusal leaves it as it was).
+    await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: (line) => console.log(printableLines(line)), lock }, file, { force, signal }), { outside: true });
+  });
 }
 
 /** `house import --abandon`: puts back what a restore cut off midway moved aside (the daemon stopped). */
@@ -326,7 +306,13 @@ async function abandon(paths: Paths, yes: boolean): Promise<void> {
   if ((await callControl(paths.socket, "/status")) !== undefined) {
     throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then abandon");
   }
-  abandonImport(paths.stateDir, console.log, { yes });
+  // The daemon's lock first (no start while it puts things back), then the backup lock, which `abandonImport` takes.
+  const instance = holdInstanceLock(paths.stateDir, { holder: "import", makeDir: true });
+  try {
+    abandonImport(paths.stateDir, console.log, { yes });
+  } finally {
+    instance.release();
+  }
 }
 
 async function list(paths: Paths): Promise<void> {

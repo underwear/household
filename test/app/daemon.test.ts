@@ -32,7 +32,8 @@ import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeClock, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
-import { instanceLockFile } from "../../src/infra/instance-lock";
+import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
+import { withBackupLocks } from "../../src/app/backup-guard";
 import type { HouseView } from "../../src/app/web-views";
 import { FakeChannel, text } from "./fake-channel";
 import { testServices } from "./test-services";
@@ -4004,6 +4005,36 @@ test("a start refuses before it writes anything while a restore runs, or after o
   expect(existsSync(paths.database)).toBe(false);
   expect(readFileSync(paths.configFile, "utf8")).toBe(yaml);
   expect(readdirSync(paths.stateDir).sort()).toEqual(["backup.lock"]);
+});
+
+test("the locks' order: a daemon's lock refuses an import before its backup lock is taken; a start during an import or a standalone export is refused at its own lock, saying which", async () => {
+  const { runDaemon } = await import("../../src/app/daemon");
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, "houses: {}\n");
+  const built = () => { throw new Error("the runtime was built"); };
+  // A daemon holds its lock: an import is refused by it, and takes no backup lock.
+  const daemon = holdInstanceLock(paths.stateDir);
+  let ran = false;
+  await expect(withBackupLocks(paths.stateDir, "import", async () => { ran = true; })).rejects.toThrow(`a daemon is already running (pid ${process.pid}): stop it first`);
+  expect(ran).toBe(false);
+  expect(readdirSync(paths.stateDir)).toEqual(["daemon.lock"]);
+  // With an export through it under way too, the daemon is what is named: the daemon's lock comes first.
+  const exporting = BackupLock.acquire(paths.stateDir, "export", "daemon").lock;
+  await expect(withBackupLocks(paths.stateDir, "import", async () => { ran = true; })).rejects.toThrow(`a daemon is already running (pid ${process.pid}): stop it first`);
+  exporting.release();
+  daemon.release();
+  // An import, then an export with Household stopped: each holds both locks; a start meanwhile is refused at the
+  // daemon's lock, naming the command, before it writes anything.
+  for (const kind of ["import", "export"] as const) {
+    const start = await withBackupLocks(paths.stateDir, kind, async (held) => {
+      expect(readdirSync(paths.stateDir).sort()).toEqual(["backup.lock", "daemon.lock"]);
+      expect(held.lock.state.mode).toBe("standalone");
+      return runDaemon(paths, built).then(() => "started", (error: Error) => error.message);
+    }, { throughDaemon: kind === "export" });
+    expect(start).toStartWith(`\`house ${kind}\` is running (pid ${process.pid}): wait for it to finish`);
+    expect(readdirSync(paths.stateDir)).toEqual([]);
+  }
+  expect(existsSync(paths.database)).toBe(false);
 });
 
 test("the start's backup check runs on the job queue: a reload asked meanwhile waits for it", async () => {

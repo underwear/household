@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
 import { BackupLock, cutOffRestore, heldBy, lockLive, pidAlive, readBackupLock, readFrozen, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
+import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
 import type { ContainerInfo, ContainerRuntime } from "../infra/runtime";
 import { instanceId, lineageOf, ownerOf } from "./pet-plane";
 import { join } from "node:path";
@@ -9,6 +10,13 @@ import { join } from "node:path";
  * What keeps a backup's pause from sticking, and one backup or restore at a time (infra/backup-lock.ts): the lock as
  * export, import and a daemon's start meet it, the freezer that records each VM a backup pauses before it pauses it, and
  * the cleanup of what a holder that is gone left (VMs it paused, what it staged). Also `house import --abandon`.
+ *
+ * The two locks of a state dir, in one order everywhere: the daemon's lock (`daemon.lock`, infra/instance-lock.ts) first,
+ * then the backup lock; given up in reverse, on every path. A daemon takes its lock, then reads the backup lock (and
+ * gives its own up when that refuses the start). An import and `--abandon` take both (no daemon may run); an export and
+ * `house parked` take both with Household stopped, and only the backup lock (daemon mode) when a daemon holds its lock,
+ * going through it: a daemon starting meanwhile holds its lock already, so it is waited for, never run beside. Both are
+ * try-locks: a refusal names whoever holds the first one that is taken (a daemon, an import, an export, a backup).
  */
 
 type Runtime = Pick<ContainerRuntime, "container" | "pause" | "unpause">;
@@ -102,14 +110,46 @@ export function releaseHeld(held: HeldLock, stateDir: string, options: { committ
  * cut off midway refuses an export (it is the import's to finish or abandon). A stale one taken over comes back as
  * `previous`: the taker cleans up after it (`cleanUpAfter`) once it has its runtime.
  */
-export function takeBackupLock(stateDir: string, kind: LockState["kind"], options: Parameters<typeof BackupLock.acquire>[3] = {}): HeldLock {
+export function takeBackupLock(stateDir: string, kind: LockState["kind"], { mode = "pending", ...options }: Parameters<typeof BackupLock.acquire>[3] & { mode?: LockState["mode"] } = {}): HeldLock {
   // Only an import takes up a restore cut off midway (to finish it, or `--abandon`): anything else waits for that.
   if (kind !== "import") {
     const there = readBackupLock(stateDir);
     if (there && "state" in there && there.state.phase?.name === "committing" && !lockLive(there.state, (options.now ?? Date.now)(), options.alive)) throw new HouseholdError(cutOffRestore(there.state.phase));
   }
   const made = !existsSync(stateDir);
-  return { ...BackupLock.acquire(stateDir, kind, "pending", options), ...(made ? { madeStateDir: true as const } : {}) };
+  return { ...BackupLock.acquire(stateDir, kind, mode, options), ...(made ? { madeStateDir: true as const } : {}) };
+}
+
+/**
+ * The daemon's lock for a command that can also go through a running daemon (an export, `house parked`): held, or
+ * "daemon" when a daemon holds it (running, or still starting). Another command holding it refuses, saying which.
+ */
+export function holdUnlessDaemon(stateDir: string, holder: "export" | "parked"): InstanceLock | "daemon" {
+  try {
+    return holdInstanceLock(stateDir, { holder, makeDir: true });
+  } catch (error) {
+    if (error instanceof InstanceLockHeld && error.holder === "daemon") return "daemon";
+    throw error;
+  }
+}
+
+/**
+ * Runs `work` holding a command's locks in their order (see above), given up in reverse however it ends (a restore cut
+ * off midway keeps its backup lock: `releaseHeld`). `throughDaemon` (an export): with a daemon holding its lock, only the
+ * backup lock, in daemon mode (`work` is told); else both, standalone. Otherwise (an import) a daemon refuses.
+ */
+export async function withBackupLocks<T>(stateDir: string, kind: LockState["kind"], work: (held: HeldLock) => Promise<T>, { throughDaemon = false }: { throughDaemon?: boolean } = {}): Promise<T> {
+  const instance = throughDaemon && (kind === "export" || kind === "parked") ? holdUnlessDaemon(stateDir, kind) : holdInstanceLock(stateDir, { holder: kind, makeDir: true });
+  try {
+    const held = takeBackupLock(stateDir, kind, { mode: instance === "daemon" ? "daemon" : "standalone" });
+    try {
+      return await work(held);
+    } finally {
+      releaseHeld(held, stateDir);
+    }
+  } finally {
+    if (instance !== "daemon") instance.release();
+  }
 }
 
 /**

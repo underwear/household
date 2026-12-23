@@ -29,8 +29,8 @@ const lockSchema = z.strictObject({
   /** When the machine booted, as its holder saw it (ms since the epoch). */
   boot: z.number(),
   nonce: z.string().regex(/^[0-9a-f]{32}$/),
-  /** What holds it: the daemon, or a command that must not run beside it. */
-  holder: z.enum(["daemon", "import", "migrate"]),
+  /** What holds it: the daemon, or a command that must not run beside it (an export or `house parked` with it stopped). */
+  holder: z.enum(["daemon", "import", "migrate", "export", "parked"]),
   started: z.string(),
 });
 type LockState = z.infer<typeof lockSchema>;
@@ -101,8 +101,13 @@ const nonceIn = (path: string): string | undefined => {
   return there && "state" in there ? there.state.nonce : undefined;
 };
 
-/** Who holds it, for a refusal. */
-const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid})` : `\`house ${state.holder}\` is running (pid ${state.pid})`);
+/** Who holds it, and what to do, for a refusal: a daemon is stopped; a command is waited for. */
+const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first` : `\`house ${state.holder}\` is running (pid ${state.pid}): wait for it to finish`);
+
+/** The lock is held (by `holder`, pid `pid`): a refusal a caller can tell apart (a daemon's, or a command's). */
+export class InstanceLockHeld extends HouseholdError {
+  constructor(readonly holder: LockState["holder"], readonly pid: number, message: string) { super(message); }
+}
 
 /** How long a takeover may hold its mutex: far longer than one takes (a read, a removal); past it, its taker is gone. */
 const TAKEOVER_MS = 10_000;
@@ -155,7 +160,7 @@ function take(path: string, mutex: string, options: InstanceLockOptions): Instan
   for (let attempt = 0; attempt < 500; attempt++) {
     if (create(path, text)) return held(path, mine.nonce);
     const first = verdict();
-    if (typeof first === "object") throw new HouseholdError(`${heldBy(first.held)}: stop it first; this lock clears by itself once its holder is gone (${path})`);
+    if (typeof first === "object") throw new InstanceLockHeld(first.held.holder, first.held.pid, `${heldBy(first.held)}; this lock clears by itself once its holder is gone (${path})`);
     if (first !== "stale") { if (first === "wait") Bun.sleepSync(20); continue; }
     // Stale: removed under the takeover's mutex, if still stale as read under it.
     if (!create(mutex, String(mine.pid))) {
