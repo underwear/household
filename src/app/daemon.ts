@@ -700,6 +700,8 @@ export async function startDaemon(deps: DaemonDeps) {
   // listed: one listing that failed at the start makes it wait for the first reload whose works.
   /** The backup's holds (app/backup-holds.ts), made once delivery is: what a copy holds, gates and lapses. */
   let holds: BackupHolds | undefined;
+  /** The reload a hold asked for, until it read the config (`askReload`'s way, without `unlessFailed`). */
+  let afterHold: { reads: number } | undefined;
   const { sideworkers, recover: recoverSideworkers } = wireSideworkers({
     deps, allocations: allocationsOf, homeAccess, deletions, active, botErrors: botError, discardVm,
     backupHeld: (house, parent) => holds?.blocksSpawn(house, parent) ?? false,
@@ -788,9 +790,14 @@ export async function startDaemon(deps: DaemonDeps) {
       runtime: backup.runtime,
       mounts: () => backup.mounts(),
       freezer: new Freezer(paths.stateDir, backup.runtime, { freezer: "daemon" }),
-      // The reload after a hold: what lapsed meanwhile is placed now, whatever the last reload came to (a lapse is no
-      // failure, and a failure of the config's own is tried once more).
-      askReload: () => void reload().catch((error) => logFailure(() => `reload failed: ${loggable(error)}`)),
+      // The reload after a hold where something lapsed: what lapsed is placed now, whatever the last reload came to (a
+      // lapse is no failure). One for many holds in a row: asked again only once a reload has read the config since.
+      askReload: () => {
+        if (afterHold && afterHold.reads === readCount) return;
+        const mine = { reads: readCount };
+        afterHold = mine;
+        void reload().catch((error) => logFailure(() => `reload failed: ${loggable(error)}`)).finally(() => { if (afterHold === mine) afterHold = undefined; });
+      },
       log: (line) => events.info(line),
     });
   }
@@ -1415,11 +1422,12 @@ export async function startDaemon(deps: DaemonDeps) {
       const degraded = failedPhases.length ? `Environment is not ready (${failedPhases.join(" and ")} failed); the agent is running for repair.` : undefined;
       if (start.ready) events.info(degraded ? `${name}: ${degraded}` : `${name} started`);
       if (start.warning) events.error(`${name}: ${start.warning}`);
+      else if (start.notJudged) events.info(`${name}: paused for a backup's copy; its readiness is checked after`);
       else if (!start.ready) events.error(`${name} ${notReady(start)}`);
       const title = lifecycleTitle(start.house, start.pet);
       // The agent's output quoted in it (it stopped while starting) is the VM's words, not Household's: a relay.
       const output = !start.ready && start.exited ? compact(start.output ?? "") : "";
-      await pets.progress.run("sending started notice", () => chat.notice(start.house, start.pet, start.ready ? degraded ? `${title}: ${degraded}` : `${title} started.` : start.exited
+      if (!start.notJudged) await pets.progress.run("sending started notice", () => chat.notice(start.house, start.pet, start.ready ? degraded ? `${title}: ${degraded}` : `${title} started.` : start.exited
         ? `${title}: the VM is up, but the agent stopped while starting${output ? ` (${output})` : ""}. \`house bot restart ${start.house} ${start.pet}\``
         : `${title}: the VM is up, but the agent is not responding. \`house bot attach ${start.house} ${start.pet}\``, output ? "relay" : "notice", "home"), start);
       const parent = sideworkers.worker(start.house, start.pet)?.parent;

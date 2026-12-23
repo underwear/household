@@ -168,6 +168,8 @@ export interface PetStart {
   warning?: string;
   /** The agent's process ended before it got ready: the VM is up, but nothing in it will answer. */
   exited?: true;
+  /** Frozen for a backup's copy: not judged now (no verdict drawn from a paused VM); the reload after the hold asks again. */
+  notJudged?: true;
 }
 
 export interface PetTransport {
@@ -1251,10 +1253,20 @@ export class PetPlane {
   }
 
   private async waitReady({ house, pet, agent, mode }: PlacedPet): Promise<Omit<PetStart, "house" | "pet">> {
-    const exec = this.exec(house, pet);
+    const name = petContainer(house, pet);
+    // Held for a backup (its VM frozen, or about to be): no verdict now, at once; the reload after the hold asks again.
+    if (this.heldVm(name)) return { ready: false, notJudged: true };
+    let frozen = false;
+    const inner = this.exec(house, pet);
+    const exec: Exec = async (...args) => {
+      const result = await inner(...args);
+      if (result.frozen) frozen = true;
+      return result;
+    };
     const deadline = Date.now() + this.readyTimeoutMs;
     for (;;) {
       const { ready, output, warning } = await agent.isReady(exec, mode);
+      if (frozen && !ready) { this.heldVm(name); return { ready: false, notJudged: true }; }
       if (ready) return { ready, ...(warning ? { warning } : {}) };
       if (Date.now() > deadline || !this.waiting) return { ready, output };
       // An agent whose process is over will not get ready: say so now, with what it left behind (read again, since
