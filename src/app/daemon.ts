@@ -2204,13 +2204,14 @@ export async function startDaemon(deps: DaemonDeps) {
           active: (house, agent) => active.name(house, agent),
           revoked: (caller) => revocations.revoked(caller),
         }));
-        // Each gets a fresh card where its last one was, when it still can (its old card then points to it).
-        reposting = connectorWrites.repost(adopted);
+        // Each gets a fresh card where its last one was, when it still can (its old card then points to it): a
+        // connector's change through the writes, a connector's own (an email) through it.
+        reposting = Promise.all([connectorWrites.repost(adopted), ...connectors.map((connector) => connector.repost?.(adopted))]).then(() => undefined);
       }
       // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
       // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
       void reposting.then(() => approvalService.closeOldCards((record, card) => {
-        const closing = connectorWrites.closing(record, timezone);
+        const closing = connectorWrites.closing(record, timezone) ?? connectors.map((connector) => connector.closing?.(record, timezone)).find((each) => each !== undefined);
         return closing ? chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line) : Promise.resolve(false);
       }));
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);

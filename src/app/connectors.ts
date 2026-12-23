@@ -9,6 +9,7 @@ import { HouseholdError } from "../core/errors";
 import type { House } from "../core/household";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
+import type { StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorProvider, ConnectorWrites } from "./connector-writes";
@@ -67,6 +68,13 @@ export interface Connector {
    * at the start) claims as it is made.
    */
   claimStart?(): void;
+  /**
+   * Fresh cards for its own approvals an earlier run asked for that wait again (`ApprovalService.adopt`), each where its
+   * last card was; a kind whose approvals all go through `ConnectorWrites` has none of its own.
+   */
+  repost?(ids: readonly string[]): Promise<void>;
+  /** What a card of its own approval posted before a restart says once closed; undefined for a record not its own. */
+  closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined;
   stop(): void;
 }
 
@@ -104,7 +112,7 @@ export interface ConnectorOptions {
 export type ConnectorService = Omit<Connector, "provider" | "label">;
 
 /** A service and what the daemon reaches it by. */
-function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts"> & { accounts(caller: PetIdentity): { id: string }[] }>(
+function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing"> & { accounts(caller: PetIdentity): { id: string }[]; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined }>(
   service: S, routes: (service: S) => ConnectorRoutes, tools: (service: S) => McpTool<PetIdentity>[],
 ): ConnectorService {
   return {
@@ -116,6 +124,8 @@ function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accoun
     forgetBot: (house, pet, incarnation) => service.forgetBot(house, pet, incarnation),
     secretValues: () => service.secretValues(),
     claimStart: () => service.claimStart?.(),
+    ...(service.repost ? { repost: (ids: readonly string[]) => service.repost!(ids) } : {}),
+    ...(service.closing ? { closing: (record: StoredApproval, timezone?: string) => service.closing!(record, timezone) } : {}),
     stop: () => service.stop(),
   };
 }
@@ -287,6 +297,14 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
       if (started) return;
       started = true;
       if (built) claim(built);
+    },
+    // Its own approvals' cards, while it is made: one not made (or failing at it) posts no fresh card, and its old
+    // cards are closed at a later reload (the admin is where they are decided meanwhile).
+    repost: async (ids) => {
+      try { await built?.repost?.(ids); } catch { /* no fresh card: decided in the admin */ }
+    },
+    closing: (record, timezone) => {
+      try { return built?.closing?.(record, timezone); } catch { return undefined; }
     },
     stop: () => {
       try { built?.stop(); } catch (error) { degrade(TROUBLE.stop, error); }
