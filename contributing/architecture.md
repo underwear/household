@@ -124,6 +124,12 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   or a restart with notice supersede a pending relaunch; meanwhile it reads as `restarting`. Secret
   variables are left out of the launch hash: a new or changed secret variable waits for the VM's next start, while
   the gateway uses a new value at once (`app/pet-plane.ts`).
+- **A harness gone from its VM.** `app/harness-watch.ts` looks at every placed bot's and sideworker's VM each minute,
+  and at once when a message to it is refused. The runtime says `exited` when the VM runs and its main job (the
+  harness) is over, whatever the harness: found so on two looks in a row, it asks a reload, which starts that VM's
+  harness again (`start`, the session going on). At most three starts in 30 minutes; then the owner is told once, and
+  only a start by something else (a restart, a reload) seen running gives a fresh budget. A bot that may not run now
+  (held, a paused workspace, a backup's hold, restarting or relaunching, being deleted) is neither counted nor started.
 - **Storage.** The bot's home is a host directory under `<state>/homes/`, kept across VM recreation and included in
   backups. A separate disk holds the VM's Docker data. Shared host folders are mounted at `/volumes/<name>`.
 - **Ownership.** VM names are `household.<house>.<pet>`, global to the machine; VMs are labelled with their

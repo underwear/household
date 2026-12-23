@@ -59,6 +59,8 @@ function setup(
     interrupting?: () => Promise<void>;
     /** The bot's live incarnation, as the daemon's records have it. */
     incarnation?: () => string | undefined;
+    /** Told of each refusal kept to retry (the daemon's harness watch). */
+    refused?: (house: string, pet: string) => void;
   } = {},
 ) {
   const sends = [...(options.sends ?? [])];
@@ -106,7 +108,7 @@ function setup(
     return options.answer?.(signal);
   };
   const clock = fakeClock();
-  const delivery = new Delivery({ events: log, execIn: () => options.exec ?? (async () => ({ ok: true, output: "" })), store, report: (update) => updates.push(update), askPerson: ask, timing, clock, memoryContext: options.memory, attachments: options.attachments, sanitizeEvent: options.sanitizeEvent, deliveryPolicy: options.deliveryPolicy, incarnationOf: options.incarnation });
+  const delivery = new Delivery({ events: log, execIn: () => options.exec ?? (async () => ({ ok: true, output: "" })), store, report: (update) => updates.push(update), askPerson: ask, timing, clock, memoryContext: options.memory, attachments: options.attachments, sanitizeEvent: options.sanitizeEvent, deliveryPolicy: options.deliveryPolicy, incarnationOf: options.incarnation, refused: options.refused });
   const pet = { house: "work", pet: "sibling", agent, model: "m", key: "k", keyUse: { kind: "test", env: {}, wire: [] } };
   delivery.setPets([pet]);
   const post = (event: AgentEvent) => delivery.onPayload("work", "sibling", event);
@@ -200,6 +202,19 @@ test("a refused message is retried with growing waits, and the reason is logged 
     const waits = sent.slice(1).map((attempt, i) => attempt.at - sent[i]!.at);
     expect(waits[3]!).toBeGreaterThan(waits[0]! * 3); // 10, 20, 40, 80 ms
     expect(has("message kept in queue (the input box is not empty)")).toBe(1);
+  } finally {
+    delivery.stop();
+  }
+});
+
+test("each refusal kept to retry is told to whoever watches the bot's harness (it may be gone from its VM)", async () => {
+  const refused = { status: "refused", reason: "Its harness is not ready for input" } as const;
+  const told: string[] = [];
+  const { delivery, has, send } = setup({ sends: [refused, refused, refused], refused: (house, pet) => told.push(`${house}/${pet}`) });
+  try {
+    send("hi");
+    await waitFor(() => has("message delivered") === 1);
+    expect(told).toEqual(["work/sibling", "work/sibling", "work/sibling"]);
   } finally {
     delivery.stop();
   }

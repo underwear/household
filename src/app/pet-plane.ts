@@ -1147,6 +1147,15 @@ export class PetPlane {
   }
 
   /** One inventory normally; a concurrent VM change must not take down the read-only status view. */
+  /**
+   * The state of the pet's VM now, as the runtime says it (`exited`: the VM runs, but its harness's process is over);
+   * undefined when there is no VM of this instance under its name.
+   */
+  async agentState(house: string, pet: string): Promise<string | undefined> {
+    const info = await this.runtime.container(petContainer(house, pet));
+    return info && ownerOf(info) === this.owner ? info.state : undefined;
+  }
+
   async status(pets: PlacedPet[]): Promise<PetStatus[]> {
     let states: Map<string, string>;
     try {

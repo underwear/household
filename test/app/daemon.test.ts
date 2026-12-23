@@ -4420,3 +4420,75 @@ test("`/api/parked`: the admin's and the CLI's one way to parked data; replacing
     await daemon.stop();
   }
 });
+
+test("a harness that stopped inside its running VM is started again (its session going on), at most three times in half an hour; then its owner is told once", async () => {
+  const { paths, config, runtime, lines, deps, channels } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await connect(config, "work");
+  const clock = fakeClock();
+  const daemon = await startDaemon({ ...deps, harnessClock: clock });
+  try {
+    const notices = channels.get("work")!.calls;
+    notices.length = 0;
+    const vm = runtime.containers.get("household.work.sibling")!;
+    const starts = () => runtime.calls.filter((call) => call === "start household.work.sibling").length;
+    /** A minute on, and the look it brings given time to settle. */
+    const minute = async () => {
+      clock.tick(60_000);
+      await Bun.sleep(50);
+    };
+    // Its harness's process ends; its VM runs on.
+    vm.state = "exited";
+    await minute();
+    expect(starts()).toBe(0); // one look proves little
+    await minute();
+    await waitFor(() => starts() === 1 && vm.state === "running");
+    await waitFor(() => notices.includes("notice 🤖 Sibling: 🤖 Sibling started."));
+    expect(lines.some((line) => line.includes("bot work/sibling: its harness stopped in its running VM; starting it again (1 of 3 in 30 min)"))).toBe(true);
+    // No new VM, no new session: the same one, its harness started again.
+    expect(runtime.calls.filter((call) => call.endsWith(" household.work.sibling"))).not.toContain("stop household.work.sibling");
+    expect(runtime.containers.get("household.work.sibling")).toBe(vm);
+    // It keeps stopping: started again twice more, then left as it is and its owner told, once.
+    for (const expected of [2, 3]) {
+      vm.state = "exited";
+      await minute();
+      await minute();
+      await waitFor(() => starts() === expected && vm.state === "running");
+    }
+    notices.length = 0;
+    vm.state = "exited";
+    for (let look = 0; look < 6; look++) await minute();
+    expect(starts()).toBe(3);
+    const gaveUp = notices.filter((notice) => notice.includes("its harness keeps stopping"));
+    expect(gaveUp).toEqual(["notice 🤖 Sibling: 🤖 Sibling: its harness keeps stopping. Household started it again 3 times in 30 minutes and leaves it stopped now; messages to it wait. Restart it once its problem is fixed: `house bot restart work sibling`, or Restart on its page in the admin."]);
+    // Started by its owner (a reload, say), it is watched again, with a fresh budget.
+    await callControl(paths.socket, "/reload");
+    expect(vm.state).toBe("running");
+    await minute();
+    vm.state = "exited";
+    await minute();
+    await minute();
+    await waitFor(() => starts() === 5 && vm.state === "running");
+  } finally { await daemon.stop(); }
+});
+
+test("a disabled bot whose harness is gone is never started by the watch", async () => {
+  const { config, runtime, deps, lines } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  const clock = fakeClock();
+  const daemon = await startDaemon({ ...deps, harnessClock: clock });
+  try {
+    await config.updatePet("work", "sibling", { enabled: false });
+    await callControl(deps.paths.socket, "/reload");
+    const vm = runtime.containers.get("household.work.sibling")!;
+    vm.state = "exited";
+    runtime.calls = [];
+    for (let look = 0; look < 4; look++) { clock.tick(60_000); await Bun.sleep(30); }
+    expect(runtime.calls.filter((call) => call.startsWith("start "))).toEqual([]);
+    expect(lines.some((line) => line.includes("its harness stopped"))).toBe(false);
+  } finally { await daemon.stop(); }
+});
