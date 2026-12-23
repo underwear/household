@@ -122,6 +122,9 @@ export function describeAgent(event: AgentEvent): string {
   }
 }
 
+/** `escapeControls` of each line of `text`, its line breaks kept: what a terminal is given of a message or a log line. */
+export const printableLines = (text: string): string => text.split("\n").map(escapeControls).join("\n");
+
 /** Replaces C0/C1 controls (newline, ESC, …) and format characters (bidi overrides, zero-width) with escapes. */
 export function escapeControls(text: string): string {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]/gu, (c) => {

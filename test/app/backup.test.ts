@@ -26,7 +26,7 @@ import { searchHistory } from "../../src/infra/history-store";
 import { v22Database } from "../infra/v22-database";
 import { setWorkers, storedWorkers } from "../agent-records-helpers";
 import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
-import { parkedFindings, parkedLines } from "../../src/app/parked";
+import { parkedFindings, parkedLines, planParked } from "../../src/app/parked";
 import type { DataContributor } from "../../src/app/backup-data";
 import { abandonImport, backupAtDaemonStart, backupFindings, releaseHeld, takeBackupLock } from "../../src/app/backup-guard";
 import { BackupLock, readBackupLock, readFrozen } from "../../src/infra/backup-lock";
@@ -1379,4 +1379,9 @@ test("an import's VM check reads the VMs by their own lifecycle: one running who
     homes: { volumeHasFiles: fresh.runtime.volumeHasFiles.bind(fresh.runtime), saveVolume: fresh.runtime.saveVolume.bind(fresh.runtime), loadVolume: fresh.runtime.loadVolume.bind(fresh.runtime), cancel() {} },
   });
   expect(await fails(importHousehold({ ...fresh.deps, runtime }, file))).toBe("the VM household.work.helper is running: stop it first (msb stop household.work.helper)");
+});
+
+test("what a restore would park is refused, before any change, when its record would be larger than Household reads one", () => {
+  const files = Array.from({ length: 20_000 }, (_, at) => [...Array(15).fill("d".repeat(128)), `f${at}`].join("/"));
+  expect(() => planParked({ created: "c", household: "h" }, "p", [{ entry: { name: "unknown-x", label: "x", reason: "unknown", files }, from: { dir: "/nowhere" } }])).toThrow("or more names than its record holds); nothing was restored");
 });
