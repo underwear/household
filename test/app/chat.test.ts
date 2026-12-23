@@ -11,7 +11,7 @@ import { describe } from "../../src/app/live";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
 import { DownloadRefused, type Choices, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
-import { type Platform, channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
+import { channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { headAndTail, oneLine } from "../../src/core/excerpt";
 import type { House } from "../../src/core/household";
@@ -410,7 +410,7 @@ test("trust comes from the channel's ref of the sender and the house's owners, n
   ]);
   expect(lines.some((line) => line.includes("whom Household does not hear"))).toBe(false);
   // An owner on another platform with the same id is not this channel's owner.
-  await chat.setHouses([{ ...work(), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "whatsapp" as Platform, id: "2" }] } }]);
+  await chat.setHouses([{ ...work(), people: { owners: [{ platform: "telegram", id: "1" }, { platform: "whatsapp", id: "2" }] } }]);
   await opened[0]!.say(text("I am on whatsapp", { from: impostor, place: SIBLING }));
   expect(calls.at(-1)).toContain('"trust":"guest"');
   // The owners are the config's now: a reload that makes someone an owner applies at once.

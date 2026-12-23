@@ -15,7 +15,7 @@ import { normalLifecycle, type PetLifecycle } from "../core/lifecycle";
 import { emojiOf } from "../core/emoji";
 import { HouseholdError, OwnerError } from "../core/errors";
 import { DEFAULT_HARNESS } from "../core/agent";
-import { channelKey, joining, ownerPlatformNames, PLATFORMS, type ChannelConfig, type ChannelKinds } from "../core/channels";
+import { channelKey, joining, kindPlatforms, ownerPlatformNames, type ChannelConfig, type ChannelKinds } from "../core/channels";
 import { assertCanAddPet, assertCanCreateHouse, findHouse, sameOwner, type House, type Household, type Owner } from "../core/household";
 import { PROVIDERS, type AgentKey, type Provider } from "../core/keys";
 import { assertName } from "../core/names";
@@ -145,8 +145,8 @@ export class ConfigStore {
   private readonly written: ((household: Household) => void)[] = [];
 
   /**
-   * `kinds`: the channel kinds whose adapters read their channels' own fields (the registry's, `knownChannelKinds`);
-   * a channel of any other kind is kept as written, unavailable. `check`: what the schema cannot tell (the app's).
+   * `kinds`: the channel kinds whose adapters read their channels' own fields (the registry's, `knownChannelKinds`), asked
+   * each time a config is read or written; a channel of any other kind is kept as written, unavailable. `check`: what the schema cannot tell (the app's).
    * `allocations`: what runs in a workspace besides its configured bots (the daemon's sideworkers and scout runs, with
    * their names: core/agent-records.ts `workspaceAllocations`), for an edit's checks; none: nothing does.
    */
@@ -159,7 +159,7 @@ export class ConfigStore {
 
   constructor(
     private readonly path: string,
-    private readonly kinds: ChannelKinds,
+    private readonly kinds: () => ChannelKinds,
     private readonly check: (household: Household) => string[] = () => [],
     private readonly allocations?: (house: string) => ResourceAllocation[],
   ) {}
@@ -296,7 +296,7 @@ export class ConfigStore {
     const doc = parseDocument(text);
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}`);
     if (configVersionOf(doc) > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household`);
-    return this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text, count);
+    return this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds()), text, count);
   }
 
   /** The config, read under the lock: never an edit half done. */
@@ -819,7 +819,7 @@ export class ConfigStore {
   async addChannel(house: string, { kind, name, pets, default: first, ...own }: ChannelFields & { kind: string }, also: AlsoChannel[] = [], newOwner?: { platform: string; id: string }, noOwner?: { platform: string; id: string }): Promise<Household> {
     return this.edit((doc, household) => {
       if (noOwner) {
-        const gone = ownerOf(noOwner.platform, noOwner.id);
+        const gone = ownerOf(this.kinds(), noOwner.platform, noOwner.id);
         const path = ["houses", house, "people", "owners", gone.platform];
         if (knownHouse(household, house).people.owners.some(other => sameOwner(other, gone))) {
           ownerList(doc, path);
@@ -827,7 +827,7 @@ export class ConfigStore {
         }
       }
       if (newOwner) {
-        const owner = ownerOf(newOwner.platform, newOwner.id);
+        const owner = ownerOf(this.kinds(), newOwner.platform, newOwner.id);
         if (!knownHouse(household, house).people.owners.some(other => sameOwner(other, owner))) {
           const path = ["houses", house, "people", "owners", owner.platform];
           ownerList(doc, path);
@@ -890,7 +890,7 @@ export class ConfigStore {
    * already keeps its place, and a note given becomes its note. Whether the id is one of the platform's is the app's check.
    */
   async addOwner(house: string, platform: string, id: string, note?: string | null): Promise<Household> {
-    const owner = ownerOf(platform, id);
+    const owner = ownerOf(this.kinds(), platform, id);
     return this.edit((doc, household) => {
       const path = ["houses", house, "people", "owners", owner.platform];
       if (knownHouse(household, house).people.owners.some((other) => sameOwner(other, owner))) {
@@ -907,7 +907,7 @@ export class ConfigStore {
    * comments; a bare id becomes `{id, note}` only when a note is set.
    */
   async updateOwner(house: string, platform: string, id: string, note: string | null): Promise<Household> {
-    const owner = ownerOf(platform, id);
+    const owner = ownerOf(this.kinds(), platform, id);
     return this.edit((doc, household) => {
       knownHouse(household, house);
       setOwnerNote(doc, ["houses", house, "people", "owners", owner.platform], owner, note, house);
@@ -921,7 +921,7 @@ export class ConfigStore {
   async removeOwner(house: string, platform: string, id: string): Promise<Household> {
     return this.edit((doc, household) => {
       const held = knownHouse(household, house).people.owners.find((each) => each.platform === platform.trim() && each.id === id.trim());
-      const owner = held && !(PLATFORMS as readonly string[]).includes(held.platform) ? held : ownerOf(platform, id);
+      const owner = held && !kindPlatforms(this.kinds()).includes(held.platform) ? held : ownerOf(this.kinds(), platform, id);
       const path = ["houses", house, "people", "owners", owner.platform];
       ownerList(doc, path);
       removeOwnerItem(doc, path, owner.id);
@@ -999,7 +999,7 @@ export class ConfigStore {
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}${wildcardHint(doc.errors[0]!.message)}`);
     const version = configVersionOf(doc);
     if (version > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household (config version ${version}, this one knows up to ${CONFIG_VERSION}): update Household, or restore the backup taken before it migrated (house migrate backups)`);
-    return { doc, household: this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds), text, await this.writeCount()), text };
+    return { doc, household: this.noted(parseHousehold(plainOf(doc, this.path), this.path, this.kinds()), text, await this.writeCount()), text };
   }
 
   /** The config's version: the last config migration it has had (0: none yet, or no config at all). */
@@ -1022,7 +1022,7 @@ export class ConfigStore {
       migration.change(doc);
       const changed = doc.toString() !== before;
       setConfigVersion(doc, migration.id);
-      parseHousehold(doc.toJS(), this.path, this.kinds);
+      parseHousehold(doc.toJS(), this.path, this.kinds());
       await this.countWrite();
       await writeWhole(this.path, doc.toString());
       return changed ? "changed" : "unchanged";
@@ -1070,12 +1070,12 @@ export class ConfigStore {
       if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
       const before = new Set(this.check(household));
       // What already keeps a workspace from applying (typed in by hand: the daemon pauses it) holds up no edit, and can be fixed here.
-      const problemsBefore = workspaceProblems(household.houses);
+      const problemsBefore = workspaceProblems(household.houses, this.kinds());
       const unknownBefore = unknownKinds(household);
       // Most edits return nothing of the kind (a one-line arrow may return whatever its call does).
       const returned: unknown = change(doc, household), touched = Array.isArray(returned) ? returned as PropertyKey[][] : [];
       let written: Household;
-      try { written = parseHousehold(doc.toJS(), this.path, this.kinds); } // an edit that breaks the config is not written
+      try { written = parseHousehold(doc.toJS(), this.path, this.kinds()); } // an edit that breaks the config is not written
       catch (error) {
         if (error instanceof ConfigInvalid) throw new ConfigInvalid(error.source, error.issues, error.list, "edit", touched);
         throw error;
@@ -1083,10 +1083,10 @@ export class ConfigStore {
       // Nor one that writes a channel of a kind this build does not know, or adds what keeps a workspace from applying.
       const [unknown] = more(unknownBefore, unknownKinds(written));
       if (unknown) {
-        const issue = unknownKindIssue(this.kinds, ["houses", unknown.house, "channels", unknown.index]);
+        const issue = unknownKindIssue(this.kinds(), ["houses", unknown.house, "channels", unknown.index]);
         throw new ConfigInvalid(this.path, issuesText([issue]), [issue], "edit", touched);
       }
-      const problems = more(problemsBefore, workspaceProblems(written.houses));
+      const problems = more(problemsBefore, workspaceProblems(written.houses, this.kinds()));
       if (problems.length > 0) throw problemsInvalid(this.path, problems, touched);
       if (configVersionOf(doc) < 4 && written.houses.some(house => house.secrets?.length)) throw new HouseholdError("Workspace secrets need config migration first: run house migrate apply, or start Household to migrate with a backup");
       const problem = this.overBudget(household, written);
@@ -1417,11 +1417,12 @@ function allowEntry(raw: string): { text: string; endpoint: AllowEntry } {
   return { text: formatAllowEntry(endpoint), endpoint };
 }
 
-function ownerOf(platform: string, raw: string): Owner {
+/** An owner as an edit names it: on a platform of one of `kinds`. */
+function ownerOf(kinds: ChannelKinds, platform: string, raw: string): Owner {
   const id = raw.trim();
   if (!id || id.length > 64) throw new HouseholdError(`'${raw}' is not a person's id (a Telegram user id, …)`);
-  const known = PLATFORMS.find((each) => each === platform.trim());
-  if (!known) throw new HouseholdError(`unknown platform '${platform}' (known: ${ownerPlatformNames()})`);
+  const known = kindPlatforms(kinds).find((each) => each === platform.trim());
+  if (!known) throw new HouseholdError(`unknown platform '${platform}' (known: ${ownerPlatformNames(kinds)})`);
   return { platform: known, id };
 }
 

@@ -86,7 +86,7 @@ test("unsafe names and existing API keys fail before credential paths or login a
   expect((await invalid.run("../outside")).code).toBe(1);
   expect(existsSync(invalid.root)).toBe(false);
   const existing = setupLogin();
-  await new ConfigStore(existing.paths.configFile, knownChannelKinds()).addKey("subscription", { provider: "openai", value: "sk-api-existing" });
+  await new ConfigStore(existing.paths.configFile, knownChannelKinds).addKey("subscription", { provider: "openai", value: "sk-api-existing" });
   const result = await existing.run();
   expect(result.code).toBe(1);
   expect(result.out).toContain("choose another name");

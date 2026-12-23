@@ -1078,9 +1078,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (destination && destination.chat !== chat) throw new HouseholdError("Slack destination changed. Go back and find your DM again.");
       const channel = { kind, chat, ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       // An endpoint's caller is an owner when the owner said so: whoever holds its token (it goes with the endpoint).
-      const owner = destination ? { platform: "slack", id: destination.owner } : callerOwns ? callerOwner({ kind, chat }) : undefined;
+      const owner = destination ? { platform: "slack", id: destination.owner } : callerOwns ? callerOwner(deps.channelKinds, { kind, chat }) : undefined;
       // A guest endpoint never inherits an owner entry its path has (one an older Household left behind).
-      const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner({ kind, chat }) : undefined).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(kind), name!, error); });
+      const after = await config.addChannel(name!, channel, also, owner, callerOwns === false ? callerOwner(deps.channelKinds, { kind, chat }) : undefined).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(kind), name!, error); });
       if (kept.token) deps.onboarding?.release(kept.token); // a setup's wait on this bot would take the daemon's updates
       return written(after, name!, `is in a ${kind} chat${endpoint ? (callerOwns ? `, its callers owner http ${chat.trim()}` : ", its callers guests") : ""}`, 201);
     }],
@@ -1111,7 +1111,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // An endpoint's owner was given with it and goes with it: a later endpoint of the same path starts with no trust.
       // By its id (or the chat of the one channel this build reads there), resolved under the config's lock; said by its
       // kind and place, never by what the file holds.
-      const { household, removed, index, ownerRemoved } = await config.removeChannel(name!, chat!, callerOwner);
+      const { household, removed, index, ownerRemoved } = await config.removeChannel(name!, chat!, (removed) => callerOwner(deps.channelKinds, removed));
       return written(household, name!, `no longer has channel ${index + 1} (${deps.channelKinds.get(removed.kind)?.label ?? shownKind(removed.kind)})${ownerRemoved ? `, nor has owner ${ownerRemoved.platform} ${ownerRemoved.id}` : ""}`);
     }],
     ["POST", at("/owners"), async ({ request, params: [name] }) => {

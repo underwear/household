@@ -17,7 +17,7 @@ afterAll(() => telegram.stop());
 
 async function setup(run: DoctorDeps["run"], released?: DoctorDeps["released"]) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-  const config = new ConfigStore(paths.configFile, knownChannelKinds());
+  const config = new ConfigStore(paths.configFile, knownChannelKinds);
   const check = () => doctor({ paths, config, agents: knownAgents(), run, messengers: messengerSetup(telegram.url), msb: (args) => run([MSB, ...args]), ...(released ? { released } : {}) });
   return { paths, config, check };
 }
@@ -173,7 +173,7 @@ test("each bot once, Telegram's before Slack's, in plain words: threads on and o
   const slack = slackApi({ [xoxb("dm")]: { team: "TTEST", im: true }, [xoxb("room")]: { team: "TTEST", im: false }, [xoxb("elsewhere")]: { team: "TOTHER", im: true } });
   try {
     const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-    const config = new ConfigStore(paths.configFile, knownChannelKinds());
+    const config = new ConfigStore(paths.configFile, knownChannelKinds);
     await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-doctor-test" });
     for (const name of ["work", "home"]) {
       await config.createHouse(name);

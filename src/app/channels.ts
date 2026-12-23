@@ -4,7 +4,7 @@ import { SlackBot, SlackChannel, isSlackBotToken, isSlackAppToken } from "../cha
 import { isBotToken, TelegramBot, TelegramChannel } from "../channel-adapters/telegram";
 import { WEB_CHAT, WebChannel } from "../channel-adapters/web";
 import type { Channel } from "../core/channel";
-import { channelKey, channelName, defaultPet, petPlaceKey, shownKind, type ChannelConfig, type ChannelKind } from "../core/channels";
+import { channelKey, channelName, defaultPet, petPlaceKey, shownKind, type ChannelConfig } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
 import { fieldIssueWords } from "../core/workspace-problems";
 import type { House, Pet } from "../core/household";
@@ -26,7 +26,7 @@ export interface ChannelDeps {
 }
 
 /** The built-in channels every house has (`ChannelKindSpec.builtin`), by kind and chat: the web chat. */
-const BUILTIN: readonly { kind: ChannelKind; chat: string }[] = [{ kind: "web", chat: WEB_CHAT }];
+const BUILTIN: readonly { kind: string; chat: string }[] = [{ kind: "web", chat: WEB_CHAT }];
 
 /**
  * Who is in a built-in channel: every bot of the house, and every helper of one of them (a sideworker, a scout run),

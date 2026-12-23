@@ -281,7 +281,7 @@ async function relayList(f: HouseholdFixture, token: string) {
 const WORKER_VM = `household.${FIXTURE.house}.${FIXTURE.worker}`;
 const workerIdentity = { house: FIXTURE.house, pet: FIXTURE.worker };
 /** Adds a bot under the sideworker's name the way a hand edit of household.yaml does: no daemon check sees it. */
-const byHand = (f: HouseholdFixture) => new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, FIXTURE.worker, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+const byHand = (f: HouseholdFixture) => new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, FIXTURE.worker, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
 
 test("a bot configured by hand under a live sideworker's name is held back, with no token, tools or memory, until the sideworker is closed; then it works", async () => {
   const f = await householdFixture();
@@ -476,7 +476,7 @@ test("a bot configured by hand under a running scout's id is held back until the
   const { daemon, scout } = await started(f);
   try {
     const run = f.tokens.tokenFor({ house: FIXTURE.house, pet: scout });
-    await new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     const reloaded = await callControl<{ warnings: string[] }>(f.paths.socket, "/reload");
     expect(reloaded!.warnings.some((line) => line.includes(`bot ${scout} clashes with running scout ${scout} of`))).toBe(true);
     expect(f.gateway.policy.tokens.filter((entry) => entry.pet === scout).map((entry) => entry.placement)).toEqual([`scout/${FIXTURE.bot}`]);
@@ -496,7 +496,7 @@ test("a scout's approved thread deletion runs before a bot held back under its i
   const f = await householdFixture();
   const { daemon, scout } = await started(f);
   try {
-    await new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     await callControl(f.paths.socket, "/reload");
     const channel = f.channel!;
     // What the name was placed as when its thread was removed.
@@ -526,7 +526,7 @@ test("an ended scout's thread is not deleted once another agent has been placed 
   const f = await householdFixture();
   const { daemon, scout } = await started(f);
   try {
-    await new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.status).toBe(200);
     await waitFor(() => f.gateway.policy.tokens.find((entry) => entry.pet === scout)?.placement === "bot", 5000);
     const channel = f.channel!, posted = channel.calls.length;
@@ -549,7 +549,7 @@ test("a thread deletion approved while a reload placing a bot under the scout's 
     const channel = f.channel!, thread = petPlaceKey(scout, FIXTURE_CHANNEL);
     await channel.placeLink({ id: thread, kind: "pet-thread", title: scout });
     // A bot is configured under its id, and the reload that places it is under way (it waits at the gateway).
-    await new ConfigStore(f.paths.configFile, knownChannelKinds()).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
+    await new ConfigStore(f.paths.configFile, knownChannelKinds).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     const gate = Promise.withResolvers<void>();
     const publish = f.gateway.reconcile.bind(f.gateway);
     const reconcile = spyOn(f.gateway, "reconcile").mockImplementationOnce(async (...args) => { await gate.promise; return publish(...args); });

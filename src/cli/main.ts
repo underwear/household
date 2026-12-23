@@ -529,7 +529,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "channel" && args[0] === "rm" && args.length === 3) {
     say(await removeChannelLine(paths, async () => {
-      const { removed, index, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, callerOwner);
+      const { removed, index, ownerRemoved } = await config.removeChannel(args[1]!, args[2]!, (removed) => callerOwner(knownChannelKinds(), removed));
       // By its kind and place: a channel this build cannot read has as its chat only what the file holds there.
       return `channel ${index + 1} (${channelName(knownChannelKinds(), removed)}) removed from workspace '${args[1]}'${ownerRemoved ? `, and its caller's owner ${ownerRemoved.platform} ${ownerRemoved.id} with it` : ""}`;
     }, args[1]!, args[2]!));

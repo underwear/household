@@ -103,7 +103,7 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
     // A workspace whose config cannot apply holds up no other: said on its own (what the daemon did with it, below,
     // replaces this when it runs).
-    const problems = workspaceProblems(household.houses);
+    const problems = workspaceProblems(household.houses, knownChannelKinds());
     for (const house of household.houses) {
       const own = [...workspaceOwnerProblems(knownPlatforms(), house), ...budgetProblems(house)].map((reason) => ({ reason }));
       const found = problems.filter((problem) => problem.house === house.name).map(({ reason, shared }) => ({ reason, ...(shared ? { instead: shared.house } : {}) }));

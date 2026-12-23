@@ -42,7 +42,7 @@ function scripted(script: string[]) {
 
 function setup(overrides: Partial<OnboardDeps> = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-  const config = new ConfigStore(paths.configFile, knownChannelKinds(), configCheck(knownAgents()));
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, configCheck(knownAgents()));
   const calls: string[] = [];
   const deps: Omit<OnboardDeps, "terminal"> = {
     config, capacity: { cpus: 8, memoryMiB: 16384 },

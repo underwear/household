@@ -1,4 +1,4 @@
-import { botFindings, channelFindings, channelKey } from "./channels";
+import { botFindings, channelFindings, channelKey, type ChannelKinds } from "./channels";
 import { inboxBotFindings } from "./house-inboxes";
 import type { House } from "./household";
 import { blueprintCapabilities, blueprintNetwork, routineBlocker, scoutProblems } from "./scouts";
@@ -42,9 +42,9 @@ export interface WorkspaceProblem {
  * workspace its volumes, capabilities and scout blueprints, then its secrets that share an environment variable. A
  * problem between two workspaces is the later one's (a bot), or each one's (volumes nested across workspaces). Not
  * what the config's shape refuses (the schema's: then it does not read at all), and not a channel of a kind this build
- * does not know (that channel is unavailable, its workspace runs).
+ * does not know (that channel is unavailable, its workspace runs). `kinds`: the channel kinds the config was read with.
  */
-export function workspaceProblems(houses: House[]): WorkspaceProblem[] {
+export function workspaceProblems(houses: House[], kinds: ChannelKinds): WorkspaceProblem[] {
   const problems: WorkspaceProblem[] = [];
   /** A channel's problem: keyed by the channel's kind and chat, and by what is said of it past its place. */
   const ofChannel = (house: House, index: number, issue: ConfigIssue, reason: string, fields?: true, shared?: WorkspaceProblem["shared"]) => {
@@ -56,7 +56,7 @@ export function workspaceProblems(houses: House[]): WorkspaceProblem[] {
     if (channel.unavailable?.cause !== "fields") continue;
     for (const issue of channel.unavailable.issues) ofChannel(house, index, issue, `channel ${index + 1}'s settings: ${fieldIssueWords(issue)}`, true);
   }
-  for (const house of houses) for (const { channel, message, reason } of channelFindings(house)) ofChannel(house, channel, { path: [], message }, reason);
+  for (const house of houses) for (const { channel, message, reason } of channelFindings(house, kinds)) ofChannel(house, channel, { path: [], message }, reason);
   for (const { house, channel, message, reason, first } of botFindings(houses)) ofChannel(houses.find((each) => each.name === house)!, channel, { path: [], message }, reason, undefined, { ...first, reason: `channel ${first.channel + 1} runs on a bot another workspace's channel gives too` });
   // An inbox's by its bot, never its name: a rename (migration 12's) adds no problem.
   for (const { house, bot, message, reason } of inboxBotFindings(houses)) problems.push({ house, issue: { path: [], message }, reason, key: `${house}\0inbox bot\0${bot}` });
@@ -123,5 +123,5 @@ export const UNKNOWN_FIELD = "a field its kind doesn't have";
 export const fieldIssueMessage = (issue: ConfigIssue): string => (/^Unrecognized keys?:/.test(issue.message) ? UNKNOWN_FIELD : issue.message);
 
 /** What pauses workspace `house`, by `workspaceProblems` of `houses` (the config it is read with): one line each, none when it applies. */
-export const workspaceProblemReasons = (houses: House[], house: string): string[] =>
-  [...new Set(workspaceProblems(houses).filter((problem) => problem.house === house).map(({ reason }) => reason))];
+export const workspaceProblemReasons = (houses: House[], house: string, kinds: ChannelKinds): string[] =>
+  [...new Set(workspaceProblems(houses, kinds).filter((problem) => problem.house === house).map(({ reason }) => reason))];

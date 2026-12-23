@@ -487,7 +487,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * channels give pauses the one that is not running it now (as last applied, not paused), the later one in the file
    * when neither or both are, so a hand edit that gives a running bot to another workspace never stops it.
    */
-  const pausedBy = (household: Pick<Household, "houses">) => workspaceProblems(household.houses).map((problem) => {
+  const pausedBy = (household: Pick<Household, "houses">) => workspaceProblems(household.houses, knownChannelKinds()).map((problem) => {
     if (!problem.shared || problem.channel === undefined) return problem;
     const token = household.houses.find(({ name }) => name === problem.house)?.channels[problem.channel]?.token;
     const runs = (house: string) => !heldHouses.has(house) && !!appliedHousehold?.houses.find(({ name }) => name === house)?.channels.some((channel) => !channel.unavailable && channel.token === token);

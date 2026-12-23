@@ -316,7 +316,7 @@ test("unknown, incompatible or invalid profiles fail before reserving a worker o
 test("configured profiles validate with adapter contracts, unique names and key removal guards", async () => {
   const file = join(tempDir(), "config.yaml");
   writeFileSync(file, "keys:\n  openai: {provider: openai, value: sk-household-test-key}\n  claude: {provider: anthropic, value: sk-ant-api03-test-key}\nhouses:\n  home:\n    network: {allow: []}\n");
-  const config = new ConfigStore(file, knownChannelKinds(), agentCheck(knownAgents()));
+  const config = new ConfigStore(file, knownChannelKinds, agentCheck(knownAgents()));
   const profiles = [{ name: "codex", agent: "codex-app-server", key: "openai", model: "gpt-6.1-terra" }];
   await config.setSideworkerProfiles("home", profiles);
   expect((await config.load()).houses[0]!.sideworkerProfiles).toEqual(profiles);

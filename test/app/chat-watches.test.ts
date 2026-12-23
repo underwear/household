@@ -258,7 +258,7 @@ async function writtenSetup() {
   const { WrittenBots, followWrittenConfig } = await import("../../src/app/bot-reservations");
   const file = join(tempDir(), "household.yaml");
   writeFileSync(file, `houses:\n  work:\n    network: {allow: []}\n    channels:\n      - {kind: telegram-dm, token: "777:${"D".repeat(35)}", chat: "1", pets: []}\n`);
-  const store = new ConfigStore(file, knownChannelKinds());
+  const store = new ConfigStore(file, knownChannelKinds);
   const written = new WrittenBots();
   const reservations = new BotReservations(1_000, (bot) => written.usedBy(bot));
   await followWrittenConfig(store, written, reservations);

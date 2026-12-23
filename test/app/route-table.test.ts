@@ -20,7 +20,7 @@ test("a method a route lacks, HEAD on a GET route too, is answered alike by the 
   // A tabled router (as the scout and connector ones are) mounted in front of the main API.
   const router = tabled([{ method: "GET", pattern: /^\/api\/things$/ }], async (request) => { reached.push(request.method); return Response.json([]); });
   const api = webRoutes({
-    auth: new WebAuth(new SqliteStore(":memory:")), config: new ConfigStore(join(dir, "household.yaml"), knownChannelKinds()), agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
+    auth: new WebAuth(new SqliteStore(":memory:")), config: new ConfigStore(join(dir, "household.yaml"), knownChannelKinds), agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
     checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0", events: new EventLog(join(dir, "events.jsonl"), () => {}), scoutRoutes: router,
@@ -48,7 +48,7 @@ test("the web chat's router is mounted in front of the main API: its routes answ
     trustOf: () => "guest" as const, builtinChannel: () => ({ key: "web:admin", id: "c1", name: "Web chat" }), homeIsBuiltin: () => false,
   };
   const api = webRoutes({
-    auth: new WebAuth(new SqliteStore(":memory:")), config: new ConfigStore(join(dir, "household.yaml"), knownChannelKinds()), agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
+    auth: new WebAuth(new SqliteStore(":memory:")), config: new ConfigStore(join(dir, "household.yaml"), knownChannelKinds), agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
     checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0", events: new EventLog(join(dir, "events.jsonl"), () => {}),
@@ -68,7 +68,7 @@ test("the chats a bot sees are one route of the table for the web form and the C
   const dir = tempDir();
   writeFileSync(join(dir, "household.yaml"), "houses: {}\n");
   const api = webRoutes({
-    auth: new WebAuth(new SqliteStore(":memory:")), config: new ConfigStore(join(dir, "household.yaml"), knownChannelKinds()), agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
+    auth: new WebAuth(new SqliteStore(":memory:")), config: new ConfigStore(join(dir, "household.yaml"), knownChannelKinds), agents: knownAgents(), channelKinds: knownChannelKinds(), platforms: knownPlatforms(),
     checks: channelChecks("http://127.0.0.1:1"), messengers: messengerSetup("http://127.0.0.1:1"), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0", events: new EventLog(join(dir, "events.jsonl"), () => {}),

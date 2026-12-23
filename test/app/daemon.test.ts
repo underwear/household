@@ -77,7 +77,7 @@ const policyOf = (paths: ReturnType<typeof resolvePaths>) => planes.get(paths.st
 function setup() {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, `daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\n`);
-  const config = new ConfigStore(paths.configFile, knownChannelKinds());
+  const config = new ConfigStore(paths.configFile, knownChannelKinds);
   const runtime = new FakeRuntime();
   const agents = knownAgents();
   const store = new SqliteStore(":memory:");

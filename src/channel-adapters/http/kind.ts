@@ -59,6 +59,9 @@ export const httpEndpoint: ChannelKindSpec = {
   platform: "http",
   audience: "private",
   oneWay: true,
+  // Whoever holds its token may speak as the owner its path names; a request has one answer: one bot.
+  callerOwner: "chat",
+  maxBots: 1,
   label: "HTTP endpoint",
   description: "A bot answers HTTP requests: a voice shortcut or a script posts text with a token and gets the bot's reply back.",
   schema: endpointFields,
