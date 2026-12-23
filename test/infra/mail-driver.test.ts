@@ -1,6 +1,8 @@
 import { MAIL_APPROVAL_OPERATIONS, type MailSendWire } from "../../src/infra/mail/operations";
 import { boundaryOf } from "../../src/infra/google/operations";
-import { APPROVAL_SAMPLES } from "./connector-operation-samples";
+import { APPROVAL_SAMPLES, sampleSeed } from "./connector-operation-samples";
+import pinnedCompose from "./fixtures/mail-compose.json";
+import { createHash } from "node:crypto";
 import { beforeAll, expect, test } from "bun:test";
 import { createServer as tlsServer, TLSSocket, createSecureContext } from "node:tls";
 import { createServer as netServer, type Socket } from "node:net";
@@ -8,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir } from "../helpers";
 import { runCommand } from "../../src/infra/process";
-import { mailDriver, type MailResults } from "../../src/infra/mail/client";
+import { mailDriver, MailTransportError, type MailResults } from "../../src/infra/mail/client";
 import { mailConnectionSchema } from "../../src/core/mail-connectors";
 
 let cert: string, key: string, wrongCert: string, wrongKey: string;
@@ -23,7 +25,7 @@ beforeAll(async () => {
   }
 });
 
-type Options = { noStarttls?: boolean; rejectStarttls?: boolean; wrongHost?: boolean; rejectRecipient?: boolean; rejectData?: boolean; dropDataAck?: boolean; rejectAppend?: boolean; oversized?: boolean; noMove?: boolean; noUidNext?: boolean; asciiOnly?: boolean; largeReply?: boolean };
+type Options = { noStarttls?: boolean; rejectStarttls?: boolean; wrongHost?: boolean; rejectRecipient?: boolean; rejectData?: boolean; dropDataAck?: boolean; rejectAppend?: boolean; oversized?: boolean; noMove?: boolean; noUidNext?: boolean; asciiOnly?: boolean; largeReply?: boolean; resetOn?: string };
 async function fixture(protocol: "imap" | "smtp", security: "tls" | "starttls", options: Options = {}) {
   const tls = { cert: options.wrongHost ? wrongCert : cert, key: options.wrongHost ? wrongKey : key };
   const commands: { line: string; encrypted: boolean }[] = [], delivered: string[] = [], appended: string[] = [];
@@ -53,6 +55,8 @@ async function fixture(protocol: "imap" | "smtp", security: "tls" | "starttls", 
         const line = buffer.subarray(0, end).toString(); buffer = buffer.subarray(end + 2);
         commands.push({ line, encrypted });
         const [tag, command, ...args] = line.split(" ");
+        // The connection reset once a command was sent (the server may have carried it out): no answer comes.
+        if (options.resetOn !== undefined && command === options.resetOn) { socket.resetAndDestroy(); return; }
         const upgrade = () => {
           if (options.rejectStarttls) { socket.write(protocol === "imap" ? `${tag} NO TLS unavailable\r\n` : "454 TLS unavailable\r\n"); return; }
           socket.write(protocol === "imap" ? `${tag} OK begin TLS\r\n` : "220 begin TLS\r\n");
@@ -332,3 +336,40 @@ test("an approved send composes byte for byte the same on every run from its con
   expect(first).not.toContain("hidden@example.test");
   expect(wire("record-1").recipients).toEqual(["ann@example.test", "cc@example.test", "hidden@example.test"]);
 });
+
+// What the driver composes of every approved email and draft is pinned at its operation's version (the sha256 of its
+// bytes, from the samples and their seeds): a change to compose that changes what an approval sends fails here unless
+// the operation's version is bumped and pinned anew (the same on Python 3.9 to 3.15). To pin anew, write each key's
+// sha256 below into test/infra/fixtures/mail-compose.json.
+test("every approved email and draft composes to the bytes pinned at its operation's version, from its sample and seed", async () => {
+  const c = config({ host: "127.0.0.1", port: 1, security: "tls", username: "u", password: "p" });
+  const composed: Record<string, string> = {};
+  for (const descriptor of MAIL_APPROVAL_OPERATIONS.filter(({ id }) => id === "messages.send" || id === "drafts.save")) {
+    const samples = APPROVAL_SAMPLES[`${descriptor.provider}/${descriptor.id}`]!;
+    for (const [i, { content, blobs }] of samples.entries()) {
+      const wire = descriptor.request(descriptor.content.parse(content), sampleSeed(descriptor.id, i), blobs) as { compose: Record<string, unknown> };
+      const raw = Buffer.from((await drive(c, "compose", wire.compose)).raw, "base64");
+      composed[`${descriptor.provider}/${descriptor.id}@${descriptor.version}#${i}`] = createHash("sha256").update(raw).digest("hex");
+    }
+  }
+  expect(composed).toEqual(pinnedCompose);
+}, 15000);
+
+test("a connection that breaks once a change was sent is the session's failure (it may have reached the mailbox); one that fails before the login is its connection's (nothing reached it)", async () => {
+  const code = (call: Promise<unknown>) => call.then(() => "done", (error: MailTransportError) => error.code);
+  for (const command of ["CREATE", "APPEND"]) {
+    const server = await fixture("imap", "tls", { resetOn: command });
+    try {
+      const c = config(server.endpoint);
+      const call = command === "CREATE" ? drive(c, "mailboxes.create", { mailbox: "Receipts" }) : drive(c, "drafts.save", { mailbox: "Drafts", raw: (await drive(c, "compose", message)).raw });
+      expect({ command, code: await code(call) }).toEqual({ command, code: "session" });
+      expect(server.commands.some((each) => each.line.includes(command))).toBe(true);
+    } finally { await server.close(); }
+  }
+  // TLS spoken to a server that waits for STARTTLS in plain text: the handshake fails before anything is sent.
+  const plain = await fixture("imap", "starttls");
+  try {
+    expect(await code(drive(config({ ...plain.endpoint, security: "tls" }), "mailboxes.create", { mailbox: "Receipts" }))).toBe("tls");
+    expect(plain.commands).toEqual([]);
+  } finally { await plain.close(); }
+}, 30000);

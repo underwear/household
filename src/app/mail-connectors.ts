@@ -70,7 +70,11 @@ export interface MailConnectorsOptions {
   incarnation?: (caller: PetIdentity) => string | undefined;
   gate?: CallerGate;
 }
-/** Driver failures before anything reached the mailbox (no connection, no login): a change that failed so did nothing. */
+/**
+ * Driver failures before anything reached the mailbox: the connection or its TLS failing before the login, the login
+ * refused. A change that failed so did nothing. One that broke once logged in (`session`: a reset, a broken pipe, a TLS
+ * failure mid-session) may have reached the mailbox, and is never among these.
+ */
 const UNREACHED = new Set(["certificate", "certificate-config", "authentication", "starttls", "tls", "connection", "host-not-found", "refused", "refused-local", "unreachable"]);
 /** Whether an email's view says it ended. */
 const over = (s: MailSendView) => !["preparing", "pending", "sending"].includes(s.state);

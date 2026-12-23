@@ -177,8 +177,8 @@ test("the emails as kept become records: each as it ended (waiting cancelled, be
     sendOf("m-no", "denied"), sendOf("m-fail", "failed", { detail: "SMTP refused the message; it was not accepted for delivery." }), sendOf("m-maybe", "unknown"), sendOf("m-off", "cancelled", { detail: "Withdrawn before submission." }),
     // Set aside, as they were: no connection; a second record for an id; a state never written.
     { ...sendOf("m-odd", "sent"), connection: undefined as unknown as string },
-    sendOf("m-sent", "denied"),
-    sendOf("m-strange", "approved"),
+    sendOf("m-sent", "denied", { raw: Buffer.from("RAW-WIRE-FORM").toString("base64") }),
+    sendOf("m-strange", "approved", { raw: Buffer.from("RAW-WIRE-FORM").toString("base64") }),
   ];
   v019Database(path, {
     [LEGACY_MAIL_SENDS_KEY]: JSON.stringify(sends),
@@ -221,6 +221,9 @@ test("the emails as kept become records: each as it ended (waiting cancelled, be
   const left = kv(path);
   expect(left.map(({ key }) => key)).toEqual([UNREADABLE_APPROVALS_KEY]);
   expect((JSON.parse(left[0]!.value) as { why: string }[]).map(({ why }) => why)).toEqual(["no id, workspace, bot or connection", "a second record for its id", "a state Household never wrote"]);
+  // Set aside as they were, but for their wire form.
+  expect(JSON.parse(left[0]!.value)[2].entry).toEqual(Object.fromEntries(Object.entries(sends[10]!).filter(([key]) => key !== "raw")));
+  expect(left[0]!.value).not.toContain(Buffer.from("RAW-WIRE-FORM").toString("base64"));
   const raw = new Database(path, { readonly: true });
   try { expect(JSON.stringify(raw.query("SELECT * FROM approvals").all())).not.toContain(Buffer.from("RAW-WIRE-FORM").toString("base64")); }
   finally { raw.close(); }

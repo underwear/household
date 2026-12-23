@@ -797,8 +797,9 @@ const FROZEN_SEND_STATES: Readonly<Record<string, { state: string; detail?: stri
  * again. One still waiting becomes cancelled and one being submitted unknown, as a restart left them; the rest keep how
  * they ended (one sent but its Sent copy not saved is done, saying so). Its message as its service showed it (fields,
  * attachments' names, types, sizes and hashes, Message-ID) goes into `data.send`; its composed wire form is dropped.
- * Set aside, as it was, under `UNREADABLE_APPROVALS_KEY`: an entry with no id, workspace, bot or connection, a second one
- * for an id, one in a state Household never wrote, and the list's whole text when it is no JSON list.
+ * Set aside under `UNREADABLE_APPROVALS_KEY`, as it was but for its wire form: an entry with no id, workspace, bot or
+ * connection, a second one for an id, one in a state Household never wrote; and the list's whole text when it is no
+ * JSON list.
  */
 function mailSendsFromRecords(db: StepDatabase): undefined {
   const raw = db.query<{ value: string }>("SELECT value FROM state WHERE key = ?").get(LEGACY_MAIL_SENDS_KEY)?.value;
@@ -816,13 +817,18 @@ function mailSendsFromRecords(db: StepDatabase): undefined {
   const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
   const time = (value: unknown): number => { const at = Date.parse(text(value) ?? ""); return Number.isFinite(at) ? at : 0; };
   const seen = new Set<string>();
+  // An entry set aside keeps everything but its wire form (`raw`): a message composed to be sent is never kept apart.
+  const aside = (why: string, entry: unknown) => {
+    const kept = !!entry && typeof entry === "object" && !Array.isArray(entry) ? Object.fromEntries(Object.entries(entry).filter(([key]) => key !== "raw")) : entry;
+    unreadable.push({ key: LEGACY_MAIL_SENDS_KEY, why, entry: kept });
+  };
   for (const entry of entries) {
     const own = !!entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Entry) : undefined;
     const id = text(own?.id), house = text(own?.house), pet = text(own?.pet), connection = text(own?.connection);
-    if (!own || !id || !house || !pet || !connection) { unreadable.push({ key: LEGACY_MAIL_SENDS_KEY, why: "no id, workspace, bot or connection", entry }); continue; }
-    if (seen.has(id)) { unreadable.push({ key: LEGACY_MAIL_SENDS_KEY, why: "a second record for its id", entry }); continue; }
+    if (!own || !id || !house || !pet || !connection) { aside("no id, workspace, bot or connection", entry); continue; }
+    if (seen.has(id)) { aside("a second record for its id", entry); continue; }
     const became = typeof own.state === "string" && Object.hasOwn(FROZEN_SEND_STATES, own.state) ? FROZEN_SEND_STATES[own.state] : undefined;
-    if (!became) { unreadable.push({ key: LEGACY_MAIL_SENDS_KEY, why: "a state Household never wrote", entry }); continue; }
+    if (!became) { aside("a state Household never wrote", entry); continue; }
     seen.add(id);
     const createdAt = time(own.createdAt), expiresAt = time(own.expiresAt);
     // Its message as its service showed it: never its wire form (`raw`), nor its key and hash (columns of their own).
