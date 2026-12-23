@@ -9,8 +9,8 @@ import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { slackRead, slackWrite, slackOAuth, SlackReadError, type SlackFetch } from "../infra/slack/client";
-import { slackCatalog, slackOperation, slackHasScope, slackApprovalPreview } from "../infra/slack/operations";
-import { slackDownload, slackUpload, SLACK_FILE_MAX_BYTES, type SlackUploadParams } from "../infra/slack/files";
+import { slackCatalog, slackOperation, slackHasScope, slackApprovalPreview, slackUploadParams } from "../infra/slack/operations";
+import { slackDownload, slackUpload, slackUploadRequest, SLACK_FILE_MAX_BYTES } from "../infra/slack/files";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 
@@ -306,10 +306,9 @@ export class SlackConnectors {
           data = { ok: true, file: parsed.params.file, path, filename: downloaded.filename, contentType: downloaded.contentType, size: downloaded.bytes.length };
         } else if (operation === "files.upload") {
           if (!this.files) throw new HouseholdError("Slack file storage is unavailable");
-          const { path, ...upload } = parsed.params;
-          const bytes = uploadBytes ?? await this.files.read(caller, String(path), SLACK_FILE_MAX_BYTES);
+          const bytes = uploadBytes ?? await this.files.read(caller, String(parsed.params.path), SLACK_FILE_MAX_BYTES);
           combined.throwIfAborted(); this.allowed(caller, id);
-          ({ data } = await slackUpload(this.fetcher, token, { ...upload, filename: String(upload.filename ?? String(path).split("/").at(-1)) } as SlackUploadParams, bytes, combined));
+          ({ data } = await slackUpload(this.fetcher, token, slackUploadRequest(slackUploadParams(parsed.params), bytes.length), bytes, combined));
         } else {
           ({ data } = await (parsed.spec.write ? slackWrite : slackRead)(this.fetcher, token, operation, parsed.params, combined));
         }

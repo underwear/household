@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { HouseholdError } from "../../core/errors";
 import type { ApprovalFact, ApprovalPreview } from "../../core/approvals";
+import type { ApprovalOperationDescriptor } from "../../core/approval-records";
+import { slackWriteRequest, type SlackWire } from "./client";
+import { slackUploadRequest, type SlackUploadParams, type SlackUploadWire } from "./files";
 
 const channel = z.string().regex(/^[CDG][A-Z0-9]+$/);
 const file = z.string().regex(/^F[A-Z0-9]+$/);
@@ -9,7 +12,11 @@ const page = { cursor: z.string().max(2048).optional(), limit: z.number().int().
 const historyScopes = ["channels:history", "groups:history", "im:history", "mpim:history"];
 const search = { query: z.string().min(1).max(4000), count: z.number().int().min(1).max(100).default(20), page: z.number().int().min(1).max(100).default(1), sort: z.enum(["timestamp", "score"]).default("timestamp"), sort_dir: z.enum(["asc", "desc"]).default("desc") };
 const reaction = { channel, timestamp, name: z.string().min(1).max(100).regex(/^[a-zA-Z0-9_+:-]+$/) };
-interface Operation { description: string; write?: boolean; scopes: string[]; schema: z.ZodType }
+/**
+ * `version`: a write's request version (1 unless given): a change to the request an approval rebuilds from its content
+ * bumps it, and pins it anew.
+ */
+interface Operation { description: string; write?: boolean; scopes: string[]; schema: z.ZodType; version?: number }
 export const SLACK_OPERATIONS: Record<string, Operation> = {
   "chat.postMessage": { description: "Send a message to an existing conversation. Requires explicit user authorization for the destination and content. Do not retry automatically after an uncertain result; read history first.", write: true, scopes: ["chat:write"], schema: z.strictObject({ channel, text: z.string().min(1).max(4000), thread_ts: timestamp.optional(), unfurl_links: z.literal(false).default(false), unfurl_media: z.literal(false).default(false) }) },
   "search.messages": { description: "Search visible messages with Slack query syntax (in:, from:, before:, after:). Follow messages.paging with page.", scopes: ["search:read"], schema: z.strictObject(search) },
@@ -74,3 +81,33 @@ export function slackApprovalPreview(operation: string, reviewed: unknown): Appr
   if (operation === "conversations.mark") return { kind: "change", where: "Slack", action: "Mark a conversation read", facts: [{ label: "In", value: where(r.channel) }, ...fact("Up to message", r.ts)], shown: ["channel", "ts"] };
   return undefined;
 }
+
+/** What an upload's requests are built from: its parameters, the file's name being its path's last part unless given. */
+export function slackUploadParams(params: Record<string, unknown>): SlackUploadParams {
+  const p = params as { path: string; filename?: string; title?: string; channel_id?: string; thread_ts?: string; initial_comment?: string; alt_txt?: string };
+  return {
+    filename: p.filename ?? p.path.split("/").at(-1)!, ...(p.title !== undefined ? { title: p.title } : {}), ...(p.channel_id !== undefined ? { channel_id: p.channel_id } : {}),
+    ...(p.thread_ts !== undefined ? { thread_ts: p.thread_ts } : {}), ...(p.initial_comment !== undefined ? { initial_comment: p.initial_comment } : {}), ...(p.alt_txt !== undefined ? { alt_txt: p.alt_txt } : {}),
+  };
+}
+
+/** Every approval of Slack's: its provider as stored. */
+export const SLACK_PROVIDER = "connector:slack";
+/** What an approved Slack change goes out as: one write, or an upload's requests (its bytes the approval's blob). */
+export type SlackApprovalWire = SlackWire | SlackUploadWire;
+/**
+ * The approvals of Slack's changes, declared without a connection (p2-design.md §2.2): each write operation's content
+ * (its parameters, as its schema parses them), what the owner is shown of it, and its request rebuilt from it (no
+ * multipart: the seed changes nothing). An upload's file is the approval's blob: its size and hash are shown, its
+ * length goes in the upload's request.
+ */
+export const SLACK_APPROVAL_OPERATIONS: readonly ApprovalOperationDescriptor[] = Object.entries(SLACK_OPERATIONS).flatMap(([name, op]: [string, Operation]): ApprovalOperationDescriptor[] => {
+  if (!op.write) return [];
+  const base = { provider: SLACK_PROVIDER, id: name, version: op.version ?? 1, keys: "writes" as const, content: op.schema };
+  if (name === "files.upload") return [{
+    ...base,
+    preview: (c, blobs) => slackApprovalPreview(name, { ...(c as object), ...(blobs[0] ? { file: { size: blobs[0].size, sha256: blobs[0].sha256 } } : {}) }),
+    request: (c, _seed, blobs): SlackUploadWire => slackUploadRequest(slackUploadParams(c as Record<string, unknown>), blobs[0]?.size ?? 0),
+  }];
+  return [{ ...base, preview: (c) => slackApprovalPreview(name, c), request: (c): SlackWire => slackWriteRequest(name, c as Record<string, unknown>) }];
+});
