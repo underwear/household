@@ -222,8 +222,10 @@ function endLine(card: ReturnType<typeof cardOf>, write: ConnectorWriteView, at:
 export class ConnectorWrites {
   private jobs = new Map<string, Promise<unknown>>();
   private stopped = false;
-  private readonly store: ApprovalStore;
-  private readonly service: ApprovalService;
+  /** Where every approval is kept (a connector's own changes and the emails it sends alike). */
+  readonly store: ApprovalStore;
+  /** The approvals' service every connector's changes and emails go through. */
+  readonly service: ApprovalService;
   /**
    * `records`: where the approvals are kept (the database's). `incarnation`: the caller's live incarnation: a change is
    * its bot's, not its name's. A bot made again under a deleted one's name sees none of its changes, nor replays them;

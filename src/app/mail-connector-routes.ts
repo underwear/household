@@ -36,7 +36,7 @@ export function mailConnectorRoutes(connectors: MailConnectors) {
     if (action === "sends" && target && request.method === "POST") {
       const parsed = z.strictObject({ decision: z.enum(["approved", "denied", "cancelled"]) }).safeParse(await body());
       if (!parsed.success) throw new HouseholdError("Choose approve, deny or cancel");
-      return json(connectors.decide(house, decodeURIComponent(target), parsed.data.decision));
+      return json(await connectors.decide(house, decodeURIComponent(target), parsed.data.decision));
     }
     if (action && !target && !["sends", "test"].includes(action)) {
       if (request.method === "PUT") return json(await connectors.save(house, await body(), decodeURIComponent(action)));

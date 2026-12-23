@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import { NotDone, OPEN_STATES, RESTART_DETAIL, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { DoneWithDetail, MayHaveHappened, NotDone, OPEN_STATES, RESTART_DETAIL, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
 import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, CallerGate } from "./revocations";
 
@@ -600,12 +600,14 @@ export class ApprovalService {
   private async execute(id: string): Promise<void> {
     const live = this.live.get(id)!;
     try {
-      const result = await live.executor.execute(live.controller.signal);
+      const outcome = await live.executor.execute(live.controller.signal);
+      // Done, with something the owner should know of how (`DoneWithDetail`): its result, and that said.
+      const result = outcome instanceof DoneWithDetail ? outcome.result : outcome;
       live.result = result;
-      this.end(id, ["executing"], "done", undefined, { result });
+      this.end(id, ["executing"], "done", outcome instanceof DoneWithDetail ? outcome.detail : undefined, { result });
     } catch (error) {
       if (error instanceof NotDone) this.end(id, ["executing"], "failed", error.message, undefined, error);
-      else this.end(id, ["executing"], "unknown", "The change may have happened. Inspect the account; this request will never execute again.", undefined, error);
+      else this.end(id, ["executing"], "unknown", error instanceof MayHaveHappened ? error.message : "The change may have happened. Inspect the account; this request will never execute again.", undefined, error);
     }
   }
 

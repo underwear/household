@@ -304,6 +304,20 @@ export function restartFate(record: ApprovalRecord, context: RestartContext): Re
 export class NotDone extends HouseholdError {}
 
 /**
+ * Raised by an executor when it may have happened, with its provider's own words for what to check (an email SMTP may
+ * have accepted): the record ends `unknown` with this message instead of the general one.
+ */
+export class MayHaveHappened extends HouseholdError {}
+
+/**
+ * Returned by an executor that did it, with something the owner should know of how (an email sent whose copy in Sent
+ * could not be saved): the record ends `done`, its result `result`, its detail `detail` (the owner's words).
+ */
+export class DoneWithDetail {
+  constructor(readonly result: unknown, readonly detail: string) {}
+}
+
+/**
  * One kind of change a provider makes on approval, declared without the provider running (its kind is known even when
  * it could not be made): what its content is, what the owner is shown, and the request rebuilt from it. `request` is
  * deterministic: the same content and `seed` (the record's id) give the same request, byte for byte.

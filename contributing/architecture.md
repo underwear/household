@@ -572,7 +572,10 @@ after a crash or an uncertain result (the request is marked `unknown` and the ow
 approval card comes from one builder (`core/approvals.ts`): each connector's prepare hook (`<provider>ApprovalPreview`
 in its `infra/<provider>/operations.ts`) says whether a change is a message sent as the owner (Send / Don't send,
 the message shown as itself, its recipient) or another change (said concretely); `app/approval-cards.ts` puts the card
-up and writes its result on it once the change is over. Every interface lists connectors the same way
+up and writes its result on it once the change is over. An email sent through an Email connection is a stored approval
+too, in a key space of its own (`smtp`, its request ids hashed as they always were): `MailConnectors.sendMessage` makes
+it through the same `ApprovalService`, and everything shown of it (its cards in `app/mail-approval.ts`, the admin, the
+bot's send status) is read from its record's basis. Every interface lists connectors the same way
 (`ConnectorSummary`, `GET /api/houses/<workspace>/connectors`, made by each routes module).
 
 ## Other subsystems

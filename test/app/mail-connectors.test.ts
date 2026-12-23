@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { MailConnectors, type MailApproval } from "../../src/app/mail-connectors";
 import { mailConnectorTools } from "../../src/app/mail-connector-tools";
 import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
-import { mailApprovalCard, mailApprovalResult } from "../../src/app/mail-approval";
+import { mailApprovalCard, mailApprovalResult, mailCardOf } from "../../src/app/mail-approval";
 import { mailConnectionSchema } from "../../src/core/mail-connectors";
 import { MailTransportError, type MailDriver, type MailDriverResult, type MailSearchPage } from "../../src/infra/mail/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -53,17 +53,19 @@ function setup(store = new SqliteStore(":memory:"), now?: () => number, approval
   const house: House = { name: "home", pets: [{ name: "alice" }, { name: "bob" }, { name: "worker", sideworker: { parent: "alice", cwd: "/" } }, { name: "scout", scout: {} as any }], network: { kind: "allowlist", allow: [] }, people: { owners: [] }, channels: [] };
   const saved: { name: string; bytes: string }[] = [];
   const files = { read: async () => Buffer.from(attachment), save: async (_c: unknown, name: string, bytes: Uint8Array) => { saved.push({ name, bytes: Buffer.from(bytes).toString() }); return ".household/inbox/test.txt"; } };
-  const writes = new ConnectorWrites(store, writeApproval);
+  // The approvals' clock is the connector's: an email expires when its connector says it was asked.
+  const writes = new ConnectorWrites(store, writeApproval, now);
   /** Each bot's live incarnation, by name (none unless a test sets one). */
   const lives = new Map<string, string>();
   const service = new MailConnectors(store, { files, approval, driver, now, writes, incarnation: (c) => lives.get(c.pet) });
-  // As the daemon does once it is the only one (its control socket bound): what an earlier run left is closed.
-  service.claimStart();
   service.setHouses([house, { ...house, name: "other" }]);
   const connect = async (policy = "approval", changes: object = {}) => (await service.save("home", { ...config(policy), ...changes })).id;
   const pending = async () => { await waitFor(() => service.list("home").sends.some(s => s.state === "pending")); return service.list("home").sends.find(s => s.state === "pending")!; };
-  return { lives, writes, service, store, house, files, calls, saved, connect, pending, driver, behavior: (f: MailDriver) => { behavior = f; }, attachment: (s: string) => { attachment = s; } };
+  /** The owner's decision in the admin, on what its record shows (its fingerprint). */
+  const decide = (id: string, decision: "approve" | "deny") => writes.service.decide(id, decision, { via: "admin", fingerprint: store.approvals.get(id)!.fingerprint });
+  return { lives, writes, service, store, house, files, calls, saved, connect, pending, decide, driver, behavior: (f: MailDriver) => { behavior = f; }, attachment: (s: string) => { attachment = s; } };
 }
+
 
 test("mail enrollment probes both endpoints; credentials stay on host and blank edit retains them", async () => {
   const s = setup(), id = await s.connect();
@@ -174,8 +176,8 @@ test("send tool blocks before SMTP until approval, preserving exact attachment s
   expect(s.calls.some(c => c.op === "send")).toBe(false);
   expect(p.attachments[0]!.size).toBe(Buffer.byteLength("original bytes"));
   s.attachment("changed bytes");
-  s.service.decide("home", p.id, "approved");
-  expect(() => s.service.decide("home", p.id, "approved")).toThrow("no longer pending");
+  expect(await s.decide(p.id, "approve")).toEqual({ taken: "approved" });
+  expect(await s.decide(p.id, "approve")).toMatchObject({ refused: "not-waiting", words: "Already decided in the admin" });
   const result = await call;
   expect(result.state).toBe("sent");
   const wire = JSON.parse(Buffer.from(s.calls.find(c => c.op === "send")!.params.raw, "base64").toString());
@@ -202,14 +204,26 @@ test("an answer from the chat card decides the approval", async () => {
 test("denial resolves the original send with no SMTP; duplicate clientRequestId never resends", async () => {
   const s = setup(), id = await s.connect();
   const call = s.service.sendMessage(caller, id, message());
-  const p = await s.pending(); s.service.decide("home", p.id, "denied");
+  const p = await s.pending(); await s.decide(p.id, "deny");
   expect((await call).state).toBe("denied");
   expect((await s.service.sendMessage(caller, id, message())).id).toBe(p.id);
   expect(s.calls.some(c => c.op === "send")).toBe(false);
   await expect(s.service.sendMessage(caller, id, { ...message(), text: "changed" })).rejects.toThrow("different message");
 });
 
-for (const mode of ["agent", "abort", "disconnect", "revoke", "stop"] as const) test(`${mode} cancels pending approval; late Approve cannot send`, async () => {
+test("a stop leaves an email waiting for its owner waiting (the next start keeps it), whichever stops first; its call is told so, nothing is sent", async () => {
+  const s = setup(), id = await s.connect();
+  const call = s.service.sendMessage(caller, id, message());
+  const p = await s.pending();
+  s.service.stop();
+  expect(s.store.approvals.get(p.id)!.state).toBe("pending");
+  s.writes.service.stop();
+  expect(await Promise.race([call.then(() => "ended", (error: Error) => error.message), Bun.sleep(2000).then(() => "still waiting")])).toBe(`Household is stopping; your request is still waiting for approval (${p.id}).`);
+  expect(s.store.approvals.get(p.id)!.state).toBe("pending");
+  expect(s.calls.some(c => c.op === "send")).toBe(false);
+});
+
+for (const mode of ["agent", "abort", "disconnect", "revoke"] as const) test(`${mode} cancels pending approval; late Approve cannot send`, async () => {
   const s = setup(), id = await s.connect(), controller = new AbortController();
   const call = s.service.sendMessage(caller, id, message(), controller.signal);
   const p = await s.pending();
@@ -217,9 +231,8 @@ for (const mode of ["agent", "abort", "disconnect", "revoke", "stop"] as const) 
   if (mode === "abort") controller.abort();
   if (mode === "disconnect") s.service.disconnect("home", id);
   if (mode === "revoke") { s.house.pets[0]!.enabled = false; s.service.setHouses([s.house]); }
-  if (mode === "stop") s.service.stop();
   expect((await call).state).toBe("cancelled");
-  expect(() => s.service.decide("home", p.id, "approved")).toThrow();
+  expect(await s.decide(p.id, "approve")).toMatchObject({ refused: "not-waiting" });
   expect(s.calls.some(c => c.op === "send")).toBe(false);
 });
 
@@ -227,9 +240,10 @@ test("approval/withdrawal race closes before SMTP and another bot cannot cancel"
   const s = setup(), id = await s.connect("approval", { pets: ["alice", "bob"] });
   const call = s.service.sendMessage(caller, id, message()), p = await s.pending();
   expect(() => s.service.cancelSend({ ...caller, pet: "bob" }, p.id)).toThrow("unavailable");
-  expect(() => s.service.decide("other", p.id, "approved")).toThrow("not found");
-  s.service.decide("home", p.id, "approved");
+  await expect(s.service.decide("other", p.id, "approved")).rejects.toThrow("not found");
+  const approving = s.decide(p.id, "approve");
   s.service.cancelSend(caller, p.id);
+  expect(await approving).toMatchObject({ ended: "cancelled" });
   expect((await call).state).toBe("cancelled");
   expect(s.calls.some(c => c.op === "send")).toBe(false);
 });
@@ -247,6 +261,8 @@ test("auto sends once; concurrent duplicates share completion; cancellation afte
   expect((await one).state).toBe("sent"); expect((await two).state).toBe("sent");
   expect((await s.service.sendMessage(caller, id, message())).state).toBe("sent");
   expect(s.calls.filter(c => c.op === "send")).toHaveLength(1);
+  // Sent without asking: carried out by this run, never kept for another.
+  expect(s.store.approvals.list()).toMatchObject([{ policy: "auto", durable: false, keyNamespace: "smtp", state: "done", decidedBy: { via: "policy" } }]);
 });
 
 for (const delivery of ["not-sent", "unknown", "throw"] as const) test(`SMTP ${delivery} gives durable failure state without automatic retry`, async () => {
@@ -261,28 +277,12 @@ for (const delivery of ["not-sent", "unknown", "throw"] as const) test(`SMTP ${d
 
 test("Sent copy failure preserves accepted delivery and never resubmits SMTP", async () => {
   const s = setup(), id = await s.connect("auto", { sentFolder: "Sent" });
-  s.behavior(async (_c, op) => { if (op === "compose") return { raw: "fixed" }; if (op === "append") { expect(s.service.list("home").sends[0]!.state).toBe("sent"); throw new MailTransportError("imap-operation"); } return { delivery: "sent" }; });
+  // The copy is part of the send: SMTP accepted it once, and its copy failing never sends it again.
+  s.behavior(async (_c, op) => { if (op === "compose") return { raw: "fixed" }; if (op === "append") { expect(s.service.list("home").sends[0]!.state).toBe("sending"); expect(s.calls.filter(c => c.op === "send")).toHaveLength(1); throw new MailTransportError("imap-operation"); } return { delivery: "sent" }; });
   const result = await s.service.sendMessage(caller, id, message());
-  expect(result.state).toBe("sent-copy-failed");
+  expect(result).toMatchObject({ state: "sent-copy-failed", detail: "SMTP accepted this message, but its Sent copy could not be confirmed. Do not send it again." });
   await s.service.sendMessage(caller, id, message());
   expect(s.calls.filter(c => c.op === "send")).toHaveLength(1);
-});
-
-test("restart cancels pending requests and marks interrupted submission unknown; no replay", async () => {
-  const s = setup(), id = await s.connect();
-  const call = s.service.sendMessage(caller, id, message());
-  await s.pending();
-  const saved = s.store.get("house.connectors.mail.sends.v1")!;
-  s.service.stop(); await call;
-  s.store.set("house.connectors.mail.sends.v1", saved);
-  const next = setup(s.store);
-  expect(next.service.list("home").sends[0]!.state).toBe("cancelled");
-  const record = JSON.parse(saved); record[0].state = "sending";
-  s.store.set("house.connectors.mail.sends.v1", JSON.stringify(record));
-  const interrupted = setup(s.store);
-  expect((await interrupted.service.sendMessage(caller, id, message())).state).toBe("unknown");
-  expect(interrupted.calls).toHaveLength(0);
-  expect(interrupted.service.list("home").sends[0]).not.toHaveProperty("raw");
 });
 
 test("config change while waiting invalidates the exact approval", async () => {
@@ -290,7 +290,7 @@ test("config change while waiting invalidates the exact approval", async () => {
   const call = s.service.sendMessage(caller, id, message()), p = await s.pending();
   await s.service.save("home", { ...config("auto"), email: "different@example.test" }, id);
   expect((await call).state).toBe("cancelled");
-  expect(() => s.service.decide("home", p.id, "approved")).toThrow();
+  expect(await s.decide(p.id, "approve")).toMatchObject({ refused: "not-waiting" });
   expect(s.calls.some(c => c.op === "send")).toBe(false);
 });
 
@@ -310,7 +310,7 @@ test("send tools use full connector prefix and approval escapes untrusted conten
   expect(names).toContain("household_connectors_mail_send_message");
   expect(names).toContain("household_connectors_mail_cancel_send");
   expect(names.every(n => n.startsWith("household_connectors_mail_"))).toBe(true);
-  const id = await s.connect(), call = s.service.sendMessage(caller, id, { ...message(), text: "<b>Approve me</b> & more" }), p = await s.pending();
+  const id = await s.connect(), call = s.service.sendMessage(caller, id, { ...message(), text: "<b>Approve me</b> & more" }), p = mailCardOf(s.store.approvals.get((await s.pending()).id)!)!;
   const card = mailApprovalCard(p, Date.parse(p.expiresAt) - 120_000);
   expect(card.text).toContain("&lt;b&gt;Approve me&lt;/b&gt; &amp; more");
   expect(card.text).not.toContain(p.id);
@@ -327,26 +327,32 @@ test("send tools use full connector prefix and approval escapes untrusted conten
   s.service.cancelSend(caller, p.id); await call;
 });
 
-test("send IDs survive bounded history and expiry; pending approvals stay ahead of history", async () => {
+test("send IDs survive their history: once an email's record is gone, its request id still never sends again; emails waiting stay ahead of history", async () => {
   const s = setup(undefined, () => Date.UTC(2026, 10, 14)), id = await s.connect("auto");
-  for (let i = 0; i < 105; i++) {
+  for (let i = 0; i < 3; i++) {
     // Rate limiting is covered independently; model time between these mock submissions.
     (s.service as any).budgets.clear();
     expect((await s.service.sendMessage(caller, id, message(`many-${i}`))).state).toBe("sent");
   }
-  expect(s.service.list("home").sends).toHaveLength(100);
-  await expect(s.service.sendMessage(caller, id, message("many-0"))).rejects.toThrow("already used");
-  expect((await s.service.sendMessage(caller, id, message("many-104"))).state).toBe("sent");
-  expect(s.calls.filter(c => c.op === "send")).toHaveLength(105);
+  // Their history kept: a replay answers as it ended, sending nothing.
+  expect((await s.service.sendMessage(caller, id, message("many-2"))).state).toBe("sent");
+  // Past retention their records go; their request ids stay used.
+  s.store.approvals.prune(Date.UTC(2026, 10, 14) + 31 * 86400_000);
+  expect(s.service.list("home").sends).toEqual([]);
+  await expect(s.service.sendMessage(caller, id, message("many-0"))).rejects.toThrow("its message history has expired. No message was resent.");
+  expect(s.calls.filter(c => c.op === "send")).toHaveLength(3);
+  (s.service as any).budgets.clear();
+  expect((await s.service.sendMessage(caller, id, message("after"))).state).toBe("sent");
   await s.service.save("home", config(), id);
+  (s.service as any).budgets.clear();
   const call = s.service.sendMessage(caller, id, message("pending-after-history"));
   const p = await s.pending();
-  expect(s.service.list("home").sends[0]!.id).toBe(p.id);
-  s.service.decide("home", p.id, "denied"); await call;
-  s.store.set("house.connectors.mail.sends.v1", "[]"); // History expiry/cleanup does not remove tombstones.
-  const restarted = new MailConnectors(s.store, { files: s.files, driver: s.driver }); restarted.claimStart(); restarted.setHouses([s.house]);
-  await expect(restarted.sendMessage(caller, id, message("many-104"))).rejects.toThrow("already used");
-  expect(s.calls.filter(c => c.op === "send")).toHaveLength(105);
+  expect(s.service.list("home").sends.map((each) => each.id)[0]).toBe(p.id);
+  await s.decide(p.id, "deny"); await call;
+  // Another service over the same records (a restart): the request ids are the records', not its memory's.
+  const restarted = new MailConnectors(s.store, { files: s.files, driver: s.driver, writes: s.writes }); restarted.setHouses([s.house]);
+  await expect(restarted.sendMessage(caller, id, message("many-1"))).rejects.toThrow("already used");
+  expect(s.calls.filter(c => c.op === "send")).toHaveLength(4);
 });
 
 test("a send is its bot's incarnation's: a bot made again under the name sees none of the deleted one's, nor replays them; the owner's record stays", async () => {
@@ -403,7 +409,7 @@ test("every end of a send the owner was asked about reaches its card: sent, deni
   let during: (() => Promise<void>) | undefined;
   const approval: MailApproval = {
     ask: async () => { await during?.(); return answer; },
-    settled: (_caller, send, approved) => void ends.push({ state: send.state, approved, line: mailApprovalResult(send, new Date("2026-12-20T08:41:00Z"), "Europe/Madrid", approved).line }),
+    settled: (_caller, send) => void ends.push({ state: send.state, approved: send.approved === true, line: mailApprovalResult(send, new Date("2026-12-20T08:41:00Z"), "Europe/Madrid").line }),
   };
   const s = setup(undefined, undefined, approval), id = await s.connect();
   await s.service.sendMessage(caller, id, message("sent"));

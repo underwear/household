@@ -1,46 +1,111 @@
-import { approvalCard, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
-import { html } from "../core/card";
-import type { PostedNotice } from "../core/channel";
-import type { MailSendView } from "../core/mail-connectors";
-import type { OwnerCard } from "./chat";
+import { z } from "zod";
+import type { ApprovalState } from "../core/approval-records";
+import type { ApprovalPreview } from "../core/approvals";
+import type { MailSendState, MailSendView } from "../core/mail-connectors";
+import { basisBlobs, basisPreview, type StoredApproval } from "../infra/approval-store";
+import { MAIL_APPROVAL_OPERATIONS, MAIL_PROVIDER, mailSendFields, type MailSendContent } from "../infra/mail/operations";
+import type { OwnerCard, PostedCard } from "./chat";
+import { connectorWriteCard, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteView } from "./connector-writes";
 
-type Decision = "pending" | "approved" | "denied";
+/*
+ * An email sent through an Email connection is a stored approval (`approvals`, key space `smtp`). What anyone is shown
+ * of it comes from its record: the owner (a chat card, a fresh one after a restart, the admin) its basis' preview, the
+ * fingerprinted text; its bot and the admin's Email page its message as approved (its basis' content) and its state.
+ */
 
-/** An email the owner is asked to send, as the one card builder shows a message: every recipient, the subject, each attachment. */
-function preview(send: MailSendView): ApprovalPreview {
-  const attachments = send.attachments.length ? send.attachments.map(a => ({ label: "Attachment", value: `${a.filename} (${a.contentType}, ${a.size} bytes, sha256 ${a.sha256.slice(0, 16)}…)` })) : [{ label: "Attachments", value: "none" }];
+/**
+ * An email the owner is asked to send, as its cards show it: what its basis shows (`preview`), from which account, until
+ * when, and how it is now. `approved`: the owner approved it (what happens after is its result, not its answer).
+ */
+export interface MailCardView {
+  id: string;
+  connection: string;
+  account: string;
+  preview: ApprovalPreview;
+  expiresAt: string;
+  state: MailSendState;
+  detail?: string;
+  approved?: true;
+  /** Household stopped (or restarted) before it was sent: nothing was sent, and its card says Household restarted. */
+  restarted?: true;
+  /** Decided elsewhere than on its card: its card's end says where. */
+  decidedIn?: "admin" | "cli";
+}
+
+/** An email's state as a card's end reads it (the one card builder's, as a connector's change). */
+const CARD_STATE: Record<MailSendState, ConnectorWriteView["state"]> = {
+  preparing: "pending", pending: "pending", sending: "executing", sent: "succeeded", "sent-copy-failed": "succeeded", denied: "denied", cancelled: "cancelled", failed: "cancelled", unknown: "unknown",
+};
+const asCard = (send: MailCardView): ConnectorWriteView => ({
+  id: send.id, provider: "mail", connection: send.connection, account: send.account, operation: "messages.send", params: {}, state: CARD_STATE[send.state],
+  expiresAt: send.expiresAt, preview: send.preview, ...(send.detail !== undefined ? { detail: send.detail } : {}), ...(send.approved ? { approved: true as const } : {}),
+  ...(send.restarted ? { restarted: true as const } : {}), ...(send.decidedIn ? { decidedIn: send.decidedIn } : {}),
+});
+
+/**
+ * The owner's card for an email: the message to its recipients, as its basis shows it (every recipient, the subject,
+ * each attachment), asking Send / Don't send; split by the channel adapter if needed, its buttons after the last part.
+ * A press goes through the approvals' service (`decide`), on the fingerprint the card shows. `posted`: its handle, kept
+ * with its record and used to write its result.
+ */
+export function mailApprovalCard(send: MailCardView, now = Date.now(), posted?: (notice: PostedCard) => void, decide?: ApprovalCardHooks["decide"]): OwnerCard<"pending" | "approved" | "denied" | "closed"> {
+  return connectorWriteCard(asCard(send), now, posted, decide);
+}
+
+/** An email's card once it is over: what it asked, and the line saying how it ended («Sent ✓ 09:41», «Failed: …»). */
+export function mailApprovalResult(send: MailCardView, at: Date, timezone?: string): { text: string; line: string } {
+  return connectorWriteResult(asCard(send), at, timezone);
+}
+
+/** A record's state as the email's view says it: under way is sending, done sent, expired cancelled. */
+const SEND_STATE: Record<ApprovalState, MailSendState> = {
+  preparing: "preparing", pending: "pending", executing: "sending", done: "sent", failed: "failed", unknown: "unknown", denied: "denied", cancelled: "cancelled", expired: "cancelled",
+};
+const SEND = MAIL_APPROVAL_OPERATIONS.find((each) => each.id === "messages.send")!;
+const addresses = z.array(z.string());
+/** An email from before records, as its service kept it (core's fifth step put it in `data.send`). */
+const legacySend = z.object({
+  from: z.string().default(""), to: addresses.default([]), cc: addresses.default([]), bcc: addresses.default([]), subject: z.string().default(""), text: z.string().default(""),
+  attachments: z.array(z.object({ filename: z.string(), contentType: z.string(), size: z.number(), sha256: z.string() })).default([]), messageId: z.string().default(""),
+});
+
+/** Whether a record is an email sent through an Email connection (its own key space). */
+export const isMailSend = (record: Pick<StoredApproval, "provider" | "keyNamespace" | "operation">): boolean =>
+  record.provider === MAIL_PROVIDER && record.keyNamespace === "smtp" && record.operation === "messages.send";
+
+/** Its message as approved: its basis' content, parsed strictly, and its blobs; one from before records as it was kept. */
+function fieldsOf(record: StoredApproval): ReturnType<typeof mailSendFields> | undefined {
+  if (record.basis !== undefined) {
+    try {
+      const parsed = SEND.content.safeParse((JSON.parse(record.basis) as { content?: unknown }).content);
+      return parsed.success ? mailSendFields(parsed.data as MailSendContent, basisBlobs(record)) : undefined;
+    } catch { return undefined; }
+  }
+  const legacy = legacySend.safeParse(record.data.send);
+  return legacy.success ? legacy.data : undefined;
+}
+
+/** An email's record as its bot and the admin's Email page see it; undefined for any other record. */
+export function mailSendOf(record: StoredApproval): MailSendView | undefined {
+  if (!isMailSend(record)) return undefined;
+  const fields = fieldsOf(record) ?? { from: record.account, to: [], cc: [], bcc: [], subject: "", text: "", attachments: [], messageId: "" };
+  // Sent, but its copy in Sent not saved: said so (its result says which).
+  const copyFailed = record.state === "done" && (record.result as { sentCopy?: unknown } | undefined)?.sentCopy === "failed";
   return {
-    kind: "message", what: "an email", to: send.to.join(", ") || "—", text: send.text,
-    facts: [...(send.cc.length ? [{ label: "Cc", value: send.cc.join(", ") }] : []), ...(send.bcc.length ? [{ label: "Bcc (hidden from the others)", value: send.bcc.join(", ") }] : []), { label: "Subject", value: send.subject || "(none)" }, ...attachments],
-    shown: ["to", "cc", "bcc", "subject", "text", "attachments"],
+    id: record.id, connection: record.connection ?? "", pet: record.agent, ...fields, state: copyFailed ? "sent-copy-failed" : SEND_STATE[record.state],
+    createdAt: new Date(record.createdAt).toISOString(), expiresAt: new Date(record.expiresAt).toISOString(), ...(record.detail !== undefined ? { detail: record.detail } : {}),
   };
 }
-const cardOf = (send: MailSendView, now: number) => approvalCard(preview(send), { account: send.from, expiresAt: send.expiresAt, now });
 
-/** Full immutable text, split by the channel adapter if needed; buttons follow the final chunk. `posted`: its handle, for its result. */
-export function mailApprovalCard(send: MailSendView, now = Date.now(), posted?: (notice: PostedNotice) => void): OwnerCard<Decision> {
-  const card = cardOf(send, now);
+/** An email's record as its cards show it (its basis' preview only); undefined for any other record, or one without a basis. */
+export function mailCardOf(record: StoredApproval): MailCardView | undefined {
+  const send = mailSendOf(record), preview = basisPreview(record);
+  if (!send || !preview) return undefined;
+  const approved = record.decidedBy !== undefined && record.decidedBy.via !== "policy" && record.state !== "denied";
   return {
-    text: card.text, format: "html", start: "pending",
-    view: state => state === "pending" ? { choices: [[card.approve], [card.deny]], text: card.text } : (state === "approved" ? { outcome: card.working, text: card.body, interim: true } : { outcome: card.outcome("denied"), text: card.body }),
-    press: (state, index) => state !== "pending" ? state : index === 0 ? "approved" : index === 1 ? "denied" : state,
-    cancelledText: () => `${card.body}\n\n${html(card.outcome("closed"))}`,
-    ...(posted ? { posted } : {}),
+    id: record.id, connection: send.connection, account: record.account, preview, expiresAt: send.expiresAt, state: send.state,
+    ...(send.detail !== undefined ? { detail: send.detail } : {}), ...(approved ? { approved: true as const } : {}),
+    ...(record.endReason !== undefined && record.state === "cancelled" ? { restarted: true as const } : {}),
+    ...(record.decidedBy?.via === "admin" || record.decidedBy?.via === "cli" ? { decidedIn: record.decidedBy.via } : {}),
   };
-}
-
-/** How a send the owner was asked about ended: sent, denied, expired unanswered, failed after approval, or unknown. */
-export function mailResult(send: Pick<MailSendView, "state" | "expiresAt">, at: Date, approved: boolean): ApprovalResult {
-  if (send.state === "sent" || send.state === "sent-copy-failed") return "done";
-  if (send.state === "unknown") return "unknown";
-  if (send.state === "denied") return "denied";
-  if (approved) return "failed";
-  return at.getTime() >= Date.parse(send.expiresAt) ? "expired" : "closed";
-}
-
-/** A send's card once it is over: what it asked, and the line saying how it ended («Sent ✓ 09:41», «Failed: …»). */
-export function mailApprovalResult(send: MailSendView, at: Date, timezone?: string, approved = send.state !== "denied" && send.state !== "cancelled"): { text: string; line: string } {
-  const card = cardOf(send, at.getTime());
-  const line = card.outcome(mailResult(send, at, approved), at, timezone, send.detail);
-  return { text: `${card.body}\n\n${html(line)}`, line };
 }

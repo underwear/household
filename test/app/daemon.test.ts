@@ -172,14 +172,16 @@ test("a second start against a running daemon fails at its control socket having
       accountId: "", account: "me", policy: "approval", durable: false, keyNamespace: "writes", idempotencyKey: "k-1", requestHash: "h-1", params: {},
       fingerprint: "", state: "pending", cards: [], run: "run-elsewhere", createdAt: at, updatedAt: at, expiresAt: at + 600_000, data: {},
     });
-    const sends = JSON.stringify([{ id: "s-1", connection: "c", house: "work", pet: "alice", revision: "r", key: "k", inputHash: "h", from: "me@example.org", to: ["a@example.org"], cc: [], bcc: [], subject: "s", text: "t", attachments: [], state: "pending", messageId: "<s-1@household.local>", createdAt: new Date(at).toISOString(), expiresAt: new Date(at + 600_000).toISOString() }]);
-    deps.records.set("house.connectors.mail.sends.v1", sends);
+    deps.records.approvals.insert({
+      id: "s-1", provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: "work", agent: "alice", incarnation: "inc-1", connection: "c",
+      accountId: "", account: "me@example.org", policy: "approval", durable: false, keyNamespace: "smtp", idempotencyKey: "k", requestHash: "h", params: {},
+      fingerprint: "", state: "pending", cards: [], run: "run-elsewhere", createdAt: at, updatedAt: at, expiresAt: at + 600_000, data: {},
+    });
     const approvals = JSON.stringify(deps.records.approvals.list());
     const lineageBefore = readFileSync(lineage, "utf8");
 
     await expect(startDaemon({ ...deps, network: network() })).rejects.toThrow("a daemon is already running");
     expect(JSON.stringify(deps.records.approvals.list())).toBe(approvals);
-    expect(deps.records.get("house.connectors.mail.sends.v1")).toBe(sends);
     expect(readFileSync(lineage, "utf8")).toBe(lineageBefore);
   } finally {
     await daemon.stop();
@@ -3095,11 +3097,9 @@ test("as a process: a second start against a running daemon fails at the state d
       [at, JSON.stringify({ id: "scout-x", house: "work", scout: "general", parent: "alice", task: "t", report: "owner", status: "running", createdAt: at, steps: 0, actions: [], secretRequests: [], files: [], capabilities: [], definition: { name: "general" } })]);
     seed.run(`INSERT INTO approvals (id, provider, operation, operation_version, house, agent, account_id, account, policy, durable, key_namespace, idempotency_key, request_hash, params, fingerprint, state, run, created_at, updated_at, expires_at)
       VALUES ('a-1', 'connector:kind', 'op', 1, 'work', 'alice', '', 'me', 'approval', 0, 'writes', 'k', 'h', '{}', '', 'pending', 'run-elsewhere', ?, ?, ?)`, [at, at, at + 600_000]);
-    seed.run("INSERT INTO state (key, value) VALUES ('house.connectors.mail.sends.v1', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [JSON.stringify([{ id: "s-1", connection: "c", house: "work", pet: "alice", state: "pending", createdAt: new Date(at).toISOString(), expiresAt: new Date(at + 600_000).toISOString() }])]);
-    const rows = () => JSON.stringify([
-      seed.query("SELECT * FROM agents ORDER BY seq").all(), seed.query("SELECT * FROM approvals ORDER BY id").all(),
-      seed.query("SELECT * FROM state WHERE key = 'house.connectors.mail.sends.v1'").all(),
-    ]);
+    seed.run(`INSERT INTO approvals (id, provider, operation, operation_version, house, agent, account_id, account, policy, durable, key_namespace, idempotency_key, request_hash, params, fingerprint, state, run, created_at, updated_at, expires_at)
+      VALUES ('s-1', 'connector:mail', 'messages.send', 1, 'work', 'alice', '', 'me', 'approval', 0, 'smtp', 'k', 'h', '{}', '', 'pending', 'run-elsewhere', ?, ?, ?)`, [at, at, at + 600_000]);
+    const rows = () => JSON.stringify([seed.query("SELECT * FROM agents ORDER BY seq").all(), seed.query("SELECT * FROM approvals ORDER BY id").all()]);
     const files = () => ["", "-wal"].map((suffix) => { const stat = statSync(`${first.paths.database}${suffix}`); return `${suffix}:${stat.size}:${stat.mtimeMs}:${readFileSync(`${first.paths.database}${suffix}`).toString("base64")}`; });
     const before = { rows: rows(), files: files(), lineage: readFileSync(approvalRunFile(first.paths.stateDir), "utf8") };
 

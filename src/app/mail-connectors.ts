@@ -1,35 +1,50 @@
 import type { Admission } from "./chat";
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
-import type { ConnectorWrites, DurableWrite } from "./connector-writes";
-import { NotDone, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
+import type { ApprovalCardHooks, ConnectorWrites, DurableWrite } from "./connector-writes";
+import { APPROVAL_STATES, basisOf, DoneWithDetail, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomUUID } from "node:crypto";
 import { MAIL_NO_CHAT, mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
+import type { StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
-import { mailDriver, mailErrorText, MailTransportError, type MailDelivery, type MailDriver, type MailDriverResult } from "../infra/mail/client";
-import { mailCatalog, mailOperation, mailApprovalPreview, MAIL_APPROVAL_OPERATIONS, type MailChangeWire } from "../infra/mail/operations";
+import { mailDriver, mailErrorText, MailTransportError, type MailDelivery, type MailDriver, type MailDriverResult, type MailEnvelope } from "../infra/mail/client";
+import { mailCatalog, mailOperation, mailApprovalPreview, MAIL_APPROVAL_OPERATIONS, MAIL_PROVIDER, type MailChangeWire, type MailSendContent, type MailSendWire } from "../infra/mail/operations";
+import { chunkedSha256, type ApprovalEnd, type InRunExecutor } from "./approvals";
+import { isMailSend, mailCardOf, mailSendOf, type MailCardView } from "./mail-approval";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 
-const KEY = "house.connectors.mail.v1", SENDS = "house.connectors.mail.sends.v1", USED = "house.connectors.mail.used.v1.";
+const KEY = "house.connectors.mail.v1";
 const MAX_ATTACHMENT = 25 * 1024 * 1024, APPROVAL_MS = 10 * 60_000;
+/** A request id's key and a message's hash, byte for byte as they always were (p2-design.md §2.4). */
 const hash = (v: unknown) => createHash("sha256").update(typeof v === "string" ? v : JSON.stringify(v)).digest("hex");
 interface Connection extends MailConnectionInput { id: string; house: string; revision: string; connectedAt: string }
-/** `incarnation`: the asking bot's (`IncarnationStore`); none on records from before incarnations, until its bot is deleted. */
-interface Send extends MailSendView { house: string; revision: string; key: string; inputHash: string; raw?: string; incarnation?: string }
+/** What is approved of an email sent: its operation (in key space `smtp`). */
+const SEND = MAIL_APPROVAL_OPERATIONS.find((each) => each.id === "messages.send")!;
+/** What a deleted bot's emails from before incarnations are stamped with: no live incarnation is ever this. */
+const RETIRED = "retired";
+/** An email's message and its files, prepared: what is approved, and sent. */
+interface PreparedSend { content: MailSendContent; blobs: ApprovalBlob[] }
 export interface MailFiles {
   read(caller: PetIdentity, path: string, maxBytes: number): Promise<Uint8Array>;
   save(caller: PetIdentity, name: string, bytes: Uint8Array): Promise<string>;
 }
 export interface MailApproval {
-  /** Shows the immutable message to the owner and returns a decision; no mail transport here. */
-  ask(caller: PetIdentity, send: MailSendView, signal: AbortSignal, at?: Admission): Promise<"approved" | "denied" | undefined>;
+  /**
+   * Shows the email as its record's basis has it to the owner; no mail transport here. `hooks`: its presses go through
+   * the approvals' service, on the fingerprint the card shows (a card without them answers as before: the service takes
+   * the answer it resolves to).
+   */
+  ask(caller: PetIdentity, send: MailCardView, signal: AbortSignal, at?: Admission, hooks?: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
   /** Where its card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while the mail is composed. */
   admit?(caller: PetIdentity): Admission;
-  /** A send the owner was asked about is over, whichever way (`approved`: after their approval): its card says so. */
-  settled?(caller: PetIdentity, send: MailSendView, approved: boolean): void;
+  /**
+   * An email the owner was asked about is over, whichever way: its card says so. `written`: told each card's handle
+   * once its end is written on it (nothing then closes it again after a restart).
+   */
+  settled?(caller: PetIdentity, send: MailCardView, written?: (ref: string) => void): void;
 }
 /** What a `MailConnectors` works with besides its store: the bots' files, and the rest with defaults. */
 export interface MailConnectorsOptions {
@@ -44,7 +59,8 @@ export interface MailConnectorsOptions {
 }
 /** Driver failures before anything reached the mailbox (no connection, no login): a change that failed so did nothing. */
 const UNREACHED = new Set(["certificate", "certificate-config", "authentication", "starttls", "tls", "connection", "host-not-found", "refused", "refused-local", "unreachable"]);
-const terminal = (s: Send) => !["preparing", "pending", "sending"].includes(s.state);
+/** Whether an email's view says it ended. */
+const over = (s: MailSendView) => !["preparing", "pending", "sending"].includes(s.state);
 /** A composed message's wire form, from the driver's answer to `compose`. */
 const composedRaw = (result: MailDriverResult) => ("raw" in result ? result.raw : undefined);
 /** What SMTP did, from the driver's answer to `send`: nothing known from any other answer. */
@@ -54,7 +70,7 @@ const delivered = (result: MailDriverResult): Partial<MailDelivery> => ("deliver
 export class MailConnectors {
   private houses: House[] = [];
   private active = new Map<string, AbortController>();
-  private waiting = new Map<string, { decide: (answer: "approved" | "denied" | "cancelled") => void; controller: AbortController }>();
+  /** The emails this run's calls wait on, by record id: a replay of one waits on its job. */
   private sending = new Map<string, Promise<MailSendView>>();
   private budgets = new Map<string, TokenBucket>();
   private stopped = false;
@@ -73,47 +89,19 @@ export class MailConnectors {
     this.writes = options.writes;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
-    // Its mailbox changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
-    if (this.writes) for (const descriptor of MAIL_APPROVAL_OPERATIONS) if (descriptor.keys === "writes") this.writes.bind(descriptor, this.changeExecutor(descriptor), this.gate);
-  }
-  /**
-   * The start's claim on what an earlier run left (`Connector.claimStart`): called once this daemon is the only one (the
-   * control socket bound), never as the service is made, so a second start that fails there rewrites nothing. A crash
-   * is never a reason to resend or honor an approval from a lost call: a send under way may have gone (unknown), one
-   * waiting is cancelled; every request id stays used.
-   */
-  claimStart() {
-    const sends = this.sends();
-    for (const s of sends) {
-      this.remember(s);
-      if (s.state === "sending") { s.state = "unknown"; s.detail = "Household restarted during submission. The server may have accepted this message; inspect Sent and do not blindly resend."; }
-      else if (!terminal(s)) { s.state = "cancelled"; s.detail = "Household restarted before submission."; }
-      delete s.raw;
-    }
-    this.store.set(SENDS, JSON.stringify(sends));
+    // Its changes and emails asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
+    if (this.writes) for (const descriptor of MAIL_APPROVAL_OPERATIONS) this.writes.bind(descriptor, descriptor.keys === "smtp" ? this.sendExecutor() : this.changeExecutor(descriptor), this.gate);
   }
   private connections(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
-  private sends(): Send[] { return JSON.parse(this.store.get(SENDS) ?? "[]"); }
-  private send(id: string) { const s = this.sends().find(s => s.id === id); if (!s) throw new HouseholdError("Mail send request not found"); return s; }
-  private remember(s: Send) {
-    // Tiny permanent tombstones are independent of bounded message history. Write before
-    // starting work: even a crash between these writes must never permit a second send.
-    if (!this.store.get(USED + s.key)) this.store.set(USED + s.key, JSON.stringify({ id: s.id, inputHash: s.inputHash }));
+  /** The approvals every email goes through: the connectors' shared records and service. */
+  private approvals() {
+    if (!this.writes) throw new HouseholdError("Sending mail is unavailable in this Household. Nothing was sent.");
+    return { store: this.writes.store, service: this.writes.service };
   }
-  private putSend(send: Send) {
-    const stored = this.sends().find(s => s.id === send.id);
-    if (stored?.incarnation !== undefined) send.incarnation = stored.incarnation; // stamped when its bot was deleted: it stays its
-    this.remember(send);
-    const items = this.sends(), index = items.findIndex(s => s.id === send.id);
-    if (index < 0) items.push(send); else items[index] = send;
-    const cutoff = this.now() - 30 * 86400_000;
-    const keep = items.filter(s => !terminal(s) || Date.parse(s.createdAt) >= cutoff);
-    const old = keep.filter(terminal).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(-100);
-    const retained = new Set(old.map(s => s.id));
-    // Preserve insertion order, including requests created in the same millisecond.
-    this.store.set(SENDS, JSON.stringify(keep.filter(s => !terminal(s) || retained.has(s.id))));
+  /** The emails sent through Email connections (of a workspace, of its bot), as kept: stored approvals of their own. */
+  private records(filter?: { house: string; agent?: string }): StoredApproval[] {
+    return this.writes ? this.writes.store.list(filter).filter(isMailSend) : [];
   }
-  private sendView(s: Send): MailSendView { const { house, revision, key, inputHash, raw, ...view } = s; return structuredClone(view); }
   private view(c: Connection): MailConnectionView {
     const { house, revision, imap, smtp, ...view } = c;
     const { password: _imapPassword, ...inbound } = imap;
@@ -159,21 +147,34 @@ export class MailConnectors {
     const bound = items.filter(c => c.house === house && c.pets.includes(pet));
     for (const c of bound) { c.pets = c.pets.filter(name => name !== pet); c.revision = randomUUID(); this.abort(c.id); }
     if (bound.length) this.store.set(KEY, JSON.stringify(items));
-    // Its sends (of the deleted incarnation, and its name's from before incarnations): those waiting are cancelled; one
+    // Its emails (of the deleted incarnation, and its name's from before incarnations): those waiting are cancelled; one
     // being submitted finishes as it would. All stay in the owner's record, under the deleted incarnation (those from
     // before stamped so): a bot made again under its name never sees them, nor replays them.
-    const own = (s: Send) => s.house === house && s.pet === pet && (s.incarnation === undefined || s.incarnation === incarnation);
-    for (const s of this.sends()) if (own(s) && ["preparing", "pending"].includes(s.state)) this.cancel(s.id, "The requesting bot was deleted.");
-    const sends = this.sends();
-    if (sends.some(s => own(s) && s.incarnation === undefined)) this.store.set(SENDS, JSON.stringify(sends.map(s => own(s) && s.incarnation === undefined ? { ...s, incarnation: incarnation ?? "retired" } : s)));
+    const own = (r: StoredApproval) => r.house === house && r.agent === pet && (r.incarnation === undefined || r.incarnation === incarnation);
+    for (const r of this.records({ house, agent: pet })) if (own(r) && (r.state === "preparing" || r.state === "pending")) this.withdraw(r.id, "The requesting bot was deleted.");
+    if (this.writes) {
+      const store = this.writes.store;
+      store.transaction(() => {
+        for (const r of this.records({ house, agent: pet })) if (own(r) && r.incarnation === undefined) store.update(r.id, APPROVAL_STATES, { incarnation: incarnation ?? RETIRED }, this.now());
+      });
+    }
   }
   /** The bots bound to any connection of the workspace (a bot taken out of the config among them): what a deletion clears. */
   boundBots(house: string) { return [...new Set(this.connections().filter(c => c.house === house).flatMap(c => c.pets))]; }
   /** The secret values it keeps (tokens, passwords): what a log line on its failure is redacted of. */
   secretValues(): string[] { return this.connections().flatMap(c => [c.imap.password, ...(c.smtp?.password ? [c.smtp.password] : [])]); }
+  /** A connection changed or went: its emails waiting are cancelled (what was approved is bound to it as it was), its work stops. */
   private abort(id: string) {
+    for (const r of this.records()) if (r.connection === id && (r.state === "pending" || r.state === "preparing")) this.withdraw(r.id, "Connection access changed.");
     this.active.get(id)?.abort(); this.active.delete(id);
-    for (const s of this.sends()) if (s.connection === id && ["pending", "preparing"].includes(s.state)) this.cancel(s.id, "Connection access changed.");
+  }
+  /**
+   * An email waiting or being prepared withdrawn, saying why: cancelled now, or (being decided) by its decision's own
+   * check, before anything is sent.
+   */
+  private withdraw(id: string, detail: string) {
+    const { service } = this.approvals();
+    if (!service.cancel(id, detail)) service.withdraw(id);
   }
   /**
    * A reload: a removed workspace's connections go; the bindings of the rest stay as the owner left them
@@ -187,9 +188,14 @@ export class MailConnectors {
     this.houses = structuredClone(houses);
     for (const c of lost) this.abort(c.id);
     this.store.set(KEY, JSON.stringify(kept));
-    for (const s of this.sends()) if (["preparing", "pending"].includes(s.state) && !this.available({ house: s.house, pet: s.pet })) this.cancel(s.id, "The requesting bot is no longer available.");
+    for (const r of this.records()) if ((r.state === "preparing" || r.state === "pending") && !this.available({ house: r.house, pet: r.agent })) this.withdraw(r.id, "The requesting bot is no longer available.");
   }
-  list(house: string): MailConnectorsView { this.house(house); return { connections: this.connections().filter(c => c.house === house).map(c => this.view(c)), sends: this.sends().filter(s => s.house === house).reverse().sort((a, b) => Number(terminal(a)) - Number(terminal(b)) || b.createdAt.localeCompare(a.createdAt)).map(s => this.sendView(s)) }; }
+  /** A workspace's connections, and its emails (those under way first, then the newest; at most 100), as their records say. */
+  list(house: string): MailConnectorsView {
+    this.house(house);
+    const sends = this.records({ house }).reverse().flatMap((r) => mailSendOf(r) ?? []).sort((a, b) => Number(over(a)) - Number(over(b)) || b.createdAt.localeCompare(a.createdAt));
+    return { connections: this.connections().filter(c => c.house === house).map(c => this.view(c)), sends: sends.slice(0, 100) };
+  }
   private input(house: string, input: unknown, old?: Connection): MailConnectionInput {
     const parsed = mailConnectionSchema.safeParse(input);
     if (!parsed.success) throw new HouseholdError("Check mail server, security, sender, permissions and bot settings");
@@ -331,144 +337,251 @@ export class MailConnectors {
       },
     };
   }
-  private cancel(id: string, detail = "Withdrawn before submission.") {
-    const s = this.send(id);
-    if (!["preparing", "pending"].includes(s.state)) return { cancelled: false, state: s.state, detail: s.state === "sending" ? "Submission has started; cancellation cannot be guaranteed." : "This request has already ended." };
-    s.state = "cancelled"; s.detail = detail; delete s.raw; this.putSend(s);
-    this.waiting.get(id)?.decide("cancelled"); this.waiting.get(id)?.controller.abort();
-    return { cancelled: true, state: s.state };
+  /** Whether the email is the caller's: its name's, and its incarnation's (one from before incarnations: its name's while it lives). */
+  private mine(r: StoredApproval, caller: PetIdentity): boolean {
+    return r.house === caller.house && r.agent === caller.pet && (r.incarnation === undefined || r.incarnation === this.incarnation(caller));
   }
   cancelSend(caller: PetIdentity, id: string) {
-    const s = this.send(id); this.allowed(caller, s.connection);
-    if (!this.mine(s, caller)) throw new HouseholdError("Mail send request unavailable to this bot");
-    return this.cancel(id);
+    const r = this.writes?.store.get(id);
+    if (!r || !isMailSend(r)) throw new HouseholdError("Mail send request not found");
+    this.allowed(caller, r.connection ?? "");
+    if (!this.mine(r, caller)) throw new HouseholdError("Mail send request unavailable to this bot");
+    if (r.state !== "preparing" && r.state !== "pending") return { cancelled: false, state: mailSendOf(r)!.state, detail: r.state === "executing" ? "Submission has started; cancellation cannot be guaranteed." : "This request has already ended." };
+    this.withdraw(id, "Withdrawn before submission.");
+    return { cancelled: true, state: "cancelled" };
   }
   sendStatus(caller: PetIdentity, id?: string) {
-    return this.sends().filter(s => this.mine(s, caller) && (!id || s.id === id) && this.accounts(caller).some(c => c.id === s.connection)).map(s => this.sendView(s));
+    const accounts = this.accounts(caller);
+    return this.records({ house: caller.house, agent: caller.pet }).filter(r => this.mine(r, caller) && (!id || r.id === id) && accounts.some(c => c.id === r.connection)).flatMap(r => mailSendOf(r) ?? []);
   }
-  /** Whether the send is the caller's: its name's, and its incarnation's (one from before incarnations: its name's while it lives). */
-  private mine(s: Send, caller: PetIdentity): boolean {
-    return s.house === caller.house && s.pet === caller.pet && (s.incarnation === undefined || s.incarnation === this.incarnation(caller));
-  }
-  decide(house: string, id: string, decision: "approved" | "denied" | "cancelled") {
-    this.house(house); const s = this.send(id);
-    if (s.house !== house) throw new HouseholdError("Mail send request not found");
-    if (decision === "cancelled") return this.cancel(id);
-    const pending = this.waiting.get(id);
-    if (s.state !== "pending" || !pending || Date.parse(s.expiresAt) <= this.now()) throw new HouseholdError("This approval request is no longer pending");
-    // First decision wins even before the awaiting continuation runs.
-    this.waiting.delete(id); pending.decide(decision); pending.controller.abort();
+  async decide(house: string, id: string, decision: "approved" | "denied" | "cancelled") {
+    this.house(house);
+    const r = this.writes?.store.get(id);
+    if (!r || !isMailSend(r) || r.house !== house) throw new HouseholdError("Mail send request not found");
+    if (decision === "cancelled") {
+      if (r.state !== "preparing" && r.state !== "pending") return { cancelled: false, state: mailSendOf(r)!.state };
+      this.withdraw(id, "Withdrawn before submission.");
+      return { cancelled: true, state: "cancelled" };
+    }
+    // On what its record shows (its fingerprint), through the approvals' service, as every other decision.
+    const result = await this.approvals().service.decide(id, decision === "approved" ? "approve" : "deny", { via: "admin", fingerprint: r.fingerprint });
+    if ("refused" in result) throw new HouseholdError(result.words);
     return { ok: true };
   }
+  /** Whether the connection sends nothing now. */
+  private sendingOff(c: Connection) { return c.sendPolicy === "disabled" || mailWritePolicy(c) === "disabled" || !c.smtp; }
+  /**
+   * An email to send (p2-design.md §2.2): kept as a stored approval in its own key space (`smtp`), its request id and
+   * message hashed as they always were, so a request id used before (even before the records) never sends again. Its
+   * message is prepared (the attachments read once, the reply headers, the sender and its display name as the connection
+   * has them now, its Message-ID and Date), composed once to be sure it can be, then fingerprinted with what the owner
+   * is shown. Asked for approval, it is durable: carried out by name from its record, whatever run decides it; sent
+   * without asking (policy `auto`), it is sent now, from this run. The call waits for its end, and answers how it went.
+   */
   async sendMessage(caller: PetIdentity, id: string, input: unknown, signal?: AbortSignal): Promise<MailSendView> {
     const at = this.approval?.admit?.(caller);
     const c = this.allowed(caller, id);
-    if ((c.sendPolicy === "disabled" || mailWritePolicy(c) === "disabled") || !c.smtp) throw new HouseholdError("Sending is disabled for this mail connection");
+    if (this.sendingOff(c)) throw new HouseholdError("Sending is disabled for this mail connection");
     const parsed = mailSendSchema.safeParse(input);
     if (!parsed.success) throw new HouseholdError("Invalid outgoing message; supply recipients, subject, text and a unique clientRequestId");
     const params = parsed.data;
     if (params.replyTo && params.replyTo.account !== this.accountIdentity(c)) throw new HouseholdError("Reply reference belongs to a different mail account; search again");
+    const { store, service } = this.approvals();
     const key = hash([caller.house, caller.pet, id, params.clientRequestId]), inputHash = hash(params);
-    const prior = this.sends().find(s => s.key === key);
+    const prior = store.byKey("smtp", key);
     // Another incarnation's under the same name: never replayed to this one, nothing of it said.
     if (prior && !this.mine(prior, caller)) throw new HouseholdError("clientRequestId was already used; choose a new ID");
     if (prior) {
-      if (prior.inputHash !== inputHash) throw new HouseholdError("clientRequestId was already used for a different message; choose a new ID");
-      return this.sending.get(prior.id) ?? this.sendView(prior);
+      if (prior.requestHash !== inputHash) throw new HouseholdError("clientRequestId was already used for a different message; choose a new ID");
+      // Under way in this run: the replay waits for it; else it is answered as its record says (waiting, or how it ended).
+      const view = mailSendOf(prior);
+      if (!view) throw new HouseholdError("clientRequestId was already used; choose a new ID");
+      return this.sending.get(prior.id) ?? view;
     }
-    if (this.store.get(USED + key)) throw new HouseholdError("clientRequestId was already used; its message history has expired. No message was resent. Inspect Sent before considering a new send.");
+    if (store.used("smtp", key)) throw new HouseholdError("clientRequestId was already used; its message history has expired. No message was resent. Inspect Sent before considering a new send.");
     this.budget(caller);
-    if (this.sends().filter(s => !terminal(s)).length >= 20) throw new HouseholdError("Too many mail submissions in progress");
-    const requestId = randomUUID(), createdAt = new Date(this.now()).toISOString();
-    const incarnation = this.incarnation(caller);
-    const s: Send = { ...(incarnation ? { incarnation } : {}), id: requestId, connection: id, house: caller.house, pet: caller.pet, revision: c.revision, key, inputHash, from: c.email, to: params.to, cc: params.cc, bcc: params.bcc, subject: params.subject, text: params.text, attachments: [], state: "preparing", messageId: `<${requestId}@household.local>`, createdAt, expiresAt: new Date(this.now() + APPROVAL_MS).toISOString() };
-    this.putSend(s);
-    const job = this.submit(caller, c, s.id, params, this.signal(id, signal), at);
-    this.sending.set(s.id, job);
-    try { return await job; } finally { this.sending.delete(s.id); }
+    const asked = mailWritePolicy(c) === "approval";
+    const recordId = randomUUID(), created = this.now(), incarnation = this.incarnation(caller);
+    // Its bot's admission as it asks (`revocations`): fenced off by a revocation, it is never sent.
+    const admitted = this.gate?.admit(caller);
+    const context: ApprovalContext = { id: recordId, house: caller.house, agent: caller.pet, ...(incarnation ? { incarnation } : {}), connection: id, accountId: this.accountOf(c), account: c.email };
+    /** Sent without asking: from this run, on what it prepared (kept in memory, never as blobs). */
+    let prepared: PreparedSend | undefined;
+    const inRun: InRunExecutor = {
+      authorize: () => {
+        this.sendConnection(context);
+        if (admitted && this.gate && !this.gate.admitted(admitted)) throw new HouseholdError("Its bot lost its access meanwhile. Nothing was sent.");
+      },
+      execute: (running) => (prepared ? this.executeSend(context, prepared.content, prepared.blobs, running) : Promise.reject(new NotDone("The email was not prepared. Nothing was sent."))),
+    };
+    service.create({
+      id: recordId, provider: MAIL_PROVIDER, operation: SEND.id, operationVersion: SEND.version, house: caller.house, agent: caller.pet, ...(incarnation ? { incarnation } : {}),
+      connection: id, accountId: context.accountId, account: c.email, policy: asked ? "approval" : "auto", durable: asked, keyNamespace: "smtp", idempotencyKey: key, requestHash: inputHash,
+      params, fingerprint: "", state: "preparing", cards: [], run: service.run, createdAt: created, updatedAt: created, expiresAt: created + APPROVAL_MS, data: {},
+    }, asked ? undefined : inRun, [this.signal(id, signal), ...(admitted ? [admitted.signal] : [])], admitted);
+    const job = this.submit(caller, c, context, params, asked, at, (ready) => { prepared = ready; });
+    this.sending.set(recordId, job);
+    try { return await job; } finally { this.sending.delete(recordId); }
   }
-  private async submit(caller: PetIdentity, c: Connection, id: string, params: MailSendInput, signal: AbortSignal, at?: Admission): Promise<MailSendView> {
-    const cancelled = () => { if (["preparing", "pending"].includes(this.send(id).state)) this.cancel(id, "The originating call was cancelled."); };
-    signal.addEventListener("abort", cancelled, { once: true });
-    /** Whether the owner was asked (then the card says how the send ended, every way), and whether they approved. */
-    let asked = false, approved = false;
-    const settled = () => { if (asked) try { this.approval?.settled?.(caller, this.sendView(this.send(id)), approved); } catch { /* the send's record is what counts */ } };
+  /**
+   * An email's record prepared and put to its owner (asked) or sent (not): what the owner is shown (its preview), its
+   * content and its files' hashes fingerprinted in its basis; its files kept as blobs when it waits (counted against the
+   * caps first). A preparation that fails, or is withdrawn meanwhile, ends it cancelled, nothing sent.
+   */
+  private async submit(caller: PetIdentity, c: Connection, context: ApprovalContext, params: MailSendInput, asked: boolean, at: Admission | undefined, keep: (prepared: PreparedSend) => void): Promise<MailSendView> {
+    const { store, service } = this.approvals();
+    const id = context.id;
+    const ended = service.ended(id)!;
+    const signal = service.signal(id);
+    let abort: (() => void) | undefined;
     try {
       signal.throwIfAborted();
-      const attachments = [], summaries = [];
-      let total = 0;
-      for (const item of params.attachments) {
-        const bytes = await this.files.read(caller, item.path, MAX_ATTACHMENT);
-        total += bytes.length;
-        if (total > MAX_ATTACHMENT) throw new HouseholdError("Outgoing attachments exceed 25 MiB in total");
-        const contentType = /^(message|multipart)\//i.test(item.contentType) ? "application/octet-stream" : item.contentType;
-        attachments.push({ filename: item.filename, contentType, data: Buffer.from(bytes).toString("base64") });
-        summaries.push({ filename: item.filename, contentType, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
-      }
-      const replyHeaders = params.replyTo ? await this.driver(c, "reply.headers", { ref: params.replyTo }, signal) : undefined;
-      let s = this.send(id);
-      const composed = await this.driver(c, "compose", { ...params, attachments, replyHeaders, messageId: s.messageId, date: new Date(s.createdAt).toUTCString() }, signal);
+      const cancelled = new Promise<undefined>(resolve => { abort = () => resolve(undefined); signal.addEventListener("abort", abort, { once: true }); });
+      const prepared = await Promise.race([this.prepareSend(caller, c, id, params, store.get(id)!.createdAt, signal), cancelled]);
       signal.throwIfAborted();
-      s = this.send(id); if (s.state === "cancelled") return this.sendView(s);
-      s.raw = composedRaw(composed); s.attachments = summaries;
-      if (mailWritePolicy(c) === "approval") {
-        asked = true;
-        s.state = "pending"; this.putSend(s);
-        const controller = new AbortController();
-        let settle!: (decision: "approved" | "denied" | "cancelled") => void;
-        const decision = new Promise<"approved" | "denied" | "cancelled">(resolve => { settle = resolve; });
-        this.waiting.set(id, { decide: settle, controller });
-        const timer = setTimeout(() => this.cancel(id, "Approval expired before submission."), Math.max(0, Date.parse(s.expiresAt) - this.now()));
-        // The owner decides in the bot's chat. No card there (a bot in no channel, a chat that went away): nothing
-        // could approve this, so it ends now with why, instead of waiting out its ten minutes unseen.
-        if (this.approval) void this.approval.ask(caller, this.sendView(s), controller.signal, at).then(answer => {
-          if (answer && this.waiting.has(id)) this.decide(s.house, id, answer);
-          else if (!answer && !controller.signal.aborted && this.waiting.has(id)) this.cancel(id, MAIL_NO_CHAT);
-        // A card that could not be put to the owner says why (too long to review here, D-50): it ends now, nothing sent.
-        }).catch((error: unknown) => { if (error instanceof HouseholdError && this.waiting.has(id)) this.cancel(id, error.message); });
-        const answer = await decision;
-        clearTimeout(timer); this.waiting.delete(id); controller.abort();
-        s = this.send(id);
-        if (answer !== "approved" || s.state === "cancelled") {
-          if (s.state !== "cancelled") { s.state = answer === "denied" ? "denied" : "cancelled"; delete s.raw; this.putSend(s); }
-          settled();
-          return this.sendView(s);
-        }
-        approved = true;
-      } else this.putSend(s);
-      signal.throwIfAborted();
-      const current = this.allowed(caller, c.id);
-      if (current.revision !== c.revision || (current.sendPolicy === "disabled" || mailWritePolicy(current) === "disabled")) throw new HouseholdError("Mail connection changed; submit a new request");
-      s = this.send(id);
-      if (s.state === "cancelled") return this.sendView(s);
-      // Synchronous boundary: cancellation and duplicate clicks cannot interleave with this claim.
-      s.state = "sending"; this.putSend(s);
-      let result: Partial<MailDelivery>;
-      try { result = delivered(await this.driver(current, "send", { raw: s.raw, recipients: [...new Set([...s.to, ...s.cc, ...s.bcc])] }, signal)); }
-      catch { result = { delivery: "unknown", error: "mail" }; }
-      s = this.send(id);
-      if (result.delivery !== "sent") {
-        s.state = result.delivery === "not-sent" ? "failed" : "unknown";
-        s.detail = s.state === "unknown" ? "SMTP may have accepted the message. Do not automatically resend; inspect Sent and confirm delivery first." : mailErrorText(result.error ?? "mail");
-        delete s.raw; this.putSend(s); settled(); return this.sendView(s);
-      }
-      // Commit SMTP acceptance before any separate Sent APPEND. Never retry SMTP for a copy failure.
-      const raw = s.raw;
-      s.state = "sent"; delete s.raw; this.putSend(s);
-      if (current.sentFolder) {
-        try {
-          signal.throwIfAborted(); this.allowed(caller, c.id);
-          await this.driver(current, "append", { mailbox: current.sentFolder, raw }, signal);
-        } catch { s.state = "sent-copy-failed"; s.detail = "SMTP accepted this message, but its Sent copy could not be confirmed. Do not send it again."; this.putSend(s); }
-      }
-      settled();
-      return this.sendView(s);
+      if (!prepared) throw new HouseholdError("The request was withdrawn. Nothing was submitted.");
+      // The connection still as it was asked on, still sending.
+      this.sendConnection(context);
+      keep(prepared);
+      // Its files count against the caps (refused past one, nothing kept); waiting, they are kept apart from the database.
+      service.hold(id, prepared.blobs.reduce((total, blob) => total + blob.bytes.length, 0));
+      if (asked) service.putBlobs(id, prepared.blobs);
+      const blobs = prepared.blobs.map(({ name, type, size, sha256 }) => ({ ...(name !== undefined ? { name } : {}), type, size, sha256 }));
+      const basis = basisOf({ provider: MAIL_PROVIDER, operation: SEND.id, operationVersion: SEND.version, house: context.house, agent: context.agent, ...(context.incarnation !== undefined ? { incarnation: context.incarnation } : {}), connection: context.connection, accountId: context.accountId, account: context.account, preview: SEND.preview(prepared.content, blobs)!, content: prepared.content, blobs });
+      service.prepared(id, { basis, fingerprint: hash(basis) });
     } catch (error) {
-      const s = this.send(id);
-      if (!terminal(s)) { s.state = signal.aborted ? "cancelled" : "failed"; s.detail = error instanceof MailTransportError || error instanceof HouseholdError ? error.message : "Could not prepare the outgoing message. Nothing was submitted."; delete s.raw; this.putSend(s); }
-      settled(); // a connection changed after approval, a send cancelled: its card says so too
-      return this.sendView(s);
-    } finally { signal.removeEventListener("abort", cancelled); this.waiting.get(id)?.controller.abort(); this.waiting.delete(id); }
+      service.cancel(id, error instanceof HouseholdError ? error.message : "Could not prepare the outgoing message. Nothing was submitted.", error);
+      return this.finish(caller, await ended, false);
+    } finally { if (abort) signal.removeEventListener("abort", abort); }
+    if (!asked) return this.finish(caller, await service.runAuto(id), false);
+    if (service.ask(id)) void this.askOwner(caller, id, signal, at);
+    return this.finish(caller, await ended, true);
   }
-  stop() { this.stopped = true; for (const id of this.active.keys()) this.abort(id); }
+  /**
+   * What an email is: its attachments read once (their bytes kept as they were then, whatever the files become), the
+   * reply headers of the message it answers, the sender and its display name as the connection has them now, its
+   * Message-ID (from its record's id) and Date. Composed once, as it will be sent: one that can't be is never asked for.
+   */
+  private async prepareSend(caller: PetIdentity, c: Connection, id: string, params: MailSendInput, createdAt: number, signal: AbortSignal): Promise<PreparedSend> {
+    const blobs: ApprovalBlob[] = [];
+    let total = 0;
+    for (const item of params.attachments) {
+      const bytes = new Uint8Array(await this.files.read(caller, item.path, MAX_ATTACHMENT));
+      total += bytes.length;
+      if (total > MAX_ATTACHMENT) throw new HouseholdError("Outgoing attachments exceed 25 MiB in total");
+      const type = /^(message|multipart)\//i.test(item.contentType) ? "application/octet-stream" : item.contentType;
+      blobs.push({ name: item.filename, type, size: bytes.length, sha256: chunkedSha256(bytes), bytes });
+      signal.throwIfAborted();
+    }
+    const original = params.replyTo ? await this.driver(c, "reply.headers", { ref: params.replyTo }, signal) as MailEnvelope : undefined;
+    const parsed = SEND.content.safeParse({
+      to: params.to, cc: params.cc, bcc: params.bcc, subject: params.subject, text: params.text, from: c.email, displayName: c.displayName,
+      ...(original ? { replyHeaders: { messageId: original.messageId, references: original.references } } : {}),
+      messageId: `<${id}@household.local>`, date: new Date(createdAt).toUTCString(),
+    });
+    if (!parsed.success) throw new HouseholdError("Household can't send this email as it is: its sender, its subject or the message it answers is malformed. Nothing was sent.");
+    const content = parsed.data as MailSendContent;
+    await this.driver(c, "compose", (SEND.request(content, id, blobs) as MailSendWire).compose, signal);
+    return { content, blobs };
+  }
+  /**
+   * Its card, put to the owner: what its record's basis shows; a press goes through the approvals' service on that
+   * fingerprint (`hooks.decide`), and a card that answers without it has its answer taken the same way. A card that could
+   * not be put to the owner (too long to review in a chat, D-50) ends it now, saying why.
+   */
+  private async askOwner(caller: PetIdentity, id: string, signal: AbortSignal, at?: Admission): Promise<void> {
+    const { store, service } = this.approvals();
+    const record = store.get(id), card = record && mailCardOf(record);
+    if (!record || !card) return;
+    const fingerprint = record.fingerprint;
+    let pressed = false;
+    const hooks: ApprovalCardHooks = {
+      decide: (answer, by) => { pressed = true; return service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, fingerprint }); },
+      posted: (posted) => service.cardPosted(id, posted),
+    };
+    let answer: "approved" | "denied" | undefined, failure: unknown;
+    try { answer = await this.approval?.ask(caller, card, AbortSignal.any([signal, service.askingSignal(id)]), at, hooks); }
+    catch (error) { failure = error; }
+    if ((answer === "approved" || answer === "denied") && !pressed) await service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint });
+    else if (answer === undefined && failure !== undefined) service.cancel(id, failure instanceof HouseholdError ? failure.message : "Approval could not be completed. Nothing was sent.", failure);
+    else if (answer === undefined) {
+      // A card that closed unanswered as its time ran out: expired now, not when its timer comes round.
+      service.expireIfDue(id);
+      // No chat could show it (the bot in no channel, a chat gone): nothing could approve this, so it ends now with
+      // why. Not when it was decided or withdrawn meanwhile, nor when Household stops (it waits for the next start).
+      if (this.approval && !signal.aborted && !service.askingSignal(id).aborted) service.cancel(id, MAIL_NO_CHAT);
+    }
+  }
+  /** How the bot's call ends: what its record says; still waiting as Household stops, its call is told so. */
+  private finish(caller: PetIdentity, end: ApprovalEnd, asked: boolean): MailSendView {
+    if ((end.record.state === "pending" || end.record.state === "preparing") && end.error instanceof HouseholdError) throw end.error;
+    // Every end of an email the owner was asked about goes on its card.
+    const card = asked ? mailCardOf(end.record) : undefined;
+    if (card) {
+      try { this.approval?.settled?.(caller, card, (ref) => this.writes?.service.cardEnded(end.record.id, ref)); } catch { /* the email's record is what counts */ }
+    }
+    return mailSendOf(end.record)!;
+  }
+  /**
+   * The connection an email is sent through, as it was asked on: still there, its bot still bound to it, still the same
+   * (`accountOf`: a saved change of its server, account, sender, display name or folders makes another), still sending.
+   */
+  private sendConnection(context: ApprovalContext): Connection {
+    const c = this.allowed({ house: context.house, pet: context.agent }, context.connection ?? "");
+    if (this.accountOf(c) !== context.accountId) throw new HouseholdError("This mail connection changed since the email was asked for (its server, account, sender or folders), so it was not sent. Nothing was sent.");
+    if (this.sendingOff(c)) throw new HouseholdError("Sending is turned off for this mail connection now, so the email was not sent. Nothing was sent.");
+    return c;
+  }
+  /** How an approved email is carried out, from its record alone: by name, whatever run decides it. */
+  private sendExecutor(): ApprovalExecutor {
+    return {
+      authorize: (context) => { this.sendConnection(context); },
+      execute: (context, content, blobs, signal) => this.executeSend(context, content as MailSendContent, blobs, signal),
+    };
+  }
+  /**
+   * An email sent, from what was approved: composed with its record's id as seed (the same message, byte for byte, as
+   * was composed when it was asked), sent to its every recipient (Bcc in the envelope only), then a copy appended to
+   * Sent. Nothing reached the server (the connection changed, the bot's access ended, the composition failed, SMTP refused
+   * it before its data): `NotDone`. SMTP may have taken it (the driver failed, the data cut off): it may have been sent,
+   * never sent again. A copy that can't be saved is said with the email sent, never a reason to send again.
+   */
+  private async executeSend(context: ApprovalContext, content: MailSendContent, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown> {
+    let c: Connection, raw: string | undefined;
+    const wire = SEND.request(content, context.id, blobs) as MailSendWire;
+    let combined: AbortSignal | undefined;
+    try {
+      c = this.sendConnection(context);
+      combined = this.signal(c.id, signal);
+      combined.throwIfAborted();
+      raw = composedRaw(await this.driver(c, "compose", wire.compose, combined));
+      this.sendConnection(context); combined.throwIfAborted();
+      if (!raw) throw new HouseholdError("The email could not be composed.");
+    } catch (error) {
+      throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "The send was stopped: its bot lost its access, or Household is stopping."} Nothing was sent.`);
+    }
+    let result: Partial<MailDelivery>;
+    try { result = delivered(await this.driver(c, "send", { raw, recipients: wire.recipients }, combined)); }
+    catch { result = { delivery: "unknown", error: "mail" }; }
+    if (result.delivery === "not-sent") throw new NotDone(mailErrorText(result.error ?? "mail"));
+    if (result.delivery !== "sent") throw new MayHaveHappened("SMTP may have accepted the message. Do not automatically resend; inspect Sent and confirm delivery first.");
+    // Accepted: never sent again, whatever its copy does.
+    if (!c.sentFolder) return { delivery: "sent", sentCopy: "none" };
+    try {
+      combined.throwIfAborted(); this.sendConnection(context);
+      await this.driver(c, "append", { mailbox: c.sentFolder, raw }, combined);
+      return { delivery: "sent", sentCopy: "saved" };
+    } catch {
+      return new DoneWithDetail({ delivery: "sent", sentCopy: "failed" }, "SMTP accepted this message, but its Sent copy could not be confirmed. Do not send it again.");
+    }
+  }
+  /** Work under way through every connection stops; an email waiting for its owner is the approvals' service's to keep. */
+  stop() {
+    this.stopped = true;
+    // Ended as Household stops (an email waiting for its owner waits on, the next start keeps it; one this run carries
+    // ends saying Household restarted), whichever of the approvals' service and this stops first.
+    for (const id of this.sending.keys()) this.writes?.service.withdraw(id, true);
+    for (const controller of this.active.values()) controller.abort();
+    this.active.clear();
+  }
 }
