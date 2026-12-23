@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 import { ApprovalService, NOT_WHAT_WAS_SHOWN, RESTORED_REFUSALS, restoredCheck, type RestoredCheckDeps } from "../../src/app/approvals";
-import { ConnectorWrites, oldCardClosing, type DurableWrite } from "../../src/app/connector-writes";
+import { bareClosing, ConnectorWrites, oldCardClosing, type DurableWrite } from "../../src/app/connector-writes";
 import type { ApprovalBlob, ApprovalContext, ApprovalOperationDescriptor } from "../../src/core/approval-records";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
 import { basisBlobs, EXPORTED_DETAIL, scrubExportedApprovals, type RunLineage, type StoredApproval } from "../../src/infra/approval-store";
@@ -230,12 +230,36 @@ test("an old card closed after a restore says the record's own reason, never its
     if (how === "exported") {
       // Nothing of what it showed is left: its headline and its reason only, never its parameters rebuilt as raw fields.
       expect(closing).toEqual({ text: `<b>Make this change in Test?</b>\n\n${EXPORTED_DETAIL}`, line: EXPORTED_DETAIL });
+      // Nor on the admin's Approvals: no preview of its own, so no parameters shown as fields.
+      expect(after.writes.previewOf(ended)).toBeUndefined();
     } else {
       expect(closing.line).toBe("Not changed: Restored from a backup or another install; nothing was done.");
       expect(closing.text).toContain("Send a text");
     }
     after.close();
   }
+});
+
+test("a change cancelled at its decision (a check after the owner's approval in the admin): its old card says why, and where it was decided", async () => {
+  const { dir, lineage, record } = await waitingAcrossRestart();
+  const after = durable(dir);
+  after.claim(lineage);
+  after.service.adopt(() => undefined);
+  after.refuse("This connection changed since the change was asked for. Nothing was done.");
+  await after.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint });
+  await waitFor(() => after.store.approvals.get(record.id)!.state === "cancelled");
+  const ended = after.store.approvals.get(record.id)!;
+  expect(after.writes.closing(ended, "UTC")!.line).toBe(`Not changed: ${ended.detail} · decided in the admin`);
+  after.close();
+});
+
+test("an old card closed from its record alone escapes its headline: what a bot wrote never reads as the card's own HTML", () => {
+  const record = { state: "cancelled", detail: "Exported <b>while</b> it waited & more", cards: [], decidedBy: undefined } as unknown as StoredApproval;
+  const closing = bareClosing(record, { headline: "Send an email to <a@b.c> & <i>co</i>?", format: "html" }, "run-now", Date.now(), "UTC");
+  expect(closing.text).toBe("<b>Send an email to &lt;a@b.c&gt; &amp; &lt;i&gt;co&lt;/i&gt;?</b>\n\nExported &lt;b&gt;while&lt;/b&gt; it waited &amp; more");
+  expect(closing.line).toBe("Exported <b>while</b> it waited & more");
+  // A plain card's text is plain: nothing escaped, nothing to interpret.
+  expect(bareClosing(record, { headline: "Send <x> & y?", format: "plain" }, "run-now", Date.now(), "UTC").text).toBe("Send <x> & y?\n\nExported <b>while</b> it waited & more");
 });
 
 test("degraded: a connector declared but not made keeps its changes waiting, a decision refused (not working, 409); once it is made, approvable", async () => {

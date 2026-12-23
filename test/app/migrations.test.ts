@@ -1,7 +1,7 @@
 import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { backfillIncarnations, backUpBeforeMigrating, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
 import { INBOX_RENAMES_KEY } from "../../src/app/house-inboxes";
@@ -189,6 +189,16 @@ async function backUpAndRestore() {
   chmodSync(join(dir!, "household.db"), 0o644);
   expect(backUpBeforeMigrating(paths, { now: new Date("2026-11-08T11:00:00Z") }).dir).toBeUndefined();
   expect(statSync(join(dir!, "household.db")).mode & 0o777).toBe(0o600);
+  // A link in the backups' folder is never followed: what it points to keeps its mode.
+  const elsewhere = join(tempDir(), "elsewhere");
+  writeFileSync(elsewhere, "x");
+  chmodSync(elsewhere, 0o644);
+  symlinkSync(elsewhere, join(dir!, "link"));
+  symlinkSync(elsewhere, join(dir!, "..", "linked-backup"));
+  backUpBeforeMigrating(paths, { now: new Date("2026-11-08T11:30:00Z") });
+  expect(statSync(elsewhere).mode & 0o777).toBe(0o644);
+  rmSync(join(dir!, "link"));
+  rmSync(join(dir!, "..", "linked-backup"));
   expect(listBackups(paths)).toHaveLength(1);
 
   const aside = restoreBackup(paths, "pre-migrate-20261108T100000Z", new Date("2026-11-08T12:00:00Z"));

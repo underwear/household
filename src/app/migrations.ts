@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseDocument } from "yaml";
 import { createHmac } from "node:crypto";
@@ -338,16 +338,18 @@ export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "databas
 
 /**
  * The backups an older Household kept (a database copied with the umask) made their owner's alone: each folder 0700,
- * each file in it 0600. One that can't be (another user's) stays as it is: a start never stops for it.
+ * each file in it 0600 (a link, in the backups or in one of them, is left as it is). One that can't be (another user's) stays as it is: a start never stops for it.
  */
 function privateBackups(root: string): void {
   for (const name of readdirSync(root)) {
     const dir = join(root, name);
     try {
-      if (!statSync(dir).isDirectory()) continue;
+      // A link is never followed: only a real folder, and only the real files in it.
+      if (!lstatSync(dir).isDirectory()) continue;
       chmodSync(dir, 0o700);
       for (const file of readdirSync(dir)) {
-        try { chmodSync(join(dir, file), 0o600); } catch { /* not ours to change */ }
+        const path = join(dir, file);
+        try { if (lstatSync(path).isFile()) chmodSync(path, 0o600); } catch { /* not ours to change */ }
       }
     } catch { /* not ours to change */ }
   }

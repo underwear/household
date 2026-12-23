@@ -1972,8 +1972,8 @@ test("export: no change waiting for approval leaves with it: in the archive's da
   const record = (id: string, state: "preparing" | "pending" | "executing" | "done") => ({
     id, provider: "connector:google", operation: "gmail.drafts.send", operationVersion: 1, house: "work", agent: "sibling", incarnation: "life-1", connection: "c1",
     accountId: "subject-1", account: "me@example.org", policy: "approval" as const, durable: true, keyNamespace: "writes" as const, idempotencyKey: `key-${id}`, requestHash: "h",
-    params: {}, basis: `{"v":1,"marker":"basis-of-${id}","pad":"${"x".repeat(6000)}","tail":"end-of-${id}","blobs":[{"type":"text/plain","size":1,"sha256":"x"}]}`, fingerprint: "fp", state, cards: [], run: store.approvals.run,
-    createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: {},
+    params: { text: `params-of-${id}` }, basis: `{"v":1,"marker":"basis-of-${id}","pad":"${"x".repeat(6000)}","tail":"end-of-${id}","blobs":[{"type":"text/plain","size":1,"sha256":"x"}]}`, fingerprint: "fp", state, cards: [], run: store.approvals.run,
+    createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: { preview: { kind: "message", what: "an email", to: "ann", text: `preview-of-${id}`, shown: [] }, label: "Gmail" },
   });
   for (const [id, state] of [["a-preparing", "preparing"], ["a-pending", "pending"], ["a-executing", "executing"], ["a-done", "done"]] as const) store.approvals.insert(record(id, state));
   store.close();
@@ -1982,14 +1982,19 @@ test("export: no change waiting for approval leaves with it: in the archive's da
   const dir = tempDir();
   await unpackFile(file, dir, 1e9);
   const db = new Database(join(dir, "household.db"), { readonly: true });
-  const rows = db.query<{ id: string; state: string; basis: string | null; detail: string | null }, []>("SELECT id, state, basis, detail FROM approvals ORDER BY id").all();
+  const rows = db.query<{ id: string; state: string; basis: string | null; detail: string | null; params: string; data: string }, []>("SELECT id, state, basis, detail, params, data FROM approvals ORDER BY id").all();
   db.close();
+  // Nor what it would send in any other column: its parameters and its preview are gone too.
+  expect(rows.map(({ id, params, data }) => [id, params, data])).toEqual([
+    ["a-done", JSON.stringify({ text: "params-of-a-done" }), expect.stringContaining("preview-of-a-done")],
+    ["a-executing", "null", "{}"], ["a-pending", "null", "{}"], ["a-preparing", "null", "{}"],
+  ]);
   expect(rows.map(({ id, state, basis }) => [id, state, basis === null])).toEqual([["a-done", "done", false], ["a-executing", "unknown", true], ["a-pending", "cancelled", true], ["a-preparing", "cancelled", true]]);
   expect(rows.find(({ id }) => id === "a-pending")!.detail).toContain("Exported while it waited");
   // Nothing of a scrubbed basis is left in the copy's bytes (free pages included); an ended one keeps its own.
   const bytes = readFileSync(join(dir, "household.db")).toString("latin1");
   expect(bytes).toContain("basis-of-a-done");
-  for (const id of ["a-preparing", "a-pending", "a-executing"]) for (const piece of [`basis-of-${id}`, `end-of-${id}`]) expect(bytes).not.toContain(piece);
+  for (const id of ["a-preparing", "a-pending", "a-executing"]) for (const piece of [`basis-of-${id}`, `end-of-${id}`, `params-of-${id}`, `preview-of-${id}`]) expect(bytes).not.toContain(piece);
   // Blobs are never in an export: their store is not in the archive.
   expect(readdirSync(dir)).not.toContain("approval-blobs.db");
   // The household it was exported from keeps its own as they are.

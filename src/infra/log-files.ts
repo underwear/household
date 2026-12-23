@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, fchmodSync, fstatSync, openSync, readSync, renameSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, fchmodSync, fstatSync, lstatSync, openSync, readSync, renameSync, writeSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { NO_LOG, type LogCursor } from "../core/log-cursor";
 
@@ -19,6 +19,8 @@ const PRIVATE_LOG = 0o600;
 export class RotatingLog {
   private fd: number | undefined;
   private size = 0;
+  /** Whether its old generations were made private once (an older Household made them with the umask). */
+  private tightened = false;
 
   constructor(
     private readonly path: string,
@@ -56,6 +58,12 @@ export class RotatingLog {
     // One an older Household made with the umask: tightened. Another user's stays as it is; the log goes on.
     try { fchmodSync(this.fd, PRIVATE_LOG); } catch { /* not ours to change */ }
     this.size = fstatSync(this.fd).size;
+    if (this.tightened) return;
+    this.tightened = true;
+    for (let n = 1; n <= this.rotation.keep; n++) {
+      const old = generation(this.path, n);
+      try { if (lstatSync(old).isFile()) chmodSync(old, PRIVATE_LOG); } catch { /* none yet, or not ours to change */ }
+    }
   }
 
   private rotate(): void {
