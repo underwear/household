@@ -6,8 +6,6 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { basename, join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
-
-const dedicatedAuthRoot = (configFile: string) => credentialRoot(configFile, codexSubscription);
 import { parseManifest, sideworkerBackupStamp, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
 import { exportHousehold } from "../../src/app/export";
@@ -27,6 +25,8 @@ import { searchHistory } from "../../src/infra/history-store";
 import { v22Database } from "../infra/v22-database";
 import { setWorkers, storedWorkers } from "../agent-records-helpers";
 import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
+
+const dedicatedAuthRoot = (configFile: string) => credentialRoot(configFile, codexSubscription);
 
 const SIBLING = "household.work.sibling";
 const HOME = `${SIBLING}.home`;

@@ -24,7 +24,7 @@ import { claudeCodeTmux } from ".";
 export const SIGNIN_HOSTS = ["platform.claude.com", "api.anthropic.com", "claude.ai", "claude.com"].map((host) => ({ host, port: 443 }));
 
 /** What the owner sees of a sign-in: whose it is and until when. */
-export interface SigninInfo extends ClaudeAccount {
+export interface ClaudeSigninInfo extends ClaudeAccount {
   /** When its current token runs out (renewed well before), and when the sign-in itself ends (epoch ms). */
   expiresAt: number;
   endsAt?: number;
@@ -78,7 +78,7 @@ export class SigninStore {
     return parseCredentials(text);
   }
 
-  async info(name: string): Promise<SigninInfo | undefined> {
+  async info(name: string): Promise<ClaudeSigninInfo | undefined> {
     try {
       const account = JSON.parse(await readFile(join(this.folder(name), "account.json"), "utf8")) as ClaudeAccount & { renewedAt?: number };
       const credentials = await this.credentials(name);
@@ -89,7 +89,7 @@ export class SigninStore {
   }
 
   /** `info`, read now (two small files): for the key list, which is built in one go. */
-  infoNow(name: string): SigninInfo | undefined {
+  infoNow(name: string): ClaudeSigninInfo | undefined {
     try {
       const folder = this.folder(name);
       const account = JSON.parse(readFileSync(join(folder, "account.json"), "utf8")) as ClaudeAccount & { renewedAt?: number };
@@ -347,7 +347,7 @@ export const REMIND_DAYS = 5;
  * Today's reminder for sign-in `key` (its bots' chats say it), or undefined: none until its last days, one a day
  * then (`last`: the day of the one said before, `YYYY-MM-DD`), and one when it has ended.
  */
-export function signinReminder(key: string, info: Pick<SigninInfo, "endsAt" | "email">, now: number, last: string | undefined): { day: string; text: string } | undefined {
+export function signinReminder(key: string, info: Pick<ClaudeSigninInfo, "endsAt" | "email">, now: number, last: string | undefined): { day: string; text: string } | undefined {
   if (info.endsAt === undefined) return undefined;
   const day = new Date(now).toISOString().slice(0, 10);
   if (last === day) return undefined;

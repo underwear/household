@@ -8,8 +8,12 @@ import { SubscriptionKeys } from "../../src/app/subscription-keys";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
-import { credentialSourceOf, type CredentialSource, type CredentialKeys, type LiveCredentialSource } from "../../src/core/credential-source";
+import { namesSource, type CredentialSource, type CredentialKeys, type LiveCredentialSource } from "../../src/core/credential-source";
+import type { AgentKey } from "../../src/core/keys";
 import { tempDir } from "../helpers";
+
+/** The registered source whose sign-in `key` names, as the daemon and the backup tell it (`namesSource`). */
+const credentialSourceOf = (sources: readonly CredentialSource[], key: Pick<AgentKey, "provider" | "value">) => sources.find((source) => namesSource(source, key));
 
 const noKeys: CredentialKeys = { find: async () => undefined, add: async () => {}, update: async () => {} };
 

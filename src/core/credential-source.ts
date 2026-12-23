@@ -169,9 +169,3 @@ export interface CredentialSource {
 /** Whether `key` names one of `source`'s sign-ins: a key of its provider whose value is its marker. */
 export const namesSource = (source: Pick<CredentialSource, "provider" | "marker">, key: Pick<AgentKey, "provider" | "value">): boolean =>
   key.provider === source.provider && key.value.startsWith(source.marker.prefix);
-
-/** The source among `sources` whose sign-in `key` names; undefined for a credential, or a sign-in none keeps. */
-export function credentialSourceOf<S extends Pick<CredentialSource, "provider" | "marker">>(sources: Iterable<S>, key: Pick<AgentKey, "provider" | "value">): S | undefined {
-  for (const source of sources) if (namesSource(source, key)) return source;
-  return undefined;
-}
