@@ -329,12 +329,21 @@ test("a home a cut-off restore left half extracted is said by doctor, and remove
   cut.fail();
   const home = half("homes");
   const skills = half("house-skills");
+  // Its working copy too (the archive it unpacked): while it is cut off, a start and an export refuse, so neither is said.
+  const copy = newStaging(stateDir, "import", "f".repeat(32));
+  writeFileSync(join(copy, "household.yaml"), "keys");
   const said = backupFindings(stateDir, T0, dead).map(({ text }) => text);
-  expect(said).toContain(`backup: a restore that stopped left part of a home at ${home} (3 MB): the next export, import, start or \`house import --abandon\` removes it`);
-  expect(said).toContain(`backup: a restore that stopped left part of a home at ${skills} (3 MB): the next export, import, start or \`house import --abandon\` removes it`);
+  const removes = "`house import --abandon`, or the restore run again to its end (`house import --force <file>`), removes it";
+  expect(said).toContain(`backup: a restore that stopped left part of a home at ${home} (3 MB): ${removes}`);
+  expect(said).toContain(`backup: a restore that stopped left part of a home at ${skills} (3 MB): ${removes}`);
+  expect(said).toContain(`backup: a backup or restore that stopped left its working copy at ${copy} (it holds the config's keys and every home): ${removes}`);
+  expect(() => refuseStartForBackup(stateDir, T0, dead)).toThrow("a restore stopped midway");
+  expect(() => takeBackupLock(stateDir, "export", { now: () => T0, alive: dead })).toThrow("a restore stopped midway");
   const lines: string[] = [];
   abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
-  expect(existsSync(home) || existsSync(skills)).toBe(false);
+  expect(existsSync(home) || existsSync(skills) || existsSync(copy)).toBe(false);
+  expect(lines).toContain("removed the cut-off restore's working copy");
+  expect(backupFindings(stateDir, T0, dead)).toEqual([]);
   expect(lines).toContain(`removed what a cut-off restore left of a home: ${home}`);
   // A home it did replace: said so, at the end too.
   expect(lines.at(-1)).toBe("abandoned: Household is as it was before the restore, but for the homes it replaced (above)");
@@ -514,4 +523,12 @@ test("a daemon's copy for an export through it is no left-over while that export
   mkdirSync(join(stateDir, "backup-staging", `save-${lock.nonce}-ab12`), { recursive: true });
   expect(backupFindings(stateDir, T0, alive).filter(({ text }) => text.includes("working copy"))).toEqual([]);
   lock.release();
+});
+
+test("a working copy left beside a lock that cannot be read is removed once that lock is cleared: doctor says so, not that a start removes it", () => {
+  const stateDir = tempDir();
+  const copy = newStaging(stateDir, "export", "e".repeat(32));
+  writeFileSync(join(stateDir, "backup.lock"), "not json");
+  expect(() => refuseStartForBackup(stateDir, T0, dead)).toThrow("cannot be read");
+  expect(backupFindings(stateDir, T0, dead).map(({ text }) => text)).toContain(`backup: a backup or restore that stopped left its working copy at ${copy} (it holds the config's keys and every home): once the lock is cleared (\`house import --abandon --yes\`, above), the next export, import or start removes it`);
 });
