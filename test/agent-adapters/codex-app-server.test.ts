@@ -98,6 +98,21 @@ test("Codex progress preserves call identity, ignores assistant chatter, and clo
   expect(translatePacket({ method: "turn/completed", params: { turn: { id: "t1", status: "interrupted" } } })).toEqual([{ kind: "dialog-closed" }, { kind: "turn-finished", turn: "t1", text: "" }]);
 });
 
+test("a Codex packet's field of the wrong type reads as missing, and a control reply that doesn't match reads as none", async () => {
+  expect(translatePacket({ method: "item/started", params: { turnId: "t1", item: { type: "userMessage", content: [null, { type: "text", text: "hi" }] } } }))
+    .toEqual([{ kind: "dialog-closed" }, { kind: "prompt-accepted", text: "hi", turn: "t1" }]);
+  expect(translatePacket({ method: "item/completed", params: { item: { type: "fileChange", id: "f1", changes: "a.txt" } } })).toMatchObject([{ kind: "dialog-closed" }, { kind: "tool-finished", tool: "file changes", call: "f1" }]);
+  expect(translatePacket({ method: "turn/completed", params: { turn: "t1", lastMessage: 7 } })).toEqual([{ kind: "dialog-closed" }, { kind: "turn-finished", turn: "", text: "" }]);
+  expect(askOf({ ...approval, params: { ...approval.params, reason: 7 } })).toEqual({ kind: "permission", tool: "command", detail: "git status", input: "call1" });
+  // A secret question stays off the chat whatever its flag's type.
+  expect(askOf({ id: 1, method: "tool/requestUserInput", params: { questions: [{ id: "a", question: "Key?", isSecret: "yes", options: [{ label: "A" }] }] } })).toBeUndefined();
+  const exec = (output: string) => async () => ({ ok: true, output });
+  expect(await codexAppServer.isReady(exec(JSON.stringify({ ready: "yes" })))).toEqual({ ready: false });
+  expect(await codexAppServer.dialogVisible(exec(JSON.stringify({ ready: true, dialog: "yes" })))).toBeUndefined();
+  expect(await codexAppServer.send(exec(JSON.stringify({ ready: true, dialog: false, sent: "yes" })), "hi", () => true)).toEqual({ status: "stuck", reason: "Codex did not acknowledge the input" });
+  await expect(codexAppServer.listModels!(exec(JSON.stringify({ authType: "apiKey", accountId: null, models: [{ id: "gpt-6-sol" }] })), { name: "api", provider: "openai", value: "sk-test-key" })).rejects.toThrow("unavailable for this account");
+});
+
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
 test("bridge runs protocol in child, preserves dialogs, sends safely, interrupts and resumes persisted thread", async () => {
