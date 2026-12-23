@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import type { ChatEntryView, ChatPageView } from "../api";
 
 /** A message's number in its channel (`m42`: 42); undefined for any other id. */
@@ -154,11 +155,11 @@ export const PAGE_CLOCK: PollClock = { setTimeout: (run, ms) => window.setTimeou
 export const AGENTS_EVERY_MS = 12_000;
 
 /**
- * Keeps a list current: `read` now, then every `everyMs` while the tab is visible (a hidden tab waits); `again` reads
- * at once (after a send or a press, which may start or end a run), or, while the tab is hidden, as soon as it is shown
- * (`shown`). One read at a time; `stop` ends it.
+ * Keeps a list current: `read` now (`now`; else first after `everyMs`), then every `everyMs` while the tab is visible
+ * (a hidden tab waits); `again` reads at once (after a send or a press, which may start or end a run), or, while the
+ * tab is hidden, as soon as it is shown (`shown`). One read at a time; `stop` ends it.
  */
-export function followAgents(read: () => Promise<void>, clock: PollClock, visible: () => boolean, everyMs = AGENTS_EVERY_MS): { again(): void; shown(): void; stop(): void } {
+export function followAgents(read: () => Promise<void>, clock: PollClock, visible: () => boolean, everyMs = AGENTS_EVERY_MS, now = true): { again(): void; shown(): void; stop(): void } {
   let timer: unknown, reading = false, queued = false, stopped = false, due = false;
   const schedule = () => { if (!stopped) timer = clock.setTimeout(() => { timer = undefined; if (visible()) run(); else schedule(); }, everyMs); };
   const run = () => {
@@ -171,10 +172,31 @@ export function followAgents(read: () => Promise<void>, clock: PollClock, visibl
       if (queued) { queued = false; run(); } else schedule();
     });
   };
-  run();
+  if (now) run();
+  else schedule();
   return {
     again: () => { if (visible()) run(); else due = true; },
     shown: () => { if (due && visible()) { due = false; run(); } },
     stop: () => { stopped = true; if (timer !== undefined) clock.clearTimeout(timer); },
   };
+}
+
+/** How often a page that shows bots' states reads them again (a VM paused for a backup, stopped, started meanwhile). */
+export const STATES_EVERY_MS = 10_000;
+
+/**
+ * Keeps the bots' states a page shows current while it is open (`refresh`: the app's read of the workspaces): every
+ * STATES_EVERY_MS while the tab is visible, never at once (the page was just read). `stop` ends it.
+ */
+export const followStates = (refresh: () => Promise<void>, clock: PollClock, visible: () => boolean) =>
+  followAgents(refresh, clock, visible, STATES_EVERY_MS, false);
+
+/** `followStates` for as long as the component using it is shown, on the page's clock; the latest `refresh` is read. */
+export function useFollowedStates(refresh: () => Promise<void>): void {
+  const latest = useRef(refresh);
+  latest.current = refresh;
+  useEffect(() => {
+    const following = followStates(() => latest.current(), PAGE_CLOCK, () => document.visibilityState === "visible");
+    return () => following.stop();
+  }, []);
 }
