@@ -12,7 +12,7 @@ import { runConnectors } from "../../src/cli/connectors";
 import { spyOn } from "bun:test";
 
 /** What the fake steps of the Google connector do now: fail, or go on as the real one. */
-interface Failing { build?: boolean; setHouses?: boolean; stop?: boolean; tools?: boolean }
+interface Failing { build?: boolean; setHouses?: boolean; stop?: boolean; tools?: boolean; unreadable?: boolean }
 
 /**
  * The real kinds of connector, the Google one (the fixture's bot has a connection of it) wrapped to fail as `failing`
@@ -27,9 +27,15 @@ function kinds(failing: Failing, updated: string[]) {
       return {
         ...service,
         setHouses: (houses: House[]) => {
+          // Its saved data unreadable: what the parser says quotes it.
+          if (kind.provider === "google" && failing.unreadable) throw new SyntaxError("JSON Parse error: Unexpected identifier \"fake-stored-password\"");
           if (kind.provider === "google" && failing.setHouses) throw new Error("the Google store could not be read: refresh token fake-refresh-token");
           service.setHouses(houses);
           updated.push(kind.provider);
+        },
+        secretValues: () => {
+          if (kind.provider === "google" && failing.unreadable) throw new SyntaxError("JSON Parse error: Unexpected identifier \"fake-stored-password\"");
+          return service.secretValues();
         },
         tools: () => {
           if (kind.provider === "google" && failing.tools) throw new Error("the Google tools could not be made: access token fake-access-token");
@@ -108,6 +114,25 @@ test("a connector whose update fails: the start and reloads succeed, the others 
   }
 });
 
+test("a connector whose saved data cannot be read: the log says so once per reload, naming the error's kind, never its words", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start({ connectorKinds: kinds({ unreadable: true }, []) });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
+    const said = () => f.lines.filter((line) => line.includes("connector Google is not working"));
+    const line = "connector Google is not working: its bots' access could not be updated, so none of its bots may use it: [SyntaxError; details withheld: its saved data could not be read, and the error's words may quote it]";
+    expect(said().map((each) => each.slice(each.indexOf("connector")))).toEqual([line]);
+    await f.reload();
+    expect(said().map((each) => each.slice(each.indexOf("connector")))).toEqual([line, line]);
+    expect(f.lines.filter((each) => each.includes("fake-stored-password"))).toEqual([]);
+    // What status and doctor point to is there.
+    expect(degradedFindings((await status(f))!)[0]!.text).toContain("(the daemon's log says what failed; house reload tries again)");
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test("a connector whose tools cannot be made: the others' tools are listed, its own are not, status says so; a reload that finds them lists them", async () => {
   const f = await householdFixture();
   f.runtime.output = () => "READY";
@@ -154,7 +179,7 @@ test("a connector that cannot be made: the start succeeds, one line says so ever
     expect(ofKind(await toolNames(f), "google")).toEqual([]);
     expect(ofKind(await toolNames(f), "mail").length).toBeGreaterThan(0);
     // Its error's words withheld from the log: its own secrets could not be read to redact them.
-    expect(f.lines.some((line) => line.includes(`connector Google is not working: ${reason}: [details withheld`))).toBe(true);
+    expect(f.lines.filter((line) => line.includes(`connector Google is not working: ${reason}`)).map((line) => line.slice(line.indexOf("connector")))).toEqual([`connector Google is not working: ${reason}: [Error; details withheld: it could not be made, so its secrets are unknown, and the error's words may quote them]`]);
     // `house connector ls`: why it is not working, alone.
     await runConnectors(f.paths, "connector", ["ls", FIXTURE.house], {});
     expect(said.filter((line) => line.startsWith("Google"))).toEqual([`Google (google)  not working: ${reason}`]);

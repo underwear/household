@@ -180,22 +180,27 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     fenced: (admission, signal) => gate.fenced(admission, signal),
   };
   let built: ConnectorService | undefined;
-  // Its own secrets, for the log line's redaction: none known while it could not be made (its error's words withheld).
+  // Its own secrets, for the log line's redaction: none known while it could not be made, nor while its saved data
+  // cannot be read; then the error's words are withheld (a parser's quote that data), and the log says why.
   const secrets = () => {
-    if (!built) throw new Error("its saved data could not be read");
-    return built.secretValues();
+    if (!built) throw new HouseholdError("it could not be made, so its secrets are unknown, and the error's words may quote them");
+    try { return built.secretValues(); } catch { throw new HouseholdError("its saved data could not be read, and the error's words may quote it"); }
   };
-  const degrade = (reason: string, error: unknown) => {
+  /** Marks it degraded; logs why, unless `quiet` (a failure the log has just been told). */
+  const degrade = (reason: string, error: unknown, quiet = false) => {
     health.degrade(key, what, reason);
-    report(`${what} is not working: ${reason}`, error, secrets);
+    if (!quiet) report(`${what} is not working: ${reason}`, error, secrets);
   };
   const notWorking = () => new ConnectorNotWorking(`${what} is not working now (house doctor says why): try again once it works`);
-  const made = (): ConnectorService | undefined => {
+  const made = (quiet = false): ConnectorService | undefined => {
     if (built) return built;
-    try { built = kind.build(closing); } catch (error) { degrade(TROUBLE.start, error); }
+    try { built = kind.build(closing); } catch (error) { degrade(TROUBLE.start, error, quiet); }
     return built;
   };
   made();
+  // The first update comes with the start's reload, right after the attempt above: one that failed again then is not
+  // logged a second time; each later reload's attempt is.
+  let justTried = !built;
   /** Its own admin paths, answered with why while it could not be made. */
   const own = new RegExp(`^/api/houses/[^/]+/connectors/${kind.provider}(?:/|$)`);
   const routes: ConnectorRoutes = Object.assign(async (request: Request) => {
@@ -219,7 +224,8 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     provider: kind.provider,
     label: kind.label,
     setHouses: (houses) => {
-      const service = made();
+      const service = made(justTried);
+      justTried = false;
       if (!service) return;
       try {
         service.setHouses(houses);

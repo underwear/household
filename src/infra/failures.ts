@@ -12,6 +12,17 @@ export function describeError(error: unknown): string {
   }
 }
 
+/**
+ * What the log keeps of an error whose words cannot be redacted (`why`: what made that impossible): its kind (its
+ * class's name, a fixed word) and why, never its words. `why` is said only when it is a `HouseholdError`, whose
+ * message is written for the owner; any other's could quote what it failed on.
+ */
+export function withheldDetails(error: unknown, why: unknown): string {
+  let kind = "an error";
+  try { if (error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(error.name)) kind = error.name; } catch { /* a name that cannot be read: just "an error" */ }
+  return `[${kind}; details withheld: ${why instanceof HouseholdError ? why.message : "they could not be redacted"}]`;
+}
+
 /** Where an owner-facing failure is logged, and every stored credential to mask in it first. */
 export interface FailureSink {
   log(line: string): void;

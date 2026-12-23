@@ -187,12 +187,16 @@ test("a connector's failure is logged redacted of its own secrets; while it coul
   const secretsSeen: (readonly string[] | "unreadable")[] = [];
   const bad = fakeKind("slack", { setHouses: true });
   const unmade = fakeKind("google", { build: true });
-  buildConnectors({ ...options(false), failed: (text, _error, secrets) => {
+  const connectors = buildConnectors({ ...options(false), failed: (text, _error, secrets) => {
     logged.push(text);
     try { secretsSeen.push(secrets()); } catch { secretsSeen.push("unreadable"); }
-  } }, [bad.kind, unmade.kind]).forEach((connector) => connector.setHouses([HOUSE]));
-  expect(logged).toEqual(["connector Fake google is not working: it could not be started, so its bots can't use it", "connector Fake slack is not working: its bots' access could not be updated, so none of its bots may use it", "connector Fake google is not working: it could not be started, so its bots can't use it"]);
-  expect(secretsSeen).toEqual(["unreadable", ["slack-token-value"], "unreadable"]);
+  } }, [bad.kind, unmade.kind]);
+  // The start's reload, right after the first attempt, tries again without a second line; each later reload says so.
+  connectors.forEach((connector) => connector.setHouses([HOUSE]));
+  expect(logged).toEqual(["connector Fake google is not working: it could not be started, so its bots can't use it", "connector Fake slack is not working: its bots' access could not be updated, so none of its bots may use it"]);
+  connectors.forEach((connector) => connector.setHouses([HOUSE]));
+  expect(logged.slice(2)).toEqual(["connector Fake slack is not working: its bots' access could not be updated, so none of its bots may use it", "connector Fake google is not working: it could not be started, so its bots can't use it"]);
+  expect(secretsSeen).toEqual(["unreadable", ["slack-token-value"], ["slack-token-value"], "unreadable"]);
 });
 
 test("a connector's update is all or nothing: one that fails as it reads changes nothing, and the next sees the callers lost since the last it took", () => {
