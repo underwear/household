@@ -116,8 +116,8 @@ export interface ConnectorOptions {
 /** What a kind's service is reached by: the `Connector` it is, but for its name. */
 export type ConnectorService = Omit<Connector, "provider" | "label">;
 
-/** A service and what the daemon reaches it by. */
-function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing" | "ending"> & { accounts(caller: PetIdentity): { id: string }[]; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
+/** A service and what the daemon reaches it by (tests make a kind over fakes with it). */
+export function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing" | "ending"> & { accounts(caller: PetIdentity): { id: string }[]; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
   service: S, routes: (service: S) => ConnectorRoutes, tools: (service: S) => McpTool<PetIdentity>[],
 ): ConnectorService {
   return {
