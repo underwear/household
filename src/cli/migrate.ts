@@ -12,6 +12,7 @@ import { holdInstanceLock, type InstanceLock } from "../infra/instance-lock";
 import { installKey, installKeyFile } from "../infra/secrets";
 import { noSuchForm } from "./usage";
 import { api } from "./commands";
+import { refuseMigrationForBackup } from "../app/backup-guard";
 
 export const MIGRATE_USAGE = `  house migrate                  where the config and the database stand against this Household, and what is to run
                                  (the daemon runs it when it starts, after copying both aside)
@@ -35,9 +36,15 @@ function show(report: MigrationReport, json: boolean | undefined): void {
 }
 
 /** `house migrate …`; false when `command` is not migrate. */
-/** The daemon's own lock (`infra/instance-lock.ts`), held while a migration or its restore changes the data. */
+/**
+ * The daemon's own lock (`infra/instance-lock.ts`), held while a migration or its restore changes the data; then, in
+ * the locks' order (app/backup-guard.ts), the backup lock read: refused (the lock given up again) while a backup or
+ * restore runs, or after a restore cut off midway (`house import --force` again, or `--abandon`).
+ */
 function migrationLock(paths: Paths): InstanceLock {
-  return holdInstanceLock(paths.stateDir, { holder: "migrate", makeDir: true });
+  const lock = holdInstanceLock(paths.stateDir, { holder: "migrate", makeDir: true });
+  try { refuseMigrationForBackup(paths.stateDir); } catch (error) { lock.release(); throw error; }
+  return lock;
 }
 
 export async function runMigrate(paths: Paths, command: string | undefined, args: string[], values: { json?: boolean }): Promise<boolean> {

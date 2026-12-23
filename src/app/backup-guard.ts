@@ -158,12 +158,25 @@ export async function withBackupLocks<T>(stateDir: string, kind: LockState["kind
  * the database opened or migrated), and again once the daemon holds its socket.
  */
 export function refuseStartForBackup(stateDir: string, now = Date.now(), alive = pidAlive): void {
+  refuseForBackup(stateDir, { now, alive, next: "start", once: "start Household once it is done" });
+}
+
+/**
+ * `house migrate apply` and `house migrate restore`, under the daemon's lock (the locks' order, above): refused as a
+ * start is, with the same ways out, and while any backup or restore runs (one through a daemon too: none runs now).
+ */
+export function refuseMigrationForBackup(stateDir: string, now = Date.now(), alive = pidAlive): void {
+  refuseForBackup(stateDir, { now, alive, next: "migrate", once: "run `house migrate` again once it is done", anyLive: true });
+}
+
+/** The backup lock's refusals of a change Household's data must not see mid-backup or mid-restore (`next`: what to do then). */
+function refuseForBackup(stateDir: string, { now, alive, next, once, anyLive = false }: { now: number; alive: (pid: number) => boolean; next: string; once: string; anyLive?: boolean }): void {
   const there = readBackupLock(stateDir);
-  if (there && "unreadable" in there) throw new HouseholdError(`${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it, then start`);
+  if (there && "unreadable" in there) throw new HouseholdError(`${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it, then ${next}`);
   const state = there?.state;
   if (!state) return;
   const live = lockLive(state, now, alive);
-  if (live && (state.kind !== "export" || state.mode !== "daemon")) throw new HouseholdError(`${heldBy(state)}: start Household once it is done`);
+  if (live && (anyLive || state.kind !== "export" || state.mode !== "daemon")) throw new HouseholdError(`${heldBy(state)}: ${once}`);
   if (!live && state.phase?.name === "committing") throw new HouseholdError(cutOffRestore(state.phase));
 }
 
