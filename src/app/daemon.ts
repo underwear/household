@@ -64,7 +64,7 @@ import { HostHomeStorage, MAX_HOME } from "../infra/home-storage";
 import { basename, dirname, join } from "node:path";
 import { homeProblems, channelKey, channelName, shownKind } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
-import { HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS } from "./harness-watch";
+import { harnessMayRecover, HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS, type Recovery } from "./harness-watch";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
 import { chatSecrets, householdSecrets, redactSecrets } from "../core/redact";
@@ -2429,7 +2429,11 @@ export async function startDaemon(deps: DaemonDeps) {
         events,
         networkRequests,
         modelCatalog,
-        environment,
+        // Its owner's restart (the admin's, `house bot restart`): its bot's harness budget is whole again.
+        environment: { ...environment, restartEnvironment: (house, pet, mode, notice) => {
+          harnessWatch?.forget(house, pet);
+          return environment.restartEnvironment(house, pet, mode, notice);
+        } },
         eventLog: paths.eventLog,
         petLog: async (house, pet, source, read) => {
           const current = placed.find((item) => item.house === house && item.pet === pet && item.enabled !== false);
@@ -2518,6 +2522,8 @@ export async function startDaemon(deps: DaemonDeps) {
       return delivery.send(house, pet, { text, origin: "cli" });
     },
     "/reload": async (): Promise<ReloadReport> => {
+      // Its owner's reload: the harnesses Household gave up on are started by it, and watched again with a whole budget.
+      harnessWatch?.forgetAll();
       const warnings = await applyConfig();
       return { ...(await report()), warnings };
     },
@@ -2699,20 +2705,34 @@ export async function startDaemon(deps: DaemonDeps) {
   }) : undefined;
   // Bots and sideworkers placed to run; a scout's run is its own business (it ends with its VM).
   const watchedHarness = (house: string, pet: string) => placed.find((each) => each.house === house && each.pet === pet && each.enabled !== false && roleOf(each) !== "scout");
+  // Never one that may not run now: held (it can't run, or its workspace is paused), frozen or held for a backup's copy,
+  // being restarted, relaunched, started or closed, or deleted; nor while the runtime's storage moved (no VM step runs).
+  const harnessMay = (house: string, pet: string) => {
+    const worker = sideworkers.worker(house, pet);
+    return harnessMayRecover({
+      placed: !!watchedHarness(house, pet), held: delivery.isHeld(house, pet), workspacePaused: heldHouses.has(house),
+      backup: holds?.blocksAgent(house, pet) ?? false, restarting: relaunches.has(`${house}/${pet}`) || (environment.isRestarting?.(house, pet) ?? false),
+      workerBusy: !!worker?.starting || !!worker?.closing, active: active.name(house, pet), storageMoved: !!pets.storageMoved(),
+    });
+  };
   harnessWatch = new HarnessWatch({
     watched: () => placed.filter((each) => each.enabled !== false && roleOf(each) !== "scout"),
-    // Never a bot that may not run now: held (it can't run, or its workspace is paused), frozen or held for a backup's copy,
-    // being restarted, relaunched, started or closed, or deleted; nor while the runtime's storage moved (no VM step runs).
-    mayRecover: (house, pet) => {
-      const worker = sideworkers.worker(house, pet);
-      return !!watchedHarness(house, pet) && !delivery.isHeld(house, pet) && !heldHouses.has(house) && !(holds?.blocksAgent(house, pet) ?? false)
-        && !relaunches.has(`${house}/${pet}`) && !(environment.isRestarting?.(house, pet) ?? false) && !worker?.starting && !worker?.closing
-        && active.name(house, pet) && !pets.storageMoved();
-    },
+    mayRecover: harnessMay,
     state: (house, pet) => pets.agentState(house, pet),
-    // The normal path: a reload starts an exited VM's harness again (its session goes on), and says it started.
-    recover: async () => { await reload({ unlessFailed: true }).catch((error) => logFailure(() => `reload failed: ${loggable(error)}`)); },
-    gaveUp: (house, pet) => void chat.notice(house, pet, `${lifecycleTitle(house, pet)}: its harness keeps stopping. Household started it again ${HARNESS_RECOVERIES} times in ${HARNESS_WINDOW_MS / 60_000} minutes and leaves it stopped now; messages to it wait. Restart it once its problem is fixed: \`house bot restart ${house} ${pet}\`, or Restart on its page in the admin.`, "notice", "home").catch(() => {}),
+    // That agent alone, on the reload queue (nothing else changes its VM meanwhile), asked again there: its VM started as
+    // a reconcile starts an exited one (its session goes on), then as after any start: told it started, messages resumed.
+    recover: (house, pet) => enqueue(async (): Promise<Recovery> => {
+      const current = watchedHarness(house, pet);
+      if (!current || !harnessMay(house, pet)) return { started: false, why: "it may not run now" };
+      if (!(await pets.startExited(current, announceStopped))) return { started: false, why: "its VM is no longer as it was, or it may not launch now" };
+      delivery.restarted(house, pet); // before anything reaches the new session
+      const [start] = await announceStarted([current]);
+      if (watchedHarness(house, pet) && !delivery.isHeld(house, pet) && (!delivery.isSuspended(house, pet) || start?.ready)) delivery.resume(house, pet);
+      return { started: true };
+    }).catch((error): Recovery => ({ started: false, why: loggable(error) })),
+    // A bot and its sideworkers have one budget: spawning workers never multiplies it.
+    budgetOf: (house, pet) => `${house}/${sideworkers.worker(house, pet)?.parent ?? pet}`,
+    gaveUp: (house, pet) => void chat.notice(house, pet, `${lifecycleTitle(house, pet)}: its harness keeps stopping. Household has started this bot's harness (or its sideworkers') again ${HARNESS_RECOVERIES} times in ${HARNESS_WINDOW_MS / 60_000} minutes and leaves it stopped now; messages to it wait. Restart it once its problem is fixed: \`house bot restart ${house} ${pet}\`, or Restart on its page in the admin.`, "notice", "home").catch(() => {}),
     log: events,
     ...(deps.harnessClock ? { clock: deps.harnessClock } : {}),
   });

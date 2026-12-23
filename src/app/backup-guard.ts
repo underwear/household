@@ -1,13 +1,13 @@
 import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
-import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
+import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, partialGone, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
 import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
 import { restoreStages, settleRestoreStages, type RestoreStage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
 import type { ContainerInfo, ContainerRuntime } from "../infra/runtime";
 import { homeRestoresLeft, settleHomeRestores } from "./homes";
 import { instanceId, lineageOf, ownerOf } from "./pet-plane";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /*
  * What keeps a backup's pause from sticking, and one backup or restore at a time (infra/backup-lock.ts): the lock as
@@ -343,7 +343,8 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
     // An export's record of the archive it was writing: that archive is what it left (beside where it was to go).
     const partial = partialLeft(path);
     if (partial) {
-      if (lstatSync(partial, { throwIfNoEntry: false })) findings.push({ ok: false, text: `backup: an export that stopped left part of its archive at ${partial} (it may hold the config's keys and homes): ${removes}` });
+      const away = !lstatSync(dirname(partial), { throwIfNoEntry: false });
+      if (!partialGone(partial)) findings.push({ ok: false, text: `backup: an export that stopped left part of its archive at ${partial} (it may hold the config's keys and homes): ${away ? "its folder is not there now (a disk not mounted, say); once it is, the next export, import or start removes it" : removes}` });
       continue;
     }
     findings.push({ ok: false, text: `backup: a backup or restore that stopped left its working copy at ${path} (it holds the config's keys and every home): ${removes}` });

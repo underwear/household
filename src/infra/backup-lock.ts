@@ -248,9 +248,13 @@ export function writeFrozen(stateDir: string, record: FrozenRecord | undefined):
  */
 export function sweepStaging(stateDir: string, liveNonce?: string): void {
   for (const path of stagingLeft(stateDir, liveNonce)) {
-    // An export's record of its archive being written (`partialArchive`): that archive goes first, then the record.
+    // An export's record of its archive being written (`partialArchive`): that archive goes first, then the record, only
+    // once it is known gone (its folder there, the archive not): one on a disk not mounted now stays recorded, and said.
     const partial = partialLeft(path);
-    if (partial) rmSync(partial, { force: true });
+    if (partial) {
+      rmSync(partial, { force: true });
+      if (!partialGone(partial)) continue;
+    }
     rmSync(path, { recursive: true, force: true });
   }
   try { rmdirSync(join(stateDir, STAGING_DIR)); } catch { /* a live holder's copy is in it, or it is gone */ }
@@ -317,16 +321,28 @@ export function partialArchive(stateDir: string, target: string, nonce: string):
  * Its record goes with it.
  */
 export function finishArchive(stateDir: string, nonce: string, partial: string, target: string): void {
+  let linked = false;
   try {
     linkSync(partial, target);
-    unlinkSync(partial);
+    linked = true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "EXDEV") throw error;
+  }
+  if (linked) {
+    // The archive has its name: done, whatever comes of its partial name. One that cannot go now stays recorded, so the
+    // next export, import or start removes it (the archive itself stays, under its own name).
+    try { unlinkSync(partial); } catch { return; }
+  } else {
     if (lstatSync(target, { throwIfNoEntry: false })) throw Object.assign(new Error(`${target} exists`), { code: "EEXIST" });
     renameSync(partial, target);
   }
   rmSync(archiveRecord(stateDir, nonce), { force: true });
+}
+
+/** Whether a partial archive is known gone: its folder is there and it is not (a folder not there now proves nothing). */
+export function partialGone(partial: string): boolean {
+  return lstatSync(dirname(partial), { throwIfNoEntry: false })?.isDirectory() === true && !lstatSync(partial, { throwIfNoEntry: false });
 }
 
 /** An export that gave up: its partial archive (if there) and its record go. */

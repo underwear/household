@@ -1146,7 +1146,6 @@ export class PetPlane {
     return await this.runtime.hostFree?.() ?? null;
   }
 
-  /** One inventory normally; a concurrent VM change must not take down the read-only status view. */
   /**
    * The state of the pet's VM now, as the runtime says it (`exited`: the VM runs, but its harness's process is over);
    * undefined when there is no VM of this instance under its name.
@@ -1156,6 +1155,20 @@ export class PetPlane {
     return info && ownerOf(info) === this.owner ? info.state : undefined;
   }
 
+  /**
+   * Starts again the harness of `placed` alone, its VM running with its harness gone (`exited`): as a reconcile of that
+   * one VM does (its launch as configured, its session going on; one that cannot launch now is left), nothing else
+   * touched. Whether it started it; `onStopped` hears of a VM it stopped first (a launch that changed meanwhile).
+   */
+  async startExited(placed: PlacedPet, onStopped: (pet: { house: string; pet: string }) => Promise<void> = async () => {}): Promise<boolean> {
+    const current = await this.runtime.container(petContainer(placed.house, placed.pet));
+    if (!current || ownerOf(current) !== this.owner || current.state !== "exited") return false;
+    const { started, failed } = await this.reconcile({ wanted: [placed], inventory: [current] }, onStopped);
+    if (failed[0]) throw failed[0].error;
+    return started.includes(placed);
+  }
+
+  /** One inventory normally; a concurrent VM change must not take down the read-only status view. */
   async status(pets: PlacedPet[]): Promise<PetStatus[]> {
     let states: Map<string, string>;
     try {

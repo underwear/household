@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { abandonImport, backupAtDaemonStart, backupFindings, cleanUpAfter, Freezer, refuseStartForBackup, takeBackupLock } from "../../src/app/backup-guard";
+import { abandonImport, backupAtDaemonStart, backupFindings, cleanUpAfter, Freezer, refuseStartForBackup, stagedContents, takeBackupLock } from "../../src/app/backup-guard";
 import { withFileLock } from "../../src/infra/file-lock";
 import { instanceId } from "../../src/app/pet-plane";
-import { BackupLock, newStaging, readBackupLock, readFrozen, STALE_AFTER_MS, writeFrozen } from "../../src/infra/backup-lock";
+import { BackupLock, newStaging, partialArchive, readBackupLock, readFrozen, stagingLeft, STALE_AFTER_MS, sweepStaging, writeFrozen } from "../../src/infra/backup-lock";
 import { HostHomeStorage } from "../../src/infra/home-storage";
 import { runCommand } from "../../src/infra/process";
 import { rename } from "node:fs/promises";
@@ -531,4 +531,43 @@ test("a working copy left beside a lock that cannot be read is removed once that
   writeFileSync(join(stateDir, "backup.lock"), "not json");
   expect(() => refuseStartForBackup(stateDir, T0, dead)).toThrow("cannot be read");
   expect(backupFindings(stateDir, T0, dead).map(({ text }) => text)).toContain(`backup: a backup or restore that stopped left its working copy at ${copy} (it holds the config's keys and every home): once the lock is cleared (\`house import --abandon --yes\`, above), the next export, import or start removes it`);
+});
+
+test("what an earlier version's working copy holds is read without following a link out of it", () => {
+  const copy = join(tempDir(), "household-import-Ln1");
+  mkdirSync(copy);
+  const elsewhere = tempDir();
+  for (const name of ["a.tar", "b.tar", "c.tar"]) writeFileSync(join(elsewhere, name), "x".repeat(4096));
+  symlinkSync(elsewhere, join(copy, "volumes"));
+  writeFileSync(join(copy, "manifest.json"), "{}");
+  // The link is one entry of its own, never what it points at; and a link may hold anything: no harmless copy.
+  expect(stagedContents(copy)).toEqual({ files: 2, bytes: expect.any(Number), over: false, parts: ["homes", "the backup's list of contents"], secret: true });
+  expect(stagedContents(copy).bytes).toBeLessThan(4096);
+});
+
+test("an export's part left on a folder not there now stays recorded and said until it is gone; a record removes only its own export's part", () => {
+  const stateDir = tempDir();
+  const folder = join(tempDir(), "disk");
+  mkdirSync(folder);
+  const nonce = "a".repeat(32);
+  const partial = partialArchive(stateDir, join(folder, "x.tar.gz"), nonce);
+  writeFileSync(partial, "half an archive");
+  // The disk is gone (not mounted, say): nothing proves the part gone, so its record stays and doctor says where.
+  renameSync(folder, `${folder}-away`);
+  sweepStaging(stateDir);
+  expect(stagingLeft(stateDir)).toHaveLength(1);
+  expect(backupFindings(stateDir, T0, dead).map(({ text }) => text)).toEqual([`backup: an export that stopped left part of its archive at ${partial} (it may hold the config's keys and homes): its folder is not there now (a disk not mounted, say); once it is, the next export, import or start removes it`]);
+  // Back: the next sweep removes the part, then its record.
+  renameSync(`${folder}-away`, folder);
+  sweepStaging(stateDir);
+  expect(existsSync(partial)).toBe(false);
+  expect(stagingLeft(stateDir)).toEqual([]);
+  // A record naming another export's part (another nonce) removes nothing.
+  const other = join(folder, `.y.tar.gz.partial-${"b".repeat(32)}`);
+  writeFileSync(other, "someone else's");
+  mkdirSync(join(stateDir, "backup-staging"), { recursive: true });
+  writeFileSync(join(stateDir, "backup-staging", `export-${nonce}-archive`), other);
+  sweepStaging(stateDir);
+  expect(readFileSync(other, "utf8")).toBe("someone else's");
+  expect(stagingLeft(stateDir)).toEqual([]);
 });
