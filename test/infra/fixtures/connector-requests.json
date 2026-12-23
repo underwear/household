@@ -1,0 +1,846 @@
+{
+  "google/gmail.messages.list#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/messages?maxResults=20",
+    "params": {
+      "maxResults": 20
+    }
+  },
+  "google/gmail.messages.list#1": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/messages?q=from%3Aann%40example.test+is%3Aunread&pageToken=p-1&maxResults=5",
+    "params": {
+      "q": "from:ann@example.test is:unread",
+      "pageToken": "p-1",
+      "maxResults": 5
+    }
+  },
+  "google/gmail.messages.get#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/messages/m%201%2B%3F?format=full",
+    "params": {
+      "id": "m 1+?"
+    }
+  },
+  "google/gmail.threads.get#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/threads/t-1?format=full",
+    "params": {
+      "id": "t-1"
+    }
+  },
+  "google/gmail.labels.list#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/labels",
+    "params": {}
+  },
+  "google/gmail.drafts.list#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/drafts?maxResults=20",
+    "params": {
+      "maxResults": 20
+    }
+  },
+  "google/gmail.drafts.list#1": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/drafts?pageToken=p-2&maxResults=50",
+    "params": {
+      "pageToken": "p-2",
+      "maxResults": 50
+    }
+  },
+  "google/gmail.messages.send#0": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/messages/send",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"raw\":\"VG86IGFubkBleGFtcGxlLnRlc3QNClN1YmplY3Q6IA0KTUlNRS1WZXJzaW9uOiAxLjANCkNvbnRlbnQtVHlwZTogdGV4dC9wbGFpbjsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNCg\"}",
+    "params": {
+      "to": [
+        "ann@example.test"
+      ],
+      "subject": "",
+      "text": ""
+    }
+  },
+  "google/gmail.messages.send#1": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/messages/send",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"raw\":\"VG86IEFubiBFeGFtcGxlIDxhbm5AZXhhbXBsZS50ZXN0PiwgIkJvYiwgSnIuIiA8Ym9iQGV4YW1wbGUudGVzdD4NCkNjOiA9P1VURi04P0I_MElIUXU5QzYwTEE9Pz0gPGNjQGV4YW1wbGUudGVzdD4NCkJjYzogaGlkZGVuQGV4YW1wbGUudGVzdA0KU3ViamVjdDogPT9VVEYtOD9CPzBKL1JnTkM0MExMUXRkR0NJRDAvZUQ4OUlIUm9aWEpsPz0NCkluLVJlcGx5LVRvOiA8cGFyZW50QGV4YW1wbGUudGVzdD4NClJlZmVyZW5jZXM6IDxhQGV4YW1wbGUudGVzdD4gPHBhcmVudEBleGFtcGxlLnRlc3Q-DQpNSU1FLVZlcnNpb246IDEuMA0KQ29udGVudC1UeXBlOiBtdWx0aXBhcnQvYWx0ZXJuYXRpdmU7IGJvdW5kYXJ5PSJob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIg0KDQotLWhvdXNlaG9sZC0wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDENCkNvbnRlbnQtVHlwZTogdGV4dC9wbGFpbjsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNClRHbHVaU0J2Ym1VS2JHbHVaU0IwZDI4PQ0KLS1ob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxDQpDb250ZW50LVR5cGU6IHRleHQvaHRtbDsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNClBIQStTR2s4TDNBKw0KLS1ob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxLS0\",\"threadId\":\"th-1\"}",
+    "params": {
+      "to": [
+        "Ann Example <ann@example.test>",
+        "\"Bob, Jr.\" <bob@example.test>"
+      ],
+      "cc": [
+        "Ёлка <cc@example.test>"
+      ],
+      "bcc": [
+        "hidden@example.test"
+      ],
+      "subject": "Привет =?x?= there",
+      "text": "Line one\nline two",
+      "html": "<p>Hi</p>",
+      "threadId": "th-1",
+      "inReplyTo": "<parent@example.test>",
+      "references": "<a@example.test> <parent@example.test>"
+    }
+  },
+  "google/gmail.drafts.create#0": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/drafts",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"message\":{\"raw\":\"U3ViamVjdDogDQpNSU1FLVZlcnNpb246IDEuMA0KQ29udGVudC1UeXBlOiB0ZXh0L3BsYWluOyBjaGFyc2V0PVVURi04DQpDb250ZW50LVRyYW5zZmVyLUVuY29kaW5nOiBiYXNlNjQNCg0K\"}}",
+    "params": {
+      "to": [],
+      "subject": "",
+      "text": ""
+    }
+  },
+  "google/gmail.drafts.create#1": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/drafts",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"message\":{\"raw\":\"VG86IGFubkBleGFtcGxlLnRlc3QNClN1YmplY3Q6IERyYWZ0DQpJbi1SZXBseS1UbzogPHBAZXhhbXBsZS50ZXN0Pg0KUmVmZXJlbmNlczogPHBAZXhhbXBsZS50ZXN0Pg0KTUlNRS1WZXJzaW9uOiAxLjANCkNvbnRlbnQtVHlwZTogbXVsdGlwYXJ0L2FsdGVybmF0aXZlOyBib3VuZGFyeT0iaG91c2Vob2xkLTAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiINCg0KLS1ob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyDQpDb250ZW50LVR5cGU6IHRleHQvcGxhaW47IGNoYXJzZXQ9VVRGLTgNCkNvbnRlbnQtVHJhbnNmZXItRW5jb2Rpbmc6IGJhc2U2NA0KDQpRbTlrZVE9PQ0KLS1ob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyDQpDb250ZW50LVR5cGU6IHRleHQvaHRtbDsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNClBHSStRbTlrZVR3dllqND0NCi0taG91c2Vob2xkLTAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMi0t\",\"threadId\":\"th-2\"}}",
+    "params": {
+      "to": [
+        "ann@example.test"
+      ],
+      "subject": "Draft",
+      "text": "Body",
+      "html": "<b>Body</b>",
+      "threadId": "th-2",
+      "inReplyTo": "<p@example.test>"
+    }
+  },
+  "google/gmail.drafts.send#0": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/drafts/send",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"id\":\"d-1\"}",
+    "params": {
+      "id": "d-1"
+    }
+  },
+  "google/gmail.messages.modify#0": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/messages/m-2/modify",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"addLabelIds\":[],\"removeLabelIds\":[]}",
+    "params": {
+      "id": "m-2",
+      "addLabelIds": [],
+      "removeLabelIds": []
+    }
+  },
+  "google/gmail.messages.modify#1": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/messages/m-3/modify",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"addLabelIds\":[\"STARRED\"],\"removeLabelIds\":[\"UNREAD\",\"INBOX\"]}",
+    "params": {
+      "id": "m-3",
+      "addLabelIds": [
+        "STARRED"
+      ],
+      "removeLabelIds": [
+        "UNREAD",
+        "INBOX"
+      ]
+    }
+  },
+  "google/gmail.messages.trash#0": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/gmail/v1/users/me/messages/m-4/trash",
+    "params": {
+      "id": "m-4"
+    }
+  },
+  "google/drive.files.list#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/drive/v3/files?q=trashed+%3D+false&pageSize=20&fields=nextPageToken%2CincompleteSearch%2Cfiles%28id%2Cname%2CmimeType%2CmodifiedTime%2Csize%2CwebViewLink%2Cdescription%29&supportsAllDrives=true&includeItemsFromAllDrives=true",
+    "params": {
+      "q": "trashed = false",
+      "pageSize": 20
+    }
+  },
+  "google/drive.files.list#1": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/drive/v3/files?q=name+contains+%27report%27&pageToken=p-3&pageSize=7&orderBy=modifiedTime+desc&fields=nextPageToken%2CincompleteSearch%2Cfiles%28id%2Cname%2CmimeType%2CmodifiedTime%2Csize%2CwebViewLink%2Cdescription%29&supportsAllDrives=true&includeItemsFromAllDrives=true",
+    "params": {
+      "q": "name contains 'report'",
+      "pageToken": "p-3",
+      "pageSize": 7,
+      "orderBy": "modifiedTime desc"
+    }
+  },
+  "google/drive.files.get#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/drive/v3/files/f-1?fields=id%2Cname%2CmimeType%2Cdescription%2CmodifiedTime%2Csize%2CwebViewLink%2CexportLinks&supportsAllDrives=true",
+    "params": {
+      "id": "f-1"
+    }
+  },
+  "google/drive.files.export#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/drive/v3/files/f-2/export?mimeType=text%2Fplain",
+    "params": {
+      "id": "f-2",
+      "mimeType": "text/plain"
+    }
+  },
+  "google/drive.files.export#1": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/drive/v3/files/f-3/export?mimeType=text%2Fmarkdown",
+    "params": {
+      "id": "f-3",
+      "mimeType": "text/markdown"
+    }
+  },
+  "google/drive.files.create#0": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"name\":\"Folder\",\"mimeType\":\"application/vnd.google-apps.folder\",\"parents\":[\"root-1\"],\"description\":\"A folder\"}",
+    "params": {
+      "name": "Folder",
+      "mimeType": "application/vnd.google-apps.folder",
+      "parents": [
+        "root-1"
+      ],
+      "description": "A folder",
+      "contentType": "text/plain"
+    }
+  },
+  "google/drive.files.create#1": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+    "headers": {
+      "content-type": "multipart/related; boundary=household-00000000-0000-4000-8000-000000000003"
+    },
+    "body": "--household-00000000-0000-4000-8000-000000000003\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"notes.md\",\"parents\":[\"p-1\"]}\r\n--household-00000000-0000-4000-8000-000000000003\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n# Notes\nтекст\r\n--household-00000000-0000-4000-8000-000000000003--",
+    "params": {
+      "name": "notes.md",
+      "parents": [
+        "p-1"
+      ],
+      "content": "# Notes\nтекст",
+      "contentType": "text/markdown"
+    }
+  },
+  "google/drive.files.create#2": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+    "headers": {
+      "content-type": "multipart/related; boundary=household-00000000-0000-4000-8000-000000000004"
+    },
+    "body": "--household-00000000-0000-4000-8000-000000000004\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"plain.txt\"}\r\n--household-00000000-0000-4000-8000-000000000004\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n\r\n--household-00000000-0000-4000-8000-000000000004--",
+    "params": {
+      "name": "plain.txt",
+      "content": "",
+      "contentType": "text/plain"
+    }
+  },
+  "google/drive.files.update#0": {
+    "method": "PATCH",
+    "url": "https://www.googleapis.com/drive/v3/files/f-4?addParents=p-2&removeParents=p-3%2Cp-4&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"name\":\"Renamed\",\"description\":\"\"}",
+    "params": {
+      "id": "f-4",
+      "name": "Renamed",
+      "description": "",
+      "addParents": [
+        "p-2"
+      ],
+      "removeParents": [
+        "p-3",
+        "p-4"
+      ],
+      "contentType": "text/plain"
+    }
+  },
+  "google/drive.files.update#1": {
+    "method": "PATCH",
+    "url": "https://www.googleapis.com/upload/drive/v3/files/f-5?uploadType=multipart&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+    "headers": {
+      "content-type": "multipart/related; boundary=household-00000000-0000-4000-8000-000000000005"
+    },
+    "body": "--household-00000000-0000-4000-8000-000000000005\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--household-00000000-0000-4000-8000-000000000005\r\nContent-Type: text/csv; charset=UTF-8\r\n\r\nnew,text\n1,2\r\n--household-00000000-0000-4000-8000-000000000005--",
+    "params": {
+      "id": "f-5",
+      "content": "new,text\n1,2",
+      "contentType": "text/csv"
+    }
+  },
+  "google/drive.files.update#2": {
+    "method": "PATCH",
+    "url": "https://www.googleapis.com/drive/v3/files/f-6?supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{}",
+    "params": {
+      "id": "f-6",
+      "contentType": "text/plain"
+    }
+  },
+  "google/drive.files.upload#0": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+    "params": {
+      "path": "docs/report.pdf"
+    }
+  },
+  "google/drive.files.upload#1": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+    "params": {
+      "path": "scan.png",
+      "name": "Scan",
+      "contentType": "image/png",
+      "parents": [
+        "p-5"
+      ],
+      "description": "A scan"
+    }
+  },
+  "google/drive.files.download#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/drive/v3/files/f-7?fields=id%2Cname%2CmimeType%2Csize&supportsAllDrives=true",
+    "params": {
+      "id": "f-7"
+    }
+  },
+  "google/drive.files.download#1": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/drive/v3/files/f-8?fields=id%2Cname%2CmimeType%2Csize&supportsAllDrives=true",
+    "params": {
+      "id": "f-8",
+      "exportMimeType": "text/csv"
+    }
+  },
+  "google/drive.files.trash#0": {
+    "method": "PATCH",
+    "url": "https://www.googleapis.com/drive/v3/files/f-9?supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"trashed\":true}",
+    "params": {
+      "id": "f-9"
+    }
+  },
+  "google/calendar.calendarList.list#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=20",
+    "params": {
+      "maxResults": 20
+    }
+  },
+  "google/calendar.calendarList.list#1": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/calendar/v3/users/me/calendarList?pageToken=p-4&maxResults=3",
+    "params": {
+      "pageToken": "p-4",
+      "maxResults": 3
+    }
+  },
+  "google/calendar.events.list#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=20&singleEvents=true&orderBy=startTime",
+    "params": {
+      "calendarId": "primary",
+      "maxResults": 20
+    }
+  },
+  "google/calendar.events.list#1": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/team%40group.calendar.google.com/events?timeMin=2026-01-01T00%3A00%3A00Z&timeMax=2026-02-01T00%3A00%3A00%2B01%3A00&q=standup&pageToken=p-5&maxResults=10&singleEvents=true&orderBy=startTime",
+    "params": {
+      "calendarId": "team@group.calendar.google.com",
+      "timeMin": "2026-01-01T00:00:00Z",
+      "timeMax": "2026-02-01T00:00:00+01:00",
+      "q": "standup",
+      "pageToken": "p-5",
+      "maxResults": 10
+    }
+  },
+  "google/calendar.events.get#0": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events/e-1",
+    "params": {
+      "calendarId": "primary",
+      "id": "e-1"
+    }
+  },
+  "google/calendar.events.get#1": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/c-1/events/e-2",
+    "params": {
+      "calendarId": "c-1",
+      "id": "e-2"
+    }
+  },
+  "google/calendar.events.insert#0": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=none",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"summary\":\"Lunch\",\"start\":{\"date\":\"2026-03-01\"},\"end\":{\"date\":\"2026-03-02\"}}",
+    "params": {
+      "calendarId": "primary",
+      "summary": "Lunch",
+      "start": {
+        "date": "2026-03-01"
+      },
+      "end": {
+        "date": "2026-03-02"
+      },
+      "sendUpdates": "none"
+    }
+  },
+  "google/calendar.events.insert#1": {
+    "method": "POST",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/c-2/events?sendUpdates=all",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"summary\":\"Meeting\",\"description\":\"Agenda\",\"location\":\"Room 1\",\"start\":{\"dateTime\":\"2026-03-01T10:00:00+01:00\",\"timeZone\":\"Europe/Madrid\"},\"end\":{\"dateTime\":\"2026-03-01T11:00:00+01:00\"},\"recurrence\":[\"RRULE:FREQ=WEEKLY\"],\"attendees\":[{\"email\":\"ann@example.test\"},{\"email\":\"bob@example.test\"}]}",
+    "params": {
+      "calendarId": "c-2",
+      "summary": "Meeting",
+      "description": "Agenda",
+      "location": "Room 1",
+      "attendees": [
+        "ann@example.test",
+        "bob@example.test"
+      ],
+      "recurrence": [
+        "RRULE:FREQ=WEEKLY"
+      ],
+      "start": {
+        "dateTime": "2026-03-01T10:00:00+01:00",
+        "timeZone": "Europe/Madrid"
+      },
+      "end": {
+        "dateTime": "2026-03-01T11:00:00+01:00"
+      },
+      "sendUpdates": "all"
+    }
+  },
+  "google/calendar.events.patch#0": {
+    "method": "PATCH",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events/e-3?sendUpdates=none",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{}",
+    "params": {
+      "calendarId": "primary",
+      "id": "e-3",
+      "sendUpdates": "none"
+    }
+  },
+  "google/calendar.events.patch#1": {
+    "method": "PATCH",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/c-3/events/e-4?sendUpdates=externalOnly",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"summary\":\"\",\"start\":{\"date\":\"2026-04-01\"},\"attendees\":[]}",
+    "params": {
+      "calendarId": "c-3",
+      "id": "e-4",
+      "summary": "",
+      "attendees": [],
+      "start": {
+        "date": "2026-04-01"
+      },
+      "sendUpdates": "externalOnly"
+    }
+  },
+  "google/calendar.events.delete#0": {
+    "method": "DELETE",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events/e-5?sendUpdates=none",
+    "params": {
+      "calendarId": "primary",
+      "id": "e-5",
+      "sendUpdates": "none"
+    }
+  },
+  "google/calendar.events.delete#1": {
+    "method": "DELETE",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/c-4/events/e-6?sendUpdates=all",
+    "params": {
+      "calendarId": "c-4",
+      "id": "e-6",
+      "sendUpdates": "all"
+    }
+  },
+  "microsoft/todo.lists.list#0": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists?%24top=20",
+    "headers": {},
+    "params": {
+      "top": 20
+    }
+  },
+  "microsoft/todo.lists.list#1": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists?%24top=5",
+    "headers": {},
+    "params": {
+      "top": 5
+    }
+  },
+  "microsoft/todo.lists.list#2": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists?%24skiptoken=abc&%24top=20",
+    "headers": {},
+    "params": {
+      "pageToken": "aHR0cHM6Ly9ncmFwaC5taWNyb3NvZnQuY29tL3YxLjAvbWUvdG9kby9saXN0cz8kc2tpcHRva2VuPWFiYw",
+      "top": 20
+    }
+  },
+  "microsoft/todo.lists.get#0": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l%201",
+    "headers": {},
+    "params": {
+      "listId": "l 1"
+    }
+  },
+  "microsoft/todo.lists.create#0": {
+    "method": "POST",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"displayName\":\"Groceries\"}",
+    "params": {
+      "displayName": "Groceries"
+    }
+  },
+  "microsoft/todo.lists.update#0": {
+    "method": "PATCH",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-2",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"displayName\":\"Renamed\"}",
+    "params": {
+      "listId": "l-2",
+      "displayName": "Renamed"
+    }
+  },
+  "microsoft/todo.lists.update#1": {
+    "method": "PATCH",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-3",
+    "headers": {
+      "if-match": "W/\"etag\"",
+      "content-type": "application/json"
+    },
+    "body": "{\"displayName\":\"Again\"}",
+    "params": {
+      "listId": "l-3",
+      "displayName": "Again",
+      "ifMatch": "W/\"etag\""
+    }
+  },
+  "microsoft/todo.lists.delete#0": {
+    "method": "DELETE",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-4",
+    "headers": {},
+    "params": {
+      "listId": "l-4"
+    }
+  },
+  "microsoft/todo.lists.delete#1": {
+    "method": "DELETE",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-5",
+    "headers": {
+      "if-match": "etag-2"
+    },
+    "params": {
+      "listId": "l-5",
+      "ifMatch": "etag-2"
+    }
+  },
+  "microsoft/todo.tasks.list#0": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-6/tasks?%24top=20",
+    "headers": {},
+    "params": {
+      "listId": "l-6",
+      "top": 20
+    }
+  },
+  "microsoft/todo.tasks.list#1": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-7/tasks?%24top=10&%24filter=status+ne+%27completed%27&%24orderby=createdDateTime+desc",
+    "headers": {},
+    "params": {
+      "listId": "l-7",
+      "top": 10,
+      "filter": "status ne 'completed'",
+      "orderBy": "createdDateTime desc"
+    }
+  },
+  "microsoft/todo.tasks.list#2": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-8/tasks?$skiptoken=x&$top=10&$filter=status",
+    "headers": {},
+    "params": {
+      "listId": "l-8",
+      "pageToken": "aHR0cHM6Ly9ncmFwaC5taWNyb3NvZnQuY29tL3YxLjAvbWUvdG9kby9saXN0cy9sLTgvdGFza3M_JHNraXB0b2tlbj14JiR0b3A9MTAmJGZpbHRlcj1zdGF0dXM",
+      "top": 20
+    }
+  },
+  "microsoft/todo.tasks.get#0": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-9/tasks/t-1",
+    "headers": {},
+    "params": {
+      "listId": "l-9",
+      "taskId": "t-1"
+    }
+  },
+  "microsoft/todo.tasks.create#0": {
+    "method": "POST",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-10/tasks",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"title\":\"Buy milk\"}",
+    "params": {
+      "listId": "l-10",
+      "title": "Buy milk"
+    }
+  },
+  "microsoft/todo.tasks.create#1": {
+    "method": "POST",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-11/tasks",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"title\":\"Write <report> & \\\"send\\\"\",\"body\":{\"contentType\":\"html\",\"content\":\"<div>Line 1<br>Line 2 &lt;b&gt;</div>\"},\"status\":\"inProgress\",\"importance\":\"high\",\"dueDateTime\":{\"dateTime\":\"2026-05-01T09:00:00\",\"timeZone\":\"UTC\"},\"isReminderOn\":true,\"reminderDateTime\":{\"dateTime\":\"2026-05-01T08:00:00\",\"timeZone\":\"UTC\"},\"recurrence\":{\"pattern\":{\"type\":\"weekly\",\"interval\":1,\"daysOfWeek\":[\"monday\"]},\"range\":{\"type\":\"noEnd\",\"startDate\":\"2026-05-01\"}}}",
+    "params": {
+      "listId": "l-11",
+      "title": "Write <report> & \"send\"",
+      "body": {
+        "content": "Line 1\r\nLine 2 <b>",
+        "contentType": "text"
+      },
+      "status": "inProgress",
+      "importance": "high",
+      "dueDateTime": {
+        "dateTime": "2026-05-01T09:00:00",
+        "timeZone": "UTC"
+      },
+      "isReminderOn": true,
+      "reminderDateTime": {
+        "dateTime": "2026-05-01T08:00:00",
+        "timeZone": "UTC"
+      },
+      "recurrence": {
+        "pattern": {
+          "type": "weekly",
+          "interval": 1,
+          "daysOfWeek": [
+            "monday"
+          ]
+        },
+        "range": {
+          "type": "noEnd",
+          "startDate": "2026-05-01"
+        }
+      }
+    }
+  },
+  "microsoft/todo.tasks.create#2": {
+    "method": "POST",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-12/tasks",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"title\":\"HTML\",\"body\":{\"content\":\"<p>kept</p>\",\"contentType\":\"html\"}}",
+    "params": {
+      "listId": "l-12",
+      "title": "HTML",
+      "body": {
+        "content": "<p>kept</p>",
+        "contentType": "html"
+      }
+    }
+  },
+  "microsoft/todo.tasks.update#0": {
+    "method": "PATCH",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-13/tasks/t-2",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"status\":\"completed\"}",
+    "params": {
+      "listId": "l-13",
+      "taskId": "t-2",
+      "changes": {
+        "status": "completed"
+      }
+    }
+  },
+  "microsoft/todo.tasks.update#1": {
+    "method": "PATCH",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-14/tasks/t-3",
+    "headers": {
+      "if-match": "etag-3",
+      "content-type": "application/json"
+    },
+    "body": "{\"body\":{\"contentType\":\"html\",\"content\":\"<div>a<br>b</div>\"},\"dueDateTime\":null,\"recurrence\":null}",
+    "params": {
+      "listId": "l-14",
+      "taskId": "t-3",
+      "changes": {
+        "body": {
+          "content": "a\nb",
+          "contentType": "text"
+        },
+        "dueDateTime": null,
+        "recurrence": null
+      },
+      "ifMatch": "etag-3"
+    }
+  },
+  "microsoft/todo.tasks.delete#0": {
+    "method": "DELETE",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-15/tasks/t-4",
+    "headers": {},
+    "params": {
+      "listId": "l-15",
+      "taskId": "t-4"
+    }
+  },
+  "microsoft/todo.tasks.delete#1": {
+    "method": "DELETE",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-16/tasks/t-5",
+    "headers": {
+      "if-match": "etag-4"
+    },
+    "params": {
+      "listId": "l-16",
+      "taskId": "t-5",
+      "ifMatch": "etag-4"
+    }
+  },
+  "microsoft/todo.checklistItems.list#0": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-17/tasks/t-6/checklistItems?%24top=20",
+    "headers": {},
+    "params": {
+      "listId": "l-17",
+      "taskId": "t-6",
+      "top": 20
+    }
+  },
+  "microsoft/todo.checklistItems.list#1": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-18/tasks/t-7/checklistItems?%24top=2",
+    "headers": {},
+    "params": {
+      "listId": "l-18",
+      "taskId": "t-7",
+      "top": 2
+    }
+  },
+  "microsoft/todo.checklistItems.create#0": {
+    "method": "POST",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-19/tasks/t-8/checklistItems",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"displayName\":\"Step\",\"isChecked\":false}",
+    "params": {
+      "listId": "l-19",
+      "taskId": "t-8",
+      "displayName": "Step",
+      "isChecked": false
+    }
+  },
+  "microsoft/todo.checklistItems.create#1": {
+    "method": "POST",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-20/tasks/t-9/checklistItems",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"displayName\":\"Done step\",\"isChecked\":true}",
+    "params": {
+      "listId": "l-20",
+      "taskId": "t-9",
+      "displayName": "Done step",
+      "isChecked": true
+    }
+  },
+  "microsoft/todo.checklistItems.update#0": {
+    "method": "PATCH",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-21/tasks/t-10/checklistItems/c-1",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"isChecked\":true}",
+    "params": {
+      "listId": "l-21",
+      "taskId": "t-10",
+      "checklistItemId": "c-1",
+      "changes": {
+        "isChecked": true
+      }
+    }
+  },
+  "microsoft/todo.checklistItems.update#1": {
+    "method": "PATCH",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-22/tasks/t-11/checklistItems/c-2",
+    "headers": {
+      "if-match": "etag-5",
+      "content-type": "application/json"
+    },
+    "body": "{\"displayName\":\"New\"}",
+    "params": {
+      "listId": "l-22",
+      "taskId": "t-11",
+      "checklistItemId": "c-2",
+      "changes": {
+        "displayName": "New"
+      },
+      "ifMatch": "etag-5"
+    }
+  },
+  "microsoft/todo.checklistItems.delete#0": {
+    "method": "DELETE",
+    "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-23/tasks/t-12/checklistItems/c-3",
+    "headers": {},
+    "params": {
+      "listId": "l-23",
+      "taskId": "t-12",
+      "checklistItemId": "c-3"
+    }
+  }
+}

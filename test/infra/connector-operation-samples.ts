@@ -1,0 +1,96 @@
+import { googleRequest, GOOGLE_OPERATIONS } from "../../src/infra/google/operations";
+import { microsoftRequest, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
+
+/** Arguments for every Google operation: the bare minimum, and one with every field its request is built from. */
+export const GOOGLE_SAMPLES: Record<keyof typeof GOOGLE_OPERATIONS, Record<string, unknown>[]> = {
+  "gmail.messages.list": [{}, { q: "from:ann@example.test is:unread", pageToken: "p-1", maxResults: 5 }],
+  "gmail.messages.get": [{ id: "m 1+?" }],
+  "gmail.threads.get": [{ id: "t-1" }],
+  "gmail.labels.list": [{}],
+  "gmail.drafts.list": [{}, { pageToken: "p-2", maxResults: 50 }],
+  "gmail.messages.send": [
+    { to: ["ann@example.test"] },
+    { to: ["Ann Example <ann@example.test>", "\"Bob, Jr.\" <bob@example.test>"], cc: ["Ёлка <cc@example.test>"], bcc: ["hidden@example.test"], subject: "Привет =?x?= there", text: "Line one\nline two", html: "<p>Hi</p>", threadId: "th-1", inReplyTo: "<parent@example.test>", references: "<a@example.test> <parent@example.test>" },
+  ],
+  "gmail.drafts.create": [{}, { to: ["ann@example.test"], subject: "Draft", text: "Body", html: "<b>Body</b>", threadId: "th-2", inReplyTo: "<p@example.test>" }],
+  "gmail.drafts.send": [{ id: "d-1" }],
+  "gmail.messages.modify": [{ id: "m-2" }, { id: "m-3", addLabelIds: ["STARRED"], removeLabelIds: ["UNREAD", "INBOX"] }],
+  "gmail.messages.trash": [{ id: "m-4" }],
+  "drive.files.list": [{}, { q: "name contains 'report'", pageToken: "p-3", pageSize: 7, orderBy: "modifiedTime desc" }],
+  "drive.files.get": [{ id: "f-1" }],
+  "drive.files.export": [{ id: "f-2" }, { id: "f-3", mimeType: "text/markdown" }],
+  "drive.files.create": [
+    { name: "Folder", mimeType: "application/vnd.google-apps.folder", parents: ["root-1"], description: "A folder" },
+    { name: "notes.md", content: "# Notes\nтекст", contentType: "text/markdown", parents: ["p-1"] },
+    { name: "plain.txt", content: "" },
+  ],
+  "drive.files.update": [
+    { id: "f-4", name: "Renamed", description: "", addParents: ["p-2"], removeParents: ["p-3", "p-4"] },
+    { id: "f-5", content: "new,text\n1,2", contentType: "text/csv" },
+    { id: "f-6" },
+  ],
+  "drive.files.upload": [{ path: "docs/report.pdf" }, { path: "scan.png", name: "Scan", contentType: "image/png", parents: ["p-5"], description: "A scan" }],
+  "drive.files.download": [{ id: "f-7" }, { id: "f-8", exportMimeType: "text/csv" }],
+  "drive.files.trash": [{ id: "f-9" }],
+  "calendar.calendarList.list": [{}, { pageToken: "p-4", maxResults: 3 }],
+  "calendar.events.list": [{}, { calendarId: "team@group.calendar.google.com", timeMin: "2026-01-01T00:00:00Z", timeMax: "2026-02-01T00:00:00+01:00", q: "standup", pageToken: "p-5", maxResults: 10 }],
+  "calendar.events.get": [{ id: "e-1" }, { calendarId: "c-1", id: "e-2" }],
+  "calendar.events.insert": [
+    { summary: "Lunch", start: { date: "2026-03-01" }, end: { date: "2026-03-02" } },
+    { calendarId: "c-2", summary: "Meeting", description: "Agenda", location: "Room 1", start: { dateTime: "2026-03-01T10:00:00+01:00", timeZone: "Europe/Madrid" }, end: { dateTime: "2026-03-01T11:00:00+01:00" }, attendees: ["ann@example.test", "bob@example.test"], recurrence: ["RRULE:FREQ=WEEKLY"], sendUpdates: "all" },
+  ],
+  "calendar.events.patch": [{ id: "e-3" }, { calendarId: "c-3", id: "e-4", summary: "", attendees: [], start: { date: "2026-04-01" }, sendUpdates: "externalOnly" }],
+  "calendar.events.delete": [{ id: "e-5" }, { calendarId: "c-4", id: "e-6", sendUpdates: "all" }],
+};
+
+const continuation = (url: string) => Buffer.from(url).toString("base64url");
+/** Arguments for every Microsoft operation, with a page token and an ETag where the operation takes them. */
+export const MICROSOFT_SAMPLES: Record<keyof typeof MICROSOFT_OPERATIONS, Record<string, unknown>[]> = {
+  "todo.lists.list": [{}, { top: 5 }, { pageToken: continuation("https://graph.microsoft.com/v1.0/me/todo/lists?$skiptoken=abc") }],
+  "todo.lists.get": [{ listId: "l 1" }],
+  "todo.lists.create": [{ displayName: "Groceries" }],
+  "todo.lists.update": [{ listId: "l-2", displayName: "Renamed" }, { listId: "l-3", displayName: "Again", ifMatch: "W/\"etag\"" }],
+  "todo.lists.delete": [{ listId: "l-4" }, { listId: "l-5", ifMatch: "etag-2" }],
+  "todo.tasks.list": [
+    { listId: "l-6" },
+    { listId: "l-7", top: 10, filter: "status ne 'completed'", orderBy: "createdDateTime desc" },
+    { listId: "l-8", pageToken: continuation("https://graph.microsoft.com/v1.0/me/todo/lists/l-8/tasks?$skiptoken=x&$top=10&$filter=status") },
+  ],
+  "todo.tasks.get": [{ listId: "l-9", taskId: "t-1" }],
+  "todo.tasks.create": [
+    { listId: "l-10", title: "Buy milk" },
+    { listId: "l-11", title: "Write <report> & \"send\"", body: { content: "Line 1\r\nLine 2 <b>", contentType: "text" }, status: "inProgress", importance: "high", dueDateTime: { dateTime: "2026-05-01T09:00:00", timeZone: "UTC" }, isReminderOn: true, reminderDateTime: { dateTime: "2026-05-01T08:00:00", timeZone: "UTC" }, recurrence: { pattern: { type: "weekly", interval: 1, daysOfWeek: ["monday"] }, range: { type: "noEnd", startDate: "2026-05-01" } } },
+    { listId: "l-12", title: "HTML", body: { content: "<p>kept</p>", contentType: "html" } },
+  ],
+  "todo.tasks.update": [
+    { listId: "l-13", taskId: "t-2", changes: { status: "completed" } },
+    { listId: "l-14", taskId: "t-3", changes: { body: { content: "a\nb" }, dueDateTime: null, recurrence: null }, ifMatch: "etag-3" },
+  ],
+  "todo.tasks.delete": [{ listId: "l-15", taskId: "t-4" }, { listId: "l-16", taskId: "t-5", ifMatch: "etag-4" }],
+  "todo.checklistItems.list": [{ listId: "l-17", taskId: "t-6" }, { listId: "l-18", taskId: "t-7", top: 2 }],
+  "todo.checklistItems.create": [{ listId: "l-19", taskId: "t-8", displayName: "Step" }, { listId: "l-20", taskId: "t-9", displayName: "Done step", isChecked: true }],
+  "todo.checklistItems.update": [{ listId: "l-21", taskId: "t-10", checklistItemId: "c-1", changes: { isChecked: true } }, { listId: "l-22", taskId: "t-11", checklistItemId: "c-2", changes: { displayName: "New" }, ifMatch: "etag-5" }],
+  "todo.checklistItems.delete": [{ listId: "l-23", taskId: "t-12", checklistItemId: "c-3" }],
+};
+
+/** One request as sent: its method, URL, headers and body, and the parameters it was built from. */
+export interface CapturedRequest { method: string; url: string; headers?: unknown; body?: unknown; params: unknown }
+
+/**
+ * Every sample's request, by `provider/operation#index`. Multipart boundaries take `crypto.randomUUID`: a counter
+ * stands in for it meanwhile, so the bodies come out the same on every run.
+ */
+export function captureRequests(): Record<string, CapturedRequest> {
+  const original = crypto.randomUUID;
+  let n = 0;
+  crypto.randomUUID = () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}` as ReturnType<typeof crypto.randomUUID>;
+  try {
+    const result: Record<string, CapturedRequest> = {};
+    const take = (key: string, request: { url: URL; params: unknown; init: { method: string; headers?: unknown; body?: unknown } }) => {
+      result[key] = { method: request.init.method, url: request.url.toString(), headers: request.init.headers, body: request.init.body, params: request.params };
+    };
+    for (const [operation, samples] of Object.entries(GOOGLE_SAMPLES)) samples.forEach((sample, i) => take(`google/${operation}#${i}`, googleRequest(operation, sample)));
+    for (const [operation, samples] of Object.entries(MICROSOFT_SAMPLES)) samples.forEach((sample, i) => take(`microsoft/${operation}#${i}`, microsoftRequest(operation, sample)));
+    return JSON.parse(JSON.stringify(result));
+  } finally { crypto.randomUUID = original; }
+}
