@@ -33,7 +33,35 @@ const errors: Record<string, string> = {
 export class MailTransportError extends HouseholdError {
   constructor(readonly code: string) { super(errors[code] ?? errors.mail!); }
 }
-export type MailDriver = (config: MailConnectionInput, operation: string, params: Record<string, unknown>, signal?: AbortSignal) => Promise<any>;
+/** A message's place, as the driver gives it out: its mailbox, that mailbox's UIDVALIDITY and its UID there. */
+export interface MailRef { mailbox: string; uidValidity: string; uid: number }
+export interface MailAddress { name: string; email: string }
+/** A message's headers (`reply.headers`; each item `messages.search` finds). */
+export interface MailEnvelope { ref: MailRef; subject: string; from: MailAddress[]; to: MailAddress[]; cc: MailAddress[]; date: string; messageId: string; inReplyTo: string; references: string }
+/** A message read (`messages.read`): its headers, its text, and its attachments by id. */
+export interface MailMessage extends MailEnvelope { text: string; contentType: string; truncated: boolean; attachments: { id: string; filename: string; contentType: string; size: number }[] }
+/** One page of `messages.search`; `next` where the search goes on. */
+export interface MailSearchPage { items: MailEnvelope[]; scanned: number; complete: boolean; next?: { uidValidity: string; maxUid: number; beforeUid: number } }
+/** An attachment's bytes (`attachments.download`), base64. */
+export interface MailAttachmentData { filename: string; contentType: string; data: string }
+export interface MailMailboxes { mailboxes: { name: string; flags: string[]; selectable: boolean }[] }
+/** A message composed (`compose`): its wire form, base64. */
+export interface MailComposed { raw: string }
+/** What SMTP did with a message (`send`): an error code (one of `errors`) unless it was sent. */
+export interface MailDelivery { delivery: "sent" | "not-sent" | "unknown"; error?: string; refused?: string[] }
+/** A change made (`append`, `drafts.save`, the mailbox and message changes); a move says where to. */
+export interface MailDone { done: true; destination?: string }
+/** The server answered (`probe`). */
+export interface MailProbe { ok: true }
+/** What the driver (driver.py) answers each operation. */
+export interface MailResults {
+  probe: MailProbe; compose: MailComposed; send: MailDelivery; append: MailDone; "drafts.save": MailDone;
+  "mailboxes.list": MailMailboxes; "mailboxes.create": MailDone; "mailboxes.rename": MailDone;
+  "messages.search": MailSearchPage; "messages.read": MailMessage; "reply.headers": MailEnvelope; "attachments.download": MailAttachmentData;
+  "flags.update": MailDone; "messages.move": MailDone; "messages.trash": MailDone;
+}
+export type MailDriverResult = MailResults[keyof MailResults];
+export type MailDriver = (config: MailConnectionInput, operation: string, params: Record<string, unknown>, signal?: AbortSignal) => Promise<MailDriverResult>;
 
 /** One bounded host process. Never forwards stderr or server text into errors. */
 export const mailDriver: MailDriver = async (config, operation, params, signal) => {
@@ -56,10 +84,11 @@ export const mailDriver: MailDriver = async (config, operation, params, signal) 
   const results = await Promise.allSettled([read(proc.stdout, 64 * 1024 * 1024), read(proc.stderr, 128 * 1024), proc.exited]);
   const output = results[0], exit = results[2];
   if (output.status !== "fulfilled" || exit.status !== "fulfilled") throw new MailTransportError("mail");
-  let parsed: { data?: unknown; error?: string };
+  // The driver is Household's own: its answer to each operation has that operation's shape, not checked again here.
+  let parsed: { data?: MailDriverResult; error?: string };
   try { parsed = JSON.parse(output.value); } catch { throw new MailTransportError("mail"); }
   if (exit.value !== 0 || parsed.error) throw new MailTransportError(typeof parsed.error === "string" && Object.hasOwn(errors, parsed.error) ? parsed.error : "mail");
-  if (!Object.hasOwn(parsed, "data")) throw new MailTransportError("mail");
+  if (!Object.hasOwn(parsed, "data") || parsed.data === undefined) throw new MailTransportError("mail");
   return parsed.data;
 };
 export const mailErrorText = (code: string) => Object.hasOwn(errors, code) ? errors[code]! : errors.mail!;

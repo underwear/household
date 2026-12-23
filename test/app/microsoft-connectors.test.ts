@@ -291,7 +291,7 @@ test("closed registry and continuation tokens cannot forward credentials, traver
   expect(() => microsoftRequest("todo.tasks.list", { listId: "l", top: 500 })).toThrow();
   const url = microsoftRequest("todo.tasks.list", { listId: "l" }).url;
   const next = "https://graph.microsoft.com/v1.0/me/todo/lists/l/tasks?$top=20&$skiptoken=abc%2Bdef";
-  const data = microsoftPage({ value: [], "@odata.nextLink": next }, url);
+  const data = microsoftPage({ value: [], "@odata.nextLink": next }, url) as { nextPageToken: string };
   expect(microsoftRequest("todo.tasks.list", { listId: "l", pageToken: data.nextPageToken }).url.toString()).toBe(next);
   for (const bad of ["https://evil.test/v1.0/me/todo/lists/l/tasks", "https://graph.microsoft.com/v1.0/users", next + "&access_token=secret", next.replace("$top=20", "$top=500"), next.replace("/lists/l/", "/lists/other/")]) {
     expect(() => microsoftRequest("todo.tasks.list", { listId: "l", pageToken: Buffer.from(bad).toString("base64url") })).toThrow();

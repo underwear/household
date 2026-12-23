@@ -17,32 +17,51 @@ const taskFields = {
   isReminderOn: z.boolean().optional(), reminderDateTime: when.nullable().optional(), recurrence: recurrence.nullable().optional(),
 };
 /** To Do accepts HTML bodies. Plain text is escaped before conversion. */
-function taskBody(value: Record<string, any>) {
+function taskBody<T extends { body?: { content: string; contentType: "text" | "html" } }>(value: T) {
   const body = value.body;
   return body?.contentType === "text" ? { ...value, body: { contentType: "html", content: `<div>${body.content.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/\r?\n/g, "<br>")}</div>` } } : value;
 }
 const page = { pageToken: z.string().max(16000).optional(), top: z.number().int().min(1).max(50).default(20) };
-const listPath = (a: any) => `/v1.0/me/todo/lists/${enc(a.listId)}`;
-const taskPath = (a: any) => `${listPath(a)}/tasks/${enc(a.taskId)}`;
-const checklistPath = (a: any) => `${taskPath(a)}/checklistItems`;
+const listPath = (a: { listId: string }) => `/v1.0/me/todo/lists/${enc(a.listId)}`;
+const taskPath = (a: { listId: string; taskId: string }) => `${listPath(a)}/tasks/${enc(a.taskId)}`;
+const checklistPath = (a: { listId: string; taskId: string }) => `${taskPath(a)}/checklistItems`;
 const version = { ifMatch: z.string().min(1).max(1024).refine(v => !/[\r\n]/.test(v)).optional() };
 const nonempty = (a: Record<string, unknown>) => Object.keys(a).length > 0;
-interface Operation { description: string; schema: z.ZodType; path: (a: any) => string; method?: "POST" | "PATCH" | "DELETE"; write?: true; paged?: true; body?: (a: any) => unknown; query?: (a: any) => Record<string, string> }
+/** What every operation's arguments may carry: a page (`page`) and a version to match (`version`). */
+type Args = { [field: string]: unknown; pageToken?: string; top?: number; ifMatch?: string };
+/** What an operation is, apart from the request it builds. */
+interface OperationInfo<S extends z.ZodType<Args> = z.ZodType<Args>> { description: string; schema: S; method?: "POST" | "PATCH" | "DELETE"; write?: true; paged?: true }
+/** An operation as declared: its request built from its arguments, typed as its schema parses them. */
+interface OperationSpec<S extends z.ZodType<Args>> extends OperationInfo<S> { path: (a: z.output<S>) => string; body?: (a: z.output<S>) => unknown; query?: (a: z.output<S>) => Record<string, string> }
+/** An operation as the registry holds it: its request built from arguments, checked against its own schema first. */
+interface Operation extends OperationInfo {
+  /** `body` holds what is sent as JSON, when the operation sends one. */
+  request: (input: unknown) => { params: Args; path: string; query?: Record<string, string>; body?: { json: unknown } };
+}
+const defineOperation = <S extends z.ZodType<Args>>({ path, query, body, ...info }: OperationSpec<S>): Operation => ({
+  ...info,
+  request: (input) => {
+    const parsed = info.schema.safeParse(input);
+    if (!parsed.success) throw new HouseholdError(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+    const a = parsed.data;
+    return { params: a, path: path(a), query: query?.(a), body: body && { json: body(a) } };
+  },
+});
 export const MICROSOFT_OPERATIONS = {
-  "todo.lists.list": { description: "List To Do task lists. Follow nextPageToken with pageToken on the same operation.", schema: z.strictObject(page), path: () => "/v1.0/me/todo/lists", paged: true },
-  "todo.lists.get": { description: "Read a task list.", schema: z.strictObject({ listId: id }), path: listPath },
-  "todo.lists.create": { description: "Create a task list.", schema: z.strictObject({ displayName: text.min(1) }), path: () => "/v1.0/me/todo/lists", method: "POST", write: true, body: a => a },
-  "todo.lists.update": { description: "Rename a task list.", schema: z.strictObject({ listId: id, displayName: text.min(1), ...version }), path: listPath, method: "PATCH", write: true, body: a => ({ displayName: a.displayName }) },
-  "todo.lists.delete": { description: "Delete a task list and its tasks. Only on the owner's explicit request.", schema: z.strictObject({ listId: id, ...version }), path: listPath, method: "DELETE", write: true },
-  "todo.tasks.list": { description: "List tasks in a list. Optional OData filter/orderBy; no cross-list full-text search. Follow nextPageToken with pageToken and the same listId.", schema: z.strictObject({ listId: id, ...page, filter: text.optional(), orderBy: text.optional() }), path: a => `${listPath(a)}/tasks`, paged: true, query: a => ({ ...(a.filter ? { "$filter": a.filter } : {}), ...(a.orderBy ? { "$orderby": a.orderBy } : {}) }) },
-  "todo.tasks.get": { description: "Read a task, including its body, dates, status and recurrence.", schema: z.strictObject({ listId: id, taskId: id }), path: taskPath },
-  "todo.tasks.create": { description: "Create a task. Dates are {dateTime, timeZone}; body is {content, contentType}. Recurrence follows Microsoft Graph patternedRecurrence.", schema: z.strictObject({ listId: id, ...taskFields, title: text.min(1) }), path: a => `${listPath(a)}/tasks`, method: "POST", write: true, body: ({ listId, ...a }) => taskBody(a) },
-  "todo.tasks.update": { description: "Change only the task fields given in changes. Set status completed to finish, notStarted to reopen. Null clears supported date/recurrence fields. Use ifMatch with an ETag to detect concurrent edits.", schema: z.strictObject({ listId: id, taskId: id, changes: z.strictObject(taskFields).refine(nonempty, "give at least one change"), ...version }), path: taskPath, method: "PATCH", write: true, body: a => taskBody(a.changes) },
-  "todo.tasks.delete": { description: "Delete a task. Only on the owner's explicit request.", schema: z.strictObject({ listId: id, taskId: id, ...version }), path: taskPath, method: "DELETE", write: true },
-  "todo.checklistItems.list": { description: "Read the checklist of a task.", schema: z.strictObject({ listId: id, taskId: id, ...page }), path: checklistPath, paged: true },
-  "todo.checklistItems.create": { description: "Add a checklist item to a task.", schema: z.strictObject({ listId: id, taskId: id, displayName: text.min(1), isChecked: z.boolean().default(false) }), path: checklistPath, method: "POST", write: true, body: a => ({ displayName: a.displayName, isChecked: a.isChecked }) },
-  "todo.checklistItems.update": { description: "Rename or check/uncheck a checklist item.", schema: z.strictObject({ listId: id, taskId: id, checklistItemId: id, changes: z.strictObject({ displayName: text.min(1).optional(), isChecked: z.boolean().optional() }).refine(nonempty), ...version }), path: a => `${checklistPath(a)}/${enc(a.checklistItemId)}`, method: "PATCH", write: true, body: a => a.changes },
-  "todo.checklistItems.delete": { description: "Delete a checklist item.", schema: z.strictObject({ listId: id, taskId: id, checklistItemId: id, ...version }), path: a => `${checklistPath(a)}/${enc(a.checklistItemId)}`, method: "DELETE", write: true },
+  "todo.lists.list": defineOperation({ description: "List To Do task lists. Follow nextPageToken with pageToken on the same operation.", schema: z.strictObject(page), path: () => "/v1.0/me/todo/lists", paged: true }),
+  "todo.lists.get": defineOperation({ description: "Read a task list.", schema: z.strictObject({ listId: id }), path: listPath }),
+  "todo.lists.create": defineOperation({ description: "Create a task list.", schema: z.strictObject({ displayName: text.min(1) }), path: () => "/v1.0/me/todo/lists", method: "POST", write: true, body: a => a }),
+  "todo.lists.update": defineOperation({ description: "Rename a task list.", schema: z.strictObject({ listId: id, displayName: text.min(1), ...version }), path: listPath, method: "PATCH", write: true, body: a => ({ displayName: a.displayName }) }),
+  "todo.lists.delete": defineOperation({ description: "Delete a task list and its tasks. Only on the owner's explicit request.", schema: z.strictObject({ listId: id, ...version }), path: listPath, method: "DELETE", write: true }),
+  "todo.tasks.list": defineOperation({ description: "List tasks in a list. Optional OData filter/orderBy; no cross-list full-text search. Follow nextPageToken with pageToken and the same listId.", schema: z.strictObject({ listId: id, ...page, filter: text.optional(), orderBy: text.optional() }), path: a => `${listPath(a)}/tasks`, paged: true, query: a => ({ ...(a.filter ? { "$filter": a.filter } : {}), ...(a.orderBy ? { "$orderby": a.orderBy } : {}) }) }),
+  "todo.tasks.get": defineOperation({ description: "Read a task, including its body, dates, status and recurrence.", schema: z.strictObject({ listId: id, taskId: id }), path: taskPath }),
+  "todo.tasks.create": defineOperation({ description: "Create a task. Dates are {dateTime, timeZone}; body is {content, contentType}. Recurrence follows Microsoft Graph patternedRecurrence.", schema: z.strictObject({ listId: id, ...taskFields, title: text.min(1) }), path: a => `${listPath(a)}/tasks`, method: "POST", write: true, body: ({ listId, ...a }) => taskBody(a) }),
+  "todo.tasks.update": defineOperation({ description: "Change only the task fields given in changes. Set status completed to finish, notStarted to reopen. Null clears supported date/recurrence fields. Use ifMatch with an ETag to detect concurrent edits.", schema: z.strictObject({ listId: id, taskId: id, changes: z.strictObject(taskFields).refine(nonempty, "give at least one change"), ...version }), path: taskPath, method: "PATCH", write: true, body: a => taskBody(a.changes) }),
+  "todo.tasks.delete": defineOperation({ description: "Delete a task. Only on the owner's explicit request.", schema: z.strictObject({ listId: id, taskId: id, ...version }), path: taskPath, method: "DELETE", write: true }),
+  "todo.checklistItems.list": defineOperation({ description: "Read the checklist of a task.", schema: z.strictObject({ listId: id, taskId: id, ...page }), path: checklistPath, paged: true }),
+  "todo.checklistItems.create": defineOperation({ description: "Add a checklist item to a task.", schema: z.strictObject({ listId: id, taskId: id, displayName: text.min(1), isChecked: z.boolean().default(false) }), path: checklistPath, method: "POST", write: true, body: a => ({ displayName: a.displayName, isChecked: a.isChecked }) }),
+  "todo.checklistItems.update": defineOperation({ description: "Rename or check/uncheck a checklist item.", schema: z.strictObject({ listId: id, taskId: id, checklistItemId: id, changes: z.strictObject({ displayName: text.min(1).optional(), isChecked: z.boolean().optional() }).refine(nonempty), ...version }), path: a => `${checklistPath(a)}/${enc(a.checklistItemId)}`, method: "PATCH", write: true, body: a => a.changes }),
+  "todo.checklistItems.delete": defineOperation({ description: "Delete a checklist item.", schema: z.strictObject({ listId: id, taskId: id, checklistItemId: id, ...version }), path: a => `${checklistPath(a)}/${enc(a.checklistItemId)}`, method: "DELETE", write: true }),
 } satisfies Record<string, Operation>;
 
 /** An opaque continuation can select only the same collection, on the fixed Graph origin. */
@@ -67,24 +86,23 @@ function pageUrl(token: string, path: string): URL {
 export function microsoftRequest(operation: string, input: unknown) {
   if (!Object.hasOwn(MICROSOFT_OPERATIONS, operation)) throw new HouseholdError("Unknown Microsoft operation; call household_connectors_microsoft_operations");
   const spec: Operation = MICROSOFT_OPERATIONS[operation as keyof typeof MICROSOFT_OPERATIONS];
-  const parsed = spec.schema.safeParse(input);
-  if (!parsed.success) throw new HouseholdError(`Invalid parameters: ${parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
-  const a = parsed.data as any, path = spec.path(a);
+  const { params: a, path, query, body } = spec.request(input);
   const url = spec.paged && a.pageToken ? pageUrl(a.pageToken, path) : new URL(path, "https://graph.microsoft.com");
   if (!a.pageToken) {
     if (spec.paged) url.searchParams.set("$top", String(a.top));
-    for (const [k, v] of Object.entries(spec.query?.(a) ?? {})) url.searchParams.set(k, v);
+    for (const [k, v] of Object.entries(query ?? {})) url.searchParams.set(k, v);
   }
   const headers: Record<string, string> = {};
   if (a.ifMatch) headers["if-match"] = a.ifMatch;
-  if (spec.body) headers["content-type"] = "application/json";
-  return { params: parsed.data, url, spec, init: { method: spec.method ?? "GET", headers, ...(spec.body ? { body: JSON.stringify(spec.body(a)) } : {}) } };
+  if (body) headers["content-type"] = "application/json";
+  return { params: a, url, spec, init: { method: spec.method ?? "GET", headers, ...(body ? { body: JSON.stringify(body.json) } : {}) } };
 }
 export function microsoftCatalog(writable: boolean) {
   return Object.entries(MICROSOFT_OPERATIONS).filter(([, op]: [string, Operation]) => !op.write || writable).map(([name, op]) => ({ name, description: op.description, write: "write" in op, parameters: z.toJSONSchema(op.schema) }));
 }
-export function microsoftPage(data: any, url: URL) {
-  if (data && typeof data === "object" && !Array.isArray(data) && typeof data["@odata.nextLink"] === "string") {
+/** Graph's answer, with the link to its next page, when there is one, given out as an opaque page token. */
+export function microsoftPage(data: unknown, url: URL): unknown {
+  if (data && typeof data === "object" && !Array.isArray(data) && "@odata.nextLink" in data && typeof data["@odata.nextLink"] === "string") {
     const token = Buffer.from(data["@odata.nextLink"]).toString("base64url");
     continuation(token, url.pathname);
     const { "@odata.nextLink": _, ...rest } = data;

@@ -5,7 +5,7 @@ import { mailConnectorTools } from "../../src/app/mail-connector-tools";
 import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
 import { mailApprovalCard, mailApprovalResult } from "../../src/app/mail-approval";
 import { mailConnectionSchema } from "../../src/core/mail-connectors";
-import { MailTransportError, type MailDriver } from "../../src/infra/mail/client";
+import { MailTransportError, type MailDriver, type MailDriverResult, type MailSearchPage } from "../../src/infra/mail/client";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { House } from "../../src/core/household";
 import { tempDir, waitFor } from "../helpers";
@@ -45,7 +45,7 @@ function setup(store = new SqliteStore(":memory:"), now?: () => number, approval
   let behavior: MailDriver = async (_config, op, params) => {
     if (op === "compose") return { raw: Buffer.from(JSON.stringify(params)).toString("base64") };
     if (op === "send") return { delivery: "sent" };
-    if (op === "messages.search") return { items: [{ ref: { mailbox: "INBOX", uidValidity: "99", uid: 1 } }], next: { uidValidity: "99", maxUid: 5, beforeUid: 1 }, complete: false };
+    if (op === "messages.search") return { items: [{ ref: { mailbox: "INBOX", uidValidity: "99", uid: 1 } }], next: { uidValidity: "99", maxUid: 5, beforeUid: 1 }, complete: false } as MailSearchPage;
     if (op === "attachments.download") return { filename: "../test.txt", contentType: "text/plain", data: Buffer.from("hello").toString("base64") };
     return { ok: true };
   };
@@ -150,14 +150,14 @@ test("disabled sending and mailbox changes are independently enforced through cl
 
 test("search refs and continuation bind the account and query; attachments use safe file seam", async () => {
   const s = setup(), id = await s.connect();
-  const result = await s.service.request(caller, id, "messages.search", {});
-  const ref = result.data.items[0].ref;
+  const result = await s.service.request(caller, id, "messages.search", {}) as { data: { items: { ref: { account: string } }[]; next: unknown } };
+  const ref = result.data.items[0]!.ref;
   expect(ref.account).toMatch(/^[a-f0-9]{64}$/);
   await s.service.request(caller, id, "messages.search", { cursor: result.data.next });
   await expect(s.service.request(caller, id, "messages.search", { mailbox: "Sent", cursor: result.data.next })).rejects.toThrow("cursor");
   const other = await s.connect();
   await expect(s.service.request(caller, other, "messages.read", { ref })).rejects.toThrow("different mail account");
-  const downloaded = await s.service.request(caller, id, "attachments.download", { ref, attachment: "1" });
+  const downloaded = await s.service.request(caller, id, "attachments.download", { ref, attachment: "1" }) as { data: { path: string } };
   expect(downloaded.data.path).toBe(".household/inbox/test.txt");
   expect(s.saved[0]!.name).not.toContain("/");
   expect(s.saved[0]!.bytes).toBe("hello");
@@ -235,7 +235,7 @@ test("approval/withdrawal race closes before SMTP and another bot cannot cancel"
 test("auto sends once; concurrent duplicates share completion; cancellation after SMTP starts is too late", async () => {
   const s = setup(), id = await s.connect("auto");
   let accept!: (value: any) => void;
-  s.behavior(async (_c, op) => op === "compose" ? { raw: "fixed" } : op === "send" ? new Promise(r => { accept = r; }) : {});
+  s.behavior(async (_c, op) => op === "compose" ? { raw: "fixed" } : op === "send" ? new Promise<MailDriverResult>(r => { accept = r; }) : { ok: true });
   const one = s.service.sendMessage(caller, id, message());
   const two = s.service.sendMessage(caller, id, message());
   await waitFor(() => !!accept);
@@ -378,7 +378,7 @@ test("an attachment download held past its bot's deletion and a new bot made und
   const service = new MailConnectors(s.store, { files: { read: async () => Buffer.from(""), save: access.inboxSaver(new PetInboxFiles(homes)) }, driver: s.driver, writes: s.writes });
   service.setHouses([s.house]);
   const id = (await service.save("home", config())).id;
-  const ref = (await service.request(caller, id, "messages.search", {})).data.items[0].ref;
+  const ref = ((await service.request(caller, id, "messages.search", {})).data as MailSearchPage).items[0]!.ref;
   let downloading!: () => void;
   const started = new Promise<void>((resolve) => { downloading = resolve; });
   let release!: () => void;

@@ -7,7 +7,7 @@ import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
-import { mailDriver, mailErrorText, MailTransportError, type MailDriver } from "../infra/mail/client";
+import { mailDriver, mailErrorText, MailTransportError, type MailDelivery, type MailDriver, type MailDriverResult } from "../infra/mail/client";
 import { mailCatalog, mailOperation, mailApprovalPreview } from "../infra/mail/operations";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
@@ -42,6 +42,10 @@ export interface MailConnectorsOptions {
   gate?: CallerGate;
 }
 const terminal = (s: Send) => !["preparing", "pending", "sending"].includes(s.state);
+/** A composed message's wire form, from the driver's answer to `compose`. */
+const composedRaw = (result: MailDriverResult) => ("raw" in result ? result.raw : undefined);
+/** What SMTP did, from the driver's answer to `send`: nothing known from any other answer. */
+const delivered = (result: MailDriverResult): Partial<MailDelivery> => ("delivery" in result ? result : {});
 
 /** Host credentials and bounded mail operations; agents never receive transport configuration or SMTP access. */
 export class MailConnectors {
@@ -234,25 +238,28 @@ export class MailConnectors {
     this.budget(caller);
     const combined = this.signal(id, signal); combined.throwIfAborted();
     const execute = async (combined: AbortSignal) => {
-      let data: any;
+      let data: unknown;
       try {
+        let result: MailDriverResult;
         if (operation === "drafts.save") {
           const wire = await this.driver(c, "compose", { ...params, messageId: `<${randomUUID()}@household.local>`, date: new Date(this.now()).toUTCString() }, combined);
           this.allowed(caller, id, true); combined.throwIfAborted();
-          data = await this.driver(c, operation, { mailbox: c.draftsFolder, raw: wire.raw }, combined);
-        } else data = await this.driver(c, operation, params, combined);
+          result = await this.driver(c, operation, { mailbox: c.draftsFolder, raw: composedRaw(wire) }, combined);
+        } else result = await this.driver(c, operation, params, combined);
+        data = result;
         if (!manage) { combined.throwIfAborted(); this.allowed(caller, id); }
         if (operation === "messages.search") {
-          data.items = data.items.map((item: any) => ({ ...item, ref: { ...item.ref, account } }));
-          if (data.next) data.next = { ...data.next, account, queryKey };
+          if (!("items" in result)) throw new Error("not a search page");
+          data = { ...result, items: result.items.map(item => ({ ...item, ref: { ...item.ref, account } })), ...(result.next ? { next: { ...result.next, account, queryKey } } : {}) };
         }
         if (operation === "attachments.download") {
-          const bytes = Buffer.from(data.data, "base64");
+          if (!("data" in result)) throw new Error("not an attachment");
+          const bytes = Buffer.from(result.data, "base64");
           if (bytes.length > MAX_ATTACHMENT) throw new HouseholdError("Attachment exceeds 25 MiB");
-          const name = String(data.filename).replace(/[/\\\x00-\x1f]/g, "_").slice(0, 180) || "attachment";
+          const name = String(result.filename).replace(/[/\\\x00-\x1f]/g, "_").slice(0, 180) || "attachment";
           const path = await this.files.save(caller, name, bytes);
           combined.throwIfAborted(); this.allowed(caller, id);
-          data = { filename: name, contentType: data.contentType, size: bytes.length, path };
+          data = { filename: name, contentType: result.contentType, size: bytes.length, path };
         }
         return { trust: "external", data };
       } catch (error) {
@@ -346,7 +353,7 @@ export class MailConnectors {
       const composed = await this.driver(c, "compose", { ...params, attachments, replyHeaders, messageId: s.messageId, date: new Date(s.createdAt).toUTCString() }, signal);
       signal.throwIfAborted();
       s = this.send(id); if (s.state === "cancelled") return this.sendView(s);
-      s.raw = composed.raw; s.attachments = summaries;
+      s.raw = composedRaw(composed); s.attachments = summaries;
       if (mailWritePolicy(c) === "approval") {
         asked = true;
         s.state = "pending"; this.putSend(s);
@@ -379,13 +386,13 @@ export class MailConnectors {
       if (s.state === "cancelled") return this.sendView(s);
       // Synchronous boundary: cancellation and duplicate clicks cannot interleave with this claim.
       s.state = "sending"; this.putSend(s);
-      let result;
-      try { result = await this.driver(current, "send", { raw: s.raw, recipients: [...new Set([...s.to, ...s.cc, ...s.bcc])] }, signal); }
+      let result: Partial<MailDelivery>;
+      try { result = delivered(await this.driver(current, "send", { raw: s.raw, recipients: [...new Set([...s.to, ...s.cc, ...s.bcc])] }, signal)); }
       catch { result = { delivery: "unknown", error: "mail" }; }
       s = this.send(id);
       if (result.delivery !== "sent") {
         s.state = result.delivery === "not-sent" ? "failed" : "unknown";
-        s.detail = s.state === "unknown" ? "SMTP may have accepted the message. Do not automatically resend; inspect Sent and confirm delivery first." : mailErrorText(result.error);
+        s.detail = s.state === "unknown" ? "SMTP may have accepted the message. Do not automatically resend; inspect Sent and confirm delivery first." : mailErrorText(result.error ?? "mail");
         delete s.raw; this.putSend(s); settled(); return this.sendView(s);
       }
       // Commit SMTP acceptance before any separate Sent APPEND. Never retry SMTP for a copy failure.
