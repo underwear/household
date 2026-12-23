@@ -1,0 +1,290 @@
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { HouseholdError } from "../core/errors";
+import { MANIFEST_MAX_BYTES } from "../core/plugin-manifest";
+
+/*
+ * A local plugin's files (p3-design.md §2.1, §8): copied once from the owner's folder into the state dir (no link
+ * followed), digested, and scanned. The scan runs at `add` and again at every load, on the copy whose digest was
+ * checked first, so the bytes scanned are the bytes loaded. It allows only what a plugin's own folder holds: relative
+ * imports with their extension, inside the folder, and `node:` modules of an allowlist. Anything that would make Bun
+ * reach outside it (a bare specifier: Bun would install it from npm; tsconfig `paths`; a `bunfig.toml`; a native
+ * addon; `require`; a computed `import()`) is refused, by file and line, and nothing of the plugin is imported.
+ */
+
+/** The most files and bytes a plugin's folder may have. */
+export const MAX_PLUGIN_FILES = 2000;
+export const MAX_PLUGIN_BYTES = 50 * 1024 * 1024;
+
+/** The `node:` modules a plugin may import (grows only by review). */
+export const PLUGIN_NODE_MODULES: readonly string[] = ["node:crypto"];
+
+/** A plugin's source files: what the scan transpiles and checks. */
+const SOURCE = new Set([".ts", ".tsx", ".js", ".mjs"]);
+/** What a relative import may name besides a source file (imported `with { type }`). */
+const DATA = new Set([".json", ".md", ".txt"]);
+/** Never in a plugin's folder: other module systems, and what changes how Bun resolves or runs it. */
+const REFUSED_EXTENSIONS = new Map([[".cjs", "a CommonJS file (.cjs)"], [".cts", "a CommonJS file (.cts)"], [".mts", "a .mts file"], [".jsx", "a .jsx file"], [".node", "a native addon (.node)"]]);
+const REFUSED_NAMES = new Map([["tsconfig.json", "a tsconfig.json (its paths reach outside the folder)"], ["jsconfig.json", "a jsconfig.json (its paths reach outside the folder)"], ["bunfig.toml", "a bunfig.toml (it changes how Bun installs and runs code)"]]);
+
+/** A refusal of the scan: the file (relative to the folder), its line when there is one, and what is wrong. */
+export interface ScanProblem {
+  file: string;
+  line?: number;
+  what: string;
+}
+
+/** The problem as one line: "store.ts:12: a computed import() is not allowed". */
+export const scanLine = ({ file, line, what }: ScanProblem) => `${file}${line === undefined ? "" : `:${line}`}: ${what}`;
+
+/** A refused plugin folder: every problem found, the first said. */
+export class PluginFolderError extends HouseholdError {
+  constructor(readonly problems: readonly ScanProblem[]) {
+    super(problems.length ? `${scanLine(problems[0]!)}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}` : "the folder cannot be read");
+  }
+}
+
+/** One entry of the folder, as walked without following links. */
+interface Walked { path: string; rel: string; kind: "file" | "dir" | "other"; size: number }
+
+/** Every entry under `root` (its links refused, not followed), in a stable order; the walk stops at the limits. */
+function walk(root: string, problems: ScanProblem[]): Walked[] {
+  const out: Walked[] = [];
+  let bytes = 0;
+  const visit = (dir: string) => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      const rel = relative(root, path).split(sep).join("/");
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) { problems.push({ file: rel, what: "a link: a plugin's folder holds plain files only" }); continue; }
+      if (stat.isDirectory()) {
+        if (name === "node_modules") { problems.push({ file: rel, what: "a node_modules folder: a plugin imports only its own files" }); continue; }
+        out.push({ path, rel, kind: "dir", size: 0 });
+        visit(path);
+        continue;
+      }
+      if (!stat.isFile()) { problems.push({ file: rel, what: "not a plain file (a device, a socket or a pipe)" }); continue; }
+      bytes += stat.size;
+      out.push({ path, rel, kind: "file", size: stat.size });
+      if (out.filter((each) => each.kind === "file").length > MAX_PLUGIN_FILES) throw new PluginFolderError([{ file: ".", what: `more than ${MAX_PLUGIN_FILES} files` }]);
+      if (bytes > MAX_PLUGIN_BYTES) throw new PluginFolderError([{ file: ".", what: `more than ${MAX_PLUGIN_BYTES / 1024 / 1024} MiB` }]);
+    }
+  };
+  visit(root);
+  return out;
+}
+
+/** A file's bytes, opened without following a link (the copy reads each file once). */
+function readNoFollow(path: string): Uint8Array {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new PluginFolderError([{ file: path, what: "not a plain file" }]);
+    const buffer = new Uint8Array(stat.size);
+    let at = 0;
+    while (at < buffer.length) {
+      const read = readSync(fd, buffer, at, buffer.length - at, at);
+      if (read === 0) break;
+      at += read;
+    }
+    return buffer.subarray(0, at);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Copies `source` (the owner's folder, its own path resolved) into `<staging>/<nonce>/`: each file read once without
+ * following a link, its mode the owner's only. A link, a device or anything past the limits refuses the whole copy
+ * (the staging folder removed). What is installed, digested and scanned is this copy, never the source again.
+ */
+export function stagePluginCopy(source: string, staging: string): { nonce: string; dir: string } {
+  const from = realpathSync(source);
+  if (!lstatSync(from).isDirectory()) throw new HouseholdError("a plugin is a folder (its package.json and its files)");
+  const problems: ScanProblem[] = [];
+  const entries = walk(from, problems);
+  const links = problems.filter((problem) => /^a link|^not a plain file/.test(problem.what));
+  if (links.length) throw new PluginFolderError(links);
+  mkdirSync(staging, { recursive: true, mode: 0o700 });
+  const nonce = randomBytes(16).toString("hex");
+  const dir = join(staging, nonce);
+  mkdirSync(dir, { mode: 0o700 });
+  try {
+    for (const entry of entries) {
+      const target = join(dir, ...entry.rel.split("/"));
+      if (entry.kind === "dir") mkdirSync(target, { mode: 0o700 });
+      else writeFileSync(target, readNoFollow(entry.path), { mode: 0o600, flag: "wx" });
+    }
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  return { nonce, dir };
+}
+
+/** The digest of a folder: every file's path and bytes, in a stable order (`sha256:<hex>`). Links and devices are refused. */
+export function digestPluginFolder(dir: string): string {
+  const problems: ScanProblem[] = [];
+  const entries = walk(dir, problems);
+  if (problems.some((problem) => /^a link|^not a plain file/.test(problem.what))) throw new PluginFolderError(problems);
+  const hash = createHash("sha256");
+  for (const entry of entries) {
+    if (entry.kind !== "file") { hash.update(`d\0${entry.rel}\0`); continue; }
+    const bytes = readNoFollow(entry.path);
+    hash.update(`f\0${entry.rel}\0${bytes.length}\0`).update(bytes);
+  }
+  return `sha256:${hash.digest("hex")}`;
+}
+
+/** The text of the folder's package.json (at most `MANIFEST_MAX_BYTES`), read without following a link. */
+export function readPluginManifest(dir: string): string {
+  const path = join(dir, "package.json");
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat?.isFile()) throw new HouseholdError("the folder has no package.json: a plugin is a folder with a package.json that has a household field");
+  if (stat.size > MANIFEST_MAX_BYTES) throw new HouseholdError(`its package.json is larger than ${MANIFEST_MAX_BYTES / 1024} KiB`);
+  return new TextDecoder().decode(readNoFollow(path));
+}
+
+/** The loader Bun's transpiler takes for a source file's extension. */
+const loaderOf = (ext: string): "ts" | "tsx" | "js" => (ext === ".tsx" ? "tsx" : ext === ".ts" ? "ts" : "js");
+
+/** The patterns checked in the transpiled output: each a way to load code the import scan does not see. */
+const OUTPUT_PATTERNS: readonly { pattern: RegExp; what: string }[] = [
+  { pattern: /\brequire\s*\(/g, what: "require() is not allowed: import with a relative path and its extension" },
+  { pattern: /import\.meta\.require/g, what: "import.meta.require is not allowed" },
+  { pattern: /\bBun\s*\.\s*plugin\b/g, what: "Bun.plugin is not allowed" },
+];
+
+/** The 1-based line of offset `at` in `text`. */
+const lineOf = (text: string, at: number) => text.slice(0, at).split("\n").length;
+
+/** The source's line holding what the output's line `line` holds, when it is found there; else the output's. */
+function sourceLine(source: string, output: string, outputLine: number, match: string): number {
+  const shown = output.split("\n")[outputLine - 1]?.trim();
+  const lines = source.split("\n");
+  if (shown) {
+    const found = lines.findIndex((each) => each.includes(shown));
+    if (found >= 0) return found + 1;
+  }
+  const found = lines.findIndex((each) => each.includes(match));
+  return found >= 0 ? found + 1 : outputLine;
+}
+
+/** Why `specifier`, imported from `file` (relative to `root`), is not allowed; undefined when it is. */
+function specifierProblem(root: string, file: string, specifier: string, files: ReadonlySet<string>): string | undefined {
+  if (specifier.startsWith("node:")) return PLUGIN_NODE_MODULES.includes(specifier) ? undefined : `${specifier} is not one of the node modules a plugin may import (${PLUGIN_NODE_MODULES.join(", ")})`;
+  const shown = JSON.stringify(specifier.slice(0, 80));
+  if (specifier.startsWith("bun:")) return `${shown}: Bun's own modules are not allowed`;
+  if (specifier.startsWith("file:")) return `${shown}: a file: URL is not allowed; import with a relative path`;
+  if (specifier.startsWith("#")) return `${shown}: package imports (#…) are not allowed`;
+  if (specifier.startsWith("/") || /^[A-Za-z]:[\\/]/.test(specifier)) return `${shown}: an absolute path is not allowed; import with a relative path`;
+  if (!specifier.startsWith("./") && !specifier.startsWith("../")) return `${shown}: a package import is not allowed (Bun would fetch it from the internet); a plugin imports only its own files`;
+  if (/[?#\\]/.test(specifier)) return `${shown}: a query, a fragment or a backslash is not allowed in an import`;
+  const ext = extname(specifier);
+  if (!SOURCE.has(ext) && !DATA.has(ext)) return `${shown}: a relative import names its file with its extension (./store.ts), never a folder`;
+  const target = resolve(dirname(join(root, file)), specifier);
+  if (target !== root && !target.startsWith(root + sep)) return `${shown}: it reaches outside the plugin's folder`;
+  const rel = relative(root, target).split(sep).join("/");
+  if (!files.has(rel)) return `${shown}: no such file in the plugin's folder`;
+  return undefined;
+}
+
+/**
+ * Checks every file of a plugin's folder (H2): what may be there at all, then each source file's imports (Bun's
+ * transpiler) and its transpiled text. Resolves to every problem, none when it passes. Nothing is run or imported.
+ */
+export function scanPluginFolder(root: string): ScanProblem[] {
+  const problems: ScanProblem[] = [];
+  const entries = walk(root, problems);
+  const files = new Set(entries.filter((each) => each.kind === "file").map((each) => each.rel));
+  for (const entry of entries) {
+    if (entry.kind !== "file") continue;
+    const name = entry.rel.split("/").at(-1)!;
+    const ext = extname(name).toLowerCase();
+    const refused = REFUSED_EXTENSIONS.get(ext) ?? REFUSED_NAMES.get(name);
+    if (refused) { problems.push({ file: entry.rel, what: `${refused} is not allowed in a plugin` }); continue; }
+    if (name === "package.json" && entry.rel !== "package.json") { problems.push({ file: entry.rel, what: "a package.json inside the plugin's folder is not allowed: it would change how its files load" }); continue; }
+    if (!SOURCE.has(ext)) continue;
+    const code = new TextDecoder().decode(readNoFollow(entry.path));
+    const transpiler = new Bun.Transpiler({ loader: loaderOf(ext) });
+    let imports: { path: string; kind: string }[];
+    let output: string;
+    try {
+      imports = transpiler.scanImports(code);
+      output = transpiler.transformSync(code);
+    } catch (error) {
+      problems.push({ file: entry.rel, what: `it does not parse (${String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 200)})` });
+      continue;
+    }
+    const lineOfImport = (specifier: string) => {
+      const at = code.indexOf(JSON.stringify(specifier).slice(1, -1));
+      return at >= 0 ? lineOf(code, at) : undefined;
+    };
+    for (const { path, kind } of imports) {
+      const line = lineOfImport(path);
+      if (kind === "require-call" || kind === "require-resolve") { problems.push({ file: entry.rel, ...(line ? { line } : {}), what: "require() is not allowed: import with a relative path and its extension" }); continue; }
+      const problem = specifierProblem(root, entry.rel, path, files);
+      if (problem) problems.push({ file: entry.rel, ...(line ? { line } : {}), what: problem });
+    }
+    for (const { pattern, what } of OUTPUT_PATTERNS) {
+      for (const match of output.matchAll(pattern)) {
+        problems.push({ file: entry.rel, line: sourceLine(code, output, lineOf(output, match.index), match[0]), what });
+        break;
+      }
+    }
+    // Every import() left must be one the scan saw with a literal specifier: one more is a computed one.
+    const literal = imports.filter((each) => each.kind === "dynamic-import").length;
+    const calls = [...output.matchAll(/\bimport\s*\(/g)];
+    if (calls.length !== literal) {
+      const at = calls.find((call) => !/^import\s*\(\s*["']/.test(output.slice(call.index, call.index + 200))) ?? calls[0];
+      problems.push({ file: entry.rel, line: at ? sourceLine(code, output, lineOf(output, at.index), "import(") : 1, what: "a computed import() is not allowed: import each file by its relative path" });
+    }
+  }
+  return problems;
+}
+
+/** A folder Household or a bot owns, that a plugin's source may neither be inside nor hold. */
+export interface GuardedFolder {
+  path: string;
+  /** Why it is refused, in the owner's words. */
+  refusal: string;
+}
+
+/** The real path of `path`, or of its nearest existing parent with the rest joined: how two folders are compared. */
+function realOf(path: string): string {
+  try { return realpathSync(path); } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(realOf(parent), relative(parent, path));
+  }
+}
+
+const within = (path: string, folder: string) => path === folder || path.startsWith(folder.endsWith(sep) ? folder : folder + sep);
+
+/**
+ * Why `source` may not be added as a plugin, or undefined: it is inside one of `folders`, or holds one. Both sides are
+ * compared by their real paths, so a link or a `..` cannot slip past.
+ */
+export function sourceOverlap(source: string, folders: readonly GuardedFolder[]): string | undefined {
+  const real = realOf(source);
+  for (const folder of folders) {
+    const guarded = realOf(folder.path);
+    if (within(real, guarded) || within(guarded, real)) return folder.refusal;
+  }
+  return undefined;
+}
+
+/** Staging copies older than this are removed (`sweepStaging`). */
+export const STAGING_TTL_MS = 10 * 60_000;
+
+/** Removes the staging copies older than `STAGING_TTL_MS` (or every one, `all`). */
+export function sweepStaging(staging: string, now: number, all = false): void {
+  let names: string[];
+  try { names = readdirSync(staging); } catch { return; }
+  for (const name of names) {
+    const path = join(staging, name);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (all || now - stat.mtimeMs > STAGING_TTL_MS) rmSync(path, { recursive: true, force: true });
+  }
+}

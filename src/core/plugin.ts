@@ -1,0 +1,157 @@
+import type { z, ZodType } from "zod";
+import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "./channels";
+
+/*
+ * The contract between Household and a plugin (p3-design.md §2–§4): what a plugin's daemon entry exports, what it is
+ * given, and what it gives back. Types only: the host (app/plugin-host.ts) holds the rules, and a plugin imports these
+ * types through src/plugin-api (type-only), so a bundled plugin and a local one are the same code under the same rules.
+ */
+
+/** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen"] as const;
+export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
+
+/** A grant as the owner reads it (§7.2): an intent, never a boundary against the plugin itself. */
+export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
+  "bot-tools": "adds tools to bots",
+  "bot-context": "adds to what bots see in their instructions and with each message",
+  storage: "keeps its own data in Household's database",
+  "owner-api": "adds to the admin's API",
+  messenger: "connects a messenger",
+  listen: "listens on network ports of this computer",
+};
+
+/** What a plugin is now, as status, the admin and `house plugin ls` say it. */
+export type PluginState = "active" | "degraded" | "failed" | "disabled";
+
+/** The run-time values a plugin is given rather than importing them (zod's major version is part of the plugin API). */
+export interface PluginLib {
+  z: typeof z;
+  /** An error whose message the owner or a bot may read as it is (Household's `HouseholdError`). */
+  userError(message: string, status?: number): Error;
+  /** What a channel's `post` answers for a message it keeps queued while its place is unavailable. */
+  QUEUED_UNAVAILABLE: string;
+}
+
+/** A workspace switch a plugin brings through `describe` (legacy-granted names only; the id's own switch is `provides.switch`). */
+export interface FeatureSpec {
+  name: string;
+  label: string;
+  description: string;
+  default: boolean;
+}
+
+/** A channel kind a messenger plugin describes: its spec, the schema of its fields in household.yaml, and its field checks. */
+export interface DescribedKind {
+  spec: ChannelKindSpec;
+  schema: ZodType;
+  checks?: Record<string, FieldCheck>;
+}
+
+/** What `describe(lib)` gives: static (no `ctx`, no IO), validated against the manifest's `provides` before the config is parsed. */
+export interface Described {
+  /** @unstable (D6): the messenger contribution is frozen at step 4. */
+  messenger?: { platforms: PlatformSpec[]; kinds: DescribedKind[] };
+  features?: FeatureSpec[];
+}
+
+/** A plugin's log: prefixed with its id, and redacted of every secret Household knows before it is written. */
+export interface PluginLog {
+  info(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
+/** Cancels a timer `ctx.timers` made. */
+export type Cancel = () => void;
+
+/** A server `ctx.net.listen` opened: closed by the host when the plugin is turned off, or by the plugin. */
+export interface PluginServer {
+  readonly port: number;
+  stop(): Promise<void>;
+}
+
+/** A workspace as a plugin sees it: its name and its bots, nothing of its secrets or other plugins' sections. */
+export interface HouseRef {
+  name: string;
+  bots: string[];
+}
+
+/** A configured bot as a plugin sees it. */
+export interface BotRef {
+  house: string;
+  name: string;
+  title: string;
+}
+
+/** A plugin's `storage` (grant `storage`), the shape of a migration step's database: its own tables only (§4). */
+export interface PluginSql {
+  run(sql: string, params?: unknown[]): { changes: number };
+  query<Row = unknown>(sql: string): { get(...params: unknown[]): Row | null; all(...params: unknown[]): Row[]; run(...params: unknown[]): { changes: number } };
+  /** Runs `fn` in one transaction (`IMMEDIATE`); synchronous: a promise returned from it is an error. */
+  transaction<T>(fn: () => T): T;
+}
+
+/** One step of a plugin's own schema (B14, owner `<id>`): SQL, or code given its database. Synchronous. */
+export type PluginMigration = string | ((db: PluginSql) => undefined);
+
+/** What `activate(ctx)` is given: bound to one activation generation, refused once it ends (§3.7). */
+export interface PluginContext {
+  readonly plugin: { id: string; version: string; generation: number };
+  /** Aborted when this activation ends (turned off, failed, timed out). */
+  readonly signal: AbortSignal;
+  readonly log: PluginLog;
+  readonly lib: PluginLib;
+  /** Its own settings (`plugins.<id>.settings`) only. */
+  readonly settings: { get(): Record<string, unknown>; onChange(listener: (settings: Record<string, unknown>) => void): void };
+  readonly houses: { list(): HouseRef[]; switchOn(house: string): boolean; bot(house: string, name: string): BotRef | undefined };
+  readonly timers: { timeout(fn: () => void, ms: number): Cancel; interval(fn: () => void, ms: number): Cancel };
+  /** Grant `storage` (P3.5). */
+  readonly storage?: PluginSql;
+  /** Grant `listen`: never a core port, never before the core servers are bound. */
+  readonly net?: { listen(bind: string, port: number, fetch: (request: Request) => Promise<Response>): PluginServer };
+}
+
+/** Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments). */
+export interface ToolCaller {
+  house: string;
+  /** Whose bot-scoped data the agent uses: the bot, or a sideworker's parent. */
+  bot: string;
+  agent: string;
+  role: "bot" | "sideworker" | "scout";
+  signal: AbortSignal;
+}
+
+/** A tool a plugin adds for bots: named `<id>_*`. Its answer is text; a `lib.userError` is told as it is, anything else by a ref. */
+export interface PluginTool {
+  name: string;
+  description: string;
+  inputSchema: { type: "object"; properties?: Record<string, unknown>; additionalProperties?: boolean; required?: string[] };
+  call(caller: ToolCaller, args: Record<string, unknown>): Promise<string>;
+}
+
+/** A route of the owner's API a plugin adds (grant `owner-api`), under its own path. */
+export interface PluginRoute {
+  method: "GET" | "POST" | "PUT" | "DELETE";
+  path: string;
+  handle(request: Request, params: Record<string, string>): Promise<Response>;
+}
+
+/** What `activate` gives back, as data: registered whole or not at all. Each needs its grant. */
+export interface Contributions {
+  tools?: { tools(): PluginTool[] };
+  context?: { read(bot: BotRef): { revision: string | number; value: unknown } | undefined };
+  prompt?: { title: string; for: "bot" | "bot-and-helpers"; text: string };
+  botData?: { archive?(bot: BotRef): { file: string; text: string } | undefined; purge(bot: BotRef): void; holds(house: string): string[] };
+  routes?: PluginRoute[];
+  /** @unstable (D6) */
+  messenger?: { reconcile(kind: string, wanted: unknown[], reserved: ReadonlySet<number>): Map<string, unknown> };
+}
+
+/** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */
+export interface HouseholdPlugin {
+  describe?(lib: PluginLib): Described;
+  activate?(ctx: PluginContext): Contributions | undefined | Promise<Contributions | undefined>;
+  deactivate?(): void | Promise<void>;
+  migrations?: readonly PluginMigration[];
+}

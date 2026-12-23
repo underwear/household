@@ -1,0 +1,327 @@
+import { z } from "zod";
+import { HouseholdError } from "./errors";
+import { PLUGIN_GRANTS, type PluginGrant } from "./plugin";
+
+/*
+ * A plugin's manifest (`package.json` with a `household` field, p3-design.md §2), validated as untrusted input: a local
+ * plugin's is whatever the folder holds. Pure: the bytes come from the staging copy (infra/plugin-sources.ts), the
+ * reserved names from the host. Every refusal is a sentence the owner can act on, never a schema dump.
+ */
+
+/** The most a manifest may be. */
+export const MANIFEST_MAX_BYTES = 64 * 1024;
+
+/** A plugin's id: lower case, 3 to 40 characters. */
+export const PLUGIN_ID = /^[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
+
+/** Names no plugin may take, whatever else is reserved at run time (the features registry, core tools' prefixes). */
+export const RESERVED_PLUGIN_IDS: readonly string[] = ["core", "household", "house", "web", "plugins", "plugin-host"];
+
+/** Fields a later Household reads: refused here, so no plugin believes it got them. */
+const FUTURE_FIELDS = ["hosts", "mounts", "env", "guest"] as const;
+
+/** Printable text on one line, capped: what the admin and the CLI show of a manifest. */
+const text = (max: number) => z.string().trim().min(1).max(max).refine((value) => !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value), "must be printable text on one line");
+
+const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/** A strict semantic version, as parts; undefined when it is not one. */
+export function parseVersion(version: string): { major: number; minor: number; patch: number; pre?: string } | undefined {
+  const match = SEMVER.exec(version);
+  if (!match) return undefined;
+  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), ...(match[4] ? { pre: match[4] } : {}) };
+}
+
+type Version = NonNullable<ReturnType<typeof parseVersion>>;
+
+/** -1, 0 or 1 as `a` is before, the same as, or after `b` (a pre-release before its release). */
+export function compareVersions(a: Version, b: Version): number {
+  for (const key of ["major", "minor", "patch"] as const) if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
+  if (a.pre === b.pre) return 0;
+  if (a.pre === undefined) return 1;
+  if (b.pre === undefined) return -1;
+  return a.pre < b.pre ? -1 : 1;
+}
+
+type Comparator = { op: "<" | "<=" | ">" | ">=" | "="; version: Version };
+
+/** A range's comparators (`>=0.21.0 <0.22.0`, `^0.21.0`, `~0.21.1`, `0.21.3`), all of which must hold; undefined when it is no such range. */
+function comparators(range: string): Comparator[] | undefined {
+  const parts = range.trim().split(/\s+/);
+  if (parts.length === 0 || parts.length > 4 || range.includes("||")) return undefined;
+  const out: Comparator[] = [];
+  for (const part of parts) {
+    const match = /^(<=|>=|<|>|=|\^|~)?(.+)$/.exec(part);
+    const version = match && parseVersion(match[2]!);
+    if (!match || !version) return undefined;
+    const op = match[1] ?? "=";
+    if (op === "^") {
+      const upper = version.major > 0 ? { major: version.major + 1, minor: 0, patch: 0 } : version.minor > 0 ? { major: 0, minor: version.minor + 1, patch: 0 } : { major: 0, minor: 0, patch: version.patch + 1 };
+      out.push({ op: ">=", version }, { op: "<", version: upper });
+    } else if (op === "~") {
+      out.push({ op: ">=", version }, { op: "<", version: { major: version.major, minor: version.minor + 1, patch: 0 } });
+    } else out.push({ op: op as Comparator["op"], version });
+  }
+  return out;
+}
+
+/** Whether `version` is in `range` (see `comparators`); false for a range that is not one. */
+export function satisfies(version: string, range: string): boolean {
+  const parsed = parseVersion(version);
+  const list = comparators(range);
+  if (!parsed || !list) return false;
+  return list.every(({ op, version: bound }) => {
+    const order = compareVersions(parsed, bound);
+    return op === "<" ? order < 0 : op === "<=" ? order <= 0 : op === ">" ? order > 0 : op === ">=" ? order >= 0 : order === 0;
+  });
+}
+
+/** Whether every version `range` allows has one major and minor version (what an unstable contribution needs, D6). */
+export function withinOneMinor(range: string): boolean {
+  const list = comparators(range);
+  if (!list) return false;
+  const exact = list.find(({ op }) => op === "=");
+  if (exact) return true;
+  const lower = list.filter(({ op }) => op === ">=" || op === ">").map(({ version }) => version).sort(compareVersions).at(-1);
+  const upper = list.filter(({ op }) => op === "<" || op === "<=").sort((a, b) => compareVersions(a.version, b.version))[0];
+  if (!lower || !upper) return false;
+  // Below `<major.(minor+1).0` (or the same minor's `.0`), or at most a version of the same minor.
+  if (upper.op === "<" && upper.version.patch === 0 && upper.version.pre === undefined) {
+    return upper.version.major === lower.major && (upper.version.minor === lower.minor + 1 || upper.version.minor === lower.minor);
+  }
+  return upper.version.major === lower.major && upper.version.minor === lower.minor;
+}
+
+/** The settings a plugin declares (§2): a JSON-Schema subset, flat, no secrets. */
+const settingSchema = z.strictObject({
+  type: z.enum(["string", "integer", "boolean"]),
+  title: text(80).optional(),
+  description: text(400).optional(),
+  default: z.union([z.string().max(1000), z.number().int(), z.boolean()]).optional(),
+  enum: z.array(z.string().max(200)).min(1).max(50).optional(),
+  minimum: z.number().int().optional(),
+  maximum: z.number().int().optional(),
+  maxLength: z.number().int().min(1).max(10_000).optional(),
+}).superRefine((setting, ctx) => {
+  if (setting.enum && setting.type !== "string") ctx.addIssue({ code: "custom", message: "enum is for string settings" });
+  if ((setting.minimum !== undefined || setting.maximum !== undefined) && setting.type !== "integer") ctx.addIssue({ code: "custom", message: "minimum and maximum are for integer settings" });
+  if (setting.maxLength !== undefined && setting.type !== "string") ctx.addIssue({ code: "custom", message: "maxLength is for string settings" });
+  if (setting.default !== undefined && settingProblem(setting as PluginSetting, setting.default) !== undefined) ctx.addIssue({ code: "custom", message: "its default is not one of its values" });
+});
+export type PluginSetting = z.infer<typeof settingSchema>;
+
+const SETTING_NAME = /^[a-z][a-zA-Z0-9]{0,39}$/;
+const settingsSchema = z.strictObject({
+  type: z.literal("object"),
+  properties: z.record(z.string().regex(SETTING_NAME, "a setting's name is letters and digits, starting with a lower-case letter"), settingSchema).refine((properties) => Object.keys(properties).length <= 50, "at most 50 settings"),
+  required: z.array(z.string()).max(50).optional(),
+});
+
+const NAME = /^[a-z][a-z0-9-]{0,62}$/;
+const providesSchema = z.strictObject({
+  channelKinds: z.array(z.string().regex(NAME)).max(20).optional(),
+  platforms: z.array(z.string().regex(NAME)).max(10).optional(),
+  switch: z.strictObject({ label: text(60), description: text(400), default: z.boolean() }).optional(),
+  contextTag: z.string().regex(/^household-[a-z][a-z0-9-]*$/).optional(),
+  botData: z.boolean().optional(),
+  features: z.array(z.string().regex(/^[a-z][a-zA-Z0-9]{0,39}$/)).max(10).optional(),
+});
+
+const backupSchema = z.union([
+  z.strictObject({ kind: z.literal("database") }),
+  z.strictObject({ kind: z.literal("excluded"), label: text(60), why: text(400) }),
+]);
+
+const householdSchema = z.strictObject({
+  id: z.string(),
+  label: text(60),
+  description: text(400),
+  defaultEnabled: z.boolean().optional(),
+  entry: z.strictObject({ daemon: z.string().max(200) }),
+  grants: z.array(z.enum(PLUGIN_GRANTS)).max(PLUGIN_GRANTS.length),
+  provides: providesSchema.optional(),
+  settings: settingsSchema.optional(),
+  data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional() }).optional(),
+});
+
+/** The keys a plugin's package.json may have (H2): no `imports`, `exports`, `main`, dependencies or scripts. */
+export const MANIFEST_KEYS = ["name", "version", "engines", "household", "private", "license", "description", "type"] as const;
+
+const packageSchema = z.strictObject({
+  name: z.string().regex(/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]{0,213}$/, "is not a package name"),
+  version: z.string().refine((value) => parseVersion(value) !== undefined, "is not a semantic version (1.2.3)"),
+  type: z.literal("module", { error: 'must be "module"' }),
+  private: z.boolean().optional(),
+  license: text(100).optional(),
+  description: text(400).optional(),
+  engines: z.strictObject({ household: z.string().max(100) }, { error: "must say which Household it runs on (engines.household)" }),
+  household: householdSchema,
+});
+
+export type PluginProvides = z.infer<typeof providesSchema>;
+
+/** A manifest that passed (`validateManifest`). */
+export interface PluginManifest {
+  name: string;
+  version: string;
+  engines: { household: string };
+  id: string;
+  label: string;
+  description: string;
+  defaultEnabled: boolean;
+  entry: { daemon: string };
+  grants: PluginGrant[];
+  provides: PluginProvides;
+  settings?: z.infer<typeof settingsSchema>;
+  data?: z.infer<typeof householdSchema>["data"];
+  /** It contributes what is not frozen yet (a messenger, D6): its `engines` range stays within one minor version. */
+  unstable: boolean;
+}
+
+/** What a manifest is checked against: this Household, and the names taken. */
+export interface ManifestContext {
+  /** This Household's version (package.json). */
+  version: string;
+  /** Ids no plugin may take now: the core's and the run time's (features, core tools' prefixes). */
+  reservedIds: ReadonlySet<string>;
+  /** Bundled: `defaultEnabled` is honoured (a local plugin starts off whatever it says). */
+  bundled: boolean;
+  /** Table names this id keeps from before it was a plugin (`LEGACY_GRANTS`). */
+  legacyTables?: readonly string[];
+  /** Feature names this id keeps from before it was a plugin. */
+  legacyFeatures?: readonly string[];
+}
+
+/** A manifest refused: the plugin's own failure, said in a sentence. */
+export class ManifestError extends HouseholdError {}
+
+/** The JSON of a package.json, read whole: at most `MANIFEST_MAX_BYTES`, an object. */
+export function parseManifestText(text: string): unknown {
+  if (new TextEncoder().encode(text).length > MANIFEST_MAX_BYTES) throw new ManifestError(`its package.json is larger than ${MANIFEST_MAX_BYTES / 1024} KiB`);
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { throw new ManifestError("its package.json is not JSON"); }
+  return value;
+}
+
+/** A refusal's words from zod's first issue: where, then what. */
+function issueWords(error: z.ZodError): string {
+  const issue = error.issues[0]!;
+  const where = issue.path.map(String).join(".");
+  if (issue.code === "unrecognized_keys") return `${where ? `${where}: ` : ""}${issue.keys.map((key) => JSON.stringify(key.slice(0, 40))).join(", ")} ${issue.keys.length === 1 ? "is" : "are"} not allowed in a plugin's package.json`;
+  return `${where || "package.json"}: ${issue.message}`;
+}
+
+/** Whether `entry` is a relative path inside the folder to a daemon source file: `./daemon.ts`, never `..` or absolute. */
+export function entryProblem(entry: string): string | undefined {
+  if (!entry.startsWith("./")) return "entry.daemon must start with ./ (a file in the plugin's folder)";
+  if (entry.split("/").some((part) => part === ".." || part === "") || entry.includes("\\")) return "entry.daemon must stay inside the plugin's folder";
+  if (!/\.(ts|js|mjs)$/.test(entry)) return "entry.daemon must be a .ts, .js or .mjs file";
+  return undefined;
+}
+
+/** The table prefix of `id`'s own tables (`p_<id>_`, its dashes as underscores). */
+export const ownTablePrefix = (id: string) => `p_${id.replaceAll("-", "_")}_`;
+
+/**
+ * `raw` (a package.json's value) as a manifest, or a `ManifestError` saying the first thing wrong. The id, the version
+ * and `engines`, the grants against what it provides, its tables and its unstable contributions are all checked here;
+ * what its code does is checked when it runs (`describe` and `activate` must match `provides`).
+ */
+export function validateManifest(raw: unknown, context: ManifestContext): PluginManifest {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new ManifestError("its package.json is not an object");
+  const household = (raw as Record<string, unknown>).household;
+  if (household && typeof household === "object" && !Array.isArray(household)) {
+    const future = FUTURE_FIELDS.find((field) => Object.hasOwn(household, field));
+    if (future) throw new ManifestError(`household.${future} is not supported by this Household`);
+  }
+  const parsed = packageSchema.safeParse(raw);
+  if (!parsed.success) throw new ManifestError(issueWords(parsed.error));
+  const { household: own, engines, version, name } = parsed.data;
+  const id = own.id;
+  if (!PLUGIN_ID.test(id)) throw new ManifestError("household.id must be 3 to 40 characters: lower-case letters, digits and dashes, starting with a letter");
+  if (RESERVED_PLUGIN_IDS.includes(id) || context.reservedIds.has(id)) throw new ManifestError(`the id ${id} is reserved for Household`);
+  if (!satisfies(context.version, engines.household)) {
+    if (!comparators(engines.household)) throw new ManifestError("engines.household is not a version range Household reads (like >=0.21.0 <0.22.0)");
+    throw new ManifestError(`it is made for Household ${engines.household}, and this is ${context.version}`);
+  }
+  const entry = entryProblem(own.entry.daemon);
+  if (entry) throw new ManifestError(entry);
+  const grants = [...new Set(own.grants)];
+  const provides = own.provides ?? {};
+  const needs = (grant: PluginGrant, what: string) => {
+    if (!grants.includes(grant)) throw new ManifestError(`it provides ${what} without the grant ${grant}`);
+  };
+  if (provides.channelKinds?.length || provides.platforms?.length) needs("messenger", "a messenger");
+  if (provides.contextTag !== undefined) needs("bot-context", "a context tag");
+  if (provides.botData) needs("storage", "bots' data");
+  if (provides.contextTag !== undefined && provides.contextTag !== `household-${id}`) throw new ManifestError(`its context tag must be household-${id}`);
+  for (const feature of provides.features ?? []) {
+    if (!context.legacyFeatures?.includes(feature)) throw new ManifestError(`the feature ${feature} is not one this plugin may bring (only its own switch, provides.switch)`);
+  }
+  for (const table of own.data?.tables ?? []) {
+    if (!table.startsWith(ownTablePrefix(id)) && !context.legacyTables?.includes(table)) throw new ManifestError(`the table ${table} is not its own: its tables are named ${ownTablePrefix(id)}…`);
+  }
+  if (own.data?.tables?.length) needs("storage", "tables");
+  for (const required of own.settings?.required ?? []) {
+    if (!Object.hasOwn(own.settings!.properties, required)) throw new ManifestError(`settings.required names ${JSON.stringify(required.slice(0, 40))}, which is not one of its settings`);
+  }
+  const unstable = grants.includes("messenger");
+  if (unstable && !withinOneMinor(engines.household)) throw new ManifestError("a messenger plugin's engines.household must stay within one minor version of Household (like >=0.21.0 <0.22.0): its contract is not frozen yet");
+  return {
+    name, version, engines: { household: engines.household }, id, label: own.label, description: own.description,
+    defaultEnabled: context.bundled ? own.defaultEnabled ?? false : false,
+    entry: own.entry, grants, provides, ...(own.settings ? { settings: own.settings } : {}), ...(own.data ? { data: own.data } : {}), unstable,
+  };
+}
+
+/** Why `value` is not one `setting` takes, or undefined. */
+export function settingProblem(setting: PluginSetting, value: unknown): string | undefined {
+  if (setting.type === "boolean") return typeof value === "boolean" ? undefined : "must be true or false";
+  if (setting.type === "integer") {
+    if (typeof value !== "number" || !Number.isSafeInteger(value)) return "must be a whole number";
+    if (setting.minimum !== undefined && value < setting.minimum) return `must be at least ${setting.minimum}`;
+    if (setting.maximum !== undefined && value > setting.maximum) return `must be at most ${setting.maximum}`;
+    return undefined;
+  }
+  if (typeof value !== "string") return "must be text";
+  if (setting.enum && !setting.enum.includes(value)) return `must be one of ${setting.enum.join(", ")}`;
+  if (value.length > (setting.maxLength ?? 1000)) return `must be at most ${setting.maxLength ?? 1000} characters`;
+  return undefined;
+}
+
+/**
+ * A plugin's settings as household.yaml has them (`plugins.<id>.settings`), checked against its manifest: each known
+ * one's value, its default where none is written. An unknown name, a wrong value or a missing required one is refused,
+ * named by its setting.
+ */
+export function pluginSettings(manifest: Pick<PluginManifest, "settings">, raw: unknown): Record<string, unknown> {
+  const declared = manifest.settings?.properties ?? {};
+  if (raw !== undefined && raw !== null && (typeof raw !== "object" || Array.isArray(raw))) throw new HouseholdError("its settings must be a map of names to values");
+  const given = (raw ?? {}) as Record<string, unknown>;
+  for (const name of Object.keys(given)) if (!Object.hasOwn(declared, name)) throw new HouseholdError(`it has no setting ${JSON.stringify(name.slice(0, 40))}`);
+  const out: Record<string, unknown> = {};
+  for (const [name, setting] of Object.entries(declared)) {
+    const value = Object.hasOwn(given, name) ? given[name] : setting.default;
+    if (value === undefined) {
+      if (manifest.settings?.required?.includes(name)) throw new HouseholdError(`its setting ${name} is required`);
+      continue;
+    }
+    const problem = settingProblem(setting, value);
+    if (problem) throw new HouseholdError(`its setting ${name} ${problem}`);
+    out[name] = value;
+  }
+  return out;
+}
+
+/**
+ * What `plugins.<id>` says in household.yaml that core reads: `enabled` and `settings`. Anything else there is the
+ * plugin's own business and kept as written; a section that is not a map, or whose `enabled` is not a switch, is
+ * refused (the plugin is failed then, the YAML left as written).
+ */
+export function pluginSection(raw: unknown): { enabled?: boolean; settings?: unknown } {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new HouseholdError("its section in household.yaml must be a map (enabled, settings)");
+  const section = raw as Record<string, unknown>;
+  if (section.enabled !== undefined && typeof section.enabled !== "boolean") throw new HouseholdError("its enabled in household.yaml must be true or false");
+  return { ...(section.enabled === undefined ? {} : { enabled: section.enabled as boolean }), ...(section.settings === undefined ? {} : { settings: section.settings }) };
+}
