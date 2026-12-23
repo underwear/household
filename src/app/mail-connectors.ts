@@ -12,7 +12,7 @@ import type { KeyValueStore } from "../infra/sqlite-store";
 import { mailDriver, mailErrorText, MailTransportError, type MailDelivery, type MailDriver, type MailDriverResult, type MailEnvelope } from "../infra/mail/client";
 import { mailCatalog, mailOperation, mailApprovalPreview, MAIL_APPROVAL_OPERATIONS, MAIL_PROVIDER, type MailChangeWire, type MailSendContent, type MailSendWire } from "../infra/mail/operations";
 import { chunkedSha256, type ApprovalEnd, type InRunExecutor } from "./approvals";
-import { isMailSend, mailCardOf, mailClosing, mailSendOf, type MailCardView } from "./mail-approval";
+import { isMailSend, mailCardOf, mailClosing, mailSendOf, sentCopyNote, type MailCardView } from "./mail-approval";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 
@@ -599,6 +599,11 @@ export class MailConnectors {
   closing(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined {
     const card = mailCardOf(record);
     return card && this.writes ? mailClosing(card, record, this.writes.service.run, this.now(), timezone) : undefined;
+  }
+  /** How an email ended, for the owner's Approvals (web and CLI), when «Done» is not all: sent, its copy in Sent not confirmed or not saved. */
+  ending(record: StoredApproval): string | undefined {
+    const note = sentCopyNote(record);
+    return note === undefined ? undefined : `Sent; ${note}`;
   }
   /** Work under way through every connection stops; an email waiting for its owner is the approvals' service's to keep. */
   stop() {

@@ -31,6 +31,8 @@ export interface ConnectorWriteView {
   restarted?: true;
   /** Decided elsewhere than on its card: its card's end says where. */
   decidedIn?: "admin" | "cli";
+  /** What the owner should know of it once made, after its outcome on its card («its copy in Sent is not confirmed»). */
+  note?: string;
 }
 /**
  * A change as this service works on it: its view, and what is kept with it. `incarnation`: the asking bot's
@@ -208,7 +210,9 @@ export function connectorWriteResult(write: ConnectorWriteView, at: Date, timezo
 
 /** How a card ended, with where it was decided when that was not on the card («Changed ✓ 13:48 · decided in the admin»). */
 function endLine(card: ReturnType<typeof cardOf>, write: ConnectorWriteView, at: Date, timezone?: string): string {
-  const line = card.outcome(writeResult(write, at), at, timezone, write.detail);
+  const result = writeResult(write, at);
+  const outcome = card.outcome(result, at, timezone, write.detail);
+  const line = result === "done" && write.note !== undefined ? `${outcome}; ${write.note}` : outcome;
   const where = decidedWhere(write.decidedIn);
   return where === undefined ? line : `${line} · decided ${where}`;
 }

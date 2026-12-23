@@ -51,6 +51,8 @@ export interface MailSendView {
   id: string; connection: string; pet: string; from: string; to: string[]; cc: string[]; bcc: string[]; subject: string; text: string;
   attachments: { filename: string; contentType: string; size: number; sha256: string }[];
   state: MailSendState; messageId: string; createdAt: string; expiresAt: string; detail?: string;
+  /** Sent, its copy in Sent never confirmed (Household stopped while it was saved): it stays so. */
+  sentCopy?: "unconfirmed";
 }
 
 export const mailWritePolicy = (c: { writePolicy?: ConnectorWritePolicy; sendPolicy: MailSendPolicy; allowManage: boolean }): ConnectorWritePolicy => c.writePolicy ?? (c.sendPolicy !== "disabled" ? c.sendPolicy : c.allowManage ? "auto" : "disabled");

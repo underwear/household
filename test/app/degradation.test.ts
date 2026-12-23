@@ -439,3 +439,29 @@ test("a waiting email survives a restart, decidable once checked; a start that n
     expect(f.read((store) => store.approvals.get(id))).toMatchObject({ state: "cancelled", endReason: "no-operation" });
   } finally { await daemon.stop(); }
 }, 30_000);
+
+// An email SMTP accepted whose copy in Sent was never confirmed (Household stopped while it was saved): the owner's
+// Approvals page and `house approvals show` say so, as its bot is told; never a plain «Done».
+test("an email sent whose copy in Sent is not confirmed says so in the admin's Approvals, not only to its bot", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  let daemon = await f.start();
+  await daemon.stop();
+  const run = readFileSync(approvalRunFile(f.paths.stateDir), "utf8").trim();
+  const id = "0b9b0e0c-6b8e-4d7a-9a51-000000000003", now = Date.now();
+  const content = { to: ["ann@example.org"], cc: [], bcc: [], subject: "Lunch", text: "Noon?", from: "owner@example.com", displayName: "", messageId: `<${id}@household.local>`, date: new Date(now).toUTCString() };
+  f.read((store) => {
+    const incarnation = store.incarnations.current(FIXTURE.house, FIXTURE.bot)!.id;
+    const basis = basisOf({ provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "mail-1", accountId: "mail-identity:rev-1", account: "owner@example.com", preview: mailSendPreview(content, []), content, blobs: [] });
+    store.approvals.insert({
+      id, provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: FIXTURE.house, agent: FIXTURE.bot, incarnation, connection: "mail-1",
+      accountId: "mail-identity:rev-1", account: "owner@example.com", policy: "approval", durable: true, keyNamespace: "smtp", idempotencyKey: "seed-mail-key-3", requestHash: "seed-mail-hash-3",
+      params: {}, basis, fingerprint: createHash("sha256").update(basis).digest("hex"), state: "done", result: { delivery: "sent", sentCopy: "pending" }, decidedBy: { via: "cli" },
+      cards: [], run, createdAt: now, updatedAt: now, expiresAt: now + 600_000, decidedAt: now, endedAt: now, data: {},
+    });
+  });
+  daemon = await f.start();
+  try {
+    expect((await f.api("GET", `/api/approvals/${id}`))!.body).toMatchObject({ state: "done", detail: "Sent; its copy in Sent is not confirmed" });
+  } finally { await daemon.stop(); }
+}, 30_000);

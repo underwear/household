@@ -53,6 +53,8 @@ export interface ApprovalRoutesDeps {
   preview(record: StoredApproval): ApprovalPreview | undefined;
   /** A provider's name for the owner ("Email"). */
   label(provider: string): string;
+  /** How a record ended in its provider's words, when its state and detail don't say it all (an email sent, its copy in Sent not confirmed). */
+  ending?(record: StoredApproval): string | undefined;
   /** A bot's title as the owner set it. */
   title(house: string, agent: string): string;
   /** Records set aside before they were records (an old store's entries that could not move). */
@@ -71,11 +73,12 @@ export function approvalRoutes(deps: ApprovalRoutesDeps) {
   const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
   const viewOf = (record: StoredApproval): ApprovalView => {
     const label = deps.label(record.provider);
+    const detail = deps.ending?.(record) ?? record.detail;
     return {
       id: record.id, provider: record.provider, providerLabel: label, operation: record.operation, house: record.house, agent: record.agent,
       agentTitle: deps.title(record.house, record.agent), account: record.account, policy: record.policy,
       preview: deps.preview(record) ?? { kind: "change", where: label, action: record.operation, shown: [] },
-      blobs: basisBlobs(record), fingerprint: record.fingerprint, state: record.state, ...(record.detail !== undefined ? { detail: record.detail } : {}),
+      blobs: basisBlobs(record), fingerprint: record.fingerprint, state: record.state, ...(detail !== undefined ? { detail } : {}),
       // Kept by the start and not yet checked against who runs now: shown, not decidable yet.
       ...(deps.service.isChecking?.(record.id) ? { checking: true as const } : {}),
       ...(record.decidedBy !== undefined ? { decidedBy: record.decidedBy } : {}),

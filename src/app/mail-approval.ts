@@ -30,6 +30,8 @@ export interface MailCardView {
   restarted?: true;
   /** Decided elsewhere than on its card: its card's end says where. */
   decidedIn?: "admin" | "cli";
+  /** Sent, its copy in Sent not saved or not confirmed: said after «Sent ✓» (`sentCopyNote`). */
+  note?: string;
 }
 
 /** An email's state as a card's end reads it (the one card builder's, as a connector's change). */
@@ -39,7 +41,7 @@ const CARD_STATE: Record<MailSendState, ConnectorWriteView["state"]> = {
 const asCard = (send: MailCardView): ConnectorWriteView => ({
   id: send.id, provider: "mail", connection: send.connection, account: send.account, operation: "messages.send", params: {}, state: CARD_STATE[send.state],
   expiresAt: send.expiresAt, preview: send.preview, ...(send.detail !== undefined ? { detail: send.detail } : {}), ...(send.approved ? { approved: true as const } : {}),
-  ...(send.restarted ? { restarted: true as const } : {}), ...(send.decidedIn ? { decidedIn: send.decidedIn } : {}),
+  ...(send.restarted ? { restarted: true as const } : {}), ...(send.decidedIn ? { decidedIn: send.decidedIn } : {}), ...(send.note !== undefined ? { note: send.note } : {}),
 });
 
 /**
@@ -80,6 +82,16 @@ const legacySend = z.object({
 /** What an email accepted by SMTP whose copy in Sent was not confirmed yet says. */
 const COPY_UNCONFIRMED = "SMTP accepted this message; its copy in Sent is not confirmed. Do not send it again.";
 
+/**
+ * What the owner should know of an email sent beyond «Sent»: its copy in Sent not saved, or not confirmed (Household
+ * stopped while it was saved, and the record stays so: it was sent, so it is never sent again). None for anything else.
+ */
+export function sentCopyNote(record: StoredApproval): string | undefined {
+  if (!isMailSend(record) || record.state !== "done") return undefined;
+  const copy = (record.result as { sentCopy?: unknown } | undefined)?.sentCopy;
+  return copy === "pending" ? "its copy in Sent is not confirmed" : copy === "failed" ? "its copy in Sent was not saved" : undefined;
+}
+
 /** Whether a record is an email sent through an Email connection (its own key space). */
 export const isMailSend = (record: Pick<StoredApproval, "provider" | "keyNamespace" | "operation">): boolean =>
   record.provider === MAIL_PROVIDER && record.keyNamespace === "smtp" && record.operation === "messages.send";
@@ -107,6 +119,7 @@ export function mailSendOf(record: StoredApproval): MailSendView | undefined {
   return {
     id: record.id, connection: record.connection ?? "", pet: record.agent, ...fields, state: copy === "failed" ? "sent-copy-failed" : SEND_STATE[record.state],
     createdAt: new Date(record.createdAt).toISOString(), expiresAt: new Date(record.expiresAt).toISOString(), ...(detail !== undefined ? { detail } : {}),
+    ...(record.state === "done" && copy === "pending" ? { sentCopy: "unconfirmed" as const } : {}),
   };
 }
 
@@ -115,10 +128,12 @@ export function mailCardOf(record: StoredApproval): MailCardView | undefined {
   const send = mailSendOf(record), preview = basisPreview(record);
   if (!send || !preview) return undefined;
   const approved = record.decidedBy !== undefined && record.decidedBy.via !== "policy" && record.state !== "denied";
+  const note = sentCopyNote(record);
   return {
     id: record.id, connection: send.connection, account: record.account, preview, expiresAt: send.expiresAt, state: send.state,
     ...(send.detail !== undefined ? { detail: send.detail } : {}), ...(approved ? { approved: true as const } : {}),
     ...(record.endReason !== undefined && record.state === "cancelled" ? { restarted: true as const } : {}),
     ...(record.decidedBy?.via === "admin" || record.decidedBy?.via === "cli" ? { decidedIn: record.decidedBy.via } : {}),
+    ...(note !== undefined ? { note } : {}),
   };
 }
