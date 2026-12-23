@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import { DoneWithDetail, MayHaveHappened, NotDone, OPEN_STATES, RESTART_DETAIL, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { DoneThen, MayHaveHappened, NotDone, OPEN_STATES, RESTART_DETAIL, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
 import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, CallerGate } from "./revocations";
 
@@ -601,14 +601,34 @@ export class ApprovalService {
     const live = this.live.get(id)!;
     try {
       const outcome = await live.executor.execute(live.controller.signal);
-      // Done, with something the owner should know of how (`DoneWithDetail`): its result, and that said.
-      const result = outcome instanceof DoneWithDetail ? outcome.result : outcome;
-      live.result = result;
-      this.end(id, ["executing"], "done", outcome instanceof DoneWithDetail ? outcome.detail : undefined, { result });
+      if (outcome instanceof DoneThen) return await this.doneThen(id, live, outcome);
+      live.result = outcome;
+      this.end(id, ["executing"], "done", undefined, { result: outcome });
     } catch (error) {
       if (error instanceof NotDone) this.end(id, ["executing"], "failed", error.message, undefined, error);
       else this.end(id, ["executing"], "unknown", error instanceof MayHaveHappened ? error.message : "The change may have happened. Inspect the account; this request will never execute again.", undefined, error);
     }
+  }
+
+  /**
+   * It happened, and something follows (`DoneThen`): committed `done` now, before what follows (a crash then leaves it
+   * done, never unknown); then the follow-up, whose result and detail (its failure, in Household's words) are kept with
+   * it; then its caller is told. A follow-up that throws changes nothing of the record.
+   */
+  private async doneThen(id: string, live: Live, outcome: DoneThen): Promise<void> {
+    const done = this.store.update(id, ["executing"], { state: "done", result: outcome.result }, this.now());
+    if (!done) return;
+    this.logMove(done, "executing", "done");
+    live.result = outcome.result;
+    let record = done;
+    try {
+      const after = await outcome.afterwards();
+      if (after && (after.result !== undefined || after.detail !== undefined)) {
+        record = this.store.update(id, ["done"], { ...(after.result !== undefined ? { result: after.result } : {}), ...(after.detail !== undefined ? { detail: after.detail } : {}) }, this.now()) ?? record;
+        if (after.result !== undefined) live.result = after.result;
+      }
+    } catch { /* it happened: what followed is not its outcome */ }
+    this.closeOut(id, "done", record);
   }
 
   /** Withdrawn (its signal aborted): cancelled while it is prepared or waits; one being decided ends by its own check. */
@@ -661,6 +681,12 @@ export class ApprovalService {
     const record = this.store.update(id, from, { ...change, state: to, ...(detail !== undefined ? { detail } : {}) }, this.now());
     if (!record) return undefined;
     this.logMove(record, before, to, change.decidedBy?.via);
+    this.closeOut(id, to, record, error);
+    return record;
+  }
+
+  /** What follows a move to `to`: ended, its files go, its card is asked no more, its caller is told. */
+  private closeOut(id: string, to: ApprovalState, record: StoredApproval, error?: unknown): void {
     // Ended: its files go (its basis keeps what they were); nothing ever sends them again.
     if (ENDED.includes(to)) { try { this.options.blobs?.()?.delete(id); } catch { /* the daily sweep takes them */ } }
     const live = this.live.get(id);
@@ -675,7 +701,6 @@ export class ApprovalService {
       live.controller.abort();
     }
     this.store.prune(this.now());
-    return record;
   }
 
   private moveLogged(id: string, from: readonly ApprovalState[], change: ApprovalChange, via?: ApprovalDecider["via"]): StoredApproval | undefined {

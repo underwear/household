@@ -13,7 +13,7 @@ import { mailConnectionSchema } from "../../src/core/mail-connectors";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
 import { basisBlobs, runLineageFile, type RunLineage } from "../../src/infra/approval-store";
 import type { MailDriver, MailDriverResult } from "../../src/infra/mail/client";
-import { MAIL_APPROVAL_OPERATIONS, type MailSendWire } from "../../src/infra/mail/operations";
+import { MAIL_APPROVAL_OPERATIONS, mailSendPreview, type MailSendWire } from "../../src/infra/mail/operations";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir, waitFor } from "../helpers";
 
@@ -115,6 +115,49 @@ test("restart: an email being submitted when Household stopped may have gone (un
   second.close();
 }, 15_000);
 
+test("accepted by SMTP, an email is done before its copy is appended to Sent: a crash then leaves it sent after the restart (its copy not confirmed), never unknown, never sent again", async () => {
+  const dir = tempDir();
+  const first = run(dir);
+  first.claim();
+  const id = (await first.mail.save("home", config())).id;
+  void first.mail.sendMessage(caller, id, email).catch(() => {});
+  const asked = await first.pending();
+  // The APPEND never comes back: Household is killed while it runs.
+  let appending!: () => void;
+  const append = new Promise<void>((resolve) => { appending = resolve; });
+  first.behavior(async (_c, op, params) => {
+    if (op === "compose") return { raw: Buffer.from(JSON.stringify(params)).toString("base64") };
+    if (op === "send") return { delivery: "sent" };
+    if (op === "append") { appending(); return new Promise<MailDriverResult>(() => {}); }
+    return { done: true } as MailDriverResult;
+  });
+  expect(await first.decide(asked.id)).toEqual({ taken: "approved" });
+  expect(await within(append)).toBeUndefined();
+  expect(first.store.approvals.get(asked.id)).toMatchObject({ state: "done", result: { delivery: "sent", sentCopy: "pending" } });
+  first.store.close(); first.blobs.close();
+  const second = run(dir);
+  expect(second.claim().ended).toEqual([]);
+  const record = second.store.approvals.get(asked.id)!;
+  expect(record.state).toBe("done");
+  expect(mailSendOf(record)).toMatchObject({ state: "sent", detail: "SMTP accepted this message; its copy in Sent is not confirmed. Do not send it again." });
+  // Its bot's replay answers it was sent; nothing goes out again.
+  expect(await within(second.mail.sendMessage(caller, id, email))).toMatchObject({ id: asked.id, state: "sent" });
+  expect(second.calls.filter((each) => each.op === "send" || each.op === "compose")).toEqual([]);
+  second.close();
+}, 15_000);
+
+test("an email whose content can't be sent as it is (a display name over 100 characters) is refused as it is prepared, saying which part; nothing asked, nothing sent", async () => {
+  let asks = 0;
+  const s = run(tempDir(), { approval: { ask: async () => { asks++; return "approved"; } } });
+  const id = (await s.mail.save("home", config())).id;
+  // Saved before the limit (a display name the form takes, longer than an email's header may carry).
+  const items = JSON.parse(s.store.get("house.connectors.mail.v1")!) as Record<string, unknown>[];
+  s.store.set("house.connectors.mail.v1", JSON.stringify(items.map((item) => ({ ...item, displayName: "N".repeat(101) }))));
+  expect(await within(s.mail.sendMessage(caller, id, email))).toMatchObject({ state: "cancelled", detail: "Household can't send this email as it is: the connection's display name (one line, at most 100 characters) can't be sent as it is. Nothing was sent." });
+  expect({ asks, sends: s.calls.filter((each) => each.op === "send").length }).toEqual({ asks: 0, sends: 0 });
+  s.close();
+});
+
 test("an approved email is sent only through the connection as it was asked on: another sender or display name saved since (another revision) cancels it, nothing sent", async () => {
   for (const changed of [{ email: "other@example.test" }, { displayName: "Someone Else" }]) {
     const s = run(tempDir());
@@ -173,8 +216,8 @@ test("approved: SMTP refusing it before its data is failed (nothing sent); the d
     const ended = await within(call);
     expect({ scene, ended }).toMatchObject({ scene, ended: {
       "not-sent": { state: "failed", detail: "SMTP refused one or more recipients. No message data was sent to any recipient." },
-      unknown: { state: "unknown", detail: "SMTP may have accepted the message. Do not automatically resend; inspect Sent and confirm delivery first." },
-      throw: { state: "unknown", detail: "SMTP may have accepted the message. Do not automatically resend; inspect Sent and confirm delivery first." },
+      unknown: { state: "unknown", detail: "SMTP may have accepted the message. Do not resend it automatically: check with a recipient, or the mail server's logs, before sending it again." },
+      throw: { state: "unknown", detail: "SMTP may have accepted the message. Do not resend it automatically: check with a recipient, or the mail server's logs, before sending it again." },
       copy: { state: "sent-copy-failed", detail: "SMTP accepted this message, but its Sent copy could not be confirmed. Do not send it again." },
     }[scene] });
     expect(s.store.approvals.get(asked.id)!.state).toBe(({ "not-sent": "failed", unknown: "unknown", throw: "unknown", copy: "done" } as const)[scene]);
@@ -220,4 +263,14 @@ test("the secret scan: no IMAP or SMTP password is kept in any row, key or blob 
   await Promise.allSettled(calls);
   for (const secret of secrets) expect(raw().text).not.toContain(secret);
   s.store.close(); s.blobs.close();
+});
+
+test("an email that answers a message says which, and how many earlier messages of its thread it references (as many as are sent)", () => {
+  const content = { to: ["ann@example.test"], cc: [], bcc: [], subject: "Re: Lunch", text: "Yes", from: "sender@example.test", displayName: "" };
+  const refs = (n: number) => Array.from({ length: n }, (_, at) => `<m${at}@example.test>`).join(" ");
+  const fact = (references: string) => mailSendPreview({ ...content, replyHeaders: { messageId: "<parent@example.test>", references } }, []).facts!.find((each) => each.label === "In reply to")!.value;
+  expect(fact("")).toBe("<parent@example.test>");
+  expect(fact(refs(1))).toBe("<parent@example.test> (its thread references 1 earlier message)");
+  expect(fact(refs(30))).toBe("<parent@example.test> (its thread references 20 earlier messages)");
+  expect(mailSendPreview(content, []).facts!.some((each) => each.label === "In reply to")).toBe(false);
 });

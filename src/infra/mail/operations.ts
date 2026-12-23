@@ -81,6 +81,15 @@ export const mailSendFields = (content: MailSendContent, blobs: readonly Approva
 });
 
 /**
+ * The message an email answers: its Message-ID, and how many earlier messages of its thread it references, counted as
+ * the driver writes its References (driver.py `compose`: the last 20 of the answered message's, then that message).
+ */
+function inReplyTo(headers: { messageId: string; references: string }): string {
+  const earlier = Math.min((headers.references.match(/<[^<>\r\n\s]{1,900}>/g) ?? []).length, 20);
+  return earlier ? `${headers.messageId} (its thread references ${earlier} earlier message${earlier === 1 ? "" : "s"})` : headers.messageId;
+}
+
+/**
  * What the owner is shown of an email to send (its approval's preview, fingerprinted in its basis): a message to its
  * recipients, every one of them (Cc, and Bcc said hidden from the others), its subject, its text quoted, each attachment
  * (name, type, size, the start of its hash) and, when it answers a message, which one. Who it is from: its display name
@@ -97,7 +106,7 @@ export function mailSendPreview(content: Pick<MailSendContent, "to" | "cc" | "bc
       ...(content.cc.length ? [{ label: "Cc", value: content.cc.join(", ") }] : []),
       ...(content.bcc.length ? [{ label: "Bcc (hidden from the others)", value: content.bcc.join(", ") }] : []),
       { label: "Subject", value: content.subject || "(none)" },
-      ...(content.replyHeaders ? [{ label: "In reply to", value: content.replyHeaders.messageId }] : []),
+      ...(content.replyHeaders ? [{ label: "In reply to", value: inReplyTo(content.replyHeaders) }] : []),
       ...attachments,
     ],
     shown: ["to", "cc", "bcc", "subject", "text", "attachments", "replyTo"],

@@ -51,6 +51,9 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
   from another install cancels them too. Files a change carries are kept apart from the database and never go into a
   backup or an export.
 - **The bot withdraws it, loses access, or is deleted,** or its workspace is paused: what waits is cancelled.
+- **An Email connection changes.** Saving its settings (binding or unbinding a bot included), or deleting a bot bound
+  to it, cancels every email waiting to go through it: what you approve is sent only as that connection was when it was
+  asked.
 
 ## How much may wait
 

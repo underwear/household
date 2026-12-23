@@ -305,16 +305,20 @@ export class NotDone extends HouseholdError {}
 
 /**
  * Raised by an executor when it may have happened, with its provider's own words for what to check (an email SMTP may
- * have accepted): the record ends `unknown` with this message instead of the general one.
+ * have accepted): the record ends `unknown` with this message instead of the general one. Its words are Household's
+ * own fixed text, never anything a server, a provider or a bot said.
  */
 export class MayHaveHappened extends HouseholdError {}
 
 /**
- * Returned by an executor that did it, with something the owner should know of how (an email sent whose copy in Sent
- * could not be saved): the record ends `done`, its result `result`, its detail `detail` (the owner's words).
+ * Returned by an executor once its change happened, when something follows that is not the change itself (an email
+ * accepted by SMTP, then its copy appended to Sent): the record is committed `done` with `result` at once, so a crash
+ * during what follows never makes it `unknown` (and never invites it again); then `afterwards` runs, and what it
+ * returns replaces the result and adds a detail (the follow-up failed). The detail is Household's own fixed text, never
+ * anything a server, a provider or a bot said. Its caller's call ends once `afterwards` is over.
  */
-export class DoneWithDetail {
-  constructor(readonly result: unknown, readonly detail: string) {}
+export class DoneThen {
+  constructor(readonly result: unknown, readonly afterwards: () => Promise<{ result?: unknown; detail?: string } | undefined>) {}
 }
 
 /**
