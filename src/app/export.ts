@@ -1,6 +1,7 @@
-import { HostHomeStorage } from "../infra/home-storage";
+import { HostHomeStorage, MAX_HOME } from "../infra/home-storage";
+import { MAX_UNPACKED_BYTES } from "./import";
 import { houseSkillsRoot } from "../infra/house-skills";
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { lstatSync, readdirSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { BackupHolds, targetWords, type HoldTarget } from "./backup-holds";
 import { tmpdir } from "node:os";
@@ -165,11 +166,14 @@ async function exportHeld(
     mkdirSync(join(staging, BACKUP.volumes));
     // Whose each home is, as the snapshot says: the daemon copies one only while it is still that one's.
     const owners = homeOwners(join(staging, BACKUP.database));
-    for (const house of household.houses) {
-      for (const pet of house.pets) {
-        signal.throwIfAborted();
-        await saveHome(runtime, copier, house.name, pet.name, staging, log, instanceId(paths.stateDir), owners.get(`${house.name}/${pet.name}`), signal);
-      }
+    // Every home Household keeps: its bots' (as configured), and each one the snapshot records (a sideworker's, live
+    // or kept for a name used again, a dormant bot's), once each.
+    const homes = [...new Set([...household.houses.flatMap((house) => house.pets.map((pet) => `${house.name}/${pet.name}`)), ...owners.keys()])];
+    for (const home of homes) {
+      signal.throwIfAborted();
+      const [house, pet] = [home.slice(0, home.indexOf("/")), home.slice(home.indexOf("/") + 1)];
+      const configured = household.houses.some((each) => each.name === house && each.pets.some((bot) => bot.name === pet));
+      await saveHome(runtime, copier, house, pet, staging, log, instanceId(paths.stateDir), owners.get(home), signal, configured ? "bot" : "home of");
     }
     mkdirSync(join(staging, BACKUP.skills));
     for (const house of household.houses) {
@@ -183,6 +187,9 @@ async function exportHeld(
       log(`workspace ${house.name}: shared skills saved${frozen.length ? ` (paused while saved: ${frozen.join(", ")})` : ""}`);
     }
     signal.throwIfAborted();
+    // No bigger than a restore unpacks: one that is would only be refused there.
+    const total = sizeOf(staging);
+    if (total > MAX_UNPACKED_BYTES) throw new HouseholdError(`this backup would be ${Math.ceil(total / 1024 ** 3)} GiB, more than a restore takes (${MAX_UNPACKED_BYTES / 1024 ** 3} GiB): nothing was written`);
     const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked };
     // Read back as an import reads it: a backup this Household's own import would refuse is none.
     try { parseManifest(JSON.stringify(manifest)); } catch (error) {
@@ -201,23 +208,33 @@ async function exportHeld(
 }
 
 /** Saves a pet's home into `dir`, if it has files (a pet that never ran has none), held while it is copied. */
-async function saveHome(runtime: BackupDeps["runtime"], copier: Copier, house: string, pet: string, dir: string, log: BackupDeps["log"], instance: string, owner: string | undefined, signal: AbortSignal): Promise<void> {
+async function saveHome(runtime: BackupDeps["runtime"], copier: Copier, house: string, pet: string, dir: string, log: BackupDeps["log"], instance: string, owner: string | undefined, signal: AbortSignal, what: "bot" | "home of" = "bot"): Promise<void> {
   const volume = homeVolume(house, pet);
   const container = petContainer(house, pet);
   const info = await runtime.container(container);
-  if (info && ownerOf(info) !== instance) throw new HouseholdError(`bot ${house}/${pet}: same-named runtime belongs to another Household; not paused or exported`);
-  if (!(await runtime.volumeHasFiles(volume))) return log(`bot ${house}/${pet}: no home yet, skipped`);
+  if (info && ownerOf(info) !== instance) throw new HouseholdError(`${what} ${house}/${pet}: same-named runtime belongs to another Household; not paused or exported`);
+  if (!(await runtime.volumeHasFiles(volume))) return log(`${what} ${house}/${pet}: no home yet, skipped`);
   const into = join(dir, volumeEntry(volume));
   const target: HoldTarget = { kind: "home", house, name: pet };
   // Held: every VM that writes it (its bot's, its sideworkers') paused while it is read, recorded first.
   const frozen = copier.kind === "daemon"
     ? await copier.save(target, into, owner)
-    : await copier.holds.hold(target, async (_folder, frozenNow) => { await runtime.saveVolume(volume, into); return frozenNow; }, signal);
+    : await copier.holds.hold(target, async (_folder, frozenNow) => { await runtime.saveVolume(volume, into, { signal, maxBytes: MAX_HOME }); return frozenNow; }, signal);
   const others = frozen.filter((vm) => vm !== container);
   const how = frozen.includes(container) ? `paused while saved${others.length ? `, with ${others.join(", ")}` : ""}`
     : others.length ? `paused while saved: ${others.join(", ")}`
     : info?.state === "paused" ? "it was paused, left so" : "bot not running";
-  log(`bot ${house}/${pet}: home ${volume} (${how})`);
+  log(`${what} ${house}/${pet}: home ${volume} (${how})`);
+}
+
+/** The bytes of every file under `dir`, as they are (what a restore unpacks). */
+function sizeOf(dir: string): number {
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    total += entry.isDirectory() ? sizeOf(path) : lstatSync(path).size;
+  }
+  return total;
 }
 
 /** Whose each home is (`home_owners`, by `house/name`), as the database snapshot at `path` says; none for one from before. */

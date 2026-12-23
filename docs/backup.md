@@ -4,7 +4,7 @@ One command saves your whole Household (every workspace and every bot) into a si
 
 ## What a backup holds
 
-Your settings, keys, secrets and bot tokens; chat history, memory, scheduled tasks and connected accounts; every bot's home folder (not the archived homes of deleted bots); the shared skills, ChatGPT sign-ins and the certificate the bots trust; and its own secret, which it uses to recognise what it has already seen, so a restored one remembers what it knew: when each key and token last changed, which tokens it made, which inbox alerts are already firing. A backup made by an earlier version has no such secret: restored from one, Household makes a new one and takes the alerts firing at that moment as already known, without telling the bots about them again.
+Your settings, keys, secrets and bot tokens; chat history, memory, scheduled tasks and connected accounts; every bot's home folder, and every sideworker's, its session with it (not the archived homes of deleted bots); the shared skills, ChatGPT sign-ins and the certificate the bots trust; and its own secret, which it uses to recognise what it has already seen, so a restored one remembers what it knew: when each key and token last changed, which tokens it made, which inbox alerts are already firing. A backup made by an earlier version has no such secret: restored from one, Household makes a new one and takes the alerts firing at that moment as already known, without telling the bots about them again.
 
 It does not hold:
 
@@ -34,7 +34,7 @@ One backup or restore runs at a time, and Household doesn't start while an expor
 
 Import refuses to overwrite an existing Household. `--force` replaces it: your current settings, database and certificate are moved aside as `*.bak-…` files, and the bots' home folders are replaced. A backup from a newer Household is refused: run `house update` first.
 
-Import also refuses while any bot or sideworker of this Household is still running: stop them first. If a restore stops midway, Household won't start on half of it. Run the import again with `--force`, or run `house import --abandon` to put back what it had moved aside; what the restore had written is kept beside it as `*.abandoned-…`, never deleted. The bots' home folders it had already replaced can't be put back.
+Import also refuses while any bot or sideworker of this Household is still running: stop them first. Open sideworkers are restored with their sessions; one that was still starting gets its task again, and its bot's chat says so. A backup larger than 20 GiB is refused when it is made, since a restore would refuse it. If a restore stops midway, Household won't start on half of it. Run the import again with `--force`, or run `house import --abandon` to put back what it had moved aside; what the restore had written is kept beside it as `*.abandoned-…`, never deleted. The bots' home folders it had already replaced can't be put back.
 
 ### Data Household can't use
 

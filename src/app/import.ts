@@ -13,7 +13,7 @@ import { coreMigrations } from "../infra/sqlite-schema";
 import { CORE_OWNER, MigrationRegistry } from "../infra/migration-registry";
 import { Database } from "bun:sqlite";
 import { unpackFile } from "../infra/tarball";
-import { BACKUP, parseManifest, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
+import { BACKUP, parseManifest, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
 import { instanceId, ownedLabel, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { VERSION } from "./version";
@@ -37,6 +37,62 @@ function coreNewer(path: string): { version: number; latest: number } | undefine
   const db = new Database(path, { readonly: true });
   try {
     return registry.pending(registry.versions(db)).find((owner) => owner.owner === CORE_OWNER && owner.newer);
+  } finally {
+    db.close();
+  }
+}
+
+/** A home volume's name as the home storage takes it: the names a database may record are checked against it. */
+const HOME_VOLUME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/;
+
+/**
+ * The homes the backup's database at `path` records (`home_owners`), each checked: its name one a home takes, its owner
+ * an incarnation of its own workspace; and each sideworker it records working for a bot of its own workspace (one of a
+ * workspace the restored config does not have is left: its home is parked). None for a database from before them.
+ */
+function recordedHomes(path: string, household: { houses: readonly { name: string; pets: readonly { name: string }[] }[] }): { house: string; pet: string }[] {
+  const db = new Database(path, { readonly: true });
+  try {
+    const has = (table: string) => !!db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+    if (!has("home_owners")) return [];
+    const rows = db.query<{ house: string; name: string; incarnation: string; owner_house: string | null }, []>(
+      "SELECT h.house, h.name, h.incarnation, i.house AS owner_house FROM home_owners h LEFT JOIN incarnations i ON i.id = h.incarnation",
+    ).all();
+    for (const row of rows) {
+      if (!HOME_VOLUME.test(homeVolume(row.house, row.name))) throw new HouseholdError("not a Household backup: its database records a home under a name Household does not take");
+      if (row.owner_house !== row.house) throw new HouseholdError(`not a Household backup: its database records the home of ${shownName(`${row.house}/${row.name}`)} as another workspace's bot's`);
+    }
+    if (has("agents")) {
+      for (const worker of db.query<{ house: string; name: string; parent: string | null }, []>("SELECT house, name, parent FROM agents WHERE role = 'sideworker'").all()) {
+        const house = household.houses.find((each) => each.name === worker.house);
+        if (house && !house.pets.some((pet) => pet.name === worker.parent)) {
+          throw new HouseholdError(`not a Household backup: its database records sideworker ${shownName(`${worker.house}/${worker.name}`)} working for a bot its workspace does not have`);
+        }
+      }
+    }
+    return rows.map((row) => ({ house: row.house, pet: row.name }));
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * The sideworkers the restored database at `path` has still starting (their task not given yet): each marked restored,
+ * so its start, when Household starts, says in its bot's place that its task is sent again. Their names.
+ */
+function markRestoredStarts(path: string): string[] {
+  const db = new Database(path);
+  try {
+    if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get()) return [];
+    const marked: string[] = [];
+    for (const row of db.query<{ agent_id: string; house: string; name: string; data: string }, []>("SELECT agent_id, house, name, data FROM agents WHERE role = 'sideworker'").all()) {
+      let data: { starting?: Record<string, unknown> };
+      try { data = JSON.parse(row.data); } catch { continue; }
+      if (!data.starting) continue;
+      db.run("UPDATE agents SET data = ? WHERE agent_id = ?", [JSON.stringify({ ...data, starting: { ...data.starting, restored: true } }), row.agent_id]);
+      marked.push(`${row.house}/${row.name}`);
+    }
+    return marked;
   } finally {
     db.close();
   }
@@ -112,7 +168,6 @@ async function importHeld(
   prior?: Committing,
 ): Promise<void> {
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new HouseholdError(`no such file: ${file}`);
-  if (existsSync(paths.database)) sideworkerBackupStamp(paths.database);
   const staging = mkdtempSync(join(tmpDir ?? tmpdir(), "household-import-"));
   const skillStorage = new HostHomeStorage(houseSkillsRoot(paths.stateDir));
   const cancelSkills = () => skillStorage.cancel();
@@ -160,10 +215,13 @@ async function importHeld(
     // Past the frozen history, Household's own tables have their own version (a plugin's newer data only stays unused).
     const core = coreNewer(database);
     if (core) throw new HouseholdError(`the backup's database has Household's own data at version ${core.version}, newer than this Household knows (${core.latest}): update Household first`);
-    sideworkerBackupStamp(database);
-    const homes = household.houses.flatMap((house) =>
-      house.pets.map((pet) => ({ house: house.name, pet: pet.name, volume: homeVolume(house.name, pet.name) })),
-    );
+    // The homes it restores: the restored config's bots', and every home its database records (sideworkers', kept
+    // ones, dormant bots'), checked first; one of a workspace the restored config does not have is parked (unclaimed).
+    const recorded = recordedHomes(database, household);
+    const homes = [
+      ...household.houses.flatMap((house) => house.pets.map((pet) => ({ house: house.name, pet: pet.name }))),
+      ...recorded.filter(({ house, pet }) => household.houses.some((each) => each.name === house) && !household.houses.some((each) => each.name === house && each.pets.some((bot) => bot.name === pet))),
+    ].map((home) => ({ ...home, volume: homeVolume(home.house, home.pet) }));
     const restore = homes.filter(({ volume }) => tars.has(`${volume}.tar`)).map((home) => ({ ...home, tar: entry(volumeEntry(home.volume)) }));
     /** What this restore parks (infra/parked-data.ts): set aside in the state dir, never dropped, never restored here. */
     const parking: Parking[] = [];
@@ -340,6 +398,8 @@ async function importHeld(
       copyFileSync(database, paths.database);
       chmodSync(paths.database, 0o600);
       done("written", paths.database);
+      // A sideworker still starting when the backup was made: its task is sent again, and its bot's place told so.
+      for (const worker of markRestoredStarts(paths.database)) notes.push(`sideworker ${worker} was starting when the backup was made: its task is sent again once Household starts (its bot's place says so)`);
       restored.push("database");
       log(`database: ${paths.database} (schema ${schema})`);
       if (ca.length > 0) {
