@@ -1,4 +1,4 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -360,4 +360,29 @@ export function runLineageFile(path: string): RunLineage {
       renameSync(temporary, path);
     },
   };
+}
+
+/** What an exported change that was waiting or being prepared says in the export (and after it is imported). */
+export const EXPORTED_DETAIL = "Exported while it waited: an export never carries a change waiting for approval; nothing was done.";
+/** What an exported change that was under way says: it may have happened in the household it was exported from. */
+export const EXPORTED_UNKNOWN = "Exported while it was being carried out: it may have happened; check the account. It will not run again.";
+
+/**
+ * An export's copy of the database (`path`, the staging snapshot), scrubbed so that it never carries a waiting change
+ * (p2-design.md §3): one being prepared or waiting is cancelled, one under way unknown, and none keeps its basis (what
+ * was shown and would be done, its blobs' hashes: blobs are never exported). The run lineage still cancels anything
+ * waiting a copy restored from elsewhere carries. How many were scrubbed; none when the copy has no approvals.
+ */
+export function scrubExportedApprovals(path: string, now: number): number {
+  const db = new Database(path);
+  try {
+    if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'approvals'").get()) return 0;
+    return db.transaction(() => {
+      const waiting = db.run("UPDATE approvals SET state = 'cancelled', detail = ?, basis = NULL, updated_at = ?, ended_at = ? WHERE state IN ('preparing', 'pending')", [EXPORTED_DETAIL, now, now]).changes;
+      const underWay = db.run("UPDATE approvals SET state = 'unknown', detail = ?, basis = NULL, updated_at = ?, ended_at = ? WHERE state = 'executing'", [EXPORTED_UNKNOWN, now, now]).changes;
+      return waiting + underWay;
+    })();
+  } finally {
+    db.close();
+  }
 }

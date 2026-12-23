@@ -38,8 +38,19 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
 ## How long it waits
 
 - **Ten minutes.** A change nobody decides on in that time expires, and nothing is done.
-- **A restart.** A change waiting when Household restarts is cancelled, and its card in the chat says so. Nothing was
-  done.
+- **A restart.** A Google or Microsoft To Do change waiting when Household restarts keeps waiting until its ten
+  minutes run out. For a moment after the start Household checks that the bot that asked is still there and still
+  allowed; until then deciding answers "Household is still starting". Its old card in the chat then says to answer
+  the new card below, and a fresh card follows in the same place (when at least two minutes remain, at most three
+  times); otherwise decide on the Approvals page. A change that was being carried out when Household stopped is marked
+  **May have happened** and never runs again. Changes through other connectors (Email, Slack, WhatsApp) are still
+  cancelled by a restart, and their cards say so.
+- **A connector that's gone.** If a connector isn't available at all after a restart, its waiting changes are
+  cancelled and their cards say why; turning it back on doesn't bring them back. A connector that is only not working
+  keeps them waiting.
+- **Exports never carry them.** An export cancels, in its copy, every change still waiting, and restoring a backup
+  from another install cancels them too. Files a change carries are kept apart from the database and never go into a
+  backup or an export.
 - **The bot withdraws it, loses access, or is deleted,** or its workspace is paused: what waits is cancelled.
 
 ## How much may wait
