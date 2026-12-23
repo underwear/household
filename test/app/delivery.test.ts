@@ -449,6 +449,104 @@ test("a bot whose VM ran on through the restart, then restarted (or a new sessio
   }
 });
 
+test("a turn of a VM that ran on, ending while Household starts (before the bots are placed), answers what it had: nobody is told it was lost", async () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  const { delivery, pet, updates, clock } = setup({ store, idle: async () => true });
+  try {
+    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+    // Its turn ends (its reply came through its reply tool) before the reload has placed the bots.
+    await delivery.onPayload("work", "chair", { kind: "turn-finished", text: "done" });
+    delivery.tellInterrupted([{ house: "work", pet: "chair" }]);
+    clock.tick(60_000);
+    await Bun.sleep(5);
+    clock.tick(60_000);
+    await Bun.sleep(5);
+    expect(updates.filter((update) => update.kind === "failed" || update.kind === "silent")).toEqual([]);
+    expect(store.unfinished("work", "chair")).toEqual([]);
+  } finally {
+    delivery.stop();
+  }
+});
+
+test("a bot restarted while Household starts, before the bots are placed, has what it had been given told once the chat routes, never before", async () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  const { delivery, pet, updates } = setup({ store, idle: async () => false });
+  try {
+    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+    delivery.restarted("work", "chair");
+    expect(updates.filter((update) => update.kind === "failed")).toEqual([]);
+    delivery.tellInterrupted([{ house: "work", pet: "chair" }]);
+    expect(updates.filter((update) => update.kind === "failed")).toMatchObject([{ kind: "failed", why: "interrupted", messages: [{ text: "given" }] }]);
+    expect(store.unfinished("work", "chair")).toEqual([]);
+  } finally {
+    delivery.stop();
+  }
+});
+
+test("a resumed turn never seen idle that answers nothing for 15 minutes has its person told once that the reply may not come; its end still answers", async () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  let looks = 0;
+  const { delivery, pet, updates, clock } = setup({ store, idle: async () => { looks++; return false; } });
+  try {
+    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+    delivery.tellInterrupted([{ house: "work", pet: "chair" }]);
+    for (let minute = 1; minute < 15; minute++) { clock.tick(60_000); await Bun.sleep(2); }
+    expect(updates.filter((update) => update.kind === "silent" || update.kind === "failed")).toEqual([]);
+    clock.tick(60_000);
+    await waitFor(() => updates.some((update) => update.kind === "silent"));
+    const seen = looks;
+    for (let minute = 0; minute < 10; minute++) { clock.tick(60_000); await Bun.sleep(2); }
+    expect(looks).toBe(seen); // followed no more
+    expect(updates.filter((update) => update.kind === "silent" || update.kind === "failed")).toMatchObject([{ kind: "silent", messages: [{ text: "given" }] }]);
+    expect(store.unfinished("work", "chair").map((message) => message.status)).toEqual(["delivered"]);
+    await delivery.onPayload("work", "chair", { kind: "turn-finished", text: "late" });
+    expect(store.unfinished("work", "chair")).toEqual([]);
+  } finally {
+    delivery.stop();
+  }
+});
+
+test("a resumed turn is a turn: a stop presses one (its person then told nothing more), and what it does keeps its quiet watch from looking", async () => {
+  const store = new SqliteStore(":memory:");
+  store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  const { delivery, pet, updates, interrupts, clock } = setup({ store, idle: async () => true });
+  try {
+    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
+    delivery.tellInterrupted([{ house: "work", pet: "chair" }]);
+    expect(updates).toContainEqual(expect.objectContaining({ kind: "turn-resumed", pet: "chair", messages: [expect.objectContaining({ text: "given" })] }));
+    expect(delivery.activity("work", "chair")).toBe("busy");
+    expect(await delivery.interrupt("work", "chair", async () => false)).toEqual({ status: "stopped" });
+    expect(interrupts).toEqual(["Escape"]);
+    clock.tick(120_000);
+    await Bun.sleep(5);
+    expect(updates.filter((update) => update.kind === "failed" || update.kind === "silent")).toEqual([]);
+  } finally {
+    delivery.stop();
+  }
+  // Events while it works put off the look at whether it is idle: only a quiet minute after the last one.
+  const again = new SqliteStore(":memory:");
+  again.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  const busy = setup({ store: again, idle: async () => true });
+  try {
+    busy.delivery.setPets([busy.pet, { ...busy.pet, pet: "chair" }], [], { flush: false });
+    busy.delivery.tellInterrupted([{ house: "work", pet: "chair" }]);
+    busy.clock.tick(50_000);
+    await busy.delivery.onPayload("work", "chair", { kind: "tool-started", tool: "Bash", summary: "sleep 90", call: "c1" });
+    busy.clock.tick(20_000);
+    await Bun.sleep(5);
+    expect(busy.updates.filter((update) => update.kind === "failed")).toEqual([]);
+    busy.clock.tick(40_000);
+    await waitFor(() => busy.updates.some((update) => update.kind === "failed"));
+    expect(delivery.activity("work", "chair")).toBeUndefined();
+    expect(busy.delivery.activity("work", "chair")).toBe("idle");
+  } finally {
+    busy.delivery.stop();
+  }
+});
+
 test("a bot this restart started anew (not kept running) has what it had been given told as lost at once", async () => {
   const store = new SqliteStore(":memory:");
   store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");

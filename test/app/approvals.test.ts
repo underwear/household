@@ -308,6 +308,14 @@ test("a stop leaves a durable record waiting, nobody deciding it; one of this ru
   expect(s.store.approvals.get(durable.id)!.state).toBe("pending");
   expect((await inRun.ended).record).toMatchObject({ state: "cancelled", detail: "Household restarted before you decided; nothing was done.", endReason: "not-durable" });
   expect(durable.calls.execute + inRun.calls.execute).toBe(0);
+  // Withdrawn for the stop before the service stops (its connector stops first): a durable one waits all the same.
+  const first = setup();
+  const kept = first.waiting();
+  const ends = first.waiting({}, { durable: false });
+  first.service.withdraw(kept.id, true);
+  first.service.withdraw(ends.id, true);
+  expect(first.store.approvals.get(kept.id)!.state).toBe("pending");
+  expect((await ends.ended).record).toMatchObject({ state: "cancelled", endReason: "not-durable" });
 });
 
 test("an approval from the admin closes the chat card asking for it, as a denial does", async () => {

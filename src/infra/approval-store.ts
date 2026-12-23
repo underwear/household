@@ -67,6 +67,8 @@ export interface ApprovalStore {
    */
   insert(record: StoredApproval): void;
   get(id: string): StoredApproval | undefined;
+  /** The record of workspace `house` one of whose cards is post `ref` (`StoredCard.ref`), if any. */
+  byCard(house: string, ref: string): StoredApproval | undefined;
   /** The newest record of a request id. */
   byKey(namespace: ApprovalKeyNamespace, key: string): StoredApproval | undefined;
   /** Whether a request id was ever used, and for what request (its hash): kept after its record went. */
@@ -179,6 +181,14 @@ export class SqliteApprovalStore implements ApprovalStore {
 
   get(id: string): StoredApproval | undefined {
     const row = this.db.query<Row, [string]>("SELECT * FROM approvals WHERE id = ?").get(id);
+    return row ? toApproval(row) : undefined;
+  }
+
+  byCard(house: string, ref: string): StoredApproval | undefined {
+    // Its cards' JSON read where it is kept; a row whose cards are not JSON is no card's (`json_valid`).
+    const row = this.db.query<Row, [string, string]>(
+      "SELECT * FROM approvals WHERE house = ? AND json_valid(cards) AND EXISTS (SELECT 1 FROM json_each(approvals.cards) WHERE json_extract(json_each.value, '$.ref') = ?) ORDER BY rowid DESC LIMIT 1",
+    ).get(house, ref);
     return row ? toApproval(row) : undefined;
   }
 
