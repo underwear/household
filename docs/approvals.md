@@ -17,6 +17,9 @@ with the bot, or on the **Approvals** page of the web admin. Whichever you use f
   its fingerprint; `house approvals approve <id> --fingerprint <fingerprint>` approves it, and
   `house approvals deny <id>` denies it.
 
+A change decided in the web admin or from the CLI closes its chat card, which then says how it ended and where it was
+decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old buttons afterwards tells you the same.
+
 ## What you approve is what is done
 
 - **You decide on what you see.** Each change has a fingerprint of everything it would do and everything it shows

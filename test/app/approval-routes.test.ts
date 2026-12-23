@@ -89,8 +89,8 @@ test("a decision on what was shown: approved and carried out, the surface that t
   await s.service.ended(one.id);
   expect(s.store.approvals.get(one.id)).toMatchObject({ state: "done", decidedBy: { via: "cli" } });
   expect(s.executed()).toBe(1);
-  // Decided already: 409, said so.
-  expect(await s.call("POST", `/api/approvals/${one.id}/decision`, { decision: "approve", fingerprint: one.fingerprint })).toEqual({ status: 409, body: { error: "Already decided in the admin", refused: "not-waiting", closed: true } });
+  // Decided already: 409, saying where.
+  expect(await s.call("POST", `/api/approvals/${one.id}/decision`, { decision: "approve", fingerprint: one.fingerprint })).toEqual({ status: 409, body: { error: "Already decided from the CLI", refused: "not-waiting", closed: true } });
   // Expired as it is decided.
   const late = s.waiting({ expiresAt: NOW + 10 });
   s.tick(10);

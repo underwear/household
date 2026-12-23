@@ -322,6 +322,35 @@ function withService(approval?: ConnectorWriteApproval, lifetime = 600_000) {
   return { store, service, writes, input, executions: () => executions };
 }
 
+test("a card decided in the admin or from the CLI ends saying where; a press on it afterwards is told so, a press on a card still waiting goes on", async () => {
+  for (const via of ["admin", "cli"] as const) {
+    const where = via === "admin" ? "in the admin" : "from the CLI";
+    const lines: string[] = [];
+    let posted!: () => void;
+    const up = new Promise<void>((resolve) => { posted = resolve; });
+    const s = withService({
+      ask: async (_caller, _write, signal, _at, hooks) => {
+        hooks!.posted({ channel: "c", place: "p", ref: `card-${via}`, split: false, format: "html", headline: "h" });
+        posted();
+        return new Promise((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+      },
+      settled: (_caller, write) => lines.push(connectorWriteResult(write, new Date()).line),
+    });
+    const call = s.writes.run(s.input(`c-${via}`));
+    await up;
+    const [record] = s.store.approvals.list();
+    expect(s.service.endedCard("home", `card-${via}`)).toBeUndefined(); // still waiting: its press goes on to it
+    expect(await s.service.decide(record!.id, "approve", { via, fingerprint: record!.fingerprint })).toEqual({ taken: "approved" });
+    await call;
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(new RegExp(`^Changed ✓ \\d\\d:\\d\\d · decided ${where}$`));
+    expect(s.service.endedCard("home", `card-${via}`)).toBe(`Already decided ${where}`);
+    expect(s.service.endedCard("elsewhere", `card-${via}`)).toBeUndefined();
+    // After a restart, its card closed then says the same.
+    expect(s.writes.closing(s.store.approvals.list()[0]!)!.line).toEndWith(`· decided ${where}`);
+  }
+});
+
 test("no chat to ask in: the change waits on the admin's Approvals until it expires, and is carried out once approved there, on what it shows", async () => {
   const s = withService({ ask: async () => undefined });
   const call = s.writes.run(s.input("c1"));

@@ -10,7 +10,7 @@ import { keyboard, linkKeyboard, type InlineKeyboard } from "./keyboard";
 import { telegramHtml, splitFormatted } from "./html";
 import { MAX_TEXT, splitText } from "./split";
 import { renderStatus } from "./status";
-import { inboundMessage, messageIdOf, postRef, senderRef, type Parsed, type Update, type TelegramMessage } from "./updates";
+import { inboundMessage, INACTIVE, messageIdOf, postRef, senderRef, type Parsed, type Update, type TelegramMessage } from "./updates";
 import { HouseholdError } from "../../core/errors";
 import { sanitizeDescription } from "../../core/redact";
 
@@ -796,7 +796,10 @@ export class TelegramChannel implements Channel, BotChat {
           const entities = Array.isArray(pressedOn.entities) ? { entities: pressedOn.entities as object[] } : {};
           this.remember(pressedOn.message_id, { text: pressedOn.text, ...entities });
         }
+        const stale = parsed.message.kind === "choice" && parsed.message.stale === true;
+        if (stale) log.info(`telegram ${name}: update ${update.update_id}: a press on a button the message does not have (any more), only answered`);
         answer = await onMessage(await this.ownCommand(parsed.message));
+        if (stale && !answer) answer = INACTIVE;
       }
     } catch (error) {
       log.error(`telegram ${name}: update ${update.update_id} was not taken: ${(error as Error).message}`);
