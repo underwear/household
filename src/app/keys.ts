@@ -32,7 +32,7 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
     // A marker of the bot's harness is never a credential: its account's current token, which Household keeps, goes in its place.
     const marker = value === undefined ? undefined : subscriptionMarker(agent, value);
     if (marker?.withoutToken === "empty") {
-      // A sign-in between tokens (renewing, or ended) still places its bots: they get the provider's 401 until it has one.
+      // A sign-in between tokens (renewing, or ended) still places its bots: the gateway answers them 503 until it has one.
       value = resolved.get(key) ?? "";
     } else if (marker) {
       // Never placed so (`readiness` holds its bots back); were one given, it gets no credential: never the marker.
@@ -41,7 +41,7 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
     if (value !== undefined) secrets[keySecret(key)] = value;
     const credentials: CredentialRule[] = (marker && value === undefined ? [] : keyUse.wire).map((wire) => {
       const strip = agent.credentialHeaders.filter(({ target }) => sameEndpoint(target, wire.target)).flatMap(({ headers }) => headers);
-      return { ...wire, secret: keySecret(key), strip: [...new Set([wire.header, ...strip])] };
+      return { ...wire, secret: keySecret(key), strip: [...new Set([wire.header, ...strip])], ...(marker ? { managed: true as const } : {}) };
     });
     for (const { name, hosts, header, placeholder } of placedSecrets) {
       const value = houses.find(each => each.name === house)?.secrets?.find(each => each.name === name)?.value;

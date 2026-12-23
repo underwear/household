@@ -18,12 +18,25 @@ import type { Endpoint } from "./network-policy";
 /** What a source's keys are kept fresh with: its keys bots run on, and where their tokens go. */
 export interface KeeperOptions {
   keys: AgentKey[];
-  /** A key's current token for the gateway; undefined when it has none any more. */
+  /**
+   * A key's current token for the gateway; undefined when it has none any more. Whoever keeps the keepers says a
+   * withdrawal in the log and sees to the key's bots (`app/subscription-keys.ts`): a keeper only publishes.
+   */
   onToken(name: string, token: string | undefined): void | Promise<void>;
   /** Fixed text only, never what the provider or the harness said. */
   log?(text: string): void;
+  /**
+   * A renewal of key `name` started (`true`) or has its outcome (`false`), each start ended once: a request on the key
+   * while it has no token is held that long (briefly) instead of being refused at once.
+   */
+  renewing?(name: string, underway: boolean): void;
 }
-/** Keeps a source's tokens fresh, the first ones ready when it resolves, until it is stopped. */
+/**
+ * Keeps a source's tokens fresh, the first ones ready when it resolves, until it is stopped. A token it published that
+ * stops being usable (it ran out, its store went bad) is withdrawn when it does, and a renewal is tried at once, even
+ * while failed renewals back off: the backoff applies again after that one. A keeper started meanwhile (a reload) has
+ * published nothing yet, so it waits for the backoff as before.
+ */
 export type Keeper = (options: KeeperOptions) => Promise<{ stop(): void }>;
 
 /** Whose a sign-in is, as its provider says, and until when (epoch ms): what the owner sees of it. */

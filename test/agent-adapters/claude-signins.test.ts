@@ -95,6 +95,28 @@ test("keeping sign-ins: the first look publishes what there is without a VM; a d
   keeper.stop();
 });
 
+test("a token that runs out while a failed renewal backs off is renewed at once, not when the backoff ends", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 1500), account);
+  const state = new SigninState();
+  state.retryAt.set("claude", Date.now() + 5 * 60_000); // a renewal failed a moment ago
+  const vm = renewingVm(credentials("new", Date.now() + 8 * HOUR));
+  const published: (string | undefined)[] = [];
+  const renewals: boolean[] = [];
+  const keeper = await startClaudeRefresh({
+    keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: (_, token) => void published.push(token), renewing: (_, underway) => void renewals.push(underway),
+  }, { store, state, launch: vm.launch });
+  try {
+    expect([vm.used.launched, published]).toEqual([0, ["sk-ant-oat01-old"]]);
+    await Bun.sleep(2600);
+    expect(vm.used.launched).toBe(1);
+    expect(published).toEqual(["sk-ant-oat01-old", "sk-ant-oat01-new"]);
+    expect(renewals).toEqual([true, false]);
+  } finally {
+    keeper.stop();
+  }
+});
+
 test("a token that lives longer than a timer can wait (about 24.8 days) is looked at again in steps, never in a loop", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   await store.save("claude", credentials("long", Date.now() + 30 * 24 * HOUR, Date.now() + 60 * 24 * HOUR), account);
@@ -125,12 +147,19 @@ test("a renewal that comes back for another account is kept but never published,
   expect(logged[0]).toContain("has no live token");
 });
 
-test("a sign-in without a token yet still places its bots, with an empty secret (Claude answers 401 until it has one)", () => {
+test("a sign-in without a token yet still places its bots, with an empty secret on a managed rule (the gateway answers 503 until it has one)", () => {
   const use = claudeCodeTmux.useKey("anthropic", "claude-signin:org-1");
   if ("problem" in use) throw new Error(use.problem);
   const placed = [{ house: "work", pet: "sibling", agent: claudeCodeTmux, key: "claude", keyUse: use, model: "opus" }];
   const keys = [{ name: "claude", provider: "anthropic" as const, value: "claude-signin:org-1" }];
   expect(petKeys(placed, keys).secrets).toEqual({ "key.claude": "" });
+  const rules = petKeys(placed, keys).pets[0]!.credentials;
+  expect(rules.length).toBeGreaterThan(0);
+  expect(rules.every((rule) => rule.managed === true)).toBe(true);
+  // A plain key's rules are not: its file missing is a 403.
+  const plain = claudeCodeTmux.useKey("anthropic", "sk-ant-api03-plain");
+  if ("problem" in plain) throw new Error(plain.problem);
+  expect(petKeys([{ ...placed[0]!, key: "api", keyUse: plain }], [{ name: "api", provider: "anthropic", value: "sk-ant-api03-plain" }]).pets[0]!.credentials.some((rule) => rule.managed)).toBe(false);
   expect(petKeys(placed, keys, new Map([["claude", "sk-ant-oat01-live"]])).secrets).toEqual({ "key.claude": "sk-ant-oat01-live" });
 });
 

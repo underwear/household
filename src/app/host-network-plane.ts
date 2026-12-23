@@ -45,8 +45,11 @@ export interface HostNetworkPlaneOptions {
 /** Host subjects have no Docker network or source CIDR: every request identifies its pet by a House token. */
 export type HostSubjectStatus = SubjectSpec;
 
-/** The allowance meter's seams on intercepted requests (`InterceptorOptions`): asked before, told after. */
-export type Meter = Pick<InterceptorOptions, "guard" | "observe">;
+/**
+ * The daemon's seams on intercepted requests (`InterceptorOptions`): the allowance meter's, asked before and told after;
+ * and the sign-ins' renewals under way (`renewing`), what a request on a key between tokens briefly waits for.
+ */
+export type Meter = Pick<InterceptorOptions, "guard" | "observe" | "renewing">;
 
 interface Snapshot {
   policy: GatewayPolicy;
@@ -200,6 +203,7 @@ export class HostNetworkPlane {
         // Read through to the meter on every request: the one the daemon gave at reset, whatever interceptor is live.
         guard: (pet, target) => this.meter.guard?.(pet, target),
         observe: (pet, target, headers) => this.meter.observe?.(pet, target, headers),
+        renewing: (secret) => this.meter.renewing?.(secret),
       });
       interceptor = created;
     }

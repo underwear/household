@@ -10,11 +10,16 @@ import type { Keeper } from "../core/credential-source";
 /** A credential source's keeper (`LiveCredentialSource.refresh`): given its keys bots run on, it publishes their tokens. */
 export type { Keeper, KeeperOptions } from "../core/credential-source";
 
+/** What the log says when key `key`'s token goes: fixed words, never the token. */
+export const tokenWithdrawn = (key: string) => `key ${key}: token withdrawn: bots on key ${key} get no answers until it is renewed or signed in again`;
+
 /** A reload stages credentials before publishing policy; failed reloads keep the previous watcher. */
 export class SubscriptionKeys {
   private current?: { stop(): void };
   /** The tokens the committed keepers publish now, by key: kept current as they republish. */
   private live = new Map<string, string>();
+  /** By key, the renewals under way (`KeeperOptions.renewing`), and who waits for their outcome. */
+  private readonly renewals = new Map<string, { count: number; waiting: (() => void)[] }>();
 
   constructor(
     private readonly directory: string,
@@ -24,6 +29,12 @@ export class SubscriptionKeys {
      * source keeps its keys, which stay without a token, their hosts closed.
      */
     private readonly keepers: ReadonlyMap<string, Keeper>,
+    /**
+     * Told when a key's live token (what the gateway puts in) goes or comes back, after the publication (the gateway
+     * already has it so): by its keeper's publication, or by a commit whose new keeper found it otherwise. The daemon's
+     * placement follows.
+     */
+    private readonly changed: (key: string, hasToken: boolean) => void = () => {},
   ) {}
 
   /**
@@ -44,16 +55,29 @@ export class SubscriptionKeys {
     const managed = [...byHarness.values()].flat();
     const publish = () => writeSecrets(this.directory, Object.fromEntries(managed.map(({ name }) => [keySecret(name), tokens.get(name) ?? ""])));
     const onToken = (name: string, token: string | undefined) => {
+      // A keeper a later commit replaced publishes nothing more: the gateway's files are its successor's.
+      if (active && this.live !== tokens) return;
+      const had = tokens.has(name);
       if (token) tokens.set(name, token);
       else tokens.delete(name);
       if (active) publish();
+      if (token) this.settle(name);
+      if (!active) return;
+      if (had && !token) this.log(tokenWithdrawn(name));
+      if (had !== !!token) this.changed(name, !!token);
+    };
+    const renewing = (name: string, underway: boolean) => {
+      const renewal = this.renewals.get(name) ?? { count: 0, waiting: [] };
+      renewal.count = Math.max(0, renewal.count + (underway ? 1 : -1));
+      this.renewals.set(name, renewal);
+      if (renewal.count === 0) this.settle(name);
     };
     const started: { stop(): void }[] = [];
     const next = { stop() { for (const keeper of started) keeper.stop(); } };
     for (const [harness, keeper] of this.keepers) {
       const own = byHarness.get(harness);
       if (!own?.length) continue;
-      try { started.push(await keeper({ keys: own, log: this.log, onToken })); }
+      try { started.push(await keeper({ keys: own, log: this.log, onToken, renewing })); }
       catch {
         // Fixed words: what a keeper says may quote a store.
         this.log(`the sign-ins of harness ${harness} could not be checked; their bots wait for the next reload`);
@@ -68,15 +92,45 @@ export class SubscriptionKeys {
       commit: () => {
         this.current?.stop();
         this.current = next;
+        const before = this.live;
         this.live = tokens;
         active = true;
         if (managed.length) publish(); // includes any refresh completed while policy was being applied
+        // A key whose live token this publication withdraws or brings back (its new keeper found it so): said and told,
+        // as for a keeper's publication.
+        for (const { name } of managed) {
+          if (before.has(name) === tokens.has(name)) continue;
+          if (!tokens.has(name)) this.log(tokenWithdrawn(name));
+          this.changed(name, tokens.has(name));
+        }
       },
       cancel: () => next.stop(),
     };
   }
 
-  stop(): void { this.current?.stop(); }
+  stop(): void {
+    this.current?.stop();
+    for (const name of [...this.renewals.keys()]) this.settle(name);
+    this.renewals.clear();
+  }
+
+  /**
+   * While a renewal of sign-in `key` is under way: settles once it has its outcome (or the key a token); undefined when
+   * none is. The caller bounds the wait (`InterceptorOptions.holdMs`).
+   */
+  renewal(key: string): Promise<void> | undefined {
+    const renewal = this.renewals.get(key);
+    if (!renewal?.count) return undefined;
+    return new Promise((done) => { renewal.waiting.push(done); });
+  }
+
+  /** Whoever waits on key `key`'s renewal hears it is over. */
+  private settle(key: string): void {
+    const renewal = this.renewals.get(key);
+    if (!renewal) return;
+    for (const done of renewal.waiting.splice(0)) done();
+    if (renewal.count === 0) this.renewals.delete(key);
+  }
 
   /** Whether sign-in `key` has a live token now, as the gateway puts it in. */
   hasToken(key: string): boolean { return this.live.has(key); }

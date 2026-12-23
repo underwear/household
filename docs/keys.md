@@ -42,6 +42,17 @@ Removing a key removes everything Household keeps for it: for a sign-in to Claud
 
 `house dashboard` doesn't show a key either: it prints a one-time sign-in link for the admin that expires within a minute.
 
+## When a sign-in has no token
+
+Household renews a sign-in's token before it runs out. If a renewal fails, the token in use goes on until it runs out; then Household tries again at once and says in its log that the token was withdrawn. Meanwhile a bot's request on that key is told to try again shortly. Nothing goes out without a token.
+
+What happens to the bots depends on the harness:
+
+- **A ChatGPT sign-in:** if no token is back within a minute, its bots become **unavailable**, needing their key, and each bot's chat says so once. Messages to them wait. When the sign-in works again (renewed, or signed in again), they start again by themselves.
+- **A Claude sign-in:** its bots keep running and get no answers until it has a token again, then answer at once with no restart. A sign-in that ends is reminded in their chats.
+
+Either way, `house status` and `house doctor` name the key and its bots until it has a token again.
+
 ## A key Household can't use
 
 A key's provider belongs to the harnesses that take it. When `household.yaml` has a key of a provider no harness of this Household takes (its harness was removed, or the file comes from a newer Household), the rest still works:

@@ -363,7 +363,7 @@ test("a keeper started again (a reload) while its store's refresh backs off does
   expect(refreshes).toBe(1);
 });
 
-test("keepers rebuilt during a backoff on a store whose token expired try nothing more; the running keeper's retry still comes", async () => {
+test("keepers rebuilt during a backoff on a store whose token expired try nothing more; the running keeper renews at once as its token lapses, then backs off", async () => {
   const clock = fakeClock(Date.now());
   const failures: RefreshFailures = new Map();
   let refreshes = 0, expiresAt = clock.now() + 3_600_000; // due, still usable
@@ -375,17 +375,58 @@ test("keepers rebuilt during a backoff on a store whose token expired try nothin
   const running = await startCodexRefresh({ keys: [key], onToken() {} }, deps);
   expect(refreshes).toBe(1); // failed: five minutes' backoff
   expiresAt = clock.now() + 30_000; // now expired for the keepers that start
+  const refreshed: number[] = [];
   for (let i = 0; i < 3; i++) {
     await clock.advance(40_000);
     // Each starts with no token for its key (its bots wait), and refreshes nothing during the backoff.
+    const before = refreshes;
     const published: (string | undefined)[] = [];
     (await startCodexRefresh({ keys: [key], onToken(_name, token) { published.push(token); } }, deps)).stop();
     expect(published).toEqual([undefined]);
+    expect(refreshes).toBe(before);
+    refreshed.push(refreshes);
   }
-  expect(refreshes).toBe(1);
+  // The running keeper had handed the token out: at its next look (a minute in) it found it unusable and tried once.
+  expect(refreshed).toEqual([1, 2, 2]);
+  // That one failed too: ten minutes' backoff now, never a retry every minute.
+  await clock.advance(5 * 60_000);
+  expect(refreshes).toBe(2);
   await clock.advance(5 * 60_000);
   running.stop();
-  expect(refreshes).toBe(2);
+  expect(refreshes).toBe(3);
+});
+
+test("a token that runs out while its store's refresh backs off is renewed at once, said in the log; a renewal that brings one back keeps it", async () => {
+  for (const outcome of ["fails", "renews"] as const) {
+    const clock = fakeClock(Date.now());
+    const start = clock.now();
+    let refreshes = 0;
+    let token = { accessToken: "first", expiresAt: start + 20 * 60_000 }; // due, still usable for 20 minutes
+    const published: (string | undefined)[] = [];
+    const logs: string[] = [];
+    const renewals: [string, boolean][] = [];
+    const keeper = await startCodexRefresh({
+      keys: [key], onToken(_name, value) { published.push(value); }, log(text) { logs.push(text); },
+      renewing(name, underway) { renewals.push([name, underway]); },
+    }, {
+      // The first refresh fails (its store stays due): a 30-minute backoff. The next renews, when it may.
+      refresh: async () => { refreshes++; if (refreshes > 1 && outcome === "renews") token = { accessToken: "second", expiresAt: clock.now() + 10 * 86_400_000 }; },
+      read: async (accountId) => ({ accountId, ...token, lastRefreshAt: start - 86_400_000 }),
+      now: clock.now, after: clock.after, retryMs: 30 * 60_000, intervalMs: 3_600_000,
+    });
+    expect([refreshes, published]).toEqual([1, ["first"]]);
+    // Its token runs out inside the backoff: the keeper wakes as it goes and tries at once, not 10 minutes later.
+    await clock.advance(20 * 60_000);
+    keeper.stop();
+    expect([outcome, refreshes]).toEqual([outcome, 2]);
+    expect(renewals).toEqual([["codex", true], ["codex", false], ["codex", true], ["codex", false]]);
+    if (outcome === "fails") {
+      expect(published).toEqual(["first", undefined]);
+      expect(logs.at(-1)).toBe("Codex subscription refresh failed; its gateway credential was revoked");
+    } else {
+      expect(published).toEqual(["first", "second"]);
+    }
+  }
 });
 
 test("a keeper started between a refresh and its recorded outcome waits for that outcome: one exchange, not two", async () => {
