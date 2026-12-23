@@ -1,5 +1,6 @@
 import type { House, Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
+import type { SigninInfo } from "../core/credential-source";
 import type { Allowance } from "../core/allowance";
 import { sameEndpoint } from "../core/network-policy";
 import type { PetKeys } from "./gateway";
@@ -54,7 +55,7 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
 }
 
 /** A sign-in as the key list shows it: whose (what the provider says of it) and until when. */
-export interface KeySignin { email?: string; orgName?: string; subscriptionType?: string; expiresAt: number; endsAt?: number; renewedAt?: number }
+export type KeySignin = SigninInfo;
 
 /** The keys as the web UI and the API show them, with the pets that name each: never a value, only its description. */
 export function keyViews(agents: Agents, household: Household, allowances?: (key: string) => Allowance | undefined, signins?: (key: string) => KeySignin | undefined, times: CredentialTimesOf = noTimes): KeyView[] {

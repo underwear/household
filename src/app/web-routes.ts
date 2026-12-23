@@ -51,7 +51,7 @@ import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
 import type { AgentView, BotListenView, ChannelKindView, ChatWatchStartView, ClaudeSigninProgressView, ClaudeSigninView, DeviceLoginView, HouseView, KeysView, MeView, WriteView } from "./web-views";
-import type { ClaudeSignins } from "./claude-signins";
+import type { CodeSignin } from "../core/credential-source";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
@@ -160,11 +160,11 @@ export interface WebRoutesDeps {
   chatWatches?: Pick<ChatWatches, "start" | "status" | "stop">;
   /** How the kinds whose chat is picked (`pickChat`) watch a bot no channel runs, by kind (`chatWatchers`). */
   chatWatchers?: ReadonlyMap<string, WatchChats>;
-  /** Claude sign-ins: each in a throwaway VM, the person's code typed back into Claude Code's own login. */
-  claudeSignins?: Pick<ClaudeSignins, "start" | "finish" | "cancel" | "cancelKey" | "waitingFor" | "progress">;
-  /** A key's Claude sign-in as last saved (whose, until when); undefined for a pasted key. */
+  /** Sign-ins by a link and a code (a credential source's `CodeSignin`): each in a throwaway VM, the person's code typed back. */
+  claudeSignins?: CodeSignin;
+  /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
   signins?: (key: string) => KeySignin | undefined;
-  /** Removes a key's Claude sign-in files, if it had any. */
+  /** Removes what the credential sources hold for a key, if any. */
   forgetSignin?: (key: string) => Promise<void>;
   /** Every stored credential's value (keys, secrets, tokens, passwords): masked in what an unexpected error logs. */
   secretValues?: () => readonly string[];
