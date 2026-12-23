@@ -3,6 +3,7 @@
  * and seen by the daemon only as a `Connector`. A kind's name belongs here and in its own modules
  * (`app/<kind>-connector…`), not in the daemon.
  */
+import type { ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
 import { HouseholdError } from "../core/errors";
 import type { House } from "../core/household";
@@ -29,6 +30,8 @@ import { slackConnectorTools } from "./slack-connector-tools";
 import { WhatsAppConnectors } from "./whatsapp-connectors";
 import { whatsappConnectorRoutes } from "./whatsapp-connector-routes";
 import { whatsappConnectorTools } from "./whatsapp-connector-tools";
+import { GOOGLE_APPROVAL_OPERATIONS } from "../infra/google/operations";
+import { MICROSOFT_APPROVAL_OPERATIONS } from "../infra/microsoft/operations";
 
 /** A kind's admin routes: an answer for its own paths, else undefined; with its summary for `/connectors`. */
 export type ConnectorRoutes = ((request: Request) => Promise<Response | undefined>) & { summary?: (house: string) => ConnectorSummary };
@@ -124,6 +127,11 @@ function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accoun
 export interface ConnectorKind {
   provider: ConnectorProvider;
   label: string;
+  /**
+   * The changes its approvals carry out by name (p2-design.md §2.2), declared whether or not it can be made: a record
+   * of one survives a restart, and waits while the kind is not working. None: its approvals end with their run.
+   */
+  approvals?: readonly ApprovalOperationDescriptor[];
   build(gate: CallerGate): ConnectorService;
 }
 
@@ -135,12 +143,17 @@ export function connectorKinds(options: ConnectorOptions): ConnectorKind[] {
   const shared = () => (mailFiles ??= options.files());
   const whatsapp = options.whatsapp;
   return [
-    { provider: "google", label: "Google", build: (gate) => connector(new GoogleConnectors(store, { writes, files: shared(), incarnation, gate }), googleConnectorRoutes, googleConnectorTools) },
-    { provider: "microsoft", label: "Microsoft To Do", build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate }), microsoftConnectorRoutes, microsoftConnectorTools) },
+    { provider: "google", label: "Google", approvals: GOOGLE_APPROVAL_OPERATIONS, build: (gate) => connector(new GoogleConnectors(store, { writes, files: shared(), incarnation, gate }), googleConnectorRoutes, googleConnectorTools) },
+    { provider: "microsoft", label: "Microsoft To Do", approvals: MICROSOFT_APPROVAL_OPERATIONS, build: (gate) => connector(new MicrosoftConnectors(store, { writes, incarnation, gate }), microsoftConnectorRoutes, microsoftConnectorTools) },
     { provider: "mail", label: "Email", build: (gate) => connector(new MailConnectors(store, { files: shared(), approval: options.mailApproval, writes, incarnation, gate }), mailConnectorRoutes, mailConnectorTools) },
     { provider: "slack", label: "Slack", build: (gate) => connector(new SlackConnectors(store, { files: options.files(), writes, incarnation, gate }), slackConnectorRoutes, slackConnectorTools) },
     ...(whatsapp ? [{ provider: "whatsapp", label: "WhatsApp", build: (gate) => connector(new WhatsAppConnectors(store, { data: whatsapp, files: options.files(), writes, log: options.log, incarnation, gate }), whatsappConnectorRoutes, whatsappConnectorTools) } satisfies ConnectorKind] : []),
   ];
+}
+
+/** The approvals' providers declared (each kind's, `connector:<kind>`) and the operations they carry out by name. */
+export function declaredApprovals(kinds: readonly ConnectorKind[]): { providers: string[]; operations: ApprovalOperationDescriptor[] } {
+  return { providers: kinds.map((kind) => `connector:${kind.provider}`), operations: kinds.flatMap((kind) => kind.approvals ?? []) };
 }
 
 /** Why a connector is not working, in the owner's words: what failed, and what its bots may do meanwhile. */

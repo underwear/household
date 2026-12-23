@@ -1,12 +1,12 @@
 {
-  "google/gmail.messages.list#0": {
+  "google/gmail.messages.list@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/gmail/v1/users/me/messages?maxResults=20",
     "params": {
       "maxResults": 20
     }
   },
-  "google/gmail.messages.list#1": {
+  "google/gmail.messages.list@1#1": {
     "method": "GET",
     "url": "https://www.googleapis.com/gmail/v1/users/me/messages?q=from%3Aann%40example.test+is%3Aunread&pageToken=p-1&maxResults=5",
     "params": {
@@ -15,33 +15,33 @@
       "maxResults": 5
     }
   },
-  "google/gmail.messages.get#0": {
+  "google/gmail.messages.get@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/gmail/v1/users/me/messages/m%201%2B%3F?format=full",
     "params": {
       "id": "m 1+?"
     }
   },
-  "google/gmail.threads.get#0": {
+  "google/gmail.threads.get@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/gmail/v1/users/me/threads/t-1?format=full",
     "params": {
       "id": "t-1"
     }
   },
-  "google/gmail.labels.list#0": {
+  "google/gmail.labels.list@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/gmail/v1/users/me/labels",
     "params": {}
   },
-  "google/gmail.drafts.list#0": {
+  "google/gmail.drafts.list@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/gmail/v1/users/me/drafts?maxResults=20",
     "params": {
       "maxResults": 20
     }
   },
-  "google/gmail.drafts.list#1": {
+  "google/gmail.drafts.list@1#1": {
     "method": "GET",
     "url": "https://www.googleapis.com/gmail/v1/users/me/drafts?pageToken=p-2&maxResults=50",
     "params": {
@@ -49,7 +49,7 @@
       "maxResults": 50
     }
   },
-  "google/gmail.messages.send#0": {
+  "google/gmail.messages.send@1#0": {
     "method": "POST",
     "url": "https://www.googleapis.com/gmail/v1/users/me/messages/send",
     "headers": {
@@ -64,13 +64,13 @@
       "text": ""
     }
   },
-  "google/gmail.messages.send#1": {
+  "google/gmail.messages.send@1#1": {
     "method": "POST",
     "url": "https://www.googleapis.com/gmail/v1/users/me/messages/send",
     "headers": {
       "content-type": "application/json"
     },
-    "body": "{\"raw\":\"VG86IEFubiBFeGFtcGxlIDxhbm5AZXhhbXBsZS50ZXN0PiwgIkJvYiwgSnIuIiA8Ym9iQGV4YW1wbGUudGVzdD4NCkNjOiA9P1VURi04P0I_MElIUXU5QzYwTEE9Pz0gPGNjQGV4YW1wbGUudGVzdD4NCkJjYzogaGlkZGVuQGV4YW1wbGUudGVzdA0KU3ViamVjdDogPT9VVEYtOD9CPzBKL1JnTkM0MExMUXRkR0NJRDAvZUQ4OUlIUm9aWEpsPz0NCkluLVJlcGx5LVRvOiA8cGFyZW50QGV4YW1wbGUudGVzdD4NClJlZmVyZW5jZXM6IDxhQGV4YW1wbGUudGVzdD4gPHBhcmVudEBleGFtcGxlLnRlc3Q-DQpNSU1FLVZlcnNpb246IDEuMA0KQ29udGVudC1UeXBlOiBtdWx0aXBhcnQvYWx0ZXJuYXRpdmU7IGJvdW5kYXJ5PSJob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIg0KDQotLWhvdXNlaG9sZC0wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDENCkNvbnRlbnQtVHlwZTogdGV4dC9wbGFpbjsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNClRHbHVaU0J2Ym1VS2JHbHVaU0IwZDI4PQ0KLS1ob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxDQpDb250ZW50LVR5cGU6IHRleHQvaHRtbDsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNClBIQStTR2s4TDNBKw0KLS1ob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxLS0\",\"threadId\":\"th-1\"}",
+    "body": "{\"raw\":\"VG86IEFubiBFeGFtcGxlIDxhbm5AZXhhbXBsZS50ZXN0PiwgIkJvYiwgSnIuIiA8Ym9iQGV4YW1wbGUudGVzdD4NCkNjOiA9P1VURi04P0I_MElIUXU5QzYwTEE9Pz0gPGNjQGV4YW1wbGUudGVzdD4NCkJjYzogaGlkZGVuQGV4YW1wbGUudGVzdA0KU3ViamVjdDogPT9VVEYtOD9CPzBKL1JnTkM0MExMUXRkR0NJRDAvZUQ4OUlIUm9aWEpsPz0NCkluLVJlcGx5LVRvOiA8cGFyZW50QGV4YW1wbGUudGVzdD4NClJlZmVyZW5jZXM6IDxhQGV4YW1wbGUudGVzdD4gPHBhcmVudEBleGFtcGxlLnRlc3Q-DQpNSU1FLVZlcnNpb246IDEuMA0KQ29udGVudC1UeXBlOiBtdWx0aXBhcnQvYWx0ZXJuYXRpdmU7IGJvdW5kYXJ5PSJob3VzZWhvbGQtNzgwY2Y1ZDE2NzE4ZjJjOGMyMzgyYmJjNzhiZmM4ZjZkYWE0ZjliYTY1NDQwMzUwIg0KDQotLWhvdXNlaG9sZC03ODBjZjVkMTY3MThmMmM4YzIzODJiYmM3OGJmYzhmNmRhYTRmOWJhNjU0NDAzNTANCkNvbnRlbnQtVHlwZTogdGV4dC9wbGFpbjsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNClRHbHVaU0J2Ym1VS2JHbHVaU0IwZDI4PQ0KLS1ob3VzZWhvbGQtNzgwY2Y1ZDE2NzE4ZjJjOGMyMzgyYmJjNzhiZmM4ZjZkYWE0ZjliYTY1NDQwMzUwDQpDb250ZW50LVR5cGU6IHRleHQvaHRtbDsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNClBIQStTR2s4TDNBKw0KLS1ob3VzZWhvbGQtNzgwY2Y1ZDE2NzE4ZjJjOGMyMzgyYmJjNzhiZmM4ZjZkYWE0ZjliYTY1NDQwMzUwLS0\",\"threadId\":\"th-1\"}",
     "params": {
       "to": [
         "Ann Example <ann@example.test>",
@@ -90,7 +90,7 @@
       "references": "<a@example.test> <parent@example.test>"
     }
   },
-  "google/gmail.drafts.create#0": {
+  "google/gmail.drafts.create@1#0": {
     "method": "POST",
     "url": "https://www.googleapis.com/gmail/v1/users/me/drafts",
     "headers": {
@@ -103,13 +103,13 @@
       "text": ""
     }
   },
-  "google/gmail.drafts.create#1": {
+  "google/gmail.drafts.create@1#1": {
     "method": "POST",
     "url": "https://www.googleapis.com/gmail/v1/users/me/drafts",
     "headers": {
       "content-type": "application/json"
     },
-    "body": "{\"message\":{\"raw\":\"VG86IGFubkBleGFtcGxlLnRlc3QNClN1YmplY3Q6IERyYWZ0DQpJbi1SZXBseS1UbzogPHBAZXhhbXBsZS50ZXN0Pg0KUmVmZXJlbmNlczogPHBAZXhhbXBsZS50ZXN0Pg0KTUlNRS1WZXJzaW9uOiAxLjANCkNvbnRlbnQtVHlwZTogbXVsdGlwYXJ0L2FsdGVybmF0aXZlOyBib3VuZGFyeT0iaG91c2Vob2xkLTAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiINCg0KLS1ob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyDQpDb250ZW50LVR5cGU6IHRleHQvcGxhaW47IGNoYXJzZXQ9VVRGLTgNCkNvbnRlbnQtVHJhbnNmZXItRW5jb2Rpbmc6IGJhc2U2NA0KDQpRbTlrZVE9PQ0KLS1ob3VzZWhvbGQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyDQpDb250ZW50LVR5cGU6IHRleHQvaHRtbDsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNClBHSStRbTlrZVR3dllqND0NCi0taG91c2Vob2xkLTAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMi0t\",\"threadId\":\"th-2\"}}",
+    "body": "{\"message\":{\"raw\":\"VG86IGFubkBleGFtcGxlLnRlc3QNClN1YmplY3Q6IERyYWZ0DQpJbi1SZXBseS1UbzogPHBAZXhhbXBsZS50ZXN0Pg0KUmVmZXJlbmNlczogPHBAZXhhbXBsZS50ZXN0Pg0KTUlNRS1WZXJzaW9uOiAxLjANCkNvbnRlbnQtVHlwZTogbXVsdGlwYXJ0L2FsdGVybmF0aXZlOyBib3VuZGFyeT0iaG91c2Vob2xkLTNiNTljNDFmMTAzNTg4ZjgyMDE5NGQ5M2I1MjgxZGU4ODIwMzFmYzkzYTY4NzJmMyINCg0KLS1ob3VzZWhvbGQtM2I1OWM0MWYxMDM1ODhmODIwMTk0ZDkzYjUyODFkZTg4MjAzMWZjOTNhNjg3MmYzDQpDb250ZW50LVR5cGU6IHRleHQvcGxhaW47IGNoYXJzZXQ9VVRGLTgNCkNvbnRlbnQtVHJhbnNmZXItRW5jb2Rpbmc6IGJhc2U2NA0KDQpRbTlrZVE9PQ0KLS1ob3VzZWhvbGQtM2I1OWM0MWYxMDM1ODhmODIwMTk0ZDkzYjUyODFkZTg4MjAzMWZjOTNhNjg3MmYzDQpDb250ZW50LVR5cGU6IHRleHQvaHRtbDsgY2hhcnNldD1VVEYtOA0KQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogYmFzZTY0DQoNClBHSStRbTlrZVR3dllqND0NCi0taG91c2Vob2xkLTNiNTljNDFmMTAzNTg4ZjgyMDE5NGQ5M2I1MjgxZGU4ODIwMzFmYzkzYTY4NzJmMy0t\",\"threadId\":\"th-2\"}}",
     "params": {
       "to": [
         "ann@example.test"
@@ -121,7 +121,7 @@
       "inReplyTo": "<p@example.test>"
     }
   },
-  "google/gmail.drafts.send#0": {
+  "google/gmail.drafts.send@1#0": {
     "method": "POST",
     "url": "https://www.googleapis.com/gmail/v1/users/me/drafts/send",
     "headers": {
@@ -132,7 +132,7 @@
       "id": "d-1"
     }
   },
-  "google/gmail.messages.modify#0": {
+  "google/gmail.messages.modify@1#0": {
     "method": "POST",
     "url": "https://www.googleapis.com/gmail/v1/users/me/messages/m-2/modify",
     "headers": {
@@ -145,7 +145,7 @@
       "removeLabelIds": []
     }
   },
-  "google/gmail.messages.modify#1": {
+  "google/gmail.messages.modify@1#1": {
     "method": "POST",
     "url": "https://www.googleapis.com/gmail/v1/users/me/messages/m-3/modify",
     "headers": {
@@ -163,14 +163,14 @@
       ]
     }
   },
-  "google/gmail.messages.trash#0": {
+  "google/gmail.messages.trash@1#0": {
     "method": "POST",
     "url": "https://www.googleapis.com/gmail/v1/users/me/messages/m-4/trash",
     "params": {
       "id": "m-4"
     }
   },
-  "google/drive.files.list#0": {
+  "google/drive.files.list@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/drive/v3/files?q=trashed+%3D+false&pageSize=20&fields=nextPageToken%2CincompleteSearch%2Cfiles%28id%2Cname%2CmimeType%2CmodifiedTime%2Csize%2CwebViewLink%2Cdescription%29&supportsAllDrives=true&includeItemsFromAllDrives=true",
     "params": {
@@ -178,7 +178,7 @@
       "pageSize": 20
     }
   },
-  "google/drive.files.list#1": {
+  "google/drive.files.list@1#1": {
     "method": "GET",
     "url": "https://www.googleapis.com/drive/v3/files?q=name+contains+%27report%27&pageToken=p-3&pageSize=7&orderBy=modifiedTime+desc&fields=nextPageToken%2CincompleteSearch%2Cfiles%28id%2Cname%2CmimeType%2CmodifiedTime%2Csize%2CwebViewLink%2Cdescription%29&supportsAllDrives=true&includeItemsFromAllDrives=true",
     "params": {
@@ -188,14 +188,14 @@
       "orderBy": "modifiedTime desc"
     }
   },
-  "google/drive.files.get#0": {
+  "google/drive.files.get@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/drive/v3/files/f-1?fields=id%2Cname%2CmimeType%2Cdescription%2CmodifiedTime%2Csize%2CwebViewLink%2CexportLinks&supportsAllDrives=true",
     "params": {
       "id": "f-1"
     }
   },
-  "google/drive.files.export#0": {
+  "google/drive.files.export@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/drive/v3/files/f-2/export?mimeType=text%2Fplain",
     "params": {
@@ -203,7 +203,7 @@
       "mimeType": "text/plain"
     }
   },
-  "google/drive.files.export#1": {
+  "google/drive.files.export@1#1": {
     "method": "GET",
     "url": "https://www.googleapis.com/drive/v3/files/f-3/export?mimeType=text%2Fmarkdown",
     "params": {
@@ -211,7 +211,7 @@
       "mimeType": "text/markdown"
     }
   },
-  "google/drive.files.create#0": {
+  "google/drive.files.create@1#0": {
     "method": "POST",
     "url": "https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
     "headers": {
@@ -228,13 +228,13 @@
       "contentType": "text/plain"
     }
   },
-  "google/drive.files.create#1": {
+  "google/drive.files.create@1#1": {
     "method": "POST",
     "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
     "headers": {
-      "content-type": "multipart/related; boundary=household-00000000-0000-4000-8000-000000000003"
+      "content-type": "multipart/related; boundary=household-4445fba0da39b0d52f4c68f993df13654b88baf022c7c02d"
     },
-    "body": "--household-00000000-0000-4000-8000-000000000003\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"notes.md\",\"parents\":[\"p-1\"]}\r\n--household-00000000-0000-4000-8000-000000000003\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n# Notes\nтекст\r\n--household-00000000-0000-4000-8000-000000000003--",
+    "body": "--household-4445fba0da39b0d52f4c68f993df13654b88baf022c7c02d\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"notes.md\",\"parents\":[\"p-1\"]}\r\n--household-4445fba0da39b0d52f4c68f993df13654b88baf022c7c02d\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n# Notes\nтекст\r\n--household-4445fba0da39b0d52f4c68f993df13654b88baf022c7c02d--",
     "params": {
       "name": "notes.md",
       "parents": [
@@ -244,20 +244,20 @@
       "contentType": "text/markdown"
     }
   },
-  "google/drive.files.create#2": {
+  "google/drive.files.create@1#2": {
     "method": "POST",
     "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
     "headers": {
-      "content-type": "multipart/related; boundary=household-00000000-0000-4000-8000-000000000004"
+      "content-type": "multipart/related; boundary=household-3d1db821b0fccd6db3274ea397666a003a3a4becd957686d"
     },
-    "body": "--household-00000000-0000-4000-8000-000000000004\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"plain.txt\"}\r\n--household-00000000-0000-4000-8000-000000000004\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n\r\n--household-00000000-0000-4000-8000-000000000004--",
+    "body": "--household-3d1db821b0fccd6db3274ea397666a003a3a4becd957686d\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"plain.txt\"}\r\n--household-3d1db821b0fccd6db3274ea397666a003a3a4becd957686d\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n\r\n--household-3d1db821b0fccd6db3274ea397666a003a3a4becd957686d--",
     "params": {
       "name": "plain.txt",
       "content": "",
       "contentType": "text/plain"
     }
   },
-  "google/drive.files.update#0": {
+  "google/drive.files.update@1#0": {
     "method": "PATCH",
     "url": "https://www.googleapis.com/drive/v3/files/f-4?addParents=p-2&removeParents=p-3%2Cp-4&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
     "headers": {
@@ -278,20 +278,20 @@
       "contentType": "text/plain"
     }
   },
-  "google/drive.files.update#1": {
+  "google/drive.files.update@1#1": {
     "method": "PATCH",
     "url": "https://www.googleapis.com/upload/drive/v3/files/f-5?uploadType=multipart&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
     "headers": {
-      "content-type": "multipart/related; boundary=household-00000000-0000-4000-8000-000000000005"
+      "content-type": "multipart/related; boundary=household-8e27d06145fa04acc752237bdb28f723e639ff5c5645be65"
     },
-    "body": "--household-00000000-0000-4000-8000-000000000005\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--household-00000000-0000-4000-8000-000000000005\r\nContent-Type: text/csv; charset=UTF-8\r\n\r\nnew,text\n1,2\r\n--household-00000000-0000-4000-8000-000000000005--",
+    "body": "--household-8e27d06145fa04acc752237bdb28f723e639ff5c5645be65\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--household-8e27d06145fa04acc752237bdb28f723e639ff5c5645be65\r\nContent-Type: text/csv; charset=UTF-8\r\n\r\nnew,text\n1,2\r\n--household-8e27d06145fa04acc752237bdb28f723e639ff5c5645be65--",
     "params": {
       "id": "f-5",
       "content": "new,text\n1,2",
       "contentType": "text/csv"
     }
   },
-  "google/drive.files.update#2": {
+  "google/drive.files.update@1#2": {
     "method": "PATCH",
     "url": "https://www.googleapis.com/drive/v3/files/f-6?supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
     "headers": {
@@ -303,14 +303,14 @@
       "contentType": "text/plain"
     }
   },
-  "google/drive.files.upload#0": {
+  "google/drive.files.upload@1#0": {
     "method": "POST",
     "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
     "params": {
       "path": "docs/report.pdf"
     }
   },
-  "google/drive.files.upload#1": {
+  "google/drive.files.upload@1#1": {
     "method": "POST",
     "url": "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
     "params": {
@@ -323,14 +323,14 @@
       "description": "A scan"
     }
   },
-  "google/drive.files.download#0": {
+  "google/drive.files.download@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/drive/v3/files/f-7?fields=id%2Cname%2CmimeType%2Csize&supportsAllDrives=true",
     "params": {
       "id": "f-7"
     }
   },
-  "google/drive.files.download#1": {
+  "google/drive.files.download@1#1": {
     "method": "GET",
     "url": "https://www.googleapis.com/drive/v3/files/f-8?fields=id%2Cname%2CmimeType%2Csize&supportsAllDrives=true",
     "params": {
@@ -338,7 +338,7 @@
       "exportMimeType": "text/csv"
     }
   },
-  "google/drive.files.trash#0": {
+  "google/drive.files.trash@1#0": {
     "method": "PATCH",
     "url": "https://www.googleapis.com/drive/v3/files/f-9?supportsAllDrives=true&fields=id%2Cname%2CmimeType%2CmodifiedTime%2CwebViewLink%2Cparents",
     "headers": {
@@ -349,14 +349,14 @@
       "id": "f-9"
     }
   },
-  "google/calendar.calendarList.list#0": {
+  "google/calendar.calendarList.list@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=20",
     "params": {
       "maxResults": 20
     }
   },
-  "google/calendar.calendarList.list#1": {
+  "google/calendar.calendarList.list@1#1": {
     "method": "GET",
     "url": "https://www.googleapis.com/calendar/v3/users/me/calendarList?pageToken=p-4&maxResults=3",
     "params": {
@@ -364,7 +364,7 @@
       "maxResults": 3
     }
   },
-  "google/calendar.events.list#0": {
+  "google/calendar.events.list@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=20&singleEvents=true&orderBy=startTime",
     "params": {
@@ -372,7 +372,7 @@
       "maxResults": 20
     }
   },
-  "google/calendar.events.list#1": {
+  "google/calendar.events.list@1#1": {
     "method": "GET",
     "url": "https://www.googleapis.com/calendar/v3/calendars/team%40group.calendar.google.com/events?timeMin=2026-01-01T00%3A00%3A00Z&timeMax=2026-02-01T00%3A00%3A00%2B01%3A00&q=standup&pageToken=p-5&maxResults=10&singleEvents=true&orderBy=startTime",
     "params": {
@@ -384,7 +384,7 @@
       "maxResults": 10
     }
   },
-  "google/calendar.events.get#0": {
+  "google/calendar.events.get@1#0": {
     "method": "GET",
     "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events/e-1",
     "params": {
@@ -392,7 +392,7 @@
       "id": "e-1"
     }
   },
-  "google/calendar.events.get#1": {
+  "google/calendar.events.get@1#1": {
     "method": "GET",
     "url": "https://www.googleapis.com/calendar/v3/calendars/c-1/events/e-2",
     "params": {
@@ -400,7 +400,7 @@
       "id": "e-2"
     }
   },
-  "google/calendar.events.insert#0": {
+  "google/calendar.events.insert@1#0": {
     "method": "POST",
     "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=none",
     "headers": {
@@ -419,7 +419,7 @@
       "sendUpdates": "none"
     }
   },
-  "google/calendar.events.insert#1": {
+  "google/calendar.events.insert@1#1": {
     "method": "POST",
     "url": "https://www.googleapis.com/calendar/v3/calendars/c-2/events?sendUpdates=all",
     "headers": {
@@ -448,7 +448,7 @@
       "sendUpdates": "all"
     }
   },
-  "google/calendar.events.patch#0": {
+  "google/calendar.events.patch@1#0": {
     "method": "PATCH",
     "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events/e-3?sendUpdates=none",
     "headers": {
@@ -461,7 +461,7 @@
       "sendUpdates": "none"
     }
   },
-  "google/calendar.events.patch#1": {
+  "google/calendar.events.patch@1#1": {
     "method": "PATCH",
     "url": "https://www.googleapis.com/calendar/v3/calendars/c-3/events/e-4?sendUpdates=externalOnly",
     "headers": {
@@ -479,7 +479,7 @@
       "sendUpdates": "externalOnly"
     }
   },
-  "google/calendar.events.delete#0": {
+  "google/calendar.events.delete@1#0": {
     "method": "DELETE",
     "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events/e-5?sendUpdates=none",
     "params": {
@@ -488,7 +488,7 @@
       "sendUpdates": "none"
     }
   },
-  "google/calendar.events.delete#1": {
+  "google/calendar.events.delete@1#1": {
     "method": "DELETE",
     "url": "https://www.googleapis.com/calendar/v3/calendars/c-4/events/e-6?sendUpdates=all",
     "params": {
@@ -497,7 +497,7 @@
       "sendUpdates": "all"
     }
   },
-  "microsoft/todo.lists.list#0": {
+  "microsoft/todo.lists.list@1#0": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists?%24top=20",
     "headers": {},
@@ -505,7 +505,7 @@
       "top": 20
     }
   },
-  "microsoft/todo.lists.list#1": {
+  "microsoft/todo.lists.list@1#1": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists?%24top=5",
     "headers": {},
@@ -513,7 +513,7 @@
       "top": 5
     }
   },
-  "microsoft/todo.lists.list#2": {
+  "microsoft/todo.lists.list@1#2": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists?%24skiptoken=abc&%24top=20",
     "headers": {},
@@ -522,7 +522,7 @@
       "top": 20
     }
   },
-  "microsoft/todo.lists.get#0": {
+  "microsoft/todo.lists.get@1#0": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l%201",
     "headers": {},
@@ -530,7 +530,7 @@
       "listId": "l 1"
     }
   },
-  "microsoft/todo.lists.create#0": {
+  "microsoft/todo.lists.create@1#0": {
     "method": "POST",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists",
     "headers": {
@@ -541,7 +541,7 @@
       "displayName": "Groceries"
     }
   },
-  "microsoft/todo.lists.update#0": {
+  "microsoft/todo.lists.update@1#0": {
     "method": "PATCH",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-2",
     "headers": {
@@ -553,7 +553,7 @@
       "displayName": "Renamed"
     }
   },
-  "microsoft/todo.lists.update#1": {
+  "microsoft/todo.lists.update@1#1": {
     "method": "PATCH",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-3",
     "headers": {
@@ -567,7 +567,7 @@
       "ifMatch": "W/\"etag\""
     }
   },
-  "microsoft/todo.lists.delete#0": {
+  "microsoft/todo.lists.delete@1#0": {
     "method": "DELETE",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-4",
     "headers": {},
@@ -575,7 +575,7 @@
       "listId": "l-4"
     }
   },
-  "microsoft/todo.lists.delete#1": {
+  "microsoft/todo.lists.delete@1#1": {
     "method": "DELETE",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-5",
     "headers": {
@@ -586,7 +586,7 @@
       "ifMatch": "etag-2"
     }
   },
-  "microsoft/todo.tasks.list#0": {
+  "microsoft/todo.tasks.list@1#0": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-6/tasks?%24top=20",
     "headers": {},
@@ -595,7 +595,7 @@
       "top": 20
     }
   },
-  "microsoft/todo.tasks.list#1": {
+  "microsoft/todo.tasks.list@1#1": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-7/tasks?%24top=10&%24filter=status+ne+%27completed%27&%24orderby=createdDateTime+desc",
     "headers": {},
@@ -606,7 +606,7 @@
       "orderBy": "createdDateTime desc"
     }
   },
-  "microsoft/todo.tasks.list#2": {
+  "microsoft/todo.tasks.list@1#2": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-8/tasks?$skiptoken=x&$top=10&$filter=status",
     "headers": {},
@@ -616,7 +616,7 @@
       "top": 20
     }
   },
-  "microsoft/todo.tasks.get#0": {
+  "microsoft/todo.tasks.get@1#0": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-9/tasks/t-1",
     "headers": {},
@@ -625,7 +625,7 @@
       "taskId": "t-1"
     }
   },
-  "microsoft/todo.tasks.create#0": {
+  "microsoft/todo.tasks.create@1#0": {
     "method": "POST",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-10/tasks",
     "headers": {
@@ -637,7 +637,7 @@
       "title": "Buy milk"
     }
   },
-  "microsoft/todo.tasks.create#1": {
+  "microsoft/todo.tasks.create@1#1": {
     "method": "POST",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-11/tasks",
     "headers": {
@@ -677,7 +677,7 @@
       }
     }
   },
-  "microsoft/todo.tasks.create#2": {
+  "microsoft/todo.tasks.create@1#2": {
     "method": "POST",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-12/tasks",
     "headers": {
@@ -693,7 +693,7 @@
       }
     }
   },
-  "microsoft/todo.tasks.update#0": {
+  "microsoft/todo.tasks.update@1#0": {
     "method": "PATCH",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-13/tasks/t-2",
     "headers": {
@@ -708,7 +708,7 @@
       }
     }
   },
-  "microsoft/todo.tasks.update#1": {
+  "microsoft/todo.tasks.update@1#1": {
     "method": "PATCH",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-14/tasks/t-3",
     "headers": {
@@ -730,7 +730,7 @@
       "ifMatch": "etag-3"
     }
   },
-  "microsoft/todo.tasks.delete#0": {
+  "microsoft/todo.tasks.delete@1#0": {
     "method": "DELETE",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-15/tasks/t-4",
     "headers": {},
@@ -739,7 +739,7 @@
       "taskId": "t-4"
     }
   },
-  "microsoft/todo.tasks.delete#1": {
+  "microsoft/todo.tasks.delete@1#1": {
     "method": "DELETE",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-16/tasks/t-5",
     "headers": {
@@ -751,7 +751,7 @@
       "ifMatch": "etag-4"
     }
   },
-  "microsoft/todo.checklistItems.list#0": {
+  "microsoft/todo.checklistItems.list@1#0": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-17/tasks/t-6/checklistItems?%24top=20",
     "headers": {},
@@ -761,7 +761,7 @@
       "top": 20
     }
   },
-  "microsoft/todo.checklistItems.list#1": {
+  "microsoft/todo.checklistItems.list@1#1": {
     "method": "GET",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-18/tasks/t-7/checklistItems?%24top=2",
     "headers": {},
@@ -771,7 +771,7 @@
       "top": 2
     }
   },
-  "microsoft/todo.checklistItems.create#0": {
+  "microsoft/todo.checklistItems.create@1#0": {
     "method": "POST",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-19/tasks/t-8/checklistItems",
     "headers": {
@@ -785,7 +785,7 @@
       "isChecked": false
     }
   },
-  "microsoft/todo.checklistItems.create#1": {
+  "microsoft/todo.checklistItems.create@1#1": {
     "method": "POST",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-20/tasks/t-9/checklistItems",
     "headers": {
@@ -799,7 +799,7 @@
       "isChecked": true
     }
   },
-  "microsoft/todo.checklistItems.update#0": {
+  "microsoft/todo.checklistItems.update@1#0": {
     "method": "PATCH",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-21/tasks/t-10/checklistItems/c-1",
     "headers": {
@@ -815,7 +815,7 @@
       }
     }
   },
-  "microsoft/todo.checklistItems.update#1": {
+  "microsoft/todo.checklistItems.update@1#1": {
     "method": "PATCH",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-22/tasks/t-11/checklistItems/c-2",
     "headers": {
@@ -833,7 +833,7 @@
       "ifMatch": "etag-5"
     }
   },
-  "microsoft/todo.checklistItems.delete#0": {
+  "microsoft/todo.checklistItems.delete@1#0": {
     "method": "DELETE",
     "url": "https://graph.microsoft.com/v1.0/me/todo/lists/l-23/tasks/t-12/checklistItems/c-3",
     "headers": {},
