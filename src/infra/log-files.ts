@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync, renameSync, writeSync } from "node:fs";
+import { closeSync, fchmodSync, fstatSync, openSync, readSync, renameSync, writeSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { NO_LOG, type LogCursor } from "../core/log-cursor";
 
@@ -12,7 +12,10 @@ export interface Rotation {
 /** The live file, then the old ones, newest first. */
 const generation = (path: string, n: number) => (n === 0 ? path : `${path}.${n}`);
 
-/** Appends to a log through one open file, rotating it by size. */
+/** The mode of a log's files: its owner's alone (what Household and its bots did is nobody else's to read). */
+const PRIVATE_LOG = 0o600;
+
+/** Appends to a log through one open file (its owner's alone: made so, an older one tightened), rotating it by size. */
 export class RotatingLog {
   private fd: number | undefined;
   private size = 0;
@@ -40,7 +43,7 @@ export class RotatingLog {
     if (this.fd === undefined) this.open();
     if (this.size > 0 && this.size + bytes.length > this.rotation.maxBytes) this.rotate();
     this.size += bytes.length;
-    return appendFile(this.path, bytes);
+    return appendFile(this.path, bytes, { mode: PRIVATE_LOG });
   }
 
   close(): void {
@@ -49,7 +52,9 @@ export class RotatingLog {
   }
 
   private open(): void {
-    this.fd = openSync(this.path, "a");
+    this.fd = openSync(this.path, "a", PRIVATE_LOG);
+    // One an older Household made with the umask: tightened. Another user's stays as it is; the log goes on.
+    try { fchmodSync(this.fd, PRIVATE_LOG); } catch { /* not ours to change */ }
     this.size = fstatSync(this.fd).size;
   }
 

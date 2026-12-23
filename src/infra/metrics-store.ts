@@ -1,11 +1,17 @@
 import { Database } from "bun:sqlite";
 import type { MetricSample } from "../core/metrics";
+import { privateFiles } from "./sqlite-store";
 
 export const METRICS_RETENTION_MS = 7 * 24 * 60 * 60_000;
 /** Disposable telemetry is kept out of the durable message/memory database and portable backups. */
 export class MetricsStore {
   private readonly db: Database;
+  /** Its files that could not be made its owner's alone as it opened, one line each (`privateFiles`). */
+  readonly fileWarnings: readonly string[];
   constructor(path: string) {
+    // Its owner's alone, as the database: what the bots did when is nobody else's to read. Made so (or tightened)
+    // before SQLite opens it, so its WAL and shared-memory files take that mode.
+    this.fileWarnings = path === ":memory:" ? [] : privateFiles(path);
     this.db = new Database(path, { create: true });
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=2000;
       CREATE TABLE IF NOT EXISTS samples (house TEXT NOT NULL, pet TEXT NOT NULL, at INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(house,pet,at));
