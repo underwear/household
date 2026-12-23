@@ -184,3 +184,40 @@ test("approved: SMTP refusing it before its data is failed (nothing sent); the d
     s.close();
   }
 });
+
+test("the secret scan: no IMAP or SMTP password is kept in any row, key or blob of an email, a mailbox change or a draft, waiting or ended", async () => {
+  const dir = tempDir();
+  const s = run(dir, { approval: { ask: () => new Promise(() => {}) } });
+  const id = (await s.mail.save("home", config({ writePolicy: "approval", allowManage: true }))).id;
+  const secrets = s.mail.secretValues();
+  expect(secrets.sort()).toEqual(["private-password", "smtp-password"]);
+  const calls = [
+    s.mail.sendMessage(caller, id, email),
+    s.mail.request(caller, id, "mailboxes.create", { mailbox: "Receipts" }, undefined, "change-1"),
+    s.mail.request(caller, id, "drafts.save", { to: ["ann@example.test"], subject: "Draft", text: "Later" }, undefined, "draft-1"),
+  ];
+  for (const call of calls) void call.catch(() => {});
+  await waitFor(() => s.store.approvals.list().filter((record) => record.state === "pending").length === 3);
+  /** Every column of every row of the approvals, their keys, and every blob (its bytes as text too), raw. */
+  const raw = () => {
+    const main = new Database(join(dir, "household.db"), { readonly: true }), files = new Database(join(dir, "approval-blobs.db"), { readonly: true });
+    try {
+      const rows = [...main.query("SELECT * FROM approvals").all(), ...main.query("SELECT * FROM approval_keys").all()];
+      const blobs = files.query<Record<string, unknown> & { bytes: Uint8Array }, []>("SELECT * FROM blobs").all();
+      return { count: blobs.length, text: JSON.stringify(rows) + JSON.stringify(blobs.map(({ bytes, ...rest }) => rest)) + blobs.map(({ bytes }) => Buffer.from(bytes).toString("latin1")).join("") };
+    } finally { main.close(); files.close(); }
+  };
+  const waiting = raw();
+  // The email's attachment is a blob: scanned too.
+  expect(waiting.count).toBe(1);
+  expect(waiting.text).toContain("invoice bytes");
+  for (const secret of secrets) expect(waiting.text).not.toContain(secret);
+  // Ended: one sent, the others withdrawn.
+  const send = s.store.approvals.list().find((record) => record.keyNamespace === "smtp")!;
+  expect(await s.decide(send.id)).toEqual({ taken: "approved" });
+  await waitFor(() => s.store.approvals.get(send.id)!.state === "done");
+  s.stop();
+  await Promise.allSettled(calls);
+  for (const secret of secrets) expect(raw().text).not.toContain(secret);
+  s.store.close(); s.blobs.close();
+});
