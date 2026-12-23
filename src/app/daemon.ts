@@ -58,6 +58,7 @@ import { HouseholdError } from "../core/errors";
 import { chatSecrets, householdSecrets, redactSecrets } from "../core/redact";
 import { chatRoutes } from "./chat-routes";
 import { botErrors, describeError, failureLog } from "./bot-errors";
+import { withheldDetails } from "../infra/failures";
 import { petDisplay, withoutPets, type House, type Household } from "../core/household";
 import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
@@ -484,11 +485,12 @@ export async function startDaemon(deps: DaemonDeps) {
   const failures = failureLog((text) => events.error(text), (house, pet) => [...savedSecrets(), ...scouts.secretValues(house, pet)]);
   /**
    * An error's words as the log may keep them: the config's secrets, `more` (a connector's own), and every credential
-   * shape out, at the first write. Never throws: when what to redact cannot be read, the words are withheld.
+   * shape out, at the first write. Never throws: when what to redact cannot be read, the words are withheld, and the line
+   * says the error's kind and, when `more` says it (a `HouseholdError`), why.
    */
   const loggable = (error: unknown, more: () => readonly string[] = () => []) => {
     try { return redactSecrets(error instanceof Error ? error.message : describeError(error), [...savedSecrets(), ...more()]); }
-    catch { return "[details withheld: they could not be redacted]"; }
+    catch (why) { return withheldDetails(error, why); }
   };
   /** Logs a failure on its way up: whatever happens to the log line, the failure itself goes on unchanged. */
   const logFailure = (text: () => string) => { try { events.error(text()); } catch { /* the caller rethrows the failure itself */ } };
