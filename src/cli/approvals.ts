@@ -4,7 +4,7 @@ import { HouseholdError } from "../core/errors";
 import type { ApprovalsView, DecisionView } from "../app/approval-routes";
 import type { Paths } from "../infra/paths";
 import { api } from "./commands";
-import { UsageError } from "./usage";
+import { noSuchForm, UsageError } from "./usage";
 import { say } from "./print";
 
 /*
@@ -140,5 +140,6 @@ export async function runApprovals(paths: Paths, command: string | undefined, ar
     say(`${shortId(view.id)}: ${STATE_WORDS[answer.state]}${answer.detail ? ` (${oneLine(answer.detail)})` : ""}`);
     return true;
   }
-  throw new UsageError(APPROVALS_USAGE);
+  // One line naming the command (and its verb), as every usage error: never the usage itself, escaped onto one line.
+  throw noSuchForm("approvals", args, APPROVALS_USAGE);
 }
