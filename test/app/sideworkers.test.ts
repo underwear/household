@@ -1017,3 +1017,13 @@ test("a prune of several workers is one write: one that cannot be removed keeps 
   expect(storedWorkers(f.store.agentRecords).map(({ name }) => name)).toEqual([task.name, "sw-second"]);
   f.store.close();
 });
+
+test("no sideworker spawns while a backup copies its bot's home or its workspace's skills: refused, said as a moment's wait", async () => {
+  let held = true;
+  const f = fixture({ backupHeld: (house, parent) => held && house === "home" && parent === "parent" });
+  await expect(f.workers.spawn(parent, task)).rejects.toThrow("Your home is being backed up for a moment: spawn the sideworker again shortly");
+  expect(f.workers.list("home")).toEqual([]);
+  held = false;
+  await spawned(f, parent, task);
+  expect(f.workers.list("home")).toHaveLength(1);
+});

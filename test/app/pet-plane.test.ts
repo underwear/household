@@ -1505,3 +1505,25 @@ test("a recreate whose placement lapses while its old VM's services close keeps 
   await plane.reconcile({ wanted: pets });
   expect([runtime.containers.get("household.work.sibling"), vm.state, runtime.calls.filter((call) => call.endsWith("household.work.sibling"))]).toEqual([vm, "running", []]);
 });
+
+test("a VM a backup holds: no lifecycle call is made for it (N6), a reconcile leaves it, its disable waits, a kept stop leaves it, an owner's restart refuses", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile({ wanted: pets });
+  let held = true;
+  plane.onBackupHeld((vm) => held && vm === "household.work.sibling");
+  runtime.calls = [];
+  // Disabled while held: neither stopped nor reset now; the reload after the copy does it.
+  await plane.reconcile({ wanted: [{ ...pets[0]!, enabled: false }, pets[1]!] });
+  expect(runtime.calls.filter((call) => call.includes("household.work.sibling"))).toEqual([]);
+  expect(await plane.stopKept("work", "sibling")).toBe(false);
+  await expect(plane.restart(pets[0]!)).rejects.toThrow("its home is being backed up; try again in a moment");
+  // A path with no gate of its own: its lifecycle call is refused before it is made.
+  plane.onLaunchGate(() => true);
+  runtime.containers.get("household.work.sibling")!.state = "stopped";
+  const before = runtime.calls.length;
+  await plane.reconcile({ wanted: pets }).catch(() => {});
+  expect(runtime.calls.slice(before).filter((call) => call.startsWith("start household.work.sibling") || call.startsWith("run household.work.sibling"))).toEqual([]);
+  held = false;
+  await plane.reconcile({ wanted: pets });
+  expect(runtime.containers.get("household.work.sibling")!.state).toBe("running");
+});

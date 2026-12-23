@@ -1,11 +1,12 @@
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { createReadStream, createWriteStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { dirname, join, posix, resolve } from "node:path";
 import { runCommand } from "./process";
 import type { StorageRuntime } from "./runtime";
 
-const MAX_HOME = 20 * 1024 ** 3;
+/** No home a restore takes is larger: one past it is refused at restore, and so at save. */
+export const MAX_HOME = 20 * 1024 ** 3;
 const TIMEOUT = 10 * 60_000;
 const validVolume = (name: string) => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,200}$/.test(name);
 
@@ -41,19 +42,37 @@ export class HostHomeStorage implements StorageRuntime {
     }
   }
 
-  async saveVolume(volume: string, file: string): Promise<void> {
-    const signal = this.running.signal;
+  /**
+   * Saves the home as a tar into `file`. `signal`: this save's own (one abort cancels this save alone; `cancel` still
+   * cancels all). `maxBytes`: the tar's size is watched while it is written, and `tar` killed once it passes it.
+   */
+  async saveVolume(volume: string, file: string, options: { signal?: AbortSignal; maxBytes?: number } = {}): Promise<void> {
+    const own = new AbortController();
+    const signal = AbortSignal.any([this.running.signal, own.signal, ...(options.signal ? [options.signal] : [])]);
     const home = await this.path(volume);
     if (!home) throw new Error("Household home does not exist");
     const stage = await mkdtemp(join(dirname(resolve(file)), ".household-home-save-"));
+    let tooBig = false;
+    const tar = join(stage, "home.tar");
+    const watch = options.maxBytes === undefined ? undefined : setInterval(() => {
+      void stat(tar).then((info) => { if (info.size > options.maxBytes!) { tooBig = true; own.abort(); } }, () => {});
+    }, 1_000);
     try {
-      const tar = join(stage, "home.tar");
       const result = await runCommand(["tar", "-cf", tar, "--no-xattrs", "--no-acls", "-C", home, "."], { timeoutMs: TIMEOUT, env: { COPYFILE_DISABLE: "1" }, signal });
+      // Watched while it is written; and once it is, whole (one written between two looks).
+      if (!tooBig && result.ok && options.maxBytes !== undefined && (await stat(tar)).size > options.maxBytes) tooBig = true;
+      if (tooBig) {
+        const max = options.maxBytes!;
+        throw new Error(`Household home ${volume} is larger than ${max >= 1024 ** 3 ? `${Math.round(max / 1024 ** 3)} GiB` : `${Math.ceil(max / 1024 ** 2)} MiB`}, which a restore refuses: not saved`);
+      }
       if (!result.ok) throw new Error("could not archive Household home");
       await validateTar(tar, signal);
       await chmod(tar, 0o600);
       await rename(tar, file);
-    } finally { await rm(stage, { recursive: true, force: true }); }
+    } finally {
+      if (watch) clearInterval(watch);
+      await rm(stage, { recursive: true, force: true });
+    }
   }
 
   /** Extract privately, validate completely, then replace by rename; an extraction failure changes no old files. */

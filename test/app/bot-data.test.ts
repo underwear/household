@@ -52,3 +52,26 @@ test("a deletion that finds a home with no owner while the old homes are not att
     expect(existsSync(join(homes, petVolume("work", "sibling")))).toBe(true);
   } finally { store.close(); }
 });
+
+test("a deletion whose home (or a sideworker's in it) a backup is copying lapses before its lock, moving nothing; it goes on once the copy is done", async () => {
+  const homes = tempDir();
+  mkdirSync(join(homes, petVolume("work", "sibling")), { recursive: true });
+  const store = new SqliteStore(":memory:");
+  try {
+    const deletions = new Deletions(store);
+    const id = deletions.requestFiles("work", "sibling", "delete");
+    const archive = new HomeArchive(homes);
+    let held = "sw-one";
+    let locked = 0;
+    const deps: BotDataDeps = {
+      deletions, now: Date.now, memory: () => [], homes: archive,
+      workers: () => ["sw-one"], ownsHome: () => true, unowned: () => false, attributed: () => true, release: () => {}, locked: (_house, _pet, work) => { locked++; return work(); },
+      superseded: () => false, forget: async () => {}, backupHeld: (_house, name) => name === held,
+    };
+    await expect(purgeBotData(deps, id)).rejects.toThrow("work/sibling: its home is being backed up: the deletion goes on at the next reload");
+    expect([locked, existsSync(join(homes, petVolume("work", "sibling")))]).toEqual([0, true]);
+    held = "";
+    await purgeBotData(deps, id);
+    expect(existsSync(join(homes, petVolume("work", "sibling")))).toBe(false);
+  } finally { store.close(); }
+});

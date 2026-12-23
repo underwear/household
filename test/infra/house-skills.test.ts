@@ -78,3 +78,16 @@ test("workspace skill roots cannot traverse guest symlinks to host files", async
   await expect(store.at("household.work.owl.home" as HomeVolume, "work/.agents/skills").write("review/SKILL.md", "unsafe", null)).rejects.toThrow("Unsafe");
   expect(() => store.at("household.work.owl.home" as HomeVolume, "../outside")).toThrow("Invalid");
 });
+
+
+test("a workspace's skill writes run under its lock, which a backup's copy of them takes", async () => {
+  const order: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const skills = new HouseSkills(tempDir(), async (house, work) => { order.push(`lock ${house}`); await gate.promise; return work(); });
+  const writing = skills.write("work", "review/SKILL.md", "# x\n", null).then(() => order.push("written"));
+  await Bun.sleep(20);
+  expect(order).toEqual(["lock work"]);
+  gate.resolve();
+  await writing;
+  expect(order).toEqual(["lock work", "written"]);
+});

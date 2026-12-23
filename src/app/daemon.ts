@@ -53,7 +53,13 @@ import type { CronStore } from "../infra/cron-store";
 import { PetSkills, HouseSkills, houseSkillsRoot, PERSONAL_SKILLS } from "../infra/house-skills";
 import { petEnvironment } from "./environment";
 import { randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { z } from "zod";
+import { BackupHolds } from "./backup-holds";
+import { FreezeState } from "../infra/freezes";
+import type { MountedShare } from "../infra/microsandbox-runtime";
+import { lockLive, readBackupLock, STAGING_DIR } from "../infra/backup-lock";
+import { HostHomeStorage, MAX_HOME } from "../infra/home-storage";
 import { basename, dirname, join } from "node:path";
 import { homeProblems, channelKey, channelName, shownKind } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
@@ -89,7 +95,7 @@ import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } fr
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
 import { parkedLines } from "./parked";
-import { backupAtDaemonStart, backupFindings, refuseStartForBackup } from "./backup-guard";
+import { backupAtDaemonStart, backupFindings, Freezer, refuseStartForBackup } from "./backup-guard";
 import type { ContainerRuntime } from "../infra/runtime";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
@@ -117,7 +123,7 @@ import { HostNetworkPlane } from "./host-network-plane";
 import { KeyAllowances } from "./key-allowances";
 import { runtimeServices } from "./runtime-services";
 import { wireRequests } from "./wiring/requests";
-import { KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
+import { instanceId, KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
 import { REPO_ROOT, VERSION } from "./version";
 import { COMPILED, releaseShare } from "../infra/release";
 import { WebAuth } from "./web-auth";
@@ -129,7 +135,7 @@ import { volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
 import { protectedFolderList, protectedFolders } from "../infra/volume-folders";
 import { DenyFolding } from "./deny-folding";
 import { activity, deletionView, Deletions, heldForDeletion, StaleRemovalError, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps, type Teardown } from "./deletions";
-import { homeGone, HomeAccess, homesRoot, homeVolume, scoutInbox } from "./homes"; // home-paths: the names it may use, each marked where used
+import { homeFolderToRead, homeGone, HomeAccess, homesRoot, homeVolume, scoutInbox } from "./homes"; // home-paths: the names it may use, each marked where used
 import { Revocations } from "./revocations";
 
 export interface DaemonDeps {
@@ -197,9 +203,27 @@ export interface DaemonDeps {
    * needs it not to run, and resumes what one that is gone left paused (app/backup-guard.ts `backupAtDaemonStart`).
    */
   afterBind?: () => Promise<void>;
+  /**
+   * What a backup's holds use (app/backup-holds.ts): the VMs' raw lifecycle (`machine`'s), msb's mount records with the
+   * VM of each, the freeze predicate the runtime runs its commands by. None: `/backup/save` refuses (the export runs
+   * without the daemon then).
+   */
+  backup?: { runtime: Pick<ContainerRuntime, "container" | "pause" | "unpause">; mounts(): { shares: readonly MountedShare[]; unknown?: string }; freezes?: FreezeState };
   /** The kinds of connector it runs (`connectorKinds` unless given: tests make one fail). */
   connectorKinds?: (options: ConnectorOptions) => ConnectorKind[];
 }
+
+/** A workspace's skills lock's key in `HomeLocks` (no bot can be called so). */
+const SKILLS_LOCK = "\0skills";
+/** What `/backup/save` is asked: the export's lock nonce, a target, and for a home the owner it read. */
+const backupSaveRequest = z.object({
+  nonce: z.string(),
+  target: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("home"), house: z.string().min(1).max(200), name: z.string().min(1).max(200) }).strict(),
+    z.object({ kind: z.literal("skills"), house: z.string().min(1).max(200) }).strict(),
+  ]),
+  owner: z.string().optional(),
+}).strict();
 
 /** The agent API's port when the config's `daemon.agentPort` is not set. */
 export const DEFAULT_AGENT_PORT = 7341;
@@ -673,8 +697,11 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   // Startup recovery of sideworker identities (`recoverSideworkers`), once the VMs are listed. Only with the VMs
   // listed: one listing that failed at the start makes it wait for the first reload whose works.
+  /** The backup's holds (app/backup-holds.ts), made once delivery is: what a copy holds, gates and lapses. */
+  let holds: BackupHolds | undefined;
   const { sideworkers, recover: recoverSideworkers } = wireSideworkers({
     deps, allocations: allocationsOf, homeAccess, deletions, active, botErrors: botError, discardVm,
+    backupHeld: (house, parent) => holds?.blocksSpawn(house, parent) ?? false,
     paused: (house, household) => pausedReason(house, household), frozen: (house, household) => pausedNow(house, household) !== undefined,
     enqueue: (job) => enqueue(job), reload: () => applyConfig(),
     homeExists: (house, name) => homeArchive.exists(homeVolume(house, name)), // home-paths: looks whether a home is there
@@ -744,6 +771,26 @@ export async function startDaemon(deps: DaemonDeps) {
     // Each mailbox is its incarnation's: an outcome that comes back after a deletion retired it settles nothing.
     incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
   });
+  /** Each workspace's shared skills' lock: the admin's writes take it, and so does a backup's copy of them. */
+  const skillLocks = new HomeLocks();
+  if (deps.backup) {
+    const backup = deps.backup;
+    holds = new BackupHolds({
+      instance: instanceId(paths.stateDir),
+      folder: (target) => (target.kind === "home" ? homeFolderToRead(paths, target.house, target.name) : join(houseSkillsRoot(paths.stateDir), target.house)), // home-paths: read whole by a backup's copy
+      agents: () => placed.map((each) => ({ house: each.house, pet: each.pet, ...(each.sideworker ? { parent: each.sideworker.parent } : {}), ...(each.scout ? { scout: true } : {}) })),
+      parentOf: (house, pet) => sideworkers.worker(house, pet)?.parent,
+      lock: (target, timeoutMs, signal) => (target.kind === "home" ? homeLocks.acquire(target.house, target.name, timeoutMs, signal) : skillLocks.acquire(target.house, SKILLS_LOCK, timeoutMs, signal)),
+      lifecycle: { idle: (vm) => pets.lifecycleIdle(vm), epoch: (vm) => pets.lifecycleEpoch(vm) },
+      ...(backup.freezes ? { freezes: backup.freezes } : {}),
+      delivery,
+      runtime: backup.runtime,
+      mounts: () => backup.mounts(),
+      freezer: new Freezer(paths.stateDir, backup.runtime, { freezer: "daemon" }),
+      askReload: () => askReload(),
+      log: (line) => events.info(line),
+    });
+  }
   const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands() });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
@@ -955,7 +1002,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
       ...(deps.dataProblems?.length ? { dataProblems: [...deps.dataProblems] } : {}),
       ...(deps.parked?.length ? { parked: [...deps.parked] } : {}),
-      ...(() => { const backup = backupFindings(paths.stateDir).map(({ text }) => text); return backup.length ? { backup } : {}; })(),
+      ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
       ...(() => { const signedOut = signedOutKeys(placed, appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
@@ -1192,7 +1239,9 @@ export async function startDaemon(deps: DaemonDeps) {
   // Asked before each launch of a reconcile: what is placed may have shrunk since it began.
   // And right before the launch itself, after every await of its preparation (a scout run whose calling bot lost its
   // access meanwhile included).
-  pets.onLaunchGate((house, pet) => placed.some((each) => each.house === house && each.pet === pet) && !delivery.isHeld(house, pet) && !scouts.lapsed(pet));
+  pets.onLaunchGate((house, pet) => placed.some((each) => each.house === house && each.pet === pet) && !delivery.isHeld(house, pet) && !scouts.lapsed(pet) && !(holds?.blocksAgent(house, pet) ?? false));
+  // A VM a backup holds: no lifecycle call for it, its disable and kept stop lapse, an owner's restart refuses.
+  pets.onBackupHeld((vm) => holds?.blocksVm(vm) ?? false);
   // Secrets affect gateway substitution immediately. Placeholder env vars refresh at the next VM start.
   const applySecrets = () => enqueue(async () => {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
@@ -1542,6 +1591,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const botData: BotDataDeps = {
     deletions, homes: homeArchive, memory: (house, pet) => deps.memory?.entries(house, pet) ?? [], forget: (house, pet, incarnation) => botScopes.forget(house, pet, incarnation), now: Date.now,
     workers: (house, pet, incarnation) => ownedWorkers(house, pet, incarnation), locked: (house, pet, work) => homeLocks.run(house, pet, work),
+    backupHeld: (house, name) => holds?.blocksHome(house, name) ?? false,
     ownsHome, unowned: (house, name) => incarnations.owner(house, name) === undefined, attributed: () => attributed,
     superseded: (intent) => { const now = incarnations.held(intent.house, intent.pet); return intent.incarnation !== undefined && now !== undefined && now.id !== intent.incarnation; },
     release: (house, names, incarnation) => {
@@ -2184,7 +2234,8 @@ export async function startDaemon(deps: DaemonDeps) {
         houseInboxes,
         memory,
         instructions: adminHomes.instructions,
-        skills: new HouseSkills(houseSkillsRoot(paths.stateDir)),
+        // Its writes under each workspace's skills lock, which a backup's copy of them takes.
+        skills: new HouseSkills(houseSkillsRoot(paths.stateDir), (house, work) => skillLocks.run(house, SKILLS_LOCK, work)),
         petSkills: adminHomes.skills,
         // An agent lists its skills when its session starts: one made since is announced, so it is not missed.
         skillAdded: (house, pet, name) => {
@@ -2240,10 +2291,69 @@ export async function startDaemon(deps: DaemonDeps) {
     events.info(`web UI on http://127.0.0.1:${web.port}: sign in with \`house dashboard\``);
   }
 
+  /** `/backup/save` (see there). */
+  const saveForBackup = async (body: unknown, signal: AbortSignal): Promise<Response> => {
+    if (!holds) throw new HouseholdError("this Household cannot copy its bots' files for a backup while it runs: stop it, then export");
+    const asked = backupSaveRequest.safeParse(body);
+    if (!asked.success) throw new HouseholdError("a backup's copy needs the export's lock and a target");
+    const { nonce, target, owner } = asked.data;
+    const there = readBackupLock(paths.stateDir);
+    const lock = there && "state" in there ? there.state : undefined;
+    if (!lock || lock.nonce !== nonce || lock.kind !== "export" || lock.mode !== "daemon" || !lockLive(lock, Date.now())) {
+      throw new HouseholdError("only the export holding the backup lock copies through Household: run `house export` again");
+    }
+    const house = appliedHousehold?.houses.find((each) => each.name === target.house);
+    if (!house) throw new HouseholdError(`no workspace ${target.house} to copy`);
+    if (target.kind === "home" && !house.pets.some((pet) => pet.name === target.name) && incarnations.owner(target.house, target.name) === undefined) {
+      throw new HouseholdError(`no home of ${target.house}/${target.name} to copy`);
+    }
+    const volume = target.kind === "home" ? homeVolume(target.house, target.name) : target.house; // home-paths: a backup reads a home whole, under its hold
+    // Room for the copy first: its size and a margin, where it is staged (the homes' disk).
+    if (target.kind === "home") {
+      const [size, free] = await Promise.all([pets.homeUse(volume, signal), pets.homeFree(volume)]);
+      if (size && "tooLarge" in size) throw new HouseholdError(`${target.house}/${target.name}'s home is larger than a backup carries: not copied`);
+      if (size && free !== null && free < size.bytes + 1024 ** 3) throw new HouseholdError(`not enough free space to copy ${target.house}/${target.name}'s home (it takes ${Math.ceil(size.bytes / 1024 ** 2)} MiB): free some, then run the export again`);
+    }
+    mkdirSync(join(paths.stateDir, STAGING_DIR), { recursive: true, mode: 0o700 });
+    const dir = mkdtempSync(join(paths.stateDir, STAGING_DIR, "save-"));
+    const file = join(dir, "copy.tar");
+    let frozen: readonly string[] = [];
+    try {
+      await holds.hold(target, async (_folder, paused) => {
+        frozen = paused;
+        // The home under the name still the one the export read (its owner then), checked under its lock.
+        if (target.kind === "home" && owner !== undefined && incarnations.owner(target.house, target.name) !== owner) {
+          throw new HouseholdError(`${target.house}/${target.name}'s home is another bot's now: run the export again`);
+        }
+        const storage = new HostHomeStorage(target.kind === "home" ? homesRoot(paths) : houseSkillsRoot(paths.stateDir)); // home-paths: a backup reads a home whole, under its hold
+        await storage.saveVolume(volume, file, { signal, maxBytes: MAX_HOME });
+      }, signal);
+    } catch (error) {
+      rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+    // Sent whole, then gone from the staging (also when the export goes before it read it all).
+    const source = Bun.file(file).stream().getReader();
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const { done, value } = await source.read();
+        if (done) { controller.close(); rmSync(dir, { recursive: true, force: true }); } else controller.enqueue(value);
+      },
+      cancel() { void source.cancel(); rmSync(dir, { recursive: true, force: true }); },
+    });
+    return new Response(stream, { headers: { "content-type": "application/x-tar", "x-household-frozen": frozen.join(",") } });
+  };
+
   // The socket comes first: it is the single-instance guard, so a second daemon fails here before
   // touching the gateway, and it answers `status` (and queues reloads) while the gateway is built.
   const control = await serveControl(paths.socket, {
     "/status": report,
+    /**
+     * A running export's copy of one target (a bot's home, a workspace's skills), held while it is copied (no writer
+     * meanwhile: app/backup-holds.ts), made into this daemon's own staging and sent back as the answer. Only for the
+     * export holding the backup lock now (its nonce), in daemon mode; never a path from the caller.
+     */
+    "/backup/save": async (body, { signal }) => saveForBackup(body, signal),
     "/send": async (body) => {
       const { house, pet, text } = (body ?? {}) as Partial<SendRequest>;
       if (!house || !pet || !text) throw new HouseholdError("send needs workspace, bot and text");
@@ -2481,6 +2591,8 @@ export async function startDaemon(deps: DaemonDeps) {
       await stopSignins();
       await chatWatches.stopAll();
       await chat.stop();
+      // Resumes a backup could not do stay recorded (backup-frozen.json): the next start does them.
+      holds?.stop();
       delivery.stop();
       await agentApi?.stop();
       await web?.stop();
@@ -2514,8 +2626,13 @@ export function notReady(start: Pick<PetStart, "house" | "pet" | "output" | "exi
  */
 /** What `house start` runs on: the VM runtime (cancelled on a signal), the egress gateway and the pets' plane. */
 export interface DaemonServices {
-  /** The VM runtime: cancelled on a signal; with what a start resumes a backup's leftover pauses with. */
-  runtime: { cancel(): void } & Partial<Pick<ContainerRuntime, "container" | "pause" | "unpause">>;
+  /** The VM runtime: cancelled on a signal; with what a start resumes a backup's leftover pauses with, and holds use. */
+  runtime: { cancel(): void } & Partial<Pick<ContainerRuntime, "container" | "pause" | "unpause">> & {
+    machine?(name: string): Promise<import("../infra/runtime").ContainerInfo | undefined>;
+    mountedShares?(): { shares: MountedShare[]; unknown?: string };
+  };
+  /** What a backup's holds freeze (infra/freezes.ts), as the runtime runs its commands by it. */
+  freezes?: FreezeState;
   network: DaemonDeps["network"];
   pets: PetPlane;
   /** The one the gateway (`network`) checks. */
@@ -2531,7 +2648,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   // database opens (its migration and the backup before it, every service's constructor), and changes nothing.
   const instance = holdInstanceLock(paths.stateDir);
   const events = new EventLog(paths.eventLog, console.log);
-  const { runtime, network, pets, revocations } = services();
+  const { runtime, network, pets, revocations, freezes } = services();
   // Before the database opens (its schema migrates then): what is to be migrated is copied aside first.
   const registry = new MigrationRegistry([coreMigrations()]);
   const { dir: backup, report } = backUpBeforeMigrating(paths, { registry });
@@ -2588,6 +2705,11 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       reservedPorts,
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
       parked: parkedLines(paths.stateDir),
+      // A backup's holds: the VMs' raw lifecycle (a running VM whose main job is over still writes), their mounts.
+      ...(runtime.pause && runtime.unpause && runtime.mountedShares && (runtime.machine ?? runtime.container) ? { backup: {
+        runtime: { container: (runtime.machine ?? runtime.container)!.bind(runtime), pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime) },
+        mounts: () => runtime.mountedShares!(), ...(freezes ? { freezes } : {}),
+      } } : {}),
       ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });
   } catch (error) {

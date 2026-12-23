@@ -7,6 +7,7 @@ import { tlsFiles } from "../infra/certificates";
 import type { Paths } from "../infra/paths";
 import type { ContainerRuntime, StorageRuntime } from "../infra/runtime";
 import type { HouseholdVersion } from "./version";
+import type { MountedShare } from "../infra/microsandbox-runtime";
 import type { DataContributor } from "./backup-data";
 import type { HeldLock } from "./backup-guard";
 import { z } from "zod";
@@ -131,7 +132,10 @@ export function stamp(date: Date): string {
 /** What export and import need. */
 export interface BackupDeps {
   paths: Paths;
-  runtime: StorageRuntime & Pick<ContainerRuntime, "container" | "pause" | "unpause" | "listContainers">;
+  runtime: StorageRuntime & Pick<ContainerRuntime, "container" | "pause" | "unpause" | "listContainers"> & {
+    /** What each VM mounts, by msb's records (`MicrosandboxRuntime.mountedShares`): who writes a home being copied. */
+    mountedShares?(): { shares: readonly MountedShare[]; unknown?: string };
+  };
   /** Progress, a line at a time. */
   log: (line: string) => void;
   now?: () => Date;

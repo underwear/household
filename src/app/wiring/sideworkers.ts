@@ -16,6 +16,8 @@ export interface SideworkerWiring {
   allocations: SideworkerDeps["allocations"];
   paused: NonNullable<SideworkerDeps["paused"]>;
   frozen: NonNullable<SideworkerDeps["frozen"]>;
+  /** Whether a backup holds what a worker of the bot would write (app/backup-holds.ts `blocksSpawn`). */
+  backupHeld?: SideworkerDeps["backupHeld"];
   homeAccess: Pick<HomeAccess, "ownedBy">;
   deletions: Pick<Deletions, "has" | "all">;
   active: ReturnType<typeof activity>;
@@ -46,7 +48,7 @@ export interface SideworkerWiring {
 export function wireSideworkers(wiring: SideworkerWiring): { sideworkers: Sideworkers; recover: () => void } {
   const { deps: { records, agents, pets, config, events, messages }, homeAccess, deletions, active, botErrors: botError, discardVm, placed, unavailable, chat, houseMessages, delivery } = wiring;
   const sideworkers = new Sideworkers({
-    allocations: wiring.allocations, registry: records.agentRecords, store: records, agents, paused: wiring.paused, frozen: wiring.frozen, place: (house, pet, place) => chat().spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat().prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
+    allocations: wiring.allocations, registry: records.agentRecords, store: records, agents, paused: wiring.paused, frozen: wiring.frozen, ...(wiring.backupHeld ? { backupHeld: wiring.backupHeld } : {}), place: (house, pet, place) => chat().spawnPlace(house, pet, place), prepareClosedNotice: (house, name, remove) => chat().prepareSideworkerCloseNotice(house, name, "Sideworker", remove),
     // In its parent's place: it is starting; then that it is up (with a button to its own thread), or why not; once closed, that it is finished.
     announce: (worker, text) => chat().announce(worker.house, worker.parent, text, undefined, worker.originPlace),
     threadLink: worker => chat().placeLink(worker.house, worker.name, worker.announcement?.place ?? worker.originPlace),

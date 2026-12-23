@@ -70,7 +70,11 @@ class SkillFiles {
 
 export class HouseSkills {
   private readonly files = new SkillFiles();
-  constructor(readonly root: string) {}
+  /**
+   * `lock`: what a workspace's writes run under (the daemon's per-workspace skills lock, which a backup's hold takes);
+   * none: they run as they come (one process's own).
+   */
+  constructor(readonly root: string, private readonly lock: <T>(house: string, work: () => Promise<T>) => Promise<T> = (_house, work) => work()) {}
   path(house: string) {
     assertName("house", house);
     // This parent is host-owned, never mounted in a guest. Canonicalize /var on macOS here;
@@ -82,8 +86,8 @@ export class HouseSkills {
   async ensure(house: string) { return this.files.ensure(this.path(house)); }
   list(house: string) { return this.files.list(this.path(house)); }
   read(house: string, path: string) { return this.files.read(this.path(house), path); }
-  write(house: string, path: string, content: string, revision: string | null) { return this.files.write(this.path(house), path, content, revision); }
-  delete(house: string, path: string, revision: string) { return this.files.delete(this.path(house), path, revision); }
+  write(house: string, path: string, content: string, revision: string | null) { return this.lock(house, () => this.files.write(this.path(house), path, content, revision)); }
+  delete(house: string, path: string, revision: string) { return this.lock(house, () => this.files.delete(this.path(house), path, revision)); }
 }
 
 /** Workspace skills live in the already-mounted home; the adapter chooses their native discovery path. */

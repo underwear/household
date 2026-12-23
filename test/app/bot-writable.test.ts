@@ -173,7 +173,7 @@ test("after a restart of Household, a share mounted in a VM still running counts
   // A VM left running by the Household before, mounting (read-only: reading msb's files is a breach too) the folder that holds msb.
   vmMounting(process.env.MSB_HOME!, "household.work.owl", `home_agent_1:${homesRoot(paths)}/x:uid=1000,gid=1000`, `volumes_nas_1:${msbDir}:ro,uid=1000,gid=1000`);
   const runtime = microvmRuntime(paths, undefined, { env: { ...process.env, HOUSEHOLD_MSB: executable }, options: { managedFile: null } });
-  expect(runtime.mountedShares()).toEqual({ shares: [{ path: `${homesRoot(paths)}/x`, readOnly: false }, { path: msbDir, readOnly: true }] });
+  expect(runtime.mountedShares()).toEqual({ shares: [{ path: `${homesRoot(paths)}/x`, readOnly: false, vm: "household.work.owl" }, { path: msbDir, readOnly: true, vm: "household.work.owl" }] });
   // No plane yet (Household just started): every VM there is counts.
   await expect(runtime.listContainers("x")).rejects.toThrow(`is in a folder bots can write to or that is shared (${msbDir})`);
   // The plane knows its VMs: running, the share counts; stopped (confirmed), it does not.
@@ -260,8 +260,8 @@ test("a VM folder that cannot be read, or a mount entry not understood, leaves w
   }
   // Read as msb reads them: the tag to the first ':', the options from the last, a ':' in the host path kept.
   vmMounting(msbHome, "household.work.owl", `etc_ca_1:${paths.tlsDir}/ca.crt:ro`, `home_agent_1:${homesRoot(paths)}/x`, "volumes_nas_1:/data:ro:uid=1000,gid=1000,quota=4096", "volumes_x_1:/a:b: ro , uid=1000");
-  expect(runtime.mountedShares()).toEqual({ shares: [{ path: `${paths.tlsDir}/ca.crt`, readOnly: true }, { path: `${homesRoot(paths)}/x`, readOnly: false },
-    { path: "/data:ro", readOnly: false }, { path: "/a:b", readOnly: true }] });
+  expect(runtime.mountedShares()).toEqual({ shares: [{ path: `${paths.tlsDir}/ca.crt`, readOnly: true, vm: "household.work.owl" }, { path: `${homesRoot(paths)}/x`, readOnly: false, vm: "household.work.owl" },
+    { path: "/data:ro", readOnly: false, vm: "household.work.owl" }, { path: "/a:b", readOnly: true, vm: "household.work.owl" }] });
 });
 
 test("a preview's msb process passes the same checks as every launch: refused, it never starts", async () => {

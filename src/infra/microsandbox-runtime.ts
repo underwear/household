@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { Lapsed, type CommitGuard, type ContainerInfo, type ContainerSpec, type ImageBuilder, type PetRuntime } from "./runtime";
+import type { FreezeState } from "./freezes";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript, type EnvironmentSetupResult } from "./environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "./guest-services";
 import { containedFile, folderSize, freeAt, imageUse, type FolderSize, type MsbDirs } from "./host-storage";
@@ -127,6 +128,11 @@ const run: MicrosandboxRun = async (command, options) => {
 
 export interface MicrosandboxOptions {
   builder: ImageBuilder;
+  /**
+   * The VMs a backup has frozen (infra/freezes.ts): a command in one is not run, and one that ran across a freeze is
+   * said `frozen`, never a failure. None: no backup freezes any (a command of its own).
+   */
+  freezes?: Pick<FreezeState, "frozen" | "epoch" | "enter" | "leave">;
   /** Stable host home dirs, indexed by the existing Household volume names. */
   homesDir: string;
   proxyPort: number;
@@ -154,8 +160,13 @@ export interface MicrosandboxOptions {
 }
 
 const PULL_ATTEMPTS = 3;
-/** A host folder mounted in a VM, and whether only for reading. */
-export interface MountedShare { path: string; readOnly: boolean }
+/** A host folder mounted in a VM, whether only for reading, and the VM's name (`mountedShares` says it). */
+export interface MountedShare { path: string; readOnly: boolean; vm?: string }
+
+/** A command or stream refused for a VM a backup has frozen: being backed up, no failure of the VM's. */
+export class FrozenError extends Error {
+  constructor(readonly vm: string) { super(`${vm} is being backed up: try again in a moment`); }
+}
 /** Why no msb runs when none was found outside the folders shared with bots. */
 export const NO_MSB = "no msb executable outside the folders shared with bots: Household runs no msb command; install microsandbox where no share reaches and restart Household";
 
@@ -271,7 +282,9 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    * One msb process kept open for a stream (a preview's connection), through the same checks as every launch, started in
    * the same synchronous step: its stdin and stdout piped, stderr dropped.
    */
-  spawnStream(args: string[]): ChildProcessWithoutNullStreams {
+  spawnStream(args: string[], vm?: string): ChildProcessWithoutNullStreams {
+    // Into a VM a backup has frozen: none now (its caller says so: being backed up).
+    if (vm !== undefined && this.options.freezes?.frozen(vm)) throw new FrozenError(vm);
     const executable = this.launchable();
     const env = this.pinned().env;
     return spawn(executable, args, { stdio: ["pipe", "pipe", "ignore"], ...(env ? { env: { ...process.env, ...env } } : {}) }) as unknown as ChildProcessWithoutNullStreams;
@@ -307,7 +320,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
       for (const mount of record.mounts) {
         const share = msbMountRecord(mount);
         if (!share) return { shares, unknown: `a mount of VM ${name} is not understood (${JSON.stringify(mount)})` };
-        shares.push(share);
+        shares.push({ ...share, vm: name });
       }
     }
     return { shares };
@@ -819,14 +832,25 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return PASSING_STATUS[status] ?? status.toLowerCase();
   }
 
-  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard): Promise<{ ok: boolean; output: string; fenced?: true }> {
+  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true }> {
+    const freezes = this.options.freezes;
+    // Frozen for a backup: nothing runs in it now, and that is no failure of the VM's (`frozen`).
+    if (freezes?.frozen(name)) return { ok: false, output: "", frozen: true };
+    const epoch = freezes?.epoch(name);
+    freezes?.enter(name);
     let result: RunResult;
-    // Its guard asked at the dispatch boundary (`msb`), after msb's readiness: refused, nothing is spawned.
-    try { result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000 }, still); }
-    catch (error) {
-      if (error instanceof Lapsed) return { ok: false, output: "", fenced: true };
-      throw error;
+    try {
+      // Its guard asked at the dispatch boundary (`msb`), after msb's readiness: refused, nothing is spawned.
+      try { result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000 }, still); }
+      catch (error) {
+        if (error instanceof Lapsed) return { ok: false, output: "", fenced: true };
+        throw error;
+      }
+    } finally {
+      freezes?.leave(name);
     }
+    // Ran across a freeze (in flight as it came, as hung as the VM): whatever msb said, it is `frozen`, not a failure.
+    if (freezes && freezes.epoch(name) !== epoch) return { ok: false, output: "", frozen: true };
     return { ok: result.ok, output: result.stdout };
   }
   async attach(name: string, command: string[]): Promise<number> {

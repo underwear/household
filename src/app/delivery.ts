@@ -173,9 +173,51 @@ export class Delivery {
     this.incarnationOf = options.incarnationOf ?? (() => undefined);
   }
 
-  /** Whether nothing goes out to the bot now: held for a restart (`suspend`) or as it cannot run (`hold`). */
+  /**
+   * Bots a backup has frozen for the copy of a home they write (`pauseForBackup`), each with what its thaw resolves: no
+   * fence (nothing is refused, all waits), and nothing typed into its VM meanwhile.
+   */
+  private readonly backup = new Map<string, { count: number; thawed: Promise<void>; thaw: () => void }>();
+
+  /** Whether nothing goes out to the bot now: held for a restart (`suspend`), as it cannot run (`hold`), or for a backup. */
   private paused(name: string): boolean {
-    return this.suspended.has(name) || this.held.has(name);
+    return this.suspended.has(name) || this.held.has(name) || this.backup.has(name);
+  }
+
+  /**
+   * A backup is to freeze the bot's VM: nothing more is typed into it from this moment (synchronously), its queue kept,
+   * no fence set; `settled` resolves once what was being typed has settled (within `timeoutMs`, else it rejects, and the
+   * pause is ended). `end` lets it go: its queue flushes. Pauses of two holds add up; the last end lets it go.
+   */
+  pauseForBackup(house: string, pet: string, timeoutMs = 30_000): { settled: Promise<void>; end(): void } {
+    const name = key(house, pet);
+    const there = this.backup.get(name);
+    if (there) there.count++;
+    else {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.backup.set(name, { count: 1, thawed: promise, thaw: resolve });
+      this.boxes.get(name)?.retry.cancel();
+    }
+    let ended = false;
+    const end = () => {
+      if (ended) return;
+      ended = true;
+      const entry = this.backup.get(name);
+      if (!entry) return;
+      if (--entry.count > 0) return;
+      this.backup.delete(name);
+      entry.thaw();
+      if (!this.paused(name)) void this.flush(house, pet);
+    };
+    const settled = (async () => {
+      const box = this.boxes.get(name);
+      const deadline = Date.now() + timeoutMs;
+      while (box?.flushing) {
+        if (Date.now() > deadline) { end(); throw new HouseholdError(`bot ${house}/${pet}: what was being typed to it did not settle in time`); }
+        await Bun.sleep(10);
+      }
+    })();
+    return { settled, end };
   }
 
   /** Whether `box` is still the bot's mailbox, made for its live incarnation: what any late outcome must check first. */
@@ -484,10 +526,17 @@ export class Delivery {
    * dialog Household is asking for it is answered instead (`answerDialogs`: refused with an interrupt). `fenced`, with
    * why (`fenced`), for a bot held, or held before its key went: nothing is pressed in its VM.
    */
-  async interrupt(house: string, pet: string, answerDialogs: () => Promise<boolean>): Promise<{ status: "stopped" | "idle" | "failed"; leftover?: string } | { status: "fenced"; reason: string }> {
-    const box = this.boxes.get(key(house, pet));
+  async interrupt(house: string, pet: string, answerDialogs: () => Promise<boolean>, waiting?: (text: string) => void): Promise<{ status: "stopped" | "idle" | "failed"; leftover?: string } | { status: "fenced"; reason: string }> {
     const name = `bot ${house}/${pet}`;
-    // Held: nothing is pressed in its VM (stopped, or about to be); its person is told why.
+    // Frozen for a backup: the stop waits for the thaw (a moment), its person told so, and is applied then.
+    const frozen = this.backup.get(key(house, pet));
+    if (frozen) {
+      waiting?.("its home is being backed up; it stops when the copy ends (a moment)");
+      await frozen.thawed;
+    }
+    const box = this.boxes.get(key(house, pet));
+    // Held: nothing is pressed in its VM (stopped, or about to be); its person is told why (a thaw that came with a hold
+    // drops the stop it waited for, so).
     const fence = this.fenced(house, pet);
     if (fence !== undefined) return { status: "fenced", reason: fence };
     if (!box) return { status: "idle" };

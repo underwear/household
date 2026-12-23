@@ -132,6 +132,8 @@ export interface SideworkerDeps {
    * is admitted in it meanwhile. Undefined when it runs.
    */
   paused?(house: House, household: Pick<Household, "houses">): string | undefined;
+  /** Whether a worker of bot `parent` would write a home or skills a backup is copying now: none spawns meanwhile. */
+  backupHeld?(house: string, parent: string): boolean;
   /**
    * Whether the workspace (its config `house`, as given, in `household`) is paused or would be: its config drives no
    * cleanup then, so a worker whose bot it no longer lists is kept (not placed) until the config is fixed. Asks nothing
@@ -417,6 +419,7 @@ export class Sideworkers {
       const parent = house?.pets.find(item => item.name === caller.pet);
       if (!house || !parent || parent.enabled === false) throw new HouseholdError("Only an enabled bot may spawn sideworkers");
       if (this.deps.paused?.(house, config) !== undefined) throw new HouseholdError(PAUSED);
+      if (this.deps.backupHeld?.(house.name, parent.name)) throw new HouseholdError("Your home is being backed up for a moment: spawn the sideworker again shortly");
       if (!houseFeatures(house).sideworkers) throw new HouseholdError("Sideworkers are disabled in this workspace. Ask your human to enable them in Workspace Settings.");
       if (input.profile !== undefined && (typeof input.profile !== "string" || !input.profile)) throw new HouseholdError("profile must name a configured workspace sideworker profile");
       const selected = input.profile === undefined ? parent : house.sideworkerProfiles?.find(profile => profile.name === input.profile);

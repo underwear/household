@@ -1439,7 +1439,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     // the turn); its unsent draft, the owner's own words, only at a private home: never in a group, whatever turn ran.
     const told: Target = at ? { spot: { key: parsePlaceKey(at.place.id)?.channel ?? "", ...at } } : this.household(house, pet);
     const draftTo = this.privateHome(house, pet);
-    const stopped = await this.delivery.interrupt(house, pet, () => this.dialogs.halt(`${house}/${pet}`));
+    const stopped = await this.delivery.interrupt(house, pet, () => this.dialogs.halt(`${house}/${pet}`),
+      (text) => void this.noticeTo(house, who, told, `${petTitle(this.channels.spotsOf(house, pet).found ?? { name: pet })}: ${text}`, undefined, "notice"));
     // Held (its workspace paused): nothing was pressed; its person is told why, where they asked.
     if (stopped.status === "fenced") return stopped;
     const { status, leftover } = stopped;
