@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { approvalLine, approvalText } from "../../src/cli/approvals";
+import { approvalLine, approvalText, runApprovals } from "../../src/cli/approvals";
+import { resolvePaths } from "../../src/infra/paths";
+import { tempDir } from "../helpers";
 import type { ApprovalView } from "../../src/core/approval-records";
 
 /** What steers a terminal: ESC with a CSI (cursor up, erase the line), an OSC 52 (write the clipboard) ended by BEL, the one-character CSI of C1, a carriage return, DEL. */
@@ -36,4 +38,18 @@ test("no control a terminal acts on reaches `house approvals show` or its list: 
   const draft = view({ operation: "drafts.save", preview: { kind: "change", where: "the mailbox", action: "Save a draft (not sent)", facts: [{ label: "Subject", value: "QA \x1b[31mRED\x1b[0m subj" }], shown: [] } });
   expect(approvalText(draft, at)).toContain("Subject: QA ⟨U+001B⟩[31mRED⟨U+001B⟩[0m subj");
   expect(approvalText(change, at)).toContain("> bring⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m");
+});
+
+test("approve with no --fingerprint says the fingerprint is missing and how to get it, whatever the id; a short id is said to be short", async () => {
+  // No daemon here: both are said before anything is asked of it.
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  for (const id of ["abc", "a1b2c3d4"]) {
+    await expect(runApprovals(paths, "approvals", ["approve", id], {})).rejects.toThrow(`approving takes the fingerprint of what you were shown: \`house approvals show ${id}\` prints it; then \`house approvals approve ${id} --fingerprint <fingerprint>\``);
+  }
+  // An id typed with controls is shown with them as their codes.
+  await expect(runApprovals(paths, "approvals", ["approve", "ab\x1b[2Kc"], {})).rejects.toThrow("house approvals show ab⟨U+001B⟩[2Kc");
+  for (const verb of ["show", "deny"]) {
+    await expect(runApprovals(paths, "approvals", [verb, "abc"], {})).rejects.toThrow("abc is too short for an approval's id: give at least 6 of its characters (the 8 `house approvals` lists will do)");
+  }
+  await expect(runApprovals(paths, "approvals", ["approve", "abc"], { fingerprint: "0123456789abcdef" })).rejects.toThrow("abc is too short for an approval's id");
 });
