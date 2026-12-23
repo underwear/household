@@ -74,7 +74,9 @@ export type InboundMessage = { ref: MessageRef; place?: string; from: Sender; ex
   | { kind: "text"; text: string; edits?: MessageRef; relayed?: true; replyTo?: MessageRef | PostRef; interaction?: true; attachments?: Attachment[]; /** It tags the channel's own bot (Telegram's @username): it is meant for the bot it reaches. */ tagsBot?: true;
     /** It began with the messenger's own spelling of a Household command (`!secret`), now Household's (`/secret`): a command, never a path. */ commandSpelling?: true }
   | { kind: "unsupported"; what: string }
-  | { kind: "choice"; answersTo: PostRef; index: number; label: string }
+  | { kind: "choice"; answersTo: PostRef; index: number; label: string;
+    /** A press on a button its post no longer has (an ended card's, its buttons gone): only answered, never taken; `label` is empty. */
+    stale?: true }
   | { kind: "reaction"; on: MessageRef | PostRef; added: string[]; removed: string[] }
 );
 

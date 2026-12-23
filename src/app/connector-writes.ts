@@ -3,7 +3,7 @@ import { HouseholdError } from "../core/errors";
 import { approvalCard, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
 import type { StoredCard } from "../core/approval-records";
-import { ApprovalService, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
+import { ApprovalService, decidedWhere, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
 import { APPROVAL_STATES, basisOf, type ApprovalState } from "../core/approval-records";
 import { basisPreview, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
@@ -28,6 +28,8 @@ export interface ConnectorWriteView {
   approved?: true;
   /** Household stopped (or restarted) before it ran: nothing was done, and its card says Household restarted. */
   restarted?: true;
+  /** Decided elsewhere than on its card: its card's end says where. */
+  decidedIn?: "admin" | "cli";
 }
 /**
  * A change as this service works on it: its view, and what is kept with it. `incarnation`: the asking bot's
@@ -83,6 +85,7 @@ function writeOf(record: StoredApproval): Write | undefined {
     // The owner approved it: decided by them, and not a denial (what happens after is its result).
     ...(record.decidedBy !== undefined && record.decidedBy.via !== "policy" && record.state !== "denied" ? { approved: true as const } : {}),
     ...(record.endReason !== undefined && record.state === "cancelled" ? { restarted: true as const } : {}),
+    ...(record.decidedBy?.via === "admin" || record.decidedBy?.via === "cli" ? { decidedIn: record.decidedBy.via } : {}),
     house: record.house, pet: record.agent, key: record.idempotencyKey, fingerprint: record.requestHash,
     ...(record.result !== undefined ? { result: record.result } : {}), ...(record.incarnation !== undefined ? { incarnation: record.incarnation } : {}),
   };
@@ -175,8 +178,15 @@ export function writeResult(write: Pick<ConnectorWriteView, "state" | "approved"
 /** A change's card once it is over: what it asked, and the line saying how it ended («Sent ✓ 09:41», «Expired: not sent»). */
 export function connectorWriteResult(write: ConnectorWriteView, at: Date, timezone?: string): { text: string; line: string } {
   const card = cardOf(write, at.getTime());
-  const line = card.outcome(writeResult(write, at), at, timezone, write.detail);
+  const line = endLine(card, write, at, timezone);
   return { text: `${card.body}\n\n${html(line)}`, line };
+}
+
+/** How a card ended, with where it was decided when that was not on the card («Changed ✓ 13:48 · decided in the admin»). */
+function endLine(card: ReturnType<typeof cardOf>, write: ConnectorWriteView, at: Date, timezone?: string): string {
+  const line = card.outcome(writeResult(write, at), at, timezone, write.detail);
+  const where = decidedWhere(write.decidedIn);
+  return where === undefined ? line : `${line} · decided ${where}`;
 }
 
 /**
@@ -374,7 +384,7 @@ export class ConnectorWrites {
     const at = new Date(record.endedAt ?? this.now());
     const card = cardOf(view(w), at.getTime());
     const line = record.state === "preparing" || record.state === "pending" ? "Household restarted: decide in the admin (Approvals)"
-      : card.outcome(writeResult(view(w), at), at, timezone, w.detail);
+      : endLine(card, view(w), at, timezone);
     return { text: `${card.body}\n\n${html(line)}`, line };
   }
   /**

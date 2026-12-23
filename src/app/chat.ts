@@ -345,12 +345,20 @@ export class Chat {
      */
     private readonly records: ChatRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
     private readonly limits = LIMITS,
-    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands } = {},
+    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, post: PostRef) => string | undefined } = {},
   ) {
     this.channels = new ChatChannels(open, events, records, limits.stopWaitMs);
     this.live = new Live(events, options.timing ?? LIVE_TIMING, options.clock ?? CLOCK);
     this.commands = options.commands ?? coreChatCommands();
+    this.endedCard = options.endedCard;
   }
+
+  /**
+   * What a press on one of Household's cards that ended is answered with, by whoever ended it (an approval decided in
+   * the admin: «Already decided in the admin»): asked before anything else of a press, never moving anything.
+   * Undefined for a post it knows nothing of, or one still waiting.
+   */
+  private readonly endedCard?: (house: string, post: PostRef) => string | undefined;
 
   /**
    * Reconcile connections before moving live status to the current channel placements. `held`: the workspaces whose
@@ -1919,6 +1927,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    */
   /** `only`: the press came through `only`'s own place of a built-in channel; it moves nothing that is not in that place. */
   private async choose(house: string, channel: Channel, config: ChannelConfig, choice: Choice, envelope: Envelope, where: Pick<Message, "place" | "facts">, only?: string): Promise<string | void> {
+    // A card that ended says how, to a press that comes after (on its old buttons too, `stale`): where it was decided.
+    const ended = this.endedCard?.(house, choice.answersTo);
+    if (ended !== undefined) return ended;
+    // A press on a button its post no longer has moves nothing.
+    if (choice.stale) return;
     if (this.resolved.has(choice.answersTo)) return;
     if (only !== undefined && !this.inPlaceOf(house, only, channel, choice.answersTo)) return NOT_HERE;
     // A live message's stop button: the owner's, answered with a toast only (its post is the live message's to change).

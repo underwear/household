@@ -259,7 +259,6 @@ function choiceOf(callback: CallbackQuery, { chat: id, prefix: chat, placeOf }: 
   const index = pressedIndex(callback.data ?? "");
   if (index === undefined) return { skipped: "a press on a button Household did not make", answer: INACTIVE };
   const label = message.reply_markup?.inline_keyboard.flat().find((button) => "callback_data" in button && button.callback_data === callback.data)?.text;
-  if (label === undefined) return { skipped: "a press on a button the message does not have (any more)", answer: INACTIVE };
   const { thread, place } = whereOf(message, placeOf);
   return {
     message: {
@@ -270,7 +269,8 @@ function choiceOf(callback: CallbackQuery, { chat: id, prefix: chat, placeOf }: 
       ...facts(known({ thread, user: from.id, username: from.username })),
       answersTo: postRef(chat, message.message_id),
       index,
-      label,
+      // A button the message does not have (any more): Household only answers it (an ended card says where it ended), else INACTIVE.
+      ...(label === undefined ? { label: "", stale: true as const } : { label }),
     },
   };
 }

@@ -341,6 +341,17 @@ export class ApprovalService {
     return this.closing;
   }
 
+  /**
+   * What a press on card `post` of workspace `house` is told once its record no longer waits (decided in the admin, from
+   * the CLI, expired…): for every messenger, on its old buttons too. Undefined for a post that is no approval's
+   * card, or one still waiting or being decided (its press goes on to it).
+   */
+  endedCard(house: string, post: string): string | undefined {
+    const record = this.store.list({ house }).find((each) => each.cards.some((card) => card.ref === post));
+    if (!record || record.state === "pending" || record.state === "preparing" || record.state === "executing") return undefined;
+    return endedWords(record);
+  }
+
   /** Every record of this run withdrawn and nothing new taken: Household is stopping. Timers stop. */
   stop(): void {
     this.stopped = true;
@@ -366,11 +377,7 @@ export class ApprovalService {
   private refusal(id: string, fingerprint: string | undefined): DecisionRefusal | undefined {
     if (this.stopped) return { refused: "stopped", words: "Household is stopping: decide once it runs again", closed: false };
     const record = this.store.get(id);
-    if (!record || record.state !== "pending") {
-      const by = record?.decidedBy?.via;
-      const words = by === "admin" || by === "cli" ? "Already decided in the admin" : by === "chat" ? "Already answered" : record?.state === "expired" ? "Expired: nothing was done" : "No longer waiting";
-      return { refused: "not-waiting", words, closed: true };
-    }
+    if (!record || record.state !== "pending") return { refused: "not-waiting", words: endedWords(record), closed: true };
     if (this.now() >= record.expiresAt) return { refused: "expired", words: "Expired: nothing was done", closed: true };
     // A durable one is decided only on what was shown, from every surface (a card carries the fingerprint it showed).
     if (record.durable && fingerprint === undefined) return { refused: "changed", words: "Decide on what you were shown: look at it again", closed: false };
@@ -482,6 +489,17 @@ export class ApprovalService {
   private logMove(record: StoredApproval, from: ApprovalState | undefined, to: ApprovalState, via?: ApprovalDecider["via"]): void {
     this.log(`approval ${record.id.slice(0, 8)} ${record.provider} ${record.operation} ${record.house}/${record.agent}: ${from ?? "new"} → ${to}${via ? ` (${via})` : ""}`);
   }
+}
+
+/** Where a decision was taken, in the owner's words (as the admin and `house approvals` say it): the admin, the CLI. */
+export const decidedWhere = (via: ApprovalDecider["via"] | undefined): string | undefined =>
+  via === "admin" ? "in the admin" : via === "cli" ? "from the CLI" : undefined;
+
+/** What a decision on a record that no longer waits is told: where it was decided, or how it ended. */
+function endedWords(record: StoredApproval | undefined): string {
+  const where = decidedWhere(record?.decidedBy?.via);
+  if (where !== undefined) return `Already decided ${where}`;
+  return record?.decidedBy?.via === "chat" ? "Already answered" : record?.state === "expired" ? "Expired: nothing was done" : "No longer waiting";
 }
 
 /** The states a record of this run is still under way in. */

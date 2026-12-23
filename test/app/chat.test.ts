@@ -61,7 +61,7 @@ const FROM = '"from":{"id":"p1","name":"Oleg","trust":"owner"}';
 const CHANNEL = { id: "c1", kind: "telegram-private", name: "Telegram Bot DM (threaded)", audience: "private" as const };
 
 /** `refused`: keys of channels that cannot open (a refused token): each says why instead. */
-function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWaitMs = 1000, refused = new Set<string>(), commands = undefined as ChatCommands | undefined } = {}) {
+function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWaitMs = 1000, refused = new Set<string>(), commands = undefined as ChatCommands | undefined, endedCard = undefined as ((house: string, post: PostRef) => string | undefined) | undefined } = {}) {
   const calls: string[] = [];
   const headers: any[] = [];
   const stops: ({ status: "stopped" | "idle" | "failed"; leftover?: string } | { status: "fenced"; reason: string })[] = [];
@@ -134,7 +134,7 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
       permissionWaitMs: 30_000,
       stopWaitMs,
     },
-    { timing: { chatGapMs: 10 }, ...(commands ? { commands } : {}) },
+    { timing: { chatGapMs: 10 }, ...(commands ? { commands } : {}), ...(endedCard ? { endedCard } : {}) },
   );
   return { chat, calls, opened, byKey, lines, records, stops, headers, webs, delivery };
 }
@@ -735,6 +735,21 @@ test("a pet's dialog is put to the person: a press or text in the pet's place an
   expect(await written).toEqual({ kind: "answers", answers: [{ text: "blue" }] });
   expect(calls.map((call) => call.split(":")[0])).toEqual(["send work/sibling in General", "send work/chair neither one"]);
   expect(channel.calls.slice(3)).toEqual(['resolve post-3: "blue"', "seen blue"]);
+  await chat.stop();
+});
+
+test("a press on a card that ended elsewhere (decided in the admin) is told so, on its old buttons too, whatever the messenger; nothing moves", async () => {
+  const ended = new Map<string, string>([["telegram.card.7", "Already decided in the admin"]]);
+  const { chat, calls, opened } = setup({ endedCard: (house, post) => (house === "work" ? ended.get(post) : undefined) });
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  // Its buttons still there (Slack, the web chat), or gone (a Telegram press on what the client still showed).
+  expect(await channel.press("telegram.card.7", 0, "Approve change", { place: SIBLING })).toBe("Already decided in the admin");
+  expect(await channel.press("telegram.card.7", 0, "", { place: SIBLING, stale: true })).toBe("Already decided in the admin");
+  // A press on a button a post no longer has, that nothing says anything of: not answered here, and nothing moves.
+  expect(await channel.press("telegram.other.8", 0, "", { place: SIBLING, stale: true })).toBeUndefined();
+  expect(channel.calls).toEqual([]);
+  expect(calls).toEqual([]);
   await chat.stop();
 });
 

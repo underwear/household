@@ -53,7 +53,7 @@ function setup(options: Partial<TelegramBotOptions> = {}) {
     return channel;
   };
   stops.push(api.stop);
-  const listen = (channel: TelegramChannel, handler = async (message: InboundMessage) => void received.push(message)) => {
+  const listen = (channel: TelegramChannel, handler: (message: InboundMessage) => Promise<string | void> = async (message) => void received.push(message)) => {
     channel.start(handler);
     return channel;
   };
@@ -657,8 +657,15 @@ test("the owner's press is a choice, its label read back from the pressed messag
   api.push({ callback_query: { id: "c5", from: OLEG, message: pressedOn({}), data: "7" } }); // no such button (forged)
   api.push({ callback_query: { id: "c6", from: OLEG, message: pressedOn({ reply_markup: undefined }), data: "0" } }); // its buttons are gone
   await waitFor(() => api.sent("answerCallbackQuery").length === 6);
-  await waitFor(() => received.length === 2);
+  await waitFor(() => received.length === 5);
   expect(received[1]).toMatchObject({ kind: "choice", from: { ref: "telegram.user.666", name: "Eve" }, index: 0, label: "Yes" });
+  // A button the message does not have (any more, or never: forged): passed on only to be answered (an ended card says
+  // where it ended), never as a choice of a label; with nothing to say, it is told the button is no longer active.
+  expect(received.slice(2)).toMatchObject([
+    { kind: "choice", answersTo: `telegram.123456.${OWNER}.5`, index: 0, label: "", stale: true },
+    { kind: "choice", answersTo: `telegram.123456.${OWNER}.77`, index: 7, label: "", stale: true },
+    { kind: "choice", answersTo: `telegram.123456.${OWNER}.77`, index: 0, label: "", stale: true },
+  ]);
   expect(received.slice(0, 1)).toEqual([
     {
       kind: "choice",
@@ -682,14 +689,28 @@ test("the owner's press is a choice, its label read back from the pressed messag
     { callback_query_id: "c6", text: inactive },
   ]);
   expect(api.sent("editMessageText")).toEqual([]); // nothing passed over is touched
-  for (const why of ["a press on a button Household did not make", "a press on a button the message does not have (any more)"]) {
-    expect(lines.some((line) => line.includes(`skipped (${why})`))).toBe(true);
-  }
+  expect(lines.some((line) => line.includes("skipped (a press on a button Household did not make)"))).toBe(true);
+  expect(lines.some((line) => line.includes("a press on a button the message does not have (any more), only answered"))).toBe(true);
   await channel.delivered(received[0]!.ref); // a press is no message to mark
   expect(api.sent("setMessageReaction")).toEqual([]);
   // Resolving it writes the outcome under the text Telegram sent with the press (here, after a restart of sorts).
   await channel.resolve((received[0] as Extract<InboundMessage, { kind: "choice" }>).answersTo, "No");
   expect(api.sent("editMessageText")).toEqual([{ chat_id: OWNER, message_id: 77, text: "Buy it?\n\n→ No" }]);
+});
+
+test("a press on an ended card's old button is answered with what Household says of it (decided in the admin), else as no longer active", async () => {
+  const { api, open, listen } = setup();
+  const said = new Map<number, string>([[77, "Already decided in the admin"]]);
+  listen(open(), async (message) => (message.kind === "choice" && message.stale ? said.get(Number(message.answersTo.split(".").at(-1))) : undefined));
+  const ended = (id: number) => ({ message_id: id, chat: { id: OWNER }, text: "Make this change?\n\nChanged ✓ 13:48 · decided in the admin" });
+  api.push({ callback_query: { id: "c1", from: OLEG, message: ended(77), data: "0" } });
+  api.push({ callback_query: { id: "c2", from: OLEG, message: ended(78), data: "0" } });
+  await waitFor(() => api.sent("answerCallbackQuery").length === 2);
+  expect(api.sent("answerCallbackQuery")).toEqual([
+    { callback_query_id: "c1", text: "Already decided in the admin" },
+    { callback_query_id: "c2", text: "This button is no longer active" },
+  ]);
+  expect(api.sent("editMessageText")).toEqual([]);
 });
 
 test("a notice's choices can change; resolving removes them and writes the outcome under its text, bold prefix kept", async () => {
