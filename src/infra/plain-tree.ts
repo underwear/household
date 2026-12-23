@@ -4,17 +4,20 @@ import { HouseholdError } from "../core/errors";
 
 /**
  * Copies dir `from` into new dir `to` with only its folders (made 0700) and plain files (0600), dotfiles left
- * out. For what an archive brings: a link or anything else is refused, before or midway, so nothing outside
+ * out (each told to `dotfile`, relative to `from`). For what an archive brings: a link or anything else is refused, before or midway, so nothing outside
  * `from` is ever read. Resolves to the copied files, relative to `from`.
  */
-export function copyPlainTree(from: string, to: string, under = ""): string[] {
+export function copyPlainTree(from: string, to: string, under = "", dotfile: (path: string) => void = () => {}): string[] {
   mkdirSync(to, { mode: 0o700 });
   const copied: string[] = [];
   for (const name of readdirSync(from).sort()) {
-    if (name.startsWith(".")) continue;
+    if (name.startsWith(".")) {
+      dotfile(join(under, name));
+      continue;
+    }
     const source = join(from, name);
     if (lstatSync(source).isDirectory()) {
-      copied.push(...copyPlainTree(source, join(to, name), join(under, name)));
+      copied.push(...copyPlainTree(source, join(to, name), join(under, name), dotfile));
       continue;
     }
     // Opened without following a link (nor waiting on a fifo), then checked on the open file: what is checked is

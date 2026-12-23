@@ -7,6 +7,7 @@ import { tlsFiles } from "../infra/certificates";
 import type { Paths } from "../infra/paths";
 import type { ContainerRuntime, StorageRuntime } from "../infra/runtime";
 import type { HouseholdVersion } from "./version";
+import type { DataContributor } from "./backup-data";
 import { z } from "zod";
 import { contributorId, distinctOnDisk, printable, relativeFiles, segment } from "../infra/parked-data";
 
@@ -127,6 +128,8 @@ export interface BackupDeps {
   now?: () => Date;
   /** Where export and import stage their files (the system's temporary folder unless given). */
   tmpDir?: string;
+  /** The data contributors (app/backup-data.ts): the registry's credential sources unless given (tests give others). */
+  contributors?: readonly DataContributor[];
 }
 
 /** Workers can write their parent's home and their private sessions are not part of portable backups yet. */

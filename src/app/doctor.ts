@@ -19,7 +19,7 @@ import { troubleLine } from "./provider-health";
 import { IMAGE_REGISTRY } from "./agent-images";
 import { agentImage } from "./pet-plane";
 import { VERSION } from "./version";
-import { parkedLines } from "./parked";
+import { parkedFindings } from "./parked";
 import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
 import { overlapOf, protectedFolderList } from "../infra/volume-folders";
 import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
@@ -142,7 +142,8 @@ export async function doctor({ paths, config, agents, run, messengers, released,
   }
 
   // Parked data a restore set aside: read here, so it is said whether the daemon runs or not.
-  findings.push(...parkedLines(paths.stateDir).map((text): Finding => ({ ok: true, warning: true, text })));
+  // One that cannot be read fails: an export refuses then.
+  findings.push(...parkedFindings(paths.stateDir).map(({ text, unreadable }): Finding => (unreadable ? { ok: false, text } : { ok: true, warning: true, text })));
   try {
     const status = await callControl<StatusReport>(paths.socket, "/status");
     findings.push(
