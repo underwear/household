@@ -4297,3 +4297,22 @@ test("an email's card closed after a restart says how it ended: no fresh card (u
     await after.run.chat.stop();
   }
 }, 20_000);
+
+test("an email decided in the admin closes its chat card saying where it was decided; a press on its old card is told so (its card found by its post)", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const run = await mailRun(dir, { read: () => last, write: (next) => { last = next; } });
+  const call = run.ask();
+  void call.catch(() => {});
+  await waitFor(() => run.records.approvals.list()[0]?.cards.length === 1);
+  const [record] = run.records.approvals.list();
+  const card = record!.cards[0]!;
+  expect(run.service.endedCard("work", card.ref)).toBeUndefined();
+  expect(await run.service.decide(record!.id, "approve", { via: "admin", fingerprint: record!.fingerprint })).toEqual({ taken: "approved" });
+  expect(await Promise.race([call, Bun.sleep(2000).then(() => "still waiting")])).toMatchObject({ state: "sent" });
+  const channel = run.run.opened[0]!;
+  await waitFor(() => channel.replaced.some((each) => each.ref === card.ref && /Sent ✓ \d\d:\d\d · decided in the admin$/.test(each.text)));
+  expect(run.service.endedCard("work", card.ref)).toBe("Already decided in the admin");
+  expect(run.service.endedCard("other", card.ref)).toBeUndefined();
+  await run.run.chat.stop();
+}, 15_000);
