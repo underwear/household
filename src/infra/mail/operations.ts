@@ -1,7 +1,8 @@
 import { z } from "zod";
-import { mailFolder, mailMessageRef } from "../../core/mail-connectors";
+import { mailFolder, mailMessageRef, type MailSendView } from "../../core/mail-connectors";
 import { HouseholdError } from "../../core/errors";
 import type { ApprovalFact, ApprovalPreview } from "../../core/approvals";
+import type { ApprovalBlob, ApprovalOperationDescriptor } from "../../core/approval-records";
 
 const filter = z.string().min(1).max(300).refine(v => !/[\r\n\0]/.test(v));
 const date = z.iso.date();
@@ -49,3 +50,71 @@ export function mailApprovalPreview(operation: string, reviewed: unknown): Appro
   if (operation === "drafts.save") return done("Save a draft (not sent)", [...fact("To", r.to), ...fact("In", r.mailbox), ...fact("Subject", r.subject), ...fact("Text", r.text, true)]);
   return undefined;
 }
+
+/** Every approval of a mail connection's: its provider as stored. */
+export const MAIL_PROVIDER = "connector:mail";
+/** A Message-ID as Household writes it, and an RFC 5322 date line: what a composed message carries, fixed when asked. */
+const messageId = z.string().regex(/^<[^<>\s]{1,900}>$/);
+const dateLine = z.string().min(1).max(100).refine((v) => !/[\r\n]/.test(v));
+const addressList = z.array(z.email().max(320)).max(50);
+/**
+ * An email sent through SMTP, as approved (p2-design.md §2.2, item 4): its fields, the sender and its display name as
+ * the connection had them when it was asked (the owner approves who sends it too), the reply headers read then, its
+ * Message-ID and Date; its attachments are the approval's blobs. Never a password.
+ */
+const sendContent = z.strictObject({
+  to: addressList, cc: addressList, bcc: addressList, subject: z.string().max(998).refine((v) => !/[\r\n\0]/.test(v)), text: z.string().max(64000),
+  from: z.email().max(320), displayName: z.string().max(100).refine((v) => !/[\r\n]/.test(v)),
+  replyHeaders: z.strictObject({ messageId: z.string().max(1000), references: z.string().max(16000) }).optional(),
+  messageId, date: dateLine,
+});
+export type MailSendContent = z.output<typeof sendContent>;
+/** What the driver is asked, rebuilt from an approved send: `compose` (seeded) then `send` to its every recipient. */
+export interface MailSendWire { compose: Record<string, unknown>; recipients: string[] }
+/** What the driver is asked for an approved mailbox change: one operation, or (a draft) `compose` then `drafts.save`. */
+export interface MailChangeWire { operation: string; params: Record<string, unknown>; compose?: Record<string, unknown> }
+
+/** The card of an email to send: the message to its recipients, as `MailSendView` shows it. */
+export const mailSendView = (id: string, connection: string, pet: string, content: MailSendContent, blobs: readonly { name?: string; type: string; size: number; sha256: string }[]): Pick<MailSendView, "id" | "connection" | "pet" | "from" | "to" | "cc" | "bcc" | "subject" | "text" | "attachments" | "messageId"> => ({
+  id, connection, pet, from: content.from, to: content.to, cc: content.cc, bcc: content.bcc, subject: content.subject, text: content.text, messageId: content.messageId,
+  attachments: blobs.map(({ name, type, size, sha256 }) => ({ filename: name ?? "attachment", contentType: type, size, sha256 })),
+});
+
+const attachmentsOf = (blobs: readonly ApprovalBlob[]) => blobs.map(({ name, type, bytes }) => ({ filename: name ?? "attachment", contentType: type, data: Buffer.from(bytes).toString("base64") }));
+
+/**
+ * The approvals of a mail connection's changes, declared without a connection: an email sent (`messages.send`, its
+ * own key space, `smtp`) and every mailbox change. Each request is what the driver is asked, rebuilt from the content and
+ * the seed (the record's id): `compose` draws its multipart boundaries from it.
+ */
+export const MAIL_APPROVAL_OPERATIONS: readonly ApprovalOperationDescriptor[] = [
+  {
+    provider: MAIL_PROVIDER, id: "messages.send", version: 1, keys: "smtp", content: sendContent,
+    // The card of an email is its own (mail-approval.ts), made from the send's view: no change preview.
+    preview: () => undefined,
+    request: (content, seed, blobs): MailSendWire => {
+      const c = content as MailSendContent;
+      return {
+        compose: { to: c.to, cc: c.cc, subject: c.subject, text: c.text, ...(c.replyHeaders ? { replyHeaders: c.replyHeaders } : {}), messageId: c.messageId, date: c.date, from: c.from, displayName: c.displayName, attachments: attachmentsOf(blobs), seed },
+        recipients: [...new Set([...c.to, ...c.cc, ...c.bcc])],
+      };
+    },
+  },
+  ...Object.entries(operations).flatMap(([name, spec]): ApprovalOperationDescriptor[] => {
+    if (!("manage" in spec)) return [];
+    // A mailbox change as approved: its parameters, and the folder it goes to as the connection named it then.
+    const content = name === "drafts.save" ? z.strictObject({ params: spec.schema, mailbox: mailFolder, messageId, date: dateLine })
+      : name === "messages.trash" ? z.strictObject({ params: spec.schema, destination: mailFolder })
+      : z.strictObject({ params: spec.schema });
+    return [{
+      provider: MAIL_PROVIDER, id: name, version: 1, keys: "writes", content,
+      preview: (c) => { const { params, ...folder } = c as { params: Record<string, unknown> }; return mailApprovalPreview(name, { ...params, ...folder }); },
+      request: (c, seed): MailChangeWire => {
+        const v = c as { params: Record<string, unknown>; mailbox?: string; messageId?: string; date?: string };
+        return name === "drafts.save"
+          ? { operation: name, params: { mailbox: v.mailbox }, compose: { ...v.params, messageId: v.messageId, date: v.date, seed } }
+          : { operation: name, params: v.params };
+      },
+    }];
+  }),
+];

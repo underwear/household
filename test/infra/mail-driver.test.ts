@@ -1,3 +1,6 @@
+import { MAIL_APPROVAL_OPERATIONS, type MailSendWire } from "../../src/infra/mail/operations";
+import { boundaryOf } from "../../src/infra/google/operations";
+import { APPROVAL_SAMPLES } from "./connector-operation-samples";
 import { beforeAll, expect, test } from "bun:test";
 import { createServer as tlsServer, TLSSocket, createSecureContext } from "node:tls";
 import { createServer as netServer, type Socket } from "node:net";
@@ -311,4 +314,21 @@ test("a failed connection says why, in users' words: a name not found, or nothin
   await expect(mailDriver(config(endpoint("mail.household-test.invalid", 993)), "probe", {})).rejects.toThrow("The mail server's name could not be found. Check the server address.");
   const port = await closedPort();
   await expect(mailDriver(config(endpoint("127.0.0.1", port)), "probe", {})).rejects.toThrow("Nothing on this computer answers at that port. Check the port, and that the mail bridge (Proton Mail Bridge, for example) is running.");
+});
+
+test("an approved send composes byte for byte the same on every run from its content and seed (its boundaries drawn from the seed), as the approved sender; another seed, other boundaries", async () => {
+  const c = config({ host: "127.0.0.1", port: 1, security: "tls", username: "u", password: "p" });
+  const send = MAIL_APPROVAL_OPERATIONS.find(({ id }) => id === "messages.send")!;
+  const { content, blobs } = APPROVAL_SAMPLES["connector:mail/messages.send"]![1]!;
+  const wire = (seed: string) => send.request(send.content.parse(content), seed, blobs) as MailSendWire;
+  const compose = async (seed: string) => Buffer.from((await drive(c, "compose", wire(seed).compose)).raw, "base64").toString("latin1");
+  const [first, again, other] = await Promise.all([compose("record-1"), compose("record-1"), compose("record-2")]);
+  expect(again).toBe(first);
+  expect(other).not.toBe(first);
+  expect(first).toContain(`boundary="${boundaryOf("record-1", 0)}"`);
+  expect(first).not.toMatch(/=====+|boundary="=/);
+  // The sender approved, not the connection's own now (it says sender@example.test).
+  expect(/^From: (.*)$/m.exec(first)![1]!.trim()).toBe("Me <me@example.test>");
+  expect(first).not.toContain("hidden@example.test");
+  expect(wire("record-1").recipients).toEqual(["ann@example.test", "cc@example.test", "hidden@example.test"]);
 });

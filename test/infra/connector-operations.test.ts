@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { composeDraft, draftAttachments, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS } from "../../src/infra/google/operations";
 import { MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
+import { MAIL_APPROVAL_OPERATIONS, MAIL_OPERATIONS } from "../../src/infra/mail/operations";
 import { APPROVAL_SAMPLES, captureApprovalRequests, captureRequests, GOOGLE_SAMPLES, MICROSOFT_SAMPLES, sampleSeed } from "./connector-operation-samples";
 import pinned from "./fixtures/connector-requests.json";
 import pinnedApprovals from "./fixtures/approval-requests.json";
@@ -18,12 +19,14 @@ test("every Google and Microsoft operation builds the request it was pinned to, 
 });
 
 test("every change an approval rebuilds is pinned at its declared version: a request changed without a version bumped, or a version bumped without its pin, fails here", () => {
-  const descriptors = [...GOOGLE_APPROVAL_OPERATIONS, ...MICROSOFT_APPROVAL_OPERATIONS];
-  // Every write operation is declared, and only those.
+  const descriptors = [...GOOGLE_APPROVAL_OPERATIONS, ...MICROSOFT_APPROVAL_OPERATIONS, ...MAIL_APPROVAL_OPERATIONS];
+  // Every write operation is declared, and only those: a mailbox's changes and an email sent (SMTP, its own key space).
   expect(descriptors.map(({ provider, id }) => `${provider}/${id}`).sort()).toEqual([
     ...Object.entries(GOOGLE_OPERATIONS).filter(([, op]) => "write" in op).map(([name]) => `connector:google/${name}`),
     ...Object.entries(MICROSOFT_OPERATIONS).filter(([, op]) => "write" in op).map(([name]) => `connector:microsoft/${name}`),
+    ...Object.entries(MAIL_OPERATIONS).filter(([, op]) => "manage" in op).map(([name]) => `connector:mail/${name}`), "connector:mail/messages.send",
   ].sort());
+  expect(MAIL_APPROVAL_OPERATIONS.map(({ id, keys }) => `${id}:${keys}`).filter((each) => each.endsWith(":smtp"))).toEqual(["messages.send:smtp"]);
   const keys = Object.keys(pinnedApprovals);
   for (const { provider, id, version } of descriptors) expect({ id, pins: keys.filter((key) => key.startsWith(`${provider}/${id}@${version}#`)).length > 0 }).toEqual({ id, pins: true });
   const captured = captureApprovalRequests();

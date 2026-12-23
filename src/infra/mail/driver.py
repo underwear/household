@@ -6,6 +6,7 @@ import email
 import email.policy
 import email.utils
 import errno
+import hashlib
 from email.message import EmailMessage
 import imaplib
 import json
@@ -273,9 +274,16 @@ def search(conn, params):
     more = len(uids) > scanned
     return {"items": items, "scanned": scanned, "complete": not more, **({"next": {"uidValidity": validity, "maxUid": upper, "beforeUid": last}} if more else {})}
 
+def boundary_of(seed, n):
+    # As app and infra draw them (boundaryOf): the same seed gives the same message, byte for byte.
+    return "household-" + hashlib.sha256(f"{seed}\n{n}".encode()).hexdigest()[:48]
+
 def compose(config, params):
     msg = EmailMessage(policy=email.policy.SMTP)
-    msg["From"] = email.utils.formataddr((config.get("displayName", ""), config["email"]))
+    # The sender as approved (frozen in the approval's content) when given; else the connection's.
+    sender = params["from"] if params.get("from") else config["email"]
+    name = params["displayName"] if "displayName" in params else config.get("displayName", "")
+    msg["From"] = email.utils.formataddr((name, sender))
     for field in ("to", "cc"):
         if params.get(field): msg[field.title()] = ", ".join(params[field])
     msg["Subject"] = params["subject"]
@@ -294,6 +302,10 @@ def compose(config, params):
         maintype, subtype = item["contentType"].split("/", 1)
         if maintype.lower() in ("message", "multipart"): maintype, subtype = "application", "octet-stream"
         msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=item["filename"])
+    # Every multipart part's boundary drawn from the seed, in the message's own order: no random boundary.
+    if params.get("seed"):
+        for n, part in enumerate(part for part in msg.walk() if part.is_multipart()):
+            part.set_boundary(boundary_of(params["seed"], n))
     raw = msg.as_bytes()
     if len(raw) > MAX_MESSAGE: raise MailError("message-too-large")
     return {"raw": base64.b64encode(raw).decode()}
