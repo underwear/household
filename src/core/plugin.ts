@@ -144,8 +144,8 @@ export interface Contributions {
   prompt?: { title: string; for: "bot" | "bot-and-helpers"; text: string };
   botData?: { archive?(bot: BotRef): { file: string; text: string } | undefined; purge(bot: BotRef): void; holds(house: string): string[] };
   routes?: PluginRoute[];
-  /** @unstable (D6) */
-  messenger?: { reconcile(kind: string, wanted: unknown[], reserved: ReadonlySet<number>): Map<string, unknown> };
+  /** @unstable (D6): one call per messenger over all of its kinds' channels (P3.1's `MessengerContribution`). */
+  messenger?: { reconcile(wanted: unknown[], reserved: ReadonlySet<number>): Map<string, unknown> };
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */

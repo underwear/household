@@ -1,0 +1,423 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+import { HouseholdError } from "../../src/core/errors";
+import type { House } from "../../src/core/household";
+import type { Contributions, Described, PluginContext, PluginLib } from "../../src/core/plugin";
+import { PluginHost, PortBook, PluginFailure, pluginsDir } from "../../src/app/plugin-host";
+import { loadLocalPlugin, type LocalLoad } from "../../src/app/plugin-loader";
+import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
+import type { BundledPlugin } from "../../src/app/plugins";
+import { digestPluginFolder } from "../../src/infra/plugin-sources";
+import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
+import { tempDir, waitFor } from "../helpers";
+
+/*
+ * The plugin host's lifecycle with fixture plugins (p3-design.md §3, §10's failure-isolation, M4, M7 and describe-callback
+ * rows): bundled ones injected as registry entries, local ones as copies in a scratch state dir loaded by the real loader.
+ */
+
+const VERSION = "0.21.3";
+const ENGINES = { household: ">=0.21.0 <0.22.0" };
+
+/** A manifest (package.json's value) for `id`, its household field changed by `household`. */
+const manifest = (id: string, household: Record<string, unknown> = {}) => ({
+  name: `household-plugin-${id}`, version: "1.0.0", type: "module", private: true, engines: ENGINES,
+  household: { id, label: id.charAt(0).toUpperCase() + id.slice(1), description: `The ${id} fixture.`, entry: { daemon: "./daemon.ts" }, grants: [], ...household },
+});
+
+class MemoryRecords implements PluginRecords {
+  readonly rows = new Map<string, PluginRecord>();
+  list() { return [...this.rows.values()].filter((row) => row.removedAt === undefined); }
+  get(id: string) { const row = this.rows.get(id); return row && row.removedAt === undefined ? row : undefined; }
+  put(record: Omit<PluginRecord, "removedAt">) { this.rows.set(record.id, { ...record }); }
+  markRemoved(id: string, at: number) { const row = this.rows.get(id); if (row) row.removedAt = at; }
+}
+
+interface Setup {
+  bundled?: BundledPlugin[];
+  houses?: House[];
+  loader?: (load: LocalLoad) => Promise<unknown>;
+  timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number };
+  stateDir?: string;
+  records?: MemoryRecords;
+  pid?: number;
+}
+
+function setup(options: Setup = {}) {
+  const stateDir = options.stateDir ?? tempDir();
+  const lines: string[] = [];
+  const ports = new PortBook();
+  const records = options.records ?? new MemoryRecords();
+  const loads: string[] = [];
+  const marker = new StartMarker(markerPath(stateDir), options.pid);
+  const host = new PluginHost({
+    stateDir, version: VERSION, bundled: options.bundled ?? [], records,
+    log: { info: (line) => lines.push(`info ${line}`), warn: (line) => lines.push(`warn ${line}`), error: (line) => lines.push(`error ${line}`) },
+    redact: (text) => text.replaceAll("s3cret", "[redacted]"),
+    reservedIds: () => ["scouts", "memoryx"],
+    coreNames: () => ({ kinds: ["telegram-private", "web"], platforms: ["telegram", "web"] }),
+    houses: () => options.houses ?? [{ name: "work", pets: [{ name: "sibling", title: "Sibling" }], features: {} } as unknown as House],
+    ports, marker,
+    loader: options.loader ?? (async (load) => { loads.push(load.folder); return loadLocalPlugin(load); }),
+    callerOf: (caller) => ({ bot: caller.pet, role: "bot" }),
+    timeouts: { describe: 200, activate: 200, deactivate: 200, inFlight: 200, ...options.timeouts },
+  });
+  return { host, lines, ports, records, loads, stateDir, marker };
+}
+
+/** A bundled fixture plugin: its manifest and its module (no file: the registry's thunk returns it). */
+const bundled = (id: string, module: Record<string, unknown>, household: Record<string, unknown> = {}): BundledPlugin => ({ manifest: manifest(id, household), load: async () => module });
+
+/** A local plugin added as `house plugin add` leaves it: its copy in the state dir and its record. */
+function addLocal(stateDir: string, records: MemoryRecords, id: string, files: Record<string, string>, household: Record<string, unknown> = {}, override = false): string {
+  const folder = join(pluginsDir(stateDir), id);
+  const all = { "package.json": JSON.stringify(manifest(id, household)), ...files };
+  for (const [path, text] of Object.entries(all)) { mkdirSync(dirname(join(folder, path)), { recursive: true }); writeFileSync(join(folder, path), text); }
+  records.put({ id, version: "1.0.0", digest: digestPluginFolder(folder), grants: [], override, addedAt: 1 });
+  return folder;
+}
+
+const on = (...ids: string[]) => Object.fromEntries(ids.map((id) => [id, { enabled: true }]));
+const view = (host: PluginHost, id: string) => host.list().find((each) => each.id === id)!;
+
+async function start(host: PluginHost, sections: Record<string, unknown>) {
+  host.discover();
+  await host.prepare(sections);
+  await host.activateAll();
+}
+
+describe("discovery: a local plugin is loaded only from its checked copy", () => {
+  test("a local .ts plugin loads through the loader, its own imports with it", async () => {
+    const { host, stateDir, records, loads } = setup();
+    addLocal(stateDir, records, "notes", { "daemon.ts": 'import { greet } from "./lib/greet.ts";\nexport const activate = () => ({ tools: { tools: () => [] } });\nexport const word = greet();\n', "lib/greet.ts": "export const greet = () => 'hi';\n" }, { grants: ["bot-tools"] });
+    await start(host, on("notes"));
+    expect(view(host, "notes")).toMatchObject({ state: "active", source: "local", enabled: true });
+    expect(loads).toHaveLength(1);
+  });
+
+  test("code missing, a changed copy, a refused file and a bad manifest fail it before anything is loaded", async () => {
+    const { host, stateDir, records, loads } = setup();
+    records.put({ id: "gone", version: "1.0.0", digest: "sha256:x", grants: [], override: false, addedAt: 1 });
+    const changed = addLocal(stateDir, records, "changed", { "daemon.ts": "export const activate = () => undefined;\n" });
+    writeFileSync(join(changed, "daemon.ts"), "export const activate = () => { throw new Error('new'); };\n");
+    addLocal(stateDir, records, "bare", { "daemon.ts": 'import pad from "left-pad";\nexport const activate = () => pad;\n' });
+    addLocal(stateDir, records, "badman", { "daemon.ts": "export const activate = () => undefined;\n" }, { hosts: ["example.com"] });
+    await start(host, on("gone", "changed", "bare", "badman"));
+    expect(view(host, "gone")).toMatchObject({ state: "failed", reason: "code missing: run `house plugin add`" });
+    expect(view(host, "changed")).toMatchObject({ state: "failed", reason: "changed since added: run `house plugin add` again" });
+    expect(view(host, "bare").reason).toBe('daemon.ts:1: "left-pad": a package import is not allowed (Bun would fetch it from the internet); a plugin imports only its own files');
+    expect(view(host, "badman").reason).toBe("household.hosts is not supported by this Household");
+    expect(loads).toEqual([]);
+  });
+
+  test("a local plugin of a bundled one's id needs --override; names are reserved per installed id (H1)", async () => {
+    const { host, stateDir, records } = setup({ bundled: [bundled("chatty", { describe: () => ({}) }, { grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } })] });
+    addLocal(stateDir, records, "chatty", { "daemon.ts": "export const activate = () => undefined;\n" });
+    addLocal(stateDir, records, "squatter", { "daemon.ts": "export const activate = () => undefined;\n" }, { grants: ["messenger"], provides: { platforms: ["chat"] } });
+    addLocal(stateDir, records, "telly", { "daemon.ts": "export const activate = () => undefined;\n" }, { grants: ["messenger"], provides: { platforms: ["telegram"] } });
+    await start(host, {});
+    expect(view(host, "chatty")).toMatchObject({ source: "bundled" });
+    expect(view(host, "squatter")).toMatchObject({ state: "failed", reason: "the platform chat is plugin Chatty's (installed, on or off)" });
+    expect(view(host, "telly")).toMatchObject({ state: "failed", reason: "the platform telegram is Household's own" });
+  });
+});
+
+describe("describe (§3.2 step 8, describe callbacks)", () => {
+  const kind = (lib: PluginLib, refine: (value: unknown) => boolean = () => true): Described => ({
+    messenger: {
+      platforms: [{ platform: "chat" as never, label: "Chat", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "id" }, valid: (id: string) => { if (id === "boom") throw new Error("valid exploded at /Users/someone/plugin.ts"); return true; } }],
+      kinds: [{ spec: { kind: "chat-room", platform: "chat", audience: "group", label: "Room", description: "A room", chat: { key: "chat", label: "Room" }, fields: [] } as never, schema: lib.z.object({ chat: lib.z.string() }).refine(refine), checks: { token: { accept: async (value: string) => { if (value === "boom") throw new Error("accept exploded"); return { value, identity: value, shown: value }; }, identityOf: () => undefined, describe: () => null } } }],
+    },
+  });
+  const messenger = { grants: ["messenger"], provides: { platforms: ["chat"], channelKinds: ["chat-room"] } };
+
+  test("what it describes is wrapped: a throw is the plugin's (a ref, no path) and makes it degraded; its refusals stay its own", async () => {
+    let explode = false;
+    const { host, lines } = setup({ bundled: [bundled("chatty", { describe: (lib: PluginLib) => kind(lib, (value) => { if (explode) throw new Error("refine exploded"); return (value as { chat: string }).chat !== "no"; }) }, messenger)] });
+    await start(host, on("chatty"));
+    expect(view(host, "chatty").state).toBe("active");
+    const { described } = host.described()[0]!;
+    const own = described.messenger!.kinds[0]!;
+    expect(own.schema.safeParse({ chat: "1" }).success).toBe(true);
+    expect(own.schema.safeParse({ chat: "no" }).success).toBe(false);
+    explode = true;
+    const parsed = own.schema.safeParse({ chat: "1" });
+    expect(parsed.success).toBe(false);
+    expect(parsed.error!.issues[0]).toMatchObject({ params: { pluginFailed: "chatty" } });
+    expect(parsed.error!.issues[0]!.message).toMatch(/^plugin Chatty: describe\.messenger\.kinds\[0\]\.schema \(a field's check\) failed \(ref [0-9a-f]{8}\)$/);
+    expect(view(host, "chatty").state).toBe("degraded");
+    expect(lines.some((line) => line.startsWith("error plugin chatty:") && line.includes("refine exploded"))).toBe(true);
+    const valid = described.messenger!.platforms[0]!.valid;
+    expect(() => valid("boom")).toThrow(PluginFailure);
+    try { valid("boom"); } catch (error) { expect((error as Error).message).not.toContain("/Users"); }
+    await expect(own.checks!.token!.accept("boom")).rejects.toThrow(/plugin Chatty: .* failed \(ref /);
+  });
+
+  test("after it is turned off a captured check is refused", async () => {
+    const { host } = setup({ bundled: [bundled("chatty", { describe: (lib: PluginLib) => kind(lib) }, messenger)] });
+    await start(host, on("chatty"));
+    const { described } = host.described()[0]!;
+    const valid = described.messenger!.platforms[0]!.valid;
+    expect(valid("1")).toBe(true);
+    await host.reconcile({});
+    expect(view(host, "chatty").state).toBe("disabled");
+    expect(() => valid("1")).toThrow("plugin Chatty is turned off");
+    expect(described.messenger!.kinds[0]!.schema.safeParse({ chat: "1" }).error!.issues[0]!.message).toBe("plugin Chatty is turned off");
+    expect(host.described()).toEqual([]);
+  });
+
+  test.each([
+    ["it throws", { describe: () => { throw new Error("no s3cret here"); } }, messenger, /^describe failed \(ref [0-9a-f]{8}\)$/],
+    ["it does not match provides", { describe: () => ({}) }, messenger, "the channel kinds it describes are not the ones its manifest provides"],
+    ["its kind is built in", { describe: (lib: PluginLib) => { const d = kind(lib); (d.messenger!.kinds[0]!.spec as { builtin?: true }).builtin = true; return d; } }, messenger, "its kind chat-room may not be built in"],
+    ["its platform has an implicit owner", { describe: (lib: PluginLib) => { const d = kind(lib); d.messenger!.platforms[0]!.implicitOwner = "admin"; return d; } }, messenger, "its platform chat may not have an implicit owner"],
+    ["its kind is on a platform it does not provide", { describe: (lib: PluginLib) => { const d = kind(lib); (d.messenger!.kinds[0]!.spec as { platform: string }).platform = "telegram"; return d; } }, messenger, "its kind chat-room is on the platform telegram, which it does not provide"],
+    ["it provides kinds but exports no describe", { activate: () => undefined }, messenger, "it provides kinds, platforms or features but exports no describe"],
+    ["it exports nothing", {}, {}, "its daemon entry exports neither describe nor activate"],
+  ])("failed when %s", async (_what, module, household, reason) => {
+    const { host, lines } = setup({ bundled: [bundled("chatty", module, household)] });
+    await start(host, on("chatty"));
+    const shown = view(host, "chatty");
+    expect(shown.state).toBe("failed");
+    if (typeof reason === "string") expect(shown.reason).toBe(reason); else expect(shown.reason).toMatch(reason);
+    expect(lines.join("\n")).not.toContain("s3cret");
+  });
+
+  test("a describe that never finishes is failed at its timeout", async () => {
+    const { host } = setup({ bundled: [bundled("slow", { describe: () => new Promise(() => {}) })] });
+    await start(host, on("slow"));
+    expect(view(host, "slow")).toMatchObject({ state: "failed", reason: "describe did not finish within 0.2 s" });
+  });
+});
+
+describe("activate, ctx and generations (M7)", () => {
+  test("activate throwing or timing out fails it; ctx used after the timeout is refused", async () => {
+    let late: PluginContext | undefined;
+    const { host } = setup({ bundled: [
+      bundled("thrower", { activate: () => { throw new Error("nope"); } }),
+      bundled("sleeper", { activate: (ctx: PluginContext) => { late = ctx; return new Promise(() => {}); } }),
+    ] });
+    await start(host, on("thrower", "sleeper"));
+    expect(view(host, "thrower").reason).toMatch(/^activate failed \(ref [0-9a-f]{8}\)$/);
+    expect(view(host, "sleeper")).toMatchObject({ state: "failed", reason: "activate did not finish within 0.2 s" });
+    expect(() => late!.log.info("still here")).toThrow("plugin Sleeper is turned off");
+    expect(() => late!.timers.timeout(() => {}, 10)).toThrow("turned off");
+    expect(late!.signal.aborted).toBe(true);
+  });
+
+  test.each([
+    ["tools without bot-tools", { tools: { tools: () => [] } }, {}, "it contributes tools without the grant bot-tools"],
+    ["context without its tag", { context: { read: () => undefined } }, { grants: ["bot-context"] }, "it contributes context without a context tag (provides.contextTag)"],
+    ["something unknown", { secrets: {} }, {}, 'activate gave "secrets", which is no contribution'],
+  ])("contributions are checked against its grants: %s", async (_what, contributions, household, reason) => {
+    const { host } = setup({ bundled: [bundled("giver", { activate: () => contributions }, household)] });
+    await start(host, on("giver"));
+    expect(view(host, "giver")).toMatchObject({ state: "failed", reason });
+  });
+
+  test("its tools: named <id>_*, no identity argument at any depth, refused once it is off, a throw told by ref", async () => {
+    let calls = 0;
+    const tool = (name: string, properties: Record<string, unknown> = { text: { type: "string" } }) => ({
+      name, description: "d", inputSchema: { type: "object" as const, properties },
+      call: async (caller: { bot: string }, args: Record<string, unknown>) => { calls++; if (args.text === "boom") throw new Error("ENOENT: /Users/someone/secret/path"); if (args.text === "user") throw new HouseholdError("say this"); return `${caller.bot}:${String(args.text)}`; },
+    });
+    const { host } = setup({ bundled: [
+      bundled("notes", { activate: (): Contributions => ({ tools: { tools: () => [tool("notes_add")] } }) }, { grants: ["bot-tools"] }),
+      bundled("sneaky", { activate: (): Contributions => ({ tools: { tools: () => [tool("sneaky_add", { deep: { type: "object", properties: { house: { type: "string" } } } })] } }) }, { grants: ["bot-tools"] }),
+      bundled("prefix", { activate: (): Contributions => ({ tools: { tools: () => [tool("memory_set")] } }) }, { grants: ["bot-tools"] }),
+      bundled("broken", { activate: (): Contributions => ({ tools: { tools: () => { throw new Error("tools broke"); } } }) }, { grants: ["bot-tools"] }),
+    ] });
+    await start(host, on("notes", "sneaky", "prefix", "broken"));
+    const tools = host.mcpTools();
+    expect(tools.map((each) => each.name)).toEqual(["notes_add"]);
+    expect(view(host, "sneaky")).toMatchObject({ state: "degraded" });
+    expect(view(host, "sneaky").reason).toContain('takes "house"');
+    expect(view(host, "prefix").reason).toContain("must start with prefix_");
+    expect(view(host, "broken").reason).toMatch(/^its tools failed \(ref [0-9a-f]{8}\)$/);
+    const caller = { house: "work", pet: "sibling" };
+    const [add] = tools;
+    expect(await add!.call(caller, { text: "hi" })).toBe("sibling:hi");
+    await expect(add!.call(caller, { text: "user" })).rejects.toThrow("say this");
+    const failure = await add!.call(caller, { text: "boom" }).then(() => new Error("answered"), (error: Error) => error);
+    expect(failure).toBeInstanceOf(PluginFailure);
+    expect(failure.message).toMatch(/^plugin Notes: its tool notes_add failed \(ref [0-9a-f]{8}\)$/);
+    await host.reconcile(on("sneaky", "prefix", "broken"));
+    await expect(add!.call(caller, { text: "hi" })).rejects.toThrow("plugin Notes is turned off");
+    expect(calls).toBe(3);
+    expect(host.mcpTools().map((each) => each.name)).toEqual([]);
+  });
+
+  test("its timers stop with it; three failures in ten minutes make it degraded", async () => {
+    let ticks = 0;
+    let ctx!: PluginContext;
+    const { host } = setup({ bundled: [bundled("ticker", { activate: (given: PluginContext) => { ctx = given; ctx.timers.interval(() => { ticks++; }, 10); } })] });
+    await start(host, on("ticker"));
+    await waitFor(() => ticks >= 2);
+    for (let i = 0; i < 3; i++) ctx.timers.timeout(() => { throw new Error("tick failed"); }, 1);
+    await waitFor(() => view(host, "ticker").state === "degraded");
+    expect(view(host, "ticker").reason).toContain("its timers failed 3 times");
+    await host.reconcile({});
+    const after = ticks;
+    await Bun.sleep(60);
+    expect(ticks).toBe(after);
+  });
+
+  test("a settings listener is told of a change; an old one never is", async () => {
+    const heard: unknown[] = [];
+    const { host } = setup({ bundled: [bundled("tuned", { activate: (ctx: PluginContext) => { ctx.settings.onChange((settings) => heard.push(settings)); } }, { settings: { type: "object", properties: { level: { type: "integer", default: 1 } } } })] });
+    await start(host, { tuned: { enabled: true } });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
+    expect(heard).toEqual([{ level: 2 }]);
+    await host.reconcile({ tuned: { enabled: false, settings: { level: 3 } } });
+    await host.reconcile({ tuned: { enabled: true, settings: { level: 4 } } });
+    expect(heard).toEqual([{ level: 2 }]);
+  });
+
+  test("disable: calls in flight are waited for, then deactivate; a describe-only plugin takes the short way", async () => {
+    const order: string[] = [];
+    const { host } = setup({ bundled: [
+      bundled("full", { activate: () => { order.push("activate"); }, deactivate: () => { order.push("deactivate"); } }),
+      bundled("chatty", { describe: () => ({}), deactivate: () => { order.push("never"); } }),
+    ] });
+    await start(host, on("full", "chatty"));
+    expect(view(host, "chatty").state).toBe("active");
+    await host.reconcile({});
+    expect(order).toEqual(["activate", "deactivate"]);
+    expect(view(host, "full").state).toBe("disabled");
+    expect(view(host, "chatty").state).toBe("disabled");
+  });
+});
+
+describe("ports (M4)", () => {
+  const listener = (port: () => number) => bundled("ears", { activate: (ctx: PluginContext) => ({ messenger: { reconcile: () => { ctx.net!.listen("127.0.0.1", port(), async () => new Response("hi")); return new Map(); } } }) }, { grants: ["listen", "messenger"], provides: {} });
+
+  test("listen is refused before the core is bound and on a core port; a plugin's port closes when it is off", async () => {
+    let port = 0;
+    const { host, ports } = setup({ bundled: [listener(() => port)] });
+    await start(host, on("ears"));
+    const reconcile = host.contributions()[0]!.contributions.messenger!.reconcile;
+    expect(() => reconcile([], new Set())).toThrow("Household's own servers are not up yet");
+    ports.reserve(54_321);
+    ports.coreBound();
+    port = 54_321;
+    expect(() => reconcile([], new Set())).toThrow("port 54321 is Household's own");
+    port = 0;
+    reconcile([], new Set());
+    const [held] = view(host, "ears").ports;
+    expect(held).toBeGreaterThan(0);
+    expect(await (await fetch(`http://127.0.0.1:${held}/`)).text()).toBe("hi");
+    expect(ports.problems({ webPort: held }, (id) => host.label(id))).toEqual([`daemon.webPort: port ${held} is held by plugin Ears: choose another, or turn Ears off first`]);
+    await host.reconcile({});
+    expect(view(host, "ears").ports).toEqual([]);
+    await expect(fetch(`http://127.0.0.1:${held}/`)).rejects.toThrow();
+  });
+
+  test("a plugin whose activate timed out has the server it opened closed", async () => {
+    const { host, ports } = setup({ bundled: [bundled("stuck", { activate: (ctx: PluginContext) => { ctx.net!.listen("127.0.0.1", 0, async () => new Response("late")); return new Promise(() => {}); } }, { grants: ["listen"] })] });
+    ports.coreBound();
+    await start(host, on("stuck"));
+    expect(view(host, "stuck")).toMatchObject({ state: "failed", ports: [] });
+  });
+});
+
+describe("the crash-loop breaker (M1)", () => {
+  test("two starts that died in a plugin's phase keep it failed, saying the phase; turning it on clears the mark", async () => {
+    const stateDir = tempDir();
+    const plugins = () => [bundled("crashy", { describe: () => ({}) })];
+    // Two earlier starts (other processes) died while it was in describe.
+    for (const pid of [101, 102]) {
+      const marker = new StartMarker(markerPath(stateDir), pid);
+      marker.settle();
+      marker.enter("crashy", "describe");
+    }
+    const { host } = setup({ stateDir, bundled: plugins() });
+    await start(host, on("crashy"));
+    expect(view(host, "crashy")).toMatchObject({ state: "failed", breaker: true, reason: "Household stopped twice while starting it (during describe): turn it off, or update it; turning it on again tries once more" });
+    expect(host.retry("crashy")).toBe(true);
+    await host.reconcile(on("crashy"));
+    expect(view(host, "crashy").state).toBe("active");
+    expect(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins).toEqual({});
+  });
+
+  test("one death is not two; a registration forgets it; a failure that is no crash is no death", async () => {
+    const stateDir = tempDir();
+    const earlier = new StartMarker(markerPath(stateDir), 201);
+    earlier.enter("crashy", "load");
+    const first = setup({ stateDir, bundled: [bundled("crashy", { describe: () => ({}) }), bundled("thrower", { describe: () => { throw new Error("x"); } })] });
+    await start(first.host, on("crashy", "thrower"));
+    expect(view(first.host, "crashy").state).toBe("active");
+    expect(JSON.parse(readFileSync(markerPath(stateDir), "utf8")).plugins).toEqual({});
+  });
+
+  test("an attributed exit before the start finished counts for that plugin only", () => {
+    const stateDir = tempDir();
+    const dying = new StartMarker(markerPath(stateDir), 301);
+    dying.enter("innocent", "activate");
+    dying.enter("guilty", "load");
+    dying.died("guilty");
+    const again = new StartMarker(markerPath(stateDir), 302);
+    again.enter("guilty", "describe");
+    again.died("guilty");
+    const now = new StartMarker(markerPath(stateDir), 303);
+    now.settle();
+    expect(now.stopped("guilty")?.reason).toContain("during describe");
+    expect(now.stopped("innocent")).toBeUndefined();
+  });
+
+  test("two quick exits after starts: named plugins kept off, or else every local plugin running at both", () => {
+    const stateDir = tempDir();
+    let at = 1_000_000;
+    for (const pid of [401, 402]) new StartMarker(markerPath(stateDir), pid, () => at).exited([], ["notes", "other"]);
+    at += 60_000;
+    const next = new StartMarker(markerPath(stateDir), 403, () => at);
+    expect(next.settle()).toEqual(["notes", "other"]);
+    expect(next.stopped("notes")?.reason).toBe("Household stopped twice soon after starting; local plugins are kept off until you turn them on again");
+    const named = tempDir();
+    for (const pid of [501, 502]) new StartMarker(markerPath(named), pid, () => at).exited(pid === 502 ? ["chatty"] : [], ["notes"]);
+    const after = new StartMarker(markerPath(named), 503, () => at);
+    expect(after.settle()).toEqual(["chatty"]);
+    expect(after.stopped("notes")).toBeUndefined();
+  });
+
+  test("an error a plugin's code threw after the start fails that plugin alone", async () => {
+    const { host } = setup({ bundled: [bundled("ticker", { activate: () => undefined }), bundled("calm", { activate: () => undefined })] });
+    await start(host, on("ticker", "calm"));
+    await host.strayError("ticker", new Error("from a timer"));
+    expect(view(host, "ticker")).toMatchObject({ state: "failed" });
+    expect(view(host, "ticker").reason).toMatch(/^an error nothing handled failed \(ref /);
+    expect(view(host, "calm").state).toBe("active");
+  });
+});
+
+describe("turning a local plugin on again while Household runs (§3.3)", () => {
+  test("its code changed since it was loaded: a restart is asked for", async () => {
+    const { host, stateDir, records } = setup();
+    const folder = addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined;\n" });
+    await start(host, on("notes"));
+    await host.reconcile({});
+    writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined; // new\n");
+    records.put({ ...records.get("notes")!, digest: digestPluginFolder(folder) });
+    await host.reconcile(on("notes"));
+    expect(view(host, "notes")).toMatchObject({ state: "failed", reason: "its code changed since Household loaded it: restart Household to load the new code" });
+  });
+
+  test("a plugin's section that does not parse fails it, the YAML as written", async () => {
+    const { host } = setup({ bundled: [bundled("tuned", { activate: () => undefined }, { settings: { type: "object", properties: { level: { type: "integer", maximum: 3 } } } })] });
+    await start(host, { tuned: { enabled: true, settings: { level: 9 } } });
+    expect(view(host, "tuned")).toMatchObject({ state: "failed", reason: "its settings in household.yaml: its setting level must be at most 3" });
+    const other = setup({ bundled: [bundled("tuned", { activate: () => undefined })] });
+    await start(other.host, { tuned: "on" });
+    expect(view(other.host, "tuned")).toMatchObject({ state: "failed", reason: "its section in household.yaml must be a map (enabled, settings)" });
+  });
+
+  test("a bundled plugin's defaultEnabled is honoured; a local one starts off", async () => {
+    const { host, stateDir, records } = setup({ bundled: [bundled("builtin", { activate: () => undefined }, { defaultEnabled: true })] });
+    addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined;\n" }, { defaultEnabled: true });
+    await start(host, {});
+    expect(view(host, "builtin")).toMatchObject({ state: "active", enabled: true });
+    expect(view(host, "notes")).toMatchObject({ state: "disabled", enabled: false });
+  });
+});
+
