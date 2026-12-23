@@ -106,7 +106,7 @@ function setup(
     return options.answer?.(signal);
   };
   const clock = fakeClock();
-  const delivery = new Delivery(log, () => options.exec ?? (async () => ({ ok: true, output: "" })), store, (update) => updates.push(update), ask, timing, clock, undefined, options.memory, options.attachments, options.sanitizeEvent, options.deliveryPolicy, undefined, options.incarnation);
+  const delivery = new Delivery({ events: log, execIn: () => options.exec ?? (async () => ({ ok: true, output: "" })), store, report: (update) => updates.push(update), askPerson: ask, timing, clock, memoryContext: options.memory, attachments: options.attachments, sanitizeEvent: options.sanitizeEvent, deliveryPolicy: options.deliveryPolicy, incarnationOf: options.incarnation });
   const pet = { house: "work", pet: "sibling", agent, model: "m", key: "k", keyUse: { kind: "test", env: {}, wire: [] } };
   delivery.setPets([pet]);
   const post = (event: AgentEvent) => delivery.onPayload("work", "sibling", event);

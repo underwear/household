@@ -779,40 +779,40 @@ export async function startDaemon(deps: DaemonDeps) {
   /** The web chat's press key (`pressState`): this daemon's, made once at its start, never kept. */
   const chatStateKey = new Uint8Array(randomBytes(32));
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
-  const delivery = new Delivery(
+  const delivery = new Delivery({
     events,
-    (house, pet) => pets.exec(house, pet),
-    messages,
-    (update) => {
+    execIn: (house, pet) => pets.exec(house, pet),
+    store: messages,
+    report: (update) => {
       scouts.activity(update);
       chat.onDelivery(update);
       if (update.kind === "delivered" && update.messages.some(message => message.origin === "chat")) sideworkers.humanMessage(update.house, update.pet);
     },
-    (house, pet, dialog, signal) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal)),
-    undefined, undefined, deps.crons ? () => timezone : undefined,
+    askPerson: (house, pet, dialog, signal) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal)),
+    timezone: deps.crons ? () => timezone : undefined,
     // Core memory, then the house's scouts: each part's revision in one, so a change to either sends both again.
-    (house, pet) => {
+    memoryContext: (house, pet) => {
       if (scouts.isScout({house,pet})) return {revision:0,text:""};
       const notes = memory?.context(house,pet);
       // Only pets call scouts: a sideworker gets its memory without them.
       const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find(each => each.name === house) ?? {}, pet);
       return { revision: `${notes?.revision ?? "-"}:${Bun.hash(list)}`, text: (notes?.text ?? "") + list };
     },
-    new AttachmentFetcher((house, place, attachment, signal) => chat.download(house, place, attachment, signal), inboxes, events, () => timezone, undefined, (house, pet) => {
+    attachments: new AttachmentFetcher((house, place, attachment, signal) => chat.download(house, place, attachment, signal), inboxes, events, () => timezone, undefined, (house, pet) => {
       // A scout's home is in its run's storage, not among the pets' homes.
       const scout = placed.find(p => p.house === house && p.pet === pet)?.scout;
       return scout ? scoutInbox(scout) : undefined; // home-paths: a scout run's own storage, no bot's home
     }, botError, (house, pet) => homeAccess.capture(house, pet)),
-    (house, pet, event) => logSafeAgentEvent(event, text => scouts.redact(house, pet, text), () => [...savedSecrets(), ...scouts.secretValues(house, pet), ...liveSubscriptionTokens()]),
-    (house, pet) => {
+    sanitizeEvent: (house, pet, event) => logSafeAgentEvent(event, text => scouts.redact(house, pet, text), () => [...savedSecrets(), ...scouts.secretValues(house, pet), ...liveSubscriptionTokens()]),
+    deliveryPolicy: (house, pet) => {
       const worker = sideworkers.worker(house, pet);
       // Checked again right before each submission: nothing goes to an agent being deleted.
       return { blocked: !!(worker?.starting || worker?.closing) || !active.name(house, pet), ...(worker ? { firstRef: sideworkerTaskRef(worker) } : {}) };
     },
-    botError,
+    botErrors: botError,
     // Each mailbox is its incarnation's: an outcome that comes back after a deletion retired it settles nothing.
-    (house, pet) => records.incarnations.current(house, pet)?.id,
-  );
+    incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
+  });
   const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands() });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
