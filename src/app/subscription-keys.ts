@@ -5,17 +5,10 @@ import type { PlacedPet } from "./agents";
 import { keySecret } from "./gateway";
 import { petKeys } from "./keys";
 import type { House } from "../core/household";
+import type { Keeper } from "../core/credential-source";
 
-/** What a keeper is given: the keys naming its harness's sign-ins that bots run on, and where their tokens go. */
-export interface KeeperOptions {
-  keys: AgentKey[];
-  /** A key's current token for the gateway; undefined when it has none any more. */
-  onToken(name: string, token: string | undefined): void | Promise<void>;
-  /** Fixed text only, never what the provider or the harness said. */
-  log?(text: string): void;
-}
-/** Keeps a harness's sign-ins' tokens fresh, the first ones ready when it resolves, until it is stopped. */
-export type Keeper = (options: KeeperOptions) => Promise<{ stop(): void }>;
+/** A credential source's keeper (`LiveCredentialSource.refresh`): given its keys bots run on, it publishes their tokens. */
+export type { Keeper, KeeperOptions } from "../core/credential-source";
 
 /** A reload stages credentials before publishing policy; failed reloads keep the previous watcher. */
 export class SubscriptionKeys {
@@ -26,7 +19,10 @@ export class SubscriptionKeys {
   constructor(
     private readonly directory: string,
     private readonly log: (text: string) => void,
-    /** By harness name, the keeper of its sign-ins; a harness with none: its keys stay without a token. */
+    /**
+     * By harness name, the keeper of its sign-ins (its credential source's, `keepersOf`); a harness with none: no
+     * source keeps its keys, which stay without a token, their hosts closed.
+     */
     private readonly keepers: ReadonlyMap<string, Keeper>,
   ) {}
 

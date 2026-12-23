@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
 import type { Contact, FoundGroup, WatchBot } from "../core/onboarding";
 import { NotFoundError } from "../infra/config-store";
-import type { DeviceLogin } from "./codex-login";
+import type { DeviceLogin } from "../core/credential-source";
 
 /** How long the web's setup keeps a sign-in or a wait for a first message it is no longer asked about. */
 const KEPT_MS = 20 * 60_000;
