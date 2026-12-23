@@ -383,7 +383,8 @@ export class PetPlane {
   private readonly mine: string;
 
   /** A pet's instruction link moved (`prepareInstructions`): it is told, once, as the move happens. */
-  instructionsMoved?: (house: string, pet: string, path: string, retired: readonly string[]) => void;
+  private instructionsMoved: (house: string, pet: string, path: string, retired: readonly string[]) => void = () => {};
+  onInstructionsMoved(callback: (house: string, pet: string, path: string, retired: readonly string[]) => void) { this.instructionsMoved = callback; }
 
   /** What it reports for `house logs` (the daemon's event log): an instruction link it moved, a volume it left out. */
   private log: Pick<EventLog, "info" | "error"> = { info: () => {}, error: () => {} };
@@ -401,14 +402,16 @@ export class PetPlane {
    * A launch of the pet took effect (made, started, adopted as it runs, or restarted), on what it was placed with: what
    * it runs on from now on. Never for one put off or failed.
    */
-  onLaunched?: (placed: PlacedPet) => void;
+  private launchedAs: (placed: PlacedPet) => void = () => {};
+  onLaunched(callback: (placed: PlacedPet) => void) { this.launchedAs = callback; }
 
   /**
    * Whether the pet is still to run, asked right before a reconcile prepares and launches it: what is placed may have
    * shrunk since the reconcile began (a credential update inside another pet's launch). One that is not is left as it
    * is: the reload that follows stops it.
    */
-  mayLaunch?: (house: string, pet: string) => boolean;
+  private mayLaunch: (house: string, pet: string) => boolean = () => true;
+  onLaunchGate(gate: (house: string, pet: string) => boolean) { this.mayLaunch = gate; }
 
   constructor(
     private readonly runtime: ExecutionRuntime,
@@ -623,10 +626,10 @@ export class PetPlane {
         if (current) await this.progress.run("configuring VM resources", async () => this.runtime.configureResources?.(name, petResources(placed)), placed);
         continue; // Retain the VM and disks; do not build or start disabled pets.
       }
-      if (this.mayLaunch && !this.mayLaunch(placed.house, placed.pet)) continue;
+      if (!this.mayLaunch(placed.house, placed.pet)) continue;
       // The commit guard of its launch (`CommitGuard`): asked synchronously right before each irreversible step, down to
       // the runtime's start of its agent.
-      const still = () => !this.mayLaunch || this.mayLaunch(placed.house, placed.pet);
+      const still = () => this.mayLaunch(placed.house, placed.pet);
       const moved = await this.progress.run("preparing instructions", () => this.prepareInstructions(placed), placed);
       /** Not launched after all (it lapsed while it was prepared): its moved instructions are still said. */
       const skipped = () => { moved?.(); };
@@ -760,7 +763,7 @@ export class PetPlane {
   private async launch(name: string, vm: PetVm, how: () => Promise<unknown>, placed: PlacedPet): Promise<void> {
     await how();
     this.launched.set(name, launchOf(vm));
-    this.onLaunched?.(placed);
+    this.launchedAs(placed);
   }
 
   /** Gives a stopped VM its new launch configuration, if it changed; it applies when the VM starts. */
@@ -845,7 +848,7 @@ export class PetPlane {
       const { retired = [] } = await this.instructions.read(placementHome(placed.house, placed.pet), target, overrides, [...new Set(others)]);
       if (retired.length) {
         this.note("info", `bot ${placed.house}/${placed.pet}: instructions now linked at ~/${target}; retired ${retired.map(path => `~/${path}`).join(", ")}`);
-        return () => this.instructionsMoved?.(placed.house, placed.pet, target, retired);
+        return () => this.instructionsMoved(placed.house, placed.pet, target, retired);
       }
     } catch (error) { this.note("error", `bot ${placed.house}/${placed.pet}: instructions unavailable: ${(error as Error).message}`); }
     return undefined;
