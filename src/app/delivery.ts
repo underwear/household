@@ -135,8 +135,9 @@ export class Delivery {
   /** Bots waiting to be relaunched once idle (`atIdle`), and whether their delivery is held for it now. */
   private readonly idleWaiters = new Map<string, { waiter: { idle: () => void; held: boolean }; release: () => void }>();
   /**
-   * What mailboxes made before the chat routes to them (`setPets` with `flush: false`) failed as interrupted: told
-   * only once the chat knows the bots' places (`tellInterrupted`), never into none.
+   * What mailboxes made before the chat routes to them (`setPets` with `flush: false`) found interrupted: failed and
+   * told only once the chat knows the bots' places (`tellInterrupted`), never into none. Until then they stay as they
+   * are in the store, so a start that fails before that leaves them for the next one to tell.
    */
   private untold: Extract<DeliveryUpdate, { kind: "failed" }>[] = [];
 
@@ -193,8 +194,8 @@ export class Delivery {
    * until it is placed). A bot placed again resumes on its own mailbox, once its restart lets it (`resume`); queued inbox
    * events no longer `eligible` for it are taken out first, never given to it (and only then: a held bot's are kept).
    * `frozen`: the paused workspaces, whose mailboxes all stay, held, whatever the config lists. `flush: false` makes the mailboxes
-   * without sending anything yet (`retry` starts each), nor telling what failed as interrupted (`tellInterrupted` does): a
-   * reload makes them before the chat routes to them.
+   * without sending anything yet (`retry` starts each), nor failing and telling what was interrupted: each mailbox made so,
+   * held ones too, defers that to `tellInterrupted`. A reload makes them before the chat routes to them.
    */
   setPets(pets: PlacedPet[], held: readonly { house: string; pet: string; agent?: PlacedPet["agent"] }[] = [], options: { flush?: boolean; eligible?: (house: string, pet: string, message: Message) => boolean; frozen?: ReadonlySet<string> } = {}): void {
     const flush = options.flush !== false;
@@ -258,9 +259,11 @@ export class Delivery {
     this.restore(house, pet, box, unfinished.filter((message) => message.status === "received"));
     const interrupted = unfinished.filter((message) => message.status !== "received" && message.status !== "rejected");
     if (flush) this.fail(house, pet, interrupted, "interrupted");
-    else if (interrupted.length > 0) {
-      for (const message of interrupted) this.mark(message, "failed");
-      this.untold.push({ kind: "failed", house, pet, messages: interrupted, why: "interrupted" });
+    else {
+      // Each once: a mailbox made again meanwhile (its bot removed and added back) finds the same ones still there.
+      const held = new Set(this.untold.flatMap((update) => update.messages.map((message) => message.id)));
+      const fresh = interrupted.filter((message) => !held.has(message.id));
+      if (fresh.length > 0) this.untold.push({ kind: "failed", house, pet, messages: fresh, why: "interrupted" });
     }
     if (box.inbox.size > 0) this.events.info(`bot ${house}/${pet}: ${box.inbox.size} queued message(s) from before the restart`);
     if (flush) void this.flush(house, pet);
@@ -546,13 +549,16 @@ export class Delivery {
   }
 
   /**
-   * The chat routes to the mailboxes now (it has the bots' places): what failed as interrupted as they were made is
-   * told, each once.
+   * The chat routes to the mailboxes now (it has the bots' places): what was found interrupted as they were made fails
+   * now and is told, each once; one whose status changed meanwhile (its bot's deletion failed it) is neither.
    */
   tellInterrupted(): void {
     const untold = this.untold;
     this.untold = [];
-    for (const update of untold) this.report(update);
+    for (const update of untold) {
+      const failed = update.messages.filter((message) => this.mark(message, "failed"));
+      if (failed.length > 0) this.report({ ...update, messages: failed });
+    }
   }
 
   /** Reconsider queued messages after a startup policy changes, without changing suspension state. */
