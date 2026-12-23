@@ -370,7 +370,7 @@ export const EXPORTED_UNKNOWN = "Exported while it was being carried out: it may
 /**
  * An export's copy of the database (`path`, the staging snapshot), scrubbed so that it never carries a waiting change
  * (p2-design.md §3): one being prepared or waiting is cancelled, one under way unknown, and none keeps its basis (what
- * was shown and would be done, its blobs' hashes: blobs are never exported). The run lineage still cancels anything
+ * was shown and would be done, its blobs' hashes: blobs are never exported), its parameters or its data (a preview). The run lineage still cancels anything
  * waiting a copy restored from elsewhere carries. How many were scrubbed; none when the copy has no approvals.
  */
 export function scrubExportedApprovals(path: string, now: number): number {
@@ -378,8 +378,9 @@ export function scrubExportedApprovals(path: string, now: number): number {
   try {
     if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'approvals'").get()) return 0;
     const scrubbed = db.transaction(() => {
-      const waiting = db.run("UPDATE approvals SET state = 'cancelled', detail = ?, basis = NULL, updated_at = ?, ended_at = ? WHERE state IN ('preparing', 'pending')", [EXPORTED_DETAIL, now, now]).changes;
-      const underWay = db.run("UPDATE approvals SET state = 'unknown', detail = ?, basis = NULL, updated_at = ?, ended_at = ? WHERE state = 'executing'", [EXPORTED_UNKNOWN, now, now]).changes;
+      // Nor what it would send in any other column: its parameters and what is kept with it (a preview) go too.
+      const waiting = db.run("UPDATE approvals SET state = 'cancelled', detail = ?, basis = NULL, params = 'null', data = '{}', updated_at = ?, ended_at = ? WHERE state IN ('preparing', 'pending')", [EXPORTED_DETAIL, now, now]).changes;
+      const underWay = db.run("UPDATE approvals SET state = 'unknown', detail = ?, basis = NULL, params = 'null', data = '{}', updated_at = ?, ended_at = ? WHERE state = 'executing'", [EXPORTED_UNKNOWN, now, now]).changes;
       return waiting + underWay;
     })();
     // Rewritten whole: what the scrubbed bases held never survives in the copy's free pages.

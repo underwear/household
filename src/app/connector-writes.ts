@@ -212,8 +212,12 @@ export function connectorWriteResult(write: ConnectorWriteView, at: Date, timezo
 function endLine(card: ReturnType<typeof cardOf>, write: ConnectorWriteView, at: Date, timezone?: string): string {
   const result = writeResult(write, at);
   const outcome = card.outcome(result, at, timezone, write.detail);
-  const line = result === "done" && write.note !== undefined ? `${outcome}; ${write.note}` : outcome;
-  const where = decidedWhere(write.decidedIn);
+  return decidedAt(result === "done" && write.note !== undefined ? `${outcome}; ${write.note}` : outcome, write.decidedIn);
+}
+
+/** A card's line with where it was decided, when that was not on the card («… · decided in the admin»). */
+function decidedAt(line: string, via: ConnectorWriteView["decidedIn"]): string {
+  const where = decidedWhere(via);
   return where === undefined ? line : `${line} · decided ${where}`;
 }
 
@@ -231,7 +235,7 @@ export function closingCard(write: ConnectorWriteView, record: StoredApproval, r
   // elsewhere, withdrawn): that reason, never «the request closed». Ended by a stop: «Household restarted» (`endLine`).
   const reason = record.state === "cancelled" && record.detail !== undefined && record.endReason !== "not-durable" && record.endReason !== "preparing";
   const line = isWaiting(record) ? waitingLine(record, run)
-    : reason ? `${card.outcome("denied")}: ${oneLine(record.detail!)}`
+    : reason ? decidedAt(`${card.outcome("denied")}: ${oneLine(record.detail!)}`, write.decidedIn)
     : endLine(card, write, at, timezone);
   return { text: `${card.body}\n\n${html(line)}`, line };
 }
@@ -616,7 +620,9 @@ export class ConnectorWrites {
    */
   previewOf(record: StoredApproval): ApprovalPreview | undefined {
     const w = writeOf(record);
-    if (!w) return undefined;
+    // A durable change whose basis is gone (an export scrubbed it) has no words of its own left: never its
+    // parameters shown as fields instead.
+    if (!w || (record.durable && w.preview === undefined)) return undefined;
     return basisPreview(record) ?? w.preview ?? genericPreview(view(w));
   }
   /** Its card says how the change ended; a card that cannot be written to keeps its answer. */

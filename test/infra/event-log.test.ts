@@ -77,9 +77,10 @@ test("the event log's files are its owner's alone (0600): made so, an older one 
     for (let n = 0; n < 5; n++) log.info(`line ${n} ${"x".repeat(60)}`);
     await log.infoAsync("async line");
     expect([mode(path), mode(`${path}.1`)]).toEqual([0o600, 0o600]);
-    // One an older Household made readable by others: tightened at the next start.
+    // Ones an older Household made readable by others, its old generations too: tightened at the next start.
     chmodSync(path, 0o644);
-    new EventLog(path, () => {}).info("again");
-    expect(mode(path)).toBe(0o600);
+    chmodSync(`${path}.1`, 0o644);
+    new EventLog(path, () => {}, { maxBytes: 200, keep: 2 }).info("again");
+    expect([mode(path), mode(`${path}.1`)]).toEqual([0o600, 0o600]);
   } finally { process.umask(umask); }
 });
