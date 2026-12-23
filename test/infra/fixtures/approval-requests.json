@@ -432,5 +432,181 @@
       "date": "Sat, 14 Nov 2026 10:02:00 GMT",
       "seed": "seed:drafts.save#0"
     }
+  },
+  "connector:slack/chat.postMessage@1#0": {
+    "method": "POST",
+    "url": "https://slack.com/api/chat.postMessage",
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": "{\"channel\":\"C123\",\"text\":\"Hello\",\"unfurl_links\":false,\"unfurl_media\":false}"
+  },
+  "connector:slack/chat.postMessage@1#1": {
+    "method": "POST",
+    "url": "https://slack.com/api/chat.postMessage",
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": "{\"channel\":\"C123\",\"text\":\"Привет \\\"there\\\"\\nline two\",\"thread_ts\":\"1700000000.000100\",\"unfurl_links\":false,\"unfurl_media\":false}"
+  },
+  "connector:slack/files.upload@1#0": {
+    "start": {
+      "method": "POST",
+      "url": "https://slack.com/api/files.getUploadURLExternal",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "body": "filename=demo.mp4&length=18"
+    },
+    "complete": {
+      "title": "demo.mp4"
+    }
+  },
+  "connector:slack/files.upload@1#1": {
+    "start": {
+      "method": "POST",
+      "url": "https://slack.com/api/files.getUploadURLExternal",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "body": "filename=%D0%9E%D1%82%D1%87%D1%91%D1%82.pdf&length=8&alt_txt=A+chart"
+    },
+    "complete": {
+      "title": "Report",
+      "channel_id": "C123",
+      "thread_ts": "1700000000.000100",
+      "initial_comment": "See attached"
+    }
+  },
+  "connector:slack/reactions.add@1#0": {
+    "method": "POST",
+    "url": "https://slack.com/api/reactions.add",
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": "{\"channel\":\"C123\",\"timestamp\":\"1700000000.000100\",\"name\":\"thumbsup\"}"
+  },
+  "connector:slack/reactions.remove@1#0": {
+    "method": "POST",
+    "url": "https://slack.com/api/reactions.remove",
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": "{\"channel\":\"C123\",\"timestamp\":\"1700000000.000100\",\"name\":\"+1\"}"
+  },
+  "connector:slack/chat.update@1#0": {
+    "method": "POST",
+    "url": "https://slack.com/api/chat.update",
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": "{\"channel\":\"C123\",\"ts\":\"1700000000.000100\",\"text\":\"Edited\"}"
+  },
+  "connector:slack/chat.delete@1#0": {
+    "method": "POST",
+    "url": "https://slack.com/api/chat.delete",
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": "{\"channel\":\"C123\",\"ts\":\"1700000000.000100\"}"
+  },
+  "connector:slack/conversations.open@1#0": {
+    "method": "POST",
+    "url": "https://slack.com/api/conversations.open",
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": "{\"users\":\"U123\",\"return_im\":true}"
+  },
+  "connector:slack/conversations.open@1#1": {
+    "method": "POST",
+    "url": "https://slack.com/api/conversations.open",
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": "{\"users\":\"U123,W456\",\"return_im\":false}"
+  },
+  "connector:slack/conversations.mark@1#0": {
+    "method": "POST",
+    "url": "https://slack.com/api/conversations.mark",
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": "{\"channel\":\"D123\",\"ts\":\"1700000000.000100\"}"
+  },
+  "connector:whatsapp/messages.send@1#0": {
+    "call": "sendText",
+    "to": "+34 611 222 333",
+    "text": "Hi"
+  },
+  "connector:whatsapp/messages.send@1#1": {
+    "call": "sendText",
+    "to": "123-456@g.us",
+    "text": "Куплю \"молоко\"\nи хлеб",
+    "quoted": {
+      "id": "m1",
+      "fromMe": false,
+      "sender": "34611222333@s.whatsapp.net",
+      "text": "Купи молоко"
+    }
+  },
+  "connector:whatsapp/messages.send@1#2": {
+    "call": "sendText",
+    "to": "34611222333@s.whatsapp.net",
+    "text": "Done",
+    "quoted": {
+      "id": "m2",
+      "fromMe": true,
+      "text": ""
+    }
+  },
+  "connector:whatsapp/files.send@1#0": {
+    "call": "sendFile",
+    "to": "+34 611 222 333",
+    "file": {
+      "name": "plan.pdf",
+      "mimetype": "application/pdf",
+      "size": 8,
+      "sha256": "86edbaa24831badfa0a8b04bb410141e2ee4182b6d0014493fe262a7a331c20b"
+    }
+  },
+  "connector:whatsapp/files.send@1#1": {
+    "call": "sendFile",
+    "to": "123-456@g.us",
+    "file": {
+      "name": "photo.jpg",
+      "mimetype": "image/jpeg",
+      "size": 4,
+      "sha256": "f4dc1c96a30fbdeb2a15cb6d4229469fff36c0266dc0c346599093c24d4c0a01"
+    },
+    "caption": "Вот"
+  },
+  "connector:whatsapp/messages.react@1#0": {
+    "call": "react",
+    "chat": "34611222333@s.whatsapp.net",
+    "target": {
+      "id": "m1",
+      "fromMe": false
+    },
+    "emoji": "👍"
+  },
+  "connector:whatsapp/messages.react@1#1": {
+    "call": "react",
+    "chat": "123-456@g.us",
+    "target": {
+      "id": "g",
+      "fromMe": false,
+      "sender": "34611222333@s.whatsapp.net"
+    },
+    "emoji": ""
+  },
+  "connector:whatsapp/messages.react@1#2": {
+    "call": "react",
+    "chat": "+34611222333",
+    "target": {
+      "id": "unseen-1",
+      "fromMe": false
+    },
+    "emoji": "❤️"
   }
 }

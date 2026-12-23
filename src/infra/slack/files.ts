@@ -1,4 +1,4 @@
-import { SlackReadError, slackRead, slackWrite, type SlackFetch } from "./client";
+import { SlackReadError, slackRead, slackSend, slackWrite, slackWriteRequest, type SlackFetch, type SlackWire } from "./client";
 import { inboxFileName } from "../../core/attachment";
 
 export const SLACK_FILE_MAX_BYTES = 50 * 1024 * 1024;
@@ -65,11 +65,23 @@ export async function slackDownload(fetcher: SlackFetch, token: string, file: st
   }
 }
 export interface SlackUploadParams { filename: string; title?: string; channel_id?: string; thread_ts?: string; initial_comment?: string; alt_txt?: string }
-export async function slackUpload(fetcher: SlackFetch, token: string, params: SlackUploadParams, bytes: Uint8Array, signal: AbortSignal) {
+/**
+ * An upload as it goes out, all but its token and the file's bytes: the request that asks Slack for an upload URL
+ * (`start`, its length the file's), and what the upload is completed with besides the file id Slack answers (`complete`).
+ */
+export interface SlackUploadWire { start: SlackWire; complete: { title: string; channel_id?: string; thread_ts?: string; initial_comment?: string } }
+/** An upload of `length` bytes as `params` describe it: the same parameters and length give the same requests. */
+export function slackUploadRequest(params: SlackUploadParams, length: number): SlackUploadWire {
+  return {
+    start: slackWriteRequest("files.getUploadURLExternal", { filename: params.filename, length, alt_txt: params.alt_txt }),
+    complete: { title: params.title ?? params.filename, ...(params.channel_id !== undefined ? { channel_id: params.channel_id } : {}), ...(params.thread_ts !== undefined ? { thread_ts: params.thread_ts } : {}), ...(params.initial_comment !== undefined ? { initial_comment: params.initial_comment } : {}) },
+  };
+}
+export async function slackUpload(fetcher: SlackFetch, token: string, request: SlackUploadWire, bytes: Uint8Array, signal: AbortSignal) {
   if (!bytes.length || bytes.length > SLACK_FILE_MAX_BYTES) throw new SlackReadError("invalid_file_size");
   signal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
   signal.throwIfAborted();
-  const { data } = await slackWrite(fetcher, token, "files.getUploadURLExternal", { filename: params.filename, length: bytes.length, alt_txt: params.alt_txt }, signal);
+  const { data } = await slackSend(fetcher, token, request.start, signal);
   signal.throwIfAborted();
   const url = fileURL(data.upload_url, true);
   if (typeof data.file_id !== "string" || !/^F[A-Z0-9]+$/.test(data.file_id)) throw new SlackReadError("invalid_response");
@@ -78,5 +90,6 @@ export async function slackUpload(fetcher: SlackFetch, token: string, params: Sl
   await checkStatus(response);
   await response.body?.cancel();
   signal.throwIfAborted();
-  return slackWrite(fetcher, token, "files.completeUploadExternal", { files: [{ id: data.file_id, title: params.title ?? params.filename }], channel_id: params.channel_id, thread_ts: params.thread_ts, initial_comment: params.initial_comment }, signal);
+  const { title, ...share } = request.complete;
+  return slackWrite(fetcher, token, "files.completeUploadExternal", { files: [{ id: data.file_id, title }], ...share }, signal);
 }

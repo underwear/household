@@ -3,6 +3,8 @@ import type { ApprovalBlob } from "../../src/core/approval-records";
 import { googleRequest, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS, GOOGLE_PROVIDER } from "../../src/infra/google/operations";
 import { microsoftRequest, MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
 import { MAIL_APPROVAL_OPERATIONS } from "../../src/infra/mail/operations";
+import { SLACK_APPROVAL_OPERATIONS, SLACK_PROVIDER } from "../../src/infra/slack/operations";
+import { WHATSAPP_APPROVAL_OPERATIONS } from "../../src/infra/whatsapp/operations";
 
 /** Arguments for every Google operation: the bare minimum, and one with every field its request is built from. */
 export const GOOGLE_SAMPLES: Record<keyof typeof GOOGLE_OPERATIONS, Record<string, unknown>[]> = {
@@ -76,6 +78,18 @@ export const MICROSOFT_SAMPLES: Record<keyof typeof MICROSOFT_OPERATIONS, Record
   "todo.checklistItems.delete": [{ listId: "l-23", taskId: "t-12", checklistItemId: "c-3" }],
 };
 
+/** Arguments for every Slack write: the bare minimum, and one with every field its request is built from. */
+export const SLACK_WRITE_SAMPLES: Record<string, Record<string, unknown>[]> = {
+  "chat.postMessage": [{ channel: "C123", text: "Hello" }, { channel: "C123", text: "Привет \"there\"\nline two", thread_ts: "1700000000.000100", unfurl_links: false, unfurl_media: false }],
+  "files.upload": [{ path: "clips/demo.mp4" }, { path: "report.pdf", filename: "Отчёт.pdf", title: "Report", channel_id: "C123", thread_ts: "1700000000.000100", initial_comment: "See attached", alt_txt: "A chart" }],
+  "reactions.add": [{ channel: "C123", timestamp: "1700000000.000100", name: "thumbsup" }],
+  "reactions.remove": [{ channel: "C123", timestamp: "1700000000.000100", name: "+1" }],
+  "chat.update": [{ channel: "C123", ts: "1700000000.000100", text: "Edited" }],
+  "chat.delete": [{ channel: "C123", ts: "1700000000.000100" }],
+  "conversations.open": [{ users: "U123" }, { users: "U123,W456", return_im: false }],
+  "conversations.mark": [{ channel: "D123", ts: "1700000000.000100" }],
+};
+
 /** One request as sent: its method, URL, headers and body, and the parameters it was built from. */
 export interface CapturedRequest { method: string; url: string; headers?: unknown; body?: unknown; params: unknown }
 
@@ -120,6 +134,24 @@ export const APPROVAL_SAMPLES: Record<string, { content: unknown; blobs: Approva
   "connector:mail/mailboxes.create": [{ content: { params: { mailbox: "Receipts" } }, blobs: [] }],
   "connector:mail/mailboxes.rename": [{ content: { params: { mailbox: "Receipts", destination: "Receipts 2026" } }, blobs: [] }],
   "connector:mail/drafts.save": [{ content: { params: { to: ["ann@example.test"], subject: "Draft", text: "Body" }, mailbox: "Drafts", messageId: "<draft-1@household.local>", date: "Sat, 14 Nov 2026 10:02:00 GMT" }, blobs: [] }],
+  "connector:slack/files.upload": [
+    { content: { path: "clips/demo.mp4" }, blobs: [blob("demo.mp4", "application/octet-stream", "not really a video")] },
+    { content: { path: "report.pdf", filename: "Отчёт.pdf", title: "Report", channel_id: "C123", thread_ts: "1700000000.000100", initial_comment: "See attached", alt_txt: "A chart" }, blobs: [blob("Отчёт.pdf", "application/octet-stream", "%PDF-1.7")] },
+  ],
+  "connector:whatsapp/messages.send": [
+    { content: { to: "+34 611 222 333", text: "Hi", name: "+34611222333", address: "+34611222333" }, blobs: [] },
+    { content: { to: "123-456@g.us", text: "Куплю \"молоко\"\nи хлеб", replyTo: { id: "m1", fromMe: false, sender: "34611222333@s.whatsapp.net", text: "Купи молоко" }, name: "Семья", address: "group 123-456@g.us" }, blobs: [] },
+    { content: { to: "34611222333@s.whatsapp.net", text: "Done", replyTo: { id: "m2", fromMe: true, text: "" }, name: "Мама", address: "+34611222333" }, blobs: [] },
+  ],
+  "connector:whatsapp/files.send": [
+    { content: { to: "+34 611 222 333", path: "outbox/plan.pdf", name: "+34611222333", address: "+34611222333" }, blobs: [blob("plan.pdf", "application/pdf", "%PDF-1.7")] },
+    { content: { to: "123-456@g.us", path: "outbox/photo.jpg", caption: "Вот", name: "Семья", address: "group 123-456@g.us" }, blobs: [blob("photo.jpg", "image/jpeg", "JPEG")] },
+  ],
+  "connector:whatsapp/messages.react": [
+    { content: { chat: "34611222333@s.whatsapp.net", messageId: "m1", emoji: "👍", target: { fromMe: false }, message: "Купи молоко", name: "Мама", address: "+34611222333" }, blobs: [] },
+    { content: { chat: "123-456@g.us", messageId: "g", emoji: "", target: { fromMe: false, sender: "34611222333@s.whatsapp.net" }, message: "who?", name: "Семья", address: "group 123-456@g.us" }, blobs: [] },
+    { content: { chat: "+34611222333", messageId: "unseen-1", emoji: "❤️", message: "unseen-1", name: "+34611222333", address: "+34611222333" }, blobs: [] },
+  ],
   "connector:google/drive.files.upload": [
     { content: { path: "docs/report.pdf", name: "report.pdf", contentType: "application/pdf" }, blobs: [blob("report.pdf", "application/pdf", "%PDF-1.7")] },
     { content: { path: "scan.png", name: "Scan", contentType: "image/png", parents: ["p-5"], description: "A scan" }, blobs: [blob("Scan", "image/png", "PNG")] },
@@ -132,9 +164,9 @@ export const APPROVAL_SAMPLES: Record<string, { content: unknown; blobs: Approva
  */
 export function captureApprovalRequests(): Record<string, unknown> {
   const result: Record<string, unknown> = {};
-  for (const descriptor of [...GOOGLE_APPROVAL_OPERATIONS, ...MICROSOFT_APPROVAL_OPERATIONS, ...MAIL_APPROVAL_OPERATIONS]) {
+  for (const descriptor of [...GOOGLE_APPROVAL_OPERATIONS, ...MICROSOFT_APPROVAL_OPERATIONS, ...MAIL_APPROVAL_OPERATIONS, ...SLACK_APPROVAL_OPERATIONS, ...WHATSAPP_APPROVAL_OPERATIONS]) {
     const own = APPROVAL_SAMPLES[`${descriptor.provider}/${descriptor.id}`];
-    const samples = own ?? ((descriptor.provider === GOOGLE_PROVIDER ? GOOGLE_SAMPLES : MICROSOFT_SAMPLES) as Record<string, unknown[]>)[descriptor.id]!.map((params) => ({ content: params, blobs: [] }));
+    const samples = own ?? ((descriptor.provider === GOOGLE_PROVIDER ? GOOGLE_SAMPLES : descriptor.provider === SLACK_PROVIDER ? SLACK_WRITE_SAMPLES : MICROSOFT_SAMPLES) as Record<string, unknown[]>)[descriptor.id]!.map((params) => ({ content: params, blobs: [] }));
     samples.forEach(({ content, blobs }, i) => {
       result[`${descriptor.provider}/${descriptor.id}@${descriptor.version}#${i}`] = descriptor.request(descriptor.content.parse(content), sampleSeed(descriptor.id, i), blobs);
     });

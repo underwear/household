@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { slackDownload, slackUpload, SLACK_FILE_MAX_BYTES } from "../../src/infra/slack/files";
+import { slackDownload, slackUpload, slackUploadRequest, SLACK_FILE_MAX_BYTES } from "../../src/infra/slack/files";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir } from "../helpers";
@@ -81,7 +81,7 @@ test("upload refuses an untrusted URL and never retries failed byte POST or comp
       }
       throw new Error("completion connection lost");
     };
-    await expect(slackUpload(fetcher, "secret", { filename: "file.bin" }, new Uint8Array([1]), signal())).rejects.toThrow();
+    await expect(slackUpload(fetcher, "secret", slackUploadRequest({ filename: "file.bin" }, 1), new Uint8Array([1]), signal())).rejects.toThrow();
     expect(calls).toBe(failure === "url" ? 1 : failure === "post" ? 2 : 3);
   }
 });
@@ -93,7 +93,7 @@ test("revocation between upload steps prevents the next side effect even if tran
       if (calls === abortAt) controller.abort();
       return calls === 1 ? Response.json({ ok: true, file_id: "F123", upload_url: "https://files.slack.com/upload/v1/test" }) : new Response("OK");
     };
-    await expect(slackUpload(fetcher, "secret", { filename: "file.bin" }, new Uint8Array([1]), controller.signal)).rejects.toThrow();
+    await expect(slackUpload(fetcher, "secret", slackUploadRequest({ filename: "file.bin" }, 1), new Uint8Array([1]), controller.signal)).rejects.toThrow();
     expect(calls).toBe(abortAt);
   }
 });
