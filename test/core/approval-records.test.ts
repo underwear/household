@@ -75,6 +75,18 @@ test("the transition table, every pair: only the moves of the model, nothing out
   expect(APPROVAL_STATES.filter((from) => canMove(from, "unknown") || canMove(from, "failed"))).toEqual(["executing"]);
 });
 
+test("a move follows its policy: an automatic change goes from preparing straight to executing and never waits; one asked about is executed only once it waited", () => {
+  const auto = record({ state: "preparing", policy: "auto" }), asked = record({ state: "preparing", policy: "approval" });
+  expect(move(auto, "executing", NOW).state).toBe("executing");
+  expect(() => move(auto, "pending", NOW)).toThrow("under its policy (auto)");
+  expect(move(asked, "pending", NOW).state).toBe("pending");
+  expect(() => move(asked, "executing", NOW)).toThrow("under its policy (approval)");
+  // Either may be cancelled while it is prepared; a waiting one is claimed whatever made it wait.
+  expect(move(auto, "cancelled", NOW).state).toBe("cancelled");
+  expect(move(asked, "cancelled", NOW).state).toBe("cancelled");
+  expect(move(record({ state: "pending", policy: "approval" }), "executing", NOW).state).toBe("executing");
+});
+
 test("a move gives a new record, the old untouched: its time, its detail when given, and its end once terminal; an illegal one throws", () => {
   const pending = record();
   const before = structuredClone(pending);
@@ -119,6 +131,7 @@ test("at a restart a waiting record is kept only from the run before, unexpired,
   expect(fate({ expiresAt: NOW })).toMatchObject({ fate: "end", state: "expired", reason: "expired" });
   expect(fate({ durable: false })).toMatchObject({ fate: "end", state: "cancelled", reason: "not-durable" });
   expect(fate({ basis: undefined })).toMatchObject({ fate: "end", state: "cancelled", reason: "not-durable" });
+  expect(fate({ incarnation: undefined })).toMatchObject({ fate: "end", state: "cancelled", reason: "no-incarnation" });
   expect(fate({}, { provider: (p) => p !== "connector:kind" })).toMatchObject({ fate: "end", state: "cancelled", reason: "no-provider" });
   const asked: unknown[] = [];
   expect(fate({ operationVersion: 2 }, { operation: (...args) => { asked.push(args); return false; } })).toMatchObject({ fate: "end", state: "cancelled", reason: "no-operation" });
@@ -128,6 +141,7 @@ test("at a restart a waiting record is kept only from the run before, unexpired,
   expect(fate({ run: "run-0", expiresAt: NOW - 1, durable: false }, { provider: () => false })).toMatchObject({ reason: "lineage" });
   expect(fate({ expiresAt: NOW - 1, durable: false }, { provider: () => false })).toMatchObject({ reason: "expired" });
   expect(fate({ durable: false }, { provider: () => false })).toMatchObject({ reason: "not-durable" });
+  expect(fate({ incarnation: undefined }, { provider: () => false })).toMatchObject({ reason: "no-incarnation" });
   expect(fate({}, { provider: () => false, operation: () => false, blobs: () => false })).toMatchObject({ reason: "no-provider" });
   // Every reason's words say nothing was done, but an execution's, which says it may have happened.
   for (const [reason, detail] of Object.entries(RESTART_DETAIL)) expect({ reason, says: reason === "executing" ? detail.includes("may have happened") : detail.includes("nothing was done") }).toEqual({ reason, says: true });
@@ -146,6 +160,9 @@ test("canonical JSON: keys sorted at every depth, undefined properties left out,
   expect(canonical({ b: 0, B: 0, 10: 0, 9: 0, "": 0 })).toBe('{"":0,"10":0,"9":0,"B":0,"b":0}');
   const bare = Object.assign(Object.create(null), { y: 1, x: 2 });
   expect(canonical(bare)).toBe('{"x":2,"y":1}');
+  // No Unicode normalization: the same word composed (NFC) and decomposed (NFD) gives other bytes, as the owner saw it.
+  expect(canonical({ name: "é".normalize("NFC") })).not.toBe(canonical({ name: "é".normalize("NFD") }));
+  expect(canonical("é".normalize("NFD"))).toBe(JSON.stringify("e\u0301"));
   // Round trip: it reads back as the same data.
   const value = { list: [1, "two", null, true, { nested: ["a"] }], text: "t" };
   expect(JSON.parse(canonical(value))).toEqual(value);
@@ -161,6 +178,18 @@ test("canonical JSON refuses what is not plain data rather than write it as some
   expect(() => canonical(10n)).toThrow("is a bigint");
   expect(() => canonical({ f: () => 1 })).toThrow("is a function");
   expect(() => canonical(undefined)).toThrow("the value is undefined");
+  // A hole of a sparse list is undefined (never written as `[1,,3]`); a list with other properties, or a symbol key, is no plain data.
+  const sparse = [1];
+  sparse[2] = 3;
+  expect(() => canonical(sparse)).toThrow("[1] is undefined");
+  const holed: number[] = [];
+  holed[2] = 1;
+  expect(() => canonical({ list: holed })).toThrow(".list[0] is undefined");
+  expect(() => canonical(Object.assign([1, 2], { extra: true }))).toThrow("is a list with other properties");
+  const tagged: unknown[] = [1];
+  Object.defineProperty(tagged, Symbol("tag"), { value: 1, enumerable: false });
+  expect(() => canonical(tagged)).toThrow("is a list with other properties");
+  expect(() => canonical({ a: 1, [Symbol("hidden")]: 2 })).toThrow("has a symbol key");
 });
 
 const basis = (over: Partial<ApprovalBasis> = {}): ApprovalBasis => ({
@@ -185,6 +214,11 @@ test("the basis: canonical, versioned, the same whatever order it was built in; 
   expect(text).toBe(canonical(JSON.parse(text)));
   const reordered = Object.fromEntries(Object.entries(basis()).reverse()) as unknown as ApprovalBasis;
   expect(basisOf(reordered)).toBe(text);
+  // Its fields only: nothing else of a wider object goes in, and nothing in it overrides the version.
+  const wider = { ...basis(), v: 2, state: "pending", secret: "x" } as unknown as ApprovalBasis;
+  expect(basisOf(wider)).toBe(text);
+  expect(JSON.parse(basisOf(wider)).v).toBe(1);
+  expect(Object.keys(JSON.parse(text)).sort()).toEqual(["account", "accountId", "agent", "blobs", "connection", "content", "house", "incarnation", "operation", "operationVersion", "preview", "provider", "v"]);
   // An absent incarnation reads as one left out, never as another value.
   expect(basisOf(basis({ incarnation: undefined }))).toBe(basisOf((({ incarnation: _, ...rest }) => rest)(basis()) as ApprovalBasis));
   const changes: Partial<ApprovalBasis>[] = [
