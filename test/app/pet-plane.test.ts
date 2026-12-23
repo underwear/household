@@ -1527,3 +1527,18 @@ test("a VM a backup holds: no lifecycle call is made for it (N6), a reconcile le
   await plane.reconcile({ wanted: pets });
   expect(runtime.containers.get("household.work.sibling")!.state).toBe("running");
 });
+
+test("a readiness check of a bot frozen for a backup draws no verdict, at once: not judged (no 60 s spin)", async () => {
+  const { runtime, plane } = setup(60_000);
+  await plane.reconcile({ wanted: [pets[0]!] });
+  let held = true;
+  plane.onBackupHeld((vm) => held && vm === "household.work.sibling");
+  const started = Date.now();
+  expect(await plane.awaitReady([pets[0]!])).toEqual([{ house: "work", pet: "sibling", ready: false, notJudged: true }]);
+  // Frozen while it is asked (an exec across the freeze): the same.
+  held = false;
+  const exec = runtime.exec.bind(runtime);
+  runtime.exec = async (...args) => ({ ...(await exec(...args)), ok: false, output: "", frozen: true as const });
+  expect(await plane.awaitReady([pets[0]!])).toEqual([{ house: "work", pet: "sibling", ready: false, notJudged: true }]);
+  expect(Date.now() - started).toBeLessThan(5_000);
+});

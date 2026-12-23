@@ -155,3 +155,11 @@ test("a spawn under a reused name, its kept home's lock taken while a hold of th
   await Promise.all([spawn, holding]);
   expect(order).toEqual(["spawn: lapsed", "copied"]);
 });
+
+test("one reload per hold, and only when something lapsed meanwhile: an export over many homes with nothing lapsing asks none", async () => {
+  const { holds, reloads } = setup();
+  for (const name of ["a", "b", "c", "d"]) await holds.hold({ kind: "home", house: "work", name }, async () => "x");
+  expect(reloads.length).toBe(0);
+  await holds.hold(HOME, async () => { holds.blocksAgent("work", "sibling"); holds.blocksVm(SIBLING); });
+  expect(reloads.length).toBe(1);
+});

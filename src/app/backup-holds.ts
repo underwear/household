@@ -75,6 +75,8 @@ interface Hold {
   frozen: { vm: string; lineage: string }[];
   /** Delivery pauses by bot, ended as each is resumed. */
   pauses: Map<string, { settled: Promise<void>; end(): void }>;
+  /** Something lapsed for it while it was held (a launch, a lifecycle call, a spawn, a deletion): a reload follows. */
+  lapsed: boolean;
 }
 
 export class BackupHolds {
@@ -86,29 +88,35 @@ export class BackupHolds {
 
   private targets(): HoldTarget[] { return [...this.held.values()].map((hold) => hold.target); }
 
+  /** `blocked`, noted: what a hold made lapse is taken up by the reload after it (and none follows a hold with none). */
+  private lapse(blocked: boolean): boolean {
+    if (blocked) for (const hold of this.held.values()) hold.lapsed = true;
+    return blocked;
+  }
+
   /** Whether a hold blocks agent `pet` of `house` (its mounts write a held target): its launch, stop and spawn lapse. */
   blocksAgent(house: string, pet: string): boolean {
     const known = this.deps.agents().find((agent) => agent.house === house && agent.pet === pet);
     const parent = known?.parent ?? this.deps.parentOf?.(house, pet);
     const agent: HeldAgent = { house, pet, ...(parent ? { parent } : {}), ...(known?.scout ? { scout: true } : {}) };
-    return this.targets().some((target) => writes(agent, target));
+    return this.lapse(this.targets().some((target) => writes(agent, target)));
   }
 
   /** Whether a sideworker of bot `parent` spawned now would write a held target (its bot's home, its workspace's skills). */
   blocksSpawn(house: string, parent: string): boolean {
-    return this.targets().some((target) => writes({ house, pet: "\0", parent }, target));
+    return this.lapse(this.targets().some((target) => writes({ house, pet: "\0", parent }, target)));
   }
 
   /** Whether VM `vm` (an agent's, by its name) is held: a target it writes is held, it is frozen, or its resume failed. */
   blocksVm(vm: string): boolean {
-    if (this.stuck.has(vm) || [...this.held.values()].some((hold) => hold.frozen.some((each) => each.vm === vm))) return true;
+    if (this.stuck.has(vm) || [...this.held.values()].some((hold) => hold.frozen.some((each) => each.vm === vm))) return this.lapse(true);
     const named = /^household\.([^.]+)\.([^.]+)$/.exec(vm);
     return !!named && this.blocksAgent(named[1]!, named[2]!);
   }
 
   /** Whether a home is held: a deletion of it, or of a sideworker's home in it, lapses until the reload after. */
   blocksHome(house: string, name: string): boolean {
-    return this.targets().some((target) => target.kind === "home" && target.house === house && target.name === name);
+    return this.lapse(this.targets().some((target) => target.kind === "home" && target.house === house && target.name === name));
   }
 
   /** What `house status` says: each target held now, since when; each VM whose resume failed. */
@@ -129,7 +137,7 @@ export class BackupHolds {
     const key = keyOf(target);
     if (this.held.has(key)) throw new HouseholdError(`${targetWords(target)} is being copied already`);
     // 1. Marked as it is asked, before any wait: what would write it lapses from now on (nothing waits on it).
-    const hold: Hold = { target, since: Date.now(), frozen: [], pauses: new Map() };
+    const hold: Hold = { target, since: Date.now(), frozen: [], pauses: new Map(), lapsed: false };
     this.held.set(key, hold);
     let unlock: (() => void) | undefined;
     try {
@@ -237,7 +245,8 @@ export class BackupHolds {
     for (const pause of hold.pauses.values()) pause.end();
     this.held.delete(key);
     unlock?.();
-    this.deps.askReload?.();
+    // A reload only for what lapsed meanwhile (an export of many homes asks none when nothing did).
+    if (hold.lapsed) this.deps.askReload?.();
   }
 
   private retry(vm: string, pause: { end(): void } | undefined): void {

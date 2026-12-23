@@ -611,7 +611,8 @@ up and writes its result on it once the change is over. Every interface lists co
   write it (msb's records, overlap by path) frozen and recorded; the copy made by the daemon into its own staging and
   streamed to the export (`/backup/save`); then re-checked and resumed. A command into a frozen VM, or one that ran
   across a freeze, is `frozen` (infra/freezes.ts), never a failure. Without a daemon the export holds by itself; a VM
-  started and stopped by hand within one copy is then not seen (documented).
+  started and stopped by hand within one copy is then not seen (documented). A hold that lands between a relaunch's stop and its start leaves
+  the bot stopped through the copy; the reload after the hold (one per hold, only when something lapsed) starts it.
 
 ## Instructions and built-in skills
 
