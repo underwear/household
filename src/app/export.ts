@@ -36,11 +36,12 @@ export async function exportHousehold(deps: BackupDeps, file?: string, signal?: 
   const { lock } = held;
   const lost = new AbortController();
   try {
-    if (held.previous) await cleanUpAfter(paths.stateDir, runtime, log, lock.nonce);
+    // What a backup that is gone left paused (a failed resume, a holder that died): resumed first, every time.
+    await cleanUpAfter(paths.stateDir, runtime, log, lock.nonce);
     // It pauses VMs with msb: refused while the daemon is fenced or cannot say whether msb is safe to use.
     const daemon = await askDaemonMicrosandbox(paths);
     lock.update({ mode: daemon.running ? "daemon" : "standalone" });
-    lock.beat((error) => lost.abort(error));
+    lock.beat((error) => lost.abort(error), deps.heartbeatMs);
     const stop = signal ? AbortSignal.any([signal, lost.signal]) : lost.signal;
     return await exportHeld(deps, new Freezer(paths.stateDir, runtime, { freezer: "cli", nonce: lock.nonce }, deps.now), file, stop);
   } finally {

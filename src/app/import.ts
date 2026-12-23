@@ -21,7 +21,7 @@ import { backupStamp } from "./migrations";
 import { assertDataDestination, backupContributors, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
-import type { BackupLock } from "../infra/backup-lock";
+import type { BackupLock, ImportPhase } from "../infra/backup-lock";
 import { carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
@@ -65,19 +65,42 @@ export async function importHousehold(deps: BackupDeps, file: string, options: {
   const { paths, runtime, log } = deps;
   // One backup or restore at a time: the caller's lock (taken before it asked whether a daemon runs), or its own.
   const held = deps.lock ?? takeBackupLock(paths.stateDir, "import");
-  let failed = false;
+  // A restore cut off midway that this one took over: its record is kept as this one's until this one commits (a
+  // refusal before then leaves it as it was), and merged into this one's then.
+  const prior = held.previous?.kind === "import" && held.previous.phase?.name === "committing" ? held.previous.phase : undefined;
+  const lost = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, lost.signal]) : lost.signal;
   try {
-    held.lock.update({ mode: "standalone", phase: { name: "checking" } });
-    if (held.previous) await cleanUpAfter(paths.stateDir, runtime, log, held.lock.nonce);
-    await importHeld(deps, held.lock, file, options);
+    held.lock.update({ mode: "standalone", phase: prior ?? { name: "checking" } });
+    // Kept fresh while it unpacks and checks (it may take long): one that loses it stops at its next step.
+    held.lock.beat((error) => lost.abort(error), deps.heartbeatMs);
+    // What a backup that is gone left paused: resumed first (one of this lock's own holder never is).
+    await cleanUpAfter(paths.stateDir, runtime, log, held.lock.nonce);
+    await importHeld(deps, held.lock, file, { ...options, signal }, prior);
+    held.lock.release({ committed: true });
   } catch (error) {
-    // Cut off midway (it was committing): the lock stays, failed, so nothing starts on half a restore.
-    failed = held.lock.state.phase?.name === "committing";
-    if (failed) held.lock.fail();
-    throw error;
+    // Cut off midway (committing, or a cut-off restore's record kept): the lock stays, failed, so nothing starts on half a
+    // restore. Even when saying so fails, its record stays: a committing lock is never given up but on success.
+    if (held.lock.state.phase?.name === "committing") held.lock.fail();
+    throw (lost.signal.aborted && signal.reason instanceof Error ? signal.reason : error);
   } finally {
-    if (!failed && !deps.lock) releaseHeld(held, paths.stateDir);
+    if (!deps.lock) releaseHeld(held, paths.stateDir);
   }
+}
+
+type Committing = Extract<ImportPhase, { name: "committing" }>;
+
+/**
+ * This restore's record merged into `prior`'s (a restore cut off midway it runs again): what `prior` moved aside are the
+ * originals, put back by an abandon; a path `prior` already moved or wrote holds `prior`'s restore, so this one's move of
+ * it is not of an original; one `prior` had yet to move is this one's original.
+ */
+function mergeCutOff(prior: Committing, planned: Committing): Committing {
+  const touched = (path: string) => prior.moved.some((each) => each.path === path && each.done) || prior.written.some((each) => each.path === path && each.done);
+  const moved = [...prior.moved.filter((each) => each.done), ...planned.moved.filter((each) => !touched(each.path))];
+  const written = [...prior.written.filter((each) => each.done), ...planned.written.filter((each) => !prior.written.some((done) => done.done && done.path === each.path))];
+  const homes = [...prior.homes.filter((each) => each.done), ...planned.homes.filter((each) => !prior.homes.some((done) => done.done && done.path === each.path))];
+  return { ...prior, moved, written, homes };
 }
 
 /** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
@@ -86,6 +109,7 @@ async function importHeld(
   lock: BackupLock,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},
+  prior?: Committing,
 ): Promise<void> {
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new HouseholdError(`no such file: ${file}`);
   if (existsSync(paths.database)) sideworkerBackupStamp(paths.database);
@@ -282,41 +306,54 @@ async function importHeld(
       const stamp = backupStamp(now());
       const suffix = `.bak-${stamp}`;
       const skillsRoot = houseSkillsRoot(paths.stateDir);
-      // Recorded before the first change: a restore cut off from here on is one `house import --abandon` can undo.
-      lock.update({ phase: {
+      // Recorded before the first change, and each step as it is done: a restore cut off from here on is one
+      // `house import --abandon` undoes exactly as far as it got.
+      const planned: Committing = {
         name: "committing", suffix: stamp, at: now().toISOString(),
         moved: [...present.map((path) => ({ path, aside: asideName(path, paths.database, suffix) })), ...usedSkills.map((house) => ({ path: join(skillsRoot, house), aside: join(skillsRoot, `${house}${suffix}`) }))],
-        written: [paths.configFile, paths.database, ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target)), ...skillArchives.map(({ house }) => join(skillsRoot, house))],
-        homes: restore.map(({ volume }) => `volume ${volume}`),
-      } });
+        written: [paths.configFile, paths.database, ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target)), ...skillArchives.map(({ house }) => join(skillsRoot, house))].map((path) => ({ path })),
+        homes: restore.map(({ volume }) => ({ path: `volume ${volume}` })),
+      };
+      let phase = prior ? mergeCutOff(prior, planned) : planned;
+      lock.update({ phase });
+      const done = (list: "moved" | "written" | "homes", path: string) => {
+        phase = { ...phase, [list]: (phase[list] as { path: string; done?: true }[]).map((each) => (each.path === path ? { ...each, done: true as const } : each)) };
+        lock.update({ phase });
+      };
       for (const path of present) {
         const to = asideName(path, paths.database, suffix);
         renameSync(path, to);
+        done("moved", path);
         log(`moved aside: ${path} → ${to}`);
       }
       mkdirSync(dirname(paths.configFile), { recursive: true });
       copyFileSync(config, paths.configFile);
       chmodSync(paths.configFile, 0o600); // it holds the keys and bot tokens
+      done("written", paths.configFile);
       restored.push("config");
       log(`config: ${paths.configFile}`);
       mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
       copyFileSync(database, paths.database);
       chmodSync(paths.database, 0o600);
+      done("written", paths.database);
       restored.push("database");
       log(`database: ${paths.database} (schema ${schema})`);
       if (ca.length > 0) {
         mkdirSync(paths.tlsDir, { mode: 0o700 });
         for (const name of ca) writeFileSync(join(paths.tlsDir, name), readFileSync(join(tls.dir, name)), { mode: 0o600, flag: "wx" });
+        done("written", paths.tlsDir);
         restored.push("tls"); // the same CA: pets keep trusting it
         log(`tls: ${paths.tlsDir}`);
       }
       if (key) {
         writeFileSync(installKeyFile(paths.stateDir), readFileSync(key), { mode: 0o600, flag: "wx" });
+        done("written", installKeyFile(paths.stateDir));
         restored.push("install key");
         log(`${BACKUP.installKey}: this install's key`);
       }
-      for (const { contributor, file, content, folder } of auth) {
+      for (const { contributor, file, content, folder, target } of auth) {
         writeDataFile(folder, file, content);
+        done("written", target);
         const what = `${contributor.data.label} ${file.key?.name ?? file.path}`;
         restored.push(what);
         log(`${what}: dedicated authentication restored`);
@@ -335,16 +372,19 @@ async function importHeld(
       // Preserve previous shared folders alongside restored state, including for old format-3 imports.
       for (const house of usedSkills) {
         renameSync(join(houseSkillsRoot(paths.stateDir), house), join(houseSkillsRoot(paths.stateDir), `${house}${suffix}`));
+        done("moved", join(skillsRoot, house));
         log(`moved aside: workspace ${house}'s shared skills → ${join(houseSkillsRoot(paths.stateDir), `${house}${suffix}`)}`);
       }
       for (const {house, tar} of skillArchives) {
         signal?.throwIfAborted();
         await skillStorage.loadVolume(house, tar);
+        done("written", join(skillsRoot, house));
         restored.push(`workspace ${house}'s shared skills`);
       }
       for (const { volume, tar } of restore) {
         signal?.throwIfAborted();
         await runtime.loadVolume(volume, tar);
+        done("homes", `volume ${volume}`);
         restored.push(`volume ${volume}`);
         log(`volume ${volume}: ${used.includes(volume) ? "replaced" : "restored"}`);
       }

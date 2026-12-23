@@ -3986,3 +3986,39 @@ test("a start checks backups right after it holds its socket: a refusal frees th
     lock.release();
   }
 });
+
+test("a start refuses before it writes anything while a restore runs, or after one cut off: no database made, no config migrated, no runtime built", async () => {
+  const { runDaemon } = await import("../../src/app/daemon");
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  const yaml = "houses: {}\n"; // an old config a start would migrate
+  writeFileSync(paths.configFile, yaml);
+  const built = () => { throw new Error("the runtime was built"); };
+  const running = BackupLock.acquire(paths.stateDir, "import", "standalone").lock;
+  await expect(runDaemon(paths, built)).rejects.toThrow(`a restore is running (pid ${process.pid}, since ${running.state.started}): start Household once it is done`);
+  running.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [], written: [], homes: [] } });
+  running.fail();
+  await expect(runDaemon(paths, built)).rejects.toThrow("a restore stopped midway at t");
+  expect(existsSync(paths.database)).toBe(false);
+  expect(readFileSync(paths.configFile, "utf8")).toBe(yaml);
+  expect(readdirSync(paths.stateDir).sort()).toEqual(["backup.lock"]);
+});
+
+test("the start's backup check runs on the job queue: a reload asked meanwhile waits for it", async () => {
+  const { paths, config, deps } = setup();
+  await config.createHouse("work");
+  const gate = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const starting = startDaemon({ ...deps, afterBind: async () => { order.push("check"); await gate.promise; order.push("checked"); } });
+  while ((await status(paths.socket).catch(() => undefined)) === undefined) await Bun.sleep(10);
+  const reload = callControl(paths.socket, "/reload").then(() => order.push("reloaded"));
+  await Bun.sleep(100);
+  expect(order).toEqual(["check"]);
+  gate.resolve();
+  const daemon = await starting;
+  try {
+    await reload;
+    expect(order).toEqual(["check", "checked", "reloaded"]);
+  } finally {
+    await daemon.stop();
+  }
+});

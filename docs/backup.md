@@ -34,7 +34,7 @@ One backup or restore runs at a time, and Household doesn't start while an expor
 
 Import refuses to overwrite an existing Household. `--force` replaces it: your current settings, database and certificate are moved aside as `*.bak-…` files, and the bots' home folders are replaced. A backup from a newer Household is refused: run `house update` first.
 
-Import also refuses while any bot or sideworker of this Household is still running: stop them first. If a restore stops midway, Household won't start on half of it. Run the import again with `--force`, or run `house import --abandon` to put back what it had moved aside. The bots' home folders it had already replaced can't be put back.
+Import also refuses while any bot or sideworker of this Household is still running: stop them first. If a restore stops midway, Household won't start on half of it. Run the import again with `--force`, or run `house import --abandon` to put back what it had moved aside; what the restore had written is kept beside it as `*.abandoned-…`, never deleted. The bots' home folders it had already replaced can't be put back.
 
 ### Data Household can't use
 
