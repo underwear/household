@@ -3026,7 +3026,7 @@ test("as a process: a second start against a running daemon fails at the state d
     seed.close();
     // The first runs on, and its lock is its own until it stops.
     expect((await status(first.paths.socket))?.state).toBe("running");
-    expect(readFileSync(instanceLockFile(first.paths.stateDir), "utf8")).toBe(String(first.proc.pid));
+    expect(JSON.parse(readFileSync(instanceLockFile(first.paths.stateDir), "utf8"))).toMatchObject({ pid: first.proc.pid, holder: "daemon" });
     first.proc.kill("SIGTERM");
     expect(await first.proc.exited).toBe(0);
     expect(existsSync(instanceLockFile(first.paths.stateDir))).toBe(false);

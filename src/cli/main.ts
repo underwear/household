@@ -38,6 +38,7 @@ import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
+import { holdInstanceLock } from "../infra/instance-lock";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
@@ -284,8 +285,15 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
   if ((await callControl(paths.socket, "/status")) !== undefined) {
     throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then import");
   }
-  // Nothing goes in the state dir before the import has checked everything (a refusal leaves it as it was).
-  await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: console.log }, file, { force, signal }), { outside: true });
+  // The daemon's own lock, held while it imports: no daemon starts beside it (nor another import). Released as it ends,
+  // with the state dir it made for it when nothing else went in (a refused import leaves nothing).
+  const lock = holdInstanceLock(paths.stateDir, { holder: "import", makeDir: true });
+  try {
+    // Nothing else goes in the state dir before the import has checked everything (a refusal leaves it as it was).
+    await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: console.log }, file, { force, signal }), { outside: true });
+  } finally {
+    lock.release();
+  }
 }
 
 async function list(paths: Paths): Promise<void> {

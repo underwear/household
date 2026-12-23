@@ -317,14 +317,16 @@ export class ConnectorWrites {
    */
   private async askOwner(w: Write, caller: PetIdentity, signal: AbortSignal, at?: Admission): Promise<void> {
     let pressed = false;
+    // What its card shows, fingerprinted as it is put to the owner: a press decides on that and nothing else.
+    const fingerprint = this.store.get(w.id)?.fingerprint;
     const hooks: ApprovalCardHooks = {
-      decide: (answer, by) => { pressed = true; return this.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by }); },
+      decide: (answer, by) => { pressed = true; return this.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, ...(fingerprint !== undefined ? { fingerprint } : {}) }); },
       posted: (card) => this.service.cardPosted(w.id, card),
     };
     let answer: "approved" | "denied" | undefined, failure: unknown;
     try { answer = await this.approval?.ask(caller, view(w), AbortSignal.any([signal, this.service.askingSignal(w.id)]), at, hooks); }
     catch (error) { failure = error; }
-    if ((answer === "approved" || answer === "denied") && !pressed) await this.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat" });
+    if ((answer === "approved" || answer === "denied") && !pressed) await this.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat", ...(fingerprint !== undefined ? { fingerprint } : {}) });
     else if (answer === undefined) this.service.cancel(w.id, failure === undefined ? "No owner approval was granted. Nothing changed." : "Approval could not be completed. Nothing changed.", failure);
   }
   /** How the bot's call ends: its result once done; the error that ended it before; else what its record says. */
