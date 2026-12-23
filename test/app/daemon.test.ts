@@ -61,7 +61,7 @@ import { runConnectors } from "../../src/cli/connectors";
 import { runChat } from "../../src/cli/chat";
 import type { InboxView } from "../../src/core/house-inboxes";
 import type { ChatAgentsView, ChatPageView } from "../../src/core/chat-view";
-import { setWorkers, storedWorkers } from "../agent-records-helpers";
+import { setWorkers, storedRuns, storedWorkers } from "../agent-records-helpers";
 
 const replyFormatJson = JSON.stringify(telegramPrivate.replyFormat).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
@@ -3472,8 +3472,35 @@ test("the owner's log keeps out every secret seen since the start: a sign-in tok
     expect(answer.result.isError).toBe(true);
     const line = env.lines.find((each) => each.includes("bot work/sibling: tool memory_get failed (ref "));
     expect(line).toContain(`: Error: ${masked}`);
+    // The gateway's failure as a reload publishes, in the reload's line and in the control socket's: the same.
+    const gateway = spyOn(planes.get(env.paths.stateDir)!, "reconcile").mockRejectedValue(new Error(quoted));
+    try { await expect(callControl(env.paths.socket, "/reload")).rejects.toThrow("internal error (ref "); } finally { gateway.mockRestore(); }
+    expect(env.lines.find((each) => each.includes("ERROR reload failed: "))).toContain(masked);
+    expect(env.lines.find((each) => each.includes("control /reload failed (ref "))).toContain(masked);
     for (const leak of [first, second, removed, desk, issued, relay]) expect(env.lines.join("\n")).not.toContain(leak);
   } finally { failing.mockRestore(); await daemon.stop(); }
+}, 20_000);
+
+test("a scout run's secret value stays out of the owner's log once the run has ended and forgotten it", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.setScoutAgent("work", { agent: "claude-code-tmux", key: "claude" });
+  await config.addScout("work", { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: [] });
+  const daemon = await startDaemon(deps);
+  const value = "scout-only-value-of-the-run"; // no credential's shape, and in no config
+  const runs = () => storedRuns((deps.records as SqliteStore).agentRecords);
+  try {
+    const spawned = await callMcp(paths, "sibling", { method: "tools/call", params: { name: "scout_spawn", arguments: { scout: "breaker", task: "Look", secrets: { token: value } } } });
+    const { id } = JSON.parse(spawned.result.content[0].text) as { id: string };
+    // Not redacted with before it ends: each line's redaction remembers what is current, and this is about its end.
+    await callMcp(paths, "sibling", { method: "tools/call", params: { name: "scout_cancel", arguments: { id } } });
+    await waitFor(() => runs().some((run) => run.id === id && run.status === "cancelled" && run.cleanupPending === false));
+    expect(daemon.redact(`sent ${value}`)).toBe("sent [redacted]");
+  } finally { await daemon.stop(); }
 }, 20_000);
 
 test("a connector whose update fails holds up no other, lifts no revocation, and keeps no stop from being queued", async () => {

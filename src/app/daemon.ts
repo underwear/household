@@ -574,12 +574,12 @@ export async function startDaemon(deps: DaemonDeps) {
   ]);
   const failures = failureLog((text) => events.error(text), () => loggedSecrets());
   /**
-   * An error's words as the log may keep them: the config's secrets, `more` (a connector's own), and every credential
-   * shape out, at the first write. Never throws: when what to redact cannot be read, the words are withheld, and the line
-   * says the error's kind and, when `more` says it (a `HouseholdError`), why.
+   * An error's words as the log may keep them: every secret held or seen (`loggedSecrets`), `more` (a connector's own),
+   * and every credential shape out, at the first write. Never throws: when what to redact cannot be read, the words are
+   * withheld, and the line says the error's kind and, when what failed says it (a `HouseholdError`), why.
    */
   const loggable = (error: unknown, more: () => readonly string[] = () => []) => {
-    try { return redactSecrets(error instanceof Error ? error.message : describeError(error), [...savedSecrets(), ...more()]); }
+    try { return redactSecrets(error instanceof Error ? error.message : describeError(error), [...loggedSecrets(), ...more()]); }
     catch (why) { return withheldDetails(error, why); }
   };
   /** Logs a failure on its way up: whatever happens to the log line, the failure itself goes on unchanged. */
@@ -2594,7 +2594,7 @@ export async function startDaemon(deps: DaemonDeps) {
       if (webOff !== undefined) return { off: webOff };
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
-  }, { log: (line) => events.error(line), secrets: () => savedSecrets() });
+  }, { log: (line) => events.error(line), secrets: () => loggedSecrets() });
   /** Whether the first reload checked the approvals the start kept (`ApprovalService.adopt`): once. */
   let approvalsAdopted = false;
   /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim (none if it fails). */
@@ -2906,7 +2906,8 @@ export interface DaemonServices {
   pets: PetPlane;
   /** The one the gateway (`network`) checks. */
   revocations: Revocations;
-  petTokens?: DaemonDeps["petTokens"];
+  /** The bots' relay tokens the gateway holds now: required, so that no services builder leaves them out of the log's redaction. */
+  petTokens: NonNullable<DaemonDeps["petTokens"]>;
 }
 
 export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths)): Promise<void> {
@@ -2960,7 +2961,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       agents: knownAgents(),
       network,
       revocations,
-      ...(petTokens ? { petTokens } : {}),
+      petTokens,
       pets,
       events,
       messages: store,
