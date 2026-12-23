@@ -66,8 +66,8 @@ const sameText = (typed: string, accepted: string) => {
 /** Give delayed hooks time to arrive; elapsed time alone never proves a scheduled turn ended. */
 const CRON_QUIET_MS = 60_000;
 /**
- * How long a turn resumed after a restart may go on answering nothing, its agent never seen idle (a dead agent process
- * in a VM that ran on, say), before its person is told the reply may not come (`DeliveryUpdate` `silent`), once.
+ * How long a turn resumed after a restart may go on answering nothing, its agent never seen idle and no event of it since
+ * (a dead agent process in a VM that ran on, say), before its person is told the reply may not come (`silent`), once.
  */
 const RESUMED_SILENT_MS = 15 * 60_000;
 
@@ -711,7 +711,8 @@ export class Delivery {
     if (!current()) return;
     if (blocked() || box.agent !== agent) return this.watchResumed(house, pet, box);
     if (!idle) {
-      if (this.clock.now() - box.resumedAt < RESUMED_SILENT_MS) return this.watchResumed(house, pet, box);
+      // Counted from its last sign of life: one that works visibly (its tools' events) is never said to be late.
+      if (this.clock.now() - Math.max(box.resumedAt, box.lastEventAt) < RESUMED_SILENT_MS) return this.watchResumed(house, pet, box);
       // Never seen idle, nothing answered for long (its agent gone, say): its person is told once that the reply may not
       // come, and it is followed no more. Its turn's end, if one comes, still answers them.
       const waiting = box.awaiting.filter((message) => box.resumed.has(message.id));
