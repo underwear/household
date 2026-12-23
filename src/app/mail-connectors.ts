@@ -1,7 +1,7 @@
 import type { Admission } from "./chat";
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
 import { repostCards, type ApprovalCardHooks, type ConnectorWrites, type DurableWrite } from "./connector-writes";
-import { APPROVAL_STATES, basisOf, DoneWithDetail, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
+import { APPROVAL_STATES, basisOf, DoneThen, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomUUID } from "node:crypto";
 import { mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
 import type { House } from "../core/household";
@@ -25,6 +25,14 @@ interface Connection extends MailConnectionInput { id: string; house: string; re
 const SEND = MAIL_APPROVAL_OPERATIONS.find((each) => each.id === "messages.send")!;
 /** What a deleted bot's emails from before incarnations are stamped with: no live incarnation is ever this. */
 const RETIRED = "retired";
+/** What a refused field of an email is, in the owner's words (the content's own field names). */
+const FIELD_WORDS: Readonly<Record<string, string>> = {
+  to: "its recipients", cc: "its Cc recipients", bcc: "its Bcc recipients", subject: "its subject", text: "its text",
+  from: "the connection's sender address", displayName: "the connection's display name (one line, at most 100 characters)",
+  replyHeaders: "the message it answers (its Message-ID or References are too long)", messageId: "its Message-ID", date: "its date",
+};
+/** What an email sent whose copy could not be appended to Sent says (Household's own words). */
+const COPY_FAILED = "SMTP accepted this message, but its Sent copy could not be confirmed. Do not send it again.";
 /** An email's message and its files, prepared: what is approved, and sent. */
 interface PreparedSend { content: MailSendContent; blobs: ApprovalBlob[] }
 export interface MailFiles {
@@ -470,7 +478,10 @@ export class MailConnectors {
       ...(original ? { replyHeaders: { messageId: original.messageId, references: original.references } } : {}),
       messageId: `<${id}@household.local>`, date: new Date(createdAt).toUTCString(),
     });
-    if (!parsed.success) throw new HouseholdError("Household can't send this email as it is: its sender, its subject or the message it answers is malformed. Nothing was sent.");
+    if (!parsed.success) {
+      const field = String(parsed.error.issues[0]?.path[0] ?? "");
+      throw new HouseholdError(`Household can't send this email as it is: ${FIELD_WORDS[field] ?? "part of it"} can't be sent as it is. Nothing was sent.`);
+    }
     const content = parsed.data as MailSendContent;
     await this.driver(c, "compose", (SEND.request(content, id, blobs) as MailSendWire).compose, signal);
     return { content, blobs };
@@ -531,7 +542,8 @@ export class MailConnectors {
    * was composed when it was asked), sent to its every recipient (Bcc in the envelope only), then a copy appended to
    * Sent. Nothing reached the server (the connection changed, the bot's access ended, the composition failed, SMTP refused
    * it before its data): `NotDone`. SMTP may have taken it (the driver failed, the data cut off): it may have been sent,
-   * never sent again. A copy that can't be saved is said with the email sent, never a reason to send again.
+   * never sent again. Accepted, it is done at once (`DoneThen`: a crash while its copy is appended leaves it sent, so it
+   * is never asked for again); its copy failing is said on it, never a reason to send again.
    */
   private async executeSend(context: ApprovalContext, content: MailSendContent, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown> {
     let c: Connection, raw: string | undefined;
@@ -551,16 +563,20 @@ export class MailConnectors {
     try { result = delivered(await this.driver(c, "send", { raw, recipients: wire.recipients }, combined)); }
     catch { result = { delivery: "unknown", error: "mail" }; }
     if (result.delivery === "not-sent") throw new NotDone(mailErrorText(result.error ?? "mail"));
-    if (result.delivery !== "sent") throw new MayHaveHappened("SMTP may have accepted the message. Do not automatically resend; inspect Sent and confirm delivery first.");
+    // Nothing was appended to Sent: it can't be found there; a recipient or the server's logs say whether it went.
+    if (result.delivery !== "sent") throw new MayHaveHappened("SMTP may have accepted the message. Do not resend it automatically: check with a recipient, or the mail server's logs, before sending it again.");
     // Accepted: never sent again, whatever its copy does.
     if (!c.sentFolder) return { delivery: "sent", sentCopy: "none" };
-    try {
-      combined.throwIfAborted(); this.sendConnection(context);
-      await this.driver(c, "append", { mailbox: c.sentFolder, raw }, combined);
-      return { delivery: "sent", sentCopy: "saved" };
-    } catch {
-      return new DoneWithDetail({ delivery: "sent", sentCopy: "failed" }, "SMTP accepted this message, but its Sent copy could not be confirmed. Do not send it again.");
-    }
+    const folder = c.sentFolder, signalled = combined;
+    return new DoneThen({ delivery: "sent", sentCopy: "pending" }, async () => {
+      try {
+        signalled.throwIfAborted(); this.sendConnection(context);
+        await this.driver(c, "append", { mailbox: folder, raw }, signalled);
+        return { result: { delivery: "sent", sentCopy: "saved" } };
+      } catch {
+        return { result: { delivery: "sent", sentCopy: "failed" }, detail: COPY_FAILED };
+      }
+    });
   }
   /**
    * Fresh cards for the emails an earlier run asked for that wait again (adopted after a restart), each where its last

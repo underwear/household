@@ -77,6 +77,9 @@ const legacySend = z.object({
   attachments: z.array(z.object({ filename: z.string(), contentType: z.string(), size: z.number(), sha256: z.string() })).default([]), messageId: z.string().default(""),
 });
 
+/** What an email accepted by SMTP whose copy in Sent was not confirmed yet says. */
+const COPY_UNCONFIRMED = "SMTP accepted this message; its copy in Sent is not confirmed. Do not send it again.";
+
 /** Whether a record is an email sent through an Email connection (its own key space). */
 export const isMailSend = (record: Pick<StoredApproval, "provider" | "keyNamespace" | "operation">): boolean =>
   record.provider === MAIL_PROVIDER && record.keyNamespace === "smtp" && record.operation === "messages.send";
@@ -97,11 +100,13 @@ function fieldsOf(record: StoredApproval): ReturnType<typeof mailSendFields> | u
 export function mailSendOf(record: StoredApproval): MailSendView | undefined {
   if (!isMailSend(record)) return undefined;
   const fields = fieldsOf(record) ?? { from: record.account, to: [], cc: [], bcc: [], subject: "", text: "", attachments: [], messageId: "" };
-  // Sent, but its copy in Sent not saved: said so (its result says which).
-  const copyFailed = record.state === "done" && (record.result as { sentCopy?: unknown } | undefined)?.sentCopy === "failed";
+  // Sent, but its copy in Sent not saved: said so (its result says which). Sent, its copy not confirmed yet (being
+  // appended, or Household stopped meanwhile): sent, said so.
+  const copy = record.state === "done" ? (record.result as { sentCopy?: unknown } | undefined)?.sentCopy : undefined;
+  const detail = record.detail ?? (copy === "pending" ? COPY_UNCONFIRMED : undefined);
   return {
-    id: record.id, connection: record.connection ?? "", pet: record.agent, ...fields, state: copyFailed ? "sent-copy-failed" : SEND_STATE[record.state],
-    createdAt: new Date(record.createdAt).toISOString(), expiresAt: new Date(record.expiresAt).toISOString(), ...(record.detail !== undefined ? { detail: record.detail } : {}),
+    id: record.id, connection: record.connection ?? "", pet: record.agent, ...fields, state: copy === "failed" ? "sent-copy-failed" : SEND_STATE[record.state],
+    createdAt: new Date(record.createdAt).toISOString(), expiresAt: new Date(record.expiresAt).toISOString(), ...(detail !== undefined ? { detail } : {}),
   };
 }
 

@@ -289,8 +289,8 @@ for (const delivery of ["not-sent", "unknown", "throw"] as const) test(`SMTP ${d
 
 test("Sent copy failure preserves accepted delivery and never resubmits SMTP", async () => {
   const s = setup(), id = await s.connect("auto", { sentFolder: "Sent" });
-  // The copy is part of the send: SMTP accepted it once, and its copy failing never sends it again.
-  s.behavior(async (_c, op) => { if (op === "compose") return { raw: "fixed" }; if (op === "append") { expect(s.service.list("home").sends[0]!.state).toBe("sending"); expect(s.calls.filter(c => c.op === "send")).toHaveLength(1); throw new MailTransportError("imap-operation"); } return { delivery: "sent" }; });
+  // Accepted, it is sent before its copy is appended (committed so); its copy failing never sends it again.
+  s.behavior(async (_c, op) => { if (op === "compose") return { raw: "fixed" }; if (op === "append") { expect(s.service.list("home").sends[0]!.state).toBe("sent"); expect(s.store.approvals.list()[0]!.state).toBe("done"); expect(s.calls.filter(c => c.op === "send")).toHaveLength(1); throw new MailTransportError("imap-operation"); } return { delivery: "sent" }; });
   const result = await s.service.sendMessage(caller, id, message());
   expect(result).toMatchObject({ state: "sent-copy-failed", detail: "SMTP accepted this message, but its Sent copy could not be confirmed. Do not send it again." });
   await s.service.sendMessage(caller, id, message());
