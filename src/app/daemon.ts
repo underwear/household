@@ -2189,6 +2189,18 @@ export async function startDaemon(deps: DaemonDeps) {
       // owner reads its history and writes there, what they write kept for its bots, which wait as any that can't run.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));
       scouts.opened(); // a starting scout's thread exists now: its card goes up before its VM boots
+      // What waited from the run before is checked once, now that the bots are placed: one whose bot is gone, replaced,
+      // not running or revoked is cancelled; the rest wait again, decidable from now on. (What the bots were answering
+      // as Household stopped is told after the reconcile: `delivery.tellInterrupted` below.)
+      if (!approvalsAdopted) {
+        approvalsAdopted = true;
+        approvalService.adopt((record) => {
+          if (record.incarnation === undefined || records.incarnations.current(record.house, record.agent)?.id !== record.incarnation) return "Its bot was deleted or made again since it asked; nothing was done.";
+          if (!placed.some((each) => each.house === record.house && each.pet === record.agent && each.enabled !== false) || !active.name(record.house, record.agent)) return "Its bot is not running now (its workspace paused, the bot turned off or unavailable); nothing was done.";
+          if (revocations.revoked({ house: record.house, pet: record.agent })) return "Its bot lost its access while Household restarted; nothing was done.";
+          return undefined;
+        });
+      }
       // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
       // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
       void approvalService.closeOldCards((record, card) => {
@@ -2514,6 +2526,8 @@ export async function startDaemon(deps: DaemonDeps) {
       throw new HouseholdError("the web UI is not up yet: try again in a moment");
     },
   }, { log: (line) => events.error(line), secrets: () => savedSecrets() });
+  /** Whether the first reload checked the approvals the start kept (`ApprovalService.adopt`): once. */
+  let approvalsAdopted = false;
   /** What waiting approvals carry (bytes), kept apart from the database; opened with the start's claim (none if it fails). */
   let approvalBlobs: ApprovalBlobStore | undefined;
   /**
@@ -2536,6 +2550,8 @@ export async function startDaemon(deps: DaemonDeps) {
       blobs: (record) => (blobs ? blobs.holds(record.id, basisBlobs(record)) : basisBlobs(record).length === 0),
     });
     blobs?.sweep(records.approvals.openIds());
+    // What waited from the run before waits again, but is not decidable until the first reload checked who asked.
+    approvalService.keep(claimed.kept);
     for (const { id, state, reason } of claimed.ended) events.info(`approval ${id.slice(0, 8)}: ${state} as Household started (${reason})`);
     for (const connector of connectors) connector.claimStart?.();
     // From now on, daily: ended records past retention, blobs no open record holds (and their pages given back).

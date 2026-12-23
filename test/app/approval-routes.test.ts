@@ -112,3 +112,21 @@ test("its connector not working: the admin's decision is refused (409) and it wa
   const two = refusing.waiting();
   expect(await refusing.call("POST", `/api/approvals/${two.id}/decision`, { decision: "approve", fingerprint: two.fingerprint })).toEqual({ status: 200, body: { state: "cancelled", detail: "Writing is disabled for this connection" } });
 });
+
+test("the startup window: a record the start kept is shown checking, and a decision on it is a 409 saying Household is still starting, nothing done", async () => {
+  const s = setup();
+  // As the start's claim keeps one from the run before (here: a record inserted waiting, not of this run's continuations).
+  const basis = '{"v":1,"kept":true}';
+  const record: StoredApproval = {
+    id: "kept-0001", provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: "home", agent: "alice", incarnation: "i",
+    accountId: "a", account: "me@example.org", policy: "approval", durable: true, keyNamespace: "writes", idempotencyKey: "kk", requestHash: "h", params: {},
+    basis, fingerprint: createHash("sha256").update(basis).digest("hex"), state: "pending", cards: [], run: s.store.approvals.run,
+    createdAt: NOW, updatedAt: NOW, expiresAt: NOW + 600_000, data: {},
+  };
+  s.store.approvals.insert(record);
+  s.service.keep([record.id]);
+  expect((await s.call("GET", `/api/approvals/${record.id}`)).body).toMatchObject({ checking: true, state: "pending" });
+  const refused = await s.call("POST", `/api/approvals/${record.id}/decision`, { decision: "approve", fingerprint: record.fingerprint });
+  expect(refused).toEqual({ status: 409, body: { error: "Household is still starting: decide in a moment", refused: "starting", closed: false } });
+  expect([s.store.approvals.get(record.id)!.state, s.executed()]).toEqual(["pending", 0]);
+});

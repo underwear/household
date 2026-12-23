@@ -39,7 +39,7 @@ export interface ApprovalEnd {
 export type Decision = "approve" | "deny";
 
 /** Why a decision was not taken; the record is as it was. `closed`: it no longer waits (a card shows it is over). */
-export type DecisionRefusal = { refused: "not-waiting" | "expired" | "changed" | "deciding" | "stopped" | "unavailable"; words: string; closed: boolean };
+export type DecisionRefusal = { refused: "not-waiting" | "expired" | "changed" | "deciding" | "stopped" | "unavailable" | "starting"; words: string; closed: boolean };
 
 /**
  * What became of a decision: taken (approved: claimed, being executed; denied), refused (`DecisionRefusal`), or taken
@@ -130,6 +130,11 @@ export class ApprovalService {
   private readonly bound = new Map<string, { descriptor: ApprovalOperationDescriptor; executor: ApprovalExecutor }>();
   private stopped = false;
   private stopSweep?: () => void;
+  /**
+   * Records an earlier run left waiting, kept by the start's claim and not yet checked against who runs now (`adopt`,
+   * at the end of the first reload): none of them can be decided meanwhile.
+   */
+  private readonly checking = new Set<string>();
   /** The cards being closed (`closeOldCards`): one pass after another. */
   private closing: Promise<number> = Promise.resolve(0);
 
@@ -167,14 +172,54 @@ export class ApprovalService {
     if (open.filter((each) => each.agent === record.agent).length >= APPROVAL_CAPS.perBot) throw new HouseholdError(`You have ${APPROVAL_CAPS.perBot} changes waiting for approval or under way already: wait for them to end, or cancel one, before asking for another. Nothing was done.`);
     if (open.length >= APPROVAL_CAPS.perWorkspace) throw new HouseholdError(`Your workspace has ${APPROVAL_CAPS.perWorkspace} changes waiting for approval or under way already: wait for them to end before asking for another. Nothing was done.`);
     this.store.insert(record);
+    this.logMove(record, undefined, record.state);
+    this.track(record, executor ?? this.byName(record.id, admission), signals);
+  }
+
+  /**
+   * The records the start's claim kept (`ApprovalStore.claimStart`): waiting from the run before, not yet checked
+   * against who runs now. Until `adopt` checks them, a decision on one is refused (Household is still starting).
+   */
+  keep(ids: readonly string[]): void {
+    for (const id of ids) this.checking.add(id);
+  }
+
+  /** Whether the record is one kept by the start and not yet checked (`keep`): shown as checking, not decidable. */
+  isChecking(id: string): boolean {
+    return this.checking.has(id);
+  }
+
+  /**
+   * The kept records checked against who runs now, once the first reload placed the bots (p2-design.md §4): one whose
+   * bot is gone, revoked, replaced or paused (`check` says why) is cancelled; the others wait again as this run's,
+   * carried out by name, each on a fresh admission of its bot (a revocation from now on cancels it) and its expiry.
+   * Returns the ids kept waiting.
+   */
+  adopt(check: (record: StoredApproval) => string | undefined): string[] {
+    const adopted: string[] = [];
+    for (const id of [...this.checking]) {
+      this.checking.delete(id);
+      const record = this.store.get(id);
+      if (!record || record.state !== "pending") continue;
+      let why: string | undefined;
+      try { why = check(record); } catch { why = "Household could not check who asked for it after the restart; nothing was done."; }
+      if (why !== undefined || this.stopped) { this.end(id, ["pending"], "cancelled", why ?? WITHDRAWN); continue; }
+      const admission = this.options.gate?.admit({ house: record.house, pet: record.agent });
+      this.track(record, this.byName(id, admission), admission ? [admission.signal] : []);
+      adopted.push(id);
+    }
+    return adopted;
+  }
+
+  /** What this run keeps of a record (`Live`): its executor, its withdrawal by `signals`, its expiry. */
+  private track(record: StoredApproval, executor: InRunExecutor, signals: readonly AbortSignal[]): void {
     const controller = new AbortController(), asking = new AbortController();
     const withdraw = () => controller.abort();
     const live: Live = {
-      executor: executor ?? this.byName(record.id, admission), controller, asking, ended: Promise.withResolvers<ApprovalEnd>(), house: record.house, bytes: 0,
+      executor, controller, asking, ended: Promise.withResolvers<ApprovalEnd>(), house: record.house, bytes: 0,
       release: () => { for (const signal of signals) signal.removeEventListener("abort", withdraw); },
     };
     this.live.set(record.id, live);
-    this.logMove(record, undefined, record.state);
     controller.signal.addEventListener("abort", () => this.withdrawn(record.id), { once: true });
     this.expireAt(record.id, record.expiresAt);
     for (const signal of signals) {
@@ -495,6 +540,7 @@ export class ApprovalService {
     // A durable one is decided only on what was shown, from every surface (a card carries the fingerprint it showed).
     if (record.durable && fingerprint === undefined) return { refused: "changed", words: "Decide on what you were shown: look at it again", closed: false };
     if (fingerprint !== undefined && fingerprint !== record.fingerprint) return { refused: "changed", words: "It changed since you saw it: look at it again", closed: false };
+    if (this.checking.has(id)) return { refused: "starting", words: "Household is still starting: decide in a moment", closed: false };
     const live = this.live.get(id);
     if (!live) return { refused: "unavailable", words: "Nothing here can carry it out now", closed: false };
     if (live.lockedAt !== undefined) return { refused: "deciding", words: "It is being decided already", closed: false };

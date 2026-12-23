@@ -48,7 +48,7 @@ export interface DecisionView { state: ApprovalState; detail?: string }
 
 export interface ApprovalRoutesDeps {
   store: Pick<ApprovalStore, "list" | "get" | "unreadable">;
-  service: Pick<ApprovalService, "decide">;
+  service: Pick<ApprovalService, "decide"> & Partial<Pick<ApprovalService, "isChecking">>;
   /** What the owner is shown of a record: its provider's words (undefined: a provider that does not say). */
   preview(record: StoredApproval): ApprovalPreview | undefined;
   /** A provider's name for the owner ("Email"). */
@@ -76,6 +76,8 @@ export function approvalRoutes(deps: ApprovalRoutesDeps) {
       agentTitle: deps.title(record.house, record.agent), account: record.account, policy: record.policy,
       preview: deps.preview(record) ?? { kind: "change", where: label, action: record.operation, shown: [] },
       blobs: basisBlobs(record), fingerprint: record.fingerprint, state: record.state, ...(record.detail !== undefined ? { detail: record.detail } : {}),
+      // Kept by the start and not yet checked against who runs now: shown, not decidable yet.
+      ...(deps.service.isChecking?.(record.id) ? { checking: true as const } : {}),
       ...(record.decidedBy !== undefined ? { decidedBy: record.decidedBy } : {}),
       createdAt: iso(record.createdAt), expiresAt: iso(record.expiresAt),
       ...(record.decidedAt !== undefined ? { decidedAt: iso(record.decidedAt) } : {}), ...(record.endedAt !== undefined ? { endedAt: iso(record.endedAt) } : {}),

@@ -90,3 +90,9 @@ test("the navigation has Approvals with how many wait: Household's in all, a wor
   expect(shell("work")).toContain(`aria-label="2 waiting"`);
   expect(shell("work")).toContain(`href="/approvals?workspace=work"`);
 });
+
+test("a waiting approval kept through a restart and not yet checked says so, with no buttons until it can be decided", () => {
+  const html = renderToStaticMarkup(<WaitingApproval view={view({ checking: true })} onDecided={noop} notify={noop} />);
+  expect(html).toContain("Checking after Household restarted: you can decide in a moment.");
+  expect(html).not.toContain("<button");
+});
