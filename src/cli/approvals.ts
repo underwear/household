@@ -5,7 +5,7 @@ import type { ApprovalsView, DecisionView } from "../app/approval-routes";
 import type { Paths } from "../infra/paths";
 import { api } from "./commands";
 import { UsageError } from "./usage";
-import { printableLines } from "../infra/event-log";
+import { say } from "./print";
 
 /*
  * The admin's Approvals from the CLI: what bots asked to do outside, across workspaces, and the owner's decision on it,
@@ -110,8 +110,6 @@ async function find(paths: Paths, id: string): Promise<ApprovalView> {
 export async function runApprovals(paths: Paths, command: string | undefined, args: string[], values: ApprovalValues): Promise<boolean> {
   if (command !== "approvals") return false;
   const [verb, id, ...rest] = args;
-  // Every line as a terminal is given it: no control reaches it (what is shown is coded already; this is a second guard).
-  const say = (text: string) => console.log(printableLines(text));
   if (verb === undefined) {
     const query = (state: string) => `/api/approvals?state=${state}${values.house ? `&house=${enc(values.house)}` : ""}`;
     const waiting = await api<ApprovalsView>(paths, "GET", query("waiting"));

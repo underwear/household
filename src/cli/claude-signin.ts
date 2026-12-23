@@ -3,7 +3,7 @@ import { HouseholdError } from "../core/errors";
 import type { Paths } from "../infra/paths";
 import { api } from "./commands";
 import { bold, dim, green, yellow, type Terminal } from "./terminal";
-import { inline, say } from "./print";
+import { inline, note, say } from "./print";
 
 /** What a Claude sign-in means, said once before it starts (the web says the same). */
 const POINTS = [
@@ -66,7 +66,7 @@ async function withProgress<T>(t: Terminal, paths: Paths, name: string, starting
 
 /** `--link`: starts key `name`'s sign-in and prints its link, without waiting (the daemon keeps it 10 minutes). */
 export async function claudeSigninLink(paths: Paths, name: string): Promise<void> {
-  console.error("Starting Claude's sign-in (the first one downloads the sign-in VM's image, about 1.4 GB: minutes)…");
+  note("Starting Claude's sign-in (the first one downloads the sign-in VM's image, about 1.4 GB: minutes)…");
   const { url } = await api<ClaudeSigninView>(paths, "POST", "/api/keys/claude/signin", { name });
   say(`Open this on any device and sign in to the Claude account the bots should use (it works once, for 10 minutes):`);
   say(url);

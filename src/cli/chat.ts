@@ -7,6 +7,7 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { api } from "./commands";
 import { UsageError } from "./usage";
+import { note, say, writeError } from "./print";
 
 /*
  * `house chat`: the web chat from the terminal, through the daemon's own API (the control socket's `/api`, the same
@@ -202,8 +203,8 @@ async function show(paths: Paths, house: string, pet: string, values: ChatValues
   if (!Number.isInteger(count) || count < 1 || count > 200) throw new UsageError("-n takes a number of messages, 1 to 200");
   const where = { house, pet };
   const about = await api<ChatChannelsView>(paths, "GET", chatPath(house, pet));
-  console.log(`${flat(about.title)} (${flat(about.name)}${about.incarnation ? `, incarnation ${flat(about.incarnation)}` : ""})`);
-  if (about.paused !== undefined) console.log(pausedChat(house, about.paused));
+  say(`${flat(about.title)} (${flat(about.name)}${about.incarnation ? `, incarnation ${flat(about.incarnation)}` : ""})`);
+  if (about.paused !== undefined) say(pausedChat(house, about.paused));
   const page = await api<ChatPageView>(paths, "GET", `${chatPath(house, pet)}/messages?limit=${count}`);
   const shown = new Map<string, string>();
   let newest = 0;
@@ -211,10 +212,10 @@ async function show(paths: Paths, house: string, pet: string, values: ChatValues
     const lines = entryLines(entry, where);
     shown.set(entry.id, lines.join("\n"));
     newest = Math.max(newest, seqOf(entry.id));
-    for (const line of lines) console.log(line);
+    for (const line of lines) say(line);
   }
   let live = liveLines(page.live, where);
-  for (const line of live) console.log(line);
+  for (const line of live) say(line);
   if (!values.follow) return;
   let idleSince = Date.now();
   const stdin = process.stdin;
@@ -231,12 +232,12 @@ async function show(paths: Paths, house: string, pet: string, values: ChatValues
       await Bun.sleep(FOLLOW_EVERY_MS);
       const next = await changedSince((before) => api<ChatPageView>(paths, "GET", `${chatPath(house, pet)}/messages?limit=50${before ? `&before=${enc(before)}` : ""}`), shown, newest, where, count);
       newest = next.newest;
-      for (const line of next.lines) console.log(line);
+      for (const line of next.lines) say(line);
       const now = liveLines(next.live, where);
-      if (now.join("\n") !== live.join("\n")) for (const line of now) console.log(line);
+      if (now.join("\n") !== live.join("\n")) for (const line of now) say(line);
       live = now;
     }
-    console.error("stopped following after 15 minutes without a key pressed: run it again to go on");
+    note("stopped following after 15 minutes without a key pressed: run it again to go on");
   } finally {
     if (stdin.isTTY) { stdin.setRawMode(false); stdin.pause(); }
   }
@@ -245,7 +246,7 @@ async function show(paths: Paths, house: string, pet: string, values: ChatValues
 /** A line typed on a terminal with no echo (a `/secret`): what was typed up to Enter. */
 async function hiddenLine(prompt: string): Promise<string> {
   const stdin = process.stdin;
-  process.stderr.write(prompt);
+  writeError(prompt);
   stdin.setRawMode(true);
   stdin.resume();
   try {
@@ -263,7 +264,7 @@ async function hiddenLine(prompt: string): Promise<string> {
   } finally {
     stdin.setRawMode(false);
     stdin.pause();
-    process.stderr.write("\n");
+    writeError("\n");
   }
 }
 
@@ -275,11 +276,11 @@ async function send(paths: Paths, house: string, pet: string, given: string | un
   // To the incarnation asked for (a 409 if the name has another now), or to the bot under the name now.
   const incarnation = asked ?? (await api<ChatChannelsView>(paths, "GET", chatPath(house, pet))).incarnation;
   const answer = await api<{ id?: string; withheld?: true; rejected?: true; dropped?: true; paused?: string }>(paths, "POST", `${chatPath(house, pet)}/messages`, { text, incarnation });
-  if (answer.withheld) console.log("withheld: taken as a secret, kept out of the chat and away from the bot");
-  else if (answer.rejected) console.log("not passed on: it carries a Household service tag");
-  else if (answer.dropped) console.log("not passed on: the chat changed as it was sent (a reload, the bot leaving): send it again");
-  else console.log(`sent as ${flat(answer.id ?? "?")}`);
-  if (answer.id !== undefined && answer.paused !== undefined) console.log(pausedChat(house, answer.paused));
+  if (answer.withheld) say("withheld: taken as a secret, kept out of the chat and away from the bot");
+  else if (answer.rejected) say("not passed on: it carries a Household service tag");
+  else if (answer.dropped) say("not passed on: the chat changed as it was sent (a reload, the bot leaving): send it again");
+  else say(`sent as ${flat(answer.id ?? "?")}`);
+  if (answer.id !== undefined && answer.paused !== undefined) say(pausedChat(house, answer.paused));
 }
 
 /** What `house chat` says of a paused workspace's web chat: why it is paused, and that what is written there waits. */
@@ -300,11 +301,11 @@ async function press(paths: Paths, args: string[], state: string | undefined): P
   if (!answer) throw new HouseholdError("daemon not running; start it with `house start`");
   const result = answer.body as { error?: string; answer?: string; entry?: ChatEntryView } | null;
   if (answer.status === 409 && result?.entry) {
-    console.error(sanitize(result.error ?? "it changed"));
-    for (const line of entryLines(result.entry, { house, pet })) console.log(line);
+    note(sanitize(result.error ?? "it changed"));
+    for (const line of entryLines(result.entry, { house, pet })) say(line);
     process.exitCode = 1;
     return;
   }
   if (answer.status >= 400) throw new HouseholdError(result?.error ?? `daemon: HTTP ${answer.status}`);
-  console.log(result?.answer ? sanitize(result.answer) : "pressed");
+  say(result?.answer ? sanitize(result.answer) : "pressed");
 }

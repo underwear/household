@@ -17,7 +17,7 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { UsageError } from "./usage";
 import { hiddenLine } from "./terminal";
-import { say, warn, write } from "./print";
+import { note, say, sayJson, warn, write } from "./print";
 import { createInterface } from "node:readline/promises";
 
 /*
@@ -75,8 +75,9 @@ export const MORE_USAGE = `  house workspace show <workspace>             a work
   house bot logs <workspace> <bot> [--source setup|on-start|docker|kernel] [-n <lines>] [-f]
                                  a log inside its VM (default: setup); -f follows it
   house skills <workspace>           the workspace's shared skills, file by file
-  house skills cat|put|rm <workspace> <path> [<file>]
-                                 one skill file: show it, write it (from a file or stdin), delete it
+  house skills cat|put|rm <workspace> <path> [<file>] [--json]
+                                 one skill file: show it, write it (from a file or stdin), delete it; cat shows its
+                                 controls as codes, cat --json gives its exact content (and revision) as JSON
   house logs [--workspace <workspace>] [--bot <bot>] [--kind daemon,harness,network] [--problems] [--grep <words>] [-n <lines>] [-f]
                                  the Household log: the daemon, the bots' harnesses and their network; -f follows it`;
 
@@ -106,6 +107,7 @@ export interface MoreValues {
   "delete-files"?: boolean;
   cpus?: string;
   memory?: string;
+  json?: boolean;
 }
 
 /** How the CLI asks a question on a terminal; `interactive` false when it is not one (a script, a pipe). */
@@ -210,7 +212,7 @@ const petPath = (house: string, pet: string) => `${housePath(house)}/pets/${enc(
 /** Text from a file, or else from stdin. */
 export async function textFrom(file: string | undefined): Promise<string> {
   if (file && file !== "-") return readFileSync(file, "utf8");
-  if (process.stdin.isTTY) console.error("type or paste the text, then Ctrl-D");
+  if (process.stdin.isTTY) note("type or paste the text, then Ctrl-D");
   return Bun.stdin.text();
 }
 
@@ -350,7 +352,7 @@ async function showLog(paths: Paths, values: MoreValues): Promise<void> {
     return page.cursor;
   };
   const first = readLog(paths.eventLog, { limit: lineCount(values.lines, 50), filter });
-  if (first.searchedFrom) console.error(`searched back to ${formatLogTime(first.searchedFrom, true)}: older lines were not looked at`);
+  if (first.searchedFrom) note(`searched back to ${formatLogTime(first.searchedFrom, true)}: older lines were not looked at`);
   const cursor = print(first);
   if (values.follow) await follow(cursor, async (after) => print(readLog(paths.eventLog, { after, limit: 10_000, filter })), 500);
 }
@@ -362,13 +364,13 @@ async function showPetLog(paths: Paths, house: string, pet: string, values: More
   // the middle of a line, or of an escape sequence.
   const read = async (query: string) => {
     const view = await api<PetLogView>(paths, "GET", `${petPath(house, pet)}/logs?source=${source}&${query}`);
-    if (view.restarted) console.error("… the log started over");
+    if (view.restarted) note("… the log started over");
     write(view.text);
     return view;
   };
   const first = await read(`lines=${lineCount(values.lines, 100)}`);
   if (!values.follow) {
-    if (first.missing) return console.error(`no ${PET_LOG_SOURCES[source].label.toLowerCase()} log yet`);
+    if (first.missing) return note(`no ${PET_LOG_SOURCES[source].label.toLowerCase()} log yet`);
     if (first.text && !first.text.endsWith("\n")) write("\n");
     return;
   }
@@ -509,7 +511,11 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
       if (a === "put" && /not found|no such/i.test((error as Error).message)) return undefined;
       throw error;
     });
-    if (a === "cat") write(current!.content);
+    // Shown with its controls as codes; --json gives it exactly, as a JSON string (escaped, so still safe to show).
+    if (a === "cat") {
+      if (values.json) sayJson(current);
+      else write(current!.content);
+    }
     if (a === "put") await api(paths, "PUT", path, { path: c, content: await textFrom(d), revision: current?.revision ?? null });
     if (a === "rm") await api(paths, "DELETE", path, { path: c, revision: current!.revision });
     if (a !== "cat") say(`skill file ${c} ${a === "put" ? "saved" : "deleted"}`);

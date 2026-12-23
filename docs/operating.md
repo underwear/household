@@ -107,6 +107,8 @@ house bot logs <workspace> <bot> --source setup
 
 The admin shows them under **Logs** on a bot's page. A bot that keeps trying a host its network policy does not allow gets one line for the first denial and, some minutes later, one that counts the repeats and how long they went on ("×129 more in 6 min"), not a line each. Requests an [HTTP endpoint](../channels/) refuses are counted the same way, and are no problem unless one address keeps on. Backups: [Back up and move](../backup/).
 
+What a bot or its VM wrote (its logs, its screen, its files, scripts and memory) reaches your terminal with its control characters shown as codes (`\x1b[2K`), so nothing in it can move the cursor, hide or rewrite lines, or set your clipboard. Line breaks and tabs stay as they are. For a file's exact text, `house skills cat --json` and the `--json` of the scout and capability commands give its text as JSON.
+
 ## Troubleshooting
 
 ### Household won't install or start

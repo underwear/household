@@ -4,8 +4,9 @@ import { escapeControls, printableText } from "../infra/event-log";
  * What the CLI prints of text it did not write itself: a bot's files, scripts, memory, tasks and messages, its VM's
  * logs and screen, a scout's report, a third party's names and errors. Any of it can carry terminal escapes (OSC 52
  * writes the owner's clipboard, cursor moves and conceal hide or forge lines), so every control but the line break
- * and the tab shows as its code (`printableText`). The CLI's own lines go through here too: they carry none. Where
- * the CLI paints its own lines (`house onboard`'s colours), each value from outside goes in through `inline`.
+ * and the tab shows as its code (`printableText`). The CLI's own lines go through here too: they carry none. Only
+ * this file and `terminal.ts` (`house onboard`'s coloured conversation) write to the console (lint: house/cli-print);
+ * where the CLI paints its own lines, each value from outside goes in through `inline`.
  */
 
 /** Prints `text` (one line or several) and a line break, made safe for a terminal. */
@@ -31,5 +32,13 @@ export const jsonText = (data: unknown): string =>
 /** Prints `data` as JSON (`jsonText`). */
 export const sayJson = (data: unknown): void => console.log(jsonText(data));
 
-/** Prints `text` to stderr (`console.warn`), made safe for a terminal as `say` does. */
+/** Prints `text` to stderr (`console.error`): a note beside the output, an error; made safe as `say` does. */
+export const note = (text: string): void => console.error(printableText(text));
+
+/** Prints `text` to stderr (`console.warn`): a warning beside the output; made safe as `say` does. */
 export const warn = (text: string): void => console.warn(printableText(text));
+
+/** Writes `text` to stderr as it is otherwise (a prompt, its line break): made safe as `write` does. */
+export const writeError = (text: string): void => {
+  process.stderr.write(printableText(text));
+};
