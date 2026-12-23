@@ -18,7 +18,7 @@ import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
-import { assertBackupDestination, backedUpSources, copyBackedUp, readBackedUp, sourceKeys } from "./credential-backup";
+import { assertDataDestination, backupContributors, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile } from "./backup-data";
 import { credentialRoot } from "./credential-sources";
 import { knownCredentialSources } from "./agents";
 import { homeVolume } from "./homes";
@@ -117,13 +117,13 @@ export async function importHousehold(
         if (lstatSync(join(root, name), {throwIfNoEntry:false})) skillArchives.push({house: house.name, tar: entry(name)});
       }
     }
-    // The credential sources' data their declarations put in a backup (`CredentialSource.backup`), checked before any change.
-    const auth = backedUpSources(knownCredentialSources()).flatMap((source) => {
-      const authRoot = credentialRoot(paths.configFile, source);
-      return sourceKeys(source, household.keys).map(({ name, account }) => {
-        const content = readBackedUp(source, join(root, source.folder), name, account);
-        assertBackupDestination(source, authRoot, name);
-        return { source, name, content, authRoot, target: join(authRoot, name) };
+    // The contributors' data their declarations put in a backup (core/backup-data.ts), checked before any change.
+    const auth = filesContributors(backupContributors(knownCredentialSources())).flatMap((contributor) => {
+      const folder = credentialRoot(paths.configFile, contributor);
+      return contributorFiles(contributor, household.keys).map((file) => {
+        const content = readDataFile(contributor, join(root, contributor.folder), file);
+        assertDataDestination(contributor, folder, file);
+        return { contributor, file, content, folder, target: dataTarget(folder, file) };
       });
     });
 
@@ -184,10 +184,11 @@ export async function importHousehold(
         restored.push("install key");
         log(`${BACKUP.installKey}: this install's key`);
       }
-      for (const { source, name, content, authRoot } of auth) {
-        copyBackedUp(source, content, authRoot, name);
-        restored.push(`${source.backup.label} ${name}`);
-        log(`${source.backup.label} ${name}: dedicated authentication restored`);
+      for (const { contributor, file, content, folder } of auth) {
+        writeDataFile(folder, file, content);
+        const what = `${contributor.data.label} ${file.key?.name ?? file.path}`;
+        restored.push(what);
+        log(`${what}: dedicated authentication restored`);
       }
       // Preserve previous shared folders alongside restored state, including for old format-3 imports.
       for (const house of usedSkills) {

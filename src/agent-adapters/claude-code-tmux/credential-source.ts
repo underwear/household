@@ -372,7 +372,7 @@ export const claudeSignin: CredentialSource = {
   // One folder per key (`<key>/credentials.json`, `<key>/account.json`).
   folder: "claude-auth",
   vmHosts: SIGNIN_HOSTS,
-  backup: { kind: "excluded", why: "each renewal (every few hours) kills the tokens before it, so a copy is dead within hours" },
+  backup: { kind: "excluded", label: "Claude sign-in", why: "each renewal (every few hours) kills the tokens before it, so a copy is dead within hours" },
   start: startClaudeSignins,
 };
 
