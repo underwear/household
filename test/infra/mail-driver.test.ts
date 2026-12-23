@@ -370,6 +370,8 @@ test("a connection that breaks once a change was sent is the session's failure (
   const plain = await fixture("imap", "starttls");
   try {
     expect(await code(drive(config({ ...plain.endpoint, security: "tls" }), "mailboxes.create", { mailbox: "Receipts" }))).toBe("tls");
-    expect(plain.commands).toEqual([]);
+    // What the plain server read of the handshake is the ClientHello's random bytes, split wherever they hold a CRLF:
+    // never a command (a tag and a command word, or a command's text anywhere).
+    expect(plain.commands.filter(({ line }) => /^[A-Za-z0-9.]+ [A-Za-z]+/.test(line) || /\b(CAPABILITY|STARTTLS|LOGIN|AUTHENTICATE|CREATE|SELECT|EXAMINE|APPEND|LOGOUT)\b/i.test(line))).toEqual([]);
   } finally { await plain.close(); }
 }, 30000);
