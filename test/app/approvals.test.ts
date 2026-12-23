@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { NotDone } from "../../src/core/approval-records";
 import { HouseholdError } from "../../src/core/errors";
-import { ApprovalService, SWEEP_MS, WITHDRAWN, type InRunExecutor } from "../../src/app/approvals";
+import { ApprovalService, CARD_GRACE_MS, SWEEP_MS, WITHDRAWN, type InRunExecutor } from "../../src/app/approvals";
 import { connectorWriteCard } from "../../src/app/connector-writes";
 import type { StoredApproval } from "../../src/infra/approval-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -331,4 +331,21 @@ test("its bot's cancel while the owner's decision is checked: no claim, cancelle
   release();
   expect(await decision).toEqual({ ended: "cancelled", detail: "access was revoked or the call was cancelled. Nothing changed." });
   expect(w.calls.execute).toBe(0);
+});
+
+test("closing old cards: only another run's, not closed yet, while its record is within a day past its expiry; each closed is marked; a pass after another", async () => {
+  const s = setup();
+  const card = (run: string, ref: string, closed = false) => ({ channel: "telegram-private:1", place: "p", ref, split: false, format: "html" as const, headline: "h", run, reposts: 0, ...(closed ? { closed: true as const } : {}) });
+  const old = s.record({ state: "cancelled", endedAt: NOW, cards: [card("run-old", "r1"), card("run-old", "r2", true), card(s.store.approvals.run, "r3")] });
+  const stale = s.record({ state: "cancelled", endedAt: NOW, expiresAt: NOW - CARD_GRACE_MS - 1, cards: [card("run-old", "r4")] });
+  const refused = s.record({ state: "cancelled", endedAt: NOW, cards: [card("run-old", "r5")] });
+  for (const each of [old, stale, refused]) s.store.approvals.insert(each);
+  const asked: string[] = [];
+  const close = async (_record: StoredApproval, each: { ref: string }) => { asked.push(each.ref); if (each.ref === "r5") throw new Error("channel gone"); return true; };
+  const [first, second] = await Promise.all([s.service.closeOldCards(close), s.service.closeOldCards(close)]);
+  expect([first, second]).toEqual([1, 0]);
+  expect(asked).toEqual(["r1", "r5", "r5"]);
+  expect(s.store.approvals.get(old.id)!.cards.map((each) => [each.ref, each.closed ?? false])).toEqual([["r1", true], ["r2", true], ["r3", false]]);
+  expect(s.store.approvals.get(refused.id)!.cards[0]!.closed).toBeUndefined();
+  expect(s.lines).toContain("approvals: 1 card(s) from before Household restarted closed");
 });

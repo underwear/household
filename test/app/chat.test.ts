@@ -23,6 +23,7 @@ import { FakeChannel, OWNER, ref, text } from "./fake-channel";
 import { WebChannel, webChat } from "../../src/channel-adapters/web";
 import { approvalCards } from "../../src/app/approval-cards";
 import { ConnectorWrites } from "../../src/app/connector-writes";
+import { ApprovalService } from "../../src/app/approvals";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
 import { ChatCommands, coreChatCommands, STOP_COMMAND, type ChatCommandCall } from "../../src/core/chat-command";
 
@@ -3965,4 +3966,96 @@ test("a path is not /secret, and a guest's text is no owner's command: both are 
   await dm.say(text("/secrets/config.ts", { place: SIBLING, ref: ref("p1") }));
   await waitFor(() => calls.filter((call) => call.startsWith("send ")).length === 5);
   await chat.stop();
+});
+
+/** A run that asks for one change on sibling's card and crashes with it waiting; the database stays (`path`) for the next run. */
+async function cardOfEarlierRun(path: string, channelKeyOf?: (chat: Chat) => string) {
+  const records = new SqliteStore(path);
+  records.approvals.claimStart({ lineage: { read: () => undefined, write: () => {} }, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
+  const before = setup({ records });
+  await before.chat.setHouses([work()]);
+  const service = new ApprovalService({ store: records.approvals });
+  const key = channelKeyOf?.(before.chat);
+  const cards = approvalCards({ ownerCard: (house, pet, card, signal, _key, origin, at) => before.chat.ownerCard(house, pet, card, signal, key, origin, key ? undefined : at), endCard: (...args) => before.chat.endCard(...args) }, () => "UTC");
+  const writes = new ConnectorWrites(records, cards.connector, Date.now, 600_000, undefined, undefined, service);
+  const waiting = writes.run({ caller: { house: "work", pet: "sibling" }, provider: "whatsapp", connection: "c1", account: "Igor", operation: "messages.send", params: { to: "+34600111222", text: "On my way" }, preview: (reviewed: unknown) => whatsappApprovalPreview("messages.send", reviewed), clientRequestId: "c1", signal: new AbortController().signal, validate: () => {}, execute: async () => ({ sent: true }) });
+  void waiting.catch(() => {});
+  await waitFor(() => records.approvals.list()[0]?.cards.length === 1);
+  const [record] = records.approvals.list();
+  // Household crashes here: nothing of the run ends the card or its record (a stop would close both).
+  return { run: records.approvals.run, record: record!, card: record!.cards[0]! };
+}
+
+/** The next run: its records claimed (what waited, not durable, cancelled), its chat up, its service and writes. */
+async function nextRun(path: string, lastRun: string, house = work()) {
+  const records = new SqliteStore(path);
+  records.approvals.claimStart({ lineage: { read: () => lastRun, write: () => {} }, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
+  const after = setup({ records });
+  await after.chat.setHouses([house]);
+  const service = new ApprovalService({ store: records.approvals });
+  const writes = new ConnectorWrites(records, undefined, Date.now, 600_000, undefined, undefined, service);
+  const close = () => service.closeOldCards((record, card) => {
+    const closing = writes.closing(record, "UTC")!;
+    return after.chat.closeCard(record.house, card, { name: record.agent }, closing.text, closing.line);
+  });
+  return { records, after, close };
+}
+
+test("after a restart the card an earlier run posted is closed: edited whole, its line saying Household restarted, its buttons gone; once; a press on it changes no record", async () => {
+  const path = join(tempDir(), "household.db");
+  const { run, record, card } = await cardOfEarlierRun(path);
+  const next = await nextRun(path, run);
+  expect(next.records.approvals.get(record.id)!.state).toBe("cancelled");
+  const channel = next.after.opened[0]!;
+  expect(await next.close()).toBe(1);
+  const edit = channel.replaced.find((each) => each.ref === card.ref)!;
+  expect(edit.text.startsWith("<b>Send a WhatsApp message to +34600111222?</b>")).toBe(true);
+  expect(edit.text.split("\n").at(-1)).toBe("Not sent: Household restarted");
+  expect(channel.calls).toContain(`choices ${card.ref}: `);
+  expect(next.records.approvals.get(record.id)!.cards).toEqual([{ ...card, closed: true }]);
+  // Closed once: the next reload's pass leaves it.
+  expect(await next.close()).toBe(0);
+  // Pressed anyway (an old client): stale, and its record as it was.
+  await channel.press(card.ref as PostRef, 0, "Send", { place: SIBLING });
+  expect(channel.calls.at(-1)).toBe(`resolve ${card.ref}: No longer relevant`);
+  expect(next.records.approvals.get(record.id)!.state).toBe("cancelled");
+  await next.after.chat.stop();
+});
+
+test("a closed card its channel will not edit gets its line in a short notice beside it, under its headline", async () => {
+  const path = join(tempDir(), "household.db");
+  const { run, card } = await cardOfEarlierRun(path);
+  const next = await nextRun(path, run);
+  const channel = next.after.opened[0]!;
+  channel.editFailure = "message to edit not found";
+  expect(await next.close()).toBe(1);
+  expect(channel.calls.some((call) => call.includes("→ Send a WhatsApp message to +34600111222?: Not sent: Household restarted"))).toBe(true);
+  expect(card.split).toBe(false);
+  await next.after.chat.stop();
+});
+
+test("in the web chat the closed card's record shows its line and no buttons: what the web chat shows of it", async () => {
+  const path = join(tempDir(), "household.db");
+  const { run, card } = await cardOfEarlierRun(path, (chat) => chat.builtinChannel("work")!.key);
+  expect(card.channel).toBe("web:admin");
+  const next = await nextRun(path, run);
+  // Before: the card as posted, its buttons still in its record (shown, not pressable: this run follows it not).
+  expect(next.records.recordByRef("work", card.ref)!.look?.choices).toEqual([["Send"], ["Don't send"]]);
+  expect(await next.close()).toBe(1);
+  const look = next.records.recordByRef("work", card.ref)!.look!;
+  expect(look.choices).toEqual([]);
+  expect(look.text!.split("\n").at(-1)).toBe("Not sent: Household restarted");
+  await next.after.chat.stop();
+});
+
+test("a card whose channel is not open now stays as it is, and is closed by a later pass once the channel is back", async () => {
+  const path = join(tempDir(), "household.db");
+  const { run, card } = await cardOfEarlierRun(path);
+  const next = await nextRun(path, run, work([]));
+  expect(await next.close()).toBe(0);
+  expect(next.records.approvals.list()[0]!.cards[0]!.closed).toBeUndefined();
+  await next.after.chat.setHouses([work()]);
+  expect(await next.close()).toBe(1);
+  expect(next.after.opened.at(-1)!.replaced.some((each) => each.ref === card.ref)).toBe(true);
+  await next.after.chat.stop();
 });

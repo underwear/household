@@ -76,6 +76,8 @@ export interface ApprovalServiceOptions {
   blobs?: () => { sweep(open: readonly string[]): string[] } | undefined;
 }
 
+/** How long after its record's expiry an old card is still tried (its channel back by then): a day. */
+export const CARD_GRACE_MS = 24 * 60 * 60_000;
 /** The daily sweep's period. */
 export const SWEEP_MS = 24 * 60 * 60_000;
 /** The longest a timer waits in one go (a later expiry is looked at again then). */
@@ -94,6 +96,8 @@ export class ApprovalService {
   private readonly live = new Map<string, Live>();
   private stopped = false;
   private stopSweep?: () => void;
+  /** The cards being closed (`closeOldCards`): one pass after another. */
+  private closing: Promise<number> = Promise.resolve(0);
 
   constructor(private readonly options: ApprovalServiceOptions) {
     this.store = options.store;
@@ -254,6 +258,34 @@ export class ApprovalService {
   /** Its end, once it ends (at once for one ended already); undefined for a record this run does not carry. */
   ended(id: string): Promise<ApprovalEnd> | undefined {
     return this.live.get(id)?.ended.promise;
+  }
+
+  /**
+   * The cards an earlier run posted (a restart in between) ended, each by `close` (its provider's words, its channel's
+   * edit): every record's card of another run not closed yet, while its record is no older than a day past its
+   * expiry. A card whose channel is not open now stays as it is, tried again at the next call (each reload). Calls run
+   * one after another. Never throws; how many were closed.
+   */
+  closeOldCards(close: (record: StoredApproval, card: StoredCard) => Promise<boolean>): Promise<number> {
+    const run = async (): Promise<number> => {
+      let closed = 0;
+      for (const record of this.store.list()) {
+        if (this.now() > record.expiresAt + CARD_GRACE_MS) continue;
+        for (const card of record.cards) {
+          if (card.run === this.run || card.closed) continue;
+          let done = false;
+          try { done = await close(record, card); } catch { done = false; }
+          if (!done) continue;
+          const now = this.store.get(record.id);
+          if (now) this.store.update(record.id, [now.state], { cards: now.cards.map((each) => (each.ref === card.ref && each.run === card.run ? { ...each, closed: true as const } : each)) }, this.now());
+          closed++;
+        }
+      }
+      if (closed) this.log(`approvals: ${closed} card(s) from before Household restarted closed`);
+      return closed;
+    };
+    this.closing = this.closing.then(run, run);
+    return this.closing;
   }
 
   /** Every record of this run withdrawn and nothing new taken: Household is stopping. Timers stop. */

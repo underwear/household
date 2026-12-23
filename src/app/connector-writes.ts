@@ -5,7 +5,7 @@ import { html } from "../core/card";
 import type { StoredCard } from "../core/approval-records";
 import { ApprovalService, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
-import { APPROVAL_STATES, type ApprovalState } from "../core/approval-records";
+import { APPROVAL_STATES, RESTART_DETAIL, type ApprovalState } from "../core/approval-records";
 import type { ApprovalStore, StoredApproval } from "../infra/approval-store";
 import type { Admission, OwnerCard, PostedCard } from "./chat";
 import type { CallerGate } from "./revocations";
@@ -155,6 +155,9 @@ export function connectorWriteCard(write: ConnectorWriteView, now = Date.now(), 
     ...(posted ? { posted } : {}),
   };
 }
+
+/** What a start says ended a record (`RESTART_DETAIL`): its card says Household restarted. */
+const restarted = (detail: string | undefined) => detail !== undefined && Object.values(RESTART_DETAIL).includes(detail);
 
 /** How a change ended, for its card: made, denied, expired unanswered, failed after approval, unknown, or closed. */
 export function writeResult(write: Pick<ConnectorWriteView, "state" | "approved" | "expiresAt">, at: Date): ApprovalResult {
@@ -338,6 +341,20 @@ export class ConnectorWrites {
     if (end.record.state === "done") return (end.result !== undefined ? end.result : structuredClone(end.record.result)) as T;
     if (end.record.state === "cancelled" && end.error instanceof HouseholdError) throw end.error;
     return this.prior(now) as T;
+  }
+  /**
+   * What a card of `record` posted before a restart says once it is closed (`ApprovalService.closeOldCards`): what it
+   * asked, and its line: still waiting, decide in the admin; ended by the restart, «Not sent: Household restarted»;
+   * else how it ended. Undefined for a record not of this service.
+   */
+  closing(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined {
+    const w = writeOf(record);
+    if (!w) return undefined;
+    const at = new Date(record.endedAt ?? this.now());
+    const card = cardOf(view(w), at.getTime());
+    const line = record.state === "preparing" || record.state === "pending" ? "Household restarted: decide in the admin (Approvals)"
+      : card.outcome(record.state === "cancelled" && restarted(record.detail) ? "restarted" : writeResult(view(w), at), at, timezone, w.detail);
+    return { text: `${card.body}\n\n${html(line)}`, line };
   }
   /** Its card says how the change ended; a card that cannot be written to keeps its answer. */
   private settle(caller: PetIdentity, w: Write) {

@@ -183,6 +183,33 @@ test("a second start against a running daemon fails at its control socket having
   }
 });
 
+test("as Household starts, an approval card an earlier run posted is closed in its chat, saying Household restarted; its record says it is", async () => {
+  const { config, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
+  await connect(config, "work");
+  const key = channelKey((await config.load()).houses.find(({ name }) => name === "work")!.channels[0]!);
+  const at = Date.now();
+  const card = { channel: key, place: petPlaceKey("sibling", key), ref: "t.1.5", split: false, format: "html" as const, headline: "Send a WhatsApp message to +34600111222?", run: "run-before", reposts: 0 };
+  deps.records.approvals.insert({
+    id: "a-before", provider: "connector:whatsapp", operation: "messages.send", operationVersion: 1, house: "work", agent: "sibling", connection: "c1",
+    accountId: "", account: "Igor", policy: "approval", durable: false, keyNamespace: "writes", idempotencyKey: "k-before", requestHash: "h",
+    params: { to: "+34600111222", text: "On my way" }, fingerprint: "", state: "pending", cards: [card], run: "run-before",
+    createdAt: at, updatedAt: at, expiresAt: at + 600_000, data: { label: "WhatsApp" },
+  });
+  const daemon = await startDaemon(deps);
+  try {
+    await waitFor(() => channels.get("work")?.replaced.some((edit) => edit.ref === card.ref) === true, 5000);
+    const edit = channels.get("work")!.replaced.find((each) => each.ref === card.ref)!;
+    expect(edit.text.split("\n").at(-1)).toBe("Not changed: Household restarted");
+    await waitFor(() => deps.records.approvals.get("a-before")!.cards[0]!.closed === true);
+    expect(deps.records.approvals.get("a-before")!.state).toBe("cancelled");
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test("status reports the data the database's migration left as it was, and none when there is none", async () => {
   const { paths, config, deps } = setup();
   await config.createHouse("work");
