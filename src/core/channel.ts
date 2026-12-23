@@ -1,4 +1,5 @@
 import type { Attachment, OutgoingAttachment } from "./attachment";
+import { MAX_TIMER_MS } from "./clock";
 import { HouseholdError } from "./errors";
 
 /**
@@ -85,10 +86,16 @@ export type InboundMessage = { ref: MessageRef; place?: string; from: Sender; ex
  */
 export type StatusView = { state: "working"; line: string; stop?: string } | { state: "over"; title: string };
 
-/** The channel refuses for now: nothing more to it for `retryAfterMs` (Telegram's 429). A bot that caused it reads when to retry. */
+/**
+ * The channel refuses for now: nothing more to it for `retryAfterMs` (Telegram's 429). A bot that caused it reads when to
+ * retry. What a service asks is capped at the longest a timer can wait (`MAX_TIMER_MS`): every wait on it is one.
+ */
 export class RateLimited extends HouseholdError {
-  constructor(readonly retryAfterMs: number) {
-    super(`rate limited: retry after ${Math.ceil(retryAfterMs / 1000)} s`);
+  readonly retryAfterMs: number;
+  constructor(retryAfterMs: number) {
+    const capped = Math.min(MAX_TIMER_MS, Math.max(0, retryAfterMs));
+    super(`rate limited: retry after ${Math.ceil(capped / 1000)} s`);
+    this.retryAfterMs = capped;
   }
 }
 
