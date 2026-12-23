@@ -1,0 +1,35 @@
+import { expect, test } from "bun:test";
+import { approvalLine, approvalText } from "../../src/cli/approvals";
+import type { ApprovalView } from "../../src/core/approval-records";
+
+/** What steers a terminal: ESC with a CSI (cursor up, erase the line), an OSC 52 (write the clipboard) ended by BEL, the one-character CSI of C1, a carriage return, DEL. */
+const STEERING = "\x1b[2A\x1b[2K\x1b]52;c;cm0gLXJm\x07\x9b31m\r\x7f";
+const TERMINAL_CONTROLS = /[\x1b\x07\x9b\r\x7f]/;
+const at = Date.parse("2026-12-20T08:41:00Z");
+
+const view = (over: Partial<ApprovalView>): ApprovalView => ({
+  id: "a1b2c3d4-0000-4000-8000-000000000001", provider: "connector:mail", providerLabel: "Email", operation: "messages.send", house: "work", agent: "sibling", agentTitle: "Sibling",
+  account: "me@example.org", policy: "approval", blobs: [], fingerprint: "0123456789abcdef".repeat(4), state: "pending",
+  createdAt: new Date(at).toISOString(), expiresAt: new Date(at + 600_000).toISOString(),
+  preview: { kind: "message", what: "an email", to: "Ann", text: "Hi", shown: [] }, ...over,
+});
+
+test("no control a terminal acts on reaches `house approvals show` or its list: a message's text, a quoted fact, a file's name and type each show it as its code or a space", () => {
+  const message = view({
+    preview: { kind: "message", what: `an email${STEERING}`, to: `Ann${STEERING}`, address: `ann@example.org${STEERING}`, text: `Hello${STEERING}\nAnn`, shown: [] },
+    blobs: [{ name: `report${STEERING}.pdf`, type: `application/pdf${STEERING}`, size: 3, sha256: "ab".repeat(32) }],
+    detail: `late${STEERING}`,
+  });
+  const change = view({
+    preview: { kind: "change", where: `the calendar${STEERING}`, action: `Create${STEERING}`, facts: [{ label: `Title${STEERING}`, value: `Dentist${STEERING}` }, { label: "Notes", value: `bring${STEERING}\nthe card`, quote: true }], shown: [] },
+  });
+  for (const shown of [message, change]) {
+    const lines = approvalText(shown, at);
+    for (const line of [...lines, approvalLine(shown, at)]) expect(line).not.toMatch(TERMINAL_CONTROLS);
+  }
+  const lines = approvalText(message, at);
+  expect(lines).toContain("> Hello⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m");
+  expect(lines).toContain("> ⟨U+007F⟩");
+  expect(lines).toContain("file: report [2A [2K ]52;c;cm0gLXJm 31m .pdf (application/pdf [2A [2K ]52;c;cm0gLXJm 31m, 3 bytes, sha256 abababababababab…)");
+  expect(approvalText(change, at)).toContain("> bring⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m");
+});

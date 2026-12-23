@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { approvalBlocks, approvalCard, oneLine, quoted, renderFacts, type ApprovalFact, type ApprovalPreview } from "../../src/core/approvals";
+import { approvalBlocks, approvalCard, oneLine, quoted, renderFacts, visible, type ApprovalFact, type ApprovalPreview } from "../../src/core/approvals";
 import { html } from "../../src/core/card";
 
 /**
@@ -85,4 +85,19 @@ test("a change's blocks: where, what it does with each value, then the account; 
 test("a card closed after a restart says so: not sent, or not changed, because Household restarted", () => {
   expect(approvalCard({ kind: "message", what: "a message", to: "Ann", text: "Hi", shown: [] }, { account: "me", expiresAt: LATER, now: AT }).outcome("restarted")).toBe("Not sent: Household restarted");
   expect(approvalCard({ kind: "change", where: "the calendar", action: "Create an event", shown: [] }, { account: "me", expiresAt: LATER, now: AT }).outcome("restarted")).toBe("Not changed: Household restarted");
+});
+
+/** What steers a terminal: ESC with a CSI (cursor up, erase the line), an OSC 52 (write the clipboard) ended by BEL, the one-character CSI of C1, a carriage return, DEL. */
+const STEERING = "\x1b[2A\x1b[2K\x1b]52;c;cm0gLXJm\x07\x9b31m\r\x7f";
+const TERMINAL_CONTROLS = /[\x1b\x07\x9b\r\x7f]/;
+
+test("no control a terminal acts on survives what an approval shows: shown as its code in a quote (a carriage return there a line break), a space on one line; a line break and a tab stay", () => {
+  expect(visible(`a${STEERING}b\tc\nd`)).toBe("a⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m⟨U+000D⟩⟨U+007F⟩b\tc\nd");
+  for (const code of [0x00, 0x08, 0x0b, 0x0c, 0x1f, 0x80, 0x9f]) expect(visible(String.fromCharCode(code))).toBe(`⟨U+${code.toString(16).toUpperCase().padStart(4, "0")}⟩`);
+  expect(oneLine(`report${STEERING}.pdf`)).not.toMatch(TERMINAL_CONTROLS);
+  expect(oneLine(`report${STEERING}.pdf`)).toBe("report [2A [2K ]52;c;cm0gLXJm 31m .pdf");
+  expect(quoted(`Hi${STEERING}`)).toBe("<blockquote>Hi⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m\n⟨U+007F⟩</blockquote>"); // a lone carriage return: a line break of the quote
+  const card = approvalCard({ kind: "change", where: `the calendar${STEERING}`, action: `Create${STEERING}`, facts: [{ label: `Title${STEERING}`, value: `Dentist${STEERING}` }, { label: "Notes", value: `bring${STEERING}\nthe card`, quote: true }], shown: [] }, { account: `me${STEERING}`, expiresAt: LATER, now: AT });
+  expect(card.text).not.toMatch(TERMINAL_CONTROLS);
+  expect(card.text).toContain("<blockquote>bring⟨U+001B⟩[2A");
 });

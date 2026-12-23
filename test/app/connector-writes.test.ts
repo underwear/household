@@ -92,8 +92,31 @@ test("a start closes what an earlier run left: approvals being prepared or waiti
     const claimed = store.approvals.claimStart({ lineage, now: Date.now(), ...declared });
     expect(claimed.ended.map(({ reason }) => reason)).toEqual([state === "pending" ? "not-durable" : state]);
     expect(writes.status(caller, accessible)[0]!.state).toBe(state === "executing" ? "unknown" : "cancelled");
+    // Why it ended is kept with it: a later start, and a card closed then, still says Household restarted.
+    expect(store.approvals.get(record!.id)!.endReason).toBe(state === "pending" ? "not-durable" : state);
     store.close();
+    const later = new SqliteStore(path);
+    expect(later.approvals.claimStart({ lineage, now: Date.now(), ...declared }).ended).toEqual([]);
+    const ended = later.approvals.get(record!.id)!;
+    expect(ended.endReason).toBe(state === "pending" ? "not-durable" : state);
+    const words = new ConnectorWrites(later).closing(ended)!.line;
+    if (state === "executing") expect(words).toStartWith("May have");
+    else expect(words).toBe("Not changed: Household restarted");
+    later.close();
   }
+});
+
+test("a change that ended otherwise than by a start keeps no reason of one: its card says how it ended, never that Household restarted", async () => {
+  const s = withService({ ask: async () => new Promise(() => {}) });
+  const call = s.writes.run(s.input("c1"));
+  void call.catch(() => {});
+  await Bun.sleep(5);
+  const [record] = s.store.approvals.list();
+  s.service.withdraw(record!.id);
+  await expect(call).rejects.toThrow();
+  const ended = s.store.approvals.get(record!.id)!;
+  expect([ended.state, ended.endReason]).toEqual(["cancelled", undefined]);
+  expect(s.writes.closing(ended)!.line).not.toContain("restarted");
 });
 
 test("history and cancellation are restricted to the requesting bot and its current grants", async () => {
@@ -286,18 +309,34 @@ test("a card that cannot be put to the owner at all (too long to show) ends the 
   expect(s.store.approvals.list()[0]!.state).toBe("cancelled");
 });
 
+/**
+ * What a call refused at once says, or "not refused": a call that went on is let go, never awaited, so a cap that does
+ * not hold fails here at once instead of waiting on a card nobody answers.
+ */
+function refusal(call: () => Promise<unknown>): string {
+  try {
+    void call().catch(() => {});
+    return "not refused";
+  } catch (error) {
+    return (error as Error).message;
+  }
+}
+/** How a call ended within `ms`: what its refusal said, or "still waiting" (a cap that does not hold, failing fast). */
+const within = (call: Promise<unknown>, ms = 1000): Promise<string> =>
+  Promise.race([call.then(() => "done", (error: Error) => error.message), Bun.sleep(ms).then(() => "still waiting")]);
+
 test("caps: a bot's sixth change at once is refused, another bot's is not; a workspace's 21st is refused", async () => {
   const s = withService({ ask: async () => new Promise(() => {}) });
   for (let i = 0; i < APPROVAL_CAPS.perBot; i++) void s.writes.run(s.input(`a${i}`)).catch(() => {});
   await Bun.sleep(5);
-  expect(() => s.writes.run(s.input("a-more"))).toThrow(`You have ${APPROVAL_CAPS.perBot} changes waiting for approval or under way already`);
+  expect(refusal(() => s.writes.run(s.input("a-more")))).toContain(`You have ${APPROVAL_CAPS.perBot} changes waiting for approval or under way already`);
   void s.writes.run({ ...s.input("b0"), caller: { house: "home", pet: "bob" } }).catch(() => {});
   await Bun.sleep(5);
   expect(s.store.approvals.list().filter((record) => record.agent === "bob")).toHaveLength(1);
   const crowded = withService({ ask: async () => new Promise(() => {}) });
   for (let pet = 0; pet < 4; pet++) for (let i = 0; i < 5; i++) void crowded.writes.run({ ...crowded.input(`p${pet}-${i}`), caller: { house: "home", pet: `bot${pet}` } }).catch(() => {});
   await Bun.sleep(10);
-  expect(() => crowded.writes.run({ ...crowded.input("late"), caller: { house: "home", pet: "bot9" } })).toThrow(`Your workspace has ${APPROVAL_CAPS.perWorkspace} changes waiting`);
+  expect(refusal(() => crowded.writes.run({ ...crowded.input("late"), caller: { house: "home", pet: "bot9" } }))).toContain(`Your workspace has ${APPROVAL_CAPS.perWorkspace} changes waiting`);
 });
 
 test("caps: the bytes uploads hold in memory while they wait count for their workspace; past 64 MiB one is refused, nothing done; another workspace's are its own", async () => {
@@ -307,7 +346,7 @@ test("caps: the bytes uploads hold in memory while they wait count for their wor
   void upload("u1", 40 * mib).catch(() => {});
   void upload("u2", 20 * mib, "home", "bob").catch(() => {});
   await Bun.sleep(5);
-  await expect(upload("u3", 10 * mib, "home", "carol")).rejects.toThrow("Your workspace's changes waiting for approval hold 64 MiB of files already");
+  expect(await within(upload("u3", 10 * mib, "home", "carol"))).toContain("Your workspace's changes waiting for approval hold 64 MiB of files already");
   expect(s.store.approvals.list().find((record) => record.idempotencyKey && JSON.parse(record.basis ?? "null") === null && record.state === "cancelled")).toBeDefined();
   // Another workspace's own.
   void upload("w1", 50 * mib, "work").catch(() => {});
@@ -320,4 +359,21 @@ test("caps: the bytes uploads hold in memory while they wait count for their wor
   void upload("u4", 40 * mib, "home", "carol").catch(() => {});
   await Bun.sleep(5);
   expect(s.store.approvals.list({ house: "home", agent: "carol" }).map((record) => record.state)).toEqual(["cancelled", "pending"]);
+});
+
+test("caps: past 256 MiB held by every workspace's uploads together, one is refused, nothing done, though its own workspace holds little", async () => {
+  const s = withService({ ask: async () => new Promise(() => {}) });
+  const mib = 1024 * 1024;
+  const upload = (id: string, bytes: number, house: string) => s.writes.run({ ...s.input(id), caller: { house, pet: "alice" }, held: () => bytes });
+  for (const house of ["w0", "w1", "w2", "w3"]) void upload(`${house}-u`, 60 * mib, house).catch(() => {});
+  await Bun.sleep(5);
+  expect(s.store.approvals.list().map((record) => record.state)).toEqual(["pending", "pending", "pending", "pending"]);
+  // 240 MiB held; 20 more in a fifth workspace is under its own 64 MiB but over Household's 256.
+  expect(await within(upload("w4-u", 20 * mib, "w4"))).toContain(`Changes waiting for approval hold ${APPROVAL_CAPS.totalBytes / mib} MiB of files in all already`);
+  expect(s.store.approvals.list({ house: "w4" }).map((record) => record.state)).toEqual(["cancelled"]);
+  expect(s.executions()).toBe(0);
+  // Within it, it is taken.
+  void upload("w4-small", 10 * mib, "w4").catch(() => {});
+  await Bun.sleep(5);
+  expect(s.store.approvals.list({ house: "w4" }).map((record) => record.state).sort()).toEqual(["cancelled", "pending"]);
 });

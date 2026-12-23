@@ -5,11 +5,12 @@ import type { ApprovalsView, DecisionView } from "../app/approval-routes";
 import type { Paths } from "../infra/paths";
 import { api } from "./commands";
 import { UsageError } from "./usage";
+import { printableLines } from "../infra/event-log";
 
 /*
  * The admin's Approvals from the CLI: what bots asked to do outside, across workspaces, and the owner's decision on it,
  * through the daemon's own routes (`/api/approvals…`, over the control socket). Approving takes the fingerprint
- * `show` prints: the decision is taken on exactly what was shown.
+ * `show` prints (its 16 characters exactly): the decision is taken on exactly what was shown.
  */
 
 export const APPROVALS_USAGE = `  house approvals [--workspace <workspace>] [--all]
@@ -76,7 +77,7 @@ export function approvalText(view: ApprovalView, now = Date.now()): string[] {
     }
     lines.push("");
   }
-  for (const blob of view.blobs) lines.push(`file: ${blob.name ?? "(unnamed)"} (${blob.type}, ${blob.size} bytes, sha256 ${blob.sha256.slice(0, 16)}…)`);
+  for (const blob of view.blobs) lines.push(`file: ${oneLine(blob.name ?? "(unnamed)")} (${oneLine(blob.type)}, ${blob.size} bytes, sha256 ${oneLine(blob.sha256.slice(0, 16))}…)`);
   lines.push(
     `id: ${view.id}`,
     `asked by: ${who(view)}  through ${view.providerLabel}  (${view.policy === "auto" ? "made without asking" : "ask me first"})`,
@@ -109,7 +110,8 @@ async function find(paths: Paths, id: string): Promise<ApprovalView> {
 export async function runApprovals(paths: Paths, command: string | undefined, args: string[], values: ApprovalValues): Promise<boolean> {
   if (command !== "approvals") return false;
   const [verb, id, ...rest] = args;
-  const say = (text: string) => console.log(text);
+  // Every line as a terminal is given it: no control reaches it (what is shown is coded already; this is a second guard).
+  const say = (text: string) => console.log(printableLines(text));
   if (verb === undefined) {
     const query = (state: string) => `/api/approvals?state=${state}${values.house ? `&house=${enc(values.house)}` : ""}`;
     const waiting = await api<ApprovalsView>(paths, "GET", query("waiting"));
@@ -132,7 +134,9 @@ export async function runApprovals(paths: Paths, command: string | undefined, ar
     if (verb === "approve") {
       const given = values.fingerprint?.trim().toLowerCase();
       if (!given) throw new UsageError(`approving takes the fingerprint of what you were shown: house approvals show ${shortId(view.id)} prints it`);
-      if (given.length < 8 || !view.fingerprint.startsWith(given)) throw new HouseholdError(`it changed since you saw it (its fingerprint is not ${given}): look at it again with house approvals show ${shortId(view.id)}`);
+      // The 16 characters shown, exactly: a shorter prefix of it would approve what was never compared in full.
+      if (given.length !== 16) throw new UsageError(`the fingerprint is the 16 characters house approvals show ${shortId(view.id)} printed`);
+      if (!view.fingerprint.startsWith(given)) throw new HouseholdError(`it changed since you saw it (its fingerprint is not ${oneLine(given)}): look at it again with house approvals show ${shortId(view.id)}`);
     }
     const answer = await api<DecisionView>(paths, "POST", `/api/approvals/${enc(view.id)}/decision`, { decision: verb, fingerprint: view.fingerprint });
     say(`${shortId(view.id)}: ${STATE_WORDS[answer.state]}${answer.detail ? ` (${oneLine(answer.detail)})` : ""}`);

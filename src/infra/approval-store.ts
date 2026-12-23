@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ApprovalPreview } from "../core/approvals";
 import {
-  APPROVAL_STATES, OPEN_STATES, TERMINAL_STATES, move, restartFate,
+  APPROVAL_STATES, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, move, restartFate,
   type ApprovalBlobInfo, type ApprovalDecider, type ApprovalKeyNamespace, type ApprovalRecord, type ApprovalState, type RestartContext, type RestartReason, type StoredCard,
 } from "../core/approval-records";
 
@@ -104,7 +104,7 @@ interface Row {
   id: string; provider: string; operation: string; operation_version: number; house: string; agent: string; incarnation: string | null; connection: string | null;
   account_id: string; account: string; policy: string; durable: number; key_namespace: string; idempotency_key: string; request_hash: string; lock_key: string | null;
   params: string; basis: string | null; fingerprint: string; state: string; detail: string | null; result: string | null; decided_by: string | null;
-  cards: string; data: string; run: string; created_at: number; updated_at: number; expires_at: number; decided_at: number | null; ended_at: number | null;
+  cards: string; data: string; run: string; created_at: number; updated_at: number; expires_at: number; decided_at: number | null; ended_at: number | null; end_reason: string | null;
 }
 
 const json = z.string().transform((text, ctx) => {
@@ -122,6 +122,7 @@ const rowSchema = z.object({
   lock_key: z.string().nullable(), params: json, basis: z.string().nullable(), fingerprint: z.string(), state: z.enum(APPROVAL_STATES), detail: z.string().nullable(),
   result: json.nullable(), decided_by: json.pipe(deciderSchema).nullable(), cards: json.pipe(z.array(cardSchema)), data: json.pipe(z.record(z.string(), z.unknown())),
   run: z.string().min(1), created_at: z.number(), updated_at: z.number(), expires_at: z.number(), decided_at: z.number().nullable(), ended_at: z.number().nullable(),
+  end_reason: z.custom<RestartReason | "unreadable">((value) => value === "unreadable" || (typeof value === "string" && Object.hasOwn(RESTART_DETAIL, value))).nullable(),
 });
 
 /** The record a row holds, or undefined when it does not parse. */
@@ -139,6 +140,7 @@ function toApproval(row: Row): StoredApproval | undefined {
     ...(r.decided_by !== null ? { decidedBy: r.decided_by } : {}), cards: r.cards, run: r.run,
     createdAt: r.created_at, updatedAt: r.updated_at, expiresAt: r.expires_at,
     ...(r.decided_at !== null ? { decidedAt: r.decided_at } : {}), ...(r.ended_at !== null ? { endedAt: r.ended_at } : {}),
+    ...(r.end_reason !== null ? { endReason: r.end_reason } : {}),
     data: r.data,
   };
 }
@@ -259,7 +261,7 @@ export class SqliteApprovalStore implements ApprovalStore {
         const record = toApproval(row);
         if (!record) {
           const state = row.state === "executing" ? "unknown" : "cancelled";
-          this.db.run("UPDATE approvals SET state = ?, detail = ?, updated_at = ?, ended_at = ? WHERE id = ?", [state, state === "unknown" ? "Its record could not be read after a restart. It may have happened: check the account. It will not run again." : "Its record could not be read after a restart; nothing was done.", now, now, row.id]);
+          this.db.run("UPDATE approvals SET state = ?, detail = ?, updated_at = ?, ended_at = ?, end_reason = 'unreadable' WHERE id = ?", [state, state === "unknown" ? "Its record could not be read after a restart. It may have happened: check the account. It will not run again." : "Its record could not be read after a restart; nothing was done.", now, now, row.id]);
           ended.push({ id: row.id, state, reason: "unreadable" });
           continue;
         }
@@ -269,7 +271,7 @@ export class SqliteApprovalStore implements ApprovalStore {
           kept.push(record.id);
         } else if (fate.fate === "end") {
           const next = move(record, fate.state, now, fate.detail);
-          this.db.run("UPDATE approvals SET state = ?, detail = ?, updated_at = ?, ended_at = ? WHERE id = ?", [next.state, next.detail ?? null, now, now, record.id]);
+          this.db.run("UPDATE approvals SET state = ?, detail = ?, updated_at = ?, ended_at = ?, end_reason = ? WHERE id = ?", [next.state, next.detail ?? null, now, now, fate.reason, record.id]);
           ended.push({ id: record.id, state: next.state, reason: fate.reason });
         }
       }

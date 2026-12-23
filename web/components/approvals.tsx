@@ -44,7 +44,7 @@ export function ApprovalBody({ view }: { view: ApprovalView }) {
   return (
     <div className="approval-body">
       {approvalBlocks(view.preview, view.account).map((block, at) => <Block key={at} block={block} />)}
-      {view.blobs.map((blob, at) => <p key={`f${at}`} className="hint">File: {oneLine(blob.name ?? "(unnamed)")} ({blob.type}, {blob.size} bytes, sha256 {blob.sha256.slice(0, 16)}…)</p>)}
+      {view.blobs.map((blob, at) => <p key={`f${at}`} className="hint">File: {oneLine(blob.name ?? "(unnamed)")} ({oneLine(blob.type)}, {blob.size} bytes, sha256 {oneLine(blob.sha256.slice(0, 16))}…)</p>)}
     </div>
   );
 }
