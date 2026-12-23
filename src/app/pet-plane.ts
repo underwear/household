@@ -1263,10 +1263,20 @@ export class PetPlane {
       if (result.frozen) frozen = true;
       return result;
     };
-    const deadline = Date.now() + this.readyTimeoutMs;
+    let deadline = Date.now() + this.readyTimeoutMs;
+    let askedAgain = false;
     for (;;) {
       const { ready, output, warning } = await agent.isReady(exec, mode);
-      if (frozen && !ready) { this.heldVm(name); return { ready: false, notJudged: true }; }
+      if (frozen && !ready) {
+        // Still held: not judged now (the reload after the hold asks again). Its hold over (the check ran across a whole
+        // freeze and thaw): asked again, once, its time counted from now, never dropped. Frozen again with no hold seen
+        // (the runtime has it paused still): not judged either.
+        if (this.heldVm(name) || askedAgain) return { ready: false, notJudged: true };
+        askedAgain = true;
+        frozen = false;
+        deadline = Date.now() + this.readyTimeoutMs;
+        continue;
+      }
       if (ready) return { ready, ...(warning ? { warning } : {}) };
       if (Date.now() > deadline || !this.waiting) return { ready, output };
       // An agent whose process is over will not get ready: say so now, with what it left behind (read again, since

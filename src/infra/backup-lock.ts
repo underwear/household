@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
@@ -9,9 +9,10 @@ import { HouseholdError } from "../core/errors";
  * import that holds it, before it asks whether a daemon runs. It holds the holder's pid, a random nonce, what it is and
  * a heartbeat; a holder rewrites it every HEARTBEAT_MS, reading it first: one that finds another nonce there lost it (it
  * was taken over while it slept) and stops. A lock is stale when its pid is gone, its holder said it failed, or its
- * heartbeat is older than the longest a hold can take (one whose pid is there is watched a while first); a stale one is
- * taken over by renaming it aside and checking that what was renamed is the stale one read (else it is put back), and a
- * holder finds a takeover at its next heartbeat.
+ * heartbeat is older than the longest a hold can take (one whose pid is there is watched a while first). A takeover has
+ * one winner: under an exclusive mutex (`backup.lock.takeover`), and only while what is there is still the stale one read,
+ * the new lock is renamed over it, so the path is never empty for another taker to make one in. A holder's own rewrite
+ * and release take the mutex too, and a holder finds a takeover at its next heartbeat.
  *
  * Beside it, the freezer's record (`backup-frozen.json`): each VM a backup paused, written before the pause, so a VM is
  * never left paused by a holder that died. And `backup-staging/`: what a holder copies a target into, swept when its
@@ -48,7 +49,8 @@ const phaseSchema = z.discriminatedUnion("name", [
 const lockSchema = z.object({
   pid: z.number().int().positive(),
   nonce: z.string().regex(/^[0-9a-f]{32}$/),
-  kind: z.enum(["export", "import"]),
+  /** `parked`: `house parked` restoring or removing parked data itself, with Household stopped. */
+  kind: z.enum(["export", "import", "parked"]),
   /** `pending` until it knows whether a daemon runs: `daemon` (it copies through the daemon) or `standalone`. */
   mode: z.enum(["pending", "daemon", "standalone"]),
   phase: phaseSchema.optional(),
@@ -90,7 +92,7 @@ export const lockLive = (state: LockState, now: number, alive: (pid: number) => 
   !state.failed && alive(state.pid) && now - state.heartbeat < STALE_AFTER_MS;
 
 /** What a running backup or restore is, for a refusal: who and since when. */
-export const heldBy = (state: LockState) => `a ${state.kind === "export" ? "backup" : "restore"} is running (pid ${state.pid}, since ${state.started})`;
+export const heldBy = (state: LockState) => `${state.kind === "export" ? "a backup" : state.kind === "import" ? "a restore" : "a change of parked data"} is running (pid ${state.pid}, since ${state.started})`;
 
 /** A restore that stopped midway, and what to do: run it again, or put back what it moved aside. */
 export const cutOffRestore = (phase: Extract<ImportPhase, { name: "committing" }>) =>
@@ -126,9 +128,37 @@ function create(file: string, text: string): boolean {
   return true;
 }
 
-/** The nonce of the lock in `path` (one renamed aside), if it reads as one. */
-function nonceIn(path: string): string | undefined {
-  try { return lockSchema.safeParse(JSON.parse(readFileSync(path, "utf8"))).data?.nonce; } catch { return undefined; }
+/** How long a takeover may hold its mutex: far longer than one takes (a read, a write); past it, its taker is gone. */
+const TAKEOVER_MS = 10_000;
+
+/**
+ * Runs `work` holding the takeover's mutex (`<lock>.takeover`, made exclusively): `{ done }`, or undefined when another
+ * holds it now (after a short wait). One left by a taker gone mid-takeover is moved aside by exactly one (a rename takes
+ * a file once), then dropped. No state dir: nothing to take turns over.
+ */
+function underMutex<T>(file: string, pid: number, work: () => T): { done: T } | undefined {
+  const mutex = `${file}.takeover`;
+  let made: boolean;
+  try { made = create(mutex, String(pid)); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { done: work() };
+    throw error;
+  }
+  if (!made) {
+    if (Date.now() - (lstatSync(mutex, { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) > TAKEOVER_MS) {
+      const aside = `${mutex}.${randomBytes(4).toString("hex")}`;
+      try { renameSync(mutex, aside); rmSync(aside, { force: true }); } catch { /* another moved it */ }
+    } else Bun.sleepSync(5);
+    return undefined;
+  }
+  try { return { done: work() }; } finally { rmSync(mutex, { force: true }); }
+}
+
+/** `underMutex`, waited for. */
+function waitingMutex<T>(file: string, pid: number, work: () => T): T {
+  for (;;) {
+    const result = underMutex(file, pid, work);
+    if (result) return result.done;
+  }
 }
 
 export interface LockOptions {
@@ -180,28 +210,17 @@ export class BackupLock {
         if (!again || "unreadable" in again || again.state.nonce !== there.state.nonce || again.state.heartbeat !== there.state.heartbeat) continue;
         there = again;
       }
-      // Stale: renamed aside, then made anew. The one renamed must be the stale one read: a taker that moved another's
-      // fresh lock aside (taken over in between) puts it back and starts again.
-      const aside = `${file}.stale-${randomBytes(4).toString("hex")}`;
-      try { renameSync(file, aside); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; // another took it over
-        throw error;
-      }
-      if (nonceIn(aside) !== there.state.nonce) {
-        try { linkSync(aside, file); } catch { /* another made one meanwhile: that one holds */ }
-        rmSync(aside, { force: true });
-        continue;
-      }
-      let made: boolean;
-      try { made = create(file, JSON.stringify(state)); } catch (error) {
-        // Not made (a full disk, say): the stale record goes back where it was, never lost.
-        try { linkSync(aside, file); rmSync(aside, { force: true }); } catch { /* another made one meanwhile: the record stays aside */ }
-        throw error;
-      }
-      // Another made one first: the stale record is kept aside (`backup.lock.stale-*`, said by doctor), never deleted.
-      if (!made) continue;
-      rmSync(aside, { force: true });
-      return { lock: new BackupLock(stateDir, state, now), previous: there.state };
+      // Stale: replaced under the takeover's mutex, only while what is there is still the stale one read (another taker
+      // may have taken it over meanwhile), by a rename over it: the path is never empty, so no other taker makes a lock
+      // in between, and one not written (a full disk, say) leaves the stale record where it was.
+      const stale = there.state;
+      const taken = waitingMutex(file, state.pid, () => {
+        const again = readBackupLock(stateDir);
+        if (!again || "unreadable" in again || again.state.nonce !== stale.nonce || again.state.heartbeat !== stale.heartbeat || live(again.state)) return false;
+        writeWhole(file, JSON.stringify(state));
+        return true;
+      });
+      if (taken) return { lock: new BackupLock(stateDir, state, now), previous: stale };
     }
   }
 
@@ -211,13 +230,18 @@ export class BackupLock {
   /** Rewrites it with `patch`, after reading it: one that holds another nonce is lost, and nothing is written. */
   update(patch: Partial<Pick<LockState, "mode" | "phase" | "failed">>): void {
     if (this.lost) throw this.lost;
-    const there = readBackupLock(this.stateDir);
-    if (!there || "unreadable" in there || there.state.nonce !== this.current.nonce) {
+    // Read and written under the takeover's mutex: no takeover lands between (and is then written over).
+    const next = waitingMutex(lockFile(this.stateDir), this.current.pid, () => {
+      const there = readBackupLock(this.stateDir);
+      if (!there || "unreadable" in there || there.state.nonce !== this.current.nonce) return undefined;
+      const next: LockState = { ...this.current, ...patch, heartbeat: this.now() };
+      writeWhole(lockFile(this.stateDir), JSON.stringify(next));
+      return next;
+    });
+    if (!next) {
       this.lost = new HouseholdError("this backup's or restore's lock was taken over (it was stopped too long): it stopped here; run it again");
       throw this.lost;
     }
-    const next: LockState = { ...this.current, ...patch, heartbeat: this.now() };
-    writeWhole(lockFile(this.stateDir), JSON.stringify(next));
     this.current = next;
   }
 
@@ -242,8 +266,10 @@ export class BackupLock {
   release({ committed = false }: { committed?: boolean } = {}): void {
     this.stop();
     if (this.current.phase?.name === "committing" && !committed) return;
-    const there = readBackupLock(this.stateDir);
-    if (there && "state" in there && there.state.nonce === this.current.nonce) rmSync(lockFile(this.stateDir), { force: true });
+    waitingMutex(lockFile(this.stateDir), this.current.pid, () => {
+      const there = readBackupLock(this.stateDir);
+      if (there && "state" in there && there.state.nonce === this.current.nonce) rmSync(lockFile(this.stateDir), { force: true });
+    });
   }
 
   /** Leaves it, marked failed: stale for every other reader at once, its phase kept (a restore cut off midway). */

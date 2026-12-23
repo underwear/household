@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type ParkedList, type ParkedView } from "../api";
 import { Cell, List, ListRow, Page, Section } from "./layout";
+import { useDialog } from "./dialog";
 
 /**
  * Household's Backup page: how backups are made (`house export`), and the data a restore set aside, unused (parked):
@@ -10,6 +11,7 @@ export function BackupPage({ notify }: { notify: (text: string, warning?: boolea
   const [list, setList] = useState<ParkedList>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<string>();
+  const dialog = useDialog();
   const load = async () => {
     try { setList(await api.parked()); setError(undefined); } catch (failure) { setError((failure as Error).message); }
   };
@@ -46,7 +48,15 @@ export function BackupPage({ notify }: { notify: (text: string, warning?: boolea
                   <button type="button" className="btn small" disabled={busy !== undefined || !view.restorable} title={view.restorable ? undefined : view.why} onClick={() => act(view, "restore")}>
                     {busy === view.id ? "Working…" : "Restore"}
                   </button>
-                  <button type="button" className="btn small" disabled={busy !== undefined} onClick={() => act(view, "remove")}>Remove</button>
+                  <button type="button" className="btn small" disabled={busy !== undefined} onClick={() => dialog.open({
+                    title: `Remove ${view.label}?`,
+                    body: "Its files are deleted for good: no backup made from now on has them.",
+                    confirmLabel: "Remove",
+                    busyLabel: "Removing…",
+                    danger: true,
+                    safe: true,
+                    onConfirm: () => act(view, "remove"),
+                  })}>Remove</button>
                 </>
               }>
                 <Cell>
@@ -64,6 +74,7 @@ export function BackupPage({ notify }: { notify: (text: string, warning?: boolea
         )}
         {list?.unreadable.map((line) => <p key={line} className="error">Cannot be read: {line}</p>)}
       </Section>
+      {dialog.element}
     </Page>
   );
 }

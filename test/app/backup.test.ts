@@ -2,14 +2,14 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { HouseSkills, houseSkillsRoot } from "../../src/infra/house-skills";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { parseManifest, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
-import { exportHousehold } from "../../src/app/export";
+import { exportHousehold, sizeOf } from "../../src/app/export";
 import { importHousehold } from "../../src/app/import";
 import { instanceId } from "../../src/app/pet-plane";
 import { homesRoot } from "../../src/app/homes";
@@ -32,6 +32,7 @@ import { backupContributors } from "../../src/app/backup-data";
 import { knownCredentialSources } from "../../src/app/agents";
 import { householdConfig } from "../../src/app/kinds";
 import { runParked } from "../../src/cli/parked";
+import { approvalBlobsFile } from "../../src/infra/approval-blob-store";
 import type { DataContributor } from "../../src/app/backup-data";
 import { abandonImport, backupAtDaemonStart, backupFindings, releaseHeld, takeBackupLock } from "../../src/app/backup-guard";
 import { BackupLock, readBackupLock, readFrozen } from "../../src/infra/backup-lock";
@@ -1394,7 +1395,7 @@ async function withRecordedHomes() {
   own("sw-one", "sideworker", sibling.id);
   own("sw-old", "sideworker", sibling.id);
   own("gone-bot", "bot");
-  setWorkers(store.agentRecords, [{ house: "work", name: "sw-one", parent: "sibling", starting: { task: "review it" } }]);
+  setWorkers(store.agentRecords, [{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent/projects/x", createdAt: 1, cpus: 1, memoryMiB: 512, starting: { task: "review it" } }]);
   store.close();
   for (const name of ["sw-one", "sw-old", "gone-bot"]) setup.runtime.volumes.set(`household.work.${name}.home`, { "session.jsonl": `${name}'s session` });
   return setup;
@@ -1528,15 +1529,17 @@ test("`house parked` with Household stopped: lists, restores (--force too) and r
   } finally {
     console.log = log;
   }
-  await expect(runParked(dest.paths, "parked", ["restore"], {})).rejects.toThrow("usage: house parked [restore <entry> [--force] | remove <entry>]");
+  await expect(runParked(dest.paths, "parked", ["restore"], {})).rejects.toThrow("usage: house parked [restore <entry> [--force] | remove <entry> [--yes]]");
 });
 
 
 test("a database from before the agents' records: its sideworkers are checked the same, and one still starting is marked restored (item 4)", async () => {
   const { file } = await exported();
+  // A database from before them: no agents' table, its sideworkers under the key.
   const legacy = (workers: object[]) => altered(file, (dir) => {
     const db = new Database(join(dir, "household.db"));
-    db.run("INSERT OR REPLACE INTO state (key, value) VALUES ('sideworkers.v1', ?)", [JSON.stringify(workers)]);
+    db.run("DROP TABLE agents");
+    db.run("INSERT OR REPLACE INTO state (key, value) VALUES ('sideworkers.v1', ?)", [JSON.stringify(workers.map((worker) => ({ cwd: "/home/agent/x", createdAt: 1, cpus: 1, memoryMiB: 512, ...worker })))]);
     db.close();
   });
   const refused = blank();
@@ -1554,4 +1557,123 @@ test("a standalone export saves each home with the restore's limit (20 GiB)", as
   setup.runtime.saveVolume = async (volume, into, options) => { limits.push(options?.maxBytes); return save(volume, into); };
   await exportHousehold(setup.deps, join(tempDir(), "limits.tar.gz"));
   expect(limits).toEqual([20 * 1024 ** 3]);
+});
+
+test("`house parked` with Household stopped holds the backup lock: refused while a restore runs; a start is refused while it runs", async () => {
+  const { file } = await subscriptionHousehold();
+  const dest = blank();
+  await importHousehold({ ...dest.deps, contributors: [] }, file);
+  const [entry] = listParked(dest.paths.stateDir, backupContributors(knownCredentialSources())).entries;
+  const restoring = BackupLock.acquire(dest.paths.stateDir, "import", "standalone").lock;
+  await expect(runParked(dest.paths, "parked", ["restore", entry!.id], {})).rejects.toThrow("a restore is running");
+  await expect(runParked(dest.paths, "parked", ["remove", entry!.id], { yes: true })).rejects.toThrow("a restore is running");
+  restoring.release();
+  const changing = BackupLock.acquire(dest.paths.stateDir, "parked", "standalone").lock;
+  await expect(backupAtDaemonStart(dest.paths.stateDir, dest.runtime, () => {})).rejects.toThrow("a change of parked data is running");
+  changing.release();
+  // Removal asks first: no terminal, no answer, nothing removed; `--yes` removes.
+  await expect(runParked(dest.paths, "parked", ["remove", entry!.id], {}, async () => false)).rejects.toThrow("not removed (add --yes to remove without being asked)");
+  expect(listParked(dest.paths.stateDir, []).entries).toHaveLength(1);
+  const log = console.log;
+  console.log = () => {};
+  try { await runParked(dest.paths, "parked", ["remove", entry!.id], { yes: true }); } finally { console.log = log; }
+  expect(listParked(dest.paths.stateDir, []).entries).toEqual([]);
+  expect(readBackupLock(dest.paths.stateDir)).toBeUndefined();
+});
+
+test("a restore of parked data that fails midway undoes what it did: nothing half restored, the entry still parked", async () => {
+  const two: DataContributor = {
+    id: "two-places", folder: "two-auth",
+    data: { kind: "files", label: "Two", version: 1, paths: ["{key}/a.json", "shared/b.json"] },
+    keys: (keys) => keys.filter((key) => key.name === "claude").map((key) => ({ name: key.name, account: "x" })),
+  };
+  const source = await household();
+  const folder = join(dirname(source.paths.configFile), "two-auth");
+  mkdirSync(join(folder, "claude"), { recursive: true });
+  mkdirSync(join(folder, "shared"));
+  writeFileSync(join(folder, "claude", "a.json"), "A");
+  writeFileSync(join(folder, "shared", "b.json"), "B");
+  const file = join(tempDir(), "two.tar.gz");
+  await exportHousehold({ ...source.deps, contributors: [two] }, file);
+  const dest = blank();
+  await importHousehold({ ...dest.deps, contributors: [] }, file);
+  const [entry] = listParked(dest.paths.stateDir, [two]).entries;
+  const there = join(dirname(dest.paths.configFile), "two-auth");
+  mkdirSync(join(there, "shared"), { recursive: true });
+  chmodSync(join(there, "shared"), 0o500); // the second file cannot be written
+  try {
+    const keys = (await householdConfig(dest.paths.configFile).load()).keys;
+    await expect(restoreParked(dest.paths.stateDir, dest.paths.configFile, entry!.id, keys, [two])).rejects.toThrow();
+  } finally {
+    chmodSync(join(there, "shared"), 0o700);
+  }
+  expect(existsSync(join(there, "claude"))).toBe(false);
+  expect(listParked(dest.paths.stateDir, [two]).entries).toHaveLength(1);
+});
+
+test("the approvals' blob file is no backup's: an export leaves it out, a restore neither parks nor touches it", async () => {
+  const source = await household();
+  writeFileSync(approvalBlobsFile(source.paths.stateDir), "blobs");
+  const file = join(tempDir(), "blobs.tar.gz");
+  await exportHousehold(source.deps, file);
+  expect((await runCommand(["tar", "-tzf", file])).stdout).not.toContain("approval-blobs");
+  const dest = await household();
+  dest.runtime.containers.get(SIBLING)!.state = "stopped";
+  writeFileSync(approvalBlobsFile(dest.paths.stateDir), "the destination's");
+  await importHousehold(dest.deps, file, { force: true });
+  expect(readFileSync(approvalBlobsFile(dest.paths.stateDir), "utf8")).toBe("the destination's");
+  expect(existsSync(join(dest.paths.stateDir, "parked"))).toBe(false);
+});
+
+// The verification of e643280.
+
+test("a restored sideworker's record is checked whole: as its start reads it, its places, channel and key its workspace's", async () => {
+  const setup = await withRecordedHomes();
+  const file = join(tempDir(), "homes.tar.gz");
+  await exportHousehold(setup.deps, file);
+  const refuse = async (sql: string, says: string) => {
+    const dest = blank();
+    expect(await fails(importHousehold(dest.deps, await altered(file, (dir) => { const db = new Database(join(dir, "household.db")); db.run(sql); db.close(); })))).toBe(`not a Household backup: its database ${says}`);
+    expect(existsSync(dest.paths.configFile)).toBe(false);
+  };
+  await refuse("UPDATE agents SET data = json_remove(data, '$.cwd') WHERE name = 'sw-one'", "records a sideworker it cannot read");
+  await refuse("UPDATE agents SET data = json_set(data, '$.starting', json('{}')) WHERE name = 'sw-one'", "records a sideworker it cannot read");
+  await refuse("UPDATE agents SET data = json_set(data, '$.place', 'slack:T1/C1#sw-one') WHERE name = 'sw-one'", "records sideworker work/sw-one in a place of a channel its workspace does not have");
+  await refuse("UPDATE agents SET data = json_set(data, '$.channel', 'slack:T1/C1') WHERE name = 'sw-one'", "records sideworker work/sw-one on a channel its workspace does not have");
+  await refuse("UPDATE agents SET data = json_set(data, '$.launch', json('{\"agent\":\"claude-code-tmux\",\"key\":\"nobodys\",\"model\":\"opus\"}')) WHERE name = 'sw-one'", "records sideworker work/sw-one running on a key its workspace may not use");
+  // Its incarnation another workspace's; its name one no bot may have.
+  await refuse("INSERT INTO incarnations (id, house, name, role, created, history_floor) VALUES ('inc-other', 'other', 'sw-one', 'sideworker', 't', 0); UPDATE agents SET incarnation = 'inc-other' WHERE name = 'sw-one'", "records sideworker work/sw-one as another workspace's");
+  await refuse("UPDATE agents SET name = 'SW-One', data = json_set(data, '$.name', 'SW-One') WHERE name = 'sw-one'", "records a sideworker under a name Household does not take");
+});
+
+test("with the agents' records there, an old key of sideworkers is no record of anything: no note of a task sent again", async () => {
+  const setup = await withRecordedHomes();
+  const file = join(tempDir(), "homes.tar.gz");
+  await exportHousehold(setup.deps, file);
+  const dest = blank();
+  await importHousehold(dest.deps, await altered(file, (dir) => {
+    const db = new Database(join(dir, "household.db"));
+    db.run("INSERT OR REPLACE INTO state (key, value) VALUES ('sideworkers.v1', ?)", [JSON.stringify([{ house: "work", name: "sw-ghost", parent: "sibling", starting: { task: "old" } }])]);
+    db.close();
+  }));
+  expect(dest.lines.filter((line) => line.includes("was starting when the backup was made"))).toEqual(["sideworker work/sw-one was starting when the backup was made: its task is sent again once Household starts (its bot's place says so)"]);
+});
+
+test("a restore checks there is room: to unpack the backup, then for the homes where they go; nothing restored without", async () => {
+  const { file } = await exported();
+  const tight = blank();
+  expect(await fails(importHousehold({ ...tight.deps, freeBytes: () => 0 }, file))).toStartWith("not enough free space to unpack this backup:");
+  expect(existsSync(tight.paths.configFile)).toBe(false);
+  const homes = blank();
+  const unpacking = (path: string) => path.includes("household-import-");
+  expect(await fails(importHousehold({ ...homes.deps, freeBytes: (path) => (unpacking(path) ? 1e15 : 0) }, file))).toStartWith("not enough free space to restore the bots' homes:");
+  expect(existsSync(homes.paths.configFile)).toBe(false);
+});
+
+test("what a backup is counted as: each entry's tar header, each file rounded up to a block", () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "one"), "x");
+  mkdirSync(join(dir, "sub"));
+  writeFileSync(join(dir, "sub", "two"), "y".repeat(513));
+  expect(sizeOf(dir)).toBe(512 + 512 + 512 + 512 + 1024);
 });

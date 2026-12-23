@@ -264,12 +264,27 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
     });
     const inTheWay = [...new Set(files.map(({ target }) => target))].filter((target) => lstatSync(target, { throwIfNoEntry: false }));
     if (inTheWay.length && !force) throw new HouseholdError(`in the way: ${inTheWay.join(", ")}. With Household stopped, \`house parked restore ${id} --force\` moves it aside first`);
-    for (const target of inTheWay) {
-      let aside = `${target}.bak-${now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
-      for (let n = 2; lstatSync(aside, { throwIfNoEntry: false }); n++) aside = `${aside.replace(/-\d+$/, "")}-${n}`;
-      renameSync(target, aside);
+    // All or nothing: what is in the way moved aside, every file written; one that fails undoes what was done.
+    const asides: { target: string; aside: string }[] = [];
+    const written: string[] = [];
+    try {
+      for (const target of inTheWay) {
+        const base = `${target}.bak-${now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
+        let aside = base;
+        for (let n = 2; lstatSync(aside, { throwIfNoEntry: false }); n++) aside = `${base}-${n}`;
+        renameSync(target, aside);
+        asides.push({ target, aside });
+      }
+      for (const { file, content } of files) {
+        writeDataFile(folder, file, content);
+        written.push(join(folder, file.path));
+      }
+    } catch (error) {
+      for (const path of written) rmSync(path, { force: true });
+      for (const target of new Set(files.map((each) => each.target))) if (!asides.some((each) => each.target === target)) rmSync(target, { recursive: true, force: true });
+      for (const { target, aside } of asides) { rmSync(target, { recursive: true, force: true }); renameSync(aside, target); }
+      throw error;
     }
-    for (const { file, content } of files) writeDataFile(folder, file, content);
     dropEntry(dir, index, entry);
     return files.map(({ target }) => target);
   });

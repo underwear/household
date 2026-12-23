@@ -1542,3 +1542,16 @@ test("a readiness check of a bot frozen for a backup draws no verdict, at once: 
   expect(await plane.awaitReady([pets[0]!])).toEqual([{ house: "work", pet: "sibling", ready: false, notJudged: true }]);
   expect(Date.now() - started).toBeLessThan(5_000);
 });
+
+test("a readiness check that ran across a whole freeze and thaw is asked again, never dropped (its hold is over)", async () => {
+  const { runtime, plane } = setup(60_000);
+  await plane.reconcile({ wanted: [pets[0]!] });
+  plane.onBackupHeld(() => false); // the hold is over by the time the check returns
+  const exec = runtime.exec.bind(runtime);
+  let first = true;
+  runtime.exec = async (...args) => {
+    if (first) { first = false; return { ok: false, output: "", frozen: true as const }; }
+    return exec(...args);
+  };
+  expect(await plane.awaitReady([pets[0]!])).toEqual([{ house: "work", pet: "sibling", ready: true }]);
+});

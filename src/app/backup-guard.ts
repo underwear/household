@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
 import { BackupLock, cutOffRestore, heldBy, lockLive, pidAlive, readBackupLock, readFrozen, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type LockState } from "../infra/backup-lock";
 import type { ContainerInfo, ContainerRuntime } from "../infra/runtime";
@@ -103,7 +103,8 @@ export function releaseHeld(held: HeldLock, stateDir: string, options: { committ
  * `previous`: the taker cleans up after it (`cleanUpAfter`) once it has its runtime.
  */
 export function takeBackupLock(stateDir: string, kind: LockState["kind"], options: Parameters<typeof BackupLock.acquire>[3] = {}): HeldLock {
-  if (kind === "export") {
+  // Only an import takes up a restore cut off midway (to finish it, or `--abandon`): anything else waits for that.
+  if (kind !== "import") {
     const there = readBackupLock(stateDir);
     if (there && "state" in there && there.state.phase?.name === "committing" && !lockLive(there.state, (options.now ?? Date.now)(), options.alive)) throw new HouseholdError(cutOffRestore(there.state.phase));
   }
@@ -122,7 +123,7 @@ export function refuseStartForBackup(stateDir: string, now = Date.now(), alive =
   const state = there?.state;
   if (!state) return;
   const live = lockLive(state, now, alive);
-  if (live && (state.kind === "import" || state.mode !== "daemon")) throw new HouseholdError(`${heldBy(state)}: start Household once it is done`);
+  if (live && (state.kind !== "export" || state.mode !== "daemon")) throw new HouseholdError(`${heldBy(state)}: start Household once it is done`);
   if (!live && state.phase?.name === "committing") throw new HouseholdError(cutOffRestore(state.phase));
 }
 
@@ -160,10 +161,6 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
       findings.push({ ok: true, text: `backup: ${heldBy(state)}` });
     } else if (state.phase?.name === "committing") findings.push({ ok: false, text: `backup: ${cutOffRestore(state.phase)}` });
     else findings.push({ ok: true, text: `backup: an ${state.kind} stopped (pid ${state.pid}, since ${state.started}); the next export, import or start clears it` });
-  }
-  // A stale lock's record a takeover had to keep aside (another made a lock first): never lost, said here.
-  for (const name of (existsSync(stateDir) ? readdirSync(stateDir) : []).filter((name) => name.startsWith(`${BACKUP_LOCK_FILE}.stale-`))) {
-    findings.push({ ok: false, text: `backup: a stale lock's record was kept at ${join(stateDir, name)}: if a restore was cut off, it says what it moved aside (*.bak-*); remove it once you have looked` });
   }
   const frozen = readFrozen(stateDir);
   if (frozen && "unreadable" in frozen) findings.push({ ok: false, text: `backup: ${join(stateDir, FROZEN_FILE)} cannot be read (${frozen.unreadable}): a bot a backup paused may still be paused; resume each paused one (msb list shows them; msb resume <VM>), then remove that file` });
