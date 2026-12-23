@@ -347,3 +347,19 @@ test("the channel shown is the one a new token goes to: replaced meanwhile by an
   expect(io.said()).toContain("The channels of 'home' changed meanwhile: choose again.");
   expect((await house()).channels).toMatchObject([{ kind: "telegram-plain-group", chat: GROUP, token: OTHER }]);
 });
+
+test("whoever writes to the bot first and the group's title, under any name: their controls shown as codes", async () => {
+  const { run } = setup({
+    async watch(_token, { onContact, onGroup }) {
+      onContact({ id: "777", name: "Igor\x1b[8m\nforged\x1b]52;c;eA==\x07", username: "igor\x9b2K" });
+      onGroup({ id: GROUP, title: "Home\r\x1b[2A", problems: [] });
+      return "done";
+    },
+    checkGroup: async (_token, chat) => ({ id: chat, title: "Home\r\x1b[2A", problems: [] }),
+  });
+  const io = await run(FIRST);
+  expect(io.saidLines().join("\n")).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/);
+  expect(io.said()).toContain("message from Igor\\x1b[8m\\x0aforged\\x1b]52;c;eA==\\x07 (@igor\\x9b2K)");
+  expect(io.said()).toContain("group Home\\x0d\\x1b[2A");
+  expect(io.asked.join("\n")).toContain("Is Igor\\x1b[8m\\x0aforged\\x1b]52;c;eA==\\x07 you?");
+});

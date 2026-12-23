@@ -17,6 +17,7 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { UsageError } from "./usage";
 import { hiddenLine } from "./terminal";
+import { say, warn, write } from "./print";
 import { createInterface } from "node:readline/promises";
 
 /*
@@ -176,7 +177,7 @@ export async function api<T>(paths: Paths, method: ApiCall["method"], path: stri
   if (!answer) throw new HouseholdError("daemon not running; start it with `house start`");
   if (answer.status >= 400) throw new HouseholdError((answer.body as { error?: string } | null)?.error ?? `daemon: HTTP ${answer.status}`);
   // Saved into a workspace its config still pauses: said on stderr (what a command prints stays as it is).
-  if (method !== "GET") for (const line of pausedLines(answer.body)) console.warn(line);
+  if (method !== "GET") for (const line of pausedLines(answer.body)) warn(line);
   return answer.body as T;
 }
 
@@ -238,15 +239,15 @@ const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
 
 async function showHouse(paths: Paths, house: string): Promise<void> {
   const view = await api<HouseView>(paths, "GET", housePath(house));
-  console.log(`workspace ${view.name}`);
+  say(`workspace ${view.name}`);
   for (const pet of view.pets) {
-    console.log(`  bot ${pet.name}  "${pet.display}"  ${pet.enabled ? pet.state : "disabled"}  ${pet.agent} ${pet.model}  ${allocation(pet)}${pet.problem ? `  ! ${pet.problem}` : ""}`);
+    say(`  bot ${pet.name}  "${pet.display}"  ${pet.enabled ? pet.state : "disabled"}  ${pet.agent} ${pet.model}  ${allocation(pet)}${pet.problem ? `  ! ${pet.problem}` : ""}`);
   }
   // Its id names it to `house channel set`; one this Household cannot read shows no chat.
-  for (const channel of view.channels) console.log(`  channel ${channel.name}  ${channel.kind}  ${channel.unavailable ? "" : `chat ${channel.chat}  `}id ${channel.id}  bots: ${channel.pets.join(", ") || "-"}${channel.problem ? `  ! ${channel.problem}` : ""}`);
-  for (const owner of view.owners) console.log(`  owner ${owner.platform} ${owner.id}${owner.unknownPlatform ? `  id ${owner.ref}` : ""}${owner.note ? `  (${owner.note})` : ""}${owner.problem ? `  ! ${owner.problem}` : ""}`);
-  console.log(`  allow: ${view.allow.map((entry) => entry.host + (entry.byAgent ? " (harness)" : "")).join(", ") || "-"}`);
-  for (const grant of view.temporary ?? []) console.log(`  temporary: ${JSON.stringify(grant)}`);
+  for (const channel of view.channels) say(`  channel ${channel.name}  ${channel.kind}  ${channel.unavailable ? "" : `chat ${channel.chat}  `}id ${channel.id}  bots: ${channel.pets.join(", ") || "-"}${channel.problem ? `  ! ${channel.problem}` : ""}`);
+  for (const owner of view.owners) say(`  owner ${owner.platform} ${owner.id}${owner.unknownPlatform ? `  id ${owner.ref}` : ""}${owner.note ? `  (${owner.note})` : ""}${owner.problem ? `  ! ${owner.problem}` : ""}`);
+  say(`  allow: ${view.allow.map((entry) => entry.host + (entry.byAgent ? " (harness)" : "")).join(", ") || "-"}`);
+  for (const grant of view.temporary ?? []) say(`  temporary: ${JSON.stringify(grant)}`);
 }
 
 /** «4 vCPU, 8 GiB». */
@@ -268,9 +269,9 @@ async function budget(paths: Paths, house: string, values: Pick<MoreValues, "cpu
   if (cpus !== undefined || gib !== undefined) {
     await api(paths, "PUT", at, { cpus: cpus ?? view.total.cpus, memoryMiB: gib === undefined ? view.total.memoryMiB : gib * 1024 });
     view = await api<WorkspaceBudget>(paths, "GET", at);
-    console.log(`workspace '${house}' budget set to ${sized(view.total)}`);
+    say(`workspace '${house}' budget set to ${sized(view.total)}`);
   }
-  for (const [label, value] of [["budget", view.total], ["bots", view.reserved], ["sideworkers and scouts", view.helpers], ["free", view.available]] as const) console.log(`${label.padEnd(23)} ${sized(value)}`);
+  for (const [label, value] of [["budget", view.total], ["bots", view.reserved], ["sideworkers and scouts", view.helpers], ["free", view.available]] as const) say(`${label.padEnd(23)} ${sized(value)}`);
 }
 
 /** The guest services a sample saw down: Household restarts them, the owner should know meanwhile. */
@@ -294,8 +295,8 @@ async function showPet(paths: Paths, house: string, name: string): Promise<void>
     ["channels", channels.join(", ") || "-"],
     ["notices", pet.homePlace ? `${pet.homePlace.name}${pet.homePlace.default ? " (default)" : ""}${pet.home !== undefined && pet.homePlace.default ? `  (set: ${pet.home}, which it cannot be now)` : ""}` : "-"],
   ];
-  for (const [label, value] of rows) console.log(`${label.padEnd(11)} ${value}`);
-  if (pet.problem) console.log(`problem     ${pet.problem}`);
+  for (const [label, value] of rows) say(`${label.padEnd(11)} ${value}`);
+  if (pet.problem) say(`problem     ${pet.problem}`);
 }
 
 const PHASES = { setup: "setup", "on-start": "onStart" } as const;
@@ -311,9 +312,9 @@ interface EnvironmentView { setup: string | null; onStart: string | null; lastRu
 async function showEnvironment(paths: Paths, house: string, pet: string): Promise<void> {
   const view = await api<EnvironmentView>(paths, "GET", `${petPath(house, pet)}/environment`);
   for (const [file, script, run] of [["setup.sh", view.setup, view.lastRun], ["on-start.sh", view.onStart, view.onStartLastRun]] as const) {
-    console.log(`# ${file}: ${script ? (run ? `last run ${run.status} (log ${run.logPath})` : "not run since the daemon started") : "none"}`);
-    if (script) console.log(script.endsWith("\n") ? script.slice(0, -1) : script);
-    console.log();
+    say(`# ${file}: ${script ? (run ? `last run ${run.status} (log ${run.logPath})` : "not run since the daemon started") : "none"}`);
+    if (script) say(script.endsWith("\n") ? script.slice(0, -1) : script);
+    say();
   }
 }
 
@@ -324,10 +325,10 @@ const timeIn = (at: string, timezone: string) =>
 async function showTasks(paths: Paths, house: string, pet: string): Promise<void> {
   const view = await api<{ timezone: string; jobs: CronJob[]; runs: CronRun[] }>(paths, "GET", `${petPath(house, pet)}/crons`);
   const live = view.jobs.filter((job) => job.state !== "deleted");
-  if (live.length === 0) console.log("no scheduled tasks");
-  for (const job of live) console.log(`${job.id}  ${job.state.padEnd(9)}  ${job.cron ? `cron ${job.cron}` : `at ${job.localAt ?? job.at}`}  ${job.name}`);
-  if (view.runs.length) console.log(`\nrecent runs (${view.timezone}):`);
-  for (const run of view.runs.slice(0, 10)) console.log(`  ${timeIn(run.queued, view.timezone)}  ${runOutcome(run).label.padEnd(19)}  ${run.name}${run.error ? `  (${run.error})` : ""}`);
+  if (live.length === 0) say("no scheduled tasks");
+  for (const job of live) say(`${job.id}  ${job.state.padEnd(9)}  ${job.cron ? `cron ${job.cron}` : `at ${job.localAt ?? job.at}`}  ${job.name}`);
+  if (view.runs.length) say(`\nrecent runs (${view.timezone}):`);
+  for (const run of view.runs.slice(0, 10)) say(`  ${timeIn(run.queued, view.timezone)}  ${runOutcome(run).label.padEnd(19)}  ${run.name}${run.error ? `  (${run.error})` : ""}`);
 }
 
 async function memoryEntry(paths: Paths, house: string, pet: string, key: string): Promise<MemoryEntry | undefined> {
@@ -344,8 +345,8 @@ async function showLog(paths: Paths, values: MoreValues): Promise<void> {
   if (kinds?.some((kind) => !LOG_KINDS.includes(kind as LogKind))) throw new UsageError(`--kind: ${LOG_KINDS.join(", ")}`);
   const filter: LogFilter = { house: values.house, pet: values.pet, kinds: kinds as LogKind[] | undefined, problems: values.problems, query: values.grep };
   const print = (page: LogPage) => {
-    if (page.skipped) console.log(`… ${page.skipped} more lines left out`);
-    for (const line of page.lines) console.log(formatLogLine(line, !values.follow));
+    if (page.skipped) say(`… ${page.skipped} more lines left out`);
+    for (const line of page.lines) say(formatLogLine(line, !values.follow));
     return page.cursor;
   };
   const first = readLog(paths.eventLog, { limit: lineCount(values.lines, 50), filter });
@@ -357,17 +358,18 @@ async function showLog(paths: Paths, values: MoreValues): Promise<void> {
 async function showPetLog(paths: Paths, house: string, pet: string, values: MoreValues): Promise<void> {
   const source = values.source === "on-start" ? "onStart" : (values.source ?? "setup");
   if (!isPetLogSource(source)) throw new UsageError("--source: setup, on-start, docker or kernel");
-  // The text as read, byte for byte: a follow-up read can go on in the middle of a line.
+  // The text as read, its controls shown as their codes (`write`), each on its own: a follow-up read can go on in
+  // the middle of a line, or of an escape sequence.
   const read = async (query: string) => {
     const view = await api<PetLogView>(paths, "GET", `${petPath(house, pet)}/logs?source=${source}&${query}`);
     if (view.restarted) console.error("… the log started over");
-    process.stdout.write(view.text);
+    write(view.text);
     return view;
   };
   const first = await read(`lines=${lineCount(values.lines, 100)}`);
   if (!values.follow) {
     if (first.missing) return console.error(`no ${PET_LOG_SOURCES[source].label.toLowerCase()} log yet`);
-    if (first.text && !first.text.endsWith("\n")) process.stdout.write("\n");
+    if (first.text && !first.text.endsWith("\n")) write("\n");
     return;
   }
   await follow(first.cursor, async (after) => (await read(`after=${encodeURIComponent(after)}`)).cursor, 2000);
@@ -399,19 +401,19 @@ async function channelChats(paths: Paths, house: string, chat: string | undefine
   try {
     for (let first = true; ; first = false) {
       const view = await api<ChatWatchView>(paths, "GET", path);
-      if (first) console.log(view.status === "watching" ? `watching ${bot} for up to two minutes: add it to a group, or mention it there (Ctrl-C stops)`
+      if (first) say(view.status === "watching" ? `watching ${bot} for up to two minutes: add it to a group, or mention it there (Ctrl-C stops)`
         : view.status === "not-running" ? `${bot}'s channel isn't running, so nothing reads the bot now (house workspace show says why)`
         : `the groups ${bot} has seen while its channels run:`);
       // Each title is safe to print: what hides or reorders text, controls among it, shows as its code (⟨U+…⟩).
       // Anyone may add a bot to a group of theirs, under any name: whose it is goes with it.
       for (const each of view.chats) if (!shown.has(each.id)) {
         shown.add(each.id);
-        console.log(`${each.id}  ${each.type}  ${each.title}  (${each.byOwner ? "added by an owner" : "added by someone else"})`);
+        say(`${each.id}  ${each.type}  ${each.title}  (${each.byOwner ? "added by an owner" : "added by someone else"})`);
       }
       if (view.status === "failed") throw new HouseholdError(view.error ?? "the bot's chats could not be read");
       if (view.status !== "watching") {
-        if (view.note) console.log(`stopped: ${view.note}`);
-        if (shown.size === 0 && view.status !== "not-running") console.log(view.status === "live" ? "no groups yet: add the bot to a group, or mention it there, and ask again" : "no groups seen");
+        if (view.note) say(`stopped: ${view.note}`);
+        if (shown.size === 0 && view.status !== "not-running") say(view.status === "live" ? "no groups yet: add the bot to a group, or mention it there, and ask again" : "no groups seen");
         return;
       }
       await sleep(CHATS_EVERY_MS);
@@ -425,7 +427,6 @@ async function channelChats(paths: Paths, house: string, chat: string | undefine
 export async function runMore(paths: Paths, command: string | undefined, args: string[], values: MoreValues, secret: SecretReader = stdinSecret): Promise<boolean> {
   ({ command, args } = normalizeCommand(command, args));
   const [a, b, c, d] = args;
-  const say = (text: string) => console.log(text);
   if (command === "logs" && args.length === 0) return showLog(paths, values).then(() => true);
   if (command === "kept" && args.length === 0) {
     const kept = await api<KeptVm[]>(paths, "GET", "/api/kept-vms");
@@ -508,7 +509,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
       if (a === "put" && /not found|no such/i.test((error as Error).message)) return undefined;
       throw error;
     });
-    if (a === "cat") process.stdout.write(current!.content);
+    if (a === "cat") write(current!.content);
     if (a === "put") await api(paths, "PUT", path, { path: c, content: await textFrom(d), revision: current?.revision ?? null });
     if (a === "rm") await api(paths, "DELETE", path, { path: c, revision: current!.revision });
     if (a !== "cat") say(`skill file ${c} ${a === "put" ? "saved" : "deleted"}`);
@@ -538,7 +539,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     return true;
   }
   if (verb === "screen" && rest.length === 0) {
-    process.stdout.write(`${(await api<{ text: string }>(paths, "GET", `${at}/terminal`)).text}\n`);
+    write(`${(await api<{ text: string }>(paths, "GET", `${at}/terminal`)).text}\n`);
     return true;
   }
   if (verb === "logs" && rest.length === 0) return showPetLog(paths, house, pet, values).then(() => true);
@@ -560,7 +561,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     return true;
   }
   if (verb === "instructions" && rest.length === 0) {
-    process.stdout.write((await api<{ content: string }>(paths, "GET", `${at}/instructions`)).content);
+    write((await api<{ content: string }>(paths, "GET", `${at}/instructions`)).content);
     return true;
   }
   if (verb === "instructions" && sub === "set" && subRest.length <= 1) {
@@ -604,7 +605,7 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     const entry = await memoryEntry(paths, subHouse, subPet, key);
     if (sub === "get") {
       if (!entry || entry.value === null) throw new HouseholdError(`no memory entry '${key}'`);
-      process.stdout.write(entry.value.endsWith("\n") ? entry.value : `${entry.value}\n`);
+      write(entry.value.endsWith("\n") ? entry.value : `${entry.value}\n`);
       return true;
     }
     if (sub === "set") {

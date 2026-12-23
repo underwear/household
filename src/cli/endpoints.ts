@@ -3,6 +3,7 @@ import { HouseholdError } from "../core/errors";
 import type { Paths } from "../infra/paths";
 import { api } from "./commands";
 import { UsageError } from "./usage";
+import { say } from "./print";
 
 /*
  * HTTP endpoints (beta) from the CLI: the admin's Channels routes (`/api/houses/<workspace>/channels`, the token from
@@ -59,7 +60,6 @@ async function withEndpoint(paths: Paths, house: string, path: string): Promise<
 export async function runEndpoints(paths: Paths, command: string | undefined, args: string[], values: EndpointValues): Promise<boolean> {
   if (command !== "endpoint") return false;
   const [verb, house, path] = args;
-  const say = (text: string) => console.log(text);
   if (verb === "ls" && house && args.length === 2) {
     const view = await api<HouseView>(paths, "GET", `/api/houses/${enc(house)}`);
     const endpoints = view.channels.filter((channel) => channel.kind === KIND);

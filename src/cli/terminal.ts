@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline/promises";
+import { inline } from "./print";
 
 /** A conversation on the terminal: what `house onboard` says and asks. Faked in tests. */
 export interface Terminal {
@@ -110,7 +111,7 @@ export async function until<T>(terminal: Terminal, read: () => Promise<string>, 
     try {
       return await accept(await read());
     } catch (error) {
-      terminal.say(yellow(`  ${(error as Error).message}`));
+      terminal.say(yellow(`  ${inline((error as Error).message)}`));
     }
   }
 }

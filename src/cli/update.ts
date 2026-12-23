@@ -5,6 +5,7 @@ import { VERSION } from "../app/version";
 import { HouseholdError } from "../core/errors";
 import { runCommand } from "../infra/process";
 import { COMPILED } from "../infra/release";
+import { say } from "./print";
 
 const REPO = "underwear/household";
 
@@ -32,7 +33,7 @@ export interface UpdateOptions {
  * before stays, to go back to. A running daemon goes on with its files until it is restarted.
  */
 export async function update(options: UpdateOptions = {}, env: Record<string, string | undefined> = process.env): Promise<{ tag: string; changed: boolean }> {
-  const log = options.log ?? console.log;
+  const log = options.log ?? say;
   const fetchImpl = options.fetchImpl ?? fetch;
   const binary = options.binary ?? (COMPILED ? process.execPath : undefined);
   if (!binary) throw new HouseholdError("this Household runs from a checkout: `git fetch --tags`, check out the newest tag, then `bun run setup`");
