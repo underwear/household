@@ -126,7 +126,7 @@ export class FakeRuntime implements ContainerRuntime {
   /** Named volumes: file path → content. */
   volumes = new Map<string, Record<string, string>>();
   /** Calls that fail, as a cancelled docker call would: `pause` after the container is paused. */
-  fail = new Set<"pause" | "save" | "load">();
+  fail = new Set<"pause" | "save" | "load" | "unpause">();
 
   async container(name: string): Promise<ContainerInfo | undefined> {
     const container = this.containers.get(name);
@@ -141,6 +141,7 @@ export class FakeRuntime implements ContainerRuntime {
 
   async unpause(container: string): Promise<void> {
     this.calls.push(`unpause ${container}`);
+    if (this.fail.has("unpause")) throw new Error("msb resume failed");
     const found = this.containers.get(container);
     if (found?.state === "paused") found.state = "running";
   }

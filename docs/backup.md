@@ -24,6 +24,8 @@ house export ~/backups/house.tar.gz   # or where you say
 
 Household can keep running; each bot pauses for a moment while its files are copied. Close all [sideworkers](../sideworkers/) first: they share their bots' files, so the export refuses to run while any are open.
 
+One backup or restore runs at a time, and Household doesn't start while an export without it, or a restore, is running. If an export is cut off while a bot is paused, the next start or export resumes the bot; `house doctor` says so, with the command, if that fails.
+
 ## Restore or move
 
 1. To move, [install Household](../start/) on the new machine but skip setup: your settings come from the backup.
@@ -31,6 +33,8 @@ Household can keep running; each bot pauses for a moment while its files are cop
 3. Sign in to Claude again if your keys use a Claude sign-in.
 
 Import refuses to overwrite an existing Household. `--force` replaces it: your current settings, database and certificate are moved aside as `*.bak-…` files, and the bots' home folders are replaced. A backup from a newer Household is refused: run `house update` first.
+
+Import also refuses while any bot or sideworker of this Household is still running: stop them first. If a restore stops midway, Household won't start on half of it. Run the import again with `--force`, or run `house import --abandon` to put back what it had moved aside. The bots' home folders it had already replaced can't be put back.
 
 ### Data Household can't use
 

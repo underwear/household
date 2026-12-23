@@ -89,6 +89,8 @@ import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } fr
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
 import { parkedLines } from "./parked";
+import { backupAtDaemonStart, backupFindings } from "./backup-guard";
+import type { ContainerRuntime } from "../infra/runtime";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
@@ -190,6 +192,11 @@ export interface DaemonDeps {
   dataProblems?: readonly string[];
   /** The parked data in the state dir as the daemon started, one line each (app/parked.ts `parkedLines`). */
   parked?: readonly string[];
+  /**
+   * Run right after the control socket is bound (this is the one daemon): refuses the start while a backup or restore
+   * needs it not to run, and resumes what one that is gone left paused (app/backup-guard.ts `backupAtDaemonStart`).
+   */
+  afterBind?: () => Promise<void>;
   /** The kinds of connector it runs (`connectorKinds` unless given: tests make one fail). */
   connectorKinds?: (options: ConnectorOptions) => ConnectorKind[];
 }
@@ -291,6 +298,8 @@ export interface StatusReport {
    * upgrade failed), one line each.
    */
   dataProblems?: string[];
+  /** A backup or restore running, or what one left (app/backup-guard.ts `backupFindings`), one line each. */
+  backup?: string[];
   /** Parked data a restore set aside (app/parked.ts), one line each: kept, unused, until the owner decides. */
   parked?: string[];
   /** How many records from before the agents' records core's first migration set aside (`house doctor`). */
@@ -946,6 +955,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
       ...(deps.dataProblems?.length ? { dataProblems: [...deps.dataProblems] } : {}),
       ...(deps.parked?.length ? { parked: [...deps.parked] } : {}),
+      ...(() => { const backup = backupFindings(paths.stateDir).map(({ text }) => text); return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
       ...(() => { const signedOut = signedOutKeys(placed, appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
@@ -2286,6 +2296,8 @@ export async function startDaemon(deps: DaemonDeps) {
     for (const { id, state, reason } of claimed.ended) events.info(`approval ${id.slice(0, 8)}: ${state} as Household started (${reason})`);
     for (const connector of connectors) connector.claimStart?.();
   };
+  // This is the one daemon now: what a backup or restore needs of its start is checked before anything else runs.
+  try { await deps.afterBind?.(); } catch (error) { await control.stop(); throw error; }
   let agentApi: ReturnType<typeof serveAgentApi> | undefined;
   // A bot that keeps trying a host its policy does not allow: one line for the repeats, not one each.
   const denies = new DenyFolding((entry) => events.append({ type: "proxy", ...entry }));
@@ -2498,7 +2510,8 @@ export function notReady(start: Pick<PetStart, "house" | "pet" | "output" | "exi
  */
 /** What `house start` runs on: the VM runtime (cancelled on a signal), the egress gateway and the pets' plane. */
 export interface DaemonServices {
-  runtime: { cancel(): void };
+  /** The VM runtime: cancelled on a signal; with what a start resumes a backup's leftover pauses with. */
+  runtime: { cancel(): void } & Partial<Pick<ContainerRuntime, "container" | "pause" | "unpause">>;
   network: DaemonDeps["network"];
   pets: PetPlane;
   /** The one the gateway (`network`) checks. */
@@ -2568,6 +2581,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       reservedPorts,
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
       parked: parkedLines(paths.stateDir),
+      ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });
   } catch (error) {
     history.stop();

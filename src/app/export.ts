@@ -15,6 +15,7 @@ import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
 import { backupContributors, contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
 import { carryParked } from "./parked";
+import { cleanUpAfter, Freezer, releaseHeld, takeBackupLock } from "./backup-guard";
 import { credentialRoot } from "./credential-sources";
 import { knownCredentialSources } from "./agents";
 import { homeVolume } from "./homes";
@@ -27,13 +28,32 @@ import { homeVolume } from "./homes";
  * waits that moment). An existing file is never written over. Stops at the next step once `signal` aborts.
  * Resolves to the archive and its size.
  */
-export async function exportHousehold(
+export async function exportHousehold(deps: BackupDeps, file?: string, signal?: AbortSignal): Promise<{ file: string; bytes: number }> {
+  const { paths, runtime, log } = deps;
+  // One backup or restore at a time, taken before anything asks whether a daemon runs (the caller's, or its own).
+  const held = deps.lock ?? takeBackupLock(paths.stateDir, "export");
+  const { lock } = held;
+  const lost = new AbortController();
+  try {
+    if (held.previous) await cleanUpAfter(paths.stateDir, runtime, log, lock.nonce);
+    // It pauses VMs with msb: refused while the daemon is fenced or cannot say whether msb is safe to use.
+    const daemon = await askDaemonMicrosandbox(paths);
+    lock.update({ mode: daemon.running ? "daemon" : "standalone" });
+    lock.beat((error) => lost.abort(error));
+    const stop = signal ? AbortSignal.any([signal, lost.signal]) : lost.signal;
+    return await exportHeld(deps, new Freezer(paths.stateDir, runtime, { freezer: "cli", nonce: lock.nonce }, deps.now), file, stop);
+  } finally {
+    if (!deps.lock) releaseHeld(held, paths.stateDir);
+  }
+}
+
+/** The export itself, its lock held: each VM it pauses through `freezer`. */
+async function exportHeld(
   { paths, runtime, log, now = () => new Date(), tmpDir, contributors = backupContributors(knownCredentialSources()) }: BackupDeps,
-  file?: string,
-  signal?: AbortSignal,
+  freezer: Freezer,
+  file: string | undefined,
+  signal: AbortSignal,
 ): Promise<{ file: string; bytes: number }> {
-  // It pauses VMs with msb: refused while the daemon is fenced or cannot say whether msb is safe to use.
-  await askDaemonMicrosandbox(paths);
   const created = now();
   const target = resolve(file ?? `household-${stamp(created)}.tar.gz`);
   for (const [what, path] of [["config", paths.configFile], ["database", paths.database]] as const) {
@@ -95,7 +115,7 @@ export async function exportHousehold(
     for (const house of household.houses) {
       for (const pet of house.pets) {
         signal?.throwIfAborted();
-        await saveHome(runtime, house.name, pet.name, staging, log, instanceId(paths.stateDir));
+        await saveHome(runtime, freezer, house.name, pet.name, staging, log, instanceId(paths.stateDir));
       }
     }
     mkdirSync(join(staging, BACKUP.skills));
@@ -109,13 +129,13 @@ export async function exportHousehold(
           const name = petContainer(house.name, pet.name);
           const info = await runtime.container(name);
           if (info && ownerOf(info) !== instanceId(paths.stateDir)) throw new HouseholdError("foreign bot runtime during skills export");
-          if (info?.state === "running") { paused.push(name); await runtime.pause(name); }
+          if (info?.state === "running") { paused.push(name); await freezer.freeze(name, info); }
         }
         await skillStorage.saveVolume(house.name, join(staging, BACKUP.skills, `${house.name}.tar`));
       } catch (error) {
         failure = { error };
       }
-      const resumed = await Promise.allSettled(paused.map(name => runtime.unpause(name)));
+      const resumed = await Promise.allSettled(paused.map(name => freezer.thaw(name)));
       const unresumed = resumed.flatMap(result => result.status === "rejected" ? [result.reason] : []);
       // Says that bots stay paused; what failed, the save and every resume, is kept as the cause.
       if (unresumed.length) throw new HouseholdError("could not resume every bot after skills export; check house status", { cause: new AggregateError(failure ? [failure.error, ...unresumed] : unresumed) });
@@ -140,7 +160,7 @@ export async function exportHousehold(
 }
 
 /** Saves a pet's home into `dir`, if it has files (a pet that never ran has none). */
-async function saveHome(runtime: BackupDeps["runtime"], house: string, pet: string, dir: string, log: BackupDeps["log"], owner: string): Promise<void> {
+async function saveHome(runtime: BackupDeps["runtime"], freezer: Freezer, house: string, pet: string, dir: string, log: BackupDeps["log"], owner: string): Promise<void> {
   const volume = homeVolume(house, pet);
   const container = petContainer(house, pet);
   const info = await runtime.container(container);
@@ -150,10 +170,10 @@ async function saveHome(runtime: BackupDeps["runtime"], house: string, pet: stri
   // Paused, the pet changes nothing while its files are read. One paused already is someone else's to unpause.
   const pause = state === "running";
   try {
-    if (pause) await runtime.pause(container);
+    if (pause) await freezer.freeze(container, info!);
     await runtime.saveVolume(volume, join(dir, volumeEntry(volume)));
   } finally {
-    if (pause) await runtime.unpause(container); // also when the pause itself was cut short: it may have taken
+    if (pause) await freezer.thaw(container); // also when the pause itself was cut short: it may have taken
   }
   const how = pause ? "paused while saved" : state === "paused" ? "it was paused, left so" : "bot not running";
   log(`bot ${house}/${pet}: home ${volume} (${how})`);

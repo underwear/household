@@ -598,7 +598,13 @@ up and writes its result on it once the change is over. Every interface lists co
 - **Memory** (`app/memory.ts`), **skills** (`infra/house-skills.ts`), **instructions** (`infra/pet-instructions.ts`),
   **volumes** (`app/volumes.ts`), **lifecycle restarts** (`app/lifecycle.ts`), **monitoring** (`app/monitoring.ts`).
 - **Backup** (`app/export.ts`, `app/import.ts`, `app/backup.ts`): one private `.tar.gz` with the config, a database
-  snapshot, Household's CA and the bots' homes, enough to move to a new machine.
+  snapshot, Household's CA and the bots' homes, enough to move to a new machine. Data contributors (today the
+  credential sources) declare what of theirs it carries (`core/backup-data.ts`); what a restore can't use is parked in
+  the state dir (`app/parked.ts`), never dropped. One backup or restore at a time: `infra/backup-lock.ts` (a lock with a
+  nonce and a heartbeat, taken before the daemon is probed; a daemon checks it right after binding its socket) and the
+  freezer's record of every VM a backup pauses, written before the pause, so a pause never sticks
+  (`app/backup-guard.ts`). An import records its phase; one cut off midway blocks the start until it is run again or
+  `house import --abandon`.
 
 ## Instructions and built-in skills
 

@@ -8,6 +8,7 @@ import type { Paths } from "../infra/paths";
 import type { ContainerRuntime, StorageRuntime } from "../infra/runtime";
 import type { HouseholdVersion } from "./version";
 import type { DataContributor } from "./backup-data";
+import type { HeldLock } from "./backup-guard";
 import { z } from "zod";
 import { contributorId, distinctOnDisk, printable, relativeFiles, segment } from "../infra/parked-data";
 
@@ -122,12 +123,14 @@ export function stamp(date: Date): string {
 /** What export and import need. */
 export interface BackupDeps {
   paths: Paths;
-  runtime: StorageRuntime & Pick<ContainerRuntime, "container" | "pause" | "unpause">;
+  runtime: StorageRuntime & Pick<ContainerRuntime, "container" | "pause" | "unpause" | "listContainers">;
   /** Progress, a line at a time. */
   log: (line: string) => void;
   now?: () => Date;
   /** Where export and import stage their files (the system's temporary folder unless given). */
   tmpDir?: string;
+  /** The backup lock (app/backup-guard.ts), taken by the caller before it asked for a daemon; else export or import takes it. */
+  lock?: HeldLock;
   /** The data contributors (app/backup-data.ts): the registry's credential sources unless given (tests give others). */
   contributors?: readonly DataContributor[];
 }
