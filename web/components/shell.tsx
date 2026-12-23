@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { MessageCircle, KeyRound, Gauge, AppWindow, Compass, BookOpen, Archive, ChevronDown, Globe, Building2, LayoutDashboard, LayoutList, LogOut, Menu, Plus, MessagesSquare, Moon, Bot, Settings, SlidersHorizontal, Sun, Pickaxe, X, HardDrive, type LucideIcon } from "lucide-react";
+import { MessageCircle, KeyRound, Gauge, AppWindow, Compass, BookOpen, Archive, ChevronDown, Globe, Building2, LayoutDashboard, LayoutList, LogOut, Menu, Plus, MessagesSquare, Moon, Bot, Settings, SlidersHorizontal, Stamp, Sun, Pickaxe, X, HardDrive, type LucideIcon } from "lucide-react";
 import type { WorkspaceView, MeView } from "../api";
 import { houseFeatures } from "../../src/core/house-features";
 import { pausedWords } from "../../src/core/resource-state";
-import { workspacePath, isCurrent, botPath, type WorkspaceTab } from "../router";
+import { workspacePath, isCurrent, botPath, approvalsPath, type WorkspaceTab } from "../router";
 import type { Theme } from "../theme";
 import { focusables, useFocusTrap } from "./focus-trap";
 import { petState, withWorkers } from "./bot-state";
@@ -17,16 +17,19 @@ interface NavEntry {
   path?: string;
   /** Other pages it stands for (Scouts: its capabilities too). */
   also?: string[];
+  /** How many wait there (the Approvals waiting for a decision): beside its label when there are any. */
+  count?: number;
 }
 
 /**
  * The screens of a workspace and of Household; only the ones built so far go anywhere. A feature the workspace has off
  * (Settings → Features) has no entry: its page still answers its address, saying it is off.
  */
-const houseNav = (house: string, view?: WorkspaceView): NavEntry[] => {
+const houseNav = (house: string, view?: WorkspaceView, waiting?: number): NavEntry[] => {
   const on = houseFeatures(view ?? {});
   return [
     { label: "Overview", icon: LayoutDashboard, path: workspacePath(house) },
+    { label: "Approvals", icon: Stamp, path: approvalsPath(house), also: ["/approvals"], ...(waiting ? { count: waiting } : {}) },
     { label: "Chat", icon: MessageCircle, path: workspacePath(house, "chat") },
     { label: "Bots", icon: Bot, path: workspacePath(house, "bots") },
     { label: "Channels", icon: MessagesSquare, path: workspacePath(house, "channels") },
@@ -43,8 +46,9 @@ const houseNav = (house: string, view?: WorkspaceView): NavEntry[] => {
     { label: "Settings", icon: Settings, path: workspacePath(house, "settings") },
   ];
 };
-const HOUSEHOLD_NAV: NavEntry[] = [
+const householdNav = (waiting?: number): NavEntry[] => [
   { label: "Workspaces", icon: Building2, path: "/" },
+  { label: "Approvals", icon: Stamp, path: approvalsPath(), ...(waiting ? { count: waiting } : {}) },
   { label: "Settings", icon: SlidersHorizontal, path: "/settings" },
   { label: "Backup", icon: Archive, path: "/backup" },
 ];
@@ -66,6 +70,8 @@ export interface ShellProps {
   onToggleTheme: () => void;
   onSignOut: () => void;
   onNewWorkspace: () => void;
+  /** Approvals waiting for a decision, by workspace: the counts beside Approvals. */
+  approvalsWaiting?: Record<string, number>;
   children: ReactNode;
 }
 
@@ -76,8 +82,8 @@ export interface ShellProps {
  * A problem reaching the daemon shows above the page, and so does a workspace on screen that is paused (its config
  * cannot apply), on each of its pages and its bots'.
  */
-export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTheme, onSignOut, onNewWorkspace, children }: ShellProps) {
-  const nav = house ? houseNav(house, houses.find((each) => each.name === house)) : HOUSEHOLD_NAV;
+export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTheme, onSignOut, onNewWorkspace, approvalsWaiting = {}, children }: ShellProps) {
+  const nav = house ? houseNav(house, houses.find((each) => each.name === house), approvalsWaiting[house]) : householdNav(Object.values(approvalsWaiting).reduce((total, each) => total + each, 0));
   const paused = house ? houses.find((each) => each.name === house)?.paused : undefined;
   const [open, setOpen] = useState(false);
   const drawer = useRef<HTMLDivElement>(null);
@@ -138,6 +144,7 @@ export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTh
                 >
                   <entry.icon className="icon" size={16} strokeWidth={1.75} aria-hidden />
                   <span className="label">{entry.label}</span>
+                  {entry.count !== undefined && entry.count > 0 && <span className="tab-count" aria-label={`${entry.count} waiting`}>{entry.count}</span>}
                 </Link>
               ) : (
                 <button key={entry.label} className="nav-item" disabled>

@@ -81,4 +81,6 @@ export const OPTIONS = {
   home: { type: "string" },
   state: { type: "string" },
   incarnation: { type: "string" },
+  all: { type: "boolean" },
+  fingerprint: { type: "string" },
 } as const;

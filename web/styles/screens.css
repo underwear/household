@@ -614,3 +614,10 @@ button.setup-head:hover .setup-name { color: var(--ink); }
 /* Entries off screen are not laid out (a page of long cards stays light); their last size is remembered. */
 .chat-msg { content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .chat-show-all { display: block; margin-top: var(--space-2); }
+
+/* The admin's Approvals: what a bot asked, as its card shows it. */
+.approval { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-5); border: 1px solid var(--line); border-radius: 8px; }
+.approval.ended { opacity: 0.85; }
+.approval-body { display: flex; flex-direction: column; gap: var(--space-3); overflow-wrap: anywhere; }
+.approval-body p { margin: 0; }
+.approval-quote { margin: 0; padding-left: var(--space-5); border-left: 2px solid var(--line); white-space: pre-wrap; }

@@ -441,7 +441,9 @@ export class GoogleConnectors {
         if (revision !== draft.revision) throw new HouseholdError("The draft changed (or was removed) after you were asked to approve it, so Household didn't send it. Nothing was sent; ask again to send it as it is now.");
       };
       try {
-        return await this.writes.run({ caller, gate: this.gate, provider: "google", connection: id, account: c.email, operation, requireApproval, params: review, prepare, label: "Google", preview: (reviewed) => googleApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, spec.service, true); }, recheck, execute });
+        return await this.writes.run({ caller, gate: this.gate, provider: "google", connection: id, account: c.email, operation, requireApproval, params: review, prepare, label: "Google", preview: (reviewed) => googleApprovalPreview(operation, reviewed), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, spec.service, true); }, recheck, execute,
+          // What it holds in memory while it waits: an upload's bytes, a draft's composed email (counted by the caps).
+          held: () => (file?.bytes.length ?? 0) + (draft && typeof init.body === "string" ? init.body.length : 0) });
       } finally {
         ended = true;
         if (awaiting) this.draftsAwaiting.delete(awaiting);

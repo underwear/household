@@ -430,7 +430,7 @@ export class WhatsAppConnectors {
     };
     if (c.writePolicy === "approval" || (clientRequestId !== undefined && this.writes)) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
-      return this.writes.run({ caller, gate: this.gate, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: c.writePolicy === "approval", params, review, label: "WhatsApp", preview: (reviewed) => whatsappApprovalPreview(operation, reviewed), ...(name === "files.send" ? { prepare: snapshot } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
+      return this.writes.run({ caller, gate: this.gate, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: c.writePolicy === "approval", params, review, label: "WhatsApp", preview: (reviewed) => whatsappApprovalPreview(operation, reviewed), ...(name === "files.send" ? { prepare: snapshot, held: () => file?.bytes.length ?? 0 } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
     }
     return execute(signal);
   }

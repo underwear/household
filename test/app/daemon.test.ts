@@ -34,6 +34,8 @@ import { fakeClock, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
 import { withBackupLocks } from "../../src/app/backup-guard";
+import { runApprovals } from "../../src/cli/approvals";
+import { createHash } from "node:crypto";
 import type { HouseView } from "../../src/app/web-views";
 import { FakeChannel, text } from "./fake-channel";
 import { testServices } from "./test-services";
@@ -206,6 +208,41 @@ test("as Household starts, an approval card an earlier run posted is closed in i
     await waitFor(() => deps.records.approvals.get("a-before")!.cards[0]!.closed === true);
     expect(deps.records.approvals.get("a-before")!.state).toBe("cancelled");
   } finally {
+    await daemon.stop();
+  }
+});
+
+test("house approvals over the control socket: listed with its workspace and bot, shown in full with its fingerprint, approved only on it; status counts what waits", async () => {
+  const { paths, config, deps } = setup();
+  await config.createHouse("work");
+  const daemon = await startDaemon(deps);
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  try {
+    const at = Date.now();
+    const basis = JSON.stringify({ v: 1, preview: { kind: "message", what: "an email", to: "Ann <ann@example.org>", address: "ann@example.org", text: "Hello\nAnn", shown: ["to", "text"] } });
+    const fingerprint = createHash("sha256").update(basis).digest("hex");
+    deps.records.approvals.insert({
+      id: "a1b2c3d4-0000-4000-8000-000000000001", provider: "connector:mail", operation: "messages.send", operationVersion: 1, house: "work", agent: "sibling",
+      accountId: "", account: "me@example.org", policy: "approval", durable: false, keyNamespace: "writes", idempotencyKey: "k-cli", requestHash: "h", params: {},
+      basis, fingerprint, state: "pending", cards: [], run: deps.records.approvals.run, createdAt: at, updatedAt: at, expiresAt: at + 600_000, data: {},
+    });
+    await runApprovals(paths, "approvals", [], {});
+    expect(said.at(-1)).toMatch(/^a1b2c3d4  work\/sibling  Email  Send an email to Ann <ann@example.org>\?  expires in 10 min$/);
+    said.length = 0;
+    await runApprovals(paths, "approvals", ["show", "a1b2c3d4"], {});
+    expect(said).toContain("> Hello");
+    expect(said).toContain("> Ann");
+    expect(said).toContain(`fingerprint: ${fingerprint.slice(0, 16)}`);
+    expect(said).toContain(`Send: house approvals approve a1b2c3d4 --fingerprint ${fingerprint.slice(0, 16)}`);
+    await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], {})).rejects.toThrow("approving takes the fingerprint of what you were shown");
+    await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: "0123456789abcdef" })).rejects.toThrow("it changed since you saw it");
+    // Nothing of this run carries it out (it was not asked for through a connector here): refused, saying so.
+    await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: fingerprint.slice(0, 16) })).rejects.toThrow("Nothing here can carry it out now");
+    expect(deps.records.approvals.get("a1b2c3d4-0000-4000-8000-000000000001")!.state).toBe("pending");
+    expect((await status(paths.socket))!.approvals).toEqual({ waiting: 1, unreadable: 0 });
+  } finally {
+    log.mockRestore();
     await daemon.stop();
   }
 });

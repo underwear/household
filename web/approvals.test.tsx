@@ -1,0 +1,75 @@
+import { expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ApprovalsPage, EndedApproval, expiresIn, WaitingApproval } from "./components/approvals";
+import { Shell } from "./components/shell";
+import { approvalsPath, routeOf } from "./router";
+import type { ApprovalView, MeView, WorkspaceView } from "./api";
+
+const house = { name: "work", owners: [], pets: [], channels: [], allow: [], features: { scouts: true, preview: false, sideworkers: true, inboxes: false, httpChannels: false } } as unknown as WorkspaceView;
+const LONG = Array.from({ length: 400 }, (_, at) => `line ${at} of a long email`).join("\n");
+const view = (over: Partial<ApprovalView> = {}): ApprovalView => ({
+  id: "appr-1", provider: "connector:mail", providerLabel: "Email", operation: "messages.send", house: "work", agent: "sibling", agentTitle: "Sibling",
+  account: "me@example.org", policy: "approval",
+  preview: { kind: "message", what: "an email", to: "Ann <ann@example.org>‮moc.live", address: "ann@example.org", text: `<b>Hi</b> Ann\n${LONG}`, shown: [] },
+  blobs: [{ name: "report.pdf", type: "application/pdf", size: 1234, sha256: "ab".repeat(32) }],
+  fingerprint: "0123456789abcdef".repeat(4), state: "pending", createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 9 * 60_000).toISOString(), ...over,
+});
+const noop = () => {};
+
+test("the Approvals page has its own path, of one workspace or every one", () => {
+  expect(routeOf("/approvals")).toEqual({ page: "approvals" });
+  expect(approvalsPath()).toBe("/approvals");
+  expect(approvalsPath("my work")).toBe("/approvals?workspace=my%20work");
+});
+
+test("a waiting approval shows what its card shows, as text, in full: a bot's markup never markup, an invisible character as its code; its files; its two buttons", () => {
+  const html = renderToStaticMarkup(<WaitingApproval view={view()} onDecided={noop} notify={noop} />);
+  expect(html.replace(/<\/?span>/g, "")).toContain("Send an email to Ann &lt;ann@example.org&gt;⟨U+202E⟩moc.live?");
+  expect(html).toContain("&lt;b&gt;Hi&lt;/b&gt; Ann");
+  expect(html).not.toContain("<b>Hi</b>");
+  expect(html).toContain("line 399 of a long email");
+  expect(html).toContain("Address: ann@example.org");
+  expect(html).toContain("File: report.pdf (application/pdf, 1234 bytes, sha256 abababababababab…)");
+  expect(html).toContain("Fingerprint 0123456789abcdef");
+  expect(html).toContain(">Send</button>");
+  expect(html).toContain(">Don&#x27;t send</button>");
+  expect(html).toContain("work · Sibling · Email · Expires in 9 min");
+  // A change reads as one: Approve change / Don't change.
+  const change = renderToStaticMarkup(<WaitingApproval view={view({ preview: { kind: "change", where: "the calendar", action: "Create an event", facts: [{ label: "Title", value: "Dentist" }], shown: [] } })} onDecided={noop} notify={noop} />);
+  expect(change.replace(/<\/?span>/g, "")).toContain("Make this change in the calendar?");
+  expect(change).toContain(">Approve change</button>");
+});
+
+test("an ended approval says how it ended and who decided, with no buttons", () => {
+  const html = renderToStaticMarkup(<EndedApproval view={view({ state: "unknown", decidedBy: { via: "admin" }, detail: "The change may have happened." })} />);
+  expect(html).toContain("May have happened: check the account before asking again · decided here");
+  expect(html).toContain("The change may have happened.");
+  expect(html).not.toContain("<button");
+});
+
+test("the page: what waits, the last week's, every workspace's or one's; nothing waiting says so", () => {
+  const html = renderToStaticMarkup(<ApprovalsPage houses={[house]} notify={noop} initial={{ waiting: [view()], recent: [view({ id: "appr-2", state: "done", policy: "auto", decidedBy: { via: "policy" } })] }} />);
+  expect(html).toContain("Waiting for you");
+  expect(html).toContain("Last week");
+  expect(html).toContain("decided without asking (full access)");
+  expect(html).toContain(`href="/approvals?workspace=work"`);
+  const empty = renderToStaticMarkup(<ApprovalsPage houses={[house]} workspace="work" notify={noop} initial={{ waiting: [], recent: [] }} />);
+  expect(empty).toContain("Nothing waits for your decision.");
+});
+
+test("its expiry in the owner's words", () => {
+  const now = Date.parse("2026-12-23T10:00:00Z");
+  expect(expiresIn("2026-12-23T10:09:30Z", now)).toBe("Expires in 10 min");
+  expect(expiresIn("2026-12-23T10:00:30Z", now)).toBe("Expires in less than 1 min");
+  expect(expiresIn("2026-12-23T09:59:00Z", now)).toBe("Expired");
+});
+
+test("the navigation has Approvals with how many wait: Household's in all, a workspace's its own", () => {
+  const me = { state: "running", version: "0" } as unknown as MeView;
+  const shell = (workspace?: string) => renderToStaticMarkup(
+    <Shell me={me} houses={[house]} house={workspace} path="/approvals" theme="light" onToggleTheme={noop} onSignOut={noop} onNewWorkspace={noop} approvalsWaiting={{ work: 2, home: 1 }}>x</Shell>,
+  );
+  expect(shell()).toContain(`aria-label="3 waiting"`);
+  expect(shell("work")).toContain(`aria-label="2 waiting"`);
+  expect(shell("work")).toContain(`href="/approvals?workspace=work"`);
+});

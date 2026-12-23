@@ -106,6 +106,8 @@ export interface WebRoutesDeps {
   pausedBy?(house: House, household: Household): string | undefined;
   /** The web chat's API (`chatRoutes`). */
   chatRoutes?: (request: Request) => Promise<Response | undefined>;
+  /** The approvals' API (`approvalRoutes`): told which surface asks (the admin, or the CLI over the control socket). */
+  approvalRoutes?: (request: Request, surface: "admin" | "cli") => Promise<Response | undefined>;
   previews?: Pick<Previews, "list" | "close">;
   sideworkers?: Pick<Sideworkers, "list" | "closeForOwner" | "expanded">;
   auth: WebAuth;
@@ -1366,9 +1368,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   }
 
   /** An API request's answer: its route's, or the failure its error stands for. */
-  async function answer(request: Request, path: string): Promise<Response> {
+  async function answer(request: Request, path: string, surface: "admin" | "cli" = "admin"): Promise<Response> {
     try {
-      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await api(request, path);
+      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await deps.approvalRoutes?.(request, surface) ?? await api(request, path);
     } catch (error) {
       if (error instanceof InstructionFileError) return failure(error.status, error.message);
       if (error instanceof MemoryError) return failure(error.status, error.message);
@@ -1409,7 +1411,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     return response;
   };
   // The control socket is the owner's (mode 0700, like household.yaml): no session there.
-  return Object.assign(handle, { local: (request: Request) => answer(request, new URL(request.url).pathname), routes: routes.map(([method, pattern]) => ({ method, pattern })) });
+  return Object.assign(handle, { local: (request: Request) => answer(request, new URL(request.url).pathname, "cli"), routes: routes.map(([method, pattern]) => ({ method, pattern })) });
 }
 
 /**

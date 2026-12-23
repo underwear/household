@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { ConnectorWrites, connectorWriteCard, type ConnectorWriteApproval } from "../../src/app/connector-writes";
-import { ApprovalService } from "../../src/app/approvals";
+import { APPROVAL_CAPS, ApprovalService } from "../../src/app/approvals";
+import { HouseholdError } from "../../src/core/errors";
+import { createHash } from "node:crypto";
 import { connectorWriteTools } from "../../src/app/connector-write-tools";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
@@ -36,14 +38,13 @@ test("approval executes once, joins pending duplicates and replays the durable r
   expect(() => restarted.run({ ...s.input, params: { text: "different" } })).toThrow("different parameters");
 });
 
-test("denial, no chat, cancellation, expiry and shutdown fail closed, including late approvals", async () => {
-  for (const end of ["denied", "no-chat", "cancel", "abort", "expired", "stop"] as const) {
+test("denial, cancellation, expiry and shutdown fail closed, including late approvals", async () => {
+  for (const end of ["denied", "cancel", "abort", "expired", "stop"] as const) {
     const s = setup(undefined, end === "expired" ? 5 : undefined), abort = new AbortController();
     const promise = s.writes.run({ ...s.input, signal: abort.signal });
     void promise.catch(() => {});
     const id = s.writes.status(caller, accessible)[0]!.id;
     if (end === "denied") s.answer("denied");
-    if (end === "no-chat") s.answer(undefined);
     if (end === "cancel") expect(s.writes.cancel(caller, id, accessible).cancelled).toBe(true);
     if (end === "abort") abort.abort();
     if (end === "stop") s.writes.stop();
@@ -81,7 +82,7 @@ test("a start closes what an earlier run left: approvals being prepared or waiti
     await Bun.sleep(5);
     const [record] = before.approvals.list();
     if (state !== "pending") before.approvals.update(record!.id, ["pending"], {}, Date.now());
-    if (state === "executing") expect(before.approvals.claim(record!.id, { fingerprint: "", lockedAt: Date.now(), decidedBy: { via: "chat" }, at: Date.now() })).toBe(true);
+    if (state === "executing") expect(before.approvals.claim(record!.id, { fingerprint: record!.fingerprint, lockedAt: Date.now(), decidedBy: { via: "chat" }, at: Date.now() })).toBe(true);
     if (state === "preparing") new Database(path).run("UPDATE approvals SET state = 'preparing'");
     before.close();
     // The next start: nothing of it changes until the daemon claims them (once it is the only one).
@@ -247,4 +248,76 @@ test("a change that is over leaves nothing on its bot's admission signal", async
   expect(held()).toBe(1);
   await done;
   expect([held(), s.executions()]).toEqual([0, 1]);
+});
+
+
+/** A ConnectorWrites over its own approvals' service, as the daemon shares one: what the admin decides through. */
+function withService(approval?: ConnectorWriteApproval, lifetime = 600_000) {
+  const store = new SqliteStore(":memory:");
+  const service = new ApprovalService({ store: store.approvals });
+  const writes = new ConnectorWrites(store, approval, Date.now, lifetime, undefined, undefined, service);
+  let executions = 0;
+  const input = (clientRequestId: string, over: Record<string, unknown> = {}) => ({ caller, provider: "slack" as const, connection: "account", account: "Team", operation: "chat.postMessage", params: { channel: "C1", text: clientRequestId }, clientRequestId, signal: new AbortController().signal, validate: () => {}, execute: async () => { executions++; return { sent: clientRequestId }; }, ...over });
+  return { store, service, writes, input, executions: () => executions };
+}
+
+test("no chat to ask in: the change waits on the admin's Approvals until it expires, and is carried out once approved there, on what it shows", async () => {
+  const s = withService({ ask: async () => undefined });
+  const call = s.writes.run(s.input("c1"));
+  await Bun.sleep(5);
+  const [record] = s.store.approvals.list();
+  expect(record!.state).toBe("pending");
+  // What it shows, fingerprinted: the basis is its preview and parameters, its fingerprint their hash.
+  expect(createHash("sha256").update(record!.basis!).digest("hex")).toBe(record!.fingerprint);
+  expect(JSON.parse(record!.basis!)).toMatchObject({ content: { channel: "C1", text: "c1" }, preview: { kind: "change" } });
+  expect(await s.service.decide(record!.id, "approve", { via: "admin", fingerprint: record!.fingerprint })).toEqual({ taken: "approved" });
+  expect(await call).toEqual({ sent: "c1" });
+  expect(s.executions()).toBe(1);
+  // Unanswered: expired, nothing done.
+  const short = withService({ ask: async () => undefined }, 20);
+  await expect(short.writes.run(short.input("c2"))).rejects.toThrow("Connector change cancelled");
+  expect(short.store.approvals.list()[0]!.state).toBe("expired");
+  expect(short.executions()).toBe(0);
+});
+
+test("a card that cannot be put to the owner at all (too long to show) ends the change now, saying why", async () => {
+  const s = withService({ ask: async () => { throw new HouseholdError("Too long to review here; nothing was done."); } });
+  await expect(s.writes.run(s.input("c1"))).rejects.toThrow("Too long to review here");
+  expect(s.store.approvals.list()[0]!.state).toBe("cancelled");
+});
+
+test("caps: a bot's sixth change at once is refused, another bot's is not; a workspace's 21st is refused", async () => {
+  const s = withService({ ask: async () => new Promise(() => {}) });
+  for (let i = 0; i < APPROVAL_CAPS.perBot; i++) void s.writes.run(s.input(`a${i}`)).catch(() => {});
+  await Bun.sleep(5);
+  expect(() => s.writes.run(s.input("a-more"))).toThrow(`You have ${APPROVAL_CAPS.perBot} changes waiting for approval or under way already`);
+  void s.writes.run({ ...s.input("b0"), caller: { house: "home", pet: "bob" } }).catch(() => {});
+  await Bun.sleep(5);
+  expect(s.store.approvals.list().filter((record) => record.agent === "bob")).toHaveLength(1);
+  const crowded = withService({ ask: async () => new Promise(() => {}) });
+  for (let pet = 0; pet < 4; pet++) for (let i = 0; i < 5; i++) void crowded.writes.run({ ...crowded.input(`p${pet}-${i}`), caller: { house: "home", pet: `bot${pet}` } }).catch(() => {});
+  await Bun.sleep(10);
+  expect(() => crowded.writes.run({ ...crowded.input("late"), caller: { house: "home", pet: "bot9" } })).toThrow(`Your workspace has ${APPROVAL_CAPS.perWorkspace} changes waiting`);
+});
+
+test("caps: the bytes uploads hold in memory while they wait count for their workspace; past 64 MiB one is refused, nothing done; another workspace's are its own", async () => {
+  const s = withService({ ask: async () => new Promise(() => {}) });
+  const mib = 1024 * 1024;
+  const upload = (id: string, bytes: number, house = "home", pet = "alice") => s.writes.run({ ...s.input(id), caller: { house, pet }, held: () => bytes });
+  void upload("u1", 40 * mib).catch(() => {});
+  void upload("u2", 20 * mib, "home", "bob").catch(() => {});
+  await Bun.sleep(5);
+  await expect(upload("u3", 10 * mib, "home", "carol")).rejects.toThrow("Your workspace's changes waiting for approval hold 64 MiB of files already");
+  expect(s.store.approvals.list().find((record) => record.idempotencyKey && JSON.parse(record.basis ?? "null") === null && record.state === "cancelled")).toBeDefined();
+  // Another workspace's own.
+  void upload("w1", 50 * mib, "work").catch(() => {});
+  await Bun.sleep(5);
+  expect(s.store.approvals.list({ house: "work" })[0]!.state).toBe("pending");
+  // Cancelled, an upload's bytes are freed: a loop of upload-and-cancel never holds more than the cap.
+  const first = s.store.approvals.list({ house: "home", agent: "alice" })[0]!;
+  s.service.withdraw(first.id);
+  await Bun.sleep(5);
+  void upload("u4", 40 * mib, "home", "carol").catch(() => {});
+  await Bun.sleep(5);
+  expect(s.store.approvals.list({ house: "home", agent: "carol" }).map((record) => record.state)).toEqual(["cancelled", "pending"]);
 });

@@ -1,5 +1,6 @@
 import { ConnectorWrites } from "./connector-writes";
 import { ApprovalService } from "./approvals";
+import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { approvalRunFile, basisBlobs, runLineageFile, type ApprovalStore } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
@@ -69,7 +70,7 @@ import { chatSecrets, householdSecrets, redactSecrets } from "../core/redact";
 import { chatRoutes } from "./chat-routes";
 import { botErrors, describeError, failureLog } from "./bot-errors";
 import { withheldDetails } from "../infra/failures";
-import { petDisplay, withoutPets, type House, type Household } from "../core/household";
+import { petDisplay, petTitle, withoutPets, type House, type Household } from "../core/household";
 import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
@@ -329,6 +330,8 @@ export interface StatusReport {
   parked?: string[];
   /** How many records from before the agents' records core's first migration set aside (`house doctor`). */
   unreadableAgents?: number;
+  /** Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out). */
+  approvals?: { waiting: number; unreadable: number };
   /**
    * The connectors and sources of bots' tools not working now, each with why (`ProviderHealth`): failed on their own,
    * while the others carry on.
@@ -930,6 +933,17 @@ export async function startDaemon(deps: DaemonDeps) {
   const connectors = buildConnectors(connectorOptions, (deps.connectorKinds ?? connectorKinds)(connectorOptions));
   /** Every kind of connector's routes, in the order they are asked; each with its summary for `/connectors`, if it has one. */
   const connectorRouters = listed(connectors).map((connector) => connector.routes);
+  /** The admin's Approvals (web and `house approvals`): every decision through the approvals' service. */
+  const approvalRouter = approvalRoutes({
+    store: records.approvals, service: approvalService,
+    preview: (record) => connectorWrites.previewOf(record),
+    label: (provider) => connectors.find((connector) => `connector:${connector.provider}` === provider)?.label ?? provider,
+    title: (house, agent) => {
+      const pet = appliedHousehold?.houses.find(({ name }) => name === house)?.pets.find(({ name }) => name === agent);
+      return pet ? petTitle(pet) : agent;
+    },
+    setAside: () => unreadableApprovalCount(records),
+  });
   /** The bots bound to any connection of the workspace, of every connector: a failure if one cannot say. */
   const boundToConnections = (house: string) => {
     const bound: string[] = [];
@@ -1014,6 +1028,11 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(deps.parked?.length ? { parked: [...deps.parked] } : {}),
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
+      ...(() => {
+        const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
+        const unreadable = records.approvals.unreadable().length + unreadableApprovalCount(records);
+        return waiting || unreadable ? { approvals: { waiting, unreadable } } : {};
+      })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
       ...(() => { const signedOut = signedOutKeys(placed, appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
@@ -2239,6 +2258,7 @@ export async function startDaemon(deps: DaemonDeps) {
         },
         heldWorkspace: (house) => heldHouses.get(house),
         pausedBy: (house, household) => workspaceVerdict(house, household),
+        approvalRoutes: (request, surface) => approvalRouter(request, surface),
         chatRoutes: chatRoutes({
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),

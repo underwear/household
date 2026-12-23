@@ -5,8 +5,8 @@ import { html } from "../core/card";
 import type { StoredCard } from "../core/approval-records";
 import { ApprovalService, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
-import { APPROVAL_STATES, type ApprovalState } from "../core/approval-records";
-import type { ApprovalStore, StoredApproval } from "../infra/approval-store";
+import { APPROVAL_STATES, basisOf, type ApprovalState } from "../core/approval-records";
+import { basisPreview, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, OwnerCard, PostedCard } from "./chat";
 import type { CallerGate } from "./revocations";
 import { GOOGLE_OPERATIONS } from "../infra/google/operations";
@@ -228,7 +228,7 @@ export class ConnectorWrites {
    * when what was reviewed is no longer what would be changed; nothing is then done.
    * `gate`: the connector's own caller check, asked right before the change is executed (one not working admits no one).
    */
-  run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; label?: string; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T>; gate?: CallerGate }): Promise<T> {
+  run<T>(input: { caller: PetIdentity; provider: ConnectorProvider; connection: string; account: string; operation: string; params: unknown; review?: unknown; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; label?: string; requireApproval?: boolean; clientRequestId?: string; signal: AbortSignal; validate: () => void; recheck?: (signal: AbortSignal) => Promise<void>; execute: (signal: AbortSignal) => Promise<T>; gate?: CallerGate; held?: () => number }): Promise<T> {
     if (this.stopped) throw new HouseholdError("Connector approvals are stopped");
     // Its bot's admission as the change is asked for (`revocations`): fenced off by a revocation, it never executes,
     // whatever recovers meanwhile (the same incarnation included).
@@ -249,7 +249,7 @@ export class ConnectorWrites {
       return (this.jobs.get(prior.id) ?? Promise.resolve().then(() => this.prior(prior))) as Promise<T>;
     }
     if (this.store.used("writes", key)) throw new HouseholdError("clientRequestId was already used; its history expired. No change was retried.");
-    if (this.jobs.size >= 20) throw new HouseholdError("Too many connector approvals in progress");
+    // How many may wait at once is the approvals' service's to say, per bot and per workspace (`APPROVAL_CAPS`).
     let params = structuredClone(input.review ?? input.params);
     if (Buffer.byteLength(JSON.stringify(params)) > 128 * 1024) {
       if (input.requireApproval !== false) throw new HouseholdError("This change is too large to review in a chat. Split it into smaller changes.");
@@ -283,7 +283,7 @@ export class ConnectorWrites {
     this.jobs.set(w.id, job);
     return job.finally(() => { this.jobs.delete(w.id); }) as Promise<T>;
   }
-  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; validate: () => void }, asked: boolean, at?: Admission): Promise<T> {
+  private async perform<T>(w: Write, input: { caller: PetIdentity; prepare?: (signal: AbortSignal) => Promise<unknown>; preview?: (reviewed: unknown) => ApprovalPreview | undefined; validate: () => void; held?: () => number }, asked: boolean, at?: Admission): Promise<T> {
     const ended = this.service.ended(w.id)!;
     const signal = this.service.signal(w.id);
     let abort: (() => void) | undefined;
@@ -303,6 +303,18 @@ export class ConnectorWrites {
           const preview = input.preview(w.params);
           if (preview && showsAll(preview, w.params)) { w.preview = preview; this.service.prepared(w.id, { data: { ...(w.label ? { label: w.label } : {}), preview } }); }
         } catch { /* the generic card */ }
+      }
+      // What it holds in memory (an upload's bytes) counts against the caps: refused past one, nothing done.
+      if (input.held) this.service.hold(w.id, input.held());
+      // What the owner is shown, and what is done, fingerprinted: a decision anywhere is taken on exactly that.
+      if (asked) {
+        const record = this.store.get(w.id)!;
+        const basis = basisOf({
+          provider: record.provider, operation: record.operation, operationVersion: record.operationVersion, house: record.house, agent: record.agent,
+          ...(record.incarnation !== undefined ? { incarnation: record.incarnation } : {}), ...(record.connection !== undefined ? { connection: record.connection } : {}),
+          accountId: record.accountId, account: record.account, preview: w.preview ?? genericPreview(view(w)), content: JSON.parse(JSON.stringify(w.params ?? null)) as unknown, blobs: [],
+        });
+        this.service.prepared(w.id, { basis, fingerprint: createHash("sha256").update(basis).digest("hex") });
       }
     } catch (error) {
       // Its preparation failed, or it was withdrawn meanwhile: nothing done, said on its card when it was asked for one.
@@ -330,7 +342,11 @@ export class ConnectorWrites {
     try { answer = await this.approval?.ask(caller, view(w), AbortSignal.any([signal, this.service.askingSignal(w.id)]), at, hooks); }
     catch (error) { failure = error; }
     if ((answer === "approved" || answer === "denied") && !pressed) await this.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat", ...(fingerprint !== undefined ? { fingerprint } : {}) });
-    else if (answer === undefined) this.service.cancel(w.id, failure === undefined ? "No owner approval was granted. Nothing changed." : "Approval could not be completed. Nothing changed.", failure);
+    // No card (no chat to ask in, or it closed without an answer): it waits in the admin's Approvals until it expires.
+    // One that could not be put to the owner at all (too long to show, D-50) ends now, saying why.
+    else if (answer === undefined && failure !== undefined) this.service.cancel(w.id, "Approval could not be completed. Nothing changed.", failure);
+    // A card that closed unanswered as its time ran out: expired now, not when its timer comes round.
+    else if (answer === undefined) this.service.expireIfDue(w.id);
   }
   /** How the bot's call ends: its result once done; the error that ended it before; else what its record says. */
   private finish<T>(w: Write, end: ApprovalEnd, asked: boolean): T {
@@ -356,6 +372,15 @@ export class ConnectorWrites {
     const line = record.state === "preparing" || record.state === "pending" ? "Household restarted: decide in the admin (Approvals)"
       : card.outcome(restarted && record.state === "cancelled" ? "restarted" : writeResult(view(w), at), at, timezone, w.detail);
     return { text: `${card.body}\n\n${html(line)}`, line };
+  }
+  /**
+   * What the owner is shown of `record` (the admin's Approvals, `house approvals`): its fingerprinted basis's preview,
+   * else (from before bases) its connector's words kept with it, else the generic card's. Undefined for another's record.
+   */
+  previewOf(record: StoredApproval): ApprovalPreview | undefined {
+    const w = writeOf(record);
+    if (!w) return undefined;
+    return basisPreview(record) ?? w.preview ?? genericPreview(view(w));
   }
   /** Its card says how the change ended; a card that cannot be written to keeps its answer. */
   private settle(caller: PetIdentity, w: Write, written?: (ref: string) => void) {
