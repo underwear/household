@@ -357,18 +357,30 @@ test("after a restart, queued messages are delivered; those already with the pet
   }
 });
 
-test("mailboxes a reload makes before the chat routes to them tell what was interrupted only once it does, each once", async () => {
+test("mailboxes a reload makes before the chat routes to them fail and tell what was interrupted only once it does, each once; a start that fails before leaves them to the next", async () => {
   const store = new SqliteStore(":memory:");
   store.add("work", "chair", { text: "given", origin: "chat", place: "c1" }, "delivered");
+  const chair = <T extends { pet: string }>(pet: T): T => ({ ...pet, pet: "chair" });
+  // A start that fails after making the mailboxes, before the chat opens: nothing told, nothing failed yet.
+  const failed = setup({ store });
+  try {
+    failed.delivery.setPets([failed.pet, chair(failed.pet)], [], { flush: false });
+    expect(store.unfinished("work", "chair").map((message) => message.status)).toEqual(["delivered"]);
+    expect(failed.updates.filter((update) => update.kind === "failed")).toEqual([]);
+  } finally {
+    failed.delivery.stop();
+  }
+  // The next start: made again (twice, as a reload that lost the bot and got it back), told once the chat routes.
   const { delivery, pet, updates } = setup({ store });
   try {
-    delivery.setPets([pet, { ...pet, pet: "chair" }], [], { flush: false });
-    // Failed at once, so no later mailbox takes it up again; told only once the chat knows the places.
-    expect(store.unfinished("work", "chair")).toEqual([]);
+    delivery.setPets([pet, chair(pet)], [], { flush: false });
+    delivery.setPets([pet], [], { flush: false });
+    delivery.setPets([pet, chair(pet)], [], { flush: false });
     expect(updates.filter((update) => update.kind === "failed")).toEqual([]);
     delivery.tellInterrupted();
     delivery.tellInterrupted();
     expect(updates.filter((update) => update.kind === "failed")).toMatchObject([{ kind: "failed", house: "work", pet: "chair", why: "interrupted", messages: [{ text: "given" }] }]);
+    expect(store.unfinished("work", "chair")).toEqual([]);
   } finally {
     delivery.stop();
   }
