@@ -8,10 +8,11 @@ import { inboxFileName } from "../core/attachment";
 import { whatsappAccessSchema, whatsappConnectSchema, type WhatsAppConnectionView, type WhatsAppLink, type WhatsAppPairingView, type WhatsAppPollView } from "../core/whatsapp-connectors";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
-import { baileysClients, type WhatsAppClient, type WhatsAppClientFactory, type WhatsAppIdentity, type WhatsAppMessageRef } from "../infra/whatsapp/client";
-import { phoneDigits, whatsappCatalog, whatsappOperation, whatsappApprovalPreview } from "../infra/whatsapp/operations";
+import { baileysClients, WhatsAppNotConnected, type WhatsAppClient, type WhatsAppClientFactory, type WhatsAppIdentity, type WhatsAppMessageRef } from "../infra/whatsapp/client";
+import { phoneDigits, whatsappCatalog, whatsappOperation, whatsappApprovalPreview, WHATSAPP_APPROVAL_OPERATIONS, type WhatsAppFileContent, type WhatsAppReactContent, type WhatsAppSendContent, type WhatsAppWire } from "../infra/whatsapp/operations";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
-import type { ConnectorWrites } from "./connector-writes";
+import type { ConnectorWrites, DurableWrite } from "./connector-writes";
+import { MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 
@@ -23,6 +24,8 @@ const KEY = "house.connectors.whatsapp.v1";
 /** WhatsApp's own cap for documents is 2 GB; a bot's file goes through memory, so less. */
 const FILE_MAX = 64 * 1024 * 1024;
 const PAIRING_MS = 300_000;
+/** How long an approved change waits for WhatsApp to take it: a text or reaction, a file (its upload first). */
+const SEND_MS = 120_000, FILE_SEND_MS = 600_000;
 interface Connection {
   id: string; house: string; name?: string; phone: string; jid: string; account?: string;
   /** The pairing whose keys this connection runs on. */
@@ -84,6 +87,8 @@ export class WhatsAppConnectors {
     this.log = options.log;
     this.incarnation = options.incarnation ?? (() => undefined);
     this.gate = options.gate;
+    // Its changes asked for approval are carried out by name, by these, whatever run asked (p2-design.md §2.2).
+    if (this.writes) for (const descriptor of WHATSAPP_APPROVAL_OPERATIONS) this.writes.bind(descriptor, this.executorOf(descriptor), this.gate);
   }
 
   private read(): Connection[] { return JSON.parse(this.store.get(KEY) ?? "[]"); }
@@ -430,7 +435,35 @@ export class WhatsAppConnectors {
     };
     if (c.writePolicy === "approval" || (clientRequestId !== undefined && this.writes)) {
       if (!this.writes) throw new HouseholdError("Connector approval service is unavailable; nothing changed");
-      return this.writes.run({ caller, gate: this.gate, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: c.writePolicy === "approval", params, review, label: "WhatsApp", preview: (reviewed) => whatsappApprovalPreview(operation, reviewed), ...(name === "files.send" ? { prepare: snapshot, held: () => file?.bytes.length ?? 0 } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute });
+      // Asked for approval: carried out by name from what is approved, whatever run decides it: who it goes to as the
+      // owner was shown it, the message it quotes or reacts to as it was then, a file's bytes as its blob.
+      const shown = { name: label(lookup), address: addressOf(lookup) };
+      /** The message pointed at, as Household has it now: what WhatsApp needs of it. */
+      const pointed = (messageId: string) => {
+        const m = this.data.message(c.id, lookup, messageId);
+        return m ? { m, at: { fromMe: m.fromMe, ...(!m.fromMe && m.senderJid ? { sender: m.senderJid } : {}) } } : undefined;
+      };
+      const durable: DurableWrite = {
+        descriptor: WHATSAPP_APPROVAL_OPERATIONS.find((each) => each.id === name)!, accountId: c.jid,
+        prepare: async () => {
+          if ("text" in params) {
+            const quoted = params.replyTo ? pointed(params.replyTo) : undefined;
+            const content: WhatsAppSendContent = { to: params.to, text: params.text, ...(quoted && params.replyTo ? { replyTo: { id: params.replyTo, ...quoted.at, text: quoted.m.text } } : {}), ...shown };
+            return { content, blobs: [], review };
+          }
+          if ("path" in params) {
+            const reviewed = await snapshot();
+            const bytes = file!.bytes;
+            const blob: ApprovalBlob = { name: file!.name, type: file!.mimetype, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), bytes };
+            const content: WhatsAppFileContent = { to: params.to, path: params.path, ...(params.caption !== undefined ? { caption: params.caption } : {}), ...shown };
+            return { content, blobs: [blob], review: reviewed };
+          }
+          const target = pointed(params.messageId);
+          const content: WhatsAppReactContent = { chat: params.chat, messageId: params.messageId, emoji: params.emoji, ...(target ? { target: target.at } : {}), message: String(review.message), ...shown };
+          return { content, blobs: [], review };
+        },
+      };
+      return this.writes.run({ caller, gate: this.gate, provider: "whatsapp", connection: id, account: c.name ?? c.account ?? `+${c.phone}`, operation, requireApproval: c.writePolicy === "approval", params, review, label: "WhatsApp", preview: (reviewed) => whatsappApprovalPreview(operation, reviewed), ...(name === "files.send" ? { prepare: snapshot, held: () => file?.bytes.length ?? 0 } : {}), clientRequestId, signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]), validate: () => { this.allowed(caller, id, true); }, execute, durable });
     }
     return execute(signal);
   }
@@ -443,6 +476,66 @@ export class WhatsAppConnectors {
     const jid = await this.live(c).resolve(digits).catch(() => { throw new HouseholdError("Could not check this number with WhatsApp; retry shortly"); });
     if (!jid) throw new HouseholdError(`+${digits} is not on WhatsApp`);
     return jid;
+  }
+  /**
+   * How an approved change of `descriptor`'s operation is carried out, from its record alone (`ApprovalContext`): only
+   * through the connection it was asked on, still paired with the same account (`accountId`, its JID), for a bot still
+   * bound to it with sending allowed.
+   */
+  private executorOf(descriptor: ApprovalOperationDescriptor): ApprovalExecutor {
+    return {
+      authorize: (context) => { this.approvedConnection(context); },
+      execute: (context, content, blobs, signal) => this.executeApproved(descriptor, context, content, blobs, signal),
+    };
+  }
+  private approvedConnection(context: ApprovalContext): Connection {
+    const c = this.allowed({ house: context.house, pet: context.agent }, context.connection ?? "", true);
+    if (c.jid !== context.accountId) throw new HouseholdError("This WhatsApp connection is paired with another account now, so nothing was sent. Nothing was done.");
+    return c;
+  }
+  /**
+   * An approved change carried out: what it asks of the linked device rebuilt from its content and blob
+   * (`descriptor.request`). Nothing asked yet (the device not connected, as after a restart; a number WhatsApp can't
+   * look up; the bot's access gone; a stop): `NotDone`. Once the device is asked, a send WhatsApp does not confirm may
+   * have happened: Household says so and never retries.
+   */
+  private async executeApproved(descriptor: ApprovalOperationDescriptor, context: ApprovalContext, content: unknown, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown> {
+    const request = descriptor.request(content, context.id, blobs) as WhatsAppWire;
+    const id = context.connection ?? "";
+    if (!this.active.has(id)) this.active.set(id, new AbortController());
+    const controller = this.active.get(id)!;
+    const stopped = AbortSignal.any([controller.signal, signal]);
+    let client: WhatsAppClient, chat: string, current: Connection;
+    try {
+      current = this.approvedConnection(context);
+      client = this.live(current);
+      chat = await this.chat(current, request.call === "react" ? request.chat : request.to, true);
+      // Still allowed after the lookup, and not stopped meanwhile: else nothing is sent.
+      current = this.approvedConnection(context);
+      client = this.live(current);
+      if (stopped.aborted) throw new HouseholdError("Its bot lost its access, or the change was stopped.");
+    } catch (error) {
+      throw new NotDone(`${error instanceof HouseholdError ? error.message.replace(/\.?$/, ".") : "WhatsApp could not be reached."} Nothing was sent.`);
+    }
+    const blob = blobs[0];
+    if (request.call === "sendFile" && !blob) throw new NotDone("The file to send is missing. Nothing was sent.");
+    const send = request.call === "sendText" ? client.sendText(chat, request.text, request.quoted ? { chat, ...request.quoted } : undefined).then((sent) => ({ sent: true, chat, ...sent }))
+      : request.call === "sendFile" ? client.sendFile(chat, { bytes: blob!.bytes, name: request.file.name, mimetype: request.file.mimetype }, request.caption).then((sent) => ({ sent: true, chat, ...sent }))
+      : client.react(chat, { chat, ...request.target }, request.emoji).then(() => ({ reacted: true, chat }));
+    void send.catch(() => undefined);
+    // Bounded: a send WhatsApp never confirms ends, its outcome unknown, rather than hold its record under way.
+    const timeout = AbortSignal.any([stopped, AbortSignal.timeout(request.call === "sendFile" ? FILE_SEND_MS : SEND_MS)]);
+    let abandon!: () => void;
+    const abandoned = new Promise<never>((_, reject) => { abandon = () => reject(new Error("not confirmed in time")); timeout.addEventListener("abort", abandon, { once: true }); });
+    try {
+      return { trust: "external", data: await Promise.race([send, abandoned]) };
+    } catch (error) {
+      if (error instanceof WhatsAppNotConnected) throw new NotDone("WhatsApp is not connected right now, so nothing was sent. Nothing was done.");
+      throw new MayHaveHappened("WhatsApp did not confirm it, so it may have been sent: read the chat before sending again. It will not be sent again.");
+    } finally {
+      timeout.removeEventListener("abort", abandon);
+      void abandoned.catch(() => undefined);
+    }
   }
   stop() {
     this.stopped = true;
