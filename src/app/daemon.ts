@@ -2475,6 +2475,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   if (backup) events.info(`to migrate: ${report.pending.map((each) => each.name).join("; ")}; the config and the database are backed up to ${backup}`);
   const store = new SqliteStore(paths.database, registry);
   for (const problem of store.dataProblems) events.error(problem.error.message);
+  for (const warning of store.fileWarnings) events.warn(warning);
   // Records the migration set aside, said once, by the start that migrated: then `house doctor` shows them until the
   // owner drops them (`house migrate forget-unreadable`).
   const unreadable = backup ? unreadableAgentCount(store) : 0;
