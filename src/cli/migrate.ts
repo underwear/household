@@ -8,6 +8,7 @@ import { HouseholdError } from "../core/errors";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { SqliteStore } from "../infra/sqlite-store";
+import { holdInstanceLock, type InstanceLock } from "../infra/instance-lock";
 import { installKey, installKeyFile } from "../infra/secrets";
 import { noSuchForm } from "./usage";
 import { api } from "./commands";
@@ -34,6 +35,11 @@ function show(report: MigrationReport, json: boolean | undefined): void {
 }
 
 /** `house migrate …`; false when `command` is not migrate. */
+/** The daemon's own lock (`infra/instance-lock.ts`), held while a migration or its restore changes the data. */
+function migrationLock(paths: Paths): InstanceLock {
+  return holdInstanceLock(paths.stateDir, { holder: "migrate", makeDir: true });
+}
+
 export async function runMigrate(paths: Paths, command: string | undefined, args: string[], values: { json?: boolean }): Promise<boolean> {
   if (command !== "migrate") return false;
   const [verb, name, ...rest] = args;
@@ -48,23 +54,29 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
   }
   if (verb === "apply" && !name) {
     if (await daemonRunning(paths)) throw new HouseholdError("the daemon is running: it migrated when it started; to run new ones, restart it (or stop it, then house migrate apply)");
-    const { dir, report } = backUpBeforeMigrating(paths);
-    if (!dir) return (show(report, values.json), true);
-    if (!values.json) console.log(`config and database copied to ${dir}`);
-    const store = new SqliteStore(paths.database); // its schema migrates as it opens
+    // The daemon's own lock, held while it migrates: no daemon starts beside it. Released as it ends.
+    const lock = migrationLock(paths);
     try {
-      const ran = await migrateHousehold({ config: householdConfig(paths.configFile, configCheck(knownAgents())), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : console.log });
-      const dataProblems = store.dataProblems.map((problem) => problem.error.message);
-      if (values.json) console.log(JSON.stringify({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database, ...(dataProblems.length ? { dataProblems } : {}) }, null, 2));
-      else {
-        // The schema's history, then each owner's tables (`database schema 24 → 25`, `database tables of Household 0 → 1`).
-        for (const each of report.pending) if (each.store === "database") console.log(each.name);
-        for (const problem of dataProblems) console.log(`data: ${problem}`);
+      const { dir, report } = backUpBeforeMigrating(paths);
+      if (!dir) return (show(report, values.json), true);
+      if (!values.json) console.log(`config and database copied to ${dir}`);
+      const store = new SqliteStore(paths.database); // its schema migrates as it opens
+      try {
+        const ran = await migrateHousehold({ config: householdConfig(paths.configFile, configCheck(knownAgents())), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : console.log });
+        const dataProblems = store.dataProblems.map((problem) => problem.error.message);
+        if (values.json) console.log(JSON.stringify({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database, ...(dataProblems.length ? { dataProblems } : {}) }, null, 2));
+        else {
+          // The schema's history, then each owner's tables (`database schema 24 → 25`, `database tables of Household 0 → 1`).
+          for (const each of report.pending) if (each.store === "database") console.log(each.name);
+          for (const problem of dataProblems) console.log(`data: ${problem}`);
+        }
+      } finally {
+        store.close();
       }
+      return true;
     } finally {
-      store.close();
+      lock.release();
     }
-    return true;
   }
   if (verb === "backups" && !name) {
     const backups = listBackups(paths);
@@ -75,7 +87,9 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
   }
   if (verb === "restore" && name && rest.length === 0) {
     if (await daemonRunning(paths)) throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then restore");
-    const aside = restoreBackup(paths, name);
+    const lock = migrationLock(paths);
+    let aside: string;
+    try { aside = restoreBackup(paths, name); } finally { lock.release(); }
     console.log(`restored ${name}; the config and database it replaced are in ${aside}`);
     console.log("a backup from before an update needs the Household it was taken with: check out that version before you start");
     return true;

@@ -287,6 +287,8 @@ export class ApprovalService {
       return { refused: "not-waiting", words, closed: true };
     }
     if (this.now() >= record.expiresAt) return { refused: "expired", words: "Expired: nothing was done", closed: true };
+    // A durable one is decided only on what was shown, from every surface (a card carries the fingerprint it showed).
+    if (record.durable && fingerprint === undefined) return { refused: "changed", words: "Decide on what you were shown: look at it again", closed: false };
     if (fingerprint !== undefined && fingerprint !== record.fingerprint) return { refused: "changed", words: "It changed since you saw it: look at it again", closed: false };
     const live = this.live.get(id);
     if (!live) return { refused: "unavailable", words: "Nothing here can carry it out now", closed: false };

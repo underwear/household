@@ -1,7 +1,9 @@
 // The approvals' service (P2.3): one place a decision is taken, from a chat card or the admin; the deciding lock and its
 // expiry; one claim; an end every way it can come (denied, expired, withdrawn, failed, unknown); nothing of what a
 // record carries in the log.
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { NotDone } from "../../src/core/approval-records";
 import { HouseholdError } from "../../src/core/errors";
@@ -9,6 +11,7 @@ import { ApprovalService, SWEEP_MS, WITHDRAWN, type InRunExecutor } from "../../
 import { connectorWriteCard } from "../../src/app/connector-writes";
 import type { StoredApproval } from "../../src/infra/approval-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { tempDir } from "../helpers";
 
 const NOW = Date.parse("2026-12-23T10:00:00Z");
 const SECRET_PARAM = "the-body-of-a-private-email";
@@ -65,14 +68,14 @@ test("an approval is claimed once: a second decision meanwhile is refused as bei
   const admin = s.service.decide(w.id, "approve", { via: "admin", fingerprint: w.record.fingerprint });
   await Promise.resolve();
   // The chat card pressed while the admin's decision is checked: refused, the card stays.
-  expect(await s.service.decide(w.id, "approve", { via: "chat" })).toEqual({ refused: "deciding", words: "It is being decided already", closed: false });
+  expect(await s.service.decide(w.id, "approve", { via: "chat", fingerprint: w.record.fingerprint })).toEqual({ refused: "deciding", words: "It is being decided already", closed: false });
   release();
   expect(await admin).toEqual({ taken: "approved" });
   const end = await w.ended;
   expect(end.record).toMatchObject({ state: "done", decidedBy: { via: "admin" }, result: { ok: true } });
   expect(w.calls).toEqual({ execute: 1, recheck: 1, authorize: 1 });
   // A press afterwards: the card shows it was decided in the admin, and closes.
-  expect(await s.service.decide(w.id, "approve", { via: "chat" })).toEqual({ refused: "not-waiting", words: "Already decided in the admin", closed: true });
+  expect(await s.service.decide(w.id, "approve", { via: "chat", fingerprint: w.record.fingerprint })).toEqual({ refused: "not-waiting", words: "Already decided in the admin", closed: true });
   expect(w.calls.execute).toBe(1);
 });
 
@@ -81,15 +84,15 @@ test("a chat card's press goes through the service: claimed shows its working wo
   const w = s.waiting();
   const write = { id: w.id, provider: "slack" as const, connection: "c", account: "me", operation: "chat.postMessage", params: { text: "hi" }, state: "pending" as const, expiresAt: new Date(NOW + 600_000).toISOString() };
   // Decided in the admin first: the card's press finds it over.
-  expect(await s.service.decide(w.id, "deny", { via: "admin" })).toEqual({ taken: "denied" });
-  const decide = (answer: "approved" | "denied") => s.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat" });
+  expect(await s.service.decide(w.id, "deny", { via: "admin", fingerprint: w.record.fingerprint })).toEqual({ taken: "denied" });
+  const decide = (answer: "approved" | "denied") => s.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint: w.record.fingerprint });
   const card = connectorWriteCard(write, NOW, undefined, decide);
   const state = await card.act!("pending", 0);
   expect(state).toBe("closed");
   expect(card.view(state)).toMatchObject({ outcome: "Already decided in the admin", interim: true });
   // Refused but still waiting (its connector not working): the card stays, its buttons with why under them.
   const other = s.waiting({ unavailable: () => "Its connector is not working now: try again once it works. Nothing was done." });
-  const stays = connectorWriteCard({ ...write, id: other.id }, NOW, undefined, (answer) => s.service.decide(other.id, answer === "approved" ? "approve" : "deny", { via: "chat" }));
+  const stays = connectorWriteCard({ ...write, id: other.id }, NOW, undefined, (answer) => s.service.decide(other.id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint: other.record.fingerprint }));
   const after = await stays.act!("pending", 0);
   expect(after).toBe("pending");
   expect(stays.view(after)).toMatchObject({ choices: [["Approve change"], ["Don't change"]], note: "Its connector is not working now: try again once it works. Nothing was done." });
@@ -97,7 +100,7 @@ test("a chat card's press goes through the service: claimed shows its working wo
   let finishing!: () => void;
   const third = s.waiting({ execute: () => new Promise((resolve) => { finishing = () => resolve({ ok: true }); }) });
   const asking = s.service.askingSignal(third.id);
-  const claims = connectorWriteCard({ ...write, id: third.id }, NOW, undefined, (answer) => s.service.decide(third.id, answer === "approved" ? "approve" : "deny", { via: "chat" }));
+  const claims = connectorWriteCard({ ...write, id: third.id }, NOW, undefined, (answer) => s.service.decide(third.id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint: third.record.fingerprint }));
   const claimed = await claims.act!("pending", 0);
   expect([claimed, claims.view(claimed)]).toEqual(["approved", expect.objectContaining({ outcome: "Changing…", interim: true })]);
   expect(asking.aborted).toBe(false);
@@ -110,7 +113,7 @@ test("a decision from the admin closes the chat card asking for it; a denial end
   const s = setup();
   const w = s.waiting();
   const asking = s.service.askingSignal(w.id);
-  expect(await s.service.decide(w.id, "deny", { via: "admin" })).toEqual({ taken: "denied" });
+  expect(await s.service.decide(w.id, "deny", { via: "admin", fingerprint: w.record.fingerprint })).toEqual({ taken: "denied" });
   expect(asking.aborted).toBe(true);
   expect((await w.ended).record).toMatchObject({ state: "denied", decidedBy: { via: "admin" }, detail: "No owner approval was granted. Nothing changed." });
   expect(w.calls).toEqual({ execute: 0, recheck: 0, authorize: 0 });
@@ -121,7 +124,7 @@ test("refused at once, the record as it was: what the owner saw changed, its pro
   const w = s.waiting({ unavailable: () => undefined });
   expect(await s.service.decide(w.id, "approve", { via: "admin", fingerprint: "0".repeat(64) })).toEqual({ refused: "changed", words: "It changed since you saw it: look at it again", closed: false });
   const down = s.waiting({ unavailable: () => "not working" });
-  expect(await s.service.decide(down.id, "approve", { via: "admin" })).toEqual({ refused: "unavailable", words: "not working", closed: false });
+  expect(await s.service.decide(down.id, "approve", { via: "admin", fingerprint: down.record.fingerprint })).toEqual({ refused: "unavailable", words: "not working", closed: false });
   expect(await s.service.decide("no-such", "approve", { via: "admin" })).toMatchObject({ refused: "not-waiting", closed: true });
   expect([s.store.approvals.get(w.id)!.state, s.store.approvals.get(down.id)!.state]).toEqual(["pending", "pending"]);
   expect(w.calls.execute + down.calls.execute).toBe(0);
@@ -132,7 +135,7 @@ test("the deciding lock and the expiry: a lock taken in time claims even if its 
   let release!: () => void;
   const w = s.waiting({ recheck: () => new Promise<void>((resolve) => { release = resolve; }) }, { expiresAt: NOW + 1000 });
   s.time.tick(999);
-  const decision = s.service.decide(w.id, "approve", { via: "admin" });
+  const decision = s.service.decide(w.id, "approve", { via: "admin", fingerprint: w.record.fingerprint });
   await Promise.resolve();
   // Its expiry comes while it is checked: the timer leaves it alone.
   s.time.tick(5000);
@@ -143,7 +146,7 @@ test("the deciding lock and the expiry: a lock taken in time claims even if its 
   // Taken after its expiry (the timer not run yet): refused, it expires.
   const late = s.waiting({}, { expiresAt: s.time.now() + 1000 });
   s.time.skip(1000);
-  expect(await s.service.decide(late.id, "approve", { via: "admin" })).toEqual({ refused: "expired", words: "Expired: nothing was done", closed: true });
+  expect(await s.service.decide(late.id, "approve", { via: "admin", fingerprint: late.record.fingerprint })).toEqual({ refused: "expired", words: "Expired: nothing was done", closed: true });
   expect(late.calls.recheck).toBe(0);
 });
 
@@ -151,7 +154,7 @@ test("an expiry that came while a decision held it, refused after its check: app
   const s = setup();
   let release!: () => void, working = true;
   const w = s.waiting({ recheck: () => new Promise<void>((resolve) => { release = resolve; }), unavailable: () => (working ? undefined : "not working") }, { expiresAt: NOW + 1000 });
-  const decision = s.service.decide(w.id, "approve", { via: "admin" });
+  const decision = s.service.decide(w.id, "approve", { via: "admin", fingerprint: w.record.fingerprint });
   await Promise.resolve();
   s.time.tick(2000);
   working = false;
@@ -176,11 +179,11 @@ test("its bot's access revoked between the check and the claim: cancelled, nothi
   const s = setup();
   const admission = new AbortController();
   const w = s.waiting({ recheck: async () => { admission.abort(); } }, {}, [admission.signal]);
-  expect(await s.service.decide(w.id, "approve", { via: "admin" })).toEqual({ ended: "cancelled", detail: "access was revoked or the call was cancelled. Nothing changed." });
+  expect(await s.service.decide(w.id, "approve", { via: "admin", fingerprint: w.record.fingerprint })).toEqual({ ended: "cancelled", detail: "access was revoked or the call was cancelled. Nothing changed." });
   expect((await w.ended).record).toMatchObject({ state: "cancelled", decidedBy: { via: "admin" } });
   expect(w.calls).toMatchObject({ execute: 0, authorize: 0 });
   const refused = s.waiting({ authorize: () => { throw new HouseholdError("Its bot lost its access meanwhile. Nothing changed."); } });
-  expect(await s.service.decide(refused.id, "approve", { via: "chat" })).toEqual({ ended: "cancelled", detail: "Its bot lost its access meanwhile. Nothing changed." });
+  expect(await s.service.decide(refused.id, "approve", { via: "chat", fingerprint: refused.record.fingerprint })).toEqual({ ended: "cancelled", detail: "Its bot lost its access meanwhile. Nothing changed." });
   const end = await refused.ended;
   expect(end.error).toBeInstanceOf(HouseholdError);
   expect(refused.calls.execute).toBe(0);
@@ -194,12 +197,12 @@ test("its bot's access revoked between the check and the claim: cancelled, nothi
 test("what is executed ends done, failed when nothing happened (NotDone), unknown otherwise; never executed again", async () => {
   const s = setup();
   const failed = s.waiting({ execute: async () => { throw new NotDone("The connection was removed; nothing was sent."); } });
-  await s.service.decide(failed.id, "approve", { via: "admin" });
+  await s.service.decide(failed.id, "approve", { via: "admin", fingerprint: failed.record.fingerprint });
   expect((await failed.ended).record).toMatchObject({ state: "failed", detail: "The connection was removed; nothing was sent." });
   const unknown = s.waiting({ execute: async () => { throw new Error("socket hang up"); } });
-  await s.service.decide(unknown.id, "approve", { via: "admin" });
+  await s.service.decide(unknown.id, "approve", { via: "admin", fingerprint: unknown.record.fingerprint });
   expect((await unknown.ended).record).toMatchObject({ state: "unknown", detail: "The change may have happened. Inspect the account; this request will never execute again." });
-  expect(await s.service.decide(unknown.id, "approve", { via: "admin" })).toMatchObject({ refused: "not-waiting" });
+  expect(await s.service.decide(unknown.id, "approve", { via: "admin", fingerprint: unknown.record.fingerprint })).toMatchObject({ refused: "not-waiting" });
   expect([failed.calls.execute, unknown.calls.execute]).toEqual([1, 1]);
 });
 
@@ -208,13 +211,13 @@ test("Household stopping while a decision is checked: no claim; a durable record
     const s = setup();
     let release!: () => void;
     const w = s.waiting({ recheck: () => new Promise<void>((resolve) => { release = resolve; }) }, { durable });
-    const decision = s.service.decide(w.id, "approve", { via: "admin" });
+    const decision = s.service.decide(w.id, "approve", { via: "admin", fingerprint: w.record.fingerprint });
     await Promise.resolve();
     s.service.stop();
     release();
     expect(await decision).toEqual({ refused: "stopped", words: "Household is stopping: decide once it runs again", closed: false });
     expect({ durable, state: s.store.approvals.get(w.id)!.state, executed: w.calls.execute }).toEqual({ durable, state: durable ? "pending" : "cancelled", executed: 0 });
-    expect(await s.service.decide(w.id, "approve", { via: "admin" })).toMatchObject({ refused: "stopped" });
+    expect(await s.service.decide(w.id, "approve", { via: "admin", fingerprint: w.record.fingerprint })).toMatchObject({ refused: "stopped" });
   }
 });
 
@@ -235,7 +238,7 @@ test("a card posted is kept with its record; every move is logged by id, provide
   const w = s.waiting();
   s.service.cardPosted(w.id, { channel: "telegram-private:1", place: "p", ref: "r", split: false, format: "html", headline: "Send a message?" });
   expect(s.store.approvals.get(w.id)!.cards).toEqual([{ channel: "telegram-private:1", place: "p", ref: "r", split: false, format: "html", headline: "Send a message?", run: s.store.approvals.run, reposts: 0 }]);
-  await s.service.decide(w.id, "approve", { via: "admin" });
+  await s.service.decide(w.id, "approve", { via: "admin", fingerprint: w.record.fingerprint });
   await w.ended;
   expect(s.lines).toEqual([
     `approval ${w.id.slice(0, 8)} connector:kind things.create home/alice: new → preparing`,
@@ -261,4 +264,71 @@ test("the daily sweep: ended records past retention and blobs no open record hol
   service.stop();
   time.tick(SWEEP_MS);
   expect(swept).toHaveLength(2);
+});
+
+test("a durable record is decided only on the fingerprint of what was shown, from every surface; one of this run's (none yet) as it is", async () => {
+  const s = setup();
+  const durable = s.waiting();
+  for (const via of ["chat", "admin", "cli"] as const) {
+    expect(await s.service.decide(durable.id, "approve", { via })).toEqual({ refused: "changed", words: "Decide on what you were shown: look at it again", closed: false });
+  }
+  expect(s.store.approvals.get(durable.id)!.state).toBe("pending");
+  const inRun = s.waiting({}, { durable: false });
+  expect(await s.service.decide(inRun.id, "approve", { via: "chat" })).toEqual({ taken: "approved" });
+});
+
+test("a basis tampered with since the owner saw it: cancelled at the claim, nothing executed", async () => {
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path);
+  const service = new ApprovalService({ store: store.approvals });
+  const basis = '{"v":1,"content":{"to":"ann@example.org"}}';
+  const fingerprint = createHash("sha256").update(basis).digest("hex");
+  let executed = 0;
+  service.create({
+    id: "tampered-0000", provider: "connector:kind", operation: "things.create", operationVersion: 1, house: "home", agent: "alice", incarnation: "inc-1", accountId: "s", account: "me",
+    policy: "approval", durable: true, keyNamespace: "writes", idempotencyKey: "k", requestHash: "h", params: {}, basis, fingerprint, state: "preparing", cards: [], run: store.approvals.run,
+    createdAt: Date.now(), updatedAt: Date.now(), expiresAt: Date.now() + 600_000, data: {},
+  }, { authorize: () => {}, execute: async () => { executed++; return {}; } });
+  const ended = service.ended("tampered-0000")!;
+  service.ask("tampered-0000");
+  // Changed in the database behind the service's back (never through it: what is fingerprinted is frozen there).
+  const raw = new Database(path);
+  raw.run("UPDATE approvals SET basis = ? WHERE id = ?", ['{"v":1,"content":{"to":"mallory@example.org"}}', "tampered-0000"]);
+  raw.close();
+  expect(await service.decide("tampered-0000", "approve", { via: "admin", fingerprint })).toEqual({ ended: "cancelled", detail: "What would be done is no longer what you approved; nothing was done." });
+  expect((await ended).record.state).toBe("cancelled");
+  expect(executed).toBe(0);
+});
+
+test("a stop leaves a durable record waiting, nobody deciding it; one of this run's ends with it", async () => {
+  const s = setup();
+  const durable = s.waiting();
+  const inRun = s.waiting({}, { durable: false });
+  s.service.stop();
+  expect(s.store.approvals.get(durable.id)!.state).toBe("pending");
+  expect((await inRun.ended).record).toMatchObject({ state: "cancelled", detail: WITHDRAWN });
+  expect(durable.calls.execute + inRun.calls.execute).toBe(0);
+});
+
+test("an approval from the admin closes the chat card asking for it, as a denial does", async () => {
+  const s = setup();
+  const w = s.waiting();
+  const asking = s.service.askingSignal(w.id);
+  expect(await s.service.decide(w.id, "approve", { via: "admin", fingerprint: w.record.fingerprint })).toEqual({ taken: "approved" });
+  expect(asking.aborted).toBe(true);
+  expect((await w.ended).record.state).toBe("done");
+});
+
+test("its bot's cancel while the owner's decision is checked: no claim, cancelled, nothing executed", async () => {
+  const s = setup();
+  let release!: () => void;
+  const w = s.waiting({ recheck: () => new Promise<void>((resolve) => { release = resolve; }) });
+  const decision = s.service.decide(w.id, "approve", { via: "admin", fingerprint: w.record.fingerprint });
+  await Promise.resolve();
+  // The bot withdraws it (its cancel tool): nothing happens yet, the decision's own check ends it.
+  s.service.withdraw(w.id);
+  expect(s.store.approvals.get(w.id)!.state).toBe("pending");
+  release();
+  expect(await decision).toEqual({ ended: "cancelled", detail: "access was revoked or the call was cancelled. Nothing changed." });
+  expect(w.calls.execute).toBe(0);
 });
