@@ -38,8 +38,8 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
 
 - **Ten minutes.** A change nobody decides on in that time expires, and nothing is done.
 - **A restart.** A Google, Microsoft To Do or Email change (an email to send included) waiting when Household
-  restarts keeps waiting until its ten minutes run out. For a moment after the start Household checks that the bot that asked is still there and still
-  allowed; until then deciding answers "Household is still starting". Its old card in the chat then says to answer
+  restarts or is stopped keeps waiting until its ten minutes run out. For a moment after the start Household checks
+  that the bot that asked is still there and still allowed; until then deciding answers "Household is still starting". Its old card in the chat then says to answer
   the new card below, and a fresh card follows in the same place (when at least two minutes remain, at most three
   times); otherwise decide on the Approvals page. A change that was being carried out when Household stopped is marked
   **May have happened** and never runs again. Changes through other connectors (Slack, WhatsApp) are still cancelled
