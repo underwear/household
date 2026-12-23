@@ -8,12 +8,13 @@ import { householdConfig } from "./kinds";
 import { snapshotDatabase } from "../infra/db-snapshot";
 import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
-import { BACKUP, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest } from "./backup";
+import { BACKUP, stamp, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded } from "./backup";
 import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
-import { backupContributors, contributorFiles, filesContributors, readDataFile, writeDataFile } from "./backup-data";
+import { backupContributors, contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
+import { carryParked } from "./parked";
 import { credentialRoot } from "./credential-sources";
 import { knownCredentialSources } from "./agents";
 import { homeVolume } from "./homes";
@@ -69,14 +70,27 @@ export async function exportHousehold(
       chmodSync(join(staging, BACKUP.installKey), 0o600);
       log(`${BACKUP.installKey}: this install's key`);
     }
-    // The contributors' data their declarations put in a backup (core/backup-data.ts), each its folder beside the config.
-    for (const contributor of filesContributors(backupContributors(knownCredentialSources()))) {
-      for (const file of contributorFiles(contributor, household.keys)) {
-        const content = readDataFile(contributor, credentialRoot(paths.configFile, contributor), file);
-        writeDataFile(join(staging, contributor.folder), file, content);
+    // The contributors' data their declarations put in a backup (core/backup-data.ts), each its folder beside the config,
+    // as `data/<id>/`; each listed with its version and files, and the ones left out on purpose with why.
+    const data: ManifestData[] = [];
+    const excluded: ManifestExcluded[] = [];
+    mkdirSync(join(staging, BACKUP.data));
+    for (const contributor of backupContributors(knownCredentialSources())) {
+      if (contributor.data.kind === "excluded") {
+        excluded.push({ id: contributor.id, label: contributor.data.label, why: contributor.data.why });
+        continue;
+      }
+      const files = contributorFiles(contributor as FilesContributor, household.keys);
+      for (const file of files) {
+        const content = readDataFile(contributor as FilesContributor, credentialRoot(paths.configFile, contributor), file);
+        writeDataFile(join(staging, BACKUP.data, contributor.id), file, content);
         log(`${contributor.data.label} ${file.key?.name ?? file.path}: dedicated authentication saved`);
       }
+      data.push({ id: contributor.id, version: contributor.data.version, label: contributor.data.label, files: files.map((file) => file.path) });
     }
+    // Parked data goes on as it is: never dropped by a backup.
+    const parked = carryParked(paths.stateDir, join(staging, BACKUP.parked));
+    if (parked.length) log(`${BACKUP.parked}: ${parked.length} folder(s) of parked data carried on`);
     mkdirSync(join(staging, BACKUP.volumes));
     for (const house of household.houses) {
       for (const pet of house.pets) {
@@ -110,7 +124,7 @@ export async function exportHousehold(
     }
     signal?.throwIfAborted();
     if (sideworkerBackupStamp(paths.database) !== workerStamp) throw new HouseholdError("A sideworker started during export; close all sideworkers and retry the export.");
-    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema };
+    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked };
     writeFileSync(join(staging, BACKUP.manifest), `${JSON.stringify(manifest)}\n`);
     await packDir(staging, target);
     return { file: target, bytes: statSync(target).size };

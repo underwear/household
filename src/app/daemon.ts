@@ -88,6 +88,7 @@ import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgent
 import { purgeBotData, SupersededError, type BotDataDeps, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
+import { parkedLines } from "./parked";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
@@ -187,6 +188,8 @@ export interface DaemonDeps {
   reservedPorts?: Set<number>;
   /** The data the database's migration left as it was, why, in the owner's words (`SqliteStore.dataProblems`). */
   dataProblems?: readonly string[];
+  /** The parked data in the state dir as the daemon started, one line each (app/parked.ts `parkedLines`). */
+  parked?: readonly string[];
   /** The kinds of connector it runs (`connectorKinds` unless given: tests make one fail). */
   connectorKinds?: (options: ConnectorOptions) => ConnectorKind[];
 }
@@ -288,6 +291,8 @@ export interface StatusReport {
    * upgrade failed), one line each.
    */
   dataProblems?: string[];
+  /** Parked data a restore set aside (app/parked.ts), one line each: kept, unused, until the owner decides. */
+  parked?: string[];
   /** How many records from before the agents' records core's first migration set aside (`house doctor`). */
   unreadableAgents?: number;
   /**
@@ -940,6 +945,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(cached ? { petStatusAgeMs: Math.max(0, Date.now() - cached.at) } : {}),
       ...(pets.storageMoved() ? { storageMoved: pets.storageMoved()! } : {}),
       ...(deps.dataProblems?.length ? { dataProblems: [...deps.dataProblems] } : {}),
+      ...(deps.parked?.length ? { parked: [...deps.parked] } : {}),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
       ...(() => { const signedOut = signedOutKeys(placed, appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key)); return signedOut.length ? { signedOut } : {}; })(),
@@ -2561,6 +2567,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
       reservedPorts,
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
+      parked: parkedLines(paths.stateDir),
     });
   } catch (error) {
     history.stop();

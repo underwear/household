@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { basename, join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { parseManifest, sideworkerBackupStamp, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
 import { exportHousehold } from "../../src/app/export";
@@ -25,6 +26,9 @@ import { searchHistory } from "../../src/infra/history-store";
 import { v22Database } from "../infra/v22-database";
 import { setWorkers, storedWorkers } from "../agent-records-helpers";
 import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
+import { parkedLines } from "../../src/app/parked";
+import { dataLines } from "../../src/cli/status";
+import { protectedFolderList } from "../../src/infra/volume-folders";
 
 const dedicatedAuthRoot = (configFile: string) => credentialRoot(configFile, codexSubscription);
 
@@ -105,6 +109,7 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
   const listing = await runCommand(["tar", "-tzf", file]);
   expect(listing.stdout.split("\n").sort()).toEqual([
     "./",
+    "./data/",
     "./household.db",
     "./household.yaml",
     "./manifest.json",
@@ -127,7 +132,13 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
   await unpackFile(file, dir, 1e9);
   const manifest = parseManifest(readFileSync(join(dir, "manifest.json"), "utf8"));
   // From a git checkout, its commit; from a plain copy, none.
-  expect(manifest).toEqual({ format: 4, created: NOW.toISOString(), household: { version: VERSION, commit: await checkoutCommit(REPO_ROOT) }, schema: SCHEMA_VERSION });
+  expect(manifest).toEqual({
+    format: 5, created: NOW.toISOString(), household: { version: VERSION, commit: await checkoutCommit(REPO_ROOT) }, schema: SCHEMA_VERSION,
+    // Every contributor of this build: its data (none here: no ChatGPT key), or why a backup leaves it out.
+    data: [{ id: "codex-chatgpt", version: 1, label: "Codex subscription", files: [] }],
+    excluded: [{ id: "claude-signin", label: "Claude sign-in", why: claudeSignin.backup.kind === "excluded" ? claudeSignin.backup.why : "" }],
+    parked: [],
+  });
   expect(statSync(join(dir, "household.yaml")).mode & 0o777).toBe(0o600);
   expect(statSync(join(dir, "tls", "ca.crt")).mode & 0o777).toBe(0o600);
   // The config's token and key and the CA key are in it, in plain form; the leaf (made again) and an old secret file are not.
@@ -370,13 +381,18 @@ test("an import stopped by its signal changes nothing and leaves no unpacked arc
   expect(existsSync(paths.configFile)).toBe(false);
 });
 
-test("import takes the pets from the restored config: a volume no pet has is ignored", async () => {
+test("import takes the pets from the restored config: a volume no pet has is parked, never restored", async () => {
   const { file } = await exported();
-  const extra = await altered(file, (dir) => writeFileSync(join(dir, "volumes", "household.work.ghost.home.tar"), "{}"));
-  const { deps, runtime, lines } = blank();
+  const extra = await altered(file, (dir) => writeFileSync(join(dir, "volumes", "household.work.ghost.home.tar"), "ghost-home"));
+  const { deps, runtime, lines, paths } = blank();
   await importHousehold(deps, extra);
-  expect(lines).toContain("ignored: volumes/household.work.ghost.home.tar (no such bot in the backup's config)");
   expect([...runtime.volumes.keys()]).toEqual([HOME]);
+  const [restore] = readdirSync(join(paths.stateDir, "parked"));
+  const dir = join(paths.stateDir, "parked", restore!);
+  expect(readFileSync(join(dir, "volumes", "household.work.ghost.home.tar"), "utf8")).toBe("ghost-home");
+  expect(statSync(join(dir, "volumes", "household.work.ghost.home.tar")).mode & 0o777).toBe(0o600);
+  expect([dir, join(dir, "volumes")].map((path) => statSync(path).mode & 0o777)).toEqual([0o700, 0o700]);
+  expect(lines).toContain(`parked: bot homes no restored bot has, 1 file(s) from the backup made ${NOW.toISOString()} by Household ${VERSION}, in ${join(dir, "volumes")}: nothing in the restored Household names it`);
 });
 
 test("import refuses what is not a backup this Household can restore, before any change", async () => {
@@ -405,7 +421,9 @@ test("import refuses what is not a backup this Household can restore, before any
   expect(await refuse((dir) => writeFileSync(join(dir, "manifest.json"), '{"format":1}'))).toBe(
     "archive format 1 is from before secrets were included; export again",
   );
-  expect(await refuse((dir) => writeFileSync(join(dir, "manifest.json"), '{"format":5}'))).toBe("archive format 5 is not one this Household reads (4)");
+  // A newer format: from a newer Household, said so; one that is no number at all, not read.
+  expect(await refuse((dir) => writeFileSync(join(dir, "manifest.json"), '{"format":6}'))).toBe("archive format 6 is from a newer Household (this one reads up to 5): update Household first");
+  expect(await refuse((dir) => writeFileSync(join(dir, "manifest.json"), '{"format":"5"}'))).toBe("archive format 5 is not one this Household reads (5)");
   // Its strings are printed: nothing long or odd, such as a terminal escape.
   const manifest = (household: unknown) => JSON.stringify({ format: 3, created: "2026-11-03T21:15:07.000Z", household, schema: 11 });
   for (const household of [{ version: "\u001b[2J0.1.0" }, { version: "0.1.0", commit: "x".repeat(65) }, {}]) {
@@ -489,7 +507,7 @@ async function subscriptionHousehold() {
 test("portable subscription backup restores only configured dedicated OAuth auth.json into the new config directory with private modes", async () => {
   const source = await subscriptionHousehold();
   const listing = await runCommand(["tar", "-tzf", source.file]);
-  expect(listing.stdout).toContain("./codex-auth/codex/auth.json");
+  expect(listing.stdout).toContain("./data/codex-chatgpt/codex/auth.json");
   expect(listing.stdout).not.toContain("unreferenced");
   expect(listing.stdout).not.toContain("config.toml");
   const dest = blank();
@@ -521,16 +539,17 @@ test("restoring dedicated subscription auth refuses existing credentials unless 
 
 test("portable subscription auth rejects missing, linked or mismatched archived credentials before changing anything", async () => {
   const source = await subscriptionHousehold();
-  for (const change of [
-    (dir: string) => rmSync(join(dir, "codex-auth"), { recursive: true }),
-    (dir: string) => writeFileSync(join(dir, "codex-auth", "codex", "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "other", access_token: "private-secret" } })),
-    (dir: string) => writeFileSync(join(dir, "codex-auth", "codex", "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "portable-account", access_token: "private-secret" } })),
-    (dir: string) => { const file = join(dir, "codex-auth", "codex", "auth.json"); rmSync(file); symlinkSync("/etc/hosts", file); },
-    (dir: string) => { const folder = join(dir, "codex-auth", "codex"); rmSync(folder, { recursive: true }); symlinkSync(tempDir(), folder); },
-  ]) {
+  const auth = (dir: string) => join(dir, "data", "codex-chatgpt", "codex", "auth.json");
+  for (const [change, says] of [
+    [(dir: string) => rmSync(join(dir, "data", "codex-chatgpt"), { recursive: true }), "not a Household backup: data/ does not hold what its manifest lists"],
+    [(dir: string) => writeFileSync(auth(dir), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "other", access_token: "private-secret" } })), "Codex subscription codex: dedicated authentication does not match"],
+    [(dir: string) => writeFileSync(auth(dir), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "portable-account", access_token: "private-secret" } })), "Codex subscription codex: dedicated authentication does not match"],
+    [(dir: string) => { rmSync(auth(dir)); symlinkSync("/etc/hosts", auth(dir)); }, "is not a plain file or folder (a link?): not copied"],
+    [(dir: string) => { const folder = join(dir, "data", "codex-chatgpt", "codex"); rmSync(folder, { recursive: true }); symlinkSync(tempDir(), folder); }, "is not a plain file or folder (a link?): not copied"],
+  ] as const) {
     const dest = blank();
     const failure = await fails(importHousehold(dest.deps, await altered(source.file, change), { force: true }));
-    expect(failure).toContain("Codex subscription codex:");
+    expect(failure).toContain(says);
     expect(failure).not.toContain("private-secret");
     expect(existsSync(dest.paths.configFile)).toBe(false);
     expect(dest.runtime.calls).toEqual([]);
@@ -809,4 +828,179 @@ test("`house import` that refuses an archive writes nothing where it would resto
   expect(out).not.toContain("restored before");
   expect(readdirSync(scratch)).toEqual([]);
   expect(readdirSync(msbHome)).toEqual([]);
+});
+
+// Format 5: the contributors' data under `data/<id>/` as the manifest lists it, parked data, and the older formats.
+
+/** An archive's manifest, changed by `change` (and its files by `files`, if given). */
+const withManifest = (file: string, change: (manifest: Record<string, unknown>) => void, files: (dir: string) => void = () => {}) =>
+  altered(file, (dir) => {
+    const path = join(dir, "manifest.json");
+    const manifest = JSON.parse(readFileSync(path, "utf8"));
+    change(manifest);
+    writeFileSync(path, JSON.stringify(manifest));
+    files(dir);
+  });
+/** The one restore folder parked data went into, and its index. */
+const parkedIn = (stateDir: string) => {
+  const root = join(stateDir, "parked");
+  const [restore, ...more] = readdirSync(root);
+  expect(more).toEqual([]);
+  const dir = join(root, restore!);
+  return { restore: restore!, dir, index: JSON.parse(readFileSync(join(dir, "parked.json"), "utf8")) };
+};
+
+test("format 5: a manifest whose ids, names or labels Household does not take is refused, before any change", async () => {
+  const { file } = await subscriptionHousehold();
+  const entry = (patch: Record<string, unknown>) => (manifest: Record<string, unknown>) => { manifest.data = [{ ...(manifest.data as object[])[0], ...patch }]; };
+  for (const change of [
+    entry({ id: "../x" }),
+    entry({ id: "Codex-ChatGPT" }), // upper case: no two ids meet on any disk
+    entry({ files: ["codex/../auth.json"] }),
+    entry({ files: ["Codex/auth.json", "codex/auth.json"] }), // one file on macOS
+    entry({ label: "\u001b[2JCodex" }),
+    entry({ version: 0 }),
+    (manifest: Record<string, unknown>) => { manifest.parked = [".."]; },
+    (manifest: Record<string, unknown>) => { manifest.parked = ["a/b"]; },
+    (manifest: Record<string, unknown>) => { delete manifest.excluded; },
+  ]) {
+    const { deps, paths } = blank();
+    expect(await fails(importHousehold(deps, await withManifest(file, change)))).toBe("not a Household backup: manifest.json does not list its data, what it leaves out and what is parked as Household writes them");
+    expect(existsSync(paths.configFile)).toBe(false);
+  }
+});
+
+test("data/ must hold exactly what the manifest lists, each a file its contributor keeps for the backup's keys", async () => {
+  const { file } = await subscriptionHousehold();
+  const extra = (dir: string, path: string) => { mkdirSync(join(dir, "data", "codex-chatgpt", path, ".."), { recursive: true }); writeFileSync(join(dir, "data", "codex-chatgpt", path), CODEX_AUTH); };
+  const listing = (path: string) => (manifest: Record<string, unknown>) => { (manifest.data as { files: string[] }[])[0]!.files.push(path); };
+  for (const [archive, says] of [
+    [await altered(file, (dir) => extra(dir, "codex/config.toml")), "not a Household backup: data/ does not hold what its manifest lists"],
+    [await withManifest(file, listing("codex/config.toml"), (dir) => extra(dir, "codex/config.toml")), "Codex subscription: the backup's data/codex-chatgpt/codex/config.toml is not one it keeps for the backup's keys"],
+    [await withManifest(file, listing("other/auth.json"), (dir) => extra(dir, "other/auth.json")), "Codex subscription: the backup's data/codex-chatgpt/other/auth.json is not one it keeps for the backup's keys"],
+  ] as const) {
+    const dest = blank();
+    expect(await fails(importHousehold(dest.deps, archive))).toBe(says);
+    expect(existsSync(dest.paths.configFile)).toBe(false);
+    expect(existsSync(join(dest.paths.stateDir, "parked"))).toBe(false);
+  }
+});
+
+test("a contributor this Household does not have, or whose data is newer, is parked whole and never restored; its keys are told", async () => {
+  const { file } = await subscriptionHousehold();
+  const unknown = await withManifest(file, (manifest) => { (manifest.data as { id: string }[])[0]!.id = "future-store"; }, (dir) => renameSync(join(dir, "data", "codex-chatgpt"), join(dir, "data", "future-store")));
+  const dest = blank();
+  await importHousehold(dest.deps, unknown);
+  expect(existsSync(dedicatedAuthRoot(dest.paths.configFile))).toBe(false);
+  const parked = parkedIn(dest.paths.stateDir);
+  expect(parked.index).toMatchObject({ archive: { created: NOW.toISOString(), household: VERSION }, entries: [{ name: "future-store", label: "Codex subscription", reason: "unknown", data: { id: "future-store", version: 1 }, files: ["codex/auth.json"] }] });
+  expect(readFileSync(join(parked.dir, "future-store", "codex", "auth.json"), "utf8")).toBe(CODEX_AUTH);
+  expect(statSync(join(parked.dir, "future-store", "codex", "auth.json")).mode & 0o777).toBe(0o600);
+  expect(statSync(join(parked.dir, "parked.json")).mode & 0o777).toBe(0o600);
+  expect(dest.lines).toContain(`parked: Codex subscription (future-store v1), 1 file(s) from the backup made ${NOW.toISOString()} by Household ${VERSION}, in ${join(parked.dir, "future-store")}: this Household has nothing that uses it`);
+  // This Household's own ChatGPT store is not in that backup: its key signs in again.
+  expect(dest.lines).toContain("Codex subscription codex: not in this backup (the Household that made it did not have it): sign in again");
+  expect(dest.lines.join("\n")).not.toContain("portable-refresh-secret");
+
+  const newer = blank();
+  await importHousehold(newer.deps, await withManifest(file, (manifest) => { (manifest.data as { version: number }[])[0]!.version = 2; }));
+  expect(existsSync(dedicatedAuthRoot(newer.paths.configFile))).toBe(false);
+  expect(parkedIn(newer.paths.stateDir).index.entries).toEqual([{ name: "codex-chatgpt", label: "Codex subscription", reason: "newer", data: { id: "codex-chatgpt", version: 2 }, files: ["codex/auth.json"] }]);
+  expect(newer.lines).toContain("Codex subscription codex: its data in this backup is newer than this Household reads, so it is parked: update Household, or sign in again");
+});
+
+test("formats 4 and 3: a legacy contributor's data is read at its folder's name; an unknown root folder is parked, as is one in format 5", async () => {
+  const { file } = await subscriptionHousehold();
+  const legacy = await withManifest(file, (manifest) => {
+    manifest.format = 4;
+    delete manifest.data; delete manifest.excluded; delete manifest.parked;
+  }, (dir) => {
+    renameSync(join(dir, "data", "codex-chatgpt"), join(dir, "codex-auth"));
+    rmSync(join(dir, "data"), { recursive: true });
+    mkdirSync(join(dir, "future-auth", "k"), { recursive: true });
+    writeFileSync(join(dir, "future-auth", "k", "store.json"), "future");
+  });
+  const dest = blank();
+  await importHousehold(dest.deps, legacy);
+  expect(readFileSync(join(dedicatedAuthRoot(dest.paths.configFile), "codex", "auth.json"), "utf8")).toBe(CODEX_AUTH);
+  const parked = parkedIn(dest.paths.stateDir);
+  expect(parked.index.entries).toEqual([{ name: "legacy-future-auth", label: "future-auth", reason: "unknown", files: ["k/store.json"] }]);
+  expect(readFileSync(join(parked.dir, "legacy-future-auth", "k", "store.json"), "utf8")).toBe("future");
+
+  const five = blank();
+  await importHousehold(five.deps, await altered(file, (dir) => writeFileSync(join(dir, "extra.txt"), "x")));
+  expect(parkedIn(five.paths.stateDir).index.entries).toEqual([{ name: "unknown-extra.txt", label: "extra.txt", reason: "unknown", files: ["extra.txt"] }]);
+});
+
+test("shared skills of a workspace the restored config does not have are parked", async () => {
+  const { file } = await exported();
+  const dest = blank();
+  await importHousehold(dest.deps, await altered(file, (dir) => writeFileSync(join(dir, "skills", "ghost.tar"), "ghost-skills")));
+  const parked = parkedIn(dest.paths.stateDir);
+  expect(parked.index.entries).toEqual([{ name: "skills", label: "shared skills of workspaces not restored", reason: "unclaimed", files: ["ghost.tar"] }]);
+  expect(readFileSync(join(parked.dir, "skills", "ghost.tar"), "utf8")).toBe("ghost-skills");
+});
+
+test("parked data goes on through an export and an import, as it is; a parked folder the archive does not list, or lists wrongly, is refused", async () => {
+  const { file } = await exported();
+  const first = blank();
+  await importHousehold(first.deps, await altered(file, (dir) => writeFileSync(join(dir, "volumes", "household.work.ghost.home.tar"), "ghost-home")));
+  const { restore } = parkedIn(first.paths.stateDir);
+  const carried = join(tempDir(), "carried.tar.gz");
+  await exportHousehold(first.deps, carried);
+  const dir = tempDir();
+  await unpackFile(carried, dir, 1e9);
+  expect(parseManifest(readFileSync(join(dir, "manifest.json"), "utf8")).parked).toEqual([restore]);
+  expect(first.lines).toContain("parked: 1 folder(s) of parked data carried on");
+
+  const second = blank();
+  await importHousehold(second.deps, carried);
+  const again = parkedIn(second.paths.stateDir);
+  expect(again.restore).toBe(restore);
+  expect(readFileSync(join(again.dir, "volumes", "household.work.ghost.home.tar"), "utf8")).toBe("ghost-home");
+  expect(second.lines).toContain(`parked data carried on: ${again.dir}`);
+  // The same folder name there already (in any case): the one carried in gets a name of its own.
+  await importHousehold(second.deps, carried, { force: true });
+  expect(readdirSync(join(second.paths.stateDir, "parked")).sort()).toEqual([restore, `${restore}-2`]);
+
+  for (const [change, says] of [
+    [(dir: string) => rmSync(join(dir, "parked", restore), { recursive: true }), "not a Household backup: parked/ does not hold what its manifest lists"],
+    [(dir: string) => mkdirSync(join(dir, "parked", "zzz")), "not a Household backup: parked/ does not hold what its manifest lists"],
+    [(dir: string) => rmSync(join(dir, "parked", restore, "volumes", "household.work.ghost.home.tar")), `the backup's parked/${restore} is not parked data as Household writes it (its parked.json and the files it lists)`],
+    [(dir: string) => writeFileSync(join(dir, "parked", restore, "parked.json"), "{}"), `the backup's parked/${restore} is not parked data as Household writes it (its parked.json and the files it lists)`],
+  ] as const) {
+    const dest = blank();
+    expect(await fails(importHousehold(dest.deps, await altered(carried, change)))).toBe(says);
+    expect(existsSync(dest.paths.configFile)).toBe(false);
+  }
+  // A parked folder of this Household's that cannot be read would be dropped: the export refuses.
+  writeFileSync(join(first.paths.stateDir, "parked", restore, "parked.json"), "not json");
+  const refused = join(tempDir(), "refused.tar.gz");
+  expect(await fails(exportHousehold(first.deps, refused))).toStartWith(`parked data in ${join(first.paths.stateDir, "parked", restore)} cannot be read (its parked.json is not one Household reads)`);
+  expect(existsSync(refused)).toBe(false);
+});
+
+test("a contributor's data a backup leaves out on purpose: its keys are told to sign in again", async () => {
+  const setup = await household();
+  await new ConfigStore(setup.paths.configFile, knownChannelKinds()).addKey("plan", { provider: "anthropic", value: "claude-signin:org-1" });
+  const file = join(tempDir(), "signin.tar.gz");
+  await exportHousehold(setup.deps, file);
+  const dest = blank();
+  await importHousehold(dest.deps, file);
+  expect(dest.lines.at(-2)).toBe("Claude sign-in plan: not in backups, on purpose: sign in again");
+});
+
+test("parked data is said by `house status` and `house doctor` until the owner decides, a folder that cannot be read too; no bot can be given it", async () => {
+  const { file } = await exported();
+  const dest = blank();
+  await importHousehold(dest.deps, await altered(file, (dir) => writeFileSync(join(dir, "volumes", "household.work.ghost.home.tar"), "ghost-home")));
+  const { dir } = parkedIn(dest.paths.stateDir);
+  const line = `parked: bot homes no restored bot has, 1 file(s) from the backup made ${NOW.toISOString()} by Household ${VERSION}, in ${join(dir, "volumes")}: nothing in the restored Household names it`;
+  expect(parkedLines(dest.paths.stateDir)).toEqual([line]);
+  expect(dataLines({ dataProblems: ["x"], parked: [line] })).toEqual(["data: x (house doctor)", line]);
+  mkdirSync(join(dest.paths.stateDir, "parked", "broken"));
+  expect(parkedLines(dest.paths.stateDir)).toEqual([line, `parked data in ${join(dest.paths.stateDir, "parked", "broken")} cannot be read: it has no plain parked.json`]);
+  expect(parkedLines(tempDir())).toEqual([]);
+  // In Household's state, which no volume may be.
+  expect(protectedFolderList(dest.paths).some(({ path }) => dir.startsWith(`${path}/`))).toBe(true);
 });
