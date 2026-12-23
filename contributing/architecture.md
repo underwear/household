@@ -373,7 +373,15 @@ the rest through; its kind's `ChannelKindSpec.schema` reads that rest (`parseHou
 `ConfigStore` is given). A channel of a kind the build does not have is kept, `unavailable` (closed, its places kept,
 read-only in the admin); one whose fields its kind refuses pauses its workspace.
 
-Registered in `CHANNEL_KINDS` and `PLATFORMS` (`core/channels.ts`), `KINDS` and `PLATFORM_SPECS` (`app/kinds.ts`), opened per config by `openChannels` (`app/channels.ts`),
+Kinds and platforms are names, not closed lists in core: what core asks of a kind is the spec's to say (`callerOwner`,
+`maxBots`, `builtin`), and the platforms are its kinds'. Kept in a read config, a channel's fields beyond those core
+names are its `fields`. The messenger seam (`core/messenger.ts`, unstable until Telegram moves) is a
+`MessengerDescription` (its platforms, and its kinds with their schemas and field checks: a plugin's `describe`) and a
+`MessengerContribution` (`reconcile`: every reload, it opens all the channels of its kinds the config wants, each the
+same instance while its connection is). The HTTP endpoints' messenger is shaped so, in its adapter folder
+(`httpDescription`, `httpMessenger`); Telegram's, Slack's and the web chat's are core's, in `app/channels.ts`.
+Owner trust asks only the channels on the platform of the one a message came through (`ChatChannels.trust`).
+Registered in `KINDS` and `PLATFORM_SPECS` (`app/kinds.ts`), opened per config by the messengers `openChannels` holds (`app/channels.ts`),
 field checks (a bot token asked of its service) and `messengerSetup` (a new bot's first contact, a member's DM, `house doctor`'s look at the configured bots) in `app/channel-fields.ts`, config shape in `infra/config-schema.ts`.
 A kind with `pickChat` lets a new channel's chat be picked from the chats its bot sees (`/api/houses/:h/chat-watches`,
 `app/chat-watches.ts`, shared by the web form and `house channel chats`): a bot an open channel of the workspace runs is
@@ -712,7 +720,7 @@ events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs t
 | To add | Implement | Register |
 |---|---|---|
 | A harness | `AgentAdapter` in `agent-adapters/<name>/` with its Dockerfile | `knownAgents()` in `app/agents.ts`; release image in `.github/workflows/images.yml` |
-| A messenger or channel kind | `Channel`, `ChannelKindSpec` (its `schema` reads its channels' own fields), `PlatformSpec` in `channel-adapters/<name>/` | `CHANNEL_KINDS`, `PLATFORMS` in `core/channels.ts`; `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; `openChannels` in `app/channels.ts`; `app/channel-fields.ts` |
+| A messenger or channel kind | `Channel`, `ChannelKindSpec` (its `schema` reads its channels' own fields), `PlatformSpec` in `channel-adapters/<name>/` | `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; its `MessengerContribution` in `openChannels` (`app/channels.ts`); `app/channel-fields.ts` |
 | A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | a `ToolProvider` in `toolProviders` in `app/daemon.ts` (its `feature` if a workspace feature switches it) |
 | A VM runtime | `ContainerRuntime` in `infra/runtime.ts` | `app/runtime-services.ts` |
 | An inbox source | a `Poller` handler | the source kind in `core/house-inboxes.ts`, the registry in `infra/inbox-pollers.ts` |

@@ -5,7 +5,8 @@ import { HTTP_WAIT_MAX_S, isHttpSlug } from "./kind";
 import { HouseholdError } from "../../core/errors";
 import { REFUSAL_FOLDING, RefusalFolding, sourceOf, type RefusalLine } from "./refusals";
 
-export { endpointSettings, http, httpEndpoint, httpTokenCheck, isHttpSlug, isHttpToken, HTTP_TOKEN_MIN, HTTP_WAIT_MAX_S } from "./kind";
+export { httpMessenger } from "./messenger";
+export { endpointSettings, httpDescription, http, httpEndpoint, httpTokenCheck, isHttpSlug, isHttpToken, HTTP_TOKEN_MIN, HTTP_WAIT_MAX_S } from "./kind";
 
 /** The most a request may carry: dictated text, not files. */
 const BODY_MAX = 16 * 1024;
@@ -20,7 +21,8 @@ const FAILURES = { max: 10, windowMs: 10 * 60_000, addresses: 1000 };
  */
 const REFUSALS = { flushMs: 20, backlog: 1000, problems: 100, sweepMs: 60_000, drainMs: 2000, ...REFUSAL_FOLDING };
 
-interface Log {
+/** Where an endpoint's server writes what it refuses and what goes wrong (the event log). */
+export interface HttpLog {
   info(message: string): void;
   error(message: string): void;
   /** As `info` and `error`, written without holding up the serving loop (refusals). */
@@ -40,7 +42,7 @@ export interface HttpEndpointOptions {
   replyText: string;
   /** 0: the request is answered at once with `replyText`; more: up to that long for the bot's turn to end. */
   waitSeconds: number;
-  log: Log;
+  log: HttpLog;
   /**
    * How long a request answered without waiting for a turn (`waitSeconds` 0, or one behind a waiting request) waits
    * for its message to be taken, to say whether its bot can run now (2 s unless given).
@@ -131,7 +133,7 @@ export class HttpListener {
   closed = false;
 
   /** `idleSeconds`: how long a connection may sit silent before it is authorized (Bun's own default; tests shorten it). */
-  constructor(readonly bindAddress: string, port: number, private readonly log: Log, private readonly now = Date.now, idleSeconds = 10, private readonly refusalLog = REFUSALS) {
+  constructor(readonly bindAddress: string, port: number, private readonly log: HttpLog, private readonly now = Date.now, idleSeconds = 10, private readonly refusalLog = REFUSALS) {
     this.server = Bun.serve({
       hostname: bindAddress,
       port,

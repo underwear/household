@@ -1,4 +1,4 @@
-import { httpTokenCheck } from "../channel-adapters/http";
+import { httpDescription } from "../channel-adapters/http";
 import { checkSlackTokens, resolveSlackDm, slackTokenCheck, slackAppTokenCheck, SlackWebApi } from "../channel-adapters/slack";
 import { checkBotToken, checkGroup, getMe, telegramBotToken, watchChats, watchSetup } from "../channel-adapters/telegram";
 import { channelField, channelName, issueField, type ChannelConfig, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
@@ -20,7 +20,7 @@ export type ChannelChecks = ReadonlyMap<string, ReadonlyMap<string, FieldCheck>>
  */
 export function channelChecks(telegramApi?: string, slackApi?: string): ChannelChecks {
   const botToken = telegramBotToken(telegramApi);
-  return new Map([["telegram-dm", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-private", new Map([["token", botToken]])], ["telegram-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-plain-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["slack-private", new Map([["token", slackTokenCheck(slackApi)], ["appToken", slackAppTokenCheck]])], ["http-endpoint", new Map([["token", httpTokenCheck]])]]);
+  return new Map([["telegram-dm", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-private", new Map([["token", botToken]])], ["telegram-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["telegram-plain-group", new Map([["token", telegramBotToken(telegramApi, Date.now, false)]])], ["slack-private", new Map([["token", slackTokenCheck(slackApi)], ["appToken", slackAppTokenCheck]])], ...httpDescription.kinds.map(({ spec, checks }) => [spec.kind, new Map(Object.entries(checks))] as const)]);
 }
 
 /**

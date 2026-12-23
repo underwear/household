@@ -1,8 +1,9 @@
-import { http, httpEndpoint } from "../channel-adapters/http";
+import { httpDescription } from "../channel-adapters/http";
 import { slack, slackPrivate } from "../channel-adapters/slack";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup } from "../channel-adapters/telegram";
 import { web, webChat } from "../channel-adapters/web";
 import { channelName, type ChannelKinds, type ChannelKindSpec, type PlatformSpec } from "../core/channels";
+import { describedKinds } from "../core/messenger";
 import { unknownFeatures } from "../core/house-features";
 import { shownName } from "../core/names";
 import type { House, Household, Owner } from "../core/household";
@@ -15,10 +16,14 @@ export type { ChannelKinds };
 /** The platforms this build has, by name (a config may name any: `Owner.platform`). */
 export type Platforms = ReadonlyMap<string, PlatformSpec>;
 
-/** The kinds of channel this build knows, as their adapters describe them. A new kind is one more entry here (and a branch in `openChannels`). */
-const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, httpEndpoint, webChat];
+/**
+ * The kinds of channel this build knows, as their adapters describe them: core's own, and the HTTP endpoint's as its
+ * messenger describes itself (`MessengerDescription`). A new kind is one more entry here (and its messenger in
+ * `openChannels`).
+ */
+const KINDS: ChannelKindSpec[] = [telegramDm, telegramGroup, telegramPlainGroup, slackPrivate, telegramPrivate, ...describedKinds(httpDescription), webChat];
 /** Their platforms' descriptions (what an owner's id is), one per platform, from the platform's adapter package. */
-const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, http, web];
+const PLATFORM_SPECS: PlatformSpec[] = [telegram, slack, ...httpDescription.platforms, web];
 
 /** Exactly one description for every platform a kind is on: checked once, when the build starts. */
 function registry(): { kinds: ChannelKinds; platforms: Platforms } {

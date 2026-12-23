@@ -3,6 +3,7 @@ import type { Channel, InboundMessage, Place, SeenChat, SenderRef } from "../cor
 import { PLAIN_REPLY_FORMAT, audienceOf, defaultPet, channelKey, channelName, channelsOf, inboxKey, topicPlaceKey, parsePlaceKey, petPlaceKey, platformOf, type ChannelConfig } from "../core/channels";
 import { HouseholdError } from "../core/errors";
 import type { HeaderChannel, Trust } from "../core/header";
+import type { Opened } from "../core/messenger";
 import { petPlace, trustOf, type House, type Pet } from "../core/household";
 import { expectId } from "../core/ids";
 import type { PostLook } from "../core/message";
@@ -12,8 +13,7 @@ import { unavailableWords, withBuiltinChannels } from "./channels";
 import { channelBotKey, implicitOwners, knownChannelKinds, knownPlatforms } from "./kinds";
 import { recorded } from "./recorded-channel";
 
-/** A channel of a house's config as opened: the channel, or why it cannot be (logged). */
-export type Opened = { channel: Channel; problem?: undefined } | { channel?: undefined; problem: string };
+export type { Opened } from "../core/messenger";
 
 /**
  * The channels the houses' configs list, by house and channel key (`channelKey`), asked on every reload: a

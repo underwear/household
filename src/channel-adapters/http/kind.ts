@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ChannelKindSpec, FieldCheck, PlatformSpec } from "../../core/channels";
+import type { MessengerDescription } from "../../core/messenger";
 import { credentialSchema } from "../../core/config-fields";
 import { HouseholdError } from "../../core/errors";
 
@@ -64,7 +65,6 @@ export const httpEndpoint: ChannelKindSpec = {
   maxBots: 1,
   label: "HTTP endpoint",
   description: "A bot answers HTTP requests: a voice shortcut or a script posts text with a token and gets the bot's reply back.",
-  schema: endpointFields,
   replyFormat: { name: "plain-text", instructions: "Send plain text without markup, links or lists: your reply is the answer to an HTTP request and may be read aloud. Buttons and files cannot be shown here." },
   chat: { key: "chat", label: "Path", placeholder: "homepod", mono: true, hint: "Requests go to POST /<path>: lowercase letters, digits and -." },
   fields: [
@@ -102,4 +102,10 @@ export const httpTokenCheck: FieldCheck = {
   },
   identityOf: () => undefined,
   describe: (value) => (isHttpToken(value) ? "token set" : null),
+};
+
+/** The HTTP endpoints' messenger as it is described (`MessengerDescription`): its platform, and its one kind with its schema and token check. */
+export const httpDescription: MessengerDescription = {
+  platforms: [http],
+  kinds: [{ spec: httpEndpoint, schema: endpointFields, checks: { token: httpTokenCheck } }],
 };

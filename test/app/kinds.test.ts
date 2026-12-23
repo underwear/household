@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { checkFields } from "../../src/app/channel-fields";
+import { channelChecks, checkFields } from "../../src/app/channel-fields";
+import { httpDescription } from "../../src/channel-adapters/http";
+import { describedKinds } from "../../src/core/messenger";
 import { withBuiltinChannels } from "../../src/app/channels";
 import { botKeyProblems, channelBotKey, configCheck, configWarnings, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
 import { pausedWords } from "../../src/core/resource-state";
@@ -15,6 +17,16 @@ import { tempDir } from "../helpers";
 
 const dm: ChannelConfig = { kind: "telegram-private", token: "b", chat: "100200300", pets: [] };
 const house = (owners: House["people"]["owners"], channels = [dm]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners }, channels });
+
+test("the HTTP endpoint's messenger is described as a plugin's would be: the registry's platform, kind (its schema with it) and token check are its description's", () => {
+  const [kind] = httpDescription.kinds;
+  expect(describedKinds(httpDescription)).toEqual([{ ...kind!.spec, schema: kind!.schema }]);
+  expect(kind!.spec.schema).toBeUndefined(); // one source: the description's
+  expect(knownChannelKinds().get("http-endpoint")).toEqual({ ...kind!.spec, schema: kind!.schema });
+  expect(knownPlatforms().get("http")).toBe(httpDescription.platforms[0]!);
+  expect(channelChecks().get("http-endpoint")?.get("token")).toBe(kind!.checks.token!);
+  expect([...(channelChecks().get("http-endpoint")?.keys() ?? [])]).toEqual(Object.keys(kind!.checks));
+});
 
 test("the kinds' descriptors are the one source of a kind: its platform and audience; each platform a kind is on is described once", () => {
   const kinds = knownChannelKinds();
