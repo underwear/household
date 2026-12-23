@@ -11,8 +11,7 @@ with the bot, or on the **Approvals** page of the web admin. Whichever you use f
 - **In the web admin, under Approvals.** Every change waiting for you, across your workspaces, with the soonest to
   expire first. It shows exactly what the card shows, and works whatever your messengers do: nothing on it goes through
   a chat. It is the fallback when you can't answer in the chat, for example when the bot is in no channel with you,
-  or the messenger is down. A change that couldn't be put to you in a chat waits there until it expires. (An email sent
-  through an Email connection is the exception for now: it needs the bot to be in a channel with you.)
+  or the messenger is down. A change or an email that couldn't be put to you in a chat waits there until it expires.
 - **From the terminal.** `house approvals` lists what waits; `house approvals show <id>` prints one in full, with
   its fingerprint; `house approvals approve <id> --fingerprint <fingerprint>` approves it, and
   `house approvals deny <id>` denies it.

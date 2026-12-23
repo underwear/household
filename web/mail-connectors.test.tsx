@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { MailConnectionView, MailSendView } from "./api";
-import { MAIL_NO_CHAT } from "../src/core/mail-connectors";
 import { MailSetup, certificatesIn, mailAccessWords, mailInput, mailPermissions, mailNotices } from "./components/mail-connectors";
 import { CONNECTOR_TYPES } from "./components/workspace-connectors";
 
@@ -73,21 +72,20 @@ test("unrelated mail settings edits preserve old independent SMTP and IMAP restr
   expect(mailPermissions({ ...manageOnly, smtp: undefined }, "auto", true)).toEqual({ writePolicy: "auto", sendPolicy: "auto", allowManage: true });
 });
 
-test("a connection's notices: emails waiting in a chat, and recent ones that may not have gone out", () => {
+test("a connection's notices: emails waiting for your OK, and recent ones that may not have gone out", () => {
   const now = Date.parse("2026-11-14T12:00:00Z");
   const send = (id: string, state: MailSendView["state"], subject: string, hoursAgo = 0, connection = "c1"): MailSendView => ({
     id, connection, pet: "owl", from: "me@proton.me", to: ["a@b.c"], cc: [], bcc: [], subject, text: "", attachments: [], state, messageId: "", createdAt: new Date(now - hoursAgo * 3600e3).toISOString(), expiresAt: "",
   });
   const title = (name: string) => (name === "owl" ? "Owl" : name);
-  expect(mailNotices([send("1", "pending", "Dinner")], "c1", title, now)).toEqual([{ key: "waiting-owl", tone: "busy", text: "«Dinner» is waiting for your OK in Owl's chat" }]);
-  expect(mailNotices([send("1", "pending", "A"), send("2", "pending", "B")], "c1", title, now)[0]!.text).toBe("2 emails are waiting for your OK in Owl's chat");
+  expect(mailNotices([send("1", "pending", "Dinner")], "c1", title, now)).toEqual([{ key: "waiting-owl", tone: "busy", text: "«Dinner» from Owl is waiting for your OK under Approvals" }]);
+  expect(mailNotices([send("1", "pending", "A"), send("2", "pending", "B")], "c1", title, now)[0]!.text).toBe("2 emails from Owl are waiting for your OK under Approvals");
   const problems = mailNotices([send("3", "unknown", "Invoice", 2), send("4", "failed", "", 3), send("5", "sent", "Fine"), send("6", "unknown", "Old", 24 * 8), send("7", "pending", "Other", 0, "c2")], "c1", title, now);
   expect(problems.map((n) => n.tone)).toEqual(["danger", "danger"]);
   expect(problems[0]!.text).toContain("«Invoice» may not have gone out: check Sent");
   expect(problems[1]!.text).toBe("«No subject» wasn't sent");
-  // An approval no chat could show ended at once: the row says why, since the bot had no chat to say it in.
-  const noChat = mailNotices([{ ...send("8", "cancelled", "Hello"), detail: MAIL_NO_CHAT }, send("9", "cancelled", "Withdrawn")], "c1", title, now);
-  expect(noChat.map((n) => n.text)).toEqual(["«Hello» wasn't sent: Owl is in no chat where you could approve it. Add it to a channel."]);
+  // A withdrawn email is no news: nothing to say on the row.
+  expect(mailNotices([send("9", "cancelled", "Withdrawn")], "c1", title, now)).toEqual([]);
 });
 
 test("a chosen certificate file gives its certificates only: never a private key", () => {
