@@ -216,16 +216,18 @@ function endLine(card: ReturnType<typeof cardOf>, write: ConnectorWriteView, at:
 /**
  * What a card of `record` posted before a restart says once it is closed (`ApprovalService.closeOldCards`), `write` being
  * how its cards show it: what it asked, and its line: still waiting, answered on the fresh card this run (`run`) posted
- * or else in the admin; ended by a start because what would carry it out is gone, said so; ended by another reason of a
- * start or a stop (its stored `endReason`: `write.restarted`), «Not sent: Household restarted»; else how it ended, with
- * where it was decided when that was not on its card (`endLine`).
+ * or else in the admin; cancelled for a reason of its own (what would carry it out is gone, exported while it waited,
+ * restored from elsewhere), that reason; ended by a stop (its stored `endReason`: `write.restarted`), «Not sent:
+ * Household restarted»; else how it ended, with where it was decided when that was not on its card (`endLine`).
  */
 export function closingCard(write: ConnectorWriteView, record: StoredApproval, run: string, now: number, timezone?: string): { text: string; line: string } {
   const at = new Date(record.endedAt ?? now);
   const card = cardOf(write, at.getTime());
-  const gone = record.state === "cancelled" && (record.endReason === "no-provider" || record.endReason === "no-operation");
+  // Cancelled for a reason of its own (what would carry it out is gone, exported while it waited, restored from
+  // elsewhere, withdrawn): that reason, never «the request closed». Ended by a stop: «Household restarted» (`endLine`).
+  const reason = record.state === "cancelled" && record.detail !== undefined && record.endReason !== "not-durable" && record.endReason !== "preparing";
   const line = isWaiting(record) ? waitingLine(record, run)
-    : gone ? `${card.outcome("denied")}: ${oneLine(record.detail ?? "it can't be carried out any more")}`
+    : reason ? `${card.outcome("denied")}: ${oneLine(record.detail!)}`
     : endLine(card, write, at, timezone);
   return { text: `${card.body}\n\n${html(line)}`, line };
 }
@@ -578,12 +580,15 @@ export class ConnectorWrites {
   /**
    * What a card of `record` posted before a restart says once it is closed (`ApprovalService.closeOldCards`): what it
    * asked, and its line: still waiting, decide in the admin; ended by a start or a stop (its stored `endReason`, as
-   * `ApprovalStore.claimStart` kept it), «Not sent: Household restarted»; else how it ended. Undefined for a record not
-   * of this service.
+   * `ApprovalStore.claimStart` kept it), «Not sent: Household restarted»; cancelled for a reason of its own, that
+   * reason; else how it ended. Undefined for a record not of this service, or one whose basis is gone.
    */
   closing(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined {
     const w = writeOf(record);
-    return w ? closingCard(view(w), record, this.service.run, this.now(), timezone) : undefined;
+    // A durable change whose basis is gone (an export scrubbed it): what it showed can't be built again, and its
+    // parameters are never shown instead (`oldCardClosing` closes its card from its record alone).
+    if (!w || (record.durable && w.preview === undefined)) return undefined;
+    return closingCard(view(w), record, this.service.run, this.now(), timezone);
   }
   /**
    * Fresh cards for the changes an earlier run asked for that wait again (adopted after a restart: `ApprovalService.adopt`):

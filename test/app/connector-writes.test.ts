@@ -9,7 +9,7 @@ import { Revocations, type CallerGate } from "../../src/app/revocations";
 import { listenerCount, tempDir } from "../helpers";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
-import { APPROVAL_RETENTION, type RunLineage } from "../../src/infra/approval-store";
+import { APPROVAL_RETENTION, EXPORTED_DETAIL, scrubExportedApprovals, type RunLineage } from "../../src/infra/approval-store";
 
 /** A run lineage held in memory: what the state dir's file holds. */
 const memoryLineage = (): RunLineage => { let run: string | undefined; return { read: () => run, write: (next) => { run = next; } }; };
@@ -92,6 +92,23 @@ test("a change waiting as Household stops ends as a restart ends it, whichever s
     const reread = new SqliteStore(path).approvals.list()[0]!;
     expect([first, reread.endReason, writes.closing(reread)!.line]).toEqual([first, "not-durable", "Not changed: Household restarted"]);
   }
+});
+
+test("a change cancelled otherwise than by a restart: its old card says its record's reason (exported while it waited), never «the request closed»", async () => {
+  const path = join(tempDir(), "household.db");
+  const lineage = memoryLineage();
+  const before = new SqliteStore(path);
+  before.approvals.claimStart({ lineage, now: Date.now(), ...declared });
+  void new ConnectorWrites(before, { ask: async () => new Promise(() => {}) }).run({ ...setup().input, clientRequestId: "exported" }).catch(() => {});
+  await Bun.sleep(5);
+  before.close();
+  scrubExportedApprovals(path, Date.now());
+  const after = new SqliteStore(path);
+  after.approvals.claimStart({ lineage, now: Date.now(), ...declared });
+  const [record] = after.approvals.list();
+  expect([record!.state, record!.detail]).toEqual(["cancelled", EXPORTED_DETAIL]);
+  expect(new ConnectorWrites(after).closing(record!, "UTC")!.line).toBe(`Not changed: ${EXPORTED_DETAIL}`);
+  after.close();
 });
 
 test("access is checked again after approval; failed validation cannot execute", async () => {
