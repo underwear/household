@@ -91,11 +91,13 @@ test("a card closed after a restart says so: not sent, or not changed, because H
 const STEERING = "\x1b[2A\x1b[2K\x1b]52;c;cm0gLXJm\x07\x9b31m\r\x7f";
 const TERMINAL_CONTROLS = /[\x1b\x07\x9b\r\x7f]/;
 
-test("no control a terminal acts on survives what an approval shows: shown as its code in a quote (a carriage return there a line break), a space on one line; a line break and a tab stay", () => {
+test("no control a terminal acts on survives what an approval shows: shown as its code in a quote (a carriage return there a line break; a line break and a tab stay) and on one line (a line break and a tab too)", () => {
   expect(visible(`a${STEERING}b\tc\nd`)).toBe("a⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m⟨U+000D⟩⟨U+007F⟩b\tc\nd");
   for (const code of [0x00, 0x08, 0x0b, 0x0c, 0x1f, 0x80, 0x9f]) expect(visible(String.fromCharCode(code))).toBe(`⟨U+${code.toString(16).toUpperCase().padStart(4, "0")}⟩`);
   expect(oneLine(`report${STEERING}.pdf`)).not.toMatch(TERMINAL_CONTROLS);
-  expect(oneLine(`report${STEERING}.pdf`)).toBe("report [2A [2K ]52;c;cm0gLXJm 31m .pdf");
+  expect(oneLine(`report${STEERING}.pdf`)).toBe("report⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m⟨U+000D⟩⟨U+007F⟩.pdf");
+  // Nothing on one line is flattened to a space: a line break and a tab are shown too.
+  expect(oneLine("a\nb\tc\u2028d e")).toBe("a⟨U+000A⟩b⟨U+0009⟩c⟨U+2028⟩d e");
   expect(quoted(`Hi${STEERING}`)).toBe("<blockquote>Hi⟨U+001B⟩[2A⟨U+001B⟩[2K⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩31m\n⟨U+007F⟩</blockquote>"); // a lone carriage return: a line break of the quote
   const card = approvalCard({ kind: "change", where: `the calendar${STEERING}`, action: `Create${STEERING}`, facts: [{ label: `Title${STEERING}`, value: `Dentist${STEERING}` }, { label: "Notes", value: `bring${STEERING}\nthe card`, quote: true }], shown: [] }, { account: `me${STEERING}`, expiresAt: LATER, now: AT });
   expect(card.text).not.toMatch(TERMINAL_CONTROLS);
