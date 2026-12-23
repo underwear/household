@@ -1388,3 +1388,14 @@ test("what a restore would park is refused, before any change, when its record w
   const files = Array.from({ length: 20_000 }, (_, at) => [...Array(15).fill("d".repeat(128)), `f${at}`].join("/"));
   expect(() => planParked({ created: "c", household: "h" }, "p", [{ entry: { name: "unknown-x", label: "x", reason: "unknown", files }, from: { dir: "/nowhere" } }])).toThrow("or more names than its record holds); nothing was restored");
 });
+
+test("a restore never sets aside over an earlier one of the same second: it takes a suffix of its own", async () => {
+  const { file } = await exported();
+  const dest = await household();
+  dest.runtime.containers.get(SIBLING)!.state = "stopped";
+  const mine = readFileSync(dest.paths.configFile, "utf8");
+  writeFileSync(`${dest.paths.configFile}${BAK}`, "an earlier restore's aside");
+  await importHousehold(dest.deps, file, { force: true });
+  expect(readFileSync(`${dest.paths.configFile}${BAK}`, "utf8")).toBe("an earlier restore's aside");
+  expect(readFileSync(`${dest.paths.configFile}${BAK}-2`, "utf8")).toBe(mine);
+});

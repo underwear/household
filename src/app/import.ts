@@ -303,9 +303,13 @@ async function importHeld(
     signal?.throwIfAborted();
     const restored: string[] = [];
     try {
-      const stamp = backupStamp(now());
-      const suffix = `.bak-${stamp}`;
       const skillsRoot = houseSkillsRoot(paths.stateDir);
+      // A suffix nothing is set aside under yet (two restores in one second never meet).
+      const base = backupStamp(now());
+      const asidesOf = (suffix: string) => [...present.map((path) => asideName(path, paths.database, suffix)), ...usedSkills.map((house) => join(skillsRoot, `${house}${suffix}`))];
+      let stamp = base;
+      for (let n = 2; asidesOf(`.bak-${stamp}`).some((path) => lstatSync(path, { throwIfNoEntry: false })); n++) stamp = `${base}-${n}`;
+      const suffix = `.bak-${stamp}`;
       // Recorded before the first change, and each step as it is done: a restore cut off from here on is one
       // `house import --abandon` undoes exactly as far as it got.
       const planned: Committing = {

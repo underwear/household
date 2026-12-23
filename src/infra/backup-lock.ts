@@ -193,9 +193,14 @@ export class BackupLock {
         continue;
       }
       let made: boolean;
-      try { made = create(file, JSON.stringify(state)); } catch (error) { rmSync(aside, { force: true }); throw error; }
-      rmSync(aside, { force: true });
+      try { made = create(file, JSON.stringify(state)); } catch (error) {
+        // Not made (a full disk, say): the stale record goes back where it was, never lost.
+        try { linkSync(aside, file); rmSync(aside, { force: true }); } catch { /* another made one meanwhile: the record stays aside */ }
+        throw error;
+      }
+      // Another made one first: the stale record is kept aside (`backup.lock.stale-*`, said by doctor), never deleted.
       if (!made) continue;
+      rmSync(aside, { force: true });
       return { lock: new BackupLock(stateDir, state, now), previous: there.state };
     }
   }
