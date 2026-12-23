@@ -1225,20 +1225,24 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * over several posts, or its channel refuses the edit), `line` in a short notice beside it, under the card's
    * headline. After every earlier edit of the card (`editCard`): the end is the last thing on it. Never lost.
    */
-  async endCard(house: string, notice: PostedNotice, text: string, line: string): Promise<void> {
+  async endCard(house: string, notice: PostedNotice, text: string, line: string): Promise<boolean> {
     const card = this.ownerCards.get(notice.ref);
     const channel = card?.channel ?? this.channels.spotAt(house, notice.place)?.channel;
-    if (!channel) return;
+    if (!channel) return false;
     keep(this.endedCards, notice.ref, () => this.endedCards.add(notice.ref));
+    /** Whether its end was written: on it, or in a line beside it. */
+    let written = false;
     await this.editCard(notice.ref, async () => {
       // A card posted in pieces: its result in a notice of its own, never its whole text in its last piece.
-      if (card?.split) return this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start);
+      if (card?.split) { written = await this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start); return; }
       try {
         await channel.setChoices(notice.ref, [], undefined, { text, format: card?.format ?? "html" });
+        written = true;
       } catch {
-        if (card) await this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start);
+        if (card) written = await this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start);
       }
     });
+    return written;
   }
 
   /**

@@ -15,7 +15,7 @@ import { holdUnlessDaemon, releaseHeld, takeBackupLock } from "../app/backup-gua
  * export reads or writes the same folders meanwhile. Given up in reverse. `stoppedOnly`: refused while a daemon runs.
  */
 async function changeParked<T>(paths: Paths, throughDaemon: () => Promise<T>, here: () => Promise<T>, stoppedOnly?: string): Promise<{ result: T; running: boolean }> {
-  const instance = holdUnlessDaemon(paths.stateDir, "parked");
+  const instance = await holdUnlessDaemon(paths.stateDir, "parked");
   if (instance === "daemon") {
     if (stoppedOnly) throw new HouseholdError(stoppedOnly);
     if ((await callControl(paths.socket, "/status")) === undefined) throw new HouseholdError("Household is starting and does not answer yet: run this again once it is up");

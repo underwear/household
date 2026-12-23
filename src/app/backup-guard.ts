@@ -124,9 +124,9 @@ export function takeBackupLock(stateDir: string, kind: LockState["kind"], { mode
  * The daemon's lock for a command that can also go through a running daemon (an export, `house parked`): held, or
  * "daemon" when a daemon holds it (running, or still starting). Another command holding it refuses, saying which.
  */
-export function holdUnlessDaemon(stateDir: string, holder: "export" | "parked"): InstanceLock | "daemon" {
+export async function holdUnlessDaemon(stateDir: string, holder: "export" | "parked"): Promise<InstanceLock | "daemon"> {
   try {
-    return holdInstanceLock(stateDir, { holder, makeDir: true });
+    return await holdInstanceLock(stateDir, { holder, makeDir: true });
   } catch (error) {
     if (error instanceof InstanceLockHeld && error.holder === "daemon") return "daemon";
     throw error;
@@ -139,7 +139,7 @@ export function holdUnlessDaemon(stateDir: string, holder: "export" | "parked"):
  * backup lock, in daemon mode (`work` is told); else both, standalone. Otherwise (an import) a daemon refuses.
  */
 export async function withBackupLocks<T>(stateDir: string, kind: LockState["kind"], work: (held: HeldLock) => Promise<T>, { throughDaemon = false }: { throughDaemon?: boolean } = {}): Promise<T> {
-  const instance = throughDaemon && (kind === "export" || kind === "parked") ? holdUnlessDaemon(stateDir, kind) : holdInstanceLock(stateDir, { holder: kind, makeDir: true });
+  const instance = throughDaemon && (kind === "export" || kind === "parked") ? await holdUnlessDaemon(stateDir, kind) : await holdInstanceLock(stateDir, { holder: kind, makeDir: true });
   try {
     const held = takeBackupLock(stateDir, kind, { mode: instance === "daemon" ? "daemon" : "standalone" });
     try {

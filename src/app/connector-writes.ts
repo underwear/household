@@ -5,7 +5,7 @@ import { html } from "../core/card";
 import type { StoredCard } from "../core/approval-records";
 import { ApprovalService, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
-import { APPROVAL_STATES, RESTART_DETAIL, type ApprovalState } from "../core/approval-records";
+import { APPROVAL_STATES, type ApprovalState } from "../core/approval-records";
 import type { ApprovalStore, StoredApproval } from "../infra/approval-store";
 import type { Admission, OwnerCard, PostedCard } from "./chat";
 import type { CallerGate } from "./revocations";
@@ -51,8 +51,11 @@ export interface ConnectorWriteApproval {
   ask(caller: PetIdentity, write: ConnectorWriteView, signal: AbortSignal, at?: Admission, hooks?: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
   /** Where its card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while the change is prepared. */
   admit?(caller: PetIdentity): Admission;
-  /** A change the owner was asked for is over, whichever way (made, denied, expired, failed, unknown): its card says so. */
-  settled?(caller: PetIdentity, write: ConnectorWriteView): void;
+  /**
+   * A change the owner was asked for is over, whichever way (made, denied, expired, failed, unknown): its card says so.
+   * `written`: told each card's handle once its end is written on it (nothing then closes it again after a restart).
+   */
+  settled?(caller: PetIdentity, write: ConnectorWriteView, written?: (ref: string) => void): void;
 }
 /** The hash of a value's JSON: a request id's key and a request's hash, byte for byte as they always were. */
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -155,9 +158,6 @@ export function connectorWriteCard(write: ConnectorWriteView, now = Date.now(), 
     ...(posted ? { posted } : {}),
   };
 }
-
-/** What a start says ended a record (`RESTART_DETAIL`): its card says Household restarted. */
-const restarted = (detail: string | undefined) => detail !== undefined && Object.values(RESTART_DETAIL).includes(detail);
 
 /** How a change ended, for its card: made, denied, expired unanswered, failed after approval, unknown, or closed. */
 export function writeResult(write: Pick<ConnectorWriteView, "state" | "approved" | "expiresAt">, at: Date): ApprovalResult {
@@ -337,28 +337,29 @@ export class ConnectorWrites {
     const now = writeOf(end.record) ?? w;
     Object.assign(w, { state: now.state, ...(now.detail !== undefined ? { detail: now.detail } : {}), ...(now.approved ? { approved: true } : {}) });
     // Every end of a change the owner was asked about goes on its card (one never asked has none: no entry).
-    if (asked) this.settle({ house: w.house, pet: w.pet }, now);
+    if (asked) this.settle({ house: w.house, pet: w.pet }, now, (ref) => this.service.cardEnded(w.id, ref));
     if (end.record.state === "done") return (end.result !== undefined ? end.result : structuredClone(end.record.result)) as T;
     if (end.record.state === "cancelled" && end.error instanceof HouseholdError) throw end.error;
     return this.prior(now) as T;
   }
   /**
    * What a card of `record` posted before a restart says once it is closed (`ApprovalService.closeOldCards`): what it
-   * asked, and its line: still waiting, decide in the admin; ended by the restart, «Not sent: Household restarted»;
-   * else how it ended. Undefined for a record not of this service.
+   * asked, and its line: still waiting, decide in the admin; ended by the restart (`restarted`: this start's claim
+   * ended it, as `ApprovalStore.claimStart` said), «Not sent: Household restarted»; else how it ended. Undefined for a
+   * record not of this service.
    */
-  closing(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined {
+  closing(record: StoredApproval, timezone?: string, restarted = false): { text: string; line: string } | undefined {
     const w = writeOf(record);
     if (!w) return undefined;
     const at = new Date(record.endedAt ?? this.now());
     const card = cardOf(view(w), at.getTime());
     const line = record.state === "preparing" || record.state === "pending" ? "Household restarted: decide in the admin (Approvals)"
-      : card.outcome(record.state === "cancelled" && restarted(record.detail) ? "restarted" : writeResult(view(w), at), at, timezone, w.detail);
+      : card.outcome(restarted && record.state === "cancelled" ? "restarted" : writeResult(view(w), at), at, timezone, w.detail);
     return { text: `${card.body}\n\n${html(line)}`, line };
   }
   /** Its card says how the change ended; a card that cannot be written to keeps its answer. */
-  private settle(caller: PetIdentity, w: Write) {
-    try { this.approval?.settled?.(caller, view(w)); } catch { /* the change's record is what counts */ }
+  private settle(caller: PetIdentity, w: Write, written?: (ref: string) => void) {
+    try { this.approval?.settled?.(caller, view(w), written); } catch { /* the change's record is what counts */ }
   }
   stop() {
     this.stopped = true;

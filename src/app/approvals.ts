@@ -156,6 +156,13 @@ export class ApprovalService {
     if (record) this.store.update(id, [record.state], { cards: [...record.cards, { ...card, run: this.run, reposts: 0 }] }, this.now());
   }
 
+  /** A card of the record had its end written in this run: closed, never closed again after a restart. */
+  cardEnded(id: string, ref: string): void {
+    const record = this.store.get(id);
+    if (!record?.cards.some((card) => card.ref === ref && !card.closed)) return;
+    this.store.update(id, [record.state], { cards: record.cards.map((card) => (card.ref === ref ? { ...card, closed: true as const } : card)) }, this.now());
+  }
+
   /** Prepared, now waiting for the owner (policy `approval`). False when it no longer is being prepared. */
   ask(id: string): boolean {
     return this.moveLogged(id, ["preparing"], { state: "pending" }) !== undefined;

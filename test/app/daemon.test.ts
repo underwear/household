@@ -4040,7 +4040,7 @@ test("the locks' order: a daemon's lock refuses an import before its backup lock
   writeFileSync(paths.configFile, "houses: {}\n");
   const built = () => { throw new Error("the runtime was built"); };
   // A daemon holds its lock: an import is refused by it, and takes no backup lock.
-  const daemon = holdInstanceLock(paths.stateDir);
+  const daemon = await holdInstanceLock(paths.stateDir);
   let ran = false;
   await expect(withBackupLocks(paths.stateDir, "import", async () => { ran = true; })).rejects.toThrow(`a daemon is already running (pid ${process.pid}): stop it first`);
   expect(ran).toBe(false);
