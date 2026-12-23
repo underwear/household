@@ -2660,13 +2660,15 @@ export interface DaemonServices {
 }
 
 export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths)): Promise<void> {
-  // First of all, read only: no start while a backup or restore needs Household not to run (nothing is written, no
-  // database opened or migrated, no msb run). Checked again, with its cleanup, once this is the one daemon (`afterBind`).
-  refuseStartForBackup(paths.stateDir);
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   // One daemon per state dir, decided before anything of it is read or written: a second start fails here, before the
-  // database opens (its migration and the backup before it, every service's constructor), and changes nothing.
+  // database opens (its migration and the backup before it, every service's constructor), and changes nothing. So does
+  // a start while a command that needs Household stopped holds this lock (an import, an export or `house parked`).
   const instance = holdInstanceLock(paths.stateDir);
+  // Then the backup lock, read only (the locks' order: app/backup-guard.ts): no start while a backup or restore needs
+  // Household not to run, or after a restore cut off midway (nothing written, no database opened or migrated, no msb
+  // run; this lock given up again). Checked again, with its cleanup, once this is the one daemon (`afterBind`).
+  try { refuseStartForBackup(paths.stateDir); } catch (error) { instance.release(); throw error; }
   const events = new EventLog(paths.eventLog, console.log);
   const { runtime, network, pets, revocations, freezes } = services();
   // Before the database opens (its schema migrates then): what is to be migrated is copied aside first.

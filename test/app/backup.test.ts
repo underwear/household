@@ -34,7 +34,8 @@ import { householdConfig } from "../../src/app/kinds";
 import { runParked } from "../../src/cli/parked";
 import { approvalBlobsFile } from "../../src/infra/approval-blob-store";
 import type { DataContributor } from "../../src/app/backup-data";
-import { abandonImport, backupAtDaemonStart, backupFindings, releaseHeld, takeBackupLock } from "../../src/app/backup-guard";
+import { abandonImport, backupAtDaemonStart, backupFindings, releaseHeld, takeBackupLock, withBackupLocks } from "../../src/app/backup-guard";
+import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
 import { BackupLock, readBackupLock, readFrozen } from "../../src/infra/backup-lock";
 import { dataLines } from "../../src/cli/status";
 import { protectedFolderList } from "../../src/infra/volume-folders";
@@ -480,6 +481,26 @@ test("an archive that would unpack to more than the cap is not unpacked", async 
   expect(await fails(unpackFile(file, dir, 1000))).toBe(`${file} unpacks to more than 1000 bytes; not unpacked`);
   expect(existsSync(join(dir, "household.db"))).toBe(false);
   expect(await fails(unpackFile(join(dir, "nothing.tar.gz"), dir, 1000))).toStartWith("cannot unpack ");
+});
+
+test("house import --abandon takes the daemon's lock first: refused while a daemon holds it, the restore's record left as it is", async () => {
+  const { paths } = blank();
+  mkdirSync(paths.stateDir, { recursive: true });
+  const cut = BackupLock.acquire(paths.stateDir, "import", "standalone").lock;
+  cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [], written: [], homes: [] } });
+  cut.fail();
+  const record = readFileSync(join(paths.stateDir, "backup.lock"), "utf8");
+  const daemon = holdInstanceLock(paths.stateDir);
+  try {
+    const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
+    const env = { ...process.env, HOUSEHOLD_CONFIG_DIR: join(paths.configFile, ".."), HOUSEHOLD_STATE_DIR: paths.stateDir };
+    const proc = Bun.spawn(["bun", cli, "import", "--abandon"], { env, stdout: "pipe", stderr: "pipe" });
+    expect(await proc.exited).toBe(1);
+    expect((await new Response(proc.stderr).text()).trim()).toStartWith(`a daemon is already running (pid ${process.pid}): stop it first`);
+  } finally {
+    daemon.release();
+  }
+  expect(readFileSync(join(paths.stateDir, "backup.lock"), "utf8")).toBe(record);
 });
 
 test("house import refuses while the daemon runs", async () => {
@@ -1579,6 +1600,56 @@ test("`house parked` with Household stopped holds the backup lock: refused while
   try { await runParked(dest.paths, "parked", ["remove", entry!.id], { yes: true }); } finally { console.log = log; }
   expect(listParked(dest.paths.stateDir, []).entries).toEqual([]);
   expect(readBackupLock(dest.paths.stateDir)).toBeUndefined();
+});
+
+test("the locks' order for `house parked`: a daemon's lock means through it (one still starting refuses), another command's refuses; with Household stopped both are held, then given up", async () => {
+  const { file } = await subscriptionHousehold();
+  const dest = blank();
+  await importHousehold({ ...dest.deps, contributors: [] }, file);
+  const stateDir = dest.paths.stateDir;
+  const [entry] = listParked(stateDir, backupContributors(knownCredentialSources())).entries;
+  // A daemon starting: its lock held, its socket not answering yet. Never run beside it; no backup lock taken.
+  const daemon = holdInstanceLock(stateDir);
+  await expect(runParked(dest.paths, "parked", ["restore", entry!.id], {})).rejects.toThrow("Household is starting and does not answer yet: run this again once it is up");
+  await expect(runParked(dest.paths, "parked", ["restore", entry!.id], { force: true })).rejects.toThrow("replacing what is in the way needs Household stopped");
+  expect(readBackupLock(stateDir)).toBeUndefined();
+  daemon.release();
+  // Another command holding the daemon's lock: refused by it, saying which, before the backup lock.
+  const importing = holdInstanceLock(stateDir, { holder: "import" });
+  await expect(runParked(dest.paths, "parked", ["remove", entry!.id], { yes: true })).rejects.toThrow(`\`house import\` is running (pid ${process.pid}): wait for it to finish`);
+  expect(readBackupLock(stateDir)).toBeUndefined();
+  importing.release();
+  const log = console.log;
+  console.log = () => {};
+  try { await runParked(dest.paths, "parked", ["remove", entry!.id], { yes: true }); } finally { console.log = log; }
+  expect(existsSync(instanceLockFile(stateDir))).toBe(false);
+  expect(readBackupLock(stateDir)).toBeUndefined();
+});
+
+test("the locks' order for an export: against a daemon still starting (its lock held, no answer yet) refused, never run beside it; with Household stopped it holds the daemon's lock, so no start comes meanwhile", async () => {
+  const { runDaemon } = await import("../../src/app/daemon");
+  const source = await household();
+  const { paths } = source;
+  const stateDir = paths.stateDir;
+  const export_ = (into: string) => withBackupLocks(stateDir, "export", (lock) => exportHousehold({ ...source.deps, lock }, into), { throughDaemon: true });
+  const daemon = holdInstanceLock(stateDir);
+  expect(await fails(export_(join(tempDir(), "a.tar.gz")))).toBe("Household is starting and does not answer yet: run `house export` again once it is up");
+  expect(readBackupLock(stateDir)).toBeUndefined();
+  expect(JSON.parse(readFileSync(instanceLockFile(stateDir), "utf8"))).toMatchObject({ pid: process.pid, holder: "daemon" });
+  daemon.release();
+  // Stopped: both held, standalone; a start meanwhile refused at the daemon's lock, before it writes anything.
+  const built = () => { throw new Error("the runtime was built"); };
+  let start: string | undefined;
+  const into = join(tempDir(), "b.tar.gz");
+  await withBackupLocks(stateDir, "export", async (lock) => {
+    expect(lock.lock.state.mode).toBe("standalone");
+    start = await runDaemon(paths, built).then(() => "started", (error: Error) => error.message);
+    return exportHousehold({ ...source.deps, lock }, into);
+  }, { throughDaemon: true });
+  expect(start).toStartWith(`\`house export\` is running (pid ${process.pid}): wait for it to finish`);
+  expect(existsSync(into)).toBe(true);
+  expect(existsSync(instanceLockFile(stateDir))).toBe(false);
+  expect(readBackupLock(stateDir)).toBeUndefined();
 });
 
 test("a restore of parked data that fails midway undoes what it did: nothing half restored, the entry still parked", async () => {

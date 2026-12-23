@@ -44,6 +44,8 @@ export async function exportHousehold(deps: BackupDeps, file?: string, signal?: 
     await cleanUpAfter(paths.stateDir, runtime, log, lock.nonce);
     // It pauses VMs with msb: refused while the daemon is fenced or cannot say whether msb is safe to use.
     const daemon = await askDaemonMicrosandbox(paths);
+    // Taken in daemon mode: a daemon holds its lock. One that does not answer is still starting (never copied beside).
+    if (!daemon.running && lock.state.mode === "daemon") throw new HouseholdError("Household is starting and does not answer yet: run `house export` again once it is up");
     lock.update({ mode: daemon.running ? "daemon" : "standalone" });
     lock.beat((error) => lost.abort(error), deps.heartbeatMs);
     const stop = signal ? AbortSignal.any([signal, lost.signal]) : lost.signal;

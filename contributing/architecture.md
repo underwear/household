@@ -602,8 +602,13 @@ up and writes its result on it once the change is over. Every interface lists co
   credential sources) declare what of theirs it carries (`core/backup-data.ts`); what a restore can't use is parked in
   the state dir (`app/parked.ts`), never dropped; the owner lists, restores or removes it through `/api/parked` (the
   admin's Backup page and `house parked`, which runs the same functions itself while the daemon is stopped). One backup or restore at a time: `infra/backup-lock.ts` (a lock with a
-  nonce and a heartbeat, taken before the daemon is probed; a daemon checks it right after binding its socket) and the
-  freezer's record of every VM a backup pauses, written before the pause, so a pause never sticks
+  nonce and a heartbeat, taken before the daemon is probed; a daemon checks it right after binding its socket). The
+  state dir's two locks are taken in one order everywhere, the daemon's (`infra/instance-lock.ts`, `daemon.lock`) first,
+  then the backup lock, and given up in reverse (`app/backup-guard.ts`): a daemon takes its lock, then reads the backup
+  lock (giving its own up when that refuses the start); an import and `--abandon` take both; an export and `house
+  parked` take both with Household stopped, and only the backup lock (daemon mode) when a daemon holds its lock, which
+  then must answer (one still starting refuses them). The
+  freezer records every VM a backup pauses before it pauses it, so a pause never sticks
   (`app/backup-guard.ts`). An import records its phase; one cut off midway blocks the start until it is run again or
   `house import --abandon`. While a target (a home, a workspace's skills) is copied it is held (`app/backup-holds.ts`):
   marked first, so a launch, stop, spawn or deletion that would touch it lapses instead of waiting on the reload queue;

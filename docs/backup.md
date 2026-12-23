@@ -24,7 +24,7 @@ house export ~/backups/house.tar.gz   # or where you say
 
 Household can keep running. While a bot's files are copied, everything that writes them pauses for a moment: the bot itself and any [sideworker](../sideworkers/) working in its home. Messages wait, and a stop is applied when the copy ends. Without Household running, don't start or stop bots by hand with `msb` while an export runs: Household can't see a bot that starts and stops again within one copy.
 
-One backup or restore runs at a time, and Household doesn't start while an export without it, or a restore, is running. If an export is cut off while a bot is paused, the next start or export resumes the bot; `house doctor` says so, with the command, if that fails.
+One backup or restore runs at a time, and Household doesn't start while an export without it, a restore, or `house parked` without it is running. An export started while Household is still starting is refused: run it again once Household is up. If an export is cut off while a bot is paused, the next start or export resumes the bot; `house doctor` says so, with the command, if that fails.
 
 ## Restore or move
 
