@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, Pin, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { api, type MemoryEntry, type MemorySummary } from "../api";
 import { Dialog, useDialog } from "./dialog";
@@ -87,7 +87,7 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
   const listSeq = useRef(0);
   const readSeq = useRef(0);
 
-  const load = async (after?: string) => {
+  const load = useCallback(async (after?: string) => {
     const seq = ++listSeq.current;
     try {
       const page = await api.memories(house, pet, { query, deleted, after });
@@ -101,8 +101,8 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
     } finally {
       if (seq === listSeq.current) setLoaded(true);
     }
-  };
-  const select = async (key: string) => {
+  }, [house, pet, query, deleted]);
+  const select = useCallback(async (key: string) => {
     const seq = ++readSeq.current;
     try {
       const value = await api.memory(house, pet, key);
@@ -113,19 +113,25 @@ export function BotMemory({ house, pet }: { house: string; pet: string }) {
     } catch (e) {
       if (seq === readSeq.current) setError((e as Error).message);
     }
-  };
+  }, [house, pet]);
+  // What the list shows was searched for: read by the effect below, which a finished search must not run again.
+  const searchedNow = useRef(searched);
+  searchedNow.current = searched;
   // The list again as the search changes (a beat after the last key), and when deleted notes are asked for.
   useEffect(() => {
-    const timer = setTimeout(() => void load(), query === searched ? 0 : 250);
+    const timer = setTimeout(() => void load(), query === searchedNow.current ? 0 : 250);
     return () => clearTimeout(timer);
-  }, [house, pet, deleted, query]);
+  }, [load, query]);
   useEffect(() => {
+    // Leaving this bot: answers still on their way for it are dropped.
+    const lists = listSeq;
+    const reads = readSeq;
     void select("core");
     return () => {
-      listSeq.current++;
-      readSeq.current++;
+      lists.current++;
+      reads.current++;
     };
-  }, [house, pet]);
+  }, [select]);
 
   const core = entries.find((each) => each.key === "core");
   const tree = memoryTree(entries);

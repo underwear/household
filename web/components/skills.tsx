@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, FileCode2, FileText, Lock, Plus, RotateCcw, Trash2 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -115,7 +115,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
     api.builtinSkills().then((rows) => active && setBuiltin(rows), () => {});
     return () => { active = false; };
   }, []);
-  const files = {
+  const files = useMemo(() => ({
     list: async () => {
       if (scout) return capabilityApi.skills(house, scout);
       if (!pet) return api.skills(house);
@@ -126,7 +126,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
     read: (path: string) => scout ? capabilityApi.skill(house, scout, path) : pet ? api.petSkillFile(house, pet, path) : api.skillFile(house, path),
     save: (path: string, content: string, revision: string | null) => scout ? capabilityApi.saveSkill(house, scout, path, content, revision) : pet ? api.saveBotSkillFile(house, pet, path, content, revision) : api.saveSkillFile(house, path, content, revision),
     delete: (path: string, revision: string) => scout ? capabilityApi.deleteSkill(house, scout, path, revision) : pet ? api.deleteBotSkillFile(house, pet, path, revision) : api.deleteSkillFile(house, path, revision),
-  };
+  }), [house, pet, scout]);
   useEffect(() => {
     if (!pet && !scout) return;
     let active = true;
@@ -152,7 +152,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
   const currentSkill = file?.path.split("/")[0];
 
   /** Each skill's description, from its SKILL.md frontmatter. */
-  const describe = async (names: string[]) => {
+  const describe = useCallback(async (names: string[]) => {
     const found = await Promise.all(
       names.map((name) =>
         files.read(`${name}/SKILL.md`).then(
@@ -162,14 +162,14 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
       ),
     );
     setDescriptions((known) => ({ ...known, ...Object.fromEntries(found) }));
-  };
+  }, [files]);
   const refresh = async () => {
     const rows = await files.list();
     setEntries(rows);
     return rows;
   };
 
-  const open = async (path: string) => {
+  const open = useCallback(async (path: string) => {
     setShownBuiltin(undefined);
     const id = ++request.current;
     setBusy(true);
@@ -193,10 +193,12 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
     } finally {
       if (request.current === id) setBusy(false);
     }
-  };
+  }, [files, scope]);
 
   useEffect(() => {
     let active = true;
+    // Leaving these skills: a file still being read for them is not opened.
+    const requests = request;
     files.list().then(
       (rows) => {
         if (!active) return;
@@ -210,9 +212,9 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
     ).finally(() => active && setLoading(false));
     return () => {
       active = false;
-      request.current++;
+      requests.current++;
     };
-  }, [house, pet, scout]);
+  }, [files, describe, open]);
 
   useEffect(() => {
     if (!dirty) return;

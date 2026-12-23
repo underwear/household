@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, type WorkspaceView, type PreviewView } from "../api";
 import { botPath } from "../router";
 import { Cell, List, ListRow, Section } from "./layout";
@@ -14,9 +14,10 @@ function previewState(item: PreviewView, now: number): { tone: string; label: st
 
 /**
  * The previews of some bots, polled every 5 s, and Close for each: what a bot's Overview and a workspace's Previews
- * page both show. `load` lists them (one bot's, or every bot's in the workspace).
+ * page both show. `load` lists them (one bot's, or every bot's in the workspace); a new `load` polls anew, so it is a
+ * stable callback that changes only with what it lists.
  */
-function usePreviews(load: () => Promise<PreviewView[]>, deps: unknown[], initial: PreviewView[]) {
+function usePreviews(load: () => Promise<PreviewView[]>, initial: PreviewView[]) {
   const [items, setItems] = useState<PreviewView[]>(initial);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<string>();
@@ -30,7 +31,7 @@ function usePreviews(load: () => Promise<PreviewView[]>, deps: unknown[], initia
     void refresh();
     const timer = setInterval(() => void refresh(), 5000);
     return () => { alive = false; clearInterval(timer); };
-  }, deps);
+  }, [load]);
   const close = async (item: PreviewView) => {
     setBusy(item.id);
     try { await api.closePreview(item.house, item.pet, item.id); setItems(await load()); setError(undefined); }
@@ -85,7 +86,8 @@ export function BotPreviews({ house, pet, enabled, initial = [] }: {
   /** For a render without the API (tests). */
   initial?: PreviewView[];
 }) {
-  const { items, error, busy, now, close } = usePreviews(() => api.previews(house, pet), [house, pet], initial);
+  const load = useCallback(() => api.previews(house, pet), [house, pet]);
+  const { items, error, busy, now, close } = usePreviews(load, initial);
   if (!enabled && items.length === 0) return null;
   return (
     <Section title="Previews" hint="Links to web apps in its VM, each for 15 minutes once you approve it in chat.">
@@ -97,12 +99,13 @@ export function BotPreviews({ house, pet, enabled, initial = [] }: {
 
 /** Every bot's previews in a workspace, in one list, with whose each is. */
 export function WorkspacePreviews({ house, initial = [] }: { house: WorkspaceView; /** For a render without the API (tests). */ initial?: PreviewView[] }) {
-  const names = house.pets.filter(pet => pet.enabled !== false).map(pet => pet.name);
-  const { items, error, busy, now, close } = usePreviews(
-    async () => (await Promise.all(names.map(name => api.previews(house.name, name)))).flat(),
-    [house.name, names.join(",")],
-    initial,
+  // The enabled bots' names as one string (a bot's name has no comma): a new list of the same bots polls on.
+  const names = house.pets.filter(pet => pet.enabled !== false).map(pet => pet.name).join(",");
+  const load = useCallback(
+    async () => (await Promise.all((names ? names.split(",") : []).map(name => api.previews(house.name, name)))).flat(),
+    [house.name, names],
   );
+  const { items, error, busy, now, close } = usePreviews(load, initial);
   return (
     <Section title="Open" hint="A bot asks you in chat for each one; its link closes after 15 minutes.">
       {error && <p className="error" role="alert">{error}</p>}
