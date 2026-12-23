@@ -49,8 +49,8 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
   after the start Household checks that the bot that asked is still there and still allowed; until then deciding
   answers "Household is still starting". Its old card in the chat then says to answer
   the new card below, and a fresh card follows in the same place (when at least two minutes remain, at most three
-  times); otherwise decide on the Approvals page. A change that was being carried out when Household stopped is marked
-  **May have happened** and never runs again. Until Household's WhatsApp linked device is back online after a
+  times); otherwise decide on the Approvals page. A press on an old card's buttons says the same and decides nothing.
+  A change that was being carried out when Household stopped is marked **May have happened** and never runs again. Until Household's WhatsApp linked device is back online after a
   restart, deciding on a WhatsApp change answers that WhatsApp is not connected, and the change keeps waiting: decide
   again a minute later.
 - **A connector that's gone.** If a connector isn't available at all after a restart, its waiting changes are

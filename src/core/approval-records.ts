@@ -267,7 +267,16 @@ export const RESTART_DETAIL: Readonly<Record<RestartReason, string>> = {
   "no-blob": "Household restarted and lost what this change carries; nothing was done.",
 };
 
-const ended = (state: "cancelled" | "expired" | "unknown", reason: RestartReason): RestartFate => ({ fate: "end", state, reason, detail: RESTART_DETAIL[reason] });
+const ended = (state: "cancelled" | "expired" | "unknown", reason: RestartReason, detail: string = RESTART_DETAIL[reason]): RestartFate => ({ fate: "end", state, reason, detail });
+
+/**
+ * Why a record whose provider is not declared was cancelled, naming it by the label its connector kept with it
+ * (`data.label`, one plain line); a record without one (an email's, one from before labels) in the general words.
+ */
+export function noProviderDetail(data: unknown): string {
+  const label = typeof data === "object" && data !== null ? (data as { label?: unknown }).label : undefined;
+  return typeof label === "string" && /^[\p{L}\p{N}][\p{L}\p{N} .&'-]{0,59}$/u.test(label) ? `${label} is not available, so this change was cancelled; nothing was done.` : RESTART_DETAIL["no-provider"];
+}
 
 /**
  * What becomes of a record at a start (p2-design.md §4): an ended one stays as it is; one being prepared is cancelled;
@@ -275,7 +284,7 @@ const ended = (state: "cancelled" | "expired" | "unknown", reason: RestartReason
  * against who is placed now) only when it is this install's from the run before, unexpired, durable, its incarnation
  * known, its provider and operation at its version declared, and its blobs all there. Otherwise it ends, saying why.
  */
-export function restartFate(record: ApprovalRecord, context: RestartContext): RestartFate {
+export function restartFate(record: ApprovalRecord & { data?: unknown }, context: RestartContext): RestartFate {
   switch (record.state) {
     case "preparing":
       return ended("cancelled", "preparing");
@@ -287,7 +296,7 @@ export function restartFate(record: ApprovalRecord, context: RestartContext): Re
       if (!record.durable || record.basis === undefined) return ended("cancelled", "not-durable");
       // Who asked is checked again before it runs: a record that cannot say which life of its bot asked never does.
       if (record.incarnation === undefined) return ended("cancelled", "no-incarnation");
-      if (!context.provider(record.provider)) return ended("cancelled", "no-provider");
+      if (!context.provider(record.provider)) return ended("cancelled", "no-provider", noProviderDetail(record.data));
       if (!context.operation(record.provider, record.operation, record.operationVersion)) return ended("cancelled", "no-operation");
       if (!context.blobs(record)) return ended("cancelled", "no-blob");
       return { fate: "keep" };

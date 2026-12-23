@@ -3,7 +3,7 @@ import { HouseholdError } from "../core/errors";
 import { approvalCard, clockTime, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
 import type { ApprovalBlob, ApprovalExecutor, ApprovalOperationDescriptor, StoredCard } from "../core/approval-records";
-import { ApprovalService, decidedWhere, NOT_WORKING, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
+import { ApprovalService, decidedWhere, NOT_WORKING, waitingLine, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
 import { APPROVAL_STATES, basisOf, type ApprovalState } from "../core/approval-records";
 import { ApprovalLocked, basisPreview, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
@@ -247,10 +247,6 @@ export function closingCard(write: ConnectorWriteView, record: StoredApproval, r
 }
 
 const isWaiting = (record: StoredApproval) => record.state === "preparing" || record.state === "pending";
-
-/** What an old card of a record still waiting says: answer the fresh card this run (`run`) posted, else decide in the admin. */
-const waitingLine = (record: StoredApproval, run: string) =>
-  record.cards.some((each) => each.run === run) ? "Household restarted: answer the new card below" : "Household restarted: decide in the admin (Approvals)";
 
 /** A record's end in a word, for a card whose own words can't be built again (`bareClosing`): what its record says. */
 const BARE_END: Record<ApprovalState, string> = {
