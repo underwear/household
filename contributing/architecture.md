@@ -50,9 +50,10 @@ web (own package) ──► /api of the daemon; types from src/
   (types only: what a plugin sees of Household's contract) and `node:crypto`; everything else (zod, Household's
   error, its host IO) comes through `ctx`. Only `app/plugins.ts` imports a plugin, with a literal `import()` each;
   `app/plugin-loader.ts` holds the one computed `import()`, for a local plugin's checked entry. Core never names a
-  plugin: a plugin's id and the names it provides are counted elsewhere by `plugin-ids`, so what differs is asked of
-  its contribution. `bun run lint` adds `house/plugin-ctx-only` there (no `fetch`, Bun servers, processes, files,
-  shell or raw timers).
+  plugin: a plugin's id and the names it provides are counted elsewhere by `plugin-ids` (where code names a kind,
+  platform, feature or plugin; its context tag and tools anywhere), so what differs is asked of its contribution.
+  `bun run lint` adds `house/plugin-ctx-only` there (no `fetch`, sockets, workers or raw timers, and of `Bun` only its
+  pure helpers: no servers, processes, files or shell).
 - **app**: services and the daemon that wires them; the web API routes (`web-routes.ts`, typed by `web-views.ts`);
   MCP tools for bots (`*-tools.ts`).
 - **cli**: `cli/main.ts` and friends. Arguments in, app or infra calls out.

@@ -30,17 +30,32 @@
 //   `api-types.ts` (the response types the web and the CLI show). plugin-api-types-only counts anything in
 //   src/plugin-api that is not a type: a value import or export, a statement that runs, a type imported from
 //   outside src/core and packages.
-// - plugin-ids counts, outside the plugins, src/app/plugins.ts and the frozen migration histories (PLUGIN_ID_EXEMPT),
-//   every string literal and template without substitutions that is a bundled plugin's id, a name its manifest
-//   provides (`household.provides`: channel kinds, platforms, features, its context tag), or a tool name of its
-//   (`<id>_…`, with `-` as `_`): code that branches on a plugin instead of asking its contribution. The names come
-//   from src/plugins/*/package.json; with no plugin there the rule has nothing to count.
+// - plugin-ids counts, outside the plugins and src/app/plugins.ts (PLUGIN_ID_EXEMPT), string literals and templates
+//   without substitutions that name a bundled plugin: code that branches on a plugin instead of asking its
+//   contribution. The names come from src/plugins/*/package.json (its id and `household.provides`); with no plugin
+//   there the rule has nothing to count.
+//   - Its context tag (`household-<id>`) and its tool names (`<id>_…`, with `-` as `_`) count wherever they are: they
+//     are made for the plugin and mean nothing else.
+//   - Its id, channel kinds, platforms and features are often common words ("memory", "http"), so they count only
+//     where the code says that is what they are: the value of a property, variable, parameter or JSX attribute named
+//     for that sort of name (the name ends in kind(s), platform(s), feature(s), plugin(s) or pluginId(s), any case:
+//     `kind`, `channelKinds`, `PLATFORMS`, `HOUSE_FEATURES`), a comparison with or an assignment to one
+//     (`owner.platform === "http"`), a `case` of a switch on one, an index into one (`features["memory"]`), through
+//     arrays, `as`, `satisfies`, `?:`, `||`/`??` and literal types (`platform: "http" | "web"`). A channel kind counts
+//     where a kind is named, a platform where a platform is, a feature where a feature is; the id where any of them is
+//     (a feature plugin's switch is named by its id). So an inbox's `source.kind === "http"` is not the platform
+//     "http", and a VM's memory backing ("memory" as `root`, `backing`) is not the plugin memory. A name elsewhere (a
+//     call's argument, a list in a variable named otherwise) is not counted: the price of keeping common words out of
+//     the debt.
+//   - A line that says why it names a plugin (a `plugin-ids: <reason>` comment on the line, or on a comment line just
+//     before) is not counted.
+//   - The frozen migration histories (FROZEN_HISTORIES) are not counted: what a past step wrote stays as it was.
 // - no-commonjs-loaders: production code is ESM, and a module loader would go around the import rules. Counted:
 //   any value import of "node:module" or "module" (static, `import()`, export-from), a use of a `createRequire`
 //   imported from it by name, a run-time `import x = require(…)`, every reference to `require` (a call, a value, a
-//   declaration of that name), and every reference to a `module` the file doesn't declare (`module.require`,
-//   `module["require"]`, `const { require } = module`). Methods named `require` on other objects
-//   (`this.require(…)`, a class's `require` method) don't count.
+//   declaration of that name), Bun's `import.meta.require` (read, indexed or destructured), and every reference to a
+//   `module` the file doesn't declare (`module.require`, `module["require"]`, `const { require } = module`). Methods
+//   named `require` on other objects (`this.require(…)`, a class's `require` method) don't count.
 //
 // These rules catch honest mistakes; they are not a security boundary against code written to evade them.
 // - vendor-names counts what branches on a vendor, case-insensitive and inside longer words: identifiers
@@ -240,10 +255,22 @@ export const PLUGIN_LOADER = "src/app/plugin-loader.ts";
 export const PLUGIN_NODE_MODULES: ReadonlySet<string> = new Set(["node:crypto"]);
 /** The extensions a plugin's relative import names (a local copy is loaded by that path, so it is spelled out). */
 const PLUGIN_IMPORT_EXTENSIONS = /\.(ts|tsx|js|mjs|json|md|txt)$/;
+/** Module files a plugin does not import: CommonJS (`.cjs`, `.cts`), `.mts`, and `.jsx`, which a plugin writes as `.tsx`. */
+const PLUGIN_REFUSED_EXTENSIONS = /\.(cjs|cts|mts|jsx)$/;
 const PLUGINS = "src/plugins";
 const PLUGIN_API = "src/plugin-api";
-/** Where plugin-ids does not count: the plugins themselves, their registry, and the frozen migration histories. */
-export const PLUGIN_ID_EXEMPT: readonly string[] = [PLUGINS, PLUGIN_REGISTRY, "src/infra/config-migrations.ts", "src/infra/sqlite-schema.ts"];
+/** Where plugin-ids does not count: the plugins themselves and their registry. */
+export const PLUGIN_ID_EXEMPT: readonly string[] = [PLUGINS, PLUGIN_REGISTRY];
+/**
+ * The frozen migration histories, where plugin-ids does not count: a whole file, or the top-level lists of steps named
+ * and everything of the file they reach (the steps, what they call, the constants they read). config-migrations.ts is
+ * all history: its every function is a step or what one calls (app/migrations.ts's inbox renames included).
+ * sqlite-schema.ts also holds the live `migrate` and the owners' wiring, which are counted.
+ */
+export const FROZEN_HISTORIES: Readonly<Record<string, "all" | readonly string[]>> = {
+  "src/infra/config-migrations.ts": "all",
+  "src/infra/sqlite-schema.ts": ["MIGRATIONS", "CORE_MIGRATIONS"],
+};
 const CORE_PACKAGES = new Set(["zod", "tldts", "node:url"]);
 const ABOVE_INFRA = ["src/app", "src/cli", "src/agent-adapters", "src/channel-adapters", PLUGINS];
 const VENDORS = /telegram|slack|whatsapp|claude|codex|anthropic|openai/gi;
@@ -335,7 +362,9 @@ function importHits(file: string, sites: ImportSite[], hit: (rule: RuleId, line:
     if (ownAdapter && !under(repo, "src/core") && !under(repo, ownAdapter)) hit("adapter-imports", site.line, detail);
     if (ownPlugin) {
       const own = under(repo, ownPlugin);
-      if (own && !PLUGIN_IMPORT_EXTENSIONS.test(site.spec)) hit("plugin-imports", site.line, `${detail} without its extension`);
+      const refused = PLUGIN_REFUSED_EXTENSIONS.exec(site.spec)?.[0];
+      if (own && refused) hit("plugin-imports", site.line, `${detail}: a ${refused} file is not allowed (a plugin's modules are .ts, .tsx, .js or .mjs)`);
+      else if (own && !PLUGIN_IMPORT_EXTENSIONS.test(site.spec)) hit("plugin-imports", site.line, `${detail} without its extension`);
       else if (!own && !(site.typeOnly && under(repo, PLUGIN_API))) hit("plugin-imports", site.line, detail);
     }
     if (inPluginApi && (!site.typeOnly || !under(repo, "src/core"))) hit("plugin-api-types-only", site.line, site.typeOnly ? `types from ${detail}, outside src/core` : `a value import of ${detail}`);
@@ -370,14 +399,20 @@ function pluginApiHits(file: string, program: AstNode, src: string, hit: (rule: 
   }
 }
 
-/** The names each bundled plugin's manifest gives it (plugin-ids): name → its plugin's id, and its tools' prefixes. */
+/** What sort of name a plugin's manifest gives it, as plugin-ids reads where it stands: its id, a kind, a platform, a feature. */
+type NameSort = "id" | "kind" | "platform" | "feature";
+
+/** The names each bundled plugin's manifest gives it (plugin-ids). */
 export interface PluginNames {
-  names: ReadonlyMap<string, string>;
-  /** `<id>_`, with `-` as `_`, → the plugin's id. */
+  /** Its id, channel kinds, platforms and features → the plugin's id and what sorts of name it is there. */
+  names: ReadonlyMap<string, { plugin: string; sorts: ReadonlySet<NameSort> }>;
+  /** Its context tag → the plugin's id: counted wherever it is. */
+  tags: ReadonlyMap<string, string>;
+  /** `<id>_`, with `-` as `_`, → the plugin's id: a tool name, counted wherever it is. */
   toolPrefixes: ReadonlyMap<string, string>;
 }
 
-export const NO_PLUGIN_NAMES: PluginNames = { names: new Map(), toolPrefixes: new Map() };
+export const NO_PLUGIN_NAMES: PluginNames = { names: new Map(), tags: new Map(), toolPrefixes: new Map() };
 
 /**
  * The names of the bundled plugins under `root` (src/plugins/<id>/package.json, its `household` field): its id and
@@ -386,7 +421,8 @@ export const NO_PLUGIN_NAMES: PluginNames = { names: new Map(), toolPrefixes: ne
 export function pluginNames(root: string): PluginNames {
   const dir = join(root, PLUGINS);
   if (!existsSync(dir)) return NO_PLUGIN_NAMES;
-  const names = new Map<string, string>();
+  const names = new Map<string, { plugin: string; sorts: Set<NameSort> }>();
+  const tags = new Map<string, string>();
   const toolPrefixes = new Map<string, string>();
   // In name order: which of two plugins a clash names does not depend on the file system.
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
@@ -404,40 +440,135 @@ export function pluginNames(root: string): PluginNames {
     const id = household.id;
     const provides = (household.provides ?? {}) as Record<string, unknown>;
     if (typeof provides !== "object" || provides === null || Array.isArray(provides)) throw bad("household.provides is not an object");
-    const given: string[] = [id];
-    for (const key of ["channelKinds", "platforms", "features"]) {
+    const given: [string, NameSort | "tag"][] = [[id, "id"]];
+    for (const [key, sort] of [["channelKinds", "kind"], ["platforms", "platform"], ["features", "feature"]] as const) {
       const list = provides[key];
       if (list === undefined) continue;
       if (!Array.isArray(list) || !list.every((name) => typeof name === "string" && name)) throw bad(`household.provides.${key} is not a list of names`);
-      given.push(...list);
+      for (const name of list as string[]) given.push([name, sort]);
     }
     if (provides.contextTag !== undefined) {
       if (typeof provides.contextTag !== "string" || !provides.contextTag) throw bad("household.provides.contextTag is not a name");
-      given.push(provides.contextTag);
+      given.push([provides.contextTag, "tag"]);
     }
-    for (const name of given) {
-      const other = names.get(name);
+    for (const [name, sort] of given) {
+      const other = names.get(name)?.plugin ?? tags.get(name);
       if (other !== undefined && other !== id) throw bad(`'${name}' is plugin ${other}'s too`);
-      names.set(name, id);
+      if (sort === "tag") tags.set(name, id);
+      else names.set(name, { plugin: id, sorts: new Set([...(names.get(name)?.sorts ?? []), sort]) });
     }
     toolPrefixes.set(`${id.replaceAll("-", "_")}_`, id);
   }
-  return { names, toolPrefixes };
+  return { names, tags, toolPrefixes };
+}
+
+/** The sort of plugin name a property, variable or parameter of this name holds (`kind`, `channelKinds`, `PLATFORMS`, `pluginId`), if any. */
+function sortNamedBy(name: string | undefined): NameSort | undefined {
+  const words = name?.toLowerCase().replaceAll("_", "");
+  if (words === undefined) return undefined;
+  if (/kinds?$/.test(words)) return "kind";
+  if (/platforms?$/.test(words)) return "platform";
+  if (/features?$/.test(words)) return "feature";
+  if (/plugin(id)?s?$/.test(words)) return "id";
+  return undefined;
+}
+
+/** The name of what an expression reads (`kind`, `owner.platform`, `x?.["feature"]`, `channel!.kind`). */
+function nameRead(node: AstNode | null | undefined): string | undefined {
+  switch (node?.type) {
+    case "Identifier": return node.name;
+    case "MemberExpression": return memberName(node);
+    case "ChainExpression":
+    case "TSNonNullExpression":
+    case "ParenthesizedExpression": return nameRead(node.expression);
+    default: return undefined;
+  }
+}
+
+/** A property's, field's or type member's key, when it is static. */
+const keyOf = (node: AstNode) => (node.computed ? staticString(node.key) : node.key?.type === "Identifier" ? node.key.name : staticString(node.key));
+
+/** Nodes a name passes through on its way to what names it: arrays, casts, `?:` and `||`, literal and union types. */
+const TRANSPARENT = new Set(["ArrayExpression", "TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "ParenthesizedExpression", "LogicalExpression", "TSLiteralType", "TSUnionType", "TSTupleType", "TSTypeAnnotation"]);
+
+/**
+ * What names the literal at the end of `path` (the root first): the property, variable, parameter or attribute whose
+ * value it is, what it is compared with or assigned to, the switch it is a case of, the object it indexes.
+ */
+function namedBy(path: readonly AstNode[]): string | undefined {
+  let child = path.at(-1)!;
+  for (let i = path.length - 2; i >= 0; i--) {
+    const parent = path[i]!;
+    if (TRANSPARENT.has(parent.type) || (parent.type === "ConditionalExpression" && parent.test !== child)) {
+      child = parent;
+      continue;
+    }
+    switch (parent.type) {
+      case "Property": return parent.value === child ? keyOf(parent) : undefined;
+      case "PropertyDefinition":
+      case "AccessorProperty":
+      case "TSPropertySignature": return parent.value === child || parent.typeAnnotation === child ? keyOf(parent) : undefined;
+      case "Identifier": return parent.typeAnnotation === child ? parent.name : undefined; // a variable's or parameter's type
+      case "VariableDeclarator": return parent.init === child ? nameRead(parent.id) : undefined;
+      case "AssignmentPattern":
+      case "AssignmentExpression": return parent.right === child ? nameRead(parent.left) : undefined;
+      case "BinaryExpression": return ["===", "!==", "==", "!="].includes(parent.operator) ? nameRead(parent.left === child ? parent.right : parent.left) : undefined;
+      case "SwitchCase": return parent.test === child ? nameRead(path[i - 1]?.discriminant) : undefined;
+      case "MemberExpression": return parent.computed && parent.property === child ? nameRead(parent.object) : undefined;
+      case "JSXAttribute": return parent.value === child && parent.name?.type === "JSXIdentifier" ? parent.name.name : undefined;
+      default: return undefined;
+    }
+  }
+  return undefined;
+}
+
+/** The top-level statements of a frozen history (FROZEN_HISTORIES): those of `roots` and all they reach by name. */
+function frozenStatements(program: AstNode, roots: readonly string[]): Set<AstNode> {
+  const declared = new Map<string, AstNode>();
+  for (const statement of program.body as AstNode[]) {
+    const declaration = statement.type === "ExportNamedDeclaration" && statement.declaration ? statement.declaration : statement;
+    if (declaration.type === "VariableDeclaration") for (const d of declaration.declarations as AstNode[]) for (const name of patternNames(d.id)) declared.set(name, statement);
+    if ((declaration.type === "FunctionDeclaration" || declaration.type === "ClassDeclaration") && declaration.id) declared.set(declaration.id.name, statement);
+  }
+  const frozen = new Set<AstNode>();
+  const queue = roots.flatMap((name) => declared.get(name) ?? []);
+  const reach = (node: AstNode) => {
+    if (node.type === "Identifier" && declared.has(node.name)) queue.push(declared.get(node.name)!);
+    for (const child of children(node)) reach(child);
+  };
+  for (let statement = queue.pop(); statement; statement = queue.pop()) {
+    if (frozen.has(statement)) continue;
+    frozen.add(statement);
+    reach(statement);
+  }
+  return frozen;
 }
 
 /** Literals that name a bundled plugin outside it (plugin-ids). */
 function pluginIdHits(file: string, program: AstNode, specifiers: Set<AstNode>, src: string, plugins: PluginNames, hit: (rule: RuleId, line: number, detail: string) => void) {
-  if (plugins.names.size === 0 || PLUGIN_ID_EXEMPT.some((exempt) => under(file, exempt))) return;
-  const owner = (text: string) => plugins.names.get(text) ?? [...plugins.toolPrefixes].find(([prefix]) => text.startsWith(prefix) && text.length > prefix.length)?.[1];
-  const count = (node: AstNode, text: string) => {
-    const id = owner(text);
-    if (id !== undefined) hit("plugin-ids", lineAt(src, node.start), `${JSON.stringify(text)}: plugin ${id}'s`);
+  const history = FROZEN_HISTORIES[file];
+  if ((plugins.names.size === 0 && plugins.tags.size === 0) || PLUGIN_ID_EXEMPT.some((exempt) => under(file, exempt)) || history === "all") return;
+  const frozen = history ? frozenStatements(program, history) : new Set<AstNode>();
+  const lines = src.split("\n");
+  const marked = (line: number) => /plugin-ids:\s*\S/.test(lines[line - 1] ?? "") || (!!lines[line - 2]?.trim().startsWith("//") && /plugin-ids:\s*\S/.test(lines[line - 2]!));
+  const count = (path: readonly AstNode[], text: string) => {
+    const node = path.at(-1)!;
+    const name = plugins.names.get(text);
+    const sort = name && sortNamedBy(namedBy(path));
+    const plugin = plugins.tags.get(text)
+      ?? [...plugins.toolPrefixes].find(([prefix]) => text.startsWith(prefix) && text.length > prefix.length)?.[1]
+      ?? (sort && (name.sorts.has(sort) || name.sorts.has("id")) ? name.plugin : undefined);
+    const line = lineAt(src, node.start);
+    if (plugin !== undefined && !marked(line)) hit("plugin-ids", line, `${JSON.stringify(text)}: plugin ${plugin}'s`);
   };
+  const path: AstNode[] = [];
   const visit = (node: AstNode) => {
-    if (specifiers.has(node)) return;
-    if (node.type === "Literal" && typeof node.value === "string") count(node, node.value);
-    else if (node.type === "TemplateLiteral" && node.expressions.length === 0) count(node, node.quasis[0]?.value.cooked ?? "");
+    if (specifiers.has(node) || frozen.has(node)) return;
+    path.push(node);
+    if (node.type === "Literal" && typeof node.value === "string") count(path, node.value);
+    else if (node.type === "TemplateLiteral" && node.expressions.length === 0) count(path, node.quasis[0]?.value.cooked ?? "");
     for (const child of children(node)) visit(child);
+    path.pop();
   };
   visit(program);
 }
@@ -507,6 +638,8 @@ function stateHits(program: AstNode, src: string, hit: (rule: RuleId, line: numb
   for (const [name, line] of collections) if (mutated.has(name)) hit("module-mutable-state", line, `module-level ${name} is changed at run time`);
 }
 
+const isImportMeta = (node: AstNode | null | undefined) => node?.type === "MetaProperty" && node.meta.name === "import" && node.property.name === "meta";
+
 const NON_COMPUTED_KEYS = new Set(["Property", "MethodDefinition", "PropertyDefinition", "AccessorProperty", "TSPropertySignature", "TSMethodSignature"]);
 const MODULE_PACKAGES = new Set(["node:module", "module"]);
 
@@ -547,6 +680,11 @@ function loaderHits(program: AstNode, sites: ImportSite[], src: string, hit: (ru
     if (node === skip || node.type === "ImportDeclaration") return;
     if (node.type === "TSImportEqualsDeclaration" && node.importKind !== "type" && node.moduleReference?.type === "TSExternalModuleReference") report(node, "import = require");
     if (node.type === "Identifier" && (node.name === "require" || createRequireNames.has(node.name) || (freeModule && node.name === "module"))) report(node, `uses ${node.name}`);
+    // Bun's `import.meta.require` (`import.meta["require"]`, `const { require: load } = import.meta`) is require too.
+    if (node.type === "MemberExpression" && isImportMeta(node.object) && memberName(node) === "require") report(node, "uses import.meta.require");
+    if (node.type === "VariableDeclarator" && isImportMeta(node.init) && node.id.type === "ObjectPattern") {
+      for (const p of node.id.properties as AstNode[]) if (p.type === "Property" && (p.computed ? staticString(p.key) : p.key.name ?? p.key.value) === "require") report(p, "uses import.meta.require");
+    }
     // A method or property name (`this.require`, `private require(…)`) is not the loader.
     const name = node.type === "MemberExpression" && !node.computed ? node.property : NON_COMPUTED_KEYS.has(node.type) && !node.computed ? node.key : undefined;
     for (const child of children(node)) visit(child, node.type === "Property" && node.shorthand ? undefined : name);

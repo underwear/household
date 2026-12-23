@@ -194,6 +194,10 @@ describe("plugins", () => {
       'import { words } from "./sub/words.ts";',
       'import type { Store } from "../../infra/memory-store.ts";',
       'import { serve } from "bun";',
+      'import { legacy } from "./legacy.cjs";',
+      'import type { T2 } from "./types.cts";',
+      'import { m } from "./module.mts";',
+      'import { View } from "./view.jsx";',
       "",
     ].join("\n");
     expect(checkFile("src/plugins/memory/daemon.ts", src).map((h) => `${h.rule} ${h.line} ${h.detail}`)).toEqual([
@@ -207,6 +211,10 @@ describe("plugins", () => {
       "plugin-imports 12 ./types without its extension",
       "plugin-imports 14 ../../infra/memory-store.ts",
       "plugin-imports 15 bun",
+      "plugin-imports 16 ./legacy.cjs: a .cjs file is not allowed (a plugin's modules are .ts, .tsx, .js or .mjs)",
+      "plugin-imports 17 ./types.cts: a .cts file is not allowed (a plugin's modules are .ts, .tsx, .js or .mjs)",
+      "plugin-imports 18 ./module.mts: a .mts file is not allowed (a plugin's modules are .ts, .tsx, .js or .mjs)",
+      "plugin-imports 19 ./view.jsx: a .jsx file is not allowed (a plugin's modules are .ts, .tsx, .js or .mjs)",
     ]);
     expect(rules(checkFile("src/plugins/memory/sub/words.ts", 'import { store } from "../store.ts";\nimport { x } from "..";\n'))).toEqual(["plugin-imports 2"]);
     expect(checkFile("src/plugins/memory/daemon.ts", src).some((h) => h.rule === "adapter-registry-only")).toBe(false);
@@ -265,43 +273,125 @@ describe("plugins", () => {
     ]);
   });
 
-  test("plugin-ids: a bundled plugin's id, what it provides and its tool names, named outside it, count", () => {
-    const manifest = (id: string, provides: object) => JSON.stringify({ name: `household-plugin-${id}`, version: "1.0.0", household: { id, provides } });
+  // The pilots' manifests as they will be: memory (an id, a context tag, memory_* tools) and http-channel (the
+  // platform "http", the kind "http-endpoint", the legacy feature httpChannels).
+  const pilotManifest = (id: string, provides: object) => JSON.stringify({ name: `household-plugin-${id}`, version: "1.0.0", household: { id, provides } });
+  const pilots = {
+    "src/plugins/http-channel/package.json": pilotManifest("http-channel", { channelKinds: ["http-endpoint"], platforms: ["http"], features: ["httpChannels"] }),
+    "src/plugins/memory/package.json": pilotManifest("memory", { contextTag: "household-memory", switch: { label: "Memory" } }),
+    "src/plugins/notes/readme.md": "a folder without a manifest has no names\n",
+  };
+  /** `file:line "name": plugin id's`, each hit once (--list prints them; the failure repeats them under its rule). */
+  const pluginIdLines = (files: Record<string, string>) => {
+    const { output } = runCli(["--list"], tree({ ...pilots, ...files }));
+    return [...new Set(output.split("\n").filter((line) => /^(src|web)\/.*:\d+ /.test(line.trim())).map((line) => line.trim()))];
+  };
+
+  test("plugin-ids: a plugin's id, kinds, platforms and features count where the code says what they are; its tag and tool names anywhere", () => {
     const root = tree({
-      "src/plugins/http-channel/package.json": manifest("http-channel", { channelKinds: ["http-endpoint"], platforms: ["http"], features: ["httpChannels"] }),
-      "src/plugins/memory/package.json": manifest("memory", { contextTag: "household-memory", switch: { label: "Memory" } }),
-      "src/plugins/notes/readme.md": "a folder without a manifest has no names\n",
-      "src/cli/endpoints.ts": [
-        'const KIND = "http-endpoint";',
-        "export const on = (f: Record<string, boolean>) => f[`httpChannels`] && f.memory;",
+      ...pilots,
+      "src/core/places.ts": [
+        'export const owner = { platform: "http", id: "x" };',
+        'export const provider = { kind: "memory" };',
+        'export const PLATFORMS = ["web", "http"] as const;',
+        'export const isEndpoint = (channel: { kind: string }) => channel.kind === "http-endpoint";',
+        'export const on = (features: Record<string, boolean>) => features["httpChannels"];',
+        "export function label(channel: { kind: string }) {",
+        "  switch (channel.kind) {",
+        '    case "http-endpoint": return "endpoint";',
+        "    default: return channel.kind;",
+        "  }",
+        "}",
+        'export type Owner = { platform: "http" | "web"; feature?: "memory" };',
         'export const tool = "memory_set";',
-        'export const plugin = "http-channel";',
-        'export const prose = "an http-endpoint answers";',
-        'export const tag = "household-memory";',
-        'export const other = "memoryMiB";',
-        "export const t = `${KIND}-x`;",
-        'import type { E } from "../plugins/memory/api-types.ts";',
+        'export const tag = block("household-memory");',
+        'export function open(c: { kind: string }, { platform = "http" } = {}) { c.kind = "http-endpoint"; return platform; }',
+        'export const pluginId = flag ? "http-channel" : undefined;',
+        'export const kinds = ["http-endpoint" satisfies string];',
+        'export const by = { plugin: "memory" };',
         "",
       ].join("\n"),
-      "src/plugins/memory/daemon.ts": 'export const id = "memory";\nexport const tool = "memory_set";\n',
-      "src/app/plugins.ts": 'export const ids = ["memory", "http-channel"];\n',
-      "src/infra/config-migrations.ts": 'export const kind = "http-endpoint";\n',
-      "src/infra/sqlite-schema.ts": 'export const tag = "memory";\n',
-      "web/channels.tsx": 'export const offered = (kind: string) => kind !== "http-endpoint" ? <b>http</b> : null;\n',
+      "web/owner.tsx": 'export const o = <Owner platform="http" />;\n',
+      "src/plugins/memory/daemon.ts": 'export const id = { plugin: "memory" };\nexport const tool = "memory_set";\n',
+      "src/app/plugins.ts": 'export const ids = [{ plugin: "memory" }, { plugin: "http-channel" }];\n',
     });
     const { code, output } = runCli(["--list"], root);
     expect(code).toBe(1);
-    // --list prints each hit once; the failure repeats them under its rule.
     const lines = [...new Set(output.split("\n").filter((line) => /^(src|web)\/.*:\d+ /.test(line.trim())).map((line) => line.trim()))];
     expect(lines).toEqual([
-      'src/cli/endpoints.ts:1  "http-endpoint": plugin http-channel\'s',
-      'src/cli/endpoints.ts:2  "httpChannels": plugin http-channel\'s',
-      'src/cli/endpoints.ts:3  "memory_set": plugin memory\'s',
-      'src/cli/endpoints.ts:4  "http-channel": plugin http-channel\'s',
-      'src/cli/endpoints.ts:6  "household-memory": plugin memory\'s',
-      'web/channels.tsx:1  "http-endpoint": plugin http-channel\'s',
+      'src/core/places.ts:1  "http": plugin http-channel\'s',
+      'src/core/places.ts:2  "memory": plugin memory\'s',
+      'src/core/places.ts:3  "http": plugin http-channel\'s',
+      'src/core/places.ts:4  "http-endpoint": plugin http-channel\'s',
+      'src/core/places.ts:5  "httpChannels": plugin http-channel\'s',
+      'src/core/places.ts:8  "http-endpoint": plugin http-channel\'s',
+      'src/core/places.ts:12  "http": plugin http-channel\'s',
+      'src/core/places.ts:12  "memory": plugin memory\'s',
+      'src/core/places.ts:13  "memory_set": plugin memory\'s',
+      'src/core/places.ts:14  "household-memory": plugin memory\'s',
+      'src/core/places.ts:15  "http": plugin http-channel\'s',
+      'src/core/places.ts:15  "http-endpoint": plugin http-channel\'s',
+      'src/core/places.ts:16  "http-channel": plugin http-channel\'s',
+      'src/core/places.ts:17  "http-endpoint": plugin http-channel\'s',
+      'src/core/places.ts:18  "memory": plugin memory\'s',
+      'web/owner.tsx:1  "http": plugin http-channel\'s',
     ]);
     expect(output).toContain("plugin-ids: Core code names no plugin");
+  });
+
+  test("plugin-ids: the same words in other meanings don't count: a VM's memory, an inbox's http kind, a tab, a verb", () => {
+    // Today's code, as it is: none of it names the memory or the http-channel plugin.
+    expect(pluginIdLines({
+      "src/core/metrics.ts": [
+        'import { z } from "zod";',
+        'export const root = z.enum(["disk", "memory"]).nullable().optional();',
+        'export interface MetricSample { root?: "disk" | "memory" | null }',
+        'export const note = (backing: "disk" | "memory" | null) => backing === "memory" ? "in memory" : "on disk";',
+        "",
+      ].join("\n"),
+      "src/core/house-inboxes.ts": 'import { z } from "zod";\nexport const source = z.strictObject({ kind: z.literal("http"), url: z.string() });\n',
+      "src/infra/inbox-pollers.ts": 'export const poll = (source: { kind: string }) => source.kind === "http" ? "GET" : "IMAP";\n',
+      "web/inboxes.tsx": 'export const kinds = [{ value: "http", label: "Custom HTTP" }];\nexport const hint = (kind: string) => kind === "http" ? "GET" : "";\n',
+      "src/cli/commands.ts": 'export const isMemory = (verb: string) => verb === "memory";\nexport const budget = { cpus: 2, memory: "4G" };\n',
+      "web/router.ts": 'export const BOT_TABS = ["overview", "memory"] as const;\n',
+    })).toEqual([]);
+  });
+
+  test("plugin-ids: a line that says why it names a plugin is not counted; a marker without a reason is", () => {
+    expect(pluginIdLines({
+      "src/app/owners.ts": [
+        'export const a = { platform: "http" }; // plugin-ids: owners kept from before the plugin, by their platform',
+        "// plugin-ids: the endpoint's kind, to say which channels went with it",
+        'export const b = { kind: "http-endpoint" };',
+        'export const c = { platform: "http" }; // plugin-ids:',
+        'export const d = { platform: "http" };',
+        "",
+      ].join("\n"),
+    })).toEqual([
+      'src/app/owners.ts:4  "http": plugin http-channel\'s',
+      'src/app/owners.ts:5  "http": plugin http-channel\'s',
+    ]);
+  });
+
+  test("plugin-ids: the frozen histories are not counted: config-migrations.ts whole, sqlite-schema.ts's steps and what they reach", () => {
+    const schema = [
+      'const KIND = "http-endpoint";',
+      'function step(db: Db) { db.run("x", { platform: "http" }, KIND); }',
+      'const MIGRATIONS = ["CREATE TABLE a (kind TEXT)", step];',
+      'export const CORE_MIGRATIONS = [(db: Db) => db.run("y", { plugin: "memory" })];',
+      'export function migrate(db: Db) { for (const m of MIGRATIONS) m(db); return { owner: { plugin: "memory" } }; }',
+      'export const live = { kind: "http-endpoint" };',
+      "",
+    ].join("\n");
+    expect(pluginIdLines({
+      "src/infra/sqlite-schema.ts": schema,
+      "src/infra/config-migrations.ts": 'export const kind = "http-endpoint";\nexport function now() { return { platform: "http" }; }\n',
+    })).toEqual([
+      'src/infra/sqlite-schema.ts:5  "memory": plugin memory\'s',
+      'src/infra/sqlite-schema.ts:6  "http-endpoint": plugin http-channel\'s',
+    ]);
+    // The same text anywhere else is counted whole.
+    expect(pluginIdLines({ "src/infra/other-schema.ts": schema }).length).toBe(5);
   });
 
   test("plugin-ids: with no bundled plugin the rule counts nothing; a manifest that is not one stops the check with its file", () => {
@@ -457,6 +547,18 @@ describe("module loaders", () => {
       'const m = await import(`module`);',
     ].join("\n");
     expect(loaderHits(src)).toEqual(["1 imports node:module", "2 imports module", "4 imports node:module", "5 imports module"]);
+  });
+
+  test("Bun's import.meta.require counts, read, indexed or destructured; import.meta's other members don't", () => {
+    const src = [
+      'const a = import.meta.require("../agent-adapters/x");',
+      'const b = import.meta["require"]("../channel-adapters/y");',
+      "const { require: load } = import.meta;",
+      "const { require } = import.meta;",
+      "const load2 = import.meta.require;",
+      'export const here = [import.meta.url, import.meta.dir, import.meta.resolve("./x"), import.meta.main];',
+    ].join("\n");
+    expect(loaderHits(src)).toEqual(["1 uses import.meta.require", "2 uses import.meta.require", "3 uses import.meta.require", "4 uses import.meta.require", "5 uses import.meta.require"]);
   });
 
   test("a free module identifier counts; a declared one doesn't", () => {

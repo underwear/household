@@ -237,6 +237,58 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
       "export const hash = Bun.hash(\"x\");",
       "",
     ].join("\n"),
+    "src/plugins/demo/reached.ts": [
+      "const f = fetch;",
+      'export const all = ["https://example.com"].map(fetch);',
+      "const g = globalThis;",
+      "g.setInterval(() => {}, 10);",
+      "const B = Bun;",
+      'B.file("/etc/hosts");',
+      'await globalThis.Bun.write("/tmp/x", "x");',
+      "await Bun.sql`select 1`;",
+      "export const s3 = new Bun.S3Client();",
+      "export const r = Bun.redis;",
+      'await Bun.dns.lookup("example.com");',
+      'export const files = new Bun.Glob("*").scanSync();',
+      'export const w = new Worker("./w.ts");',
+      "await Bun.sleep(10);",
+      'export const sw = new SharedWorker("./w.ts");',
+      'export const bc = new BroadcastChannel("x");',
+      "export const xhr = new XMLHttpRequest();",
+      'export const es = new EventSource("https://example.com");',
+      'export const serve = Bun["serve"];',
+      'await self.fetch("https://example.com");',
+      "window.setTimeout(() => {}, 10);",
+      'export const gf = globalThis["fetch"];',
+      "const me = self;",
+      "const { fetch: fx, structuredClone } = globalThis;",
+      "const { hash, ...rest } = Bun;",
+      'export const has = typeof setImmediate === "function";',
+      "export const env = Bun.env;",
+      "export const any = globalThis[name];",
+      "export const opt = Bun?.spawn;",
+      "export { f, B, me, fx, structuredClone, hash, rest };",
+      "",
+    ].join("\n"),
+    "src/plugins/demo/pure.ts": [
+      'export const h = new Bun.CryptoHasher("sha256").update("x").digest("hex");',
+      'export const e = Bun.escapeHTML("<b>") + Bun.inspect({}) + Bun.stringWidth("x");',
+      "export const same = Bun.deepEquals({}, {}) && Bun.nanoseconds() > 0;",
+      'export const g = globalThis.Bun.hash("x");',
+      "export const c = globalThis.structuredClone({ a: 1 });",
+      'export const u = [new URL("https://example.com"), new Response("x"), crypto.randomUUID()];',
+      "const { hash, escapeHTML } = Bun;",
+      "type Fetch = typeof fetch;",
+      "type Serve = typeof Bun.serve;",
+      "export const timer = (ctx: { timers: { interval(fn: () => void, ms: number): void } }) => ctx.timers.interval(() => {}, 1);",
+      "export class Client { fetch() { return 1; } setTimeout = 2; }",
+      "export const o = { fetch: 1, Bun: 2, globalThis: 3 };",
+      "export const m = new Client().fetch() + o.Bun + o.globalThis;",
+      "export function inner(self: { fetch(): void }, Worker: string, fetch: () => void) { self.fetch(); fetch(); return Worker; }",
+      "export type { Fetch, Serve };",
+      "export { hash, escapeHTML };",
+      "",
+    ].join("\n"),
     "src/plugins/demo/daemon.test.ts": 'setTimeout(() => {}, 1);\nexport const a = await fetch("https://example.com");\n',
     "src/app/timers.ts": 'setTimeout(() => {}, 10);\nexport const a = await fetch("https://example.com");\n',
   };
@@ -321,6 +373,24 @@ describe("project rules (scripts/oxlint-plugin.mjs, scoped by .oxlintrc.json)", 
     const message = hits.find((h) => h.file === "src/plugins/demo/daemon.ts" && h.rule === "house/plugin-ctx-only")!.detail;
     expect(message).toStartWith("fetch in a plugin goes around what Household tracks for it");
     expect(message).toContain("ctx.timers for timers, ctx.net.listen for a listening port");
+  });
+
+  test("plugin-ctx-only: any reference to them, copied, passed, through a global object, and every member of Bun but its pure helpers", () => {
+    expect(at("src/plugins/demo/reached.ts", "house/plugin-ctx-only")).toEqual(
+      [1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29].map((line) => `house/plugin-ctx-only ${line}`),
+    );
+    const detail = (line: number) => hits.find((h) => h.file === "src/plugins/demo/reached.ts" && h.rule === "house/plugin-ctx-only" && h.line === line)!.detail;
+    expect(detail(3)).toStartWith("globalThis used as a value in a plugin");
+    expect(detail(5)).toStartWith("Bun used as a value in a plugin");
+    expect(detail(7)).toStartWith("globalThis.Bun.write in a plugin");
+    expect(detail(19)).toStartWith("Bun[…] in a plugin");
+    expect(detail(24)).toStartWith("globalThis.fetch in a plugin");
+    expect(detail(25)).toStartWith("Bun destructured with a computed key or a rest in a plugin");
+    expect(detail(1)).toContain("Of Bun, only its pure helpers (Bun.hash, Bun.CryptoHasher");
+  });
+
+  test("plugin-ctx-only: Bun's pure helpers, a global object's other members, types, shadowing names and property names don't count", () => {
+    expect(at("src/plugins/demo/pure.ts")).toEqual([]);
   });
 
   test("plugin-ctx-only: the daemon's own rules hold in a plugin too (the environment, the console)", () => {

@@ -13,8 +13,12 @@
 // by design: a value copied into another name or reached through a global object (`const env = process.env; env.X`,
 // `const { env } = process`, `globalThis.process.env.X`, `const log = console.log`) or handed to a callback
 // (`import("node:child_process").then((m) => m.execSync(…))`) is not followed; `require` and `import x = require(…)`
-// are left to no-commonjs-loaders in scripts/check-repo-rules.ts. An inline `oxlint-disable` comment would hide a
-// hit from these rules, so scripts/lint.ts counts those comments in the ratchet as well (lint/inline-disable).
+// are left to no-commonjs-loaders in scripts/check-repo-rules.ts. house/plugin-ctx-only is stricter, as what a
+// plugin may reach is a short list: it reports every reference to the globals it watches (a copy and a callback
+// included) and `globalThis`, `self`, `window` and `Bun` used as a value, so no copy is left to follow; modules are
+// plugin-imports' (scripts/check-repo-rules.ts), which keeps a plugin's to node:crypto. An inline `oxlint-disable`
+// comment would hide a hit from these rules, so scripts/lint.ts counts those comments in the ratchet as well
+// (lint/inline-disable).
 
 /** Modules whose exports block, and which: `import { execSync }`, `cp.spawnSync(…)`, `import { spawnSync } from "bun"`. */
 const BLOCKING = new Map([
@@ -282,48 +286,97 @@ const noTsDirective = {
   },
 };
 
-/** Globals a plugin reaches the host with only through ctx (house/plugin-ctx-only). */
-const PLUGIN_GLOBALS = new Set(["fetch", "setTimeout", "setInterval", "setImmediate", "WebSocket", "XMLHttpRequest", "EventSource"]);
-/** `Bun.x` a plugin reaches the host with only through ctx: servers, sockets, processes, files, the shell. */
-// Bun.spawnSync is no-blocking-child-process's already.
-const PLUGIN_BUN = new Set(["serve", "listen", "connect", "udpSocket", "spawn", "file", "write", "$", "plugin"]);
+/** Globals a plugin reaches the host with only through ctx (house/plugin-ctx-only): network, timers, workers. */
+const PLUGIN_GLOBALS = new Set([
+  "fetch", "setTimeout", "setInterval", "setImmediate",
+  "WebSocket", "XMLHttpRequest", "EventSource", "Worker", "SharedWorker", "BroadcastChannel",
+]);
+/**
+ * The members of `Bun` a plugin may read: pure helpers that reach nothing outside the plugin (hashing, escaping,
+ * comparing, formatting, parsing, the clock). Every other member (servers, sockets, processes, files, the shell, SQL,
+ * S3, Redis, DNS, globs, sleep, the environment) is reported, and so are a computed member and `Bun` as a value.
+ */
+const PLUGIN_BUN_PURE = new Set([
+  "hash", "CryptoHasher", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "MD4", "MD5",
+  "escapeHTML", "deepEquals", "deepMatch", "inspect", "nanoseconds", "stringWidth", "stripANSI", "peek",
+  "semver", "TOML", "randomUUIDv7", "version", "revision",
+]);
+/** The global objects: a member read of one is the global of that name; one used as a value reaches them all. */
+const GLOBAL_OBJECTS = new Set(["globalThis", "self", "window"]);
+const PLUGIN_WATCHED = new Set([...PLUGIN_GLOBALS, ...GLOBAL_OBJECTS, "Bun"]);
+
+/**
+ * Every reference to a global, not shadowed by a binding of the file, whose name `names` has: its identifier. Type
+ * positions (`typeof fetch` in a type) are not references to the value.
+ */
+function globalReferences(context, names) {
+  const found = [];
+  for (const scope of context.sourceCode.scopeManager.scopes) {
+    for (const ref of scope.references) {
+      const id = ref.identifier;
+      if (!names.has(id.name) || (ref.resolved && ref.resolved.defs.length > 0)) continue;
+      if (id.parent?.type === "TSTypeQuery" || id.parent?.type === "TSQualifiedName") continue;
+      found.push(id);
+    }
+  }
+  return found;
+}
+
+/** `node` is the object `parent` reads a member of (`node.x`, `node["x"]`, `node?.x`). */
+const isObjectOf = (parent, node) => parent?.type === "MemberExpression" && parent.object === node;
 
 const pluginCtxOnly = {
   meta: { type: "problem", docs: { description: "A plugin reaches the host (network, files, processes, timers) only through ctx." } },
   create(context) {
     const report = (node, name) => context.report({
       node,
-      message: `${name} in a plugin goes around what Household tracks for it: what it opens is not closed when the plugin is turned off, and its traffic and files are nobody's to account for. Use ctx: ctx.timers for timers, ctx.net.listen for a listening port. A plugin has no outbound network, files or processes of its own (there is no ctx.http: where traffic may go is the gateway's call) (AGENTS.md, Layers).`,
+      message: `${name} in a plugin goes around what Household tracks for it: what it opens is not closed when the plugin is turned off, and its traffic and files are nobody's to account for. Use ctx: ctx.timers for timers, ctx.net.listen for a listening port. A plugin has no outbound network, files or processes of its own (there is no ctx.http: where traffic may go is the gateway's call). Of Bun, only its pure helpers (Bun.hash, Bun.CryptoHasher, Bun.escapeHTML, Bun.deepEquals, …) are a plugin's (AGENTS.md, Layers).`,
     });
-    /** A global of `names` (not shadowed), as `x` or `globalThis.x`: its name, else undefined. */
-    const globalName = (node, names) => {
-      if (node.type === "Identifier" && names.has(node.name) && variableOf(context, node) === null) return node.name;
-      if (node.type === "MemberExpression" && isGlobal(context, node.object, "globalThis")) {
-        const name = propertyName(node);
-        if (name && names.has(name)) return `globalThis.${name}`;
+    /**
+     * What `name`, the global that `node` evaluates to, is used for; reports it when that reaches the host. A member
+     * of a global object is the global of that name, followed on; a destructured one too.
+     */
+    const check = (node, name, shown) => {
+      const parent = node.parent;
+      if (GLOBAL_OBJECTS.has(name)) {
+        if (isObjectOf(parent, node)) {
+          const member = propertyName(parent);
+          if (member === undefined) report(parent, `${shown}[…]`);
+          else check(parent, member, `${shown}.${member}`);
+        } else if (parent?.type === "VariableDeclarator" && parent.init === node && parent.id.type === "ObjectPattern") {
+          destructured(parent.id, shown, (key, property) => {
+            if (PLUGIN_GLOBALS.has(key)) report(property, `${shown}.${key}`);
+            else if (key === "Bun" || GLOBAL_OBJECTS.has(key)) report(property, `${shown}.${key} used as a value`);
+          });
+        } else report(node, `${shown} used as a value`);
+        return;
       }
-      return undefined;
+      if (PLUGIN_GLOBALS.has(name)) {
+        report(node, shown);
+        return;
+      }
+      if (name !== "Bun") return; // any other global, `globalThis.structuredClone` say
+      if (isObjectOf(parent, node)) {
+        const member = parent.computed ? undefined : propertyName(parent);
+        if (member === undefined) report(parent, `${shown}[…]`);
+        else if (!PLUGIN_BUN_PURE.has(member)) report(parent, `${shown}.${member}`);
+      } else if (parent?.type === "VariableDeclarator" && parent.init === node && parent.id.type === "ObjectPattern") {
+        destructured(parent.id, shown, (key, property) => {
+          if (!PLUGIN_BUN_PURE.has(key)) report(property, `${shown}.${key}`);
+        });
+      } else report(node, `${shown} used as a value`);
+    };
+    /** Each key of `const { a, b: c } = x`; a computed key or a rest element is reported, as `x` whole. */
+    const destructured = (pattern, shown, each) => {
+      for (const property of pattern.properties) {
+        const key = keyName(property);
+        if (key === undefined || property.computed) report(property, `${shown} destructured with a computed key or a rest`);
+        else each(key, property);
+      }
     };
     return {
-      CallExpression(node) {
-        const name = globalName(node.callee, PLUGIN_GLOBALS);
-        if (name) report(node, name);
-      },
-      NewExpression(node) {
-        const name = globalName(node.callee, PLUGIN_GLOBALS);
-        if (name) report(node, `new ${name}`);
-      },
-      MemberExpression(node) {
-        const name = propertyName(node);
-        if (name && PLUGIN_BUN.has(name) && isGlobal(context, node.object, "Bun")) report(node, `Bun.${name}`);
-      },
-      // const { serve } = Bun
-      VariableDeclarator(node) {
-        if (node.id.type !== "ObjectPattern" || !isGlobal(context, node.init, "Bun")) return;
-        for (const p of node.id.properties) {
-          const name = keyName(p);
-          if (name && PLUGIN_BUN.has(name)) report(p, `Bun.${name}`);
-        }
+      "Program:exit"() {
+        for (const id of globalReferences(context, PLUGIN_WATCHED)) check(id, id.name, id.name);
       },
     };
   },
