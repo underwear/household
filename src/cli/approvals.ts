@@ -98,7 +98,7 @@ export function approvalText(view: ApprovalView, now = Date.now()): string[] {
 
 /** The approval an id (or its first characters, at least 6) names, among the waiting and recent ones. */
 async function find(paths: Paths, id: string): Promise<ApprovalView> {
-  if (id.length < 6) throw new UsageError("give the approval's id (the first 8 characters `house approvals` lists will do)");
+  if (id.length < 6) throw new UsageError(`${oneLine(id)} is too short for an approval's id: give at least 6 of its characters (the 8 \`house approvals\` lists will do)`);
   const [waiting, recent] = await Promise.all(["waiting", "recent"].map((state) => api<ApprovalsView>(paths, "GET", `/api/approvals?state=${state}`)));
   const found = [...waiting!.approvals, ...recent!.approvals].filter((each) => each.id.startsWith(id));
   if (found.length === 0) throw new HouseholdError(`no approval ${id}: \`house approvals --all\` lists them`);
@@ -128,10 +128,11 @@ export async function runApprovals(paths: Paths, command: string | undefined, ar
     return true;
   }
   if ((verb === "approve" || verb === "deny") && id && rest.length === 0) {
+    const given = values.fingerprint?.trim().toLowerCase();
+    // Said first, whatever the id: what is missing is the fingerprint, and where it comes from.
+    if (verb === "approve" && !given) throw new UsageError(`approving takes the fingerprint of what you were shown: \`house approvals show ${oneLine(id)}\` prints it; then \`house approvals approve ${oneLine(id)} --fingerprint <fingerprint>\``);
     const view = await find(paths, id);
-    if (verb === "approve") {
-      const given = values.fingerprint?.trim().toLowerCase();
-      if (!given) throw new UsageError(`approving takes the fingerprint of what you were shown: house approvals show ${shortId(view.id)} prints it`);
+    if (verb === "approve" && given) {
       // The 16 characters shown, exactly: a shorter prefix of it would approve what was never compared in full.
       if (given.length !== 16) throw new UsageError(`the fingerprint is the 16 characters house approvals show ${shortId(view.id)} printed`);
       if (!view.fingerprint.startsWith(given)) throw new HouseholdError(`it changed since you saw it (its fingerprint is not ${oneLine(given)}): look at it again with house approvals show ${shortId(view.id)}`);
