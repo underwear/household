@@ -1,7 +1,8 @@
 import makeWASocket, {
   Browsers, BufferJSON, DisconnectReason, downloadContentFromMessage, fetchLatestWaWebVersion, getContentType, initAuthCreds, isJidGroup, isLidUser, isPnUser,
   jidNormalizedUser, makeCacheableSignalKeyStore, normalizeMessageContent, proto, toNumber,
-  type AuthenticationCreds, type AuthenticationState, type SignalDataTypeMap, type WAMessage, type WASocket,
+  type AnyMessageContent, type AuthenticationCreds, type AuthenticationState, type BaileysEventMap, type Chat, type Contact, type MediaType, type SignalDataSet,
+  type SignalDataTypeMap, type SocketConfig, type WAMessage, type WASocket,
 } from "baileys";
 import type { WhatsAppAuthor, WhatsAppChange, WhatsAppContact, WhatsAppKind, WhatsAppMessage, WhatsAppStore } from "./store";
 export type { WhatsAppAuthor, WhatsAppChange };
@@ -52,11 +53,14 @@ function authState(store: WhatsAppStore, auth: string): { state: AuthenticationS
           }
           return data;
         },
-        set: async (data: any) => {
+        set: async (data: SignalDataSet) => {
           const entries: [string, string | null][] = [];
-          for (const category in data) for (const id in data[category]) {
-            const value = data[category][id];
-            entries.push([`${category}-${id}`, value ? JSON.stringify(value, BufferJSON.replacer) : null]);
+          for (const category in data) {
+            const values: Record<string, unknown> = data[category as keyof SignalDataSet] ?? {};
+            for (const id in values) {
+              const value = values[id];
+              entries.push([`${category}-${id}`, value ? JSON.stringify(value, BufferJSON.replacer) : null]);
+            }
           }
           store.authSet(auth, entries);
         },
@@ -66,8 +70,18 @@ function authState(store: WhatsAppStore, auth: string): { state: AuthenticationS
   };
 }
 
-const silent = (log?: (text: string) => void): any => {
-  const logger: any = { level: "error", child: () => logger, trace() {}, debug() {}, info() {}, warn() {}, error: (obj: unknown, msg?: string) => log?.(`whatsapp: ${msg ?? (obj instanceof Error ? obj.message : typeof obj === "object" && obj && "err" in obj ? String((obj as any).err?.message ?? "") : String(obj))}`) };
+/** A property of a value of unknown shape, read as `value?.[key]` reads it: nothing on null or undefined. */
+const property = (value: unknown, key: string): unknown => value === null || value === undefined ? undefined : (Object(value) as Record<string, unknown>)[key];
+/** The status code a Boom error carries (`output.statusCode`): how Baileys says why a socket closed or a request failed. */
+export const errorStatus = (error: unknown): number | undefined => {
+  const code = property(property(error, "output"), "statusCode");
+  return typeof code === "number" ? code : undefined;
+};
+
+/** Baileys' logger (its `ILogger`): quiet but for errors, which go to the log in words. */
+type BaileysLogger = SocketConfig["logger"];
+const silent = (log?: (text: string) => void): BaileysLogger => {
+  const logger: BaileysLogger = { level: "error", child: () => logger, trace() {}, debug() {}, info() {}, warn() {}, error: (obj: unknown, msg?: string) => log?.(`whatsapp: ${msg ?? (obj instanceof Error ? obj.message : typeof obj === "object" && obj && "err" in obj ? String(property(property(obj, "err"), "message") ?? "") : String(obj))}`) };
   return logger;
 };
 
@@ -88,6 +102,21 @@ const FILE_MAX = 64 * 1024 * 1024;
 /** Room for the files of deleted messages Household keeps, per connection. */
 const KEPT_FILES_MAX = 2 * 1024 * 1024 * 1024;
 const MEDIA = new Set<WhatsAppKind>(["image", "video", "audio", "document", "sticker"]);
+
+/**
+ * The fields of a message's content that Household reads, whichever kind it is: each kind has some of them, and a
+ * field a kind lacks reads as nothing. The types are protobuf's, as Baileys decodes them.
+ */
+interface ContentFields {
+  text?: string | null; caption?: string | null; name?: string | null; address?: string | null;
+  degreesLatitude?: number | null; degreesLongitude?: number | null; displayName?: string | null;
+  contacts?: { displayName?: string | null }[] | null; options?: { optionName?: string | null }[] | null;
+  mimetype?: string | null; fileName?: string | null; fileLength?: Parameters<typeof toNumber>[0]; seconds?: number | null;
+  mediaKey?: Uint8Array | null; directPath?: string | null; contextInfo?: { stanzaId?: string | null } | null;
+}
+/** The content of a message's one kind (`imageMessage`, `locationMessage`…), as the fields Household reads. */
+const contentOf = (content: proto.IMessage | undefined, type: keyof proto.IMessage | undefined): ContentFields | undefined =>
+  content && type ? content[type] as ContentFields | undefined : undefined;
 
 /** A message as Household keeps it, or what it changes: an edit, a deletion. Reactions and protocol noise are skipped. */
 /** Who an edit or deletion comes from: it may change only that author's own message. */
@@ -116,12 +145,12 @@ export function convert(m: WAMessage): { message: WhatsAppMessage } | { edit: { 
   }
   const kind = KINDS[type];
   if (!kind) return;
-  const inner: any = (content as any)[type];
+  const inner = contentOf(content, type);
   let text = "";
   if (type === "conversation") text = content.conversation ?? "";
   else if (kind === "location") text = [inner?.name, inner?.address, inner?.degreesLatitude !== undefined ? `${inner.degreesLatitude},${inner.degreesLongitude}` : undefined].filter(Boolean).join(" · ");
-  else if (kind === "contact") text = inner?.displayName ?? (inner?.contacts ?? []).map((c: any) => c.displayName).join(", ");
-  else if (kind === "poll") text = [inner?.name, ...(inner?.options ?? []).map((o: any) => `• ${o.optionName}`)].filter(Boolean).join("\n");
+  else if (kind === "contact") text = inner?.displayName ?? (inner?.contacts ?? []).map(c => c.displayName).join(", ");
+  else if (kind === "poll") text = [inner?.name, ...(inner?.options ?? []).map(o => `• ${o.optionName}`)].filter(Boolean).join("\n");
   else text = inner?.text ?? inner?.caption ?? "";
   const media = MEDIA.has(kind) ? {
     ...(inner?.mimetype ? { mimetype: inner.mimetype } : {}), ...(inner?.fileName ? { fileName: inner.fileName } : {}),
@@ -139,12 +168,12 @@ export function convert(m: WAMessage): { message: WhatsAppMessage } | { edit: { 
  */
 export function mediaSource(message: WAMessage) {
   const content = normalizeMessageContent(message.message), kind = getContentType(content);
-  const media = kind ? (content as any)[kind] : undefined;
+  const media = kind ? contentOf(content, kind) : undefined;
   if (!media?.mediaKey || typeof media.directPath !== "string" || !/^\/[\w\-./%?=&]+$/.test(media.directPath) || media.directPath.startsWith("//")) throw new Error("This message has no file WhatsApp can serve");
   if (toNumber(media.fileLength) > FILE_MAX) throw new Error("This file is too large");
-  return { media: media as { mediaKey: Uint8Array; directPath: string }, type: kind!.replace("Message", "") as any };
+  return { media: media as { mediaKey: Uint8Array; directPath: string }, type: kind!.replace("Message", "") as MediaType };
 }
-const contact = (c: { id: string; lid?: string; phoneNumber?: string; name?: string; notify?: string; verifiedName?: string }): WhatsAppContact | undefined => {
+const contact = (c: Partial<Contact>): WhatsAppContact | undefined => {
   const jid = pn(c.id, c.phoneNumber);
   if (!jid || isJidGroup(jid)) return;
   return { jid, ...(c.name ? { name: c.name } : c.verifiedName ? { name: c.verifiedName } : {}), ...(c.notify ? { notify: c.notify } : {}), ...(c.phoneNumber ? { phone: jidNormalizedUser(c.phoneNumber) } : isPnUser(jid) ? { phone: jid } : {}) };
@@ -189,15 +218,20 @@ export function closeReason(code: number | undefined, message?: string): string 
   return `${code ? `${named[code] ?? "closed"} (${code})` : "closed"}${message && !named[code ?? 0] ? `: ${message}` : ""}`;
 }
 
+/** Opens a Baileys socket: `makeWASocket`, or a test's stand-in. */
+export type WhatsAppSocketMaker = (config: Parameters<typeof makeWASocket>[0]) => WASocket;
+/** Whether Baileys emits `name`: then `data` is that event's (or nothing, as a malformed event would be). */
+const isEvent = <E extends keyof BaileysEventMap>(event: keyof BaileysEventMap, data: unknown, name: E): data is BaileysEventMap[E] | null | undefined => event === name;
+
 /** Makes Baileys clients that share one WhatsApp Web version, asked of WhatsApp at most every six hours. */
-export const baileysClients = (versions = new WaWebVersion()): WhatsAppClientFactory => (options) => baileysClient(options, versions);
+export const baileysClients = (versions = new WaWebVersion(), makeSocket: WhatsAppSocketMaker = makeWASocket): WhatsAppClientFactory => (options) => baileysClient(options, versions, makeSocket);
 
 /**
  * Baileys, as one linked device: the keys and what it sees go to the store; it reconnects on its own (backing off)
  * until WhatsApp logs the device out or `end` is called. It never marks the account online, so the phone keeps
  * its notifications.
  */
-const baileysClient = ({ auth, connection, store, events, log }: WhatsAppClientOptions, versions: WaWebVersion): WhatsAppClient => {
+const baileysClient = ({ auth, connection, store, events, log }: WhatsAppClientOptions, versions: WaWebVersion, makeSocket: WhatsAppSocketMaker): WhatsAppClient => {
   const { state, saveCreds } = authState(store, auth);
   const logger = silent(log);
   let sock: WASocket | undefined, ended = false, failures = 0, timer: ReturnType<typeof setTimeout> | undefined, codeAsked = false, opened = false;
@@ -246,13 +280,13 @@ const baileysClient = ({ auth, connection, store, events, log }: WhatsAppClientO
       let size = 0;
       for await (const chunk of stream as AsyncIterable<Uint8Array>) {
         size += chunk.length;
-        if (size > FILE_MAX) { (stream as any).destroy?.(); throw new Error("This file is too large"); }
+        if (size > FILE_MAX) { stream.destroy?.(); throw new Error("This file is too large"); }
         chunks.push(chunk);
       }
       return new Uint8Array(Buffer.concat(chunks));
     } catch (error) {
-      const status = (error as any)?.status ?? (error as any)?.output?.statusCode;
-      if (reuploaded || ![404, 410].includes(status)) throw error;
+      const status = property(error, "status") ?? errorStatus(error);
+      if (reuploaded || !(status === 404 || status === 410)) throw error;
       const fresh = await ready().updateMediaMessage(message);
       return download(JSON.stringify(fresh, BufferJSON.replacer), true);
     }
@@ -283,15 +317,15 @@ const baileysClient = ({ auth, connection, store, events, log }: WhatsAppClientO
       }
     });
   };
-  const contacts = (list: any[]) => later(async () => {
+  const contacts = (list: readonly (Partial<Contact> | null | undefined)[]) => later(async () => {
     for (const c of list) { const v = c?.id ? contact(c) : undefined; if (v) store.upsertContact(connection(), { ...v, jid: (await number(v.jid))! }); }
   });
-  const chats = (list: any[]) => later(async () => {
+  const chats = (list: readonly (Partial<Chat> | null | undefined)[]) => later(async () => {
     for (const c of list) {
       const jid = await number(pn(c?.id, c?.pnJid));
       if (!jid || jid === "status@broadcast") continue;
-      const last = toNumber(c.conversationTimestamp ?? c.lastMessageRecvTimestamp) || undefined;
-      store.upsertChat(connection(), jid, { ...(c.name ? { name: c.name } : {}), ...(last ? { last } : {}) });
+      const last = toNumber(c?.conversationTimestamp ?? c?.lastMessageRecvTimestamp) || undefined;
+      store.upsertChat(connection(), jid, { ...(c?.name ? { name: c.name } : {}), ...(last ? { last } : {}) });
     }
   });
   let refreshVersion = false;
@@ -301,29 +335,29 @@ const baileysClient = ({ auth, connection, store, events, log }: WhatsAppClientO
     const version = await versions.current(Date.now(), refreshVersion);
     refreshVersion = false;
     if (ended) return;
-    sock = makeWASocket({
+    sock = makeSocket({
       ...(version ? { version } : {}),
       // Desktop + full history advertises WEB/DARWIN, which WhatsApp closes with 428 before issuing a QR.
       // Chrome advertises WEB_BROWSER and keeps full-history sync without the rejected desktop identity.
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) }, logger, browser: Browsers.macOS("Chrome"),
       syncFullHistory: true, markOnlineOnConnect: false, printQRInTerminal: false, getMessage: async () => undefined,
-    } as any);
+    });
     const current = sock;
     sock.ev.on("creds.update", saveCreds);
     // Messages and history are taken as they are emitted, not from the buffered events Baileys hands listeners
     // after a reconnect: those have edits and deletions already folded into their originals, losing the original.
     const emit = sock.ev.emit.bind(sock.ev);
-    (sock.ev as any).emit = (event: string, data: any) => {
+    sock.ev.emit = <E extends keyof BaileysEventMap>(event: E, data: BaileysEventMap[E]) => {
       if (current === sock && !ended) {
-        if (event === "messages.upsert") void save(data?.messages ?? []);
-        if (event === "messaging-history.set") { void contacts(data?.contacts ?? []); void chats(data?.chats ?? []); void save(data?.messages ?? []); }
+        if (isEvent(event, data, "messages.upsert")) void save(data?.messages ?? []);
+        if (isEvent(event, data, "messaging-history.set")) { void contacts(data?.contacts ?? []); void chats(data?.chats ?? []); void save(data?.messages ?? []); }
       }
-      return emit(event as any, data);
+      return emit(event, data);
     };
     sock.ev.on("chats.upsert", c => void chats(c));
-    sock.ev.on("chats.update", c => void chats(c as any[]));
+    sock.ev.on("chats.update", c => void chats(c));
     sock.ev.on("contacts.upsert", p => void contacts(p));
-    sock.ev.on("contacts.update", p => void contacts(p as any[]));
+    sock.ev.on("contacts.update", p => void contacts(p));
     sock.ev.on("lid-mapping.update", ({ lid, pn: mapped }) => {
       if (lid && mapped) void later(() => { const from = jidNormalizedUser(lid), to = jidNormalizedUser(mapped); folded.set(from, to); store.mergeJid(connection(), from, to); });
     });
@@ -343,7 +377,7 @@ const baileysClient = ({ auth, connection, store, events, log }: WhatsAppClientO
         }).catch(() => {});
       }
       if (update.connection === "close") {
-        const code = (update.lastDisconnect?.error as any)?.output?.statusCode;
+        const code = errorStatus(update.lastDisconnect?.error);
         // Every close is said once, with why (WhatsApp's code, named), not only one kind of it.
         if (code !== DisconnectReason.restartRequired) log?.(`whatsapp: connection ${closeReason(code, (update.lastDisconnect?.error as Error | undefined)?.message)}; ${code === DisconnectReason.loggedOut ? "the device must be paired again" : "retrying"}`);
         // A refused version: the next attempt asks WhatsApp for the current one.
@@ -378,7 +412,7 @@ const baileysClient = ({ auth, connection, store, events, log }: WhatsAppClientO
     sendFile: async (chat, file, caption) => {
       const kind = file.mimetype.startsWith("image/") && !file.mimetype.includes("svg") ? "image" : file.mimetype.startsWith("video/") ? "video" : file.mimetype.startsWith("audio/") ? "audio" : "document";
       const buffer = Buffer.from(file.bytes);
-      const content: any = kind === "image" ? { image: buffer, caption } : kind === "video" ? { video: buffer, caption } : kind === "audio" ? { audio: buffer, mimetype: file.mimetype }
+      const content: AnyMessageContent = kind === "image" ? { image: buffer, caption } : kind === "video" ? { video: buffer, caption } : kind === "audio" ? { audio: buffer, mimetype: file.mimetype }
         : { document: buffer, mimetype: file.mimetype, fileName: file.name, caption };
       return sent(await ready().sendMessage(chat, content));
     },
