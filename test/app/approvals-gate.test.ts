@@ -444,3 +444,41 @@ test("every messenger kind gone at a reload cancels nothing: the change waits on
     expect([record(f, asked!.id).state, received.length]).toEqual(["done", 1]);
   } finally { await daemon.stop(); }
 }, 30_000);
+
+test("a fresh card still waiting as Household stops is left for the next run, which closes it as any card from before: never «the request closed»; past the last fresh card the owner is pointed to the admin, where it is made once", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  gmailWritable(f);
+  const received: Received[] = [];
+  const kinds = withGoogle(received);
+  let daemon = await f.start({ connectorKinds: kinds });
+  try {
+    await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
+    botCalls(f, "household_connectors_google_request", { connection: FIXTURE_CONNECTION, operation: "gmail.messages.send", clientRequestId: "gate-fresh", params: GOOGLE_SAMPLES["gmail.messages.send"][0] });
+    await waitFor(() => records(f).some((each) => each.state === "pending" && each.cards.length === 1), WAIT);
+    const [asked] = records(f);
+    // Three restarts, a fresh card each (the most there are), none answered.
+    for (const cards of [2, 3, 4]) {
+      await daemon.stop();
+      expect(record(f, asked!.id).cards.map((card) => card.closed ?? false)).toEqual(Array.from({ length: cards - 1 }, (_, i) => i < cards - 2));
+      daemon = await f.start({ connectorKinds: kinds });
+      await waitFor(() => record(f, asked!.id).cards.length === cards && record(f, asked!.id).cards.slice(0, -1).every((card) => card.closed === true), WAIT);
+      await checked(f, asked!.id);
+    }
+    // One more: no fresh card; the last one says to decide in the admin.
+    await daemon.stop();
+    daemon = await f.start({ connectorKinds: kinds });
+    await checked(f, asked!.id);
+    await waitFor(() => record(f, asked!.id).cards.every((card) => card.closed === true), WAIT);
+    const cards = record(f, asked!.id).cards;
+    expect(cards.map((card) => card.reposts)).toEqual([0, 1, 2, 3]);
+    expect(cards.map((card) => shown(f, card.ref)!.split("\n").at(-1))).toEqual([
+      "Household restarted: answer the new card below", "Household restarted: answer the new card below", "Household restarted: answer the new card below", "Household restarted: decide in the admin (Approvals)",
+    ]);
+    for (const card of cards) await pressedStale(f, card.ref, asked!.id);
+    expect(received).toEqual([]);
+    expect(await decideInAdmin(f, asked!.id)).toMatchObject({ status: 200 });
+    await waitFor(() => record(f, asked!.id).state === "done", WAIT);
+    expect(received).toEqual([pinnedGmailSend(0, asked!.id)]);
+  } finally { await daemon.stop(); }
+}, 30_000);
