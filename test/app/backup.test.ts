@@ -503,6 +503,39 @@ test("house import --abandon takes the daemon's lock first: refused while a daem
   expect(readFileSync(join(paths.stateDir, "backup.lock"), "utf8")).toBe(record);
 });
 
+test("house migrate apply and restore check the backup lock under the daemon's lock: refused while a restore runs or after one cut off, as a start is, nothing changed", async () => {
+  const { paths } = blank();
+  mkdirSync(paths.stateDir, { recursive: true });
+  const yaml = "houses: {}\n"; // an old config a migration would rewrite
+  writeFileSync(paths.configFile, yaml);
+  const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
+  const env = { ...process.env, HOUSEHOLD_CONFIG_DIR: join(paths.configFile, ".."), HOUSEHOLD_STATE_DIR: paths.stateDir };
+  // One after the other: two at once would meet at the daemon's lock.
+  const refusals = async () => {
+    const results: { code: number; output: string }[] = [];
+    for (const args of [["migrate", "apply"], ["migrate", "restore", "pre-migrate-x"]]) {
+      const proc = Bun.spawn(["bun", cli, ...args], { env, stdout: "pipe", stderr: "pipe" });
+      const output = ((await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text())).trim();
+      results.push({ code: await proc.exited, output });
+    }
+    return results;
+  };
+  const running = BackupLock.acquire(paths.stateDir, "import", "standalone").lock;
+  for (const { code, output } of await refusals()) {
+    expect(code).toBe(1);
+    expect(output).toStartWith(`a restore is running (pid ${process.pid}, since ${running.state.started}): run \`house migrate\` again once it is done`);
+  }
+  running.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [], written: [], homes: [] } });
+  running.fail();
+  for (const { code, output } of await refusals()) {
+    expect(code).toBe(1);
+    expect(output).toStartWith("a restore stopped midway at t: run `house import --force <file>` again, or `house import --abandon`");
+  }
+  // Nothing migrated, restored or backed up; the daemon's lock given up again.
+  expect(readFileSync(paths.configFile, "utf8")).toBe(yaml);
+  expect(readdirSync(paths.stateDir)).toEqual(["backup.lock"]);
+}, 30_000);
+
 test("house import refuses while the daemon runs", async () => {
   const { file } = await exported();
   const { paths } = blank();
