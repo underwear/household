@@ -24,6 +24,7 @@ export const OPTIONS = {
   default: { type: "string" },
   name: { type: "string" },
   force: { type: "boolean" },
+  abandon: { type: "boolean" },
   local: { type: "boolean" },
   link: { type: "boolean" },
   code: { type: "string" },

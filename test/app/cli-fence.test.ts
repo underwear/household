@@ -46,7 +46,7 @@ async function household(status?: () => Promise<unknown>) {
   return { paths, pins };
 }
 const running = (extra: object = {}) => async () => ({ state: "running", subjects: [], pets: [], ...extra });
-const noRuntime = { pets: { machine: async () => undefined, pause: async () => {}, unpause: async () => {}, cancel() {} } };
+const noRuntime = { pets: { machine: async () => undefined, listContainers: async () => [], pause: async () => {}, unpause: async () => {}, cancel() {} } };
 
 test("a fenced daemon: attach and export refuse with its reason, before anything is written", async () => {
   const { paths } = await household(running({ storageMoved: MOVED }));

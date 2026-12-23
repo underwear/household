@@ -20,6 +20,7 @@ import { IMAGE_REGISTRY } from "./agent-images";
 import { agentImage } from "./pet-plane";
 import { VERSION } from "./version";
 import { parkedFindings } from "./parked";
+import { backupFindings } from "./backup-guard";
 import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
 import { overlapOf, protectedFolderList } from "../infra/volume-folders";
 import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
@@ -141,6 +142,8 @@ export async function doctor({ paths, config, agents, run, messengers, released,
     findings.push({ ok: false, text: `config: ${(error as Error).message}` });
   }
 
+  // A backup or restore running, or what one left: read here too.
+  findings.push(...backupFindings(paths.stateDir).map(({ ok, text }): Finding => (ok ? { ok, warning: true, text } : { ok, text })));
   // Parked data a restore set aside: read here, so it is said whether the daemon runs or not.
   // One that cannot be read fails: an export refuses then.
   findings.push(...parkedFindings(paths.stateDir).map(({ text, unreadable }): Finding => (unreadable ? { ok: false, text } : { ok: true, warning: true, text })));

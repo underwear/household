@@ -88,6 +88,8 @@ export function instanceId(stateDir: string): string {
 
 /** The instance a container belongs to, by its label; undefined when it is not Household's. */
 export const ownerOf = (info: ContainerInfo): string | undefined => info.labels[LABEL.owner];
+/** The label every VM of instance `instance` carries (`listContainers`). */
+export const ownedLabel = (instance: string) => `${LABEL.owner}=${instance}`;
 /** Where pets see Household's CA certificate. */
 const PET_CA_CERT = "/etc/household/ca.crt";
 const PET_LIMITS = { pids: 512, memory: "2g" };
@@ -261,7 +263,8 @@ function fenced(runtime: ExecutionRuntime): ExecutionRuntime {
  */
 const newLineage = () => randomBytes(8).toString("hex");
 /** A VM's lineage: its label, or for one made before lineages, one derived from its launch label (and then written). */
-const lineageOf = (info: Pick<ContainerInfo, "labels">): string => info.labels[LABEL.lineage] ?? `l-${createHash("sha256").update(info.labels[LABEL.launch] ?? "").digest("hex").slice(0, 16)}`;
+/** Which VM made under the name this is (its lineage label, or one from its launch label): one made again has another. */
+export const lineageOf = (info: Pick<ContainerInfo, "labels">): string => info.labels[LABEL.lineage] ?? `l-${createHash("sha256").update(info.labels[LABEL.launch] ?? "").digest("hex").slice(0, 16)}`;
 /** Which VM `info` is (see `VmIdentity` in app/deletions.ts). */
 export const identityOf = (info: Pick<ContainerInfo, "labels">): string => `id:${lineageOf(info)}`;
 /**

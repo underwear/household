@@ -14,12 +14,14 @@ import { CORE_OWNER, MigrationRegistry } from "../infra/migration-registry";
 import { Database } from "bun:sqlite";
 import { unpackFile } from "../infra/tarball";
 import { BACKUP, parseManifest, sideworkerBackupStamp, TLS_FILES, volumeEntry, type BackupDeps } from "./backup";
-import { instanceId, ownerOf } from "./pet-plane";
+import { instanceId, ownedLabel, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
 import { assertDataDestination, backupContributors, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, validRelative } from "../core/backup-data";
+import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
+import type { BackupLock } from "../infra/backup-lock";
 import { carryIn, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
@@ -59,8 +61,29 @@ const databaseFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`];
  * restored where it would be used. Stops at the next step once `signal` aborts; the unpacked archive (keys and tokens in
  * plain form) is always removed.
  */
-export async function importHousehold(
+export async function importHousehold(deps: BackupDeps, file: string, options: { force?: boolean; signal?: AbortSignal } = {}): Promise<void> {
+  const { paths, runtime, log } = deps;
+  // One backup or restore at a time: the caller's lock (taken before it asked whether a daemon runs), or its own.
+  const held = deps.lock ?? takeBackupLock(paths.stateDir, "import");
+  let failed = false;
+  try {
+    held.lock.update({ mode: "standalone", phase: { name: "checking" } });
+    if (held.previous) await cleanUpAfter(paths.stateDir, runtime, log, held.lock.nonce);
+    await importHeld(deps, held.lock, file, options);
+  } catch (error) {
+    // Cut off midway (it was committing): the lock stays, failed, so nothing starts on half a restore.
+    failed = held.lock.state.phase?.name === "committing";
+    if (failed) held.lock.fail();
+    throw error;
+  } finally {
+    if (!failed && !deps.lock) releaseHeld(held, paths.stateDir);
+  }
+}
+
+/** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
+async function importHeld(
   { paths, runtime, log, now = () => new Date(), tmpDir, contributors = backupContributors(knownCredentialSources()) }: BackupDeps,
+  lock: BackupLock,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},
 ): Promise<void> {
@@ -231,6 +254,12 @@ export async function importHousehold(
         blocked.push(`bot ${house}/${pet} is ${info.state}: stop it first (msb stop ${info.name})`);
       }
     }
+    // Any VM of this Household alive or on its way, whatever it is (a bot, a sideworker, one no config names): the
+    // database it runs on is replaced, and it may write a home being restored.
+    for (const info of await runtime.listContainers(ownedLabel(mine))) {
+      if (!["running", "paused", "starting", "stopping", "unknown"].includes(info.state) || blocked.some((line) => line.includes(`msb stop ${info.name})`))) continue;
+      blocked.push(`the VM ${info.name} is ${info.state}: stop it first (msb stop ${info.name})`);
+    }
     if (blocked.length > 0) throw new HouseholdError(blocked.join("\n"));
     const present = [paths.configFile, ...databaseFiles(paths.database), ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target))].filter((path) => existsSync(path));
     const used: string[] = [];
@@ -247,7 +276,16 @@ export async function importHousehold(
     signal?.throwIfAborted();
     const restored: string[] = [];
     try {
-      const suffix = `.bak-${backupStamp(now())}`;
+      const stamp = backupStamp(now());
+      const suffix = `.bak-${stamp}`;
+      const skillsRoot = houseSkillsRoot(paths.stateDir);
+      // Recorded before the first change: a restore cut off from here on is one `house import --abandon` can undo.
+      lock.update({ phase: {
+        name: "committing", suffix: stamp, at: now().toISOString(),
+        moved: [...present.map((path) => ({ path, aside: asideName(path, paths.database, suffix) })), ...usedSkills.map((house) => ({ path: join(skillsRoot, house), aside: join(skillsRoot, `${house}${suffix}`) }))],
+        written: [paths.configFile, paths.database, ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target)), ...skillArchives.map(({ house }) => join(skillsRoot, house))],
+        homes: restore.map(({ volume }) => `volume ${volume}`),
+      } });
       for (const path of present) {
         const to = asideName(path, paths.database, suffix);
         renameSync(path, to);

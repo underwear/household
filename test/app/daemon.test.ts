@@ -1,3 +1,5 @@
+import { HouseholdError } from "../../src/core/errors";
+import { BackupLock } from "../../src/infra/backup-lock";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { telegramPrivate } from "../../src/channel-adapters/telegram/kind";
 import { expect, test } from "bun:test";
@@ -3966,5 +3968,21 @@ test("a bot on a sign-in key with no token on this Household runs (its calls ref
     expect(findings.filter(({ text }) => text.startsWith("key "))).toEqual([{ ok: true, text: "key claude (subscription): bots work/chair" }, { ok: false, text: line }]);
   } finally {
     await daemon.stop();
+  }
+});
+
+test("a start checks backups right after it holds its socket: a refusal frees the socket and touches nothing; status says a backup running", async () => {
+  const { paths, config, runtime, deps } = setup();
+  await config.createHouse("work");
+  await expect(startDaemon({ ...deps, afterBind: async () => { throw new HouseholdError("a restore is running (pid 1, since t): start Household once it is done"); } })).rejects.toThrow("a restore is running");
+  expect(runtime.calls).toEqual([]);
+  expect(await status(paths.socket)).toBeUndefined();
+  const { lock } = BackupLock.acquire(paths.stateDir, "export", "daemon");
+  const daemon = await startDaemon(deps);
+  try {
+    expect((await status(paths.socket))!.backup).toEqual([`backup: a backup is running (pid ${process.pid}, since ${lock.state.started})`]);
+  } finally {
+    await daemon.stop();
+    lock.release();
   }
 });
