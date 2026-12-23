@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { AgentAdapter, Exec, KeyUse } from "../../core/agent";
 import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./models";
 import { createPlaceholderJwt, parseSubscriptionMarker, SUBSCRIPTION_PREFIX } from "./auth";
@@ -9,10 +10,24 @@ const CHATGPT = { host: "chatgpt.com", port: 443 };
 const OPENAI_API = { host: "api.openai.com", port: 443 };
 export const PLACEHOLDER_API_KEY = "sk-household-codex-placeholder-not-a-real-key";
 const CONTROL = ["bun", "/etc/household/control.ts"];
-async function control(exec: Exec, action: string, body?: unknown): Promise<Record<string, any> | undefined> {
+/** The bridge's control replies. One that doesn't match its schema is read as no reply, as one that is not JSON. */
+const statusReply = z.object({ ready: z.boolean(), busy: z.boolean().optional(), dialog: z.boolean().optional(), failure: z.string().optional() });
+const modelsReply = z.object({
+  authType: z.string(), accountId: z.string().nullish(),
+  models: z.array(z.object({ id: z.string(), label: z.string(), description: z.string().optional(),
+    supportedReasoningEfforts: z.array(z.object({ reasoningEffort: z.string(), description: z.string() })).optional(), defaultReasoningEffort: z.string().optional() })),
+});
+const sendReply = z.object({ sent: z.boolean() });
+const interruptReply = z.object({ status: z.string() });
+function reply<T extends z.ZodType>(output: string, schema: T): z.infer<T> | undefined {
+  let parsed: unknown;
+  try { parsed = JSON.parse(output); } catch { return undefined; }
+  const result = schema.safeParse(parsed);
+  return result.success ? result.data : undefined;
+}
+async function control<T extends z.ZodType>(exec: Exec, action: string, schema: T, body?: unknown): Promise<z.infer<T> | undefined> {
   const result = await exec([...CONTROL, action], body === undefined ? undefined : JSON.stringify(body));
-  if (!result.ok) return undefined;
-  try { return JSON.parse(result.output); } catch { return undefined; }
+  return result.ok ? reply(result.output, schema) : undefined;
 }
 
 export const codexAppServer: AgentAdapter = {
@@ -30,10 +45,10 @@ export const codexAppServer: AgentAdapter = {
   modelOptions: codexFallbackModel,
   acceptsReasoningEffort: acceptsCodexReasoningEffort,
   async listModels(exec, key) {
-    const catalog = await control(exec, "models");
+    const catalog = await control(exec, "models", modelsReply);
     const account = parseSubscriptionMarker(key.value);
     const expected = account ? "chatgpt" : "apiKey";
-    if (key.provider !== "openai" || !catalog || catalog.authType !== expected || (account && catalog.accountId !== account) || !Array.isArray(catalog.models)) {
+    if (key.provider !== "openai" || !catalog || catalog.authType !== expected || (account && catalog.accountId !== account)) {
       throw new Error("Codex model discovery is unavailable for this account");
     }
     return catalog.models;
@@ -66,21 +81,21 @@ export const codexAppServer: AgentAdapter = {
     ...(workspace === undefined ? {} : { HOUSEHOLD_WORKSPACE: workspace }), CODEX_CA_CERTIFICATE: caCertPath, NODE_EXTRA_CA_CERTS: caCertPath,
     HOUSEHOLD_EVENTS_URL: eventsUrl, HOUSEHOLD_MCP_URL: mcpUrl, HOUSEHOLD_INSTRUCTIONS: instructions, HOUSEHOLD_MODEL: model, ...(reasoningEffort === undefined ? {} : { HOUSEHOLD_REASONING_EFFORT: reasoningEffort }), HOUSEHOLD_PERMISSION_MODE: mode ?? CODEX_MODES.default }),
   async isReady(exec) {
-    const state = await control(exec, "status");
-    return { ready: state?.ready === true, ...(state?.failure ? { output: String(state.failure) } : {}) };
+    const state = await control(exec, "status", statusReply);
+    return { ready: state?.ready === true, ...(state?.failure ? { output: state.failure } : {}) };
   },
   async isIdle(exec) {
-    const state = await control(exec, "status");
+    const state = await control(exec, "status", statusReply);
     return state?.ready === true && state.busy === false && state.dialog === false;
   },
   translate: translatePacket,
   dialogs: { ask: askOf, answer: answerFor },
   async send(exec, text, canSubmit) {
     if (!canSubmit()) return { status: "refused", reason: "a dialog is open" };
-    const state = await control(exec, "status");
+    const state = await control(exec, "status", statusReply);
     if (!state?.ready || state.dialog) return { status: "refused", reason: "Codex is not ready for input" };
     if (!canSubmit()) return { status: "refused", reason: "a dialog opened" };
-    const result = await control(exec, "send", { text });
+    const result = await control(exec, "send", sendReply, { text });
     if (!result) return { status: "stuck", reason: "Codex did not acknowledge the input" };
     return result.sent ? { status: "sent" } : { status: "refused", reason: "Codex declined the input" };
   },
@@ -91,9 +106,8 @@ export const codexAppServer: AgentAdapter = {
     // The guard goes with the request too: the runtime asks it right before it spawns it (after its own waits).
     const sent = await exec([...CONTROL, "interrupt"], undefined, still);
     if (sent.fenced) return { status: "fenced" };
-    let result: Record<string, unknown> | undefined;
-    try { result = sent.ok ? JSON.parse(sent.output) : undefined; } catch { result = undefined; }
+    const result = sent.ok ? reply(sent.output, interruptReply) : undefined;
     return { status: result?.status === "stopped" ? "stopped" : result?.status === "idle" ? "idle" : "failed" };
   },
-  async dialogVisible(exec) { const state = await control(exec, "status"); return !state || state.failure !== undefined ? undefined : state.dialog === true; },
+  async dialogVisible(exec) { const state = await control(exec, "status", statusReply); return !state || state.failure !== undefined ? undefined : state.dialog === true; },
 };

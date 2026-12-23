@@ -5,8 +5,26 @@ import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { codexPermissions, codexSandboxArgs } from "./modes";
 
-type Packet = { id?: string | number; method?: string; params?: any; result?: any; error?: { code: number; message: string } };
-type BridgeOptions = { command?: string[]; socket?: string; home?: string; env?: Record<string, string | undefined>; post?: (packet: Packet, signal?: AbortSignal) => Promise<any> };
+/** A JSON-RPC message from Codex or to it. What Codex sends is read where it is used, narrowed from `unknown`. */
+type Packet = { id?: unknown; method?: unknown; params?: unknown; result?: unknown; error?: unknown };
+type BridgeOptions = { command?: string[]; socket?: string; home?: string; env?: Record<string, string | undefined>; post?: (packet: Packet, signal?: AbortSignal) => Promise<unknown> };
+
+/*
+ * The bridge runs in the VM, which has no zod: what Codex and the host send is narrowed by hand, read just as plain
+ * property access always read it. `maybeFieldsOf(value)` reads like `value?.field`; `fieldsOf(value)` like
+ * `value.field`, so a value that is missing throws where it always threw.
+ */
+type Fields = Record<string, unknown>;
+const isFields = (value: unknown): value is Fields => typeof value === "object" && value !== null && !Array.isArray(value);
+const maybeFieldsOf = (value: unknown): Fields => isFields(value) ? value : {};
+function fieldsOf(value: unknown): Fields {
+  if (value === null || value === undefined) throw new TypeError("Codex sent a message without a part it needs");
+  return maybeFieldsOf(value);
+}
+const isOneOf = (value: unknown, names: readonly string[]) => typeof value === "string" && names.includes(value);
+const APPROVALS = ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"];
+const QUESTIONS = ["item/tool/requestUserInput", "tool/requestUserInput"];
+const FORWARDED = ["thread/compacted", "item/started", "item/completed", "turn/completed", "item/autoApprovalReview/started", "item/autoApprovalReview/completed"];
 
 /**
  * Where a failed bridge leaves its reason, next to its socket: the socket closes as the bridge stops, and the control
@@ -27,10 +45,11 @@ function startupFailure(step: string, error: unknown): string {
 class CodexRequestError extends Error {
   readonly missingRollout: boolean;
   readonly code: number;
-  constructor(error: { code: number; message: string }) {
+  constructor(error: unknown) {
     super("Codex rejected the request");
-    this.code = Number.isInteger(error.code) ? error.code : 0;
-    this.missingRollout = error.code === -32600 && /^no rollout found for thread id [a-zA-Z0-9-]+$/.test(error.message);
+    const { code, message } = maybeFieldsOf(error);
+    this.code = typeof code === "number" && Number.isInteger(code) ? code : 0;
+    this.missingRollout = code === -32600 && /^no rollout found for thread id [a-zA-Z0-9-]+$/.test(String(message));
   }
 }
 
@@ -91,11 +110,13 @@ export async function runBridge(options: BridgeOptions = {}) {
   const lines = createInterface({ input: child.stdout });
   let markClosed: () => void;
   const closed = new Promise<void>(resolve => { markClosed = resolve; });
-  let ready = false, stopped = false, failure: string | undefined, threadId = "", activeTurn: string | undefined, lastCompleted = "", lastMessage = "", seq = 0;
-  const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer: Timer }>();
-  const dialogs = new Map<string | number, AbortController>();
+  let ready = false, stopped = false, failure: string | undefined, activeTurn: string | undefined, seq = 0;
+  // As Codex sent them: compared and passed back, never read.
+  let threadId: unknown = "", lastCompleted: unknown = "", lastMessage: unknown = "";
+  const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: Timer }>();
+  const dialogs = new Map<unknown, AbortController>();
   const cancelledTurns = new Set<string>();
-  const turnCommands = new Map<string, Set<string>>();
+  const turnCommands = new Map<string, Set<unknown>>();
   let stoppingTurn: string | undefined, stopWork: Promise<"stopped" | "failed"> | undefined;
   let stoppedCompletion: Packet | undefined;
   let eventQueue = Promise.resolve();
@@ -104,9 +125,10 @@ export async function runBridge(options: BridgeOptions = {}) {
     if (!response.ok) throw new Error("Household event delivery failed");
     return response.json();
   });
-  const emit = (packet: Packet) => { eventQueue = eventQueue.then(() => cancelledTurns.has(packet.params?.turnId) ? undefined : post(packet)).then(() => {}, () => {}); return eventQueue; };
+  const cancelled = (turn: unknown) => typeof turn === "string" && cancelledTurns.has(turn);
+  const emit = (packet: Packet) => { eventQueue = eventQueue.then(() => cancelled(maybeFieldsOf(packet.params).turnId) ? undefined : post(packet)).then(() => {}, () => {}); return eventQueue; };
   const send = (packet: Packet) => { if (!child.stdin.destroyed) child.stdin.write(JSON.stringify(packet) + "\n"); };
-  const rpc = (method: string, params: any, timeoutMs = 60_000): Promise<any> => new Promise((resolve, reject) => {
+  const rpc = (method: string, params: unknown, timeoutMs = 60_000): Promise<unknown> => new Promise((resolve, reject) => {
     if (stopped || failure) return reject(new Error("Codex unavailable"));
     const id = ++seq;
     const timer = setTimeout(() => { pending.delete(id); reject(new Error("Codex request timed out")); }, timeoutMs);
@@ -119,55 +141,60 @@ export async function runBridge(options: BridgeOptions = {}) {
       send({ id: packet.id, result: { accessToken: token, chatgptAccountId: account, chatgptPlanType: null } }); return;
     }
     const permissionsRequest = packet.method === "item/permissions/requestApproval";
-    const isApproval = ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"].includes(packet.method ?? "");
-    if (cancelledTurns.has(packet.params?.turnId)) {
+    const isApproval = isOneOf(packet.method, APPROVALS);
+    if (cancelled(maybeFieldsOf(packet.params).turnId)) {
       send({ id: packet.id, result: permissionsRequest ? { permissions: {}, scope: "turn" } : isApproval ? { decision: "cancel" } : { answers: {} } }); return;
     }
-    if (!isApproval && !["item/tool/requestUserInput", "tool/requestUserInput"].includes(packet.method ?? "")) {
+    if (!isApproval && !isOneOf(packet.method, QUESTIONS)) {
       send({ id: packet.id, error: { code: -32601, message: "Unsupported Household dialog" } }); return;
     }
-    const abort = new AbortController(); dialogs.set(packet.id!, abort);
+    const abort = new AbortController(); dialogs.set(packet.id, abort);
     try {
       await eventQueue;
       const answer = await post(packet, abort.signal);
-      if (dialogs.get(packet.id!) !== abort) return;
+      if (dialogs.get(packet.id) !== abort) return;
       // A malformed/unsupported question never leaves Codex waiting indefinitely.
-      const result = permissionsRequest ? (answer?.permissions && answer.scope === "turn" ? answer : { permissions: {}, scope: "turn" }) : isApproval ? (answer && ["accept", "decline", "cancel"].includes(answer.decision) ? answer : { decision: "decline" }) : (answer?.answers ? answer : { answers: {} });
+      const given = maybeFieldsOf(answer);
+      const result = permissionsRequest ? (given.permissions && given.scope === "turn" ? answer : { permissions: {}, scope: "turn" }) : isApproval ? (isOneOf(given.decision, ["accept", "decline", "cancel"]) ? answer : { decision: "decline" }) : (given.answers ? answer : { answers: {} });
       send({ id: packet.id, result });
     } catch {
       send({ id: packet.id, result: permissionsRequest ? { permissions: {}, scope: "turn" } : isApproval ? { decision: "cancel" } : { answers: {} } });
-    } finally { if (dialogs.get(packet.id!) === abort) dialogs.delete(packet.id!); }
+    } finally { if (dialogs.get(packet.id) === abort) dialogs.delete(packet.id); }
   }
   lines.on("line", line => {
-    let packet: Packet; try { packet = JSON.parse(line); } catch { return; }
+    let parsed: unknown; try { parsed = JSON.parse(line); } catch { return; }
+    const packet: Packet = fieldsOf(parsed);
     if (packet.id !== undefined && !packet.method) {
       const request = pending.get(Number(packet.id));
       if (request) { clearTimeout(request.timer); pending.delete(Number(packet.id)); packet.error ? request.reject(new CodexRequestError(packet.error)) : request.resolve(packet.result); }
       return;
     }
     if (packet.id !== undefined && packet.method) { void serverRequest(packet); return; }
-    if (packet.params?.threadId && threadId && packet.params.threadId !== threadId) return;
-    const turn = packet.method === "turn/completed" || packet.method === "turn/started" ? packet.params.turn.id : packet.params?.turnId;
-    if (["item/started", "item/completed"].includes(packet.method ?? "") && packet.params.item.type === "commandExecution" && typeof turn === "string") {
+    // The packet's own params: the last message is added to them before they are forwarded.
+    const params = maybeFieldsOf(packet.params);
+    if (params.threadId && threadId && params.threadId !== threadId) return;
+    const turn = packet.method === "turn/completed" || packet.method === "turn/started" ? fieldsOf(params.turn).id : params.turnId;
+    if (isOneOf(packet.method, ["item/started", "item/completed"]) && fieldsOf(params.item).type === "commandExecution" && typeof turn === "string") {
+      const item = fieldsOf(params.item);
       let commands = turnCommands.get(turn); if (!commands) turnCommands.set(turn, commands = new Set());
-      commands.add(packet.params.item.id);
-      if (packet.params.item.processId) commands.add(packet.params.item.processId);
+      commands.add(item.id);
+      if (item.processId) commands.add(item.processId);
     }
-    if (cancelledTurns.has(turn)) {
+    if (cancelled(turn)) {
       if (packet.method === "turn/completed" && turn === stoppingTurn) {
         if (activeTurn === turn) activeTurn = undefined;
-        stoppedCompletion = packet; packet.params.lastMessage = "";
+        stoppedCompletion = packet; params.lastMessage = "";
       }
       return;
     }
-    if (packet.method === "turn/started") { activeTurn = turn; lastMessage = ""; }
-    if (packet.method === "item/completed" && packet.params.item.type === "agentMessage" && turn === activeTurn) lastMessage = packet.params.item.text;
+    if (packet.method === "turn/started") { activeTurn = typeof turn === "string" ? turn : undefined; lastMessage = ""; }
+    if (packet.method === "item/completed" && fieldsOf(params.item).type === "agentMessage" && turn === activeTurn) lastMessage = fieldsOf(params.item).text;
     if (packet.method === "turn/completed") {
       if (activeTurn && activeTurn !== turn) return;
-      lastCompleted = packet.params.turn.id; activeTurn = undefined; closeDialogs(); packet.params.lastMessage = lastMessage;
-      turnCommands.delete(turn);
+      lastCompleted = turn; activeTurn = undefined; closeDialogs(); params.lastMessage = lastMessage;
+      if (typeof turn === "string") turnCommands.delete(turn);
     }
-    if (["thread/compacted", "item/started", "item/completed", "turn/completed", "item/autoApprovalReview/started", "item/autoApprovalReview/completed"].includes(packet.method ?? "")) void emit(packet);
+    if (isOneOf(packet.method, FORWARDED)) void emit(packet);
   });
   // In order: a disconnect noticed mid-startup is overwritten by the startup step that it failed.
   let recording = Promise.resolve();
@@ -184,7 +211,7 @@ export async function runBridge(options: BridgeOptions = {}) {
   child.on("error", failed); child.on("exit", failed);
   async function interruptTurn(turnId: string): Promise<"stopped" | "failed"> {
     const deadline = Date.now() + 4000;
-    const call = (method: string, params: any) => {
+    const call = (method: string, params: object) => {
       const remaining = deadline - Date.now();
       if (remaining <= 0) return Promise.reject(new Error("Stop verification timed out"));
       return rpc(method, params, Math.min(remaining, 1000));
@@ -195,15 +222,15 @@ export async function runBridge(options: BridgeOptions = {}) {
       // identified by the item/process IDs Codex emitted; unrelated earlier background work is preserved.
       let empty = 0;
       while (Date.now() < deadline) {
-        const listed = [];
-        let cursor: string | null = null;
+        const listed: unknown[] = [];
+        let cursor: unknown = null;
         do {
-          const page = await call("thread/backgroundTerminals/list", { threadId, limit: 100, cursor });
+          const page = fieldsOf(await call("thread/backgroundTerminals/list", { threadId, limit: 100, cursor }));
           if (!Array.isArray(page.data)) throw new Error("Invalid terminal inventory");
           listed.push(...page.data); cursor = page.nextCursor ?? null;
         } while (cursor);
         const commands = turnCommands.get(turnId) ?? new Set();
-        const matching = listed.filter(item => commands.has(item.itemId) || commands.has(item.processId));
+        const matching = listed.map(fieldsOf).filter(item => commands.has(item.itemId) || commands.has(item.processId));
         for (const item of matching) await call("thread/backgroundTerminals/terminate", { threadId, processId: item.processId });
         if (!matching.length && activeTurn !== turnId) {
           if (++empty >= 2) {
@@ -218,17 +245,18 @@ export async function runBridge(options: BridgeOptions = {}) {
     return "failed";
   }
   async function listModels() {
-    const rows = [];
+    const rows: unknown[] = [];
     const seen = new Set<string>();
     const deadline = Date.now() + 3500;
     let cursor: string | null = null;
     do {
       if (Date.now() >= deadline) throw new Error("Codex model discovery timed out");
-      const page = await rpc("model/list", { includeHidden: false, limit: 100, cursor }, deadline - Date.now());
+      const page = fieldsOf(await rpc("model/list", { includeHidden: false, limit: 100, cursor }, deadline - Date.now()));
       if (!Array.isArray(page.data) || rows.length + page.data.length > 1000) throw new Error("Invalid model catalog");
       rows.push(...page.data);
-      cursor = page.nextCursor ?? null;
-      if (cursor !== null && (typeof cursor !== "string" || seen.has(cursor))) throw new Error("Invalid model cursor");
+      const next = page.nextCursor ?? null;
+      if (next !== null && (typeof next !== "string" || seen.has(next))) throw new Error("Invalid model cursor");
+      cursor = typeof next === "string" ? next : null;
       if (cursor) seen.add(cursor);
     } while (cursor);
     return codexModelOptions(rows);
@@ -247,8 +275,8 @@ export async function runBridge(options: BridgeOptions = {}) {
       const body = await request.json().catch(() => undefined) as { text?: unknown } | undefined;
       if (typeof body?.text !== "string" || !body.text.trim()) return Response.json({ sent: false });
       try {
-        const result = await rpc("turn/start", { threadId, model, ...(reasoningEffort === undefined ? {} : { effort: reasoningEffort }), input: [{ type: "text", text: body.text, text_elements: [] }] });
-        if (!cancelledTurns.has(result.turn?.id)) activeTurn = result.turn?.status === "completed" || result.turn?.id === lastCompleted ? undefined : result.turn?.id;
+        const started = maybeFieldsOf(fieldsOf(await rpc("turn/start", { threadId, model, ...(reasoningEffort === undefined ? {} : { effort: reasoningEffort }), input: [{ type: "text", text: body.text, text_elements: [] }] })).turn);
+        if (!cancelled(started.id)) activeTurn = started.status === "completed" || started.id === lastCompleted || typeof started.id !== "string" ? undefined : started.id;
         return Response.json({ sent: true });
       } catch { return Response.json({ sent: false }, { status: 502 }); }
     }
@@ -277,15 +305,15 @@ export async function runBridge(options: BridgeOptions = {}) {
     step = "signing in";
     await rpc("account/login/start", apiKey ? { type: "apiKey", apiKey: token } : { type: "chatgptAuthTokens", accessToken: token, chatgptAccountId: account });
     step = "reading the account";
-    const auth = await rpc("account/read", { refreshToken: false });
-    if (auth.account?.type !== (apiKey ? "apiKey" : "chatgpt")) throw new Error("Unexpected authentication mode");
+    const auth = fieldsOf(await rpc("account/read", { refreshToken: false }));
+    if (maybeFieldsOf(auth.account).type !== (apiKey ? "apiKey" : "chatgpt")) throw new Error("Unexpected authentication mode");
     if (reasoningEffort !== undefined) {
       step = "checking the model's reasoning efforts";
       const selected = (await listModels()).find(option => option.id === model);
       if (selected?.supportedReasoningEfforts && !selected.supportedReasoningEfforts.some(option => option.reasoningEffort === reasoningEffort)) throw new Error("Unsupported Codex reasoning effort for selected model");
     }
     let previous = ""; try { previous = (await readFile(threadFile, "utf8")).trim(); } catch {}
-    let result;
+    let result: unknown;
     if (previous) {
       step = "resuming the saved conversation";
       try { result = await rpc("thread/resume", { ...config, threadId: previous, excludeTurns: true }); }
@@ -297,10 +325,11 @@ export async function runBridge(options: BridgeOptions = {}) {
       }
     }
     if (!previous) { step = "starting a new conversation"; result = await rpc("thread/start", config); }
-    if (result.model !== model || result.thread.modelProvider !== "openai") throw new Error("Unexpected model/provider");
-    threadId = result.thread.id;
+    const opened = fieldsOf(result);
+    if (opened.model !== model || fieldsOf(opened.thread).modelProvider !== "openai") throw new Error("Unexpected model/provider");
+    threadId = fieldsOf(opened.thread).id;
     step = "saving the conversation pointer";
-    await writeFile(`${threadFile}.tmp`, threadId + "\n", { mode: 0o600 }); await rename(`${threadFile}.tmp`, threadFile);
+    await writeFile(`${threadFile}.tmp`, String(threadId) + "\n", { mode: 0o600 }); await rename(`${threadFile}.tmp`, threadFile);
     await emit({ method: "household/sessionStarted", params: { model, continues: !!previous } }); ready = true;
   } catch (error) {
     failure = startupFailure(step, error);
