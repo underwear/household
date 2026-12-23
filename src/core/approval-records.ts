@@ -1,0 +1,337 @@
+import type { ZodType } from "zod";
+import type { ApprovalPreview } from "./approvals";
+import { HouseholdError } from "./errors";
+
+/*
+ * Stored approvals (contract §4.5): what a bot asked to do outside on the owner's behalf, as Household keeps it from
+ * the moment it is prepared until long after it ended. A record names its executor by `provider`, `operation` and
+ * `operationVersion`, never by a closure: what is approved is data (`basis`), and whatever executes it later (this run
+ * or after a restart) is looked up by name and given that data. Pure: the store, the hashes and the clock are the
+ * app's (p2-design.md §2).
+ */
+
+/** Every state of a record, in the order it may pass through them. */
+export const APPROVAL_STATES = ["preparing", "pending", "executing", "done", "failed", "unknown", "denied", "cancelled", "expired"] as const;
+export type ApprovalState = (typeof APPROVAL_STATES)[number];
+
+/**
+ * - `preparing`: what it would do is being made (a file read, a draft composed); nothing asked yet.
+ * - `pending`: waiting for the owner's decision (policy `approval` only).
+ * - `executing`: claimed for execution: from here on it may have happened, and it never runs again.
+ * - `done`: it happened. `failed`: definitely nothing happened (`NotDone`). `unknown`: it may have happened.
+ * - `denied`: the owner said no. `expired`: nobody decided in time. `cancelled`: it ended before execution, for the
+ *   reason its `detail` gives (withdrawn, revoked, its provider gone, a re-check refused, a restart while preparing).
+ *
+ * There is no stored "approved": an approval holds the record in memory while it is re-checked, then claims it
+ * (`pending → executing`) in one step, so a crash in between leaves it `pending` (p2-design.md §2.1).
+ */
+export const TERMINAL_STATES: readonly ApprovalState[] = ["done", "failed", "unknown", "denied", "cancelled", "expired"];
+/** The states of a record still under way: what the caps count and a provider's disable ends. */
+export const OPEN_STATES: readonly ApprovalState[] = ["preparing", "pending", "executing"];
+
+export const isTerminal = (state: ApprovalState): boolean => TERMINAL_STATES.includes(state);
+
+/**
+ * The only moves there are. `preparing → executing` is a change its connection makes without asking (policy `auto`).
+ * Nothing leaves a terminal state: no retry, no revival, whatever is enabled again.
+ */
+export const APPROVAL_TRANSITIONS: Readonly<Record<ApprovalState, readonly ApprovalState[]>> = {
+  preparing: ["pending", "executing", "cancelled"],
+  pending: ["executing", "denied", "expired", "cancelled"],
+  executing: ["done", "failed", "unknown"],
+  done: [],
+  failed: [],
+  unknown: [],
+  denied: [],
+  cancelled: [],
+  expired: [],
+};
+
+export const canMove = (from: ApprovalState, to: ApprovalState): boolean => APPROVAL_TRANSITIONS[from].includes(to);
+
+/** Who decided, and through what: never a session id or a hash of one; a chat's channel key and the person's id. */
+export interface ApprovalDecider {
+  via: "chat" | "admin" | "cli" | "policy";
+  channel?: string;
+  person?: string;
+}
+
+/**
+ * A chat card a record was asked on: enough to end it later without anything kept in memory (a restart in between).
+ * `run`: the daemon run that posted it; a press is honoured only from a card of the current run. `reposts`: how many
+ * fresh cards were posted for the record after restarts (at most three).
+ */
+export interface StoredCard {
+  channel: string;
+  place: string;
+  ref: string;
+  /** Its first post, when it was split over several. */
+  start?: string;
+  split: boolean;
+  format: "plain" | "html";
+  headline: string;
+  run: string;
+  reposts: number;
+  closed?: true;
+}
+
+/** A blob a record carries (a file, a composed email), as fingerprinted: never its bytes. */
+export interface ApprovalBlobInfo {
+  name?: string;
+  type: string;
+  size: number;
+  sha256: string;
+}
+
+/** A blob with its bytes, as its executor gets it. */
+export interface ApprovalBlob extends ApprovalBlobInfo {
+  bytes: Uint8Array;
+}
+
+/** Whose key space a record's idempotency key is in: today's bytes, kept per kind (p2-design.md §2.4). */
+export type ApprovalKeyNamespace = "writes" | "smtp";
+
+/** What the owner is shown and what is executed, bound together and to who asked where: the fingerprinted part. */
+export interface ApprovalBasis {
+  provider: string;
+  operation: string;
+  operationVersion: number;
+  house: string;
+  agent: string;
+  incarnation?: string;
+  connection?: string;
+  /** The account's stable identity (a provider's subject or ids): a reconnect to another account refuses the record. */
+  accountId: string;
+  /** The account as the owner knows it. */
+  account: string;
+  preview: ApprovalPreview;
+  /** Typed data its operation rebuilds the request from (`ApprovalOperationDescriptor.request`). */
+  content: unknown;
+  blobs: readonly ApprovalBlobInfo[];
+}
+
+export interface ApprovalRecord {
+  /** Also the seed of its request (boundaries and the like), so it is rebuilt byte for byte. */
+  id: string;
+  provider: string;
+  operation: string;
+  operationVersion: number;
+  house: string;
+  agent: string;
+  /** The calling agent's incarnation as it asked; none on records from before incarnations. */
+  incarnation?: string;
+  connection?: string;
+  accountId: string;
+  account: string;
+  policy: "approval" | "auto";
+  /** Whether a restart keeps it: its executor runs by name. Not durable: an in-run continuation, cancelled by a restart. */
+  durable: boolean;
+  keyNamespace: ApprovalKeyNamespace;
+  idempotencyKey: string;
+  requestHash: string;
+  /** One open record per key (a draft sent at most once at a time). */
+  lockKey?: string;
+  params: unknown;
+  /** `canonical(basis)`, as stored: what the fingerprint is the hash of. None on records from before (never executed). */
+  basis?: string;
+  fingerprint: string;
+  state: ApprovalState;
+  /** Why it ended or what to know of it, in the owner's words (a `HouseholdError`'s): never an error's raw text. */
+  detail?: string;
+  result?: unknown;
+  decidedBy?: ApprovalDecider;
+  cards: readonly StoredCard[];
+  /** The daemon run that last owned it: a restart keeps a waiting record only from the run before (§4). */
+  run: string;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+  decidedAt?: number;
+  endedAt?: number;
+}
+
+/**
+ * The record moved to `to` at `at`: a new record, the given one untouched. Throws on a move the table does not have
+ * (a bug: a terminal record moved, an execution claimed twice). `detail` replaces the old one when given.
+ */
+export function move(record: ApprovalRecord, to: ApprovalState, at: number, detail?: string): ApprovalRecord {
+  if (!canMove(record.state, to)) throw new Error(`approval ${record.id}: no move from ${record.state} to ${to}`);
+  return {
+    ...record,
+    state: to,
+    updatedAt: at,
+    ...(detail !== undefined ? { detail } : {}),
+    ...(isTerminal(to) ? { endedAt: at } : {}),
+  };
+}
+
+/**
+ * `value` as canonical JSON: object keys sorted, properties that are `undefined` left out, everything else as
+ * `JSON.stringify` writes it. Two values equal as data give the same text whatever order their keys were made in.
+ * Only plain data: a number that is not finite, a bigint, a function, a symbol, `undefined` in a list or an object that
+ * is not a plain one (a Date, a Map, bytes) throws, rather than be written as something it is not.
+ */
+export function canonical(value: unknown): string {
+  return write(value, "");
+}
+
+function write(value: unknown, at: string): string {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error(`canonical: ${at || "the value"} is not a finite number`);
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item, index) => {
+      if (item === undefined) throw new Error(`canonical: ${at}[${index}] is undefined`);
+      return write(item, `${at}[${index}]`);
+    }).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) throw new Error(`canonical: ${at || "the value"} is not plain data`);
+    const entries = Object.entries(value).filter(([, item]) => item !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${write(item, `${at}.${key}`)}`).join(",")}}`;
+  }
+  throw new Error(`canonical: ${at || "the value"} is ${value === undefined ? "undefined" : `a ${typeof value}`}`);
+}
+
+/** The text a record's fingerprint is the hash of, with its format's version (`v`): a later format never reads as this one. */
+export const basisOf = (basis: ApprovalBasis): string => canonical({ v: 1, ...basis });
+
+/** What a restart does with a record, decided from it alone (`restartFate`). */
+export type RestartFate =
+  | { fate: "unchanged" }
+  | { fate: "keep" }
+  | { fate: "end"; state: "cancelled" | "expired" | "unknown"; reason: RestartReason; detail: string };
+
+export type RestartReason = "preparing" | "executing" | "lineage" | "expired" | "not-durable" | "no-provider" | "no-operation" | "no-blob";
+
+/** What a restart knows besides the record. */
+export interface RestartContext {
+  now: number;
+  /** The run that owned the records last (`approvals.run`); undefined when none is known (a first start, a lost file). */
+  lastRun: string | undefined;
+  /** Whether a provider is declared (its kind is there, working or not). */
+  provider(provider: string): boolean;
+  /** Whether the operation at that version is declared by its provider. */
+  operation(provider: string, operation: string, version: number): boolean;
+  /** Whether every blob the record carries is still stored. */
+  blobs(record: ApprovalRecord): boolean;
+}
+
+export const RESTART_DETAIL: Readonly<Record<RestartReason, string>> = {
+  preparing: "Household restarted before it was ready to ask you; nothing was done.",
+  executing: "Household restarted during the change. It may have happened: check the account. It will not run again.",
+  lineage: "Restored from a backup or another install; nothing was done.",
+  expired: "Nobody decided in time; nothing was done.",
+  "not-durable": "Household restarted before you decided; nothing was done.",
+  "no-provider": "What would carry it out is not available any more, so it was cancelled; nothing was done.",
+  "no-operation": "Household was updated and no longer runs this change as it was asked; nothing was done. Ask again.",
+  "no-blob": "Household restarted and lost what this change carries; nothing was done.",
+};
+
+const ended = (state: "cancelled" | "expired" | "unknown", reason: RestartReason): RestartFate => ({ fate: "end", state, reason, detail: RESTART_DETAIL[reason] });
+
+/**
+ * What becomes of a record at a start (p2-design.md §4): an ended one stays as it is; one being prepared is cancelled;
+ * one being executed may have happened (`unknown`, never run again); one waiting is kept (`keep`: still to be checked
+ * against who is placed now) only when it is this install's from the run before, unexpired, durable, its provider and
+ * operation at its version declared, and its blobs all there. Otherwise it ends, saying why.
+ */
+export function restartFate(record: ApprovalRecord, context: RestartContext): RestartFate {
+  switch (record.state) {
+    case "preparing":
+      return ended("cancelled", "preparing");
+    case "executing":
+      return ended("unknown", "executing");
+    case "pending":
+      if (context.lastRun === undefined || record.run !== context.lastRun) return ended("cancelled", "lineage");
+      if (record.expiresAt <= context.now) return ended("expired", "expired");
+      if (!record.durable || record.basis === undefined) return ended("cancelled", "not-durable");
+      if (!context.provider(record.provider)) return ended("cancelled", "no-provider");
+      if (!context.operation(record.provider, record.operation, record.operationVersion)) return ended("cancelled", "no-operation");
+      if (!context.blobs(record)) return ended("cancelled", "no-blob");
+      return { fate: "keep" };
+    default:
+      return { fate: "unchanged" };
+  }
+}
+
+/**
+ * Raised by an executor when definitely nothing happened: before the first byte went to the provider, or on a refusal
+ * the provider guarantees had no effect. The record ends `failed`, with this message. Anything else an executor throws
+ * once the record is claimed ends it `unknown`.
+ */
+export class NotDone extends HouseholdError {}
+
+/**
+ * One kind of change a provider makes on approval, declared without the provider running (its kind is known even when
+ * it could not be made): what its content is, what the owner is shown, and the request rebuilt from it. `request` is
+ * deterministic: the same content and `seed` (the record's id) give the same request, byte for byte.
+ */
+export interface ApprovalOperationDescriptor<C = unknown> {
+  provider: string;
+  id: string;
+  version: number;
+  keys: ApprovalKeyNamespace;
+  /** Strict: what was stored is parsed again with it before anything is executed. */
+  content: ZodType<C>;
+  preview(content: C, blobs: readonly ApprovalBlobInfo[]): ApprovalPreview;
+  request(content: C, seed: string, blobs: readonly ApprovalBlob[]): unknown;
+}
+
+/** What an executor is given of its record: data only, never the call that asked. */
+export interface ApprovalContext {
+  /** The record's id: the seed of its request. */
+  id: string;
+  house: string;
+  agent: string;
+  incarnation?: string;
+  connection?: string;
+  accountId: string;
+  account: string;
+}
+
+/**
+ * How a provider carries out one operation, bound when the provider runs (and again when it is made again):
+ * - `prepare`: from the bot's parameters, the content, its blobs and what the owner is shown;
+ * - `authorize`: synchronous, right before the claim: throws a `HouseholdError` when the change may not happen now (its
+ *   connection gone, its bot unbound, writing turned off, another account);
+ * - `recheck`: before that, what may have changed outside (a draft edited since);
+ * - `execute`: the change itself; `NotDone` when nothing happened, anything else is an unknown outcome.
+ */
+export interface ApprovalExecutor<P = unknown, C = unknown> {
+  prepare(context: ApprovalContext, params: P, signal: AbortSignal): Promise<{ content: C; blobs: ApprovalBlob[]; preview: ApprovalPreview }>;
+  authorize(context: ApprovalContext): void;
+  recheck?(context: ApprovalContext, content: C, signal: AbortSignal): Promise<void>;
+  execute(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], signal: AbortSignal): Promise<unknown>;
+}
+
+/** An approval as the admin and `house approvals` show it (`/api/approvals`): no bytes, no keys. */
+export interface ApprovalView {
+  id: string;
+  provider: string;
+  /** The provider's name for the owner ("Email"). */
+  providerLabel: string;
+  operation: string;
+  house: string;
+  agent: string;
+  /** The bot's title as the owner set it. */
+  agentTitle: string;
+  account: string;
+  policy: "approval" | "auto";
+  preview: ApprovalPreview;
+  blobs: readonly ApprovalBlobInfo[];
+  /** In full: a decision sends it back. */
+  fingerprint: string;
+  state: ApprovalState;
+  /** Kept at a start and not yet checked against who runs now: no decision until it is. */
+  checking?: true;
+  detail?: string;
+  decidedBy?: ApprovalDecider;
+  createdAt: string;
+  expiresAt: string;
+  decidedAt?: string;
+  endedAt?: string;
+}
