@@ -1108,7 +1108,7 @@ test("sideworkers mount private harness home and parent's shared home, with sepa
 test("a scout with install hosts tells the plane when its setup has run; one without has no such step", async () => {
   const {runtime,plane}=setup();
   const done:string[]=[];
-  plane.scoutSetupDone=async(house,pet)=>{done.push(`${house}/${pet}`);};
+  plane.onScoutSetupDone(async(house,pet)=>{done.push(`${house}/${pet}`);});
   const scout=(pet:string,setupNetwork?:{host:string;port:number}[])=>({...pets[0]!,pet,scout:{definition:"helper",parent:"sibling",homePath:`/private/${pet}/home`,instructions:"",setup:"apt-get update",network:{kind:"allowlist" as const,allow:[]},...(setupNetwork?{setupNetwork}:{})}});
   await plane.reconcile({ wanted: [scout("sc-a",[{host:"deb.debian.org",port:443}]),scout("sc-b")] });
   const [a,b]=[runtime.specs.find(spec=>spec.name.endsWith("sc-a"))!,runtime.specs.find(spec=>spec.name.endsWith("sc-b"))!];

@@ -394,7 +394,8 @@ export class PetPlane {
   }
 
   /** A scout's install scripts have run: what was open for them closes before its agent starts (the daemon's). */
-  scoutSetupDone?: (house: string, pet: string) => Promise<void>;
+  private scoutSetupDone: (house: string, pet: string) => Promise<void> = async () => {};
+  onScoutSetupDone(callback: (house: string, pet: string) => Promise<void>) { this.scoutSetupDone = callback; }
 
   /**
    * A launch of the pet took effect (made, started, adopted as it runs, or restarted), on what it was placed with: what
@@ -1176,7 +1177,7 @@ export class PetPlane {
       cpus, limits: { ...PET_LIMITS, memory: `${memoryMiB}M` },
       ...(placed.environment?.onStart === undefined ? {} : { environmentOnStart: placed.environment.onStart }),
       ...(placed.scout?.setup !== undefined ? { environmentSetup: placed.scout.setup } : placed.environment?.setup === undefined ? {} : { environmentSetup: placed.environment.setup }),
-      ...(placed.scout?.setupNetwork?.length ? { afterSetup: () => this.scoutSetupDone?.(house, pet) ?? Promise.resolve() } : {}),
+      ...(placed.scout?.setupNetwork?.length ? { afterSetup: () => this.scoutSetupDone(house, pet) } : {}),
     };
     return { spec, identity, launch, env: whole, key: Object.keys(keyUse.env), secrets: [...secretVariables] };
   }
