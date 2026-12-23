@@ -6,10 +6,10 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 import { ApprovalService, NOT_WHAT_WAS_SHOWN, RESTORED_REFUSALS, restoredCheck, type RestoredCheckDeps } from "../../src/app/approvals";
-import { ConnectorWrites, type DurableWrite } from "../../src/app/connector-writes";
+import { ConnectorWrites, oldCardClosing, type DurableWrite } from "../../src/app/connector-writes";
 import type { ApprovalBlob, ApprovalContext, ApprovalOperationDescriptor } from "../../src/core/approval-records";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
-import { basisBlobs, type RunLineage, type StoredApproval } from "../../src/infra/approval-store";
+import { basisBlobs, EXPORTED_DETAIL, scrubExportedApprovals, type RunLineage, type StoredApproval } from "../../src/infra/approval-store";
 import { Revocations } from "../../src/app/revocations";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir, waitFor } from "../helpers";
@@ -214,6 +214,28 @@ test("disable: a connector no longer declared at the start cancels its waiting c
   expect(await back.service.decide(record.id, "approve", { via: "chat", fingerprint: record.fingerprint })).toMatchObject({ refused: "not-waiting", closed: true });
   expect([back.store.approvals.get(record.id)!.state, back.sent]).toEqual(["cancelled", []]);
   back.close();
+});
+
+test("an old card closed after a restore says the record's own reason, never its parameters as raw fields: exported while it waited (its basis scrubbed), or restored from elsewhere", async () => {
+  const card = { headline: "Make this change in Test?", format: "html" as const };
+  for (const how of ["exported", "restored"] as const) {
+    const { dir, lineage, record } = await waitingAcrossRestart();
+    if (how === "exported") scrubExportedApprovals(join(dir, "household.db"), Date.now());
+    const after = durable(dir);
+    // Restored from another install: its run is not the one before.
+    after.claim(how === "exported" ? lineage : memoryLineage());
+    const ended = after.store.approvals.get(record.id)!;
+    expect([how, ended.state]).toEqual([how, "cancelled"]);
+    const closing = oldCardClosing(ended, card, [(each) => after.writes.closing(each, "UTC")], after.service.run, Date.now(), "UTC");
+    if (how === "exported") {
+      // Nothing of what it showed is left: its headline and its reason only, never its parameters rebuilt as raw fields.
+      expect(closing).toEqual({ text: `<b>Make this change in Test?</b>\n\n${EXPORTED_DETAIL}`, line: EXPORTED_DETAIL });
+    } else {
+      expect(closing.line).toBe("Not changed: Restored from a backup or another install; nothing was done.");
+      expect(closing.text).toContain("Send a text");
+    }
+    after.close();
+  }
 });
 
 test("degraded: a connector declared but not made keeps its changes waiting, a decision refused (not working, 409); once it is made, approvable", async () => {
